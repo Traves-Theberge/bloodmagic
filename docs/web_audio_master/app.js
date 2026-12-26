@@ -1,42 +1,40 @@
 // SPDX-License-Identifier: MIT
-// Broadcast Audio Mastering & Voice DSP Console — Zero-Import Blood WASM #67
-// Pure 2D/2.5D tactile mastering instrument built lib-first on ../shared/{tactile_2d, motion_fx, lumen_hud, tactile_audio}.
+// Audio Master · Broadcast Mastering & Voice DSP Console (Zero-Import Blood WASM #67)
 
 import {
-  SURFACE_PALETTES,
-  paintAnodizedSurface,
-  drawGlassWell,
-  drawPrecisionGraticule,
-  drawPhosphorTrace,
-  drawRotaryKnob,
-  MagneticCrosshair2D,
-} from "../shared/tactile_2d.js";
+  SAMPLE_RATE,
+  formatClock,
+  freqToNote,
+  synthesizePresetTrack,
+  decodeAudioFile,
+  encodeWavPcm16,
+  downloadBlob,
+  AudioMasterEngine,
+} from "../components/audio/audio_io.js";
 import {
-  SPRING_PRESETS,
-  SpringValue,
-  KineticCounter,
-  bindCursorSheen,
-  StageTransition,
-} from "../shared/motion_fx.js";
-import { TactileAudioEngine } from "../shared/tactile_audio.js";
+  PAL,
+  drawLoudnessStage,
+  drawBallisticsRack,
+  drawDenoiseStage,
+  drawSpaceStage,
+  drawDeliveryStage,
+} from "../components/audio/scopes.js";
+import "../components/light/signal-window.js";
+import { loadControls } from "../components/light/controls.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
-const stage = $("stage");
-const ctx = stage && stage.getContext ? stage.getContext("2d") : null;
-const PAL = SURFACE_PALETTES.anodizedObsidian;
+const all = (sel) => (typeof document !== "undefined" ? [...document.querySelectorAll(sel)] : []);
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const signed = (v, digits = 1) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(digits)}`;
+const minus = (v, digits = 1) => (v < 0 ? `−${Math.abs(v).toFixed(digits)}` : v.toFixed(digits));
 
 const MODES = ["audio_lufs", "audio_denoise", "audio_reverb", "audio_codec_pcm"];
-const STAGE_GLOWS = ["rgba(156, 203, 219,0.44)", "rgba(155, 216, 178,0.44)", "rgba(255, 113, 61,0.48)", "rgba(255,190,85,0.44)"];
 const LUFS_TARGETS = ["EBU R128 (-23)", "Streaming (-14)", "VoiceAssistant (-16)"];
-const LUFS_TARGET_SHORT = ["-23 R128", "-14 STRM", "-16 VOX"];
 const LUFS_SOURCES = ["Broadcast Voice", "Hot Pop +ISP", "Quiet Dialogue", "Dynamic Orchestral"];
-const LUFS_SOURCE_SHORT = ["VOICE", "HOT POP", "DIALOG", "ORCH"];
 const DENOISE_PRESETS = ["PODCAST", "SIBILANT", "VINYL", "CAFE"];
 const REVERB_PRESETS = ["Room", "Plate", "Hall", "Cathedral", "StudioBooth"];
-const REVERB_SHORT = ["ROOM", "PLATE", "HALL", "CATH", "BOOTH"];
 const WALL_NAMES = ["Left", "Right", "Front", "Back", "Floor", "Ceiling"];
 const CONTAINERS = ["BWF (RIFF/WAVE+bext)", "RF64 (EBU ds64)", "AIFF (FORM/SSND)"];
-const CONTAINER_SHORT = ["BWF", "RF64", "AIFF"];
 const CODEC_SIGNALS = ["VOCAL", "1kHz CAL", "CHIRP"];
 
 const OFF = {
@@ -92,10 +90,20 @@ const TOOLS = [
   { name: "reset", description: "Reset studio to seed defaults.", inputSchema: { type: "object", properties: {} } },
 ];
 
-const MONO_XS = '500 9.5px ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace';
-const MONO_SM = '500 10.5px ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace';
-const MONO_MD = '600 11.5px ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace';
-const SANS_TAG = '600 10px -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, system-ui, sans-serif';
+const DIAL_MODES = [
+  { title: "Input trim", min: -18, max: 18, step: 0.5, origin: 0, page: 4, unit: "dB", reading: (v) => signed(v, 1), format: (v) => `${signed(v, 1)} dB` },
+  { title: "Wiener Gain", min: 0.5, max: 3.0, step: 0.05, origin: 1.5, page: 4, unit: "×", reading: (v) => v.toFixed(2), format: (v) => `${v.toFixed(2)}×` },
+  { title: "Decay RT60", min: 0.2, max: 6.0, step: 0.05, origin: 0.85, page: 8, unit: "s", reading: (v) => v.toFixed(2), format: (v) => `${v.toFixed(2)} s` },
+  { title: "Inspect zoom", min: 1.0, max: 16.0, step: 0.5, origin: 1.0, page: 2, unit: "×", reading: (v) => v.toFixed(1), format: (v) => `${v.toFixed(1)}×` },
+];
+
+const ui = typeof StudioUI !== "undefined" ? StudioUI : {
+  initialMode: () => 0,
+  damped: (v) => (t) => t,
+  loadFonts: () => Promise.resolve(),
+  edges: "square",
+  reduced: false,
+};
 
 let wasm = null;
 let memory = null;
@@ -103,77 +111,39 @@ let basePtr = 0;
 let wasmBytes = 0;
 let importCount = 0;
 let exportCount = 0;
-let W = 1280;
-let H = 800;
-let dpr = 1;
-let lastTs = 0;
-let edges = "square";
-let reducedMotion = false;
+let controlsReady = false;
+let ready = false;
 let currentMode = 0;
+let edges = ui.edges || "square";
+let reducedMotion = Boolean(ui.reduced);
+let dialConfiguredMode = -1;
+let syncingDial = false;
 
-const audio = new TactileAudioEngine();
-const sheen = bindCursorSheen();
-const transition = new StageTransition();
-const crosshair = new MagneticCrosshair2D();
-let lightPos = { x: 0.5, y: 0.3 };
+const engine = new AudioMasterEngine();
+const presetCache = new Map();
+let localTrack = null;
+let activeSourceKey = "1";
 
-// Spring-smoothed meter ballistics (5 LUFS columns) and rotary knob needles
-const lufsMeterSprings = Array.from({ length: 5 }, () => new SpringValue(-48, SPRING_PRESETS.snappy));
-const knobSprings = new Map();
-function getKnobSpring(key, initVal) {
-  let s = knobSprings.get(key);
-  if (!s) {
-    s = new SpringValue(initVal, SPRING_PRESETS.tactile);
-    knobSprings.set(key, s);
-  }
-  return s;
-}
+let wipeEnabled = true;
+let wipeTarget = 0.5;
+let wipeCurrent = 0.5;
+const wipeDamper = ui.damped(0.5);
+let pingPos = { x: 0.34, y: 0.32 };
+const listenerPos = { x: 0.56, y: 0.68 };
+let pingAge = 0.15;
+let codecZoom = 1.0;
+let selectedChunk = 0;
+let lastHit = null;
+let lastTs = 0;
+let rafId = 0;
+let noticeTimer = 0;
+let wakeTimer = 0;
+let clockFrame = 0;
 
-// Kinetic tabular counters in the bottom telemetry ribbon
-const counters = [
-  new KineticCounter($("m0-v"), { preset: SPRING_PRESETS.snappy }),
-  new KineticCounter($("m1-v"), { preset: SPRING_PRESETS.snappy }),
-  new KineticCounter($("m2-v"), { preset: SPRING_PRESETS.snappy }),
-  new KineticCounter($("m3-v"), { preset: SPRING_PRESETS.snappy }),
-];
-let lastCounterMode = -1;
+const pointer = { x: -999, y: -999, inside: false, dragging: null, pid: null };
 
-// Interactive hardware geometry populated on each layout/render
-let layout = { scope: { x: 20, y: 74, w: 1240, h: 520 }, deck: { x: 20, y: 608, w: 1240, h: 126 } };
-let hitKnobs = [];
-let hitSwitches = [];
-let snapCandidates = [];
-let scopeReadoutFn = null;
-
-// Pointer state
-const ptr = {
-  x: -999, y: -999, inside: false,
-  hoverKnob: null, hoverSwitch: null,
-  dragKnob: null, dragStartY: 0, dragStartVal: 0, lastClickId: null, lastClickMs: 0,
-  lastTickStep: -999,
-};
-
-function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 function hex32(h) { return "0x" + (h >>> 0).toString(16).padStart(8, "0"); }
 function hex16(h) { return "0x" + ((h >>> 0) & 0xffff).toString(16).toUpperCase().padStart(4, "0"); }
-function hexAlpha(hex, a) {
-  if (!hex || !hex.startsWith("#") || hex.length !== 7) return hex;
-  const r = parseInt(hex.slice(1, 3), 16);
-  const g = parseInt(hex.slice(3, 5), 16);
-  const b = parseInt(hex.slice(5, 7), 16);
-  return `rgba(${r},${g},${b},${a})`;
-}
-function roundRect(x, y, w, h, r) {
-  r = 0;
-  const cr = Math.min(r, w * 0.5, h * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + cr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, cr);
-  ctx.arcTo(x + w, y + h, x, y + h, cr);
-  ctx.arcTo(x, y + h, x, y, cr);
-  ctx.arcTo(x, y, x + w, y, cr);
-  ctx.closePath();
-}
 function hexSpaced(off, n) {
   const arr = new Uint8Array(memory.buffer, basePtr + off, n);
   let out = "";
@@ -182,17 +152,15 @@ function hexSpaced(off, n) {
 }
 function utf8Slice(off, len) {
   if (!len) return "";
-  const bytes = new Uint8Array(memory.buffer, basePtr + off, len);
-  return new TextDecoder("utf-8").decode(bytes);
+  return new TextDecoder("utf-8").decode(new Uint8Array(memory.buffer, basePtr + off, len));
 }
 function gU32() { return new Uint32Array(memory.buffer, basePtr, 128); }
 function gF32() { return new Float32Array(memory.buffer, basePtr, 128); }
 function u32(off, n) { return Array.from(new Uint32Array(memory.buffer, basePtr + off, n)); }
 function i32(off, n) { return Array.from(new Int32Array(memory.buffer, basePtr + off, n)); }
 function f32(off, n) { return Array.from(new Float32Array(memory.buffer, basePtr + off, n)); }
-function setText(id, text) { const el = $(id); if (el) el.textContent = text; }
 
-// ---- WASM State Readers (exact parity with audio_master_studio.wasm) ----
+// ---- WASM State Readers ----
 function readLufs() {
   const g = gU32(); const f = gF32();
   return {
@@ -354,6 +322,7 @@ function readCodec() {
     pcmSrc: i32(OFF.C_PCM, 128),
     pcmDec: i32(OFF.C_DEC, 128),
     pcmAdpcm: i32(OFF.C_ADPCM_DEC, 128),
+    pcmUlaw: i32(OFF.C_ULAW_DEC, 128),
     snapshotJson: utf8Slice(OFF.C_SNAP, g[G.C_SNAP_LEN]),
     evals: g[G.C_EVALS],
   };
@@ -370,9 +339,419 @@ function snapshot() {
     hash: hex32(wasm.get_hash()), edges, reducedMotion,
     imports: importCount, exports: exportCount, wasmBytes,
     mcpCommands: g[G.MCP_CMDS], mcpCode: g[G.MCP_CODE],
+    sound: engine.soundEnabled, bypass: engine.bypass, mic: engine.micActive,
+    wipe: wipeEnabled, wipeX: +wipeTarget.toFixed(3), zoom: codecZoom,
     audio_lufs: readLufs(), audio_denoise: readDenoise(),
     audio_reverb: readReverb(), audio_codec_pcm: readCodec(),
   };
+}
+
+// ---- Track & Waveform Strip Helpers ----
+function waveformFromTrack(track) {
+  if (!track || !track.peaks || !track.peaks.length) return new Float32Array(2);
+  const p = track.peaks;
+  const out = new Float32Array(p.length * 2);
+  for (let i = 0; i < p.length; i++) {
+    const v = Math.max(0.02, p[i]);
+    out[i * 2] = -v;
+    out[i * 2 + 1] = v;
+  }
+  return out;
+}
+
+function getPresetTrack(index) {
+  const idx = ((Math.round(index) % 4) + 4) % 4;
+  let tr = presetCache.get(idx);
+  if (!tr) {
+    tr = synthesizePresetTrack(idx, 16);
+    presetCache.set(idx, tr);
+  }
+  return tr;
+}
+
+function configureTimeline() {
+  const dur = engine.duration;
+  const durEl = $("duration");
+  if (durEl) durEl.textContent = formatClock(dur);
+  const trimEl = $("trim");
+  const tl = $("timeline");
+  if (controlsReady && trimEl && tl) {
+    try {
+      trimEl.configure({ max: dur, step: 0.01, page: 100, gap: 0.1, format: formatClock, labels: ["Loop start", "Loop end"] });
+      tl.configure({ max: dur, step: 0.01, page: 100, value: engine.now(), format: formatClock });
+      tl.samples = waveformFromTrack(engine.track);
+      tl.markers = [0.25, 0.5, 0.75];
+    } catch {}
+  }
+  const ruler = $("ruler");
+  if (ruler) {
+    ruler.replaceChildren(...Array.from({ length: 9 }, (_, i) => {
+      const span = document.createElement("span");
+      span.textContent = formatClock((i * dur) / 8, dur < 10);
+      return span;
+    }));
+  }
+  updateLoopReadout();
+}
+
+function updateLoopReadout() {
+  const whole = engine.loopStart <= 0.001 && Math.abs(engine.loopEnd - engine.duration) <= 0.02;
+  const clearBtn = $("clear");
+  if (clearBtn) clearBtn.disabled = whole;
+  const reg = $("region");
+  if (reg) {
+    reg.textContent = whole ? "Full track" : `${formatClock(engine.loopStart, false)} – ${formatClock(engine.loopEnd, false)}`;
+    reg.title = whole ? "Shift-drag waveform to set loop" : `${formatClock(engine.loopEnd - engine.loopStart)} selected`;
+  }
+}
+
+function setLoopRange(start, end, side = null) {
+  if (end - start < 0.1 - 1e-6) {
+    notice("Leave at least 100 ms between loop boundaries.");
+    return;
+  }
+  engine.setLoop(start, end);
+  const trimEl = $("trim");
+  if (!side && controlsReady && trimEl && trimEl.scale) {
+    try { trimEl.setRange(engine.loopStart, engine.loopEnd); } catch {}
+  }
+  updateLoopReadout();
+}
+
+function loadSourceTrack(key) {
+  activeSourceKey = String(key);
+  const srcSel = $("source");
+  if (key === "local" && localTrack) {
+    engine.loadTrack(localTrack, true);
+    if (srcSel) {
+      srcSel.querySelector('[value="local"]').hidden = false;
+      srcSel.value = "local";
+    }
+  } else {
+    const idx = clamp(parseInt(key, 10) || 0, 0, 3);
+    const tr = getPresetTrack(idx);
+    engine.loadTrack(tr, true);
+    if (wasm && gU32()[G.L_SOURCE] !== idx) wasm.lufs_action(5, idx);
+    if (srcSel) srcSel.value = String(idx);
+  }
+  configureTimeline();
+  syncEngineChain();
+  syncUi();
+}
+
+// ---- Notice & Focus Mode ----
+function notice(text = "", ms = 3600) {
+  const el = $("notice");
+  if (!el) return;
+  clearTimeout(noticeTimer);
+  el.textContent = text;
+  el.hidden = !text;
+  if (text && ms > 0) noticeTimer = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+function wakeClean() {
+  if (!document.body.classList.contains("clean")) return;
+  document.body.classList.add("wake");
+  clearTimeout(wakeTimer);
+  wakeTimer = setTimeout(() => document.body.classList.remove("wake"), 1400);
+}
+
+function setClean(on) {
+  document.body.classList.toggle("clean", on);
+  const btn = $("clean");
+  if (btn) {
+    btn.setAttribute("aria-pressed", String(on));
+    btn.title = on ? "Show controls (F)" : "Focus / Clean view (F)";
+  }
+  wakeClean();
+  render(0.016);
+}
+
+function setInspector(open) {
+  const aside = $("inspector");
+  if (aside) aside.hidden = !open;
+  $("toggle")?.setAttribute("aria-pressed", String(open));
+  render(0.016);
+}
+
+// ---- Primary <bm-light-dial> Sync ----
+function getDialValueForMode(mode) {
+  if (!wasm) return DIAL_MODES[mode].origin;
+  if (mode === 0) return readLufs().trimDb;
+  if (mode === 1) return readDenoise().oversub;
+  if (mode === 2) return readReverb().rt60SetS;
+  return codecZoom;
+}
+
+function configureDialForMode(mode) {
+  const cfg = DIAL_MODES[mode] || DIAL_MODES[0];
+  const titleEl = $("dial-title");
+  if (titleEl) titleEl.textContent = cfg.title;
+  const dial = $("primary-dial");
+  if (!dial) return;
+  const val = clamp(getDialValueForMode(mode), cfg.min, cfg.max);
+  syncingDial = true;
+  try {
+    dial.configure({
+      min: cfg.min,
+      max: cfg.max,
+      step: cfg.step,
+      origin: cfg.origin,
+      value: val,
+      page: cfg.page,
+      format: cfg.format,
+      label: cfg.title,
+    });
+    dial.reading = cfg.reading;
+    dial.unit = cfg.unit;
+    dialConfiguredMode = mode;
+  } catch {}
+  syncingDial = false;
+  updateDialButtons();
+}
+
+function syncDialValue() {
+  if (dialConfiguredMode !== currentMode) {
+    configureDialForMode(currentMode);
+    return;
+  }
+  const dial = $("primary-dial");
+  if (!dial) return;
+  const cfg = DIAL_MODES[currentMode];
+  const val = clamp(getDialValueForMode(currentMode), cfg.min, cfg.max);
+  if (Math.abs(dial.value - val) > 1e-4) {
+    syncingDial = true;
+    dial.value = val;
+    syncingDial = false;
+  }
+  updateDialButtons();
+}
+
+function updateDialButtons() {
+  const dial = $("primary-dial");
+  if (!dial) return;
+  const cfg = DIAL_MODES[currentMode];
+  const down = $("dial-down");
+  const up = $("dial-up");
+  if (down) down.disabled = dial.value <= cfg.min + 1e-6;
+  if (up) up.disabled = dial.value >= cfg.max - 1e-6;
+}
+
+function applyDialValue(v) {
+  const cfg = DIAL_MODES[currentMode];
+  const val = clamp(Number(v), cfg.min, cfg.max);
+  if (currentMode === 0 && wasm) {
+    wasm.set_param(PARAM_IDS.lufs_trim_db, val);
+    syncEngineChain();
+  } else if (currentMode === 1 && wasm) {
+    wasm.set_param(PARAM_IDS.denoise_oversub, val);
+  } else if (currentMode === 2 && wasm) {
+    wasm.set_param(PARAM_IDS.reverb_rt60, val);
+  } else if (currentMode === 3) {
+    codecZoom = +val.toFixed(2);
+  }
+  updateDialButtons();
+  syncUi();
+  render(0.016);
+}
+
+// ---- Sync Audio Engine Chain + DOM Inspector + Hero ----
+function syncEngineChain() {
+  if (!wasm) return;
+  const l = readLufs();
+  engine.setChain({
+    trimDb: l.trimDb,
+    normGainDb: l.normalized ? l.appliedGainDb - l.trimDb : 0,
+    softLimit: l.softPeakTrim,
+  });
+}
+
+function setRangeFill(input, text) {
+  if (!input) return;
+  const min = Number(input.min);
+  const max = Number(input.max);
+  const val = Number(input.value);
+  const pct = max > min ? clamp(((val - min) / (max - min)) * 100, 0, 100) : 0;
+  input.style.setProperty("--at", `${pct}%`);
+  const out = document.querySelector(`output[for="${input.id}"]`);
+  if (out) out.textContent = text;
+}
+
+function setIcon(btnId, symbol) {
+  const use = $(btnId)?.querySelector("use");
+  if (use) use.setAttribute("href", `#i-${symbol}`);
+}
+
+function setReadout(id, text, tone = "") {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = tone;
+}
+
+function syncUi() {
+  if (!wasm || typeof document === "undefined") return;
+  const mode = wasm.get_mode();
+  currentMode = mode;
+
+  for (let i = 0; i < 4; i++) {
+    const tab = $(`mode-${i}`);
+    if (tab) tab.setAttribute("aria-current", String(i === mode));
+    const panel = $(`panel-${i}`);
+    if (panel) panel.hidden = i !== mode;
+  }
+
+  syncDialValue();
+
+  // Transport & utility buttons
+  const playBtn = $("play");
+  if (playBtn) {
+    const label = engine.playing ? "Pause" : "Play";
+    setIcon("play", engine.playing ? "pause" : "play");
+    playBtn.setAttribute("aria-label", label);
+    playBtn.title = `${label} (Space)`;
+  }
+  const soundBtn = $("sound");
+  if (soundBtn) {
+    soundBtn.setAttribute("aria-pressed", String(engine.soundEnabled));
+    setIcon("sound", engine.soundEnabled ? "sound" : "silent");
+    soundBtn.title = (engine.soundEnabled ? "Mute sound" : "Enable sound") + " (M)";
+  }
+  $("bypass")?.setAttribute("aria-pressed", String(engine.bypass));
+  $("mic")?.setAttribute("aria-pressed", String(engine.micActive));
+
+  const wipeBtn = $("wipe-btn");
+  if (wipeBtn) {
+    wipeBtn.hidden = mode > 1;
+    wipeBtn.setAttribute("aria-pressed", String(wipeEnabled));
+  }
+
+  // Source label & WASM meta
+  const srcLabel = $("source-label");
+  if (srcLabel) {
+    const name = engine.micActive ? "Live Microphone Input" : (engine.track?.name || LUFS_SOURCES[readLufs().sourceId] || "Hot Pop +ISP");
+    srcLabel.textContent = `${name} · ${(SAMPLE_RATE / 1000).toFixed(0)} kHz${engine.bypass ? " · BYPASS" : ""}`;
+  }
+  const metaText = `${importCount} IMP · ${Math.round(wasmBytes / 1024)} KB`;
+  if ($("wasm-meta")) $("wasm-meta").textContent = metaText;
+  if ($("help-wasm")) $("help-wasm").textContent = `audio_master_studio.wasm · ${metaText}`;
+
+  const eyebrow = $("hero-eyebrow");
+  const metric = $("hero-metric");
+  const stamp = $("hero-stamp");
+  const detail = $("detail");
+
+  if (mode === 0) {
+    const l = readLufs();
+    if (eyebrow) eyebrow.textContent = "01 / ITU-R BS.1770-4 · 4× TRUE PEAK";
+    if (metric) metric.textContent = `${minus(l.integratedLufs, 1)} LUFS`;
+    if (stamp) {
+      if (engine.micActive) { stamp.textContent = "LIVE MIC"; stamp.dataset.tone = "live"; }
+      else if (engine.bypass) { stamp.textContent = "A/B BYPASS"; stamp.dataset.tone = "warn"; }
+      else if (l.compliant) { stamp.textContent = "COMPLIANT"; stamp.dataset.tone = "ok"; }
+      else if (!l.ceilingOk) { stamp.textContent = "OVER CEILING"; stamp.dataset.tone = "fault"; }
+      else { stamp.textContent = "OFF TARGET"; stamp.dataset.tone = "warn"; }
+    }
+    if (detail) detail.textContent = `TARGET ${minus(l.targetLufs, 1)} LUFS · CEIL ${minus(l.ceilingDbtp, 1)} dBTP`;
+
+    for (const b of all("[data-target]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.target) === l.targetId));
+    }
+    $("lufs-norm")?.setAttribute("aria-pressed", String(l.normalized));
+    $("lufs-soft")?.setAttribute("aria-pressed", String(l.softPeakTrim));
+
+    setReadout("r0-lra", `${l.lraLu.toFixed(1)} LU`);
+    setReadout("r0-tp", `${signed(l.truePeakDbtp, 2)} dBTP`, l.ceilingOk ? "ok" : "fault");
+    setReadout("r0-gain", `${signed(l.appliedGainDb, 2)} dB`);
+    setReadout("r0-plr", `${l.plrLu.toFixed(1)} LU`);
+  } else if (mode === 1) {
+    const d = readDenoise();
+    if (eyebrow) eyebrow.textContent = "02 / STFT WIENER · DE-ESS · DE-CLICK";
+    if (metric) metric.textContent = `${signed(d.snrGainDb, 1)} dB SNR`;
+    const activeCount = (d.enableDenoise ? 1 : 0) + (d.enableDeesser ? 1 : 0) + (d.enableDeclick ? 1 : 0);
+    if (stamp) {
+      if (engine.micActive) { stamp.textContent = "LIVE MIC"; stamp.dataset.tone = "live"; }
+      else if (activeCount === 0 || engine.bypass) { stamp.textContent = "BYPASSED"; stamp.dataset.tone = "warn"; }
+      else { stamp.textContent = `${activeCount}/3 ACTIVE`; stamp.dataset.tone = "ok"; }
+    }
+    if (detail) detail.textContent = `PRESET ${DENOISE_PRESETS[d.preset] || "PODCAST"} · α ${d.oversub.toFixed(2)}`;
+
+    $("dn-wiener")?.setAttribute("aria-pressed", String(d.enableDenoise));
+    $("dn-deess")?.setAttribute("aria-pressed", String(d.enableDeesser));
+    $("dn-declick")?.setAttribute("aria-pressed", String(d.enableDeclick));
+    const pSel = $("dn-preset");
+    if (pSel) pSel.value = String(d.preset);
+
+    const thr = $("dn-deess-thr");
+    if (thr) {
+      thr.value = String(d.deesserThresholdDb);
+      setRangeFill(thr, `${minus(d.deesserThresholdDb, 0)} dB`);
+    }
+    const sig = $("dn-click-sig");
+    if (sig) {
+      sig.value = String(d.declickSigma);
+      setRangeFill(sig, `${d.declickSigma.toFixed(1)} σ`);
+    }
+
+    setReadout("r1-snr", `${signed(d.snrGainDb, 2)} dB`, d.snrGainDb > 0 ? "ok" : "");
+    setReadout("r1-floor", `${minus(d.noiseFloorDb, 1)} dB`);
+    setReadout("r1-gr", `−${Math.abs(d.deesserMaxGrDb).toFixed(1)} dB`, d.deesserMaxGrDb > 6 ? "warn" : "");
+    setReadout("r1-clicks", `${d.clicksRepaired} / ${d.clicksInjected}`);
+  } else if (mode === 2) {
+    const r = readReverb();
+    if (eyebrow) eyebrow.textContent = "03 / 8×8 HADAMARD FDN · EARLY REFLECTIONS";
+    if (metric) metric.textContent = `${r.measuredRt60S.toFixed(2)} s RT60`;
+    if (stamp) {
+      stamp.textContent = r.preset.toUpperCase();
+      stamp.dataset.tone = "ok";
+    }
+    if (detail) detail.textContent = `${r.roomDims.widthM}×${r.roomDims.depthM}×${r.roomDims.heightM}m · CLICK ROOM TO PING`;
+
+    for (const b of all("[data-room]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.room) === r.presetId));
+    }
+
+    const damp = $("rv-damp");
+    if (damp) { damp.value = String(r.hfDamping); setRangeFill(damp, `${Math.round(r.hfDamping * 100)}%`); }
+    const wet = $("rv-wet");
+    if (wet) { wet.value = String(r.wet); setRangeFill(wet, `${Math.round(r.wet * 100)}%`); }
+    const pre = $("rv-predelay");
+    if (pre) { pre.value = String(r.preDelayMs); setRangeFill(pre, `${r.preDelayMs.toFixed(0)} ms`); }
+    const er = $("rv-er");
+    if (er) { er.value = String(r.erMix); setRangeFill(er, `${Math.round(r.erMix * 100)}%`); }
+
+    setReadout("r2-t20", `${r.t20S.toFixed(2)} s`);
+    setReadout("r2-t30", `${r.t30S.toFixed(2)} s`);
+    setReadout("r2-edt", `${r.edtS.toFixed(2)} s`);
+    setReadout("r2-corr", `${signed(r.interChannelCorr, 3)}`);
+  } else {
+    const c = readCodec();
+    const ok = c.crc16Ok && c.bitExact && !c.tamperInjected;
+    if (eyebrow) eyebrow.textContent = "04 / BROADCAST DELIVERY · BFLC / CRC-16";
+    if (metric) metric.textContent = ok ? "BIT-EXACT" : "CRC FAULT";
+    if (stamp) {
+      stamp.textContent = ok ? "VERIFIED" : "CRC FAULT";
+      stamp.dataset.tone = ok ? "ok" : "fault";
+    }
+    if (detail) detail.textContent = `${c.container} · ${(c.losslessRatio * 100).toFixed(1)}% RATIO · ZOOM ${codecZoom.toFixed(1)}×`;
+
+    for (const b of all("[data-container]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.container) === c.containerId));
+    }
+    for (const b of all("[data-signal]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.signal) === c.signalId));
+    }
+    const tBtn = $("codec-tamper");
+    if (tBtn) {
+      tBtn.textContent = c.tamperInjected ? "Restore Clean" : "Inject Tamper";
+      tBtn.classList.toggle("is-fault", c.tamperInjected);
+    }
+
+    setReadout("r3-crc", c.crc16Actual, c.crc16Ok ? "ok" : "fault");
+    setReadout("r3-ratio", `${(c.losslessRatio * 100).toFixed(1)}%`);
+    setReadout("r3-err", c.crc16Ok ? `${c.maxAbsErr} LSB` : `BYTE @0x${c.tamperPos.toString(16).toUpperCase()}`, c.crc16Ok ? "ok" : "fault");
+    setReadout("r3-status", ok ? "BIT-EXACT" : c.errorKind, ok ? "ok" : "fault");
+  }
 }
 
 // ---- Studio Control & MCP Bridge API ----
@@ -385,8 +764,16 @@ function setEdges(shape) {
 function setReducedMotion(on) {
   reducedMotion = Boolean(on);
   if (typeof document !== "undefined") document.documentElement.dataset.reducedMotion = String(reducedMotion);
-  if (reducedMotion && wasm) wasm.set_run(0);
-  syncDom();
+  const dial = $("primary-dial");
+  if (dial && reducedMotion) {
+    dial.setAttribute("quiet", "");
+    $("quiet")?.setAttribute("aria-pressed", "true");
+  }
+  if (reducedMotion) {
+    engine.pause();
+    if (wasm) wasm.set_run(0);
+  }
+  syncUi();
   return reducedMotion;
 }
 
@@ -401,7 +788,8 @@ function setParam(id, value) {
   const pid = resolveParamId(id);
   if (pid < 0) return false;
   const ok = wasm.set_param(pid, Number(value)) !== 0;
-  syncDom();
+  syncEngineChain();
+  syncUi();
   render(0.016);
   return ok;
 }
@@ -409,14 +797,10 @@ function setParam(id, value) {
 function setMode(m) {
   if (!wasm) return 0;
   const idx = typeof m === "number" ? clamp(Math.round(m), 0, 3) : Math.max(0, MODES.indexOf(String(m || "").toLowerCase()));
-  const prev = wasm.get_mode();
   const out = wasm.set_mode(idx);
   currentMode = out;
-  if (out !== prev) {
-    transition.trigger(reducedMotion);
-    audio.modeSwell(out);
-  }
-  syncDom();
+  configureDialForMode(out);
+  syncUi();
   render(0.016);
   return out;
 }
@@ -424,39 +808,67 @@ function setMode(m) {
 function step(dt) {
   if (!wasm) return 0;
   const h = wasm.step_studio(Number(dt) || 0.02);
-  syncDom();
+  syncUi();
   render(0.016);
   return h;
 }
 
 function runAction(domain, act, arg) {
   if (!wasm) return null;
-  if (domain === "audio_lufs") wasm.lufs_action(act, arg || 0);
-  else if (domain === "audio_denoise") wasm.denoise_action(act, arg || 0);
-  else if (domain === "audio_reverb") wasm.reverb_action(act, arg || 0);
-  else if (domain === "audio_codec_pcm") wasm.codec_action(act, arg || 0);
-  syncDom();
+  if (domain === "audio_lufs") {
+    wasm.lufs_action(act, arg || 0);
+    if (act === 5) loadSourceTrack(String(clamp(Math.round(arg || 0), 0, 3)));
+  } else if (domain === "audio_denoise") {
+    wasm.denoise_action(act, arg || 0);
+  } else if (domain === "audio_reverb") {
+    wasm.reverb_action(act, arg || 0);
+    if (act === 2) pingAge = 0;
+  } else if (domain === "audio_codec_pcm") {
+    wasm.codec_action(act, arg || 0);
+    if (act === 1) selectedChunk = 0;
+  }
+  syncEngineChain();
+  syncUi();
   render(0.016);
   return snapshot();
 }
 
 function dispatch(action, payload) {
   if (!wasm) return null;
-  const g = gU32();
   if (action === "mode") return setMode(Number(payload) || 0), snapshot();
-  if (action === "toggle_run") wasm.set_run(g[G.RUN] !== 0 ? 0 : 1);
-  else if (action === "run") wasm.set_run(payload ? 1 : 0);
-  else if (action === "step") wasm.step_studio(Number(payload) || 0.02);
-  else if (action === "reset") {
-    const keepMode = wasm.get_mode();
-    wasm.init_studio(6700);
-    wasm.set_mode(keepMode);
-    if (reducedMotion) wasm.set_run(0);
-    audio.chime(0.85, 0);
+  if (action === "toggle_run") {
+    const next = engine.togglePlay();
+    wasm.set_run(next ? 1 : 0);
+  } else if (action === "run") {
+    if (payload) { engine.play(); wasm.set_run(1); }
+    else { engine.pause(); wasm.set_run(0); }
+  } else if (action === "step") {
+    wasm.step_studio(Number(payload) || 0.02);
+  } else if (action === "reset") {
+    resetStudio();
   }
-  syncDom();
+  syncUi();
   render(0.016);
   return snapshot();
+}
+
+function resetStudio() {
+  if (!wasm) return;
+  const keepMode = wasm.get_mode();
+  wasm.init_studio(6700);
+  wasm.set_mode(keepMode);
+  if (reducedMotion) wasm.set_run(0);
+  wipeEnabled = true;
+  wipeTarget = 0.5;
+  pingPos = { x: 0.34, y: 0.32 };
+  pingAge = 0;
+  codecZoom = 1.0;
+  selectedChunk = 0;
+  engine.setChain({ bypass: false });
+  configureDialForMode(keepMode);
+  syncEngineChain();
+  syncUi();
+  render(0.016);
 }
 
 function callTool(name, args) {
@@ -479,25 +891,49 @@ function callMcp(reqInput) {
     result = { tools: TOOLS };
   } else if (method === "tools/call") {
     const p = req.params || {}; const name = p.name || ""; const a = p.arguments || {};
-    if (name === "get_state") { wasm.mcp_exec(6, 0, 0); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
-    else if (name === "set_mode") {
+    if (name === "get_state") {
+      wasm.mcp_exec(6, 0, 0);
+      result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] };
+    } else if (name === "set_mode") {
       const idx = typeof a.mode === "number" ? a.mode : MODES.indexOf(String(a.mode || "").toLowerCase());
       wasm.mcp_exec(7, idx < 0 ? 0 : idx, 0);
-      transition.trigger(reducedMotion);
+      currentMode = wasm.get_mode();
+      configureDialForMode(currentMode);
       result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] };
+    } else if (name === "set_param") {
+      const pid = resolveParamId(a.id);
+      const code = wasm.mcp_exec(3, pid < 0 ? 999 : pid, Number(a.value));
+      syncEngineChain();
+      result = { content: [{ type: "text", text: JSON.stringify({ code, snapshot: snapshot() }) }] };
+    } else if (name === "lufs_action") {
+      wasm.mcp_exec(12, Number(a.act || 1), Number(a.arg || 0));
+      syncEngineChain();
+      result = { content: [{ type: "text", text: JSON.stringify(readLufs()) }] };
+    } else if (name === "denoise_action") {
+      wasm.mcp_exec(13, Number(a.act || 1), Number(a.arg || 0));
+      result = { content: [{ type: "text", text: JSON.stringify(readDenoise()) }] };
+    } else if (name === "reverb_action") {
+      wasm.mcp_exec(14, Number(a.act || 1), Number(a.arg || 0));
+      if (Number(a.act) === 2) pingAge = 0;
+      result = { content: [{ type: "text", text: JSON.stringify(readReverb()) }] };
+    } else if (name === "codec_action") {
+      wasm.mcp_exec(15, Number(a.act || 1), Number(a.arg || 0));
+      result = { content: [{ type: "text", text: JSON.stringify(readCodec()) }] };
+    } else if (name === "step") {
+      wasm.mcp_exec(4, 0, Number(a.dt || 0.02));
+      result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] };
+    } else if (name === "reset") {
+      wasm.mcp_exec(5, 0, 0);
+      syncEngineChain();
+      result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] };
+    } else {
+      wasm.mcp_exec(99, 0, 0);
+      return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } };
     }
-    else if (name === "set_param") { const pid = resolveParamId(a.id); const code = wasm.mcp_exec(3, pid < 0 ? 999 : pid, Number(a.value)); result = { content: [{ type: "text", text: JSON.stringify({ code, snapshot: snapshot() }) }] }; }
-    else if (name === "lufs_action") { wasm.mcp_exec(12, Number(a.act || 1), Number(a.arg || 0)); result = { content: [{ type: "text", text: JSON.stringify(readLufs()) }] }; }
-    else if (name === "denoise_action") { wasm.mcp_exec(13, Number(a.act || 1), Number(a.arg || 0)); result = { content: [{ type: "text", text: JSON.stringify(readDenoise()) }] }; }
-    else if (name === "reverb_action") { wasm.mcp_exec(14, Number(a.act || 1), Number(a.arg || 0)); result = { content: [{ type: "text", text: JSON.stringify(readReverb()) }] }; }
-    else if (name === "codec_action") { wasm.mcp_exec(15, Number(a.act || 1), Number(a.arg || 0)); result = { content: [{ type: "text", text: JSON.stringify(readCodec()) }] }; }
-    else if (name === "step") { wasm.mcp_exec(4, 0, Number(a.dt || 0.02)); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
-    else if (name === "reset") { wasm.mcp_exec(5, 0, 0); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
-    else { wasm.mcp_exec(99, 0, 0); return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } }; }
   } else {
     return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown method: ${method}` } };
   }
-  syncDom();
+  syncUi();
   render(0.016);
   return { jsonrpc: "2.0", id, result };
 }
@@ -517,1734 +953,713 @@ function attachWasm(buf) {
   return snapshot();
 }
 
-// ---- HUD & Kinetic Counter Synchronization ----
-function syncDom(instantCounters = false) {
+// ---- Canvas 60 FPS Renderer ----
+function sizeCanvas(canvas) {
+  if (!canvas) return null;
+  const w = Math.max(1, Math.round(canvas.clientWidth));
+  const h = Math.max(1, Math.round(canvas.clientHeight));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const bw = Math.round(w * dpr);
+  const bh = Math.round(h * dpr);
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
+function effectiveWipe() {
+  if (!wipeEnabled) return engine.bypass ? 0.9 : 0.1;
+  return wipeCurrent;
+}
+
+function render(dt = 0.016) {
   if (!wasm || typeof document === "undefined") return;
-  const g = gU32();
+  const scopeCanvas = $("scope");
+  const scoped = sizeCanvas(scopeCanvas);
+  if (!scoped) return;
+
+  const tAudio = engine.now();
+  const tWasm = gF32()[G.TIME];
+  const live = engine.sampleLiveFrame(tAudio);
+  const targetWipe = wipeEnabled ? wipeTarget : (engine.bypass ? 0.9 : 0.1);
+  wipeCurrent = wipeDamper(targetWipe, dt, pointer.dragging === "wipe");
+
   const mode = wasm.get_mode();
   currentMode = mode;
-  const running = g[G.RUN] !== 0;
-
-  const runBtn = $("btn-run");
-  if (runBtn) {
-    runBtn.textContent = running ? "Pause" : "Play";
-    runBtn.classList.toggle("is-on", running);
-  }
-  const soundBtn = $("btn-sound");
-  if (soundBtn) soundBtn.classList.toggle("is-on", audio.enabled);
-
-  for (let i = 0; i < 4; i++) {
-    const btn = $(`mode-${i}`);
-    if (!btn) continue;
-    const active = i === mode;
-    btn.classList.toggle("is-active", active);
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-current", active ? "true" : "false");
-    btn.setAttribute("aria-selected", active ? "true" : "false");
-    btn.tabIndex = active ? 0 : -1;
-  }
-
-  const instant = instantCounters || lastCounterMode !== mode || reducedMotion;
-  lastCounterMode = mode;
 
   if (mode === 0) {
-    const l = readLufs();
-    setText("m0-k", "INTEGRATED");
-    setText("m1-k", "TRUE PEAK");
-    setText("m2-k", "LRA");
-    setText("m3-k", "APPLIED");
-    counters[0].format = (v) => `${v.toFixed(2)} LUFS`;
-    counters[1].format = (v) => `${v.toFixed(2)} dBTP`;
-    counters[2].format = (v) => `${v.toFixed(2)} LU`;
-    counters[3].format = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} dB`;
-    counters[0].set(l.integratedLufs, instant);
-    counters[1].set(l.truePeakDbtp, instant);
-    counters[2].set(l.lraLu, instant);
-    counters[3].set(l.appliedGainDb, instant);
-    $("m1-v")?.classList.toggle("ok", l.ceilingOk);
+    const lufs = readLufs();
+    lastHit = drawLoudnessStage(scoped.ctx, scoped.w, scoped.h, {
+      lufs,
+      live,
+      wipeX: effectiveWipe(),
+      time: tAudio,
+      pointer,
+    });
+    const balCanvas = $("ballistics");
+    if (balCanvas && !$("inspector")?.hidden) {
+      const bal = sizeCanvas(balCanvas);
+      if (bal) {
+        drawBallisticsRack(bal.ctx, bal.w, bal.h, {
+          momentary: engine.micActive ? live.lufsM : (lufs.momentaryLufs * 0.72 + live.lufsM * 0.28),
+          shortTerm: lufs.shortTermLufs,
+          integrated: lufs.integratedLufs,
+          samplePeak: lufs.samplePeakDbfs,
+          truePeak: engine.micActive ? live.truePeakDb : lufs.truePeakDbtp,
+          targetLufs: lufs.targetLufs,
+          ceilingDbtp: lufs.ceilingDbtp,
+          lra: lufs.lraLu,
+        });
+      }
+    }
   } else if (mode === 1) {
-    const d = readDenoise();
-    setText("m0-k", "SNR GAIN");
-    setText("m1-k", "SIB MAX GR");
-    setText("m2-k", "CLICKS");
-    setText("m3-k", "NOISE FLR");
-    counters[0].format = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} dB`;
-    counters[1].format = (v) => `-${Math.abs(v).toFixed(2)} dB`;
-    counters[2].format = (v) => `${Math.round(v)}/${d.clicksInjected}`;
-    counters[3].format = (v) => `${v.toFixed(1)} dB`;
-    counters[0].set(d.snrGainDb, instant);
-    counters[1].set(d.deesserMaxGrDb, instant);
-    counters[2].set(d.clicksRepaired, instant);
-    counters[3].set(d.noiseFloorDb, instant);
+    const denoise = readDenoise();
+    lastHit = drawDenoiseStage(scoped.ctx, scoped.w, scoped.h, {
+      denoise,
+      live,
+      wipeX: effectiveWipe(),
+      time: tAudio,
+      pointer,
+    });
   } else if (mode === 2) {
-    const r = readReverb();
-    setText("m0-k", "MEAS RT60");
-    setText("m1-k", "T30 / EDT");
-    setText("m2-k", "CORR");
-    setText("m3-k", "DAMP POLE");
-    counters[0].format = (v) => `${v.toFixed(2)} s`;
-    counters[1].format = (v) => `${v.toFixed(2)} s`;
-    counters[2].format = (v) => v.toFixed(3);
-    counters[3].format = (v) => v.toFixed(3);
-    counters[0].set(r.measuredRt60S, instant);
-    counters[1].set(r.t30S, instant);
-    counters[2].set(r.interChannelCorr, instant);
-    counters[3].set(r.dampPole, instant);
+    const reverb = readReverb();
+    lastHit = drawSpaceStage(scoped.ctx, scoped.w, scoped.h, {
+      reverb,
+      time: tWasm,
+      pingPos,
+      listenerPos,
+      pingAge,
+      pointer,
+    });
   } else {
-    const c = readCodec();
-    setText("m0-k", "BFLC RATIO");
-    setText("m1-k", "SAVINGS");
-    setText("m2-k", "ADPCM SNR");
-    setText("m3-k", c.crc16Ok ? "MAX ERR" : "CRC FAULT");
-    counters[0].format = (v) => `${v.toFixed(1)}%`;
-    counters[1].format = (v) => `${v.toFixed(1)}%`;
-    counters[2].format = (v) => `${v.toFixed(2)} dB`;
-    counters[3].format = (v) => (c.crc16Ok ? `${Math.round(v)} LSB` : `BYTE ${c.tamperPos}`);
-    counters[0].set(c.losslessRatio * 100, instant);
-    counters[1].set(c.losslessSavingsPct, instant);
-    counters[2].set(c.adpcmSnrDb, instant);
-    counters[3].set(c.crc16Ok ? c.maxAbsErr : c.tamperPos, instant);
-  }
-
-  setText("m4-v", `${importCount} IMP · ${(wasmBytes / 1024).toFixed(0)}KB`);
-}
-
-// ---- Dynamic Responsive Console Layout ----
-function computeLayout() {
-  const topEl = $("hud-top");
-  const botEl = $("hud-bottom");
-  const topRect = topEl ? topEl.getBoundingClientRect() : { bottom: 60 };
-  const botRect = botEl ? botEl.getBoundingClientRect() : { top: H - 52 };
-  const padX = W < 540 ? 10 : 22;
-  const topY = Math.max(58, Math.ceil(topRect.bottom) + (W < 540 ? 8 : 12));
-  const botY = Math.min(H - 46, Math.floor(botRect.top) - (W < 540 ? 8 : 12));
-  const availH = Math.max(260, botY - topY);
-  const gap = W < 540 ? 8 : 12;
-  const deckH = clamp(Math.round(availH * (W < 540 ? 0.25 : 0.21)), W < 540 ? 96 : 118, 144);
-  const scopeH = Math.max(160, availH - deckH - gap);
-  layout = {
-    scope: { x: padX, y: topY, w: W - padX * 2, h: scopeH },
-    deck: { x: padX, y: topY + scopeH + gap, w: W - padX * 2, h: deckH },
-  };
-}
-
-function resize() {
-  if (!stage || typeof window === "undefined") return;
-  dpr = Math.min(2, window.devicePixelRatio || 1);
-  W = Math.max(320, window.innerWidth);
-  H = Math.max(400, window.innerHeight);
-  stage.width = Math.round(W * dpr);
-  stage.height = Math.round(H * dpr);
-  computeLayout();
-  render(0.016);
-}
-
-// ---- Tactile Hardware Drawing Primitives ----
-function drawHardwarePill(sw) {
-  const { x, y, w, h, label, active, color, hovered } = sw;
-  ctx.save();
-  roundRect(x, y, w, h, 7);
-  if (active) {
-    const g = ctx.createLinearGradient(x, y, x, y + h);
-    g.addColorStop(0, hexAlpha(color, 0.28));
-    g.addColorStop(1, hexAlpha(color, 0.12));
-    ctx.fillStyle = g;
-  } else {
-    ctx.fillStyle = hovered ? "rgba(255,255,255,0.075)" : "rgba(255,255,255,0.03)";
-  }
-  ctx.fill();
-  ctx.strokeStyle = active ? hexAlpha(color, 0.72) : hovered ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.10)";
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  // Tactile LED indicator dot
-  const ledX = x + 10;
-  const ledY = y + h * 0.5;
-  ctx.beginPath();
-  ctx.arc(ledX, ledY, 2.6, 0, Math.PI * 2);
-  if (active) {
-    ctx.fillStyle = color;
-    ctx.shadowColor = color;
-    ctx.shadowBlur = 0;
-    ctx.fill();
-    ctx.shadowBlur = 0;
-  } else {
-    ctx.fillStyle = "rgba(255,255,255,0.18)";
-    ctx.fill();
-  }
-
-  ctx.font = W < 540 ? '600 8.5px ui-monospace, "SF Mono", Menlo, monospace' : '600 9.5px ui-monospace, "SF Mono", Menlo, monospace';
-  ctx.fillStyle = active ? "#ffffff" : hovered ? PAL.ink : PAL.muted;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
-  ctx.fillText(label, x + 18, ledY + 0.5);
-  ctx.restore();
-}
-
-function drawScopeHeader(sc, badgeText, shortTitle, badgeColor, subText, rightBadge, rightColor) {
-  ctx.save();
-  const title = W < 680 ? (shortTitle || badgeText) : badgeText;
-  // Top-left luminous mode indicator bar
-  ctx.fillStyle = badgeColor;
-  ctx.shadowColor = badgeColor;
-  ctx.shadowBlur = 0;
-  ctx.fillRect(sc.x + 14, sc.y + 13, 3, 13);
-  ctx.shadowBlur = 0;
-
-  ctx.font = W < 540 ? '600 10.5px ui-monospace, "SF Mono", Menlo, monospace' : MONO_MD;
-  ctx.fillStyle = PAL.ink;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
-  ctx.fillText(title, sc.x + 24, sc.y + 20);
-
-  if (W >= 820 && subText) {
-    const bw = ctx.measureText(title).width;
-    ctx.font = MONO_XS;
-    ctx.fillStyle = PAL.muted;
-    ctx.fillText(subText, sc.x + 36 + bw, sc.y + 20);
-  }
-
-  if (rightBadge) {
-    ctx.font = W < 540 ? '600 8.5px ui-monospace, "SF Mono", Menlo, monospace' : '600 10px ui-monospace, "SF Mono", Menlo, monospace';
-    const tw = ctx.measureText(rightBadge).width + (W < 540 ? 12 : 18);
-    const rx = sc.x + sc.w - tw - 12;
-    const ry = sc.y + 10;
-    roundRect(rx, ry, tw, 20, 99);
-    ctx.fillStyle = hexAlpha(rightColor, 0.16);
-    ctx.fill();
-    ctx.strokeStyle = hexAlpha(rightColor, 0.58);
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = rightColor;
-    ctx.textAlign = "center";
-    ctx.fillText(rightBadge, rx + tw * 0.5, ry + 10.5);
-  }
-  ctx.restore();
-}
-
-function drawCornerReticles(sc, accent) {
-  ctx.save();
-  ctx.strokeStyle = hexAlpha(accent, 0.34);
-  ctx.lineWidth = 1;
-  const len = 10;
-  const pts = [
-    [sc.x + 8, sc.y + 8, 1, 1],
-    [sc.x + sc.w - 8, sc.y + 8, -1, 1],
-    [sc.x + 8, sc.y + sc.h - 8, 1, -1],
-    [sc.x + sc.w - 8, sc.y + sc.h - 8, -1, -1],
-  ];
-  for (const [px, py, dx, dy] of pts) {
-    ctx.beginPath();
-    ctx.moveTo(px, py + dy * len);
-    ctx.lineTo(px, py);
-    ctx.lineTo(px + dx * len, py);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function drawDeckChassis(dk, modeIdx, tag, accent) {
-  drawGlassWell(ctx, dk.x, dk.y, dk.w, dk.h, 14, PAL, hexAlpha(accent, 0.38));
-  ctx.save();
-  // Subtle anodized brushed sheen line across the hardware strip
-  const sheenGrad = ctx.createLinearGradient(dk.x, dk.y, dk.x + dk.w, dk.y + dk.h);
-  sheenGrad.addColorStop(0, "rgba(255,255,255,0.035)");
-  sheenGrad.addColorStop(clamp(lightPos.x, 0.1, 0.9), "rgba(255,255,255,0.06)");
-  sheenGrad.addColorStop(1, "rgba(0,0,0,0.18)");
-  roundRect(dk.x + 1, dk.y + 1, dk.w - 2, dk.h - 2, 13);
-  ctx.fillStyle = sheenGrad;
-  ctx.fill();
-
-  // Machined hex screws in corners
-  for (const [sx, sy] of [[dk.x + 11, dk.y + 11], [dk.x + dk.w - 11, dk.y + 11], [dk.x + 11, dk.y + dk.h - 11], [dk.x + dk.w - 11, dk.y + dk.h - 11]]) {
-    ctx.beginPath();
-    ctx.arc(sx, sy, 2.2, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(255,255,255,0.12)";
-    ctx.fill();
-  }
-
-  // Left vertical engraving label (desktop)
-  if (W >= 820) {
-    ctx.fillStyle = accent;
-    ctx.fillRect(dk.x + 22, dk.y + 22, 3, dk.h - 44);
-    ctx.font = '600 9.5px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.fillStyle = PAL.muted;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillText(`CH 0${modeIdx + 1}`, dk.x + 33, dk.y + 24);
-    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, sans-serif';
-    ctx.fillStyle = PAL.ink;
-    ctx.fillText(tag, dk.x + 33, dk.y + 40);
-    ctx.font = '500 9px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.fillStyle = "rgba(140,151,171,0.72)";
-    ctx.fillText("48 kHz · 0 IMP", dk.x + 33, dk.y + 62);
-    ctx.fillText("SHIFT = 0.15x", dk.x + 33, dk.y + 78);
-
-    // Hairline divider
-    ctx.strokeStyle = PAL.hairline;
-    ctx.beginPath();
-    ctx.moveTo(dk.x + 148, dk.y + 16);
-    ctx.lineTo(dk.x + 148, dk.y + dk.h - 16);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function layoutAndDrawDeck(dk, modeIdx, tag, accent, knobSpecs, switchSpecs, dt) {
-  drawDeckChassis(dk, modeIdx, tag, accent);
-  hitKnobs = [];
-  hitSwitches = [];
-
-  const compact = W < 640;
-  const leftStart = W >= 820 ? dk.x + 166 : dk.x + 18;
-  const rightEnd = dk.x + dk.w - 18;
-  const usableW = Math.max(200, rightEnd - leftStart);
-
-  // Reserve right area for switches when wide; stack cleanly when narrow
-  const hasSwitches = switchSpecs.length > 0;
-  const swCols = Math.min(2, switchSpecs.length);
-  const swRows = Math.ceil(switchSpecs.length / Math.max(1, swCols));
-  const swZoneW = hasSwitches ? (compact ? Math.min(usableW * 0.44, 165) : Math.min(usableW * 0.36, 300)) : 0;
-  const knobZoneW = usableW - swZoneW - (hasSwitches ? 14 : 0);
-
-  const nKnobs = knobSpecs.length;
-  const radius = compact ? clamp(Math.floor(dk.h * 0.17), 14, 18) : clamp(Math.floor(dk.h * 0.21), 20, 26);
-  const knobY = dk.y + dk.h * 0.41;
-
-  for (let i = 0; i < nKnobs; i++) {
-    const k = knobSpecs[i];
-    const kx = leftStart + ((i + 0.5) / Math.max(1, nKnobs)) * knobZoneW;
-    const normTarget = clamp((k.value - k.min) / Math.max(1e-6, k.max - k.min), 0, 1);
-    const sp = getKnobSpring(`${modeIdx}:${k.id}`, normTarget);
-    sp.retarget(normTarget, reducedMotion);
-    const norm = sp.step(dt);
-
-    const isDragging = ptr.dragKnob && ptr.dragKnob.id === k.id;
-    const isHovered = ptr.hoverKnob && ptr.hoverKnob.id === k.id;
-
-    // Subtle tick bezel around knob
-    ctx.save();
-    const startA = Math.PI * 0.75;
-    const sweep = Math.PI * 1.5;
-    const ticks = k.discrete ? (k.max - k.min + 1) : 11;
-    for (let t = 0; t < ticks; t++) {
-      const u = ticks > 1 ? t / (ticks - 1) : 0.5;
-      const a = startA + u * sweep;
-      const r1 = radius + 8;
-      const r2 = radius + (k.discrete ? 12 : 10.5);
-      ctx.strokeStyle = Math.abs(u - norm) < 0.06 ? k.color : "rgba(255,255,255,0.14)";
-      ctx.lineWidth = k.discrete ? 1.5 : 1;
-      ctx.beginPath();
-      ctx.moveTo(kx + Math.cos(a) * r1, knobY + Math.sin(a) * r1);
-      ctx.lineTo(kx + Math.cos(a) * r2, knobY + Math.sin(a) * r2);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    drawRotaryKnob(ctx, {
-      x: kx,
-      y: knobY,
-      radius,
-      value: norm,
-      label: compact ? k.shortLabel || k.label : k.label,
-      readout: k.format(k.value),
-      bipolar: Boolean(k.bipolar),
-      active: isDragging || isHovered,
-      color: k.color || accent,
-      pal: PAL,
-    });
-
-    hitKnobs.push({
-      ...k,
-      x: kx,
-      y: knobY,
-      r: radius + 12,
-    });
-  }
-
-  if (hasSwitches) {
-    const sx0 = leftStart + knobZoneW + 14;
-    // Subtle vertical divider
-    ctx.save();
-    ctx.strokeStyle = PAL.hairline;
-    ctx.beginPath();
-    ctx.moveTo(sx0 - 7, dk.y + 16);
-    ctx.lineTo(sx0 - 7, dk.y + dk.h - 16);
-    ctx.stroke();
-    ctx.restore();
-
-    const gapX = 6;
-    const gapY = 6;
-    const cellW = (swZoneW - gapX * (swCols - 1)) / swCols;
-    const cellH = Math.min(compact ? 24 : 30, (dk.h - 28 - gapY * (swRows - 1)) / Math.max(1, swRows));
-    const totalH = swRows * cellH + (swRows - 1) * gapY;
-    const sy0 = dk.y + (dk.h - totalH) * 0.5;
-
-    switchSpecs.forEach((sw, idx) => {
-      const col = idx % swCols;
-      const row = Math.floor(idx / swCols);
-      const bx = sx0 + col * (cellW + gapX);
-      const by = sy0 + row * (cellH + gapY);
-      const hovered = ptr.hoverSwitch && ptr.hoverSwitch.id === sw.id;
-      const item = { ...sw, x: bx, y: by, w: cellW, h: cellH, hovered };
-      drawHardwarePill(item);
-      hitSwitches.push(item);
+    const codec = readCodec();
+    lastHit = drawDeliveryStage(scoped.ctx, scoped.w, scoped.h, {
+      codec,
+      time: tWasm,
+      zoom: codecZoom,
+      selectedChunk,
+      pointer,
     });
   }
 }
 
-// =========================================================================
-// STAGE 0: ITU-R BS.1770-4 LUFS & 4x POLYPHASE TRUE-PEAK MASTERING SCOPE
-// =========================================================================
-function renderStage0Scope(sc, dt) {
-  const l = readLufs();
-  const statusCol = l.compliant ? PAL.emerald : l.ceilingOk ? PAL.gold : PAL.fault;
-  const statusTxt = l.compliant ? "BS.1770 COMPLIANT" : l.normalized ? "CEILING CLAMPED" : l.ceilingOk ? "RAW BYPASS" : "OVER CEILING";
-
-  drawScopeHeader(
-    sc,
-    "BS.1770-4 LOUDNESS & 4× TRUE-PEAK SCOPE",
-    "BS.1770 LUFS",
-    PAL.cyan,
-    `FEED: ${l.sourceLabel.toUpperCase()} · TARGET ${l.targetLufs} LUFS · CEIL ${l.ceilingDbtp} dBTP`,
-    statusTxt,
-    statusCol
-  );
-
-  const compact = W < 640;
-  const innerY = sc.y + 44;
-  const innerH = sc.h - 70;
-  const meterW = compact ? Math.round(sc.w * 0.30) : clamp(Math.round(sc.w * 0.23), 210, 290);
-  const traceX = sc.x + 42;
-  const traceW = sc.w - meterW - 64;
-
-  // Precision dB graticule for the main panoramic LUFS trace
-  drawPrecisionGraticule(ctx, traceX, innerY, traceW, innerH, 8, 6);
-
-  const dbToY = (db) => innerY + (1 - clamp((db + 48) / 48, 0, 1)) * innerH;
-
-  // Calibrated dB axis labels & horizontal reference rails
-  ctx.save();
-  ctx.font = MONO_XS;
-  ctx.textAlign = "right";
-  ctx.textBaseline = "middle";
-  for (const db of [0, -6, -14, -23, -32, -40, -48]) {
-    const py = dbToY(db);
-    ctx.fillStyle = db === l.targetLufs ? PAL.accent : "rgba(140,151,171,0.68)";
-    ctx.fillText(`${db}`, traceX - 7, py);
-  }
-
-  // Luminous target loudness tolerance corridor (±1.5 LU)
-  const targetY = dbToY(l.targetLufs);
-  const bandH = (3 / 48) * innerH;
-  const bandGrad = ctx.createLinearGradient(0, targetY - bandH * 0.5, 0, targetY + bandH * 0.5);
-  bandGrad.addColorStop(0, "rgba(255, 113, 61,0.03)");
-  bandGrad.addColorStop(0.5, "rgba(255, 113, 61,0.18)");
-  bandGrad.addColorStop(1, "rgba(255, 113, 61,0.03)");
-  ctx.fillStyle = bandGrad;
-  ctx.fillRect(traceX, targetY - bandH * 0.5, traceW, bandH);
-
-  ctx.strokeStyle = hexAlpha(PAL.accent, 0.78);
-  ctx.setLineDash([6, 4]);
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(traceX, targetY);
-  ctx.lineTo(traceX + traceW, targetY);
-  ctx.stroke();
-
-  // True-peak ceiling rail
-  const ceilY = dbToY(l.ceilingDbtp);
-  ctx.strokeStyle = hexAlpha(l.ceilingOk ? PAL.gold : PAL.fault, 0.75);
-  ctx.setLineDash([3, 3]);
-  ctx.beginPath();
-  ctx.moveTo(traceX, ceilY);
-  ctx.lineTo(traceX + traceW, ceilY);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  // Inline labels for target & ceiling
-  ctx.textAlign = "left";
-  ctx.fillStyle = PAL.accent;
-  ctx.fillText(`TARGET ${l.targetLufs.toFixed(1)} LUFS`, traceX + 8, targetY - 9);
-  ctx.fillStyle = l.ceilingOk ? PAL.gold : PAL.fault;
-  ctx.fillText(`CEILING ${l.ceilingDbtp.toFixed(1)} dBTP`, traceX + 8, ceilY + 10);
-  ctx.restore();
-
-  // Secondary layer: live output waveform envelope centered in upper-middle band
-  const waveCenterY = innerY + innerH * 0.52;
-  const waveAmp = innerH * 0.24;
-  const wavePts = l.wave.map((s, i) => [
-    traceX + (i / (l.wave.length - 1)) * traceW,
-    waveCenterY - clamp(s, -1.05, 1.05) * waveAmp,
-  ]);
-  drawPhosphorTrace(ctx, wavePts, {
-    color: l.normalized ? "#9bd8b2" : "#f6cb73",
-    coreColor: "#f3f2eb",
-    width: 1.1,
-    bloom: 6,
-  });
-
-  // Hero trace: Momentary LUFS phosphor trajectory with beam-velocity brightness modulation
-  const histPts = l.history.map((v, i) => [
-    traceX + (i / (l.history.length - 1)) * traceW,
-    dbToY(v),
-  ]);
-  drawPhosphorTrace(ctx, histPts, {
-    color: PAL.cyan,
-    coreColor: "#ffffff",
-    width: 2.3,
-    bloom: 16,
-    fillBottomY: innerY + innerH,
-  });
-
-  // Glowing phosphor head dot at newest momentary sample
-  const head = histPts[histPts.length - 1];
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(head[0], head[1], 4.2, 0, Math.PI * 2);
-  ctx.fillStyle = "#ffffff";
-  ctx.shadowColor = PAL.cyan;
-  ctx.shadowBlur = 0;
-  ctx.fill();
-  ctx.restore();
-
-  // Bottom comparison legend inside scope
-  ctx.save();
-  ctx.font = MONO_XS;
-  ctx.fillStyle = PAL.muted;
-  ctx.textAlign = "left";
-  const compStr = compact
-    ? `RAW ${l.rawIntegratedLufs} → OUT ${l.integratedLufs} LUFS`
-    : `BEFORE: I=${l.rawIntegratedLufs} LUFS · TP=${l.rawTruePeakDbtp} dBTP   |   AFTER: I=${l.integratedLufs} LUFS · TP=${l.truePeakDbtp} dBTP · PLR ${l.plrLu} LU`;
-  ctx.fillText(compStr, traceX, sc.y + sc.h - 10);
-  ctx.restore();
-
-  // Magnetic snap candidates along momentary LUFS peaks & head
-  let peakIdx = 0;
-  let minIdx = 0;
-  for (let i = 1; i < l.history.length; i++) {
-    if (l.history[i] > l.history[peakIdx]) peakIdx = i;
-    if (l.history[i] < l.history[minIdx]) minIdx = i;
-  }
-  snapCandidates = [
-    { x: histPts[peakIdx][0], y: histPts[peakIdx][1], label: `PEAK ${l.history[peakIdx].toFixed(1)} LUFS` },
-    { x: histPts[minIdx][0], y: histPts[minIdx][1], label: `VALLEY ${l.history[minIdx].toFixed(1)} LUFS` },
-    { x: head[0], y: head[1], label: `LIVE M ${l.momentaryLufs.toFixed(1)} LUFS` },
-  ];
-  scopeReadoutFn = (px, py) => {
-    if (px < traceX || px > traceX + traceW || py < innerY || py > innerY + innerH) return "";
-    const db = -48 + (1 - (py - innerY) / innerH) * 48;
-    const tSec = ((px - traceX) / traceW - 1) * 12;
-    return `${db.toFixed(1)} LUFS · ${tSec.toFixed(1)}s`;
-  };
-
-  // Integrated Right-Side LED-Segmented Mastering Meter Bridge (inside same well)
-  const mx = traceX + traceW + 18;
-  const barTrackH = innerH - (compact ? 22 : 34);
-  ctx.save();
-  ctx.strokeStyle = PAL.hairline;
-  ctx.beginPath();
-  ctx.moveTo(mx - 9, innerY);
-  ctx.lineTo(mx - 9, innerY + innerH);
-  ctx.stroke();
-
-  const bars = [
-    { label: "M", val: l.momentaryLufs, col: PAL.cyan },
-    { label: "S", val: l.shortTermLufs, col: PAL.emerald },
-    { label: "I", val: l.integratedLufs, col: PAL.accent },
-    { label: "SP", val: l.samplePeakDbfs, col: PAL.gold },
-    { label: "TP", val: l.truePeakDbtp, col: PAL.emerald },
-  ];
-  const colW = meterW / bars.length;
-  const segs = 26;
-  const segGap = 2;
-  const segH = (barTrackH - (segs - 1) * segGap) / segs;
-
-  bars.forEach((b, i) => {
-    lufsMeterSprings[i].retarget(b.val, reducedMotion);
-    const curVal = lufsMeterSprings[i].step(dt);
-    const norm = clamp((curVal + 48) / 48, 0, 1);
-    const litCount = Math.round(norm * segs);
-    const bx = mx + i * colW + 4;
-    const bw = Math.max(8, colW - 10);
-
-    // Recessed meter slot
-    roundRect(bx, innerY, bw, barTrackH, 4);
-    ctx.fillStyle = "rgba(255,255,255,0.025)";
-    ctx.fill();
-
-    for (let s = 0; s < segs; s++) {
-      const sy = innerY + barTrackH - (s + 1) * segH - s * segGap;
-      const isLit = s < litCount;
-      const segDb = -48 + ((s + 1) / segs) * 48;
-      let segCol = b.col;
-      if (i >= 3) {
-        if (segDb > l.ceilingDbtp) segCol = PAL.fault;
-        else if (segDb > -8) segCol = PAL.gold;
-        else segCol = i === 4 ? PAL.emerald : PAL.cyan;
-      } else if (segDb > l.ceilingDbtp) {
-        segCol = PAL.fault;
-      }
-
-      ctx.fillStyle = isLit ? segCol : "rgba(255,255,255,0.045)";
-      if (isLit && s === litCount - 1) {
-        ctx.shadowColor = segCol;
-        ctx.shadowBlur = 0;
-      } else {
-        ctx.shadowBlur = 0;
-      }
-      ctx.fillRect(bx + 2, sy, bw - 4, Math.max(1.5, segH));
-    }
-    ctx.shadowBlur = 0;
-
-    // Target tick across M/S/I columns
-    if (i < 3) {
-      const ty = innerY + (1 - clamp((l.targetLufs + 48) / 48, 0, 1)) * barTrackH;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(bx - 1, ty - 0.8, bw + 2, 1.6);
-    }
-
-    ctx.font = '600 9.5px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.textAlign = "center";
-    ctx.fillStyle = i === 4 && !l.ceilingOk ? PAL.fault : b.col;
-    ctx.fillText(b.label, bx + bw * 0.5, innerY + barTrackH + 13);
-
-    if (!compact) {
-      ctx.font = '500 8.5px ui-monospace, "SF Mono", Menlo, monospace';
-      ctx.fillStyle = i === 4 && !l.ceilingOk ? PAL.fault : PAL.ink;
-      ctx.fillText(curVal.toFixed(1), bx + bw * 0.5, innerY + barTrackH + 26);
-    }
-  });
-  ctx.restore();
-  return l;
-}
-
-function renderStage0Deck(dk, l, dt) {
-  const knobSpecs = [
-    {
-      id: "lufs_trim_db", label: "INPUT TRIM", shortLabel: "TRIM",
-      min: -12, max: 12, step: 0.5, def: 0, value: l.trimDb, bipolar: true, color: PAL.accent,
-      format: (v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)} dB`,
-      apply: (v) => wasm.set_param(PARAM_IDS.lufs_trim_db, v),
-    },
-    {
-      id: "lufs_target", label: "TARGET LUFS", shortLabel: "TARGET",
-      min: 0, max: 2, step: 1, def: 0, value: l.targetId, discrete: true, color: PAL.cyan,
-      format: (v) => LUFS_TARGET_SHORT[Math.round(v)] || LUFS_TARGET_SHORT[0],
-      apply: (v) => wasm.lufs_action(3, Math.round(v)),
-    },
-    {
-      id: "lufs_source", label: "PROGRAM FEED", shortLabel: "FEED",
-      min: 0, max: 3, step: 1, def: 1, value: l.sourceId, discrete: true, color: PAL.gold,
-      format: (v) => LUFS_SOURCE_SHORT[Math.round(v)] || LUFS_SOURCE_SHORT[0],
-      apply: (v) => wasm.lufs_action(5, Math.round(v)),
-    },
-  ];
-  const switchSpecs = [
-    { id: "l-norm", label: l.normalized ? "NORM: ON" : "NORM: BYP", active: l.normalized, color: PAL.emerald, onClick: () => wasm.lufs_action(l.normalized ? 2 : 1, 0) },
-    { id: "l-soft", label: l.softPeakTrim ? "CEIL: SOFT" : "CEIL: CLMP", active: l.softPeakTrim, color: PAL.gold, onClick: () => wasm.lufs_action(4, 0) },
-    { id: "l-t0", label: "R128 -23", active: l.targetId === 0, color: PAL.cyan, onClick: () => wasm.lufs_action(3, 0) },
-    { id: "l-t1", label: "STRM -14", active: l.targetId === 1, color: PAL.accent, onClick: () => wasm.lufs_action(3, 1) },
-  ];
-  layoutAndDrawDeck(dk, 0, "BS.1770 LUFS", PAL.cyan, knobSpecs, switchSpecs, dt);
-}
-
-// =========================================================================
-// STAGE 1: STFT WIENER/MMSE DENOISER + 5–9 kHz DE-ESSER + DE-CLICKER
-// =========================================================================
-function renderStage1Scope(sc) {
-  const d = readDenoise();
-  const activeCount = (d.enableDenoise ? 1 : 0) + (d.enableDeesser ? 1 : 0) + (d.enableDeclick ? 1 : 0);
-  const badgeCol = activeCount > 0 ? PAL.emerald : PAL.gold;
-  const badgeTxt = activeCount === 3 ? "ALL 3 STAGES ENGAGED" : activeCount === 0 ? "BYPASS (RAW INPUT)" : `${activeCount}/3 STAGES ACTIVE`;
-
-  drawScopeHeader(
-    sc,
-    "STFT WIENER/MMSE RESTORATION & 5–9 kHz DE-ESSER",
-    "STFT DENOISE",
-    PAL.emerald,
-    `SCENARIO: ${DENOISE_PRESETS[d.preset] || "PODCAST"} · SNR ${d.snrBeforeDb} → ${d.snrAfterDb} dB · FLOOR ${d.noiseFloorDb} dB`,
-    badgeTxt,
-    badgeCol
-  );
-
-  const gx = sc.x + 42;
-  const gw = sc.w - 58;
-  const topY = sc.y + 42;
-  const totalH = sc.h - 68;
-  const waveH = Math.round(totalH * 0.54);
-  const specY = topY + waveH + 14;
-  const specH = totalH - waveH - 14;
-
-  // --- Upper Band: Dual Waveform Overlay + Top-Down FabFilter De-Esser GR Ribbon ---
-  drawPrecisionGraticule(ctx, gx, topY, gw, waveH, 10, 4);
-
-  // Sibilance burst zone shimmer [120..192]
-  const sibX0 = gx + (120 / 255) * gw;
-  const sibW = ((192 - 120) / 255) * gw;
-  ctx.save();
-  const sibGrad = ctx.createLinearGradient(0, topY, 0, topY + waveH);
-  sibGrad.addColorStop(0, "rgba(255,190,85,0.16)");
-  sibGrad.addColorStop(1, "rgba(255,190,85,0.02)");
-  ctx.fillStyle = sibGrad;
-  ctx.fillRect(sibX0, topY, sibW, waveH);
-  ctx.font = MONO_XS;
-  ctx.fillStyle = PAL.gold;
-  ctx.textAlign = "center";
-  ctx.fillText("5–9 kHz SIBILANCE ZONE", sibX0 + sibW * 0.5, topY + waveH - 10);
-  ctx.textAlign = "right";
-  ctx.fillStyle = "rgba(255,190,85,0.78)";
-  ctx.fillText("DE-ESSER GR (-dB)", gx + gw - 6, topY + 13);
-  ctx.restore();
-
-  // FabFilter Pro-DS style top-down De-Esser Gain Reduction curve hanging from topY
-  const grPts = d.deesserGr.map((gr, i) => [
-    gx + (i / (d.deesserGr.length - 1)) * gw,
-    topY + (clamp(gr, 0, 16) / 16) * (waveH * 0.42),
-  ]);
-  ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(gx, topY);
-  for (const [px, py] of grPts) ctx.lineTo(px, py);
-  ctx.lineTo(gx + gw, topY);
-  ctx.closePath();
-  ctx.fillStyle = "rgba(255,190,85,0.16)";
-  ctx.fill();
-  ctx.restore();
-  drawPhosphorTrace(ctx, grPts, { color: PAL.gold, coreColor: "#fff4d6", width: 1.5, bloom: 9 });
-
-  // Raw degraded waveform (subtle muted rose-slate)
-  const wcy = topY + waveH * 0.56;
-  const wAmp = waveH * 0.36;
-  const rawPts = d.raw.map((v, i) => [gx + (i / 255) * gw, wcy - clamp(v, -1.2, 1.2) * wAmp]);
-  drawPhosphorTrace(ctx, rawPts, { color: "#8c7286", coreColor: "#b8a4b2", width: 1.0, bloom: 3 });
-
-  // Restored voice waveform (luminous emerald phosphor)
-  const cleanPts = d.clean.map((v, i) => [gx + (i / 255) * gw, wcy - clamp(v, -1.2, 1.2) * wAmp]);
-  drawPhosphorTrace(ctx, cleanPts, { color: PAL.emerald, coreColor: "#ffffff", width: 2.0, bloom: 14 });
-
-  // Impulsive click reticles at indices [42, 108, 214]
-  snapCandidates = [];
-  const clickIdxs = [42, 108, 214];
-  ctx.save();
-  ctx.font = MONO_XS;
-  ctx.textAlign = "center";
-  clickIdxs.forEach((idx, ci) => {
-    const px = gx + (idx / 255) * gw;
-    const py = wcy - clamp(d.raw[idx], -1.2, 1.2) * wAmp;
-    const rep = d.enableDeclick && d.clicksRepaired > 0;
-    const col = rep ? PAL.emerald : PAL.fault;
-    ctx.strokeStyle = col;
-    ctx.shadowColor = col;
-    ctx.shadowBlur = 0;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.arc(px, py, 6.5, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = col;
-    ctx.fillText(rep ? `FIXED #${ci + 1}` : `CLICK #${ci + 1}`, px, py < wcy ? Math.max(topY + 24, py - 11) : Math.min(topY + waveH - 6, py + 15));
-    snapCandidates.push({
-      x: px, y: py,
-      label: rep ? `CLICK #${ci + 1} REPAIRED (Δ${d.maxClickReduction.toFixed(2)})` : `IMPULSE CLICK #${ci + 1} (BYPASSED)`,
-    });
-  });
-  ctx.restore();
-
-  // --- Lower Band: Continuous 32-Bin Wiener/MMSE Spectral Transfer Curve (0..12 kHz) ---
-  ctx.save();
-  ctx.strokeStyle = PAL.rim;
-  ctx.beginPath();
-  ctx.moveTo(gx, specY - 7);
-  ctx.lineTo(gx + gw, specY - 7);
-  ctx.stroke();
-  ctx.restore();
-
-  drawPrecisionGraticule(ctx, gx, specY, gw, specH, 12, 3);
-
-  // 5–9 kHz De-Esser split-band highlight ribbon (bins 13..24 of 32)
-  const deX0 = gx + (13 / 31) * gw;
-  const deW = ((24 - 13) / 31) * gw;
-  ctx.save();
-  ctx.fillStyle = "rgba(255, 113, 61,0.10)";
-  ctx.fillRect(deX0, specY, deW, specH);
-  ctx.strokeStyle = hexAlpha(PAL.accent, 0.35);
-  ctx.setLineDash([3, 3]);
-  ctx.beginPath();
-  ctx.moveTo(deX0, specY); ctx.lineTo(deX0, specY + specH);
-  ctx.moveTo(deX0 + deW, specY); ctx.lineTo(deX0 + deW, specY + specH);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.restore();
-
-  // Input PSD background silhouette
-  const maxPsd = Math.max(0.05, ...d.inputPsd);
-  const psdPts = d.inputPsd.map((p, i) => [
-    gx + (i / 31) * gw,
-    specY + specH - clamp(p / maxPsd, 0, 1) * (specH - 12) - 4,
-  ]);
-  drawPhosphorTrace(ctx, psdPts, {
-    color: "#9da7aa",
-    coreColor: "#c5cbcb",
-    width: 1.1,
-    bloom: 5,
-    fillBottomY: specY + specH,
-  });
-
-  // Hero Wiener/MMSE Spectral Gain curve
-  const gainPts = d.wienerGain.map((gv, i) => [
-    gx + (i / 31) * gw,
-    specY + specH - clamp(gv, 0, 1) * (specH - 14) - 5,
-  ]);
-  drawPhosphorTrace(ctx, gainPts, {
-    color: PAL.cyan,
-    coreColor: "#ffffff",
-    width: 2.2,
-    bloom: 14,
-    fillBottomY: specY + specH,
-  });
-
-  // Highlight peak & deepest attenuation bin for magnetic snapping
-  let minBin = 0;
-  let maxBin = 0;
-  for (let i = 1; i < d.wienerGain.length; i++) {
-    if (d.wienerGain[i] < d.wienerGain[minBin]) minBin = i;
-    if (d.wienerGain[i] > d.wienerGain[maxBin]) maxBin = i;
-  }
-  const binToKhz = (b) => ((b / 31) * 12).toFixed(1);
-  snapCandidates.push(
-    { x: gainPts[maxBin][0], y: gainPts[maxBin][1], label: `PASSBAND ${binToKhz(maxBin)} kHz · G=${d.wienerGain[maxBin].toFixed(2)}` },
-    { x: gainPts[minBin][0], y: gainPts[minBin][1], label: `NOTCH ${binToKhz(minBin)} kHz · G=${d.wienerGain[minBin].toFixed(2)}` }
-  );
-
-  // Calibrated frequency & gain labels
-  ctx.save();
-  ctx.font = MONO_XS;
-  ctx.fillStyle = PAL.muted;
-  ctx.textAlign = "right";
-  ctx.fillText("1.0", gx - 7, specY + 8);
-  ctx.fillText("0.5", gx - 7, specY + specH * 0.5 + 3);
-  ctx.fillText("0.0", gx - 7, specY + specH - 2);
-  ctx.fillText("+1", gx - 7, topY + 12);
-  ctx.fillText("0", gx - 7, wcy + 3);
-  ctx.fillText("-1", gx - 7, topY + waveH - 4);
-
-  ctx.textAlign = "left";
-  for (const khz of [0, 2, 4, 6, 8, 10, 12]) {
-    const fx = gx + (khz / 12) * gw;
-    ctx.fillStyle = (khz >= 6 && khz <= 8) ? PAL.accent : "rgba(140,151,171,0.72)";
-    ctx.fillText(khz === 12 ? "12 kHz" : `${khz}k`, Math.min(gx + gw - 34, fx), sc.y + sc.h - 10);
-  }
-  ctx.textAlign = "right";
-  ctx.fillStyle = "rgba(156, 203, 219,0.75)";
-  ctx.fillText("WIENER / MMSE SPECTRAL GAIN", gx + gw - 6, specY + 13);
-  ctx.restore();
-
-  scopeReadoutFn = (px, py) => {
-    if (px < gx || px > gx + gw) return "";
-    if (py >= specY && py <= specY + specH) {
-      const khz = ((px - gx) / gw) * 12;
-      const gVal = clamp(1 - (py - specY) / specH, 0, 1);
-      return `${khz.toFixed(2)} kHz · GAIN ${gVal.toFixed(2)}`;
-    }
-    if (py >= topY && py <= topY + waveH) {
-      const idx = Math.round(((px - gx) / gw) * 255);
-      return `SMP[${idx}] · OUT ${d.clean[clamp(idx, 0, 255)].toFixed(2)}`;
-    }
-    return "";
-  };
-  return { d, activeCount };
-}
-
-function renderStage1Deck(dk, { d, activeCount }, dt) {
-  const knobSpecs = [
-    {
-      id: "denoise_oversub", label: "WIENER OVERSUB", shortLabel: "OVERSUB",
-      min: 0.5, max: 4.0, step: 0.1, def: 1.5, value: d.oversub, color: PAL.cyan,
-      format: (v) => `${v.toFixed(2)}×`,
-      apply: (v) => wasm.set_param(PARAM_IDS.denoise_oversub, v),
-    },
-    {
-      id: "deesser_threshold", label: "DE-ESS THR", shortLabel: "DE-ESS",
-      min: -36, max: -6, step: 1, def: -24, value: d.deesserThresholdDb, color: PAL.gold,
-      format: (v) => `${v.toFixed(1)} dB`,
-      apply: (v) => wasm.set_param(PARAM_IDS.deesser_threshold, v),
-    },
-    {
-      id: "declick_sigma", label: "CLICK SIGMA", shortLabel: "SIGMA",
-      min: 3.0, max: 15.0, step: 0.5, def: 6.0, value: d.declickSigma, color: PAL.emerald,
-      format: (v) => `${v.toFixed(1)} σ`,
-      apply: (v) => wasm.set_param(PARAM_IDS.declick_sigma, v),
-    },
-    {
-      id: "denoise_preset", label: "SCENARIO", shortLabel: "SCENE",
-      min: 0, max: 3, step: 1, def: 0, value: d.preset, discrete: true, color: PAL.accent,
-      format: (v) => DENOISE_PRESETS[Math.round(v)] || DENOISE_PRESETS[0],
-      apply: (v) => wasm.denoise_action(6, Math.round(v)),
-    },
-  ];
-  const switchSpecs = [
-    { id: "d-dn", label: "WIENER", active: d.enableDenoise, color: PAL.cyan, onClick: () => wasm.denoise_action(1, 0) },
-    { id: "d-de", label: "DE-ESSER", active: d.enableDeesser, color: PAL.gold, onClick: () => wasm.denoise_action(2, 0) },
-    { id: "d-dc", label: "DE-CLICK", active: d.enableDeclick, color: PAL.emerald, onClick: () => wasm.denoise_action(3, 0) },
-    { id: "d-all", label: activeCount === 3 ? "BYP ALL" : "ALL ON", active: activeCount === 3, color: PAL.accent, onClick: () => wasm.denoise_action(activeCount === 3 ? 5 : 4, 0) },
-  ];
-  layoutAndDrawDeck(dk, 1, "STFT DENOISE", PAL.emerald, knobSpecs, switchSpecs, dt);
-}
-
-// =========================================================================
-// STAGE 2: 8×8 HADAMARD FDN REVERB & 6-WALL STEREO ACOUSTIC CHAMBER
-// =========================================================================
-function renderStage2Scope(sc) {
-  const r = readReverb();
-  drawScopeHeader(
-    sc,
-    "8×8 ORTHOGONAL HADAMARD FDN REVERB & SCHROEDER EDC",
-    "8×8 FDN REVERB",
-    PAL.accent,
-    `${r.preset.toUpperCase()} · ${r.roomDims.widthM}×${r.roomDims.depthM}×${r.roomDims.heightM}m · ABS ${r.roomDims.absorption} · PRE ${r.preDelayMs}ms`,
-    `RT60 ${r.measuredRt60S.toFixed(2)}s · CORR ${r.interChannelCorr.toFixed(3)}`,
-    PAL.accent
-  );
-
-  const compact = W < 680;
-  const innerY = sc.y + 42;
-  const innerH = sc.h - 68;
-  const rightW = compact ? 0 : clamp(Math.round(sc.w * 0.29), 240, 340);
-  const edcX = sc.x + 44;
-  const edcW = sc.w - (rightW ? rightW + 76 : 60);
-  const tankH = 44;
-  const edcH = innerH - tankH - 16;
-
-  // --- Main Panoramic Schroeder EDC Decay Scope ---
-  drawPrecisionGraticule(ctx, edcX, innerY, edcW, edcH, 10, 6);
-
-  const dbToY = (db) => innerY + (clamp(-db, 0, 65) / 65) * edcH;
-  const timeSpan = Math.max(0.8, r.rt60SetS * 1.15);
-
-  // Calibrated dB decay rails (0, -5 EDT, -20 T20, -35 T30, -60 RT60)
-  ctx.save();
-  ctx.font = MONO_XS;
-  for (const [db, tag] of [[0, "0dB"], [-5, "-5"], [-20, "-20"], [-35, "-35"], [-60, "-60"]]) {
-    const py = dbToY(db);
-    ctx.strokeStyle = (db === -5 || db === -35 || db === -60) ? "rgba(255,190,85,0.22)" : "rgba(255,255,255,0.05)";
-    ctx.beginPath();
-    ctx.moveTo(edcX, py);
-    ctx.lineTo(edcX + edcW, py);
-    ctx.stroke();
-    ctx.textAlign = "right";
-    ctx.fillStyle = (db === -60 || db === -35) ? PAL.gold : "rgba(140,151,171,0.72)";
-    ctx.fillText(tag, edcX - 7, py + 3);
-  }
-  ctx.restore();
-
-  // Background luminous IR energy stems underneath EDC
-  ctx.save();
-  const maxIr = Math.max(0.05, ...r.irEnergy);
-  for (let i = 0; i < r.irEnergy.length; i++) {
-    const px = edcX + (i / (r.irEnergy.length - 1)) * edcW;
-    const h = clamp(r.irEnergy[i] / maxIr, 0, 1) * edcH * 0.62;
-    ctx.strokeStyle = "rgba(156, 203, 219,0.20)";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(px, innerY + edcH);
-    ctx.lineTo(px, innerY + edcH - h);
-    ctx.stroke();
-  }
-  ctx.restore();
-
-  // Hero Schroeder EDC phosphor curve
-  const edcPts = r.edcDb.map((db, i) => [
-    edcX + (i / (r.edcDb.length - 1)) * edcW,
-    dbToY(db),
-  ]);
-  drawPhosphorTrace(ctx, edcPts, {
-    color: PAL.accent,
-    coreColor: "#f3f2eb",
-    width: 2.4,
-    bloom: 16,
-    fillBottomY: innerY + edcH,
-  });
-
-  // Animated luminous impulse ping playhead with phosphor trail
-  const pingX = edcX + clamp(r.pingPhase, 0, 1) * edcW;
-  ctx.save();
-  const trailW = 46;
-  const trail = ctx.createLinearGradient(pingX - trailW, 0, pingX, 0);
-  trail.addColorStop(0, "rgba(155, 216, 178,0)");
-  trail.addColorStop(1, "rgba(155, 216, 178,0.22)");
-  ctx.fillStyle = trail;
-  ctx.fillRect(Math.max(edcX, pingX - trailW), innerY, Math.min(trailW, pingX - edcX), edcH);
-  ctx.strokeStyle = hexAlpha(PAL.emerald, 0.85);
-  ctx.shadowColor = PAL.emerald;
-  ctx.shadowBlur = 0;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(pingX, innerY);
-  ctx.lineTo(pingX, innerY + edcH);
-  ctx.stroke();
-  ctx.restore();
-
-  // Locate knee crossings (-10 dB EDT, -25 dB T20, -35 dB T30, -60 dB RT60) for markers + magnetic crosshair!
-  snapCandidates = [];
-  const knees = [
-    { db: -10, name: `EDT ${r.edtS.toFixed(2)}s`, col: PAL.cyan },
-    { db: -25, name: `T20 ${r.t20S.toFixed(2)}s`, col: PAL.emerald },
-    { db: -35, name: `T30 ${r.t30S.toFixed(2)}s`, col: PAL.gold },
-    { db: -60, name: `RT60 ${r.measuredRt60S.toFixed(2)}s`, col: PAL.accent },
-  ];
-  ctx.save();
-  ctx.font = MONO_XS;
-  for (const kn of knees) {
-    let bestI = 0;
-    let bestDiff = 999;
-    for (let i = 0; i < r.edcDb.length; i++) {
-      const diff = Math.abs(r.edcDb[i] - kn.db);
-      if (diff < bestDiff) { bestDiff = diff; bestI = i; }
-    }
-    const [kx, ky] = edcPts[bestI];
-    ctx.beginPath();
-    ctx.arc(kx, ky, 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = kn.col;
-    ctx.shadowColor = kn.col;
-    ctx.shadowBlur = 0;
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = PAL.ink;
-    ctx.textAlign = "left";
-    ctx.fillText(kn.name, Math.min(edcX + edcW - 76, kx + 8), Math.max(innerY + 12, ky - 6));
-    snapCandidates.push({ x: kx, y: ky, label: `${kn.name} (${kn.db} dB)` });
-  }
-  ctx.restore();
-
-  // --- Lower Strip Inside Same Optical Well: 8×8 Hadamard Prime Tank Resonators ---
-  const ty = innerY + edcH + 14;
-  const cw = edcW / 8;
-  ctx.save();
-  for (let i = 0; i < 8; i++) {
-    const ch = r.channels[i];
-    const cx = edcX + i * cw;
-    const bw = cw - 6;
-    roundRect(cx, ty, bw, tankH, 6);
-    ctx.fillStyle = "rgba(255,255,255,0.025)";
-    ctx.fill();
-    ctx.strokeStyle = PAL.hairline;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Resonator energy fill bar
-    const fillW = clamp(ch.feedbackGain, 0, 1) * (bw - 10);
-    ctx.fillStyle = hexAlpha(PAL.emerald, 0.25 + 0.55 * clamp(ch.energy, 0, 1));
-    ctx.fillRect(cx + 5, ty + tankH - 10, fillW, 4);
-
-    ctx.font = '600 9px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.textAlign = "left";
-    ctx.fillStyle = PAL.accent;
-    ctx.fillText(`CH${i}`, cx + 6, ty + 13);
-    if (bw > 64) {
-      ctx.fillStyle = PAL.muted;
-      ctx.textAlign = "right";
-      ctx.fillText(`${ch.delaySamples}s`, cx + bw - 6, ty + 13);
-    }
-    ctx.font = '500 8.5px ui-monospace, "SF Mono", Menlo, monospace';
-    ctx.textAlign = "left";
-    ctx.fillStyle = PAL.ink;
-    ctx.fillText(`g=${ch.feedbackGain.toFixed(2)}`, cx + 6, ty + 27);
-  }
-  ctx.restore();
-
-  // --- Right Panel Inside Same Optical Well: 6-Wall Stereo ER Stems + 2.5D Wireframe Room ---
-  if (rightW > 0) {
-    const rx = edcX + edcW + 20;
-    ctx.save();
-    ctx.strokeStyle = PAL.hairline;
-    ctx.beginPath();
-    ctx.moveTo(rx - 10, innerY);
-    ctx.lineTo(rx - 10, innerY + innerH);
-    ctx.stroke();
-
-    // Top Half: 6-Wall Stereo Early Reflections (L cyan up / R orange down)
-    const erH = Math.round(innerH * 0.48);
-    const ecy = innerY + erH * 0.54;
-    ctx.font = MONO_XS;
-    ctx.fillStyle = PAL.cyan;
-    ctx.textAlign = "left";
-    ctx.fillText("6-WALL EARLY REFLECTIONS (L/R)", rx, innerY + 10);
-
-    ctx.strokeStyle = "rgba(255,255,255,0.14)";
-    ctx.beginPath();
-    ctx.moveTo(rx, ecy);
-    ctx.lineTo(rx + rightW, ecy);
-    ctx.stroke();
-
-    const maxMs = Math.max(35, ...r.taps.map((t) => t.delayMs * 1.18));
-    r.taps.forEach((t, ti) => {
-      const px = rx + 14 + (t.delayMs / maxMs) * (rightW - 30);
-      const hL = clamp(t.gainL * 115, 6, erH * 0.34);
-      const hR = clamp(t.gainR * 115, 6, erH * 0.34);
-
-      ctx.strokeStyle = PAL.cyan;
-      ctx.shadowColor = PAL.cyan;
-      ctx.shadowBlur = 0;
-      ctx.lineWidth = 2.6;
-      ctx.beginPath(); ctx.moveTo(px, ecy); ctx.lineTo(px, ecy - hL); ctx.stroke();
-
-      ctx.strokeStyle = PAL.accent;
-      ctx.shadowColor = PAL.accent;
-      ctx.beginPath(); ctx.moveTo(px + 3, ecy); ctx.lineTo(px + 3, ecy + hR); ctx.stroke();
-      ctx.shadowBlur = 0;
-
-      ctx.fillStyle = ti % 2 === 0 ? PAL.ink : PAL.gold;
-      ctx.textAlign = "center";
-      // Alternate odd/even wall labels above vs below stems to eliminate label collision
-      const ly = ti % 2 === 0 ? (ecy - hL - 7) : (ecy + hR + 13);
-      ctx.fillText(t.wall.slice(0, 2).toUpperCase(), px + 1, ly);
-      snapCandidates.push({
-        x: px, y: ecy - hL,
-        label: `${t.wall.toUpperCase()} ${t.delayMs.toFixed(1)}ms · L:${t.gainL.toFixed(2)} R:${t.gainR.toFixed(2)}`,
-      });
-    });
-
-    ctx.fillStyle = PAL.muted;
-    ctx.textAlign = "left";
-    ctx.fillText("0ms", rx, innerY + erH - 12);
-    ctx.textAlign = "right";
-    ctx.fillText(`${Math.round(maxMs)}ms`, rx + rightW - 2, innerY + erH - 12);
-
-    // Bottom Half: Crisp 2.5D Isometric Wireframe Acoustic Chamber scaled by roomDims
-    const roomY = innerY + erH + 14;
-    const roomH = innerH - erH - 14;
-    ctx.strokeStyle = PAL.hairline;
-    ctx.beginPath();
-    ctx.moveTo(rx, roomY - 6);
-    ctx.lineTo(rx + rightW, roomY - 6);
-    ctx.stroke();
-
-    ctx.fillStyle = PAL.muted;
-    ctx.textAlign = "left";
-    ctx.fillText(`CHAMBER ${r.roomDims.widthM}×${r.roomDims.depthM}×${r.roomDims.heightM}m`, rx, roomY + 10);
-
-    const maxDim = Math.max(r.roomDims.widthM, r.roomDims.depthM, r.roomDims.heightM, 1);
-    const sx = (r.roomDims.widthM / maxDim) * Math.min(rightW * 0.34, roomH * 0.48);
-    const sy = (r.roomDims.depthM / maxDim) * Math.min(rightW * 0.28, roomH * 0.40);
-    const sz = (r.roomDims.heightM / maxDim) * Math.min(rightW * 0.32, roomH * 0.46);
-    const cx = rx + rightW * 0.49;
-    const cy = roomY + roomH * 0.58;
-    const iso = (x, y, z) => [cx + (x - y) * 0.86, cy + (x + y) * 0.42 - z];
-
-    const v = [
-      iso(-sx, -sy, -sz * 0.5), iso(sx, -sy, -sz * 0.5), iso(sx, sy, -sz * 0.5), iso(-sx, sy, -sz * 0.5),
-      iso(-sx, -sy, sz * 0.5), iso(sx, -sy, sz * 0.5), iso(sx, sy, sz * 0.5), iso(-sx, sy, sz * 0.5),
-    ];
-    const edgesIdx = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
-    ctx.strokeStyle = hexAlpha(PAL.cyan, 0.42);
-    ctx.lineWidth = 1.1;
-    for (const [a, b] of edgesIdx) {
-      ctx.beginPath(); ctx.moveTo(v[a][0], v[a][1]); ctx.lineTo(v[b][0], v[b][1]); ctx.stroke();
-    }
-    // Acoustic impulse rays radiating from center source to 6 wall centers
-    const src = iso(0, 0, 0);
-    const walls = [
-      iso(-sx, 0, 0), iso(sx, 0, 0), iso(0, -sy, 0),
-      iso(0, sy, 0), iso(0, 0, -sz * 0.5), iso(0, 0, sz * 0.5),
-    ];
-    walls.forEach((wp, wi) => {
-      const pulse = 0.25 + 0.75 * Math.max(0, 1 - Math.abs(r.pingPhase * 2.5 - wi * 0.16));
-      ctx.strokeStyle = hexAlpha(PAL.accent, 0.22 + 0.55 * pulse);
-      ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.moveTo(src[0], src[1]); ctx.lineTo(wp[0], wp[1]); ctx.stroke();
-      ctx.beginPath(); ctx.arc(wp[0], wp[1], 2.5, 0, Math.PI * 2);
-      ctx.fillStyle = PAL.gold; ctx.fill();
-    });
-    ctx.beginPath(); ctx.arc(src[0], src[1], 4, 0, Math.PI * 2);
-    ctx.fillStyle = "#ffffff"; ctx.shadowColor = PAL.accent; ctx.shadowBlur = 0; ctx.fill();
-    ctx.restore();
-  }
-
-  scopeReadoutFn = (px, py) => {
-    if (px < edcX || px > edcX + edcW || py < innerY || py > innerY + edcH) return "";
-    const t = ((px - edcX) / edcW) * timeSpan;
-    const db = -((py - innerY) / edcH) * 65;
-    return `${t.toFixed(2)}s · ${db.toFixed(1)} dB`;
-  };
-  return r;
-}
-
-function renderStage2Deck(dk, r, dt) {
-  const knobSpecs = [
-    {
-      id: "reverb_rt60", label: "RT60 DECAY", shortLabel: "RT60",
-      min: 0.2, max: 8.0, step: 0.05, def: 0.85, value: r.rt60SetS, color: PAL.accent,
-      format: (v) => `${v.toFixed(2)} s`,
-      apply: (v) => wasm.set_param(PARAM_IDS.reverb_rt60, v),
-    },
-    {
-      id: "reverb_damping", label: "HF DAMPING", shortLabel: "DAMP",
-      min: 0.0, max: 1.0, step: 0.02, def: 0.40, value: r.hfDamping, color: PAL.cyan,
-      format: (v) => `${Math.round(v * 100)}%`,
-      apply: (v) => wasm.set_param(PARAM_IDS.reverb_damping, v),
-    },
-    {
-      id: "reverb_wet", label: "DRY / WET", shortLabel: "WET",
-      min: 0.0, max: 1.0, step: 0.02, def: 0.30, value: r.wet, color: PAL.gold,
-      format: (v) => `${Math.round(v * 100)}%`,
-      apply: (v) => wasm.set_param(PARAM_IDS.reverb_wet, v),
-    },
-    {
-      id: "reverb_predelay", label: "PRE-DELAY", shortLabel: "PRE",
-      min: 0, max: 80, step: 1, def: 10, value: r.preDelayMs, color: PAL.emerald,
-      format: (v) => `${v.toFixed(0)} ms`,
-      apply: (v) => wasm.set_param(PARAM_IDS.reverb_predelay, v),
-    },
-    {
-      id: "reverb_er_mix", label: "ER MIX", shortLabel: "ER",
-      min: 0.0, max: 1.0, step: 0.02, def: 0.30, value: r.erMix, color: PAL.cyan,
-      format: (v) => `${Math.round(v * 100)}%`,
-      apply: (v) => wasm.set_param(PARAM_IDS.reverb_er_mix, v),
-    },
-  ];
-  const switchSpecs = [
-    { id: "r-ping", label: "PING IMPULSE", active: true, color: PAL.emerald, onClick: () => { wasm.reverb_action(2, 0); audio.chime(0.9, 0); } },
-    { id: "r-next", label: `SPACE: ${REVERB_SHORT[r.presetId] || "ROOM"}`, active: false, color: PAL.accent, onClick: () => wasm.reverb_action(3, 0) },
-    { id: "r-p1", label: "PLATE", active: r.presetId === 1, color: PAL.cyan, onClick: () => wasm.reverb_action(1, 1) },
-    { id: "r-p3", label: "CATHEDRAL", active: r.presetId === 3, color: PAL.gold, onClick: () => wasm.reverb_action(1, 3) },
-  ];
-  layoutAndDrawDeck(dk, 2, "FDN REVERB", PAL.accent, knobSpecs, switchSpecs, dt);
-}
-
-// =========================================================================
-// STAGE 3: BWF / RF64 / AIFF CONTAINERS & BIT-EXACT LPC+RICE + CRC-16
-// =========================================================================
-function renderStage3Scope(sc) {
-  const c = readCodec();
-  const ok = c.crc16Ok && c.bitExact;
-  const statusCol = ok ? PAL.emerald : PAL.fault;
-  const statusTxt = ok ? `CRC-16 ${c.crc16Actual} · BIT-EXACT` : `CRC FAULT · BYTE[${c.tamperPos}]`;
-
-  drawScopeHeader(
-    sc,
-    "BWF / RF64 / AIFF WIRE & FIXED-LPC + GOLOMB-RICE LOSSLESS",
-    "BWF / LOSSLESS",
-    ok ? PAL.gold : PAL.fault,
-    `${c.container} · ${c.containerBytes}B · ORDER ${c.lpcOrder} · RICE k=${c.riceK}`,
-    statusTxt,
-    statusCol
-  );
-
-  const gx = sc.x + 42;
-  const gw = sc.w - 58;
-  const topY = sc.y + 42;
-  const totalH = sc.h - 68;
-  const waveH = Math.round(totalH * 0.56);
-  const botY = topY + waveH + 14;
-  const botH = totalH - waveH - 14;
-
-  // --- Upper Band: Panoramic Multi-Codec Waveform Reconstruction Scope ---
-  drawPrecisionGraticule(ctx, gx, topY, gw, waveH, 10, 4);
-  const wcy = topY + waveH * 0.50;
-  const wAmp = waveH * 0.42;
-
-  const toPts = (arr) => arr.map((v, i) => [gx + (i / 127) * gw, wcy - clamp(v / 32768, -1.05, 1.05) * wAmp]);
-  const srcPts = toPts(c.pcmSrc);
-  const adpcmPts = toPts(c.pcmAdpcm);
-  const decPts = toPts(c.pcmDec);
-
-  // Amplified IMA-ADPCM quantization error residual shimmer along center axis
-  const errPts = c.pcmSrc.map((v, i) => {
-    const diff = (v - c.pcmAdpcm[i]) / 32768;
-    return [gx + (i / 127) * gw, topY + waveH - 12 - Math.abs(diff) * waveH * 2.2];
-  });
-  drawPhosphorTrace(ctx, errPts, { color: "#ff713d", coreColor: "#ffd0b8", width: 1.0, bloom: 5 });
-
-  // Source PCM16 reference trace
-  drawPhosphorTrace(ctx, srcPts, { color: "#c5cbcb", coreColor: "#f3f2eb", width: 1.1, bloom: 4 });
-  // IMA-ADPCM 4:1 trace
-  drawPhosphorTrace(ctx, adpcmPts, { color: PAL.gold, coreColor: "#fff4d6", width: 1.4, bloom: 8 });
-  // Lossless Fixed-LPC + Golomb-Rice decoded trace (or fail-closed fault alert)
-  if (ok) {
-    drawPhosphorTrace(ctx, decPts, { color: PAL.emerald, coreColor: "#ffffff", width: 2.1, bloom: 14 });
-  } else {
-    ctx.save();
-    roundRect(gx + gw * 0.5 - 175, wcy - 22, 350, 44, 10);
-    ctx.fillStyle = "rgba(42, 10, 16, 0.88)";
-    ctx.fill();
-    ctx.strokeStyle = hexAlpha(PAL.fault, 0.78);
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-    ctx.font = MONO_MD;
-    ctx.fillStyle = PAL.fault;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(`FAIL-CLOSED: CrcMismatch AT BYTE[${c.tamperPos}]`, gx + gw * 0.5, wcy - 6);
-    ctx.font = MONO_XS;
-    ctx.fillStyle = "#ffc2cc";
-    ctx.fillText(`EXP ${c.crc16Expected} ≠ ACT ${c.crc16Actual} · DECODER HALTED`, gx + gw * 0.5, wcy + 10);
-    ctx.restore();
-  }
-
-  // Axis scale & inline legend
-  ctx.save();
-  ctx.font = MONO_XS;
-  ctx.fillStyle = PAL.muted;
-  ctx.textAlign = "right";
-  ctx.fillText("+32k", gx - 7, topY + 12);
-  ctx.fillText("0", gx - 7, wcy + 3);
-  ctx.fillText("-32k", gx - 7, topY + waveH - 6);
-
-  ctx.textAlign = "left";
-  if (W < 540) {
-    ctx.fillStyle = "#f3f2eb"; ctx.fillText("━ PCM", gx + 6, topY + 13);
-    ctx.fillStyle = PAL.gold; ctx.fillText("━ ADPCM", gx + 58, topY + 13);
-    ctx.fillStyle = ok ? PAL.emerald : PAL.fault;
-    ctx.fillText(ok ? "━ BFLC" : "✕ FAULT", gx + 122, topY + 13);
-    ctx.fillStyle = PAL.accent; ctx.fillText("━ ERR", gx + 180, topY + 13);
-  } else {
-    ctx.fillStyle = "#f3f2eb"; ctx.fillText("━ PCM16 SRC", gx + 8, topY + 13);
-    ctx.fillStyle = PAL.gold; ctx.fillText("━ IMA-ADPCM 4:1", gx + 96, topY + 13);
-    ctx.fillStyle = ok ? PAL.emerald : PAL.fault;
-    ctx.fillText(ok ? "━ BFLC LOSSLESS (0 ERR)" : "✕ BFLC REJECTED", gx + 216, topY + 13);
-    ctx.fillStyle = PAL.accent; ctx.fillText("━ ADPCM RESIDUAL", gx + 378, topY + 13);
-  }
-  ctx.restore();
-
-  // Magnetic snap points at PCM peaks
-  let pMax = 0;
-  let pMin = 0;
-  for (let i = 1; i < c.pcmSrc.length; i++) {
-    if (c.pcmSrc[i] > c.pcmSrc[pMax]) pMax = i;
-    if (c.pcmSrc[i] < c.pcmSrc[pMin]) pMin = i;
-  }
-  snapCandidates = [
-    { x: srcPts[pMax][0], y: srcPts[pMax][1], label: `PEAK[${pMax}] ${c.pcmSrc[pMax]} · ADPCM Δ=${Math.abs(c.pcmSrc[pMax] - c.pcmAdpcm[pMax])}` },
-    { x: srcPts[pMin][0], y: srcPts[pMin][1], label: `MIN[${pMin}] ${c.pcmSrc[pMin]} · BFLC ERR=${ok ? 0 : "FAULT"}` },
-  ];
-  scopeReadoutFn = (px, py) => {
-    if (px < gx || px > gx + gw || py < topY || py > topY + waveH) return "";
-    const idx = clamp(Math.round(((px - gx) / gw) * 127), 0, 127);
-    const err = Math.abs(c.pcmSrc[idx] - c.pcmAdpcm[idx]);
-    return `SMP[${idx}] PCM=${c.pcmSrc[idx]} · ADPCM Δ${err}`;
-  };
-
-  // --- Lower Unified Band: Codec Bitrate Laser Bars (Left) + Binary Wire Hex Inspector (Right) ---
-  ctx.save();
-  ctx.strokeStyle = PAL.rim;
-  ctx.beginPath();
-  ctx.moveTo(gx, botY - 7);
-  ctx.lineTo(gx + gw, botY - 7);
-  ctx.stroke();
-  ctx.restore();
-
-  const compact = W < 680;
-  const leftW = compact ? gw : Math.round(gw * 0.52);
-
-  const rows = [
-    { name: "PCM16 RAW", bytes: c.rawBytes, ratio: 1.0, note: "16b REF", col: "#9da7aa" },
-    { name: "G.711 μ-LAW", bytes: c.ulawBytes, ratio: c.ulawBytes / c.rawBytes, note: `${c.ulawSnrDb} dB`, col: PAL.cyan },
-    { name: "G.711 A-LAW", bytes: c.alawBytes, ratio: c.alawBytes / c.rawBytes, note: `${c.alawSnrDb} dB`, col: PAL.cyan },
-    { name: "IMA-ADPCM", bytes: c.adpcmBytes, ratio: c.adpcmBytes / c.rawBytes, note: `${c.adpcmSnrDb} dB`, col: PAL.gold },
-    { name: `BFLC LPC${c.lpcOrder}`, bytes: c.bflcBytes, ratio: c.losslessRatio, note: ok ? "BIT-EXACT" : "CRC FAULT", col: ok ? PAL.emerald : PAL.fault },
-  ];
-
-  const rowH = Math.min(26, (botH - 6) / rows.length);
-  const labelW = 86;
-  const noteW = 72;
-  const barW = Math.max(40, leftW - labelW - noteW - 16);
-
-  ctx.save();
-  ctx.font = MONO_XS;
-  rows.forEach((row, idx) => {
-    const ry = botY + idx * rowH;
-    const cy = ry + rowH * 0.5;
-    ctx.fillStyle = idx === 4 ? (ok ? PAL.emerald : PAL.fault) : PAL.ink;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(row.name, gx, cy);
-
-    const bx = gx + labelW;
-    roundRect(bx, cy - 6, barW, 12, 4);
-    ctx.fillStyle = "rgba(255,255,255,0.04)";
-    ctx.fill();
-
-    const fw = Math.max(6, clamp(row.ratio, 0, 1) * barW);
-    roundRect(bx, cy - 6, fw, 12, 4);
-    ctx.fillStyle = hexAlpha(row.col, 0.78);
-    if (idx === 4) { ctx.shadowColor = row.col; ctx.shadowBlur = 0; }
-    ctx.fill();
-    ctx.shadowBlur = 0;
-
-    ctx.fillStyle = "#050607";
-    ctx.font = '700 8.5px ui-monospace, "SF Mono", Menlo, monospace';
-    if (fw > 48) ctx.fillText(`${row.bytes}B (${Math.round(row.ratio * 100)}%)`, bx + 6, cy + 0.5);
-
-    ctx.font = MONO_XS;
-    ctx.fillStyle = idx === 4 ? row.col : PAL.muted;
-    ctx.textAlign = "right";
-    ctx.fillText(row.note, gx + leftW - 6, cy);
-  });
-  ctx.restore();
-
-  if (!compact) {
-    const rx = gx + leftW + 14;
-    const rw = gw - leftW - 14;
-    ctx.save();
-    ctx.strokeStyle = PAL.hairline;
-    ctx.beginPath();
-    ctx.moveTo(rx - 7, botY);
-    ctx.lineTo(rx - 7, botY + botH);
-    ctx.stroke();
-
-    ctx.font = MONO_XS;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillStyle = PAL.accent;
-    ctx.fillText(`CONTAINER WIRE (${c.container.split(" ")[0]} · ${c.containerBytes}B · ${c.containerOk ? "VALID" : "ERR"})`, rx, botY + 2);
-    ctx.fillStyle = PAL.cyan;
-    const maxChars = Math.max(30, Math.floor(rw / 6.1));
-    ctx.fillText(c.containerHeadHex.slice(0, maxChars), rx, botY + 18);
-    ctx.fillText(c.containerHeadHex.slice(maxChars, maxChars * 2), rx, botY + 32);
-
-    ctx.fillStyle = ok ? PAL.emerald : PAL.fault;
-    ctx.fillText(`BFLC FRAME (${c.bflcBytes}B · CRC-16/IBM 0x8005)`, rx, botY + 54);
-    ctx.fillStyle = PAL.ink;
-    ctx.fillText(`HDR: ${c.bflcHeadHex.slice(0, maxChars - 5)}`, rx, botY + 70);
-    ctx.fillStyle = ok ? PAL.emerald : PAL.fault;
-    ctx.fillText(`TAIL: ${c.bflcTailHex} · EXP ${c.crc16Expected} · ACT ${c.crc16Actual}`, rx, botY + 86);
-    ctx.fillStyle = ok ? PAL.muted : PAL.fault;
-    ctx.fillText(
-      ok
-        ? `VERIFIED 128/128 BIT-EXACT · SAVINGS ${c.losslessSavingsPct}% VS PCM16`
-        : `TAMPER INJECTED AT BYTE[${c.tamperPos}] (^0x40) · FAIL-CLOSED`,
-      rx,
-      botY + 104
-    );
-    ctx.restore();
-  }
-  return { c, ok };
-}
-
-function renderStage3Deck(dk, { c, ok }, dt) {
-  const knobSpecs = [
-    {
-      id: "codec_container", label: "CONTAINER", shortLabel: "FORMAT",
-      min: 0, max: 2, step: 1, def: 0, value: c.containerId, discrete: true, color: PAL.cyan,
-      format: (v) => CONTAINER_SHORT[Math.round(v)] || "BWF",
-      apply: (v) => wasm.codec_action(1, Math.round(v)),
-    },
-    {
-      id: "codec_signal", label: "PCM SIGNAL", shortLabel: "SIGNAL",
-      min: 0, max: 2, step: 1, def: 0, value: c.signalId, discrete: true, color: PAL.gold,
-      format: (v) => CODEC_SIGNALS[Math.round(v)] || "VOCAL",
-      apply: (v) => wasm.codec_action(3, Math.round(v)),
-    },
-  ];
-  const switchSpecs = [
-    { id: "c-bwf", label: "BWF", active: c.containerId === 0, color: PAL.cyan, onClick: () => wasm.codec_action(1, 0) },
-    { id: "c-rf64", label: "RF64", active: c.containerId === 1, color: PAL.cyan, onClick: () => wasm.codec_action(1, 1) },
-    { id: "c-aiff", label: "AIFF", active: c.containerId === 2, color: PAL.cyan, onClick: () => wasm.codec_action(1, 2) },
-    {
-      id: "c-tamper",
-      label: c.tamperInjected ? (W < 540 ? "CLEAN" : "RESTORE CLEAN") : (W < 540 ? "TAMPER" : "CRC TAMPER"),
-      active: c.tamperInjected,
-      color: c.tamperInjected ? PAL.fault : PAL.gold,
-      onClick: () => {
-        wasm.codec_action(c.tamperInjected ? 4 : 2, 0);
-        audio.chime(c.tamperInjected ? 0.9 : 0.15, 0);
-      },
-    },
-  ];
-  layoutAndDrawDeck(dk, 3, "BWF / LOSSLESS", ok ? PAL.gold : PAL.fault, knobSpecs, switchSpecs, dt);
-}
-
-// ---- Master Frame Renderer ----
-function render(dt = 0.016) {
-  if (!ctx || !wasm) return;
-  computeLayout();
-  const mode = wasm.get_mode();
-  currentMode = mode;
-
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  // 1. Anodized obsidian hardware bed with cursor-reactive directional sheen
-  paintAnodizedSurface(ctx, W, H, PAL, lightPos.x, lightPos.y);
-
-  // Subtle horizontal micro-machined aluminum texture lines
-  ctx.save();
-  ctx.fillStyle = "rgba(255,255,255,0.012)";
-  for (let y = 0; y < H; y += 6) ctx.fillRect(0, y, W, 1);
-  ctx.restore();
-
-  // 2. Hero full-width recessed optical glass well
-  const sc = layout.scope;
-  const dk = layout.deck;
-  drawGlassWell(ctx, sc.x, sc.y, sc.w, sc.h, 14, PAL, STAGE_GLOWS[mode]);
-  drawCornerReticles(sc, STAGE_GLOWS[mode]);
-
-  // 3. Stage scope content clipped cleanly with StageTransition optical wipe
-  const wipe = transition.step(dt);
-  ctx.save();
-  roundRect(sc.x + 1, sc.y + 1, sc.w - 2, sc.h - 2, 13);
-  ctx.clip();
-
-  if (transition.active) {
-    ctx.beginPath();
-    ctx.rect(sc.x, sc.y, sc.w * wipe, sc.h);
-    ctx.clip();
-  }
-
-  snapCandidates = [];
-  scopeReadoutFn = null;
-
-  let stageState = null;
-  if (mode === 0) stageState = renderStage0Scope(sc, dt);
-  else if (mode === 1) stageState = renderStage1Scope(sc);
-  else if (mode === 2) stageState = renderStage2Scope(sc);
-  else stageState = renderStage3Scope(sc);
-
-  // 4. Interactive MagneticCrosshair2D inside hero optical scope
-  const inScope = ptr.inside && !ptr.dragKnob &&
-    ptr.x >= sc.x && ptr.x <= sc.x + sc.w && ptr.y >= sc.y && ptr.y <= sc.y + sc.h;
-  crosshair.visible = inScope;
-  if (inScope) {
-    crosshair.update(ptr.x, ptr.y, snapCandidates, 28, dt);
-    if (!crosshair.snapped && scopeReadoutFn) {
-      crosshair.label = scopeReadoutFn(ptr.x, ptr.y);
-    }
-    const chColor = mode === 0 ? PAL.cyan : mode === 1 ? PAL.emerald : mode === 2 ? PAL.accent : PAL.gold;
-    crosshair.draw(ctx, sc, chColor);
-  }
-  ctx.restore();
-
-  // Optical wipe luminous scanline edge glow
-  if (transition.active) {
-    const gx = sc.x + sc.w * wipe;
-    const glow = transition.edgeGlow;
-    ctx.save();
-    const grad = ctx.createLinearGradient(gx - 38, 0, gx + 10, 0);
-    grad.addColorStop(0, "rgba(255,255,255,0)");
-    grad.addColorStop(0.8, hexAlpha(PAL.cyan, 0.35 * glow));
-    grad.addColorStop(1, "rgba(255,255,255,0)");
-    ctx.fillStyle = grad;
-    ctx.fillRect(gx - 38, sc.y + 2, 48, sc.h - 4);
-    ctx.restore();
-  }
-
-  // 5. Sleek Bottom Machined Hardware Strip (OUTSIDE scope clip!)
-  if (mode === 0) renderStage0Deck(dk, stageState, dt);
-  else if (mode === 1) renderStage1Deck(dk, stageState, dt);
-  else if (mode === 2) renderStage2Deck(dk, stageState, dt);
-  else renderStage3Deck(dk, stageState, dt);
-}
-
-// ---- Pointer & Keyboard Interaction (Knobs, Switches, Crosshair, Tabs) ----
-function hitTestKnob(x, y) {
-  for (const k of hitKnobs) {
-    if (Math.hypot(x - k.x, y - k.y) <= k.r) return k;
-  }
-  return null;
-}
-
-function hitTestSwitch(x, y) {
-  for (const s of hitSwitches) {
-    if (x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h) return s;
-  }
-  return null;
-}
-
-function quantizeKnob(k, rawVal) {
-  const clamped = clamp(rawVal, k.min, k.max);
-  if (k.discrete) return Math.round(clamped);
-  const step = k.step || 0.01;
-  return Number((Math.round(clamped / step) * step).toFixed(4));
-}
-
-function applyKnobValue(k, nextVal) {
-  const q = quantizeKnob(k, nextVal);
-  if (Math.abs(q - k.value) < 1e-6) return;
-  k.apply(q);
-  k.value = q;
-  const norm = clamp((q - k.min) / Math.max(1e-6, k.max - k.min), 0, 1);
-  const tickBucket = Math.round(norm * (k.discrete ? (k.max - k.min) : 24));
-  if (tickBucket !== ptr.lastTickStep) {
-    ptr.lastTickStep = tickBucket;
-    audio.sculptPing(norm, 0.72);
-  }
-  syncDom();
-}
-
-function updateCursorClass() {
-  if (!stage) return;
-  stage.classList.toggle("is-knob-drag", Boolean(ptr.dragKnob));
-  stage.classList.toggle("is-knob-hover", !ptr.dragKnob && Boolean(ptr.hoverKnob));
-  stage.classList.toggle("is-btn-hover", !ptr.dragKnob && !ptr.hoverKnob && Boolean(ptr.hoverSwitch));
-  const sc = layout.scope;
-  const inScope = ptr.inside && !ptr.dragKnob && !ptr.hoverKnob && !ptr.hoverSwitch &&
-    ptr.x >= sc.x && ptr.x <= sc.x + sc.w && ptr.y >= sc.y && ptr.y <= sc.y + sc.h;
-  stage.classList.toggle("is-scope-hover", inScope);
-}
-
-function bindEvents() {
-  if (!stage || typeof document === "undefined") return;
-  window.addEventListener("resize", resize);
-
-  for (let i = 0; i < 4; i++) {
-    const btn = $(`mode-${i}`);
-    if (!btn) continue;
-    btn.addEventListener("click", () => setMode(i));
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight") { e.preventDefault(); const n = (i + 1) % 4; setMode(n); $(`mode-${n}`)?.focus(); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); const n = (i + 3) % 4; setMode(n); $(`mode-${n}`)?.focus(); }
-    });
-  }
-
-  $("btn-sound")?.addEventListener("click", () => { audio.toggle(); syncDom(); });
-  $("btn-run")?.addEventListener("click", () => dispatch("toggle_run"));
-  $("btn-reset")?.addEventListener("click", () => dispatch("reset"));
-
-  window.addEventListener("keydown", (e) => {
-    if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
-    if (e.key >= "1" && e.key <= "4") { setMode(Number(e.key) - 1); }
-    else if (e.code === "Space") { e.preventDefault(); dispatch("toggle_run"); }
-    else if (e.key === "r" || e.key === "R") { dispatch("reset"); }
-    else if (e.key === "m" || e.key === "M") { audio.toggle(); syncDom(); }
-  });
-
-  stage.addEventListener("pointerdown", (e) => {
-    const rect = stage.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    ptr.x = x; ptr.y = y; ptr.inside = true;
-
-    const k = hitTestKnob(x, y);
-    if (k) {
-      const now = performance.now();
-      if (ptr.lastClickId === k.id && now - ptr.lastClickMs < 320) {
-        // Double-click resets knob to default!
-        applyKnobValue(k, k.def);
-        audio.chime(0.82, 0);
-        ptr.lastClickId = null;
-        return;
-      }
-      ptr.lastClickId = k.id;
-      ptr.lastClickMs = now;
-      ptr.dragKnob = k;
-      ptr.dragStartY = y;
-      ptr.dragStartVal = k.value;
-      ptr.lastTickStep = -999;
-      stage.setPointerCapture?.(e.pointerId);
-      updateCursorClass();
-      return;
-    }
-
-    const sw = hitTestSwitch(x, y);
-    if (sw) {
-      sw.onClick();
-      audio.sculptPing(sw.active ? 0.35 : 0.78, 0.8);
-      syncDom();
-      render(0.016);
-    }
-  });
-
-  stage.addEventListener("pointermove", (e) => {
-    const rect = stage.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    ptr.x = x; ptr.y = y; ptr.inside = true;
-
-    if (ptr.dragKnob) {
-      const k = ptr.dragKnob;
-      const dy = ptr.dragStartY - y;
-      const sensitivity = (e.shiftKey ? 0.15 : 1.0) / (k.discrete ? 68 : 150);
-      const delta = dy * sensitivity * (k.max - k.min);
-      applyKnobValue(k, ptr.dragStartVal + delta);
-      updateCursorClass();
-      return;
-    }
-
-    ptr.hoverKnob = hitTestKnob(x, y);
-    ptr.hoverSwitch = ptr.hoverKnob ? null : hitTestSwitch(x, y);
-    updateCursorClass();
-  });
-
-  const endDrag = () => {
-    if (ptr.dragKnob) {
-      ptr.dragKnob = null;
-      updateCursorClass();
-    }
-  };
-  stage.addEventListener("pointerup", endDrag);
-  stage.addEventListener("pointercancel", endDrag);
-  stage.addEventListener("pointerleave", () => {
-    if (!ptr.dragKnob) {
-      ptr.inside = false;
-      ptr.hoverKnob = null;
-      ptr.hoverSwitch = null;
-      crosshair.visible = false;
-      updateCursorClass();
-    }
-  });
-
-  stage.addEventListener("wheel", (e) => {
-    const rect = stage.getBoundingClientRect();
-    const k = hitTestKnob(e.clientX - rect.left, e.clientY - rect.top);
-    if (!k) return;
-    e.preventDefault();
-    const dir = e.deltaY < 0 ? 1 : -1;
-    const inc = k.discrete ? 1 : (k.step || (k.max - k.min) / 40) * (e.shiftKey ? 0.25 : 1);
-    applyKnobValue(k, k.value + dir * inc);
-  }, { passive: false });
-}
-
-// ---- Main Animation Loop ----
-function frame(ts) {
-  const dt = lastTs ? clamp((ts - lastTs) / 1000, 0.008, 0.05) : 1 / 60;
+function tick(ts) {
+  rafId = requestAnimationFrame(tick);
+  if (document.hidden) { lastTs = ts; return; }
+  const dt = lastTs ? clamp((ts - lastTs) / 1000, 0.004, 0.05) : 1 / 60;
   lastTs = ts;
-  lightPos = sheen.step(dt);
+
   if (wasm) {
-    if (!reducedMotion && gU32()[G.RUN] !== 0) {
+    const running = engine.playing && !reducedMotion;
+    if (running) {
       wasm.step_studio(dt);
-      if ((gU32()[G.FRAME] % 4) === 0) syncDom(false);
+      if (currentMode === 2) {
+        const r = readReverb();
+        const cycle = Math.max(1.4, Math.min(3.6, r.measuredRt60S * 1.4));
+        pingAge = (pingAge + dt) % cycle;
+      }
     }
-    for (const c of counters) c.step(dt);
+    const nowSec = engine.now();
+    const curEl = $("current");
+    if (curEl) curEl.textContent = formatClock(nowSec);
+    const tl = $("timeline");
+    if (tl && controlsReady) tl.value = nowSec;
+    if ((++clockFrame % 6) === 0 && running) syncUi();
     render(dt);
   }
-  requestAnimationFrame(frame);
 }
 
-// ---- Register Global MCP Bridge Before Async WASM Fetch ----
-const api = {
-  snapshot, getState: snapshot, setMode, setParam, step, runAction, dispatch,
-  callTool, callMcp, setEdges, setReducedMotion, attachWasm,
-};
-if (typeof window !== "undefined") window.__bloodmagic = api;
+// ---- Canvas Interactions ----
+function updateScopeCursor(x, y) {
+  const sc = $("scope");
+  if (!sc || !lastHit) return;
+  let wipeHover = false;
+  let ptrHover = false;
+  if (currentMode <= 1 && Number.isFinite(lastHit.wipeXPx)) {
+    const rect = lastHit.plotRect || lastHit.waveRect;
+    if (rect && y >= rect.y && y <= rect.y + rect.h && Math.abs(x - lastHit.wipeXPx) <= 14) {
+      wipeHover = true;
+    }
+  } else if (currentMode === 2 && lastHit.roomRect) {
+    const r = lastHit.roomRect;
+    ptrHover = x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  } else if (currentMode === 3 && Array.isArray(lastHit.chunks)) {
+    ptrHover = lastHit.chunks.some((c) => x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h);
+  }
+  sc.classList.toggle("is-wipe-hover", wipeHover);
+  sc.classList.toggle("is-wipe-drag", pointer.dragging === "wipe");
+  sc.classList.toggle("is-pointer", ptrHover);
+}
 
-async function boot() {
-  resize();
-  bindEvents();
-  const qs = new URLSearchParams(window.location.search);
-  const qEdges = qs.get("edges");
-  if (qEdges) setEdges(qEdges);
-  if (qs.get("reduced") === "1") setReducedMotion(true);
+function bindScopeGestures() {
+  const sc = $("scope");
+  if (!sc) return;
 
+  sc.addEventListener("pointerdown", (e) => {
+    if (!ready || !e.isPrimary || e.button !== 0) return;
+    const rect = sc.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    pointer.x = x; pointer.y = y; pointer.inside = true;
+    wakeClean();
+
+    if (currentMode <= 1 && lastHit) {
+      const targetRect = lastHit.plotRect || lastHit.waveRect;
+      if (targetRect && Number.isFinite(lastHit.wipeXPx) && Math.abs(x - lastHit.wipeXPx) <= 18) {
+        wipeEnabled = true;
+        pointer.dragging = "wipe";
+        pointer.pid = e.pointerId;
+        sc.setPointerCapture(e.pointerId);
+        wipeTarget = clamp((x - targetRect.x) / targetRect.w, 0.1, 0.9);
+        syncUi();
+        render(0.016);
+        return;
+      }
+      if (currentMode === 1 && lastHit.specRect && Number.isFinite(lastHit.thrYPx) && Math.abs(y - lastHit.thrYPx) <= 12) {
+        pointer.dragging = "thr";
+        pointer.pid = e.pointerId;
+        sc.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (targetRect && x >= targetRect.x && x <= targetRect.x + targetRect.w && y >= targetRect.y && y <= targetRect.y + targetRect.h) {
+        wipeEnabled = true;
+        pointer.dragging = "wipe";
+        pointer.pid = e.pointerId;
+        sc.setPointerCapture(e.pointerId);
+        wipeTarget = clamp((x - targetRect.x) / targetRect.w, 0.1, 0.9);
+        syncUi();
+        render(0.016);
+      }
+    } else if (currentMode === 2 && lastHit?.roomRect) {
+      const r = lastHit.roomRect;
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+        pingPos = {
+          x: clamp((x - r.x) / r.w, 0.06, 0.94),
+          y: clamp((y - r.y) / r.h, 0.06, 0.94),
+        };
+        pingAge = 0;
+        if (wasm) wasm.reverb_action(2, 0);
+        const rv = readReverb();
+        engine.triggerPing(rv.rt60SetS, rv.hfDamping, pingPos.x, pingPos.y);
+        syncUi();
+        render(0.016);
+      }
+    } else if (currentMode === 3 && Array.isArray(lastHit?.chunks)) {
+      const idx = lastHit.chunks.findIndex((c) => x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h);
+      if (idx >= 0) {
+        selectedChunk = idx;
+        const ch = lastHit.chunks[idx];
+        const detail = $("detail");
+        if (detail) detail.textContent = `CHUNK ${ch.name.trim()} · @0x${ch.offset.toString(16).toUpperCase()} · ${ch.size} B`;
+        render(0.016);
+      }
+    }
+  });
+
+  sc.addEventListener("pointermove", (e) => {
+    const rect = sc.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    pointer.x = x; pointer.y = y; pointer.inside = true;
+    wakeClean();
+
+    if (pointer.dragging === "wipe" && lastHit) {
+      const r = lastHit.plotRect || lastHit.waveRect;
+      if (r) {
+        wipeTarget = clamp((x - r.x) / r.w, 0.1, 0.9);
+        wipeCurrent = wipeTarget;
+      }
+    } else if (pointer.dragging === "thr" && lastHit?.specRect && wasm) {
+      const sr = lastHit.specRect;
+      const frac = clamp((y - sr.y) / sr.h, 0, 1);
+      const db = clamp(Math.round(-frac * 90), -36, -6);
+      wasm.set_param(PARAM_IDS.deesser_threshold, db);
+      syncUi();
+    }
+    updateScopeCursor(x, y);
+  });
+
+  const endDrag = (e) => {
+    if (pointer.pid !== null && e.pointerId === pointer.pid) {
+      pointer.dragging = null;
+      pointer.pid = null;
+      updateScopeCursor(pointer.x, pointer.y);
+    }
+  };
+  sc.addEventListener("pointerup", endDrag);
+  sc.addEventListener("lostpointercapture", endDrag);
+  sc.addEventListener("pointerleave", () => {
+    if (!pointer.dragging) {
+      pointer.inside = false;
+      updateScopeCursor(-999, -999);
+    }
+  });
+  sc.addEventListener("dblclick", () => {
+    if (currentMode <= 1) {
+      wipeEnabled = true;
+      wipeTarget = 0.5;
+      syncUi();
+    }
+  });
+}
+
+// ---- Export Plate PNG (1280x800), Mastered WAV (48kHz PCM16), Compliance JSON ----
+async function exportPlatePng() {
+  const w = 1280, h = 800, headH = 88;
+  const off = document.createElement("canvas");
+  off.width = w; off.height = h;
+  const g = off.getContext("2d", { alpha: false });
+  g.fillStyle = PAL.stage;
+  g.fillRect(0, 0, w, h);
+
+  // Editorial plate header
+  g.fillStyle = PAL.ink;
+  g.font = '600 16px "IBM Plex Sans Condensed", sans-serif';
+  g.textAlign = "left";
+  g.textBaseline = "top";
+  g.fillText("BLOODMAGIC · AUDIO MASTER", 22, 14);
+
+  g.fillStyle = PAL.muted;
+  g.font = '400 11px "JetBrains Mono", monospace';
+  g.fillText($("hero-eyebrow")?.textContent || "", 22, 36);
+
+  g.fillStyle = PAL.ink;
+  g.font = '600 32px "IBM Plex Sans Condensed", sans-serif';
+  g.fillText($("hero-metric")?.textContent || "", 22, 50);
+
+  g.fillStyle = PAL.signal;
+  g.font = '400 11px "JetBrains Mono", monospace';
+  g.textAlign = "right";
+  g.fillText($("hero-stamp")?.textContent || "", w - 22, 22);
+  g.fillStyle = PAL.muted;
+  g.fillText($("source-label")?.textContent || "", w - 22, 42);
+  g.fillText($("detail")?.textContent || "", w - 22, 60);
+
+  g.strokeStyle = PAL.rule;
+  g.beginPath();
+  g.moveTo(0, headH - 0.5);
+  g.lineTo(w, headH - 0.5);
+  g.stroke();
+
+  g.save();
+  g.translate(0, headH);
+  const sh = h - headH;
+  const tAudio = engine.now();
+  const live = engine.sampleLiveFrame(tAudio);
+  const mode = wasm.get_mode();
+  if (mode === 0) drawLoudnessStage(g, w, sh, { lufs: readLufs(), live, wipeX: effectiveWipe(), time: tAudio });
+  else if (mode === 1) drawDenoiseStage(g, w, sh, { denoise: readDenoise(), live, wipeX: effectiveWipe(), time: tAudio });
+  else if (mode === 2) drawSpaceStage(g, w, sh, { reverb: readReverb(), time: gF32()[G.TIME], pingPos, listenerPos, pingAge });
+  else drawDeliveryStage(g, w, sh, { codec: readCodec(), time: gF32()[G.TIME], zoom: codecZoom, selectedChunk });
+  g.restore();
+
+  const blob = await new Promise((resolve) => off.toBlob(resolve, "image/png"));
+  if (!blob) throw new Error("PNG encoding failed.");
+  downloadBlob(blob, `audio-master-stage-0${mode + 1}.png`);
+}
+
+function exportMasteredWav() {
+  const tr = engine.track || getPresetTrack(1);
+  const startIdx = Math.max(0, Math.floor(engine.loopStart * SAMPLE_RATE));
+  const endIdx = Math.min(tr.left.length, Math.max(startIdx + 128, Math.floor(engine.loopEnd * SAMPLE_RATE)));
+  const fullRange = startIdx === 0 && endIdx >= tr.left.length - 128;
+  let wavBytes;
+  if (fullRange) {
+    wavBytes = engine.renderMasteredWav();
+  } else {
+    const slice = {
+      name: tr.name,
+      left: tr.left.subarray(startIdx, endIdx),
+      right: tr.right.subarray(startIdx, endIdx),
+      duration: (endIdx - startIdx) / SAMPLE_RATE,
+      peaks: tr.peaks,
+    };
+    const tmp = new AudioMasterEngine(slice);
+    tmp.setChain({ trimDb: engine.trimDb, normGainDb: engine.normGainDb, softLimit: engine.softLimit, bypass: engine.bypass });
+    wavBytes = tmp.renderMasteredWav();
+  }
+  const blob = new Blob([wavBytes], { type: "audio/wav" });
+  downloadBlob(blob, `audio-master-${formatClock(engine.loopEnd - engine.loopStart, false).replace(":", "m")}s-48khz.wav`);
+}
+
+async function copyComplianceJson() {
+  const payload = JSON.stringify({
+    studio: "BloodMagic Audio Master",
+    exportedAt: new Date().toISOString(),
+    sampleRate: SAMPLE_RATE,
+    source: engine.micActive ? "Live Microphone" : (engine.track?.name || "Preset"),
+    loop: { start: +engine.loopStart.toFixed(3), end: +engine.loopEnd.toFixed(3) },
+    snapshot: snapshot(),
+  }, null, 2);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(payload);
+    return "Compliance JSON copied to clipboard.";
+  }
+  downloadBlob(new Blob([payload], { type: "application/json" }), "audio-master-compliance.json");
+  return "Clipboard unavailable — downloaded compliance JSON.";
+}
+
+// ---- Local File & Live Mic Handlers ----
+async function openLocalAudio(file) {
+  if (!file) return;
   try {
-    const resp = await fetch("audio_master_studio.wasm");
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    attachWasm(await resp.arrayBuffer());
-    const urlMode = qs.get("mode");
-    if (urlMode !== null && /^[0-3]$/.test(urlMode)) {
-      wasm.set_mode(Number(urlMode));
-      currentMode = Number(urlMode);
-    }
-    if (reducedMotion) wasm.set_run(0);
-    syncDom(true);
-    render(0.016);
-    requestAnimationFrame(frame);
+    notice(`Decoding ${file.name}…`, 0);
+    if (engine.micActive) await engine.toggleMic();
+    localTrack = await decodeAudioFile(file);
+    loadSourceTrack("local");
+    notice(`Loaded ${localTrack.name} · ${formatClock(localTrack.duration)} · 48 kHz`);
   } catch (err) {
-    const el = $("err");
-    if (el) {
-      el.classList.add("is-visible");
-      el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`;
-    }
+    notice(err && err.message ? err.message : "Could not decode audio file.");
   }
 }
 
-if (typeof window !== "undefined" && typeof fetch === "function") boot();
+async function handleMicToggle() {
+  const res = await engine.toggleMic();
+  if (!res.ok) {
+    notice(res.reason || "Microphone unavailable.");
+    syncUi();
+    return;
+  }
+  const srcSel = $("source");
+  if (srcSel) {
+    const micOpt = srcSel.querySelector('[value="mic"]');
+    if (micOpt) micOpt.hidden = !res.active;
+    srcSel.value = res.active ? "mic" : activeSourceKey;
+  }
+  notice(res.active ? "Live microphone active (input muted to prevent feedback)." : "Live microphone stopped.");
+  syncUi();
+}
+
+// ---- Bind All DOM & Keyboard Controls ----
+function bindControls() {
+  for (const b of all("[data-mode]")) {
+    b.addEventListener("click", () => setMode(Number(b.dataset.mode)));
+  }
+
+  $("about")?.addEventListener("click", () => $("help")?.showModal());
+  $("toggle")?.addEventListener("click", () => setInspector($("inspector").hidden));
+  $("clean")?.addEventListener("click", () => setClean(!document.body.classList.contains("clean")));
+  $("reset")?.addEventListener("click", resetStudio);
+
+  $("wipe-btn")?.addEventListener("click", () => {
+    wipeEnabled = !wipeEnabled;
+    if (wipeEnabled && (wipeTarget < 0.15 || wipeTarget > 0.85)) wipeTarget = 0.5;
+    syncUi();
+  });
+
+  $("source")?.addEventListener("change", async (e) => {
+    const val = e.target.value;
+    if (val === "mic") {
+      if (!engine.micActive) await handleMicToggle();
+      return;
+    }
+    if (engine.micActive) await engine.toggleMic();
+    loadSourceTrack(val);
+  });
+
+  $("open")?.addEventListener("click", () => $("file")?.click());
+  $("file")?.addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (f) openLocalAudio(f);
+  });
+  $("mic")?.addEventListener("click", handleMicToggle);
+
+  // Export dialog
+  $("save")?.addEventListener("click", () => {
+    const note = $("export-note");
+    if (note) note.textContent = "Exports reflect current stage settings and selected loop range.";
+    $("export")?.showModal();
+  });
+  $("exp-png")?.addEventListener("click", async () => {
+    try {
+      await exportPlatePng();
+      $("export")?.close();
+      notice("Saved 1280×800 studio plate PNG.");
+    } catch (e) {
+      if ($("export-note")) $("export-note").textContent = e.message;
+    }
+  });
+  $("exp-wav")?.addEventListener("click", () => {
+    try {
+      exportMasteredWav();
+      $("export")?.close();
+      notice("Exported 48 kHz PCM16 mastered WAV.");
+    } catch (e) {
+      if ($("export-note")) $("export-note").textContent = e.message;
+    }
+  });
+  $("exp-json")?.addEventListener("click", async () => {
+    try {
+      const msg = await copyComplianceJson();
+      $("export")?.close();
+      notice(msg);
+    } catch (e) {
+      if ($("export-note")) $("export-note").textContent = e.message;
+    }
+  });
+
+  // Primary dial + fine step buttons + Quiet mode
+  const dial = $("primary-dial");
+  dial?.addEventListener("input", () => {
+    if (syncingDial) return;
+    applyDialValue(dial.value);
+  });
+  const stepDial = (dir) => {
+    const cfg = DIAL_MODES[currentMode];
+    if (controlsReady && dial && typeof dial.increment === "function") {
+      dial.increment(dir);
+    } else if (dial) {
+      const next = clamp(getDialValueForMode(currentMode) + dir * cfg.step, cfg.min, cfg.max);
+      applyDialValue(next);
+    }
+  };
+  $("dial-down")?.addEventListener("click", () => stepDial(-1));
+  $("dial-up")?.addEventListener("click", () => stepDial(1));
+  $("dial-reset")?.addEventListener("click", () => {
+    const cfg = DIAL_MODES[currentMode];
+    if (controlsReady && dial && typeof dial.reset === "function") dial.reset();
+    else applyDialValue(cfg.origin);
+  });
+  $("quiet")?.addEventListener("click", () => {
+    if (!dial) return;
+    const flat = !dial.hasAttribute("quiet");
+    dial.toggleAttribute("quiet", flat);
+    $("quiet")?.setAttribute("aria-pressed", String(flat));
+  });
+
+  // Mode 0 controls
+  for (const b of all("[data-target]")) {
+    b.addEventListener("click", () => runAction("audio_lufs", 3, Number(b.dataset.target)));
+  }
+  $("lufs-norm")?.addEventListener("click", () => {
+    const l = readLufs();
+    runAction("audio_lufs", l.normalized ? 2 : 1, 0);
+  });
+  $("lufs-soft")?.addEventListener("click", () => runAction("audio_lufs", 4, 0));
+
+  // Mode 1 controls
+  $("dn-wiener")?.addEventListener("click", () => runAction("audio_denoise", 1, 0));
+  $("dn-deess")?.addEventListener("click", () => runAction("audio_denoise", 2, 0));
+  $("dn-declick")?.addEventListener("click", () => runAction("audio_denoise", 3, 0));
+  $("dn-all")?.addEventListener("click", () => runAction("audio_denoise", 4, 0));
+  $("dn-bypass")?.addEventListener("click", () => runAction("audio_denoise", 5, 0));
+  $("dn-preset")?.addEventListener("change", (e) => runAction("audio_denoise", 6, Number(e.target.value)));
+  $("dn-deess-thr")?.addEventListener("input", (e) => setParam(PARAM_IDS.deesser_threshold, Number(e.target.value)));
+  $("dn-click-sig")?.addEventListener("input", (e) => setParam(PARAM_IDS.declick_sigma, Number(e.target.value)));
+
+  // Mode 2 controls
+  for (const b of all("[data-room]")) {
+    b.addEventListener("click", () => {
+      runAction("audio_reverb", 1, Number(b.dataset.room));
+      configureDialForMode(2);
+    });
+  }
+  $("reverb-ping")?.addEventListener("click", () => {
+    pingAge = 0;
+    runAction("audio_reverb", 2, 0);
+    const rv = readReverb();
+    engine.triggerPing(rv.rt60SetS, rv.hfDamping, pingPos.x, pingPos.y);
+  });
+  $("rv-damp")?.addEventListener("input", (e) => setParam(PARAM_IDS.reverb_damping, Number(e.target.value)));
+  $("rv-wet")?.addEventListener("input", (e) => setParam(PARAM_IDS.reverb_wet, Number(e.target.value)));
+  $("rv-predelay")?.addEventListener("input", (e) => setParam(PARAM_IDS.reverb_predelay, Number(e.target.value)));
+  $("rv-er")?.addEventListener("input", (e) => setParam(PARAM_IDS.reverb_er_mix, Number(e.target.value)));
+
+  // Mode 3 controls
+  for (const b of all("[data-container]")) {
+    b.addEventListener("click", () => runAction("audio_codec_pcm", 1, Number(b.dataset.container)));
+  }
+  for (const b of all("[data-signal]")) {
+    b.addEventListener("click", () => runAction("audio_codec_pcm", 3, Number(b.dataset.signal)));
+  }
+  $("codec-tamper")?.addEventListener("click", () => {
+    const c = readCodec();
+    runAction("audio_codec_pcm", c.tamperInjected ? 4 : 2, 0);
+  });
+
+  // Footer transport + waveform trim
+  $("play")?.addEventListener("click", () => dispatch("toggle_run"));
+  $("sound")?.addEventListener("click", async () => {
+    const btn = $("sound");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const ok = await engine.setSound(!engine.soundEnabled);
+      if (!ok && engine.soundEnabled) notice("Audio output is unavailable in this browser.");
+    } catch {
+      notice("Audio output is unavailable in this browser.");
+    } finally {
+      btn.disabled = false;
+      syncUi();
+    }
+  });
+  $("bypass")?.addEventListener("click", () => {
+    engine.setChain({ bypass: !engine.bypass });
+    syncUi();
+    render(0.016);
+  });
+
+  $("timeline")?.addEventListener("input", () => {
+    const tl = $("timeline");
+    if (!tl) return;
+    engine.seek(tl.value);
+    const curEl = $("current");
+    if (curEl) curEl.textContent = formatClock(engine.now());
+    render(0.016);
+  });
+  $("trim")?.addEventListener("rangeinput", ({ detail }) => {
+    setLoopRange(detail.start, detail.end, detail.side);
+  });
+  $("mark-in")?.addEventListener("click", () => setLoopRange(engine.now(), engine.loopEnd));
+  $("mark-out")?.addEventListener("click", () => setLoopRange(engine.loopStart, engine.now()));
+  $("clear")?.addEventListener("click", () => setLoopRange(0, engine.duration));
+
+  // Drag-and-drop audio files anywhere on viewport
+  document.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    document.body.classList.add("dragging");
+  });
+  document.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget) document.body.classList.remove("dragging");
+  });
+  document.addEventListener("drop", (e) => {
+    e.preventDefault();
+    document.body.classList.remove("dragging");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) openLocalAudio(file);
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    if (!ready || e.altKey || e.metaKey || e.ctrlKey || document.querySelector("dialog[open]") ||
+        e.target.matches("input,select,textarea,a") || (e.code === "Space" && e.target.matches("button"))) return;
+    const k = e.key.toLowerCase();
+    if (k >= "1" && k <= "4") { e.preventDefault(); setMode(Number(k) - 1); }
+    else if (k === " ") { e.preventDefault(); dispatch("toggle_run"); }
+    else if (k === "m") { e.preventDefault(); $("sound")?.click(); }
+    else if (k === "b") { e.preventDefault(); $("bypass")?.click(); }
+    else if (k === "w" && currentMode <= 1) { e.preventDefault(); $("wipe-btn")?.click(); }
+    else if (k === "r") { e.preventDefault(); resetStudio(); }
+    else if (k === "i") { e.preventDefault(); $("toggle")?.click(); }
+    else if (k === "f") { e.preventDefault(); $("clean")?.click(); }
+    else if (k === "escape") { setClean(false); }
+    else if (k === "o") { e.preventDefault(); $("open")?.click(); }
+    else if (k === "?") { e.preventDefault(); $("about")?.click(); }
+    else if (k === "[") { e.preventDefault(); $("mark-in")?.click(); }
+    else if (k === "]") { e.preventDefault(); $("mark-out")?.click(); }
+    else if (k === "arrowleft") { e.preventDefault(); engine.seek(Math.max(0, engine.now() - 1)); }
+    else if (k === "arrowright") { e.preventDefault(); engine.seek(Math.min(engine.duration, engine.now() + 1)); }
+  });
+
+  window.addEventListener("studio-motion", () => {
+    setReducedMotion(ui.reduced);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && engine.soundEnabled) engine.pause();
+    syncUi();
+  });
+  new ResizeObserver(() => render(0.016)).observe($("stage"));
+  bindScopeGestures();
+}
+
+// ---- Register Global MCP & Studio Bridges Before Async Boot ----
+const mcpApi = {
+  listTools: () => TOOLS.slice(),
+  callTool,
+  getState: snapshot,
+  snapshot,
+  callMcp,
+  setMode,
+  setParam,
+  step,
+  runAction,
+  dispatch,
+  setEdges,
+  setReducedMotion,
+  attachWasm,
+  navigate(n) {
+    if (!Number.isInteger(n) || n < 0 || n > 3) return { ok: false };
+    setMode(n);
+    return { ok: true };
+  },
+  click(id) {
+    const el = $(id);
+    if (!el || el.disabled || el.hidden) return { ok: false };
+    el.click();
+    return { ok: true };
+  },
+  assertState(name, expected) {
+    const actual = snapshot()[name];
+    return { ok: actual === expected, expected, actual };
+  },
+  mcpTools: () => ({ app: "audio_master_studio", tools: TOOLS.map((t) => t.name) }),
+};
+
+if (typeof window !== "undefined") {
+  window.__BLOODMAGIC_MCP__ = mcpApi;
+  window.__bloodmagic = mcpApi;
+}
+
+// ---- Boot ----
+async function boot() {
+  const qs = new URLSearchParams(window.location.search);
+  if (qs.get("edges")) setEdges(qs.get("edges"));
+  if (qs.get("reduced") === "1" || ui.reduced) reducedMotion = true;
+
+  const [wasmBuf, ctrl] = await Promise.all([
+    fetch("audio_master_studio.wasm").then((r) => {
+      if (!r.ok) throw new Error(`Failed to load audio_master_studio.wasm (HTTP ${r.status})`);
+      return r.arrayBuffer();
+    }),
+    loadControls().catch(() => null),
+    ui.loadFonts(),
+  ]);
+
+  controlsReady = Boolean(ctrl);
+  attachWasm(wasmBuf);
+
+  const initialMode = ui.initialMode(4);
+  wasm.lufs_action(3, 1); // Default target: Streaming (-14 LUFS)
+  wasm.lufs_action(1, 0); // Default Normalize ON so A/B Wipe immediately shows Raw vs Mastered!
+  wasm.set_mode(initialMode);
+  currentMode = initialMode;
+
+  bindControls();
+  loadSourceTrack(String(readLufs().sourceId));
+  configureDialForMode(currentMode);
+
+  const dial = $("primary-dial");
+  if (dial && (reducedMotion || qs.get("quiet") === "1")) {
+    dial.setAttribute("quiet", "");
+    $("quiet")?.setAttribute("aria-pressed", "true");
+  }
+
+  const narrowMq = window.matchMedia("(max-width: 820px)");
+  narrowMq.addEventListener("change", (ev) => {
+    if (ev.matches && !qs.has("panel")) setInspector(false);
+  });
+  setInspector(qs.has("panel") ? qs.get("panel") === "1" : window.innerWidth > 820);
+  if (qs.get("clean") === "1") setClean(true);
+  if (reducedMotion || qs.get("still") === "1") {
+    engine.pause();
+    wasm.set_run(0);
+  }
+
+  ready = true;
+  syncEngineChain();
+  syncUi();
+  render(0.016);
+  rafId = requestAnimationFrame(tick);
+}
+
+if (typeof window !== "undefined" && typeof fetch === "function") {
+  boot().catch((err) => {
+    notice(`WASM boot failed: ${err && err.message ? err.message : String(err)}`, 0);
+  });
+}
