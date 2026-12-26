@@ -36,7 +36,7 @@ struct CryptoBenchUniforms {
     float4 switch_col[3];       // 544..592: (r, g, b, pad)
 
     float4 card_rect[4];        // 592..656: (x, y, w, h)
-    float4 card_fx[4];          // 656..720: (r, g, b, flash_glow)
+    float4 card_fx[4];          // 656..720: (r, g, b, active_01)
     float4 card_spark[16];      // 720..976: 4 cards x 16 sparkline points
 
     float4 scope_trace[32];     // 976..1488: 128-point phosphor trace (mode 2 entropy/ARX)
@@ -79,17 +79,31 @@ constant uint CW_TILE_RECT_CAP = 512u;
 constant uint CW_TILE_LINE_CAP = 512u;
 constant uint CW_TILE_DOT_CAP = 256u;
 
-static inline float4 cw_unpack(uint p) {
-    return float4(
-        float(p & 255u) / 255.0f,
-        float((p >> 8u) & 255u) / 255.0f,
-        float((p >> 16u) & 255u) / 255.0f,
-        float((p >> 24u) & 255u) / 255.0f
-    );
+// PostIndustrial Prestige linear-space palette constants (exact sRGB -> linear)
+constant float3 CW_BED    = float3(0.00152f, 0.00182f, 0.00213f); // #050607
+constant float3 CW_FACE   = float3(0.00439f, 0.00518f, 0.00605f); // #0e1012
+constant float3 CW_RAISED = float3(0.01096f, 0.01298f, 0.01520f); // #1b1e21
+constant float3 CW_RULE   = float3(0.02956f, 0.03560f, 0.04092f); // #303539
+constant float3 CW_EDGE   = float3(0.13843f, 0.16513f, 0.17789f); // #687175
+constant float3 CW_INK    = float3(0.89627f, 0.88792f, 0.83077f); // #f3f2eb
+constant float3 CW_SEC    = float3(0.55834f, 0.59720f, 0.59720f); // #c5cbcb
+constant float3 CW_MUTED  = float3(0.33716f, 0.38643f, 0.40198f); // #9da7aa
+constant float3 CW_ORANGE = float3(1.00000f, 0.16513f, 0.04667f); // #ff713d
+constant float3 CW_ICE    = float3(0.33245f, 0.59720f, 0.70838f); // #9ccbdb
+constant float3 CW_OK     = float3(0.32778f, 0.68669f, 0.44520f); // #9bd8b2
+constant float3 CW_WARN   = float3(0.92158f, 0.59720f, 0.17144f); // #f6cb73
+constant float3 CW_FAULT  = float3(1.00000f, 0.21953f, 0.18116f); // #ff8176
+
+static inline float cw_srgb_to_lin_1(float c) {
+    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
-static inline float3 cw_srgb_to_lin(float3 c) {
-    return pow(clamp(c, 0.0f, 1.0f), float3(2.2f));
+static inline float4 cw_unpack_lin(uint p) {
+    float r = float(p & 255u) / 255.0f;
+    float g = float((p >> 8u) & 255u) / 255.0f;
+    float b = float((p >> 16u) & 255u) / 255.0f;
+    float a = float((p >> 24u) & 255u) / 255.0f;
+    return float4(cw_srgb_to_lin_1(r), cw_srgb_to_lin_1(g), cw_srgb_to_lin_1(b), a);
 }
 
 static inline float3 cw_over(float3 dst, float3 src, float a) {
@@ -97,12 +111,14 @@ static inline float3 cw_over(float3 dst, float3 src, float a) {
     return dst * (1.0f - c) + src * c;
 }
 
-static inline float cw_sd_rrect(float2 p, float4 box, float r) {
-    float2 half_sz = box.zw * 0.5f;
-    float2 c = box.xy + half_sz;
-    float cr = clamp(r, 0.0f, min(half_sz.x, half_sz.y));
-    float2 q = fabs(p - c) - (half_sz - cr);
-    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - cr;
+static inline bool cw_in_box(float2 p, float4 box) {
+    return p.x >= box.x && p.x < box.x + box.z && p.y >= box.y && p.y < box.y + box.w;
+}
+
+static inline bool cw_on_border_1px(float2 p, float4 box) {
+    if (!cw_in_box(p, box)) return false;
+    return p.x < box.x + 1.0f || p.x >= box.x + box.z - 1.0f
+        || p.y < box.y + 1.0f || p.y >= box.y + box.w - 1.0f;
 }
 
 static inline float cw_sd_seg(float2 p, float2 a, float2 b) {
@@ -148,62 +164,45 @@ static inline void cw_apply_rect(
     float2 p,
     float2 uv,
     RectCmd rc,
-    float aa,
     constant SurfaceFxUniforms& sfx
 ) {
     float4 box = float4(rc.x, rc.y, rc.w, rc.h);
-    float4 fc = cw_unpack(rc.fill_rgba);
-    float4 bc = cw_unpack(rc.border_rgba);
-    float3 f_lin = cw_srgb_to_lin(fc.rgb);
-    float3 b_lin = cw_srgb_to_lin(bc.rgb);
-    float d = cw_sd_rrect(p, box, rc.radius);
+    if (!cw_in_box(p, box)) return;
 
-    if ((rc.flags & 1u) != 0u && d > -1.0f && d < 18.0f) {
-        float sd_sh = cw_sd_rrect(p - float2(0.0f, 3.5f), box, rc.radius);
-        if (sd_sh > -1.0f) {
-            col = cw_over(col, float3(0.0f), exp(-max(sd_sh, 0.0f) * 0.22f) * 0.45f);
-        }
-    }
-    if ((rc.flags & 4u) != 0u && d > -2.0f && d < 16.0f) {
-        float g = exp(-max(d, 0.0f) * 0.24f) * bc.a;
-        col += b_lin * g * 0.26f;
-        bloom += g * 0.30f;
-    }
-    if (fc.a > 0.001f && d < aa + 0.5f) {
-        float3 fill_c = f_lin;
-        float v_frac = clamp((p.y - rc.y) / max(rc.h, 1.0f), 0.0f, 1.0f);
+    float4 fc = cw_unpack_lin(rc.fill_rgba);
+    float4 bc = cw_unpack_lin(rc.border_rgba);
+
+    if (fc.a > 0.001f) {
+        float3 fill_rgb = fc.rgb;
         if ((rc.flags & 16u) != 0u) {
             float spot = eval_cursor_sheen(sfx, uv);
-            fill_c = fill_c * (1.06f - 0.14f * v_frac) + sfx.cursor_light_color.rgb * spot * 0.007f;
-        } else if ((rc.flags & 32u) != 0u) {
-            float inset = exp(-max(p.y - rc.y, 0.0f) * 0.30f) * 0.008f;
-            fill_c = max(fill_c - inset, 0.0f);
+            fill_rgb += CW_RULE * (spot * 0.025f);
         }
-        float eff_a = (fc.a < 0.72f) ? pow(fc.a, 1.80f) : fc.a;
-        float m = eff_a * smoothstep(aa, -aa, d);
-        col = cw_over(col, fill_c, m);
-        if ((rc.flags & 128u) != 0u) {
-            bloom += m * 0.28f;
-        }
+        col = (fc.a >= 0.995f) ? fill_rgb : cw_over(col, fill_rgb, fc.a);
     }
+
+    if ((rc.flags & 128u) != 0u && bc.a > 0.001f && p.y < rc.y + 2.0f) {
+        col = cw_over(col, bc.rgb, bc.a);
+        if ((rc.flags & 4u) != 0u) bloom += 0.08f;
+        return;
+    }
+
     if (rc.border_w > 0.01f && bc.a > 0.001f) {
-        float bd = fabs(d + rc.border_w * 0.5f) - rc.border_w * 0.5f;
-        if (bd < aa + 0.5f) {
+        float bw = max(1.0f, floor(rc.border_w + 0.5f));
+        bool on_edge = (p.x < rc.x + bw || p.x >= rc.x + rc.w - bw
+                     || p.y < rc.y + bw || p.y >= rc.y + rc.h - bw);
+        if (on_edge) {
             float mask = 1.0f;
             if ((rc.flags & 2u) != 0u) {
                 float perim = (p.x - rc.x) + (p.y - rc.y);
                 mask = (fmod(fabs(perim), 10.0f) < 5.5f) ? 1.0f : 0.0f;
             }
-            float3 rim_c = b_lin;
-            float rim_a = bc.a;
-            if ((rc.flags & 16u) != 0u) {
-                float top_e = smoothstep(3.0f, 0.0f, p.y - rc.y);
-                rim_c = mix(rim_c, float3(0.65f, 0.74f, 0.86f), top_e * 0.42f);
-                rim_a = clamp(rim_a + top_e * 0.22f, 0.0f, 1.0f);
+            float3 rim_rgb = bc.rgb;
+            if ((rc.flags & 16u) != 0u && p.y < rc.y + bw) {
+                rim_rgb = cw_over(rim_rgb, CW_EDGE, 0.25f);
             }
-            float bm = min(rim_a * mask, 1.0f) * smoothstep(aa, -aa, bd);
-            col = cw_over(col, rim_c, bm);
-            if ((rc.flags & 4u) != 0u) bloom += bm * 0.34f;
+            col = cw_over(col, rim_rgb, min(bc.a * mask, 1.0f));
+            if ((rc.flags & 4u) != 0u) bloom += 0.06f;
         }
     }
 }
@@ -212,48 +211,37 @@ static inline void cw_apply_line(thread float3& col, thread float& bloom, float2
     float2 a = float2(ln.x0, ln.y0);
     float2 b = float2(ln.x1, ln.y1);
     float d = cw_sd_seg(p, a, b) - ln.width * 0.5f;
-    float4 c = cw_unpack(ln.rgba);
-    float3 c_lin = cw_srgb_to_lin(c.rgb);
-    if ((ln.flags & 8u) != 0u && d < 12.0f) {
-        float halo = exp(-max(d, 0.0f) * 0.32f) * 0.36f + exp(-max(d, 0.0f) * 0.14f) * 0.10f;
-        col += c_lin * halo * c.a;
-        bloom += halo * c.a * 0.55f;
+    if (d > aa + 2.0f) return;
+    float4 c = cw_unpack_lin(ln.rgba);
+    float mask = 1.0f;
+    if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
+        float2 ba = b - a;
+        float along = dot(p - a, normalize(ba + float2(1.0e-5f, 0.0f)));
+        mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
     }
-    if (d < aa + 1.0f) {
-        float mask = 1.0f;
-        if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
-            float2 ba = b - a;
-            float along = dot(p - a, normalize(ba + float2(1.0e-5f, 0.0f)));
-            mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
-        }
-        float lm = c.a * mask * smoothstep(aa, -aa, d);
-        col = cw_over(col, c_lin * (((ln.flags & 8u) != 0u) ? 1.25f : 1.0f), lm);
-        if ((ln.flags & 8u) != 0u) bloom += lm * 0.45f;
+    float lm = c.a * mask * smoothstep(aa, -aa, d);
+    col = cw_over(col, c.rgb, lm);
+    if ((ln.flags & 8u) != 0u) {
+        float edge = exp(-max(d, 0.0f) * 1.25f) * 0.08f * c.a * mask;
+        col += c.rgb * edge;
+        bloom += lm * 0.12f;
     }
 }
 
 static inline void cw_apply_dot(thread float3& col, thread float& bloom, float2 p, DotCmd dt, float aa) {
     float d = length(p - float2(dt.x, dt.y)) - dt.r;
-    float4 c = cw_unpack(dt.rgba);
-    float3 c_lin = cw_srgb_to_lin(c.rgb);
-    if (dt.glow > 0.01f && d < dt.r * 3.0f + 14.0f) {
-        float g = exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a;
-        col += c_lin * g * 0.56f;
-        bloom += g * 0.58f;
-    }
+    if (d > aa + 3.0f) return;
+    float4 c = cw_unpack_lin(dt.rgba);
     if ((dt.flags & 2u) != 0u) {
-        float half_w = ((dt.flags & 4u) != 0u) ? 0.65f : 1.25f;
+        float half_w = ((dt.flags & 4u) != 0u) ? 0.65f : 1.10f;
         float rd = fabs(d) - half_w;
         if (rd < aa + 1.0f) {
-            float rm = c.a * smoothstep(aa, -aa, rd);
-            col = cw_over(col, c_lin * 1.15f, rm);
-            if (dt.glow > 0.01f) bloom += rm * 0.45f;
+            col = cw_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
         }
     } else if (d < aa + 1.0f) {
         float dm = c.a * smoothstep(aa, -aa, d);
-        float3 core_c = (dt.glow > 1.5f) ? mix(c_lin, float3(1.0f, 0.99f, 0.96f), 0.45f) : c_lin;
-        col = cw_over(col, core_c * 1.2f, dm);
-        if (dt.glow > 0.01f) bloom += dm * 0.72f;
+        col = cw_over(col, c.rgb, dm);
+        if (dt.glow > 0.5f) bloom += dm * 0.12f;
     }
 }
 
@@ -276,33 +264,31 @@ static inline void cw_draw_knob(
 
     float hover = arc.w;
     float3 acc = kcol.rgb;
-    float arc_r = rad + 8.5f;
-    float arc_half_w = 1.65f;
+    float arc_r = rad + 8.0f;
+    float arc_hw = 1.55f;
     float p_ang = atan2(dp.x, -dp.y);
     float min_ang = -2.3561945f;
     float max_ang =  2.3561945f;
 
-    float d_ring = fabs(r - arc_r) - arc_half_w;
+    float d_ring = fabs(r - arc_r) - arc_hw;
     if (p_ang >= min_ang - 0.05f && p_ang <= max_ang + 0.05f) {
-        float in_span = smoothstep(min_ang - 0.04f, min_ang + 0.02f, p_ang)
-                      * (1.0f - smoothstep(max_ang - 0.02f, max_ang + 0.04f, p_ang));
-        col = cw_over(col, float3(0.018f, 0.022f, 0.028f), smoothstep(0.95f, -0.65f, d_ring) * in_span * 0.92f);
+        float in_span = smoothstep(min_ang - 0.03f, min_ang + 0.02f, p_ang)
+                      * (1.0f - smoothstep(max_ang - 0.02f, max_ang + 0.03f, p_ang));
+        col = cw_over(col, CW_RULE * 0.72f, smoothstep(0.85f, -0.55f, d_ring) * in_span);
 
         float a_lo = min(arc.x, arc.y);
         float a_hi = max(arc.x, arc.y);
         if (a_hi - a_lo > 0.01f) {
-            float act_span = smoothstep(a_lo - 0.03f, a_lo + 0.02f, p_ang)
-                           * (1.0f - smoothstep(a_hi - 0.02f, a_hi + 0.03f, p_ang));
-            float led_core = smoothstep(0.85f, -0.55f, d_ring) * act_span;
-            float led_halo = exp(-max(d_ring, 0.0f) * 0.46f) * act_span;
-            float3 led_c = mix(acc, float3(1.0f, 0.98f, 0.94f), 0.26f * led_core);
-            col += led_c * led_core * (0.95f + 0.22f * hover) + acc * led_halo * (0.20f + 0.12f * hover);
-            bloom += (led_core * 0.42f + led_halo * 0.14f);
+            float act = smoothstep(a_lo - 0.02f, a_lo + 0.02f, p_ang)
+                      * (1.0f - smoothstep(a_hi - 0.02f, a_hi + 0.03f, p_ang));
+            float lc = smoothstep(0.75f, -0.50f, d_ring) * act;
+            col = cw_over(col, acc * (0.94f + 0.06f * hover), lc);
+            bloom += lc * 0.12f;
         }
     }
 
     int detents = int(kcol.w + 0.5f);
-    if (detents >= 2 && r >= arc_r + 3.2f && r <= arc_r + 9.5f) {
+    if (detents >= 2 && r >= arc_r + 3.0f && r <= arc_r + 9.2f) {
         float steps = float(detents - 1);
         float u = (p_ang - min_ang) / (max_ang - min_ang);
         if (u >= -0.04f && u <= 1.04f) {
@@ -310,53 +296,46 @@ static inline void cw_draw_knob(
             float t_ang = min_ang + (nearest / steps) * (max_ang - min_ang);
             float2 td = float2(sin(t_ang), -cos(t_ang));
             float is_end = (nearest < 0.5f || nearest > steps - 0.5f || fabs(nearest - steps * 0.5f) < 0.5f) ? 1.0f : 0.0f;
-            float dtick = cw_sd_seg(dp, td * (arc_r + 4.0f), td * (arc_r + (is_end > 0.5f ? 8.2f : 6.4f))) - (is_end > 0.5f ? 0.65f : 0.45f);
-            float active_tick = (t_ang <= arc.y + 0.04f) ? 1.0f : 0.0f;
-            float3 tc = mix(float3(0.24f, 0.27f, 0.32f), acc * 0.95f, active_tick * 0.85f);
-            col = cw_over(col, tc, smoothstep(0.75f, -0.55f, dtick) * (0.58f + 0.35f * is_end));
+            float dtick = cw_sd_seg(dp, td * (arc_r + 3.8f), td * (arc_r + (is_end > 0.5f ? 7.8f : 6.0f))) - (is_end > 0.5f ? 0.55f : 0.40f);
+            float active_t = (t_ang <= arc.y + 0.04f) ? 1.0f : 0.0f;
+            float3 tc = mix(CW_RULE * 1.4f, acc * 0.85f, active_t * 0.78f);
+            col = cw_over(col, tc, smoothstep(0.70f, -0.45f, dtick) * (0.65f + 0.30f * is_end));
         }
     }
 
-    float d_sh = length(p - (c + float2(0.0f, 3.8f))) - (rad + 1.2f);
-    if (d_sh < 12.0f) {
-        col = cw_over(col, float3(0.0f), exp(-max(d_sh, 0.0f) * 0.24f) * 0.62f);
+    float d_sh = length(p - (c + float2(0.0f, 2.2f))) - (rad + 0.8f);
+    if (d_sh < 6.0f) {
+        col = cw_over(col, CW_BED, exp(-max(d_sh, 0.0f) * 0.55f) * 0.52f);
     }
 
     float d_cap = r - rad;
     if (d_cap < 1.5f) {
-        float cap_m = smoothstep(0.85f, -0.75f, d_cap);
+        float cm = smoothstep(0.80f, -0.70f, d_cap);
         float rn = clamp(r / max(rad, 1.0f), 0.0f, 1.0f);
         float knurl = 0.5f + 0.5f * cos(p_ang * 48.0f);
-        float is_knurl = smoothstep(0.80f, 0.86f, rn);
-        float bevel_ring = exp(-pow((rn - 0.82f) * 26.0f, 2.0f));
-        float lathe = 0.92f + 0.08f * sin(r * 5.2f);
-
+        float is_kn = smoothstep(0.81f, 0.87f, rn);
+        float bev = exp(-pow((rn - 0.82f) * 28.0f, 2.0f));
+        float lathe = 0.94f + 0.06f * sin(r * 4.8f);
         float2 uv = p * inv_vp;
         float2 ldir = normalize(sfx.cursor_light_pos.xy - uv + float2(0.001f, -0.22f));
-        float top_light = clamp(0.55f - 0.45f * (dp.y / max(rad, 1.0f)), 0.0f, 1.0f);
-        float cone_spec = pow(max(0.0f, 1.0f - fabs(dot(normalize(dp + float2(1e-4f, 0.0f)), ldir))), 6.0f);
-        float rim_catch = smoothstep(0.86f, 0.99f, rn) * (0.35f + 0.65f * top_light);
-
-        float3 face_c = float3(0.018f, 0.020f, 0.025f) * lathe * (0.82f + 0.42f * top_light)
-                      + float3(0.085f, 0.098f, 0.125f) * cone_spec * (1.0f - is_knurl) * (0.45f + 0.35f * hover)
-                      + float3(0.14f, 0.16f, 0.20f) * bevel_ring * (0.35f + 0.45f * top_light);
-        float3 knurl_c = float3(0.007f, 0.008f, 0.010f) * (0.65f + 0.70f * knurl)
-                       + float3(0.11f, 0.13f, 0.16f) * rim_catch * 0.48f;
-        float3 cap_c = mix(face_c, knurl_c, is_knurl) + acc * (0.04f * hover + 0.09f * bevel_ring * hover);
-
-        float edge_hl = exp(-pow(fabs(d_cap + 0.6f) * 1.8f, 2.0f)) * (0.28f + 0.55f * top_light);
-        cap_c += mix(float3(0.50f, 0.56f, 0.64f), acc, 0.28f * hover) * edge_hl * 0.55f;
-        col = cw_over(col, cap_c, cap_m);
+        float tl = clamp(0.55f - 0.45f * (dp.y / max(rad, 1.0f)), 0.0f, 1.0f);
+        float cspec = pow(max(0.0f, 1.0f - fabs(dot(normalize(dp + float2(1e-4f, 0.0f)), ldir))), 7.0f);
+        float3 face = CW_RAISED * lathe * (0.86f + 0.24f * tl)
+                    + CW_EDGE * cspec * (1.0f - is_kn) * (0.14f + 0.12f * hover)
+                    + CW_RULE * bev * (0.55f + 0.40f * tl);
+        float3 kn_c = CW_FACE * (0.72f + 0.58f * knurl)
+                    + CW_RULE * (0.18f + 0.22f * tl);
+        float3 cap_c = mix(face, kn_c, is_kn);
+        float ehl = exp(-pow(fabs(d_cap + 0.5f) * 2.0f, 2.0f));
+        cap_c = cw_over(cap_c, mix(CW_RULE, CW_EDGE, 0.35f + 0.40f * tl + 0.25f * hover), ehl * 0.85f);
+        col = cw_over(col, cap_c, cm);
 
         float2 pdir = float2(sin(ang), -cos(ang));
-        float d_ptr = cw_sd_seg(dp, pdir * (rad * 0.32f), pdir * (rad * 0.78f)) - 1.45f;
-        if (d_ptr < 6.0f) {
-            float pm = smoothstep(0.75f, -0.55f, d_ptr);
-            float pg = exp(-max(d_ptr, 0.0f) * 0.48f);
-            float3 pc = mix(acc, float3(1.0f, 0.99f, 0.96f), 0.52f);
-            col = cw_over(col, pc * 1.18f, pm);
-            col += acc * pg * 0.34f;
-            bloom += pm * 0.75f + pg * 0.25f;
+        float d_ptr = cw_sd_seg(dp, pdir * (rad * 0.30f), pdir * (rad * 0.78f)) - 1.35f;
+        if (d_ptr < 3.0f) {
+            float pm = smoothstep(0.65f, -0.50f, d_ptr);
+            col = cw_over(col, acc, pm);
+            bloom += pm * 0.14f;
         }
     }
 }
@@ -369,8 +348,9 @@ static inline void cw_draw_fader(
     float4 val,
     float4 fcol
 ) {
-    if (p.x < track.x - 18.0f || p.x > track.x + track.z + 20.0f ||
-        p.y < track.y - 8.0f || p.y > track.y + track.w + 8.0f) return;
+    if (track.z <= 1.0f) return;
+    if (p.x < track.x - 16.0f || p.x > track.x + track.z + 16.0f ||
+        p.y < track.y - 6.0f || p.y > track.y + track.w + 6.0f) return;
 
     float level = clamp(val.x, 0.0f, 1.0f);
     float peak = clamp(val.y, 0.0f, 1.0f);
@@ -383,62 +363,53 @@ static inline void cw_draw_fader(
         float t_idx = round(ny * 8.0f);
         float ty = track.y + (t_idx / 8.0f) * track.w;
         float is_maj = (fmod(t_idx, 2.0f) < 0.5f) ? 1.0f : 0.0f;
-        float x0 = track.x - (is_maj > 0.5f ? 10.5f : 7.5f);
-        float dt = cw_sd_seg(p, float2(x0, ty), float2(track.x - 3.5f, ty)) - 0.45f;
-        col = cw_over(col, float3(0.38f, 0.44f, 0.52f), smoothstep(0.7f, -0.5f, dt) * (0.45f + 0.35f * is_maj));
+        float x0 = track.x - (is_maj > 0.5f ? 11.0f : 7.5f);
+        if (p.x >= x0 && p.x <= track.x - 3.0f && fabs(p.y - ty) < 0.6f) {
+            col = cw_over(col, is_maj > 0.5f ? CW_EDGE : CW_RULE, 0.90f);
+        }
     }
 
-    float d_tr = cw_sd_rrect(p, track, 3.0f);
-    if (d_tr < 2.0f) {
-        col = cw_over(col, float3(0.015f, 0.018f, 0.024f), smoothstep(0.75f, -0.65f, d_tr));
-        float rim = exp(-pow(fabs(d_tr) * 1.6f, 2.0f));
-        col = cw_over(col, float3(0.20f, 0.24f, 0.30f), rim * 0.48f);
-
-        if (d_tr < -0.6f) {
-            float y_from_bot = clamp(1.0f - (p.y - track.y) / max(track.w, 1.0f), 0.0f, 1.0f);
-            float seg_f = fract(y_from_bot * 24.0f);
-            float seg_m = smoothstep(0.10f, 0.22f, seg_f) * (1.0f - smoothstep(0.84f, 0.94f, seg_f));
-            float3 seg_c = (y_from_bot > 0.85f) ? float3(0.20f, 0.95f, 0.64f)
-                         : (y_from_bot > 0.55f) ? float3(0.20f, 0.88f, 1.00f)
-                         :                        fcol.rgb;
-            if (y_from_bot <= level) {
-                col = cw_over(col, seg_c * 1.12f, seg_m * 0.92f);
-                bloom += seg_m * 0.38f;
-            } else {
-                col = cw_over(col, seg_c * 0.12f, seg_m * 0.42f);
+    if (cw_in_box(p, track)) {
+        col = CW_BED;
+        if (cw_on_border_1px(p, track)) {
+            col = CW_RULE;
+        } else if (p.x >= track.x + 2.0f && p.x < track.x + track.z - 2.0f) {
+            float y_bot = clamp(1.0f - (p.y - track.y) / max(track.w, 1.0f), 0.0f, 1.0f);
+            float seg = fract(y_bot * 20.0f);
+            if (seg >= 0.16f && seg <= 0.84f) {
+                float3 sc = (y_bot > 0.85f) ? CW_OK : fcol.rgb;
+                if (y_bot <= level) {
+                    col = sc;
+                    bloom += 0.08f;
+                } else {
+                    col = cw_over(CW_BED, sc, 0.11f);
+                }
             }
         }
     }
 
-    float ref_y = track.y + (1.0f - ref_v) * track.w;
-    float d_ref = cw_sd_seg(p, float2(track.x - 3.0f, ref_y), float2(track.x + track.z + 3.0f, ref_y)) - 0.6f;
-    if (d_ref < 2.0f) {
-        col = cw_over(col, float3(0.98f, 0.74f, 0.20f), smoothstep(0.7f, -0.5f, d_ref) * 0.85f);
+    float ry = floor(track.y + (1.0f - ref_v) * track.w);
+    if (p.x >= track.x - 2.0f && p.x <= track.x + track.z + 2.0f && fabs(p.y - ry) < 0.65f) {
+        col = CW_WARN;
     }
 
     if (peak > 0.02f) {
-        float py = track.y + (1.0f - peak) * track.w;
-        float4 pbox = float4(track.x - 1.5f, py - 1.25f, track.z + 3.0f, 2.5f);
-        float dp = cw_sd_rrect(p, pbox, 1.0f);
-        if (dp < 6.0f) {
-            float pm = smoothstep(0.75f, -0.55f, dp);
-            float3 pc = float3(0.96f, 1.00f, 0.94f);
-            col = cw_over(col, pc * 1.2f, pm);
-            bloom += pm * 0.72f;
+        float py = floor(track.y + (1.0f - peak) * track.w);
+        float4 pbox = float4(track.x - 1.0f, py - 1.0f, track.z + 2.0f, 2.0f);
+        if (cw_in_box(p, pbox)) {
+            col = CW_INK;
         }
     }
 
-    // Round machined fader thumb cap
-    float ty = track.y + (1.0f - thumb_v) * (track.w - 10.0f) + 5.0f;
-    float2 tc = float2(track.x + track.z + 9.0f, ty);
-    float d_cap = length(p - tc) - 5.2f;
-    if (d_cap < 3.0f) {
-        float cm = smoothstep(0.75f, -0.60f, d_cap);
-        float3 cc = mix(float3(0.18f, 0.21f, 0.26f), fcol.rgb, 0.28f + 0.30f * hover);
-        col = cw_over(col, cc, cm);
-        float dot_c = smoothstep(2.0f, 1.0f, length(p - tc));
-        col = cw_over(col, fcol.rgb * 1.25f, dot_c);
-        bloom += dot_c * 0.45f;
+    float ty = floor(track.y + (1.0f - thumb_v) * (track.w - 9.0f));
+    float4 cap = float4(track.x - 4.0f, ty, track.z + 8.0f, 9.0f);
+    if (cw_in_box(p, cap)) {
+        col = cw_over(CW_RAISED, fcol.rgb, 0.12f + 0.18f * hover);
+        if (cw_on_border_1px(p, cap)) {
+            col = CW_EDGE;
+        } else if (fabs(p.y - (ty + 4.5f)) < 0.75f) {
+            col = fcol.rgb;
+        }
     }
 }
 
@@ -448,46 +419,29 @@ static inline void cw_draw_switch(
     float2 p,
     float4 rect,
     float4 state,
-    float4 scol,
-    constant SurfaceFxUniforms& sfx,
-    float2 inv_vp
+    float4 scol
 ) {
-    float d = cw_sd_rrect(p, rect, 6.0f);
-    if (d > 8.0f) return;
+    if (rect.z <= 1.0f || !cw_in_box(p, rect)) return;
 
-    float active = clamp(state.x, 0.0f, 1.0f);
-    float press = clamp(state.y, 0.0f, 1.0f);
-    float led_b = clamp(state.z, 0.0f, 1.0f);
-    float hover = clamp(state.w, 0.0f, 1.0f);
+    float act = clamp(state.x, 0.0f, 1.0f);
     float3 acc = scol.rgb;
+    bool active = act > 0.5f;
 
-    if (d > 0.0f) {
-        col = cw_over(col, float3(0.0f), exp(-d * 0.38f) * (0.44f - 0.18f * press));
+    col = active ? cw_over(CW_RAISED, acc, 0.05f) : CW_BED;
+    if (cw_on_border_1px(p, rect)) {
+        col = active ? CW_EDGE : CW_RULE;
+        if (p.x < rect.x + 1.0f && active) col = acc;
+        return;
+    }
+    if (p.x < rect.x + 2.0f) {
+        col = active ? acc : CW_RULE;
         return;
     }
 
-    float v_g = clamp((p.y - rect.y) / max(rect.w, 1.0f), 0.0f, 1.0f);
-    float3 cap_top = mix(float3(0.015f, 0.018f, 0.024f), acc * 0.09f, active * 0.85f);
-    float3 cap_bot = mix(float3(0.008f, 0.010f, 0.014f), acc * 0.04f, active * 0.85f);
-    float3 sw_c = mix(cap_top, cap_bot, v_g);
-    sw_c += sfx.cursor_light_color.rgb * eval_cursor_sheen(sfx, p * inv_vp) * (0.008f + 0.010f * hover);
-    col = cw_over(col, sw_c, smoothstep(0.75f, -0.75f, d));
-
-    // Machined 1px top catch rim
-    float rim = exp(-pow(fabs(d + 0.5f) * 1.85f, 2.0f));
-    float3 rim_c = mix(float3(0.24f, 0.28f, 0.35f), acc, 0.25f + 0.55f * active);
-    col = cw_over(col, rim_c * (0.65f + 0.35f * (1.0f - v_g)), rim * 0.78f);
-
-    // Physical backlit hardware status LED jewel on left edge
-    float2 lp = float2(rect.x + 15.0f, rect.y + rect.w * 0.5f);
-    float dl = length(p - lp);
-    if (dl < 12.0f) {
-        float lm = smoothstep(3.6f, 2.4f, dl);
-        float lg = exp(-dl * 0.30f) * max(active, led_b);
-        float3 lc = mix(float3(0.14f, 0.16f, 0.20f), mix(acc, float3(1.0f, 0.99f, 0.96f), 0.42f), max(active, led_b));
-        col = cw_over(col, lc * (0.75f + 0.55f * active), lm);
-        col += acc * lg * 0.45f;
-        bloom += (lm * 0.65f + lg * 0.32f) * max(active, led_b);
+    float4 pip = float4(rect.x + 10.0f, floor(rect.y + rect.w * 0.5f - 3.0f), 6.0f, 6.0f);
+    if (cw_in_box(p, pip)) {
+        col = active ? acc : CW_RULE;
+        if (active) bloom += 0.08f;
     }
 }
 
@@ -498,55 +452,38 @@ static inline void cw_draw_readout_card(
     uint card_i,
     float4 rect,
     float4 fx,
-    constant float4* sparks,
-    constant SurfaceFxUniforms& sfx,
-    float2 inv_vp
+    constant float4* sparks
 ) {
-    float d = cw_sd_rrect(p, rect, 7.0f);
-    if (d > 8.0f) return;
+    if (!cw_in_box(p, rect)) return;
 
     float3 acc = fx.rgb;
-    float flash = clamp(fx.w, 0.0f, 1.0f);
-    if (d > 0.0f) {
-        col = cw_over(col, float3(0.0f), exp(-d * 0.38f) * 0.36f);
+    bool is_active = fx.w > 0.08f;
+
+    col = is_active ? cw_over(CW_BED, CW_FACE, 0.55f) : CW_BED;
+    if (cw_on_border_1px(p, rect)) {
+        col = is_active ? CW_EDGE : CW_RULE;
+        if (p.x < rect.x + 1.0f && is_active) col = acc;
+        return;
+    }
+    if (p.x < rect.x + 3.0f) {
+        col = is_active ? acc : CW_RULE;
         return;
     }
 
-    float v_grad = clamp((p.y - rect.y) / max(rect.w, 1.0f), 0.0f, 1.0f);
-    float3 glass = mix(float3(0.0055f, 0.0068f, 0.0095f), float3(0.0028f, 0.0036f, 0.0052f), v_grad);
-    glass += acc * flash * 0.055f;
-    float spot = eval_cursor_sheen(sfx, p * inv_vp);
-    glass += sfx.cursor_light_color.rgb * spot * 0.008f;
-    col = cw_over(col, glass, smoothstep(0.75f, -0.75f, d));
-
-    if (flash > 0.01f) {
-        float cx = rect.x + (1.0f - flash) * rect.z;
-        float dx = fabs(p.x - cx) / max(rect.z * 0.20f, 8.0f);
-        float band = exp(-dx * dx) * flash;
-        col += acc * band * 0.11f;
-        bloom += band * 0.12f;
-    }
-
-    if (p.x < rect.x + 3.0f && p.y > rect.y + 6.0f && p.y < rect.y + rect.w - 6.0f) {
-        float bm = smoothstep(rect.x + 3.0f, rect.x + 2.0f, p.x);
-        col = cw_over(col, acc * (0.85f + 0.35f * flash), bm);
-        bloom += bm * 0.28f;
-    }
-
-    // Inline 16-point micro-sparkline on right sub-region of OLED card
-    float sx0 = rect.x + rect.z - 94.0f;
+    float sx0 = rect.x + rect.z * 0.58f;
     float sx1 = rect.x + rect.z - 12.0f;
-    float sy0 = rect.y + 28.0f;
-    float sy1 = rect.y + rect.w - 11.0f;
-    if (p.x >= sx0 - 6.0f && p.x <= sx1 + 6.0f && p.y >= sy0 - 6.0f && p.y <= sy1 + 6.0f) {
+    float sy0 = rect.y + 24.0f;
+    float sy1 = rect.y + rect.w - 10.0f;
+    if (p.x >= sx0 - 4.0f && p.x <= sx1 + 4.0f && p.y >= sy0 - 4.0f && p.y <= sy1 + 4.0f) {
         float sw = sx1 - sx0;
         float sh = sy1 - sy0;
-        col = cw_over(col, float3(0.20f, 0.24f, 0.30f), smoothstep(0.9f, 0.1f, fabs(p.y - sy1)) * 0.35f);
-
+        if (p.x >= sx0 && p.x <= sx1 && fabs(p.y - sy1) < 0.6f) {
+            col = CW_RULE;
+        }
         float u = clamp((p.x - sx0) / max(sw, 1.0f), 0.0f, 1.0f);
-        int c_idx = clamp(int(floor(u * 15.0f)), 0, 14);
-        int k0 = max(c_idx - 2, 0);
-        int k1 = min(c_idx + 2, 14);
+        int ci = clamp(int(floor(u * 15.0f)), 0, 14);
+        int k0 = max(ci - 2, 0);
+        int k1 = min(ci + 2, 14);
         float best_d = 1.0e5f;
         float step_x = sw / 15.0f;
         for (int k = k0; k <= k1; ++k) {
@@ -557,38 +494,27 @@ static inline void cw_draw_readout_card(
             best_d = min(best_d, cw_sd_seg(p, float2(x0, y0), float2(x1, y1)));
         }
         float sp_y = sy1 - mix(
-            cw_fetch_spark(sparks, card_i, c_idx),
-            cw_fetch_spark(sparks, card_i, min(c_idx + 1, 15)),
-            u * 15.0f - float(c_idx)
+            cw_fetch_spark(sparks, card_i, ci),
+            cw_fetch_spark(sparks, card_i, min(ci + 1, 15)),
+            u * 15.0f - float(ci)
         ) * sh;
         if (p.x >= sx0 && p.x <= sx1 && p.y >= sp_y && p.y <= sy1) {
-            float f_t = clamp((sy1 - p.y) / max(sy1 - sp_y, 1.0f), 0.0f, 1.0f);
-            col += acc * (0.04f + 0.14f * f_t) * (0.35f + 0.65f * u);
+            float ft = clamp((sy1 - p.y) / max(sy1 - sp_y, 1.0f), 0.0f, 1.0f);
+            col = cw_over(col, acc, (0.04f + 0.08f * ft) * (0.45f + 0.55f * u));
         }
-        float sm = exp(-pow(best_d / 1.15f, 2.0f));
-        float shalo = exp(-best_d * 0.45f);
-        col += mix(acc, float3(1.0f), 0.35f * sm) * sm * (0.65f + 0.45f * u) + acc * shalo * 0.20f;
-        bloom += sm * 0.35f;
+        float sm = smoothstep(1.30f, 0.30f, best_d);
+        col = cw_over(col, acc, sm * (0.76f + 0.24f * u));
+        bloom += sm * 0.08f;
 
         float hy = sy1 - cw_fetch_spark(sparks, card_i, 15) * sh;
-        float dh = length(p - float2(sx1, hy));
-        if (dh < 9.0f) {
-            float hm = smoothstep(2.6f, 1.4f, dh);
-            float hg = exp(-dh * 0.36f);
-            col = cw_over(col, float3(1.0f, 0.99f, 0.96f), hm);
-            col += acc * hg * 0.55f;
-            bloom += hm * 0.85f + hg * 0.35f;
+        if (fabs(p.x - sx1) <= 2.0f && fabs(p.y - hy) <= 2.0f) {
+            col = is_active ? CW_INK : acc;
         }
     }
-
-    float rim = exp(-pow(fabs(d + 0.5f) * 1.85f, 2.0f));
-    float top_catch = smoothstep(rect.y + 8.0f, rect.y, p.y);
-    float3 rim_c = mix(float3(0.24f, 0.28f, 0.34f), acc, 0.20f + 0.65f * flash);
-    col = cw_over(col, rim_c * (0.65f + 0.55f * top_catch + 0.35f * spot), rim * 0.72f);
 }
 
 // =========================================================================
-// Pass 1: Pure 2D/2.5D Anodized Obsidian Cryptographic Wire Bench HDR Pass
+// Pass 1: PostIndustrial Bed + 0px Square Stage + Deck + Tiled 2D Vectors
 // =========================================================================
 kernel void crypto_bench_render_hdr(
     constant CryptoBenchUniforms& u [[buffer(0)]],
@@ -618,7 +544,7 @@ kernel void crypto_bench_render_hdr(
 
     for (uint i = lidx; i < u.rect_count; i += 256u) {
         RectCmd rc = rects[i];
-        float pad = ((rc.flags & 1u) != 0u) ? 20.0f : (((rc.flags & 4u) != 0u) ? 16.0f : 4.0f);
+        float pad = 1.5f;
         if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
             rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
             uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
@@ -627,7 +553,7 @@ kernel void crypto_bench_render_hdr(
     }
     for (uint i = lidx; i < u.line_count; i += 256u) {
         LineCmd ln = lines[i];
-        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 12.0f : 3.0f);
+        float pad = ln.width + 3.0f;
         if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
             max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
             uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
@@ -636,7 +562,7 @@ kernel void crypto_bench_render_hdr(
     }
     for (uint i = lidx; i < u.dot_count; i += 256u) {
         DotCmd dt = dots[i];
-        float pad = dt.r + dt.glow * 3.0f + 14.0f;
+        float pad = dt.r + 3.0f;
         if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
             dt.y + pad >= ty0 && dt.y - pad <= ty1) {
             uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
@@ -644,7 +570,6 @@ kernel void crypto_bench_render_hdr(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gid.x >= u.width || gid.y >= u.height) return;
 
     uint rcnt = min(t_rcnt, CW_TILE_RECT_CAP);
     uint lcnt = min(t_lcnt, CW_TILE_LINE_CAP);
@@ -667,248 +592,187 @@ kernel void crypto_bench_render_hdr(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= u.width || gid.y >= u.height) return;
 
     float2 p = float2(float(gid.x) + 0.5f, float(gid.y) + 0.5f);
-    float2 inv_vp = float2(1.0f / float(u.width), 1.0f / float(u.height));
+    float2 inv_vp = float2(1.0f / max(float(u.width), 1.0f), 1.0f / max(float(u.height), 1.0f));
     float2 uv = p * inv_vp;
     float aa = 0.72f;
-
-    // 1. Anodized Obsidian-Slate Brushed Hardware Fascia (`bm_surface_fx`)
-    float spot = eval_cursor_sheen(u.sfx, uv);
-    float aniso = eval_brushed_aniso(u.sfx, uv);
-    float brush_fine = 0.94f + 0.06f * sin(p.y * 2.15f + sfx_hash21(floor(float2(p.x * 0.06f, p.y))) * 1.4f);
-    float v_lit = 1.0f - 0.28f * uv.y;
-    float3 col = float3(0.0080f, 0.0092f, 0.0120f) * v_lit * brush_fine
-               + u.sfx.ambient_exposure.rgb * (0.008f + 0.007f * (1.0f - uv.y))
-               + u.sfx.cursor_light_color.rgb * (aniso * 0.022f + spot * 0.008f);
     float bloom = 0.0f;
 
-    // Recessed faceplate seam under top mode rail
-    col = cw_over(col, float3(0.005f, 0.006f, 0.009f), smoothstep(1.2f, 0.2f, fabs(p.y - 47.5f)) * 0.85f);
-    col = cw_over(col, float3(0.28f, 0.33f, 0.40f), smoothstep(1.0f, 0.1f, fabs(p.y - 48.5f)) * 0.28f);
+    // 1. Calibrated Bed (#050607) + Top Header Faceplate (#0e1012)
+    float spot = eval_cursor_sheen(u.sfx, uv);
+    float aniso = eval_brushed_aniso(u.sfx, uv);
+    float3 col = CW_BED;
 
-    // 4 machined corner hex micro-fasteners
-    float2 bolts[4] = {
-        float2(10.0f, 60.0f),
-        float2(float(u.width) - 10.0f, 60.0f),
-        float2(10.0f, float(u.height) - 12.0f),
-        float2(float(u.width) - 10.0f, float(u.height) - 12.0f)
-    };
-    for (uint bi = 0u; bi < 4u; ++bi) {
-        float db = length(p - bolts[bi]);
-        if (db < 5.5f) {
-            col = cw_over(col, float3(0.016f, 0.018f, 0.022f), smoothstep(3.8f, 2.9f, db) * 0.90f);
-            col = cw_over(col, float3(0.24f, 0.28f, 0.34f), exp(-pow(fabs(db - 3.3f) * 2.2f, 2.0f)) * 0.45f);
-            float slot_d = fabs((p.x - bolts[bi].x) * 0.707f + (p.y - bolts[bi].y) * 0.707f);
-            col = cw_over(col, float3(0.006f, 0.007f, 0.009f), smoothstep(0.9f, 0.3f, slot_d) * smoothstep(2.4f, 1.8f, db));
+    if (p.y < 48.0f) {
+        col = CW_FACE + CW_RULE * (aniso * 0.035f + spot * 0.015f);
+        if (p.y >= 47.0f) {
+            col = CW_RULE;
         }
     }
 
-    // 2. Whisper-Thin Spring-Gliding Top Mode Rail (`bm_motion_choreo`)
-    if (p.y < 52.0f) {
-        float d_rail = cw_sd_rrect(p, u.rail_bounds, u.rail_bounds.w * 0.5f);
-        if (d_rail < 6.0f) {
-            if (d_rail > 0.0f) {
-                col = cw_over(col, float3(0.0f), exp(-d_rail * 0.45f) * 0.35f);
-            } else {
-                col = cw_over(col, float3(0.014f, 0.017f, 0.023f), smoothstep(0.8f, -0.7f, d_rail) * 0.94f);
+    // 2. Square 0px Spring-Gliding Mode Rail (`bm_motion_choreo`)
+    if (p.y < 47.0f) {
+        float4 rb = u.rail_bounds;
+        if (cw_in_box(p, rb)) {
+            col = CW_BED;
+            float tab_w = rb.z * 0.25f;
+            for (uint ti = 1u; ti < 4u; ++ti) {
+                float sx = floor(rb.x + float(ti) * tab_w) + 0.5f;
+                if (fabs(p.x - sx) < 0.6f) col = CW_RULE;
             }
-            float rim_r = exp(-pow(fabs(d_rail + 0.5f) * 1.8f, 2.0f));
-            col = cw_over(col, float3(0.32f, 0.38f, 0.48f) * (0.65f + 0.50f * spot), rim_r * 0.65f);
+            if (cw_on_border_1px(p, rb)) col = CW_RULE;
         }
 
-        float d_ind = cw_sd_rrect(p, u.rail_ind, u.rail_ind.w * 0.5f);
-        if (d_ind < 10.0f) {
-            float3 acc = u.accent_rgb.rgb;
-            if (d_ind <= 0.0f) {
-                float im = smoothstep(0.75f, -0.65f, d_ind);
-                float top_hl = smoothstep(u.rail_ind.y + u.rail_ind.w, u.rail_ind.y, p.y);
-                float3 pill_c = mix(float3(0.05f, 0.06f, 0.08f), acc * 0.36f, 0.52f + 0.25f * top_hl);
-                col = cw_over(col, pill_c, im * 0.95f);
+        float4 ind = u.rail_ind;
+        if (cw_in_box(p, ind)) {
+            col = CW_RAISED;
+            if (p.y < ind.y + 2.0f) {
+                col = CW_ORANGE;
+                bloom += 0.10f;
+            } else if (cw_on_border_1px(p, ind)) {
+                col = CW_EDGE;
             }
-            float ind_rim = exp(-pow(fabs(d_ind + 0.5f) * 1.7f, 2.0f));
-            float ind_glow = exp(-max(d_ind, 0.0f) * 0.32f);
-            col += acc * (ind_rim * 0.65f + ind_glow * 0.18f);
-            bloom += ind_rim * 0.45f + ind_glow * 0.16f;
-        }
-
-        // Top-right emerald hardware telemetry LED
-        float2 led_p = float2(float(u.width) - 188.0f, 24.0f);
-        float d_led = length(p - led_p);
-        if (d_led < 10.0f) {
-            float lm = smoothstep(3.2f, 2.1f, d_led);
-            float lg = exp(-d_led * 0.36f);
-            col = cw_over(col, mix(u.accent_rgb.rgb, float3(1.0f), 0.45f), lm);
-            col += u.accent_rgb.rgb * lg * 0.42f;
-            bloom += lm * 0.75f + lg * 0.30f;
         }
     }
 
-    // 3. HERO FULL-WIDTH OPTICAL WIRE INSPECTION WELL (`x=20..1260, y=52..624`)
+    // 3. Square 0px Optical Wire Inspection Well
     float4 wr = u.well_rect;
-    float d_well = cw_sd_rrect(p, wr, 10.0f);
-    if (d_well < 14.0f) {
-        if (d_well > 0.0f) {
-            float outer_hl = exp(-pow(fabs(d_well - 0.8f) * 1.6f, 2.0f));
-            float bot_catch = smoothstep(wr.y + wr.w * 0.4f, wr.y + wr.w, p.y);
-            col += float3(0.32f, 0.36f, 0.44f) * outer_hl * (0.14f + 0.26f * bot_catch);
-            col = cw_over(col, float3(0.0f), exp(-d_well * 0.35f) * 0.28f);
-        } else {
-            float2 suv = (p - wr.xy) / wr.zw;
-            float2 sc = suv * 2.0f - 1.0f;
-            float r2 = dot(sc, sc);
+    if (cw_in_box(p, wr)) {
+        float3 wcol = CW_BED;
 
-            float3 glass_tint = (u.mode_id == 0u) ? float3(0.0020f, 0.0046f, 0.0042f)
-                              : (u.mode_id == 1u) ? float3(0.0020f, 0.0042f, 0.0062f)
-                              : (u.mode_id == 2u) ? float3(0.0048f, 0.0030f, 0.0024f)
-                              :                     float3(0.0018f, 0.0042f, 0.0056f);
-            float3 wcol = mix(glass_tint, float3(0.0009f, 0.0013f, 0.0020f), clamp(r2 * 0.60f, 0.0f, 1.0f));
+        if (p.y > wr.y + 38.0f) {
+            float2 cell = fmod(p - wr.xy, 32.0f) - 16.0f;
+            float dot_d = max(fabs(cell.x), fabs(cell.y)) - 0.65f;
+            wcol = cw_over(wcol, CW_RULE, (0.32f + spot * 0.12f) * smoothstep(aa, -aa, dot_d));
+        }
 
-            // Overhead studio glass sheen
-            float glass_sheen = exp(-pow(suv.y * 4.8f, 2.0f)) * (1.0f - 0.42f * fabs(sc.x));
-            wcol += float3(0.018f, 0.024f, 0.032f) * glass_sheen * 0.22f;
-            wcol += u.sfx.cursor_light_color.rgb * spot * 0.005f;
+        if (fabs(p.y - (wr.y + 38.5f)) < 0.6f) {
+            wcol = CW_RULE;
+        }
 
-            // Precision drafting dot matrix (32px pitch) + subtle major 160px hairlines
-            float2 cell = fmod(p, 32.0f) - 16.0f;
-            float dot_d = length(cell) - 0.80f;
-            wcol = cw_over(wcol, float3(0.24f, 0.32f, 0.44f), (0.12f + spot * 0.14f) * smoothstep(aa, -aa, dot_d));
+        if (cw_on_border_1px(p, wr)) {
+            wcol = (p.y < wr.y + 1.0f) ? cw_over(CW_RULE, CW_EDGE, 0.35f) : CW_RULE;
+        }
+        col = wcol;
+    }
 
-            float maj_x = fabs(fmod(p.x + 80.0f, 160.0f) - 80.0f);
-            float maj_y = fabs(fmod(p.y + 80.0f, 160.0f) - 80.0f);
-            wcol = cw_over(wcol, float3(0.16f, 0.22f, 0.32f), smoothstep(aa, -aa, min(maj_x, maj_y) - 0.35f) * 0.08f);
+    // 4. Bottom Square 0px Tactile Crypto Deck (`bm_tactile_deck` + `bm_kinetic_readout`)
+    float4 dk = u.deck_rect;
+    if (cw_in_box(p, dk)) {
+        float h_brush = 0.985f + 0.015f * sin(p.y * 3.0f);
+        float3 dc = CW_FACE * h_brush + CW_RULE * (aniso * 0.045f + spot * 0.018f);
 
-            // Mode 2 (ChaCha20 & HKDF): Phosphor persistence + entropy scope curve inside `u.scope_rect`
-            if (u.mode_id == 2u && u.scope_rect.z > 8.0f) {
-                float4 sr = u.scope_rect;
-                if (p.x >= sr.x && p.x <= sr.x + sr.z && p.y >= sr.y && p.y <= sr.y + sr.w) {
-                    float2 puv = (p - sr.xy) / sr.zw;
-                    float2 ph_e = cw_sample_phosphor(phosphor_grid, puv);
-                    float ph_fast = 1.0f - exp(-ph_e.x * 0.65f);
-                    float ph_slow = 1.0f - exp(-ph_e.y * 0.42f);
-                    wcol += float3(0.18f, 0.86f, 1.00f) * (ph_slow * 0.08f + ph_fast * 0.07f);
-                    bloom += ph_fast * 0.08f;
-
-                    float u_x = clamp(puv.x, 0.0f, 1.0f);
-                    float fx = u_x * 127.0f;
-                    int c_i = clamp(int(floor(fx)), 0, 126);
-                    int k0 = max(c_i - 3, 0);
-                    int k1 = min(c_i + 3, 126);
-                    float best_d = 1.0e5f;
-                    float dx = sr.z / 127.0f;
-                    for (int k = k0; k <= k1; ++k) {
-                        float x0 = sr.x + float(k) * dx;
-                        float x1 = x0 + dx;
-                        float y0 = sr.y + cw_fetch_trace(u.scope_trace, k) * sr.w;
-                        float y1 = sr.y + cw_fetch_trace(u.scope_trace, k + 1) * sr.w;
-                        best_d = min(best_d, cw_sd_seg(p, float2(x0, y0), float2(x1, y1)));
-                    }
-                    float y_cur = sr.y + mix(
-                        cw_fetch_trace(u.scope_trace, c_i),
-                        cw_fetch_trace(u.scope_trace, min(c_i + 1, 127)),
-                        fx - float(c_i)
-                    ) * sr.w;
-                    if (p.y > y_cur) {
-                        float fade = exp(-(p.y - y_cur) * 0.032f);
-                        wcol += float3(0.20f, 0.88f, 1.00f) * fade * 0.16f;
-                    }
-                    float core = exp(-pow(best_d / 1.15f, 2.0f));
-                    float halo = exp(-best_d / 3.4f);
-                    wcol += mix(float3(0.20f, 0.88f, 1.00f), float3(1.0f), 0.42f * core) * core * 1.12f
-                          + float3(0.20f, 0.88f, 1.00f) * halo * 0.30f;
-                    bloom += core * 0.58f + halo * 0.20f;
-                }
+        if (p.y > dk.y + 12.0f && p.y < dk.y + dk.w - 12.0f) {
+            if (fabs(p.x - 424.5f) < 0.6f || fabs(p.x - 704.5f) < 0.6f) {
+                dc = CW_RULE;
             }
+        }
 
-            // Tiled 2D SDF vector geometry (bg rects -> bg lines -> fg rects -> fg lines -> dots)
-            for (uint i = 0u; i < rcnt; ++i) {
-                RectCmd rc = rects[t_rects[i]];
-                if ((rc.flags & 64u) == 0u) cw_apply_rect(wcol, bloom, p, uv, rc, aa, u.sfx);
-            }
-            for (uint i = 0u; i < lcnt; ++i) {
-                LineCmd ln = lines[t_lines[i]];
-                if ((ln.flags & 4u) == 0u) cw_apply_line(wcol, bloom, p, ln, aa);
-            }
-            for (uint i = 0u; i < rcnt; ++i) {
-                RectCmd rc = rects[t_rects[i]];
-                if ((rc.flags & 64u) != 0u) cw_apply_rect(wcol, bloom, p, uv, rc, aa, u.sfx);
-            }
-            for (uint i = 0u; i < lcnt; ++i) {
-                LineCmd ln = lines[t_lines[i]];
-                if ((ln.flags & 4u) != 0u) cw_apply_line(wcol, bloom, p, ln, aa);
-            }
-            for (uint i = 0u; i < dcnt; ++i) {
-                DotCmd dt = dots[t_dots[i]];
-                cw_apply_dot(wcol, bloom, p, dt, aa);
-            }
+        if (cw_on_border_1px(p, dk)) {
+            dc = (p.y < dk.y + 1.0f) ? cw_over(CW_RULE, CW_EDGE, 0.30f) : CW_RULE;
+        }
+        col = dc;
 
-            // Inner recessed optical glass shadow & 1px Fresnel rim catch-light
-            float inset_sh = exp(-max(-d_well, 0.0f) * 0.24f);
-            wcol *= (1.0f - 0.32f * inset_sh);
-            float2 rim_n = normalize(float2(
-                (p.x < wr.x + wr.z * 0.5f) ? -1.0f : 1.0f,
-                (p.y < wr.y + wr.w * 0.5f) ? -1.0f : 1.0f
-            ));
-            float frosted = eval_frosted_rim(u.sfx, uv, d_well * inv_vp.y, rim_n);
-            float inner_rim = exp(-pow(fabs(d_well + 0.8f) * 1.55f, 2.0f));
-            float top_edge = smoothstep(wr.y + 18.0f, wr.y, p.y);
-            wcol += mix(float3(0.28f, 0.34f, 0.44f), u.accent_rgb.rgb, 0.24f)
-                  * (inner_rim * (0.48f + 0.32f * top_edge) + frosted * 0.08f);
-
-            col = cw_over(col, wcol, smoothstep(0.85f, -0.75f, d_well));
+        for (uint ki = 0u; ki < 3u; ++ki) {
+            cw_draw_knob(col, bloom, p, u.knob_geom[ki], u.knob_arc[ki], u.knob_col[ki], u.sfx, inv_vp);
+        }
+        cw_draw_fader(col, bloom, p, u.fader_rect, u.fader_val, u.fader_col);
+        for (uint si = 0u; si < 3u; ++si) {
+            cw_draw_switch(col, bloom, p, u.switch_rect[si], u.switch_state[si], u.switch_col[si]);
+        }
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            cw_draw_readout_card(col, bloom, p, ri, u.card_rect[ri], u.card_fx[ri], u.card_spark);
         }
     }
 
-    // 4. BOTTOM TACTILE CRYPTO DECK (`bm_tactile_deck` + `bm_kinetic_readout`)
-    float4 dk = u.deck_rect;
-    float d_dk = cw_sd_rrect(p, dk, 10.0f);
-    if (d_dk < 12.0f) {
-        if (d_dk > 0.0f) {
-            col = cw_over(col, float3(0.0f), exp(-d_dk * 0.34f) * 0.42f);
-        } else {
-            float cm = smoothstep(0.85f, -0.75f, d_dk);
-            float cv = clamp((p.y - dk.y) / max(dk.w, 1.0f), 0.0f, 1.0f);
-            float h_brush = 0.94f + 0.06f * sin(p.y * 3.2f);
-            float3 deck_c = mix(float3(0.0118f, 0.0132f, 0.0162f), float3(0.0058f, 0.0068f, 0.0088f), cv) * h_brush;
-            deck_c += u.sfx.cursor_light_color.rgb * (aniso * 0.024f + spot * 0.009f);
+    // 5. Tiled 2D Vector Primitives (Layer 0 bg rects -> bg lines -> fg rects -> dots -> Layer 1)
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u && (rc.flags & 64u) == 0u) cw_apply_rect(col, bloom, p, uv, rc, u.sfx);
+    }
 
-            // Recessed hairline bay dividers (Rotary Encoders | Fader + Switches | OLED Odometers)
-            float div1 = fabs(p.x - 432.0f);
-            float div2 = fabs(p.x - 706.0f);
-            if (p.y > dk.y + 14.0f && p.y < dk.y + dk.w - 14.0f) {
-                deck_c = cw_over(deck_c, float3(0.008f, 0.010f, 0.014f), smoothstep(1.1f, 0.2f, min(div1, div2)) * 0.85f);
-                deck_c = cw_over(deck_c, float3(0.24f, 0.28f, 0.34f), smoothstep(1.0f, 0.2f, min(fabs(p.x - 433.2f), fabs(p.x - 707.2f))) * 0.35f);
-            }
+    // Mode 2 (ChaCha20 & HKDF): Crisp PostIndustrial Ciphertext Entropy Scope rendered over scope card bed
+    if (u.mode_id == 2u && u.scope_rect.z > 8.0f && cw_in_box(p, u.scope_rect)) {
+        float4 sr = u.scope_rect;
+        float2 puv = (p - sr.xy) / sr.zw;
+        col = CW_BED;
 
-            float top_bevel = exp(-pow(fabs(d_dk + 0.7f) * 1.7f, 2.0f));
-            float top_mask = smoothstep(dk.y + 14.0f, dk.y, p.y);
-            deck_c += float3(0.42f, 0.48f, 0.56f) * top_bevel * (0.20f + 0.45f * top_mask + 0.25f * spot);
-            col = cw_over(col, deck_c, cm);
+        float gx = puv.x * 8.0f;
+        float gy = puv.y * 2.0f;
+        float dx_g = fabs(gx - round(gx)) * (sr.z / 8.0f);
+        float dy_g = fabs(gy - round(gy)) * (sr.w / 2.0f);
+        col = cw_over(col, CW_RULE, smoothstep(0.85f, 0.15f, min(dx_g, dy_g)) * 0.48f);
 
-            for (uint ki = 0u; ki < 3u; ++ki) {
-                cw_draw_knob(col, bloom, p, u.knob_geom[ki], u.knob_arc[ki], u.knob_col[ki], u.sfx, inv_vp);
-            }
-            cw_draw_fader(col, bloom, p, u.fader_rect, u.fader_val, u.fader_col);
-            for (uint si = 0u; si < 3u; ++si) {
-                cw_draw_switch(col, bloom, p, u.switch_rect[si], u.switch_state[si], u.switch_col[si], u.sfx, inv_vp);
-            }
-            for (uint ri = 0u; ri < 4u; ++ri) {
-                cw_draw_readout_card(col, bloom, p, ri, u.card_rect[ri], u.card_fx[ri], u.card_spark, u.sfx, inv_vp);
-            }
+        float2 ph_e = cw_sample_phosphor(phosphor_grid, puv);
+        float ph_s = (1.0f - exp(-ph_e.x * 0.55f)) * 0.035f + (1.0f - exp(-ph_e.y * 0.45f)) * 0.022f;
+        col += CW_ICE * ph_s;
+
+        float u_x = clamp(puv.x, 0.0f, 1.0f);
+        float fx = u_x * 127.0f;
+        int c_i = clamp(int(floor(fx)), 0, 126);
+        int k0 = max(c_i - 3, 0);
+        int k1 = min(c_i + 3, 126);
+        float best_d = 1.0e5f;
+        float dx = sr.z / 127.0f;
+        for (int k = k0; k <= k1; ++k) {
+            float x0 = sr.x + float(k) * dx;
+            float x1 = x0 + dx;
+            float y0 = sr.y + cw_fetch_trace(u.scope_trace, k) * sr.w;
+            float y1 = sr.y + cw_fetch_trace(u.scope_trace, k + 1) * sr.w;
+            best_d = min(best_d, cw_sd_seg(p, float2(x0, y0), float2(x1, y1)));
         }
+        float y_cur = sr.y + mix(
+            cw_fetch_trace(u.scope_trace, c_i),
+            cw_fetch_trace(u.scope_trace, min(c_i + 1, 127)),
+            fx - float(c_i)
+        ) * sr.w;
+        if (p.y > y_cur) {
+            col = cw_over(col, CW_ICE, exp(-(p.y - y_cur) * 0.032f) * 0.10f);
+        }
+        float m_tr = smoothstep(1.90f, 0.55f, best_d);
+        col = cw_over(col, CW_ICE, m_tr);
+        bloom += m_tr * 0.10f;
+
+        if (cw_on_border_1px(p, sr)) col = CW_RULE;
+    }
+
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) == 0u) cw_apply_line(col, bloom, p, ln, aa);
+    }
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) == 0u && (rc.flags & 64u) != 0u) cw_apply_rect(col, bloom, p, uv, rc, u.sfx);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) == 0u) cw_apply_dot(col, bloom, p, dt, aa);
+    }
+    for (uint i = 0u; i < rcnt; ++i) {
+        RectCmd rc = rects[t_rects[i]];
+        if ((rc.flags & 8u) != 0u) cw_apply_rect(col, bloom, p, uv, rc, u.sfx);
+    }
+    for (uint i = 0u; i < lcnt; ++i) {
+        LineCmd ln = lines[t_lines[i]];
+        if ((ln.flags & 4u) != 0u) cw_apply_line(col, bloom, p, ln, aa);
+    }
+    for (uint i = 0u; i < dcnt; ++i) {
+        DotCmd dt = dots[t_dots[i]];
+        if ((dt.flags & 1u) != 0u) cw_apply_dot(col, bloom, p, dt, aa);
     }
 
     if (u.sfx.transition_params.x > 0.001f && u.sfx.transition_params.x < 0.999f) {
         float2 tr = eval_ink_dissolve(u.sfx, uv);
-        col += u.accent_rgb.rgb * tr.y * 0.44f;
-        bloom += tr.y * 0.50f;
+        col += CW_ORANGE * tr.y * 0.12f;
     }
 
-    hdr_out[gid.y * u.width + gid.x] = float4(col, clamp(bloom, 0.0f, 3.0f));
+    hdr_out[gid.y * u.width + gid.x] = float4(col, clamp(bloom, 0.0f, 1.0f));
 }
 
 // =========================================================================
-// Pass 2: Quarter-Res Separable Optical Phosphor Bloom
+// Pass 2: Quarter-Res Restrained Separable Highlight Sheen
 // =========================================================================
 kernel void crypto_bloom_down(
     constant CryptoBenchUniforms& u [[buffer(0)]],
@@ -926,9 +790,7 @@ kernel void crypto_bloom_down(
     for (uint dy = 0u; dy < 4u; ++dy) {
         for (uint dx = 0u; dx < 4u; ++dx) {
             float4 s = hdr_in[(by + dy) * u.width + (bx + dx)];
-            float lum = max(max(s.r, s.g), s.b);
-            float w = max(s.w, max(lum - 0.52f, 0.0f));
-            acc += s.rgb * clamp(w, 0.0f, 1.5f);
+            acc += s.rgb * clamp(s.w, 0.0f, 1.0f);
         }
     }
     bloom_out[gid.y * bw + gid.x] = float4(acc * 0.0625f, 1.0f);
@@ -1027,25 +889,24 @@ kernel void crypto_bench_compose(
 
     float3 hdr = hdr_in[gid.y * u.width + gid.x].rgb;
     float3 bloom = cw_sample_bloom(bloom_in, bw, bh, uv);
-    float3 lin = hdr + bloom * u.bloom_grain_exp.x;
+    float3 lin = max(hdr + bloom * min(u.bloom_grain_exp.x, 0.03f), 0.0f) * u.bloom_grain_exp.z;
 
-    float2 vc = uv * 2.0f - 1.0f;
-    float vig = 1.0f - u.bloom_grain_exp.w * dot(vc, vc) * 0.24f;
-    lin *= clamp(vig, 0.78f, 1.0f);
+    // Direct plate: exact PostIndustrial hex accuracy in [0, 1], gentle shoulder > 1
+    float3 plated = lin / (1.0f + max(lin - 1.0f, 0.0f));
 
-    float3 toned = surface_finish_aces(lin, u.bloom_grain_exp.z);
+    // Crisp tiled GPU typography in linear space (Layer 0 then Layer 1) -> sRGB
+    float3 lit = bmtg_apply_tile_glyphs(plated, gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices);
+    lit = bmtg_apply_tile_glyphs(lit, gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices);
+    float3 srgb = bmtg_lin_to_srgb(lit);
 
-    float3 srgb_base = bmtg_lin_to_srgb(bmtg_apply_tile_glyphs(
-        toned, gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
-    ));
-
-    float gr = (sfx_hash21(float2(gid) + float2(u.time_s * 17.3f, u.time_s * 7.1f)) - 0.5f) * u.bloom_grain_exp.y;
-    srgb_base = clamp(srgb_base + gr, 0.0f, 1.0f);
+    // Static sub-LSB anti-banding micro-dither (zero frame-to-frame flicker)
+    float gr = (sfx_hash21(float2(gid)) - 0.5f) * u.bloom_grain_exp.y;
+    srgb = clamp(srgb + gr, 0.0f, 1.0f);
 
     uint idx = gid.y * u.width + gid.x;
-    uchar r8 = uchar(clamp(int(srgb_base.r * 255.0f + 0.5f), 0, 255));
-    uchar g8 = uchar(clamp(int(srgb_base.g * 255.0f + 0.5f), 0, 255));
-    uchar b8 = uchar(clamp(int(srgb_base.b * 255.0f + 0.5f), 0, 255));
+    uchar r8 = uchar(clamp(int(srgb.r * 255.0f + 0.5f), 0, 255));
+    uchar g8 = uchar(clamp(int(srgb.g * 255.0f + 0.5f), 0, 255));
+    uchar b8 = uchar(clamp(int(srgb.b * 255.0f + 0.5f), 0, 255));
     out_bgra[idx] = uchar4(b8, g8, r8, 255u);
 }
 """
