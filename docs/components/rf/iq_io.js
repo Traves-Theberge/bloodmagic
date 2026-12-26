@@ -302,6 +302,7 @@ export function downloadBlob(blob, filename) {
 export function createRfAudioCue() {
   let enabled = false;
   let audioCtx = null;
+  let rx = null;
 
   function ensureContext() {
     if (!enabled) return null;
@@ -320,28 +321,190 @@ export function createRfAudioCue() {
     return audioCtx;
   }
 
+  function ensureReceiver(ac) {
+    if (rx || !ac) return rx;
+    try {
+      const master = ac.createGain();
+      master.gain.value = 0.0001;
+      master.connect(ac.destination);
+
+      // 2-second looping band-limited RF static buffer
+      const sr = ac.sampleRate || 48000;
+      const len = sr * 2;
+      const buf = ac.createBuffer(1, len, sr);
+      const ch = buf.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + w * 0.029;
+        b1 = 0.985 * b1 + w * 0.032;
+        b2 = 0.950 * b2 + w * 0.048;
+        ch[i] = clamp((b0 + b1 + b2 + w * 0.14) * 0.55, -1, 1);
+      }
+      const noise = ac.createBufferSource();
+      noise.buffer = buf;
+      noise.loop = true;
+
+      const noiseBp = ac.createBiquadFilter();
+      noiseBp.type = "bandpass";
+      noiseBp.frequency.value = 1100;
+      noiseBp.Q.value = 1.4;
+
+      const noiseGain = ac.createGain();
+      noiseGain.gain.value = 0.0;
+      noise.connect(noiseBp);
+      noiseBp.connect(noiseGain);
+      noiseGain.connect(master);
+
+      // Primary RF carrier / heterodyne beat oscillator
+      const carrier = ac.createOscillator();
+      carrier.type = "sine";
+      carrier.frequency.value = 520;
+      const carrierGain = ac.createGain();
+      carrierGain.gain.value = 0.0;
+      carrier.connect(carrierGain);
+      carrierGain.connect(master);
+
+      // Secondary harmonic / mirror-image / sub-carrier oscillator
+      const sub = ac.createOscillator();
+      sub.type = "triangle";
+      sub.frequency.value = 260;
+      const subLp = ac.createBiquadFilter();
+      subLp.type = "lowpass";
+      subLp.frequency.value = 950;
+      const subGain = ac.createGain();
+      subGain.gain.value = 0.0;
+      sub.connect(subLp);
+      subLp.connect(subGain);
+      subGain.connect(master);
+
+      // Subtle LFO for FSK/Costas warble when unlocked
+      const lfo = ac.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.value = 4.5;
+      const lfoGain = ac.createGain();
+      lfoGain.gain.value = 0.0;
+      lfo.connect(lfoGain);
+      lfoGain.connect(carrier.frequency);
+
+      noise.start();
+      carrier.start();
+      sub.start();
+      lfo.start();
+
+      rx = { master, noiseBp, noiseGain, carrier, carrierGain, sub, subGain, lfo, lfoGain };
+    } catch {
+      rx = null;
+    }
+    return rx;
+  }
+
   return {
     get enabled() {
       return enabled;
     },
     setEnabled(bool) {
       enabled = Boolean(bool);
-      if (enabled) ensureContext();
+      if (enabled) {
+        const ac = ensureContext();
+        ensureReceiver(ac);
+      } else if (rx && audioCtx) {
+        try {
+          const now = audioCtx.currentTime;
+          rx.master.gain.setTargetAtTime(0.0001, now, 0.04);
+        } catch {}
+      }
       return enabled;
     },
-    ping(freqHz = 880, durSec = 0.045) {
+    updateReceiver(p = {}) {
+      if (!enabled) return;
+      const ac = ensureContext();
+      const r = ensureReceiver(ac);
+      if (!r || !ac) return;
+      try {
+        const now = ac.currentTime;
+        const active = p.running !== false;
+        r.master.gain.setTargetAtTime(active ? 0.55 : 0.0001, now, 0.05);
+        if (!active) return;
+
+        const mode = Number(p.mode) || 0;
+        if (mode === 0) {
+          // SDR Heterodyne Receiver: beat tone tracks |ncoHz - peakHz| + band-limited RF static + mirror buzz
+          const nco = Number(p.ncoHz) || 0;
+          const peak = Number(p.peakHz) || 6000;
+          const detune = Math.abs(nco - peak);
+          const prox = Math.exp(-detune / 3400);
+          const beatHz = clamp(210 + detune * 0.14, 190, 1650);
+          const snrNorm = clamp(((Number(p.snrDb) || 35) - 5) / 50, 0, 1);
+          const iqCorr = Boolean(p.iqCorr);
+
+          r.noiseBp.frequency.setTargetAtTime(750 + prox * 900, now, 0.05);
+          r.noiseBp.Q.setTargetAtTime(1.1 + prox * 1.4, now, 0.05);
+          r.noiseGain.gain.setTargetAtTime(0.055 * (1.25 - 0.65 * snrNorm), now, 0.06);
+
+          r.carrier.frequency.setTargetAtTime(beatHz, now, 0.03);
+          r.carrierGain.gain.setTargetAtTime(0.012 + prox * 0.055, now, 0.04);
+
+          // Mirror-image buzz vanishes cleanly when I/Q Corr is enabled
+          const imgDetune = Math.abs(nco + peak);
+          const imgProx = Math.exp(-imgDetune / 4200);
+          r.sub.frequency.setTargetAtTime(clamp(165 + imgDetune * 0.09, 140, 920), now, 0.04);
+          r.subGain.gain.setTargetAtTime(iqCorr ? 0.0001 : (0.014 + imgProx * 0.028), now, 0.05);
+          r.lfoGain.gain.setTargetAtTime(iqCorr ? 0.0 : 4.0, now, 0.05);
+        } else if (mode === 1) {
+          // Digital Demod: warm locked harmonic hum vs phase-warbling unlocked carrier
+          const locked = Boolean(p.locked);
+          const cfo = Math.abs(Number(p.cfo) || 0);
+          const evm = clamp((Number(p.evmPct) || 8) / 40, 0, 1);
+          r.noiseBp.frequency.setTargetAtTime(1350, now, 0.05);
+          r.noiseBp.Q.setTargetAtTime(2.0, now, 0.05);
+          r.noiseGain.gain.setTargetAtTime(0.024 + evm * 0.045, now, 0.05);
+
+          r.carrier.frequency.setTargetAtTime(locked ? 440 : 440 + cfo * 1800, now, 0.04);
+          r.carrierGain.gain.setTargetAtTime(locked ? 0.036 : 0.028, now, 0.04);
+          r.sub.frequency.setTargetAtTime(locked ? 660 : 330 + cfo * 900, now, 0.04);
+          r.subGain.gain.setTargetAtTime(locked ? 0.018 : 0.022, now, 0.04);
+          r.lfo.frequency.setTargetAtTime(locked ? 1.5 : 6.0 + cfo * 60, now, 0.05);
+          r.lfoGain.gain.setTargetAtTime(locked ? 0.8 : 26.0, now, 0.05);
+        } else if (mode === 2) {
+          // Transponder PPI: quiet dark-room receiver floor (sweep pings handle aircraft/vessel hits)
+          r.noiseBp.frequency.setTargetAtTime(920, now, 0.06);
+          r.noiseBp.Q.setTargetAtTime(1.6, now, 0.06);
+          r.noiseGain.gain.setTargetAtTime(0.026, now, 0.06);
+          r.carrier.frequency.setTargetAtTime(220, now, 0.06);
+          r.carrierGain.gain.setTargetAtTime(0.008, now, 0.06);
+          r.subGain.gain.setTargetAtTime(0.0001, now, 0.06);
+          r.lfoGain.gain.setTargetAtTime(0.0, now, 0.06);
+        } else {
+          // Microwave RF Link: steady link beacon that dips into rain/diffraction static when obstructed
+          const rain = clamp((Number(p.rain) || 0) / 100, 0, 1);
+          const clrOk = p.clrOk !== false;
+          const margin = clamp(((Number(p.marginDb) || 10) + 10) / 35, 0, 1);
+          r.noiseBp.frequency.setTargetAtTime(900 + rain * 1600, now, 0.06);
+          r.noiseBp.Q.setTargetAtTime(0.9 + (1 - rain) * 0.9, now, 0.06);
+          r.noiseGain.gain.setTargetAtTime(0.022 + rain * 0.065 + (clrOk ? 0 : 0.032), now, 0.06);
+          r.carrier.frequency.setTargetAtTime(clrOk ? 528 : 370, now, 0.05);
+          r.carrierGain.gain.setTargetAtTime(clrOk ? (0.015 + margin * 0.035) : 0.010, now, 0.05);
+          r.sub.frequency.setTargetAtTime(clrOk ? 264 : 185, now, 0.05);
+          r.subGain.gain.setTargetAtTime(clrOk ? 0.012 : 0.006, now, 0.05);
+          r.lfo.frequency.setTargetAtTime(3.2, now, 0.05);
+          r.lfoGain.gain.setTargetAtTime(clrOk ? 0.5 : 8.0, now, 0.05);
+        }
+      } catch {}
+    },
+    ping(freqHz = 880, durSec = 0.055) {
       const ac = ensureContext();
       if (!ac) return;
       try {
         const now = ac.currentTime;
-        const dur = clamp(Number(durSec) || 0.045, 0.01, 0.4);
+        const dur = clamp(Number(durSec) || 0.055, 0.01, 0.4);
         const f = clamp(Number(freqHz) || 880, 120, 6000);
         const osc = ac.createOscillator();
         const gain = ac.createGain();
         osc.type = "sine";
         osc.frequency.setValueAtTime(f, now);
         gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(0.035, now + 0.004);
+        gain.gain.linearRampToValueAtTime(0.05, now + 0.004);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
         osc.connect(gain);
         gain.connect(ac.destination);
@@ -360,7 +523,7 @@ export function createRfAudioCue() {
         osc.frequency.setValueAtTime(1480, now);
         osc.frequency.exponentialRampToValueAtTime(420, now + 0.014);
         gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(0.04, now + 0.0015);
+        gain.gain.linearRampToValueAtTime(0.045, now + 0.0015);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.016);
         osc.connect(gain);
         gain.connect(ac.destination);

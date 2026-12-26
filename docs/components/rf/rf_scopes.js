@@ -295,7 +295,8 @@ export function drawSpectrumStage(ctx, w, h, state = {}) {
   );
 
   const axisL = compact ? 32 : 40;
-  const axisR = 10;
+  const rampW = compact ? 0 : 10;
+  const axisR = rampW ? rampW + 28 : 10;
   const axisT = 8;
   const axisB = 18;
   const specRect = {
@@ -482,27 +483,23 @@ export function drawSpectrumStage(ctx, w, h, state = {}) {
   ctx.strokeStyle = PAL.rule;
   ctx.strokeRect(specRect.x + 0.5, specRect.y + 0.5, specRect.w - 1, specRect.h - 1);
 
-  // --- Bottom 52% Left (74%): Field Signals LUT Waterfall Spectrogram ---
-  const leftW = compact ? bodyW : Math.floor((bodyW - gap) * 0.74);
-  const rightW = compact ? 0 : bodyW - leftW - gap;
-
+  // --- Bottom 52%: Full-Width Field Signals Waterfall (1:1 X-Synced with FFT Spectrum!) ---
   const wfPlate = drawPlate(
     ctx,
     pad,
     botY,
-    leftW,
+    bodyW,
     botH,
-    "FIELD SIGNALS WATERFALL (32×64)",
+    "FIELD SIGNALS WATERFALL (32×64 · SYNCED -24 .. +24 kHz)",
     iqCorr ? "IMAGE SUPPRESSED" : "MIRROR ACTIVE",
     iqCorr ? PAL.ok : PAL.fault
   );
 
-  const rampW = compact ? 0 : 10;
   const wfRect = {
-    x: wfPlate.x + axisL,
+    x: specRect.x,
     y: wfPlate.innerY + 6,
-    w: Math.max(40, wfPlate.w - axisL - (rampW ? rampW + 24 : 10)),
-    h: Math.max(30, wfPlate.innerH - 14),
+    w: specRect.w,
+    h: Math.max(30, wfPlate.innerH - 22),
   };
 
   const wfRows = s.wfRows || s.wf;
@@ -542,7 +539,7 @@ export function drawSpectrumStage(ctx, w, h, state = {}) {
     ctx.fillRect(wfRect.x, wfRect.y, wfRect.w, wfRect.h);
   }
 
-  // Waterfall DC hairline & VFO guide tick
+  // Waterfall DC hairline, synced grid lines, & continuous orange VFO tune line
   ctx.strokeStyle = "rgba(243,242,235,0.22)";
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -551,20 +548,29 @@ export function drawSpectrumStage(ctx, w, h, state = {}) {
   ctx.stroke();
 
   const wfVfoX = wfRect.x + clamp((ncoHz + 24000) / 48000, 0, 1) * wfRect.w;
-  ctx.strokeStyle = PAL.signal;
+  ctx.fillStyle = "rgba(255,113,61,0.08)";
+  ctx.fillRect(wfVfoX - pbHalf, wfRect.y, pbHalf * 2, wfRect.h);
+  ctx.strokeStyle = s.draggingVfo ? PAL.focus : PAL.signal;
+  ctx.lineWidth = s.draggingVfo ? 1.8 : 1.25;
   ctx.beginPath();
   ctx.moveTo(px(wfVfoX), wfRect.y);
-  ctx.lineTo(px(wfVfoX), wfRect.y + 6);
-  ctx.moveTo(px(wfVfoX), wfRect.y + wfRect.h - 6);
   ctx.lineTo(px(wfVfoX), wfRect.y + wfRect.h);
   ctx.stroke();
 
   ctx.strokeStyle = PAL.rule;
+  ctx.lineWidth = 1;
   ctx.strokeRect(wfRect.x + 0.5, wfRect.y + 0.5, wfRect.w - 1, wfRect.h - 1);
 
-  // Time-axis ticks (NOW, -1s, -2s, -3s)
+  // Synced bottom frequency ticks matching spectrum above
   ctx.font = `500 8.5px ${FONT_MONO}`;
   ctx.fillStyle = PAL.muted;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  for (const fk of freqTicks) {
+    ctx.fillText(fk === 0 ? "0" : `${fk > 0 ? "+" : ""}${fk}k`, hzToX(fk * 1000), wfRect.y + wfRect.h + 3);
+  }
+
+  // Time-axis ticks (NOW, -1s, -2s, -3s)
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
   const tLabels = ["NOW", "-1s", "-2s", "-3s"];
@@ -593,111 +599,17 @@ export function drawSpectrumStage(ctx, w, h, state = {}) {
     ctx.fillText("-100", barX + rampW + 3, wfRect.y + wfRect.h - 4);
   }
 
-  // --- Bottom 52% Right (26%): Baseband I(t)/Q(t) & I/Q Imbalance Ellipse ---
-  if (rightW > 60) {
-    const iqPlate = drawPlate(
-      ctx,
-      pad + leftW + gap,
-      botY,
-      rightW,
-      botH,
-      "BASEBAND I/Q",
-      `${gainImb.toFixed(2)}× · ${phImb.toFixed(2)}r`,
-      iqCorr ? PAL.info : PAL.warn
-    );
-
-    const iqRe = s.iqRe || s.i;
-    const iqIm = s.iqIm || s.q;
-    const nPts = iqRe && iqIm ? Math.min(64, iqRe.length, iqIm.length) : 64;
-
-    const ix = iqPlate.x + 8;
-    const iw = iqPlate.w - 16;
-    const traceH = Math.floor((iqPlate.innerH - 16) * 0.46);
-    const traceY = iqPlate.innerY + 6;
-
-    // Zero line + I(t)/Q(t) traces
-    ctx.strokeStyle = PAL.rule;
-    ctx.beginPath();
-    ctx.moveTo(ix, px(traceY + traceH * 0.5));
-    ctx.lineTo(ix + iw, px(traceY + traceH * 0.5));
-    ctx.stroke();
-
-    const sampleI = (k) => (iqRe && iqRe.length > k ? clamp(iqRe[k], -1.2, 1.2) : 0.7 * Math.cos(k * 0.35));
-    const sampleQ = (k) => (iqIm && iqIm.length > k ? clamp(iqIm[k], -1.2, 1.2) : 0.7 * Math.sin(k * 0.35));
-
-    ctx.strokeStyle = PAL.ink;
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    for (let k = 0; k < nPts; k++) {
-      const x = ix + (k / (nPts - 1)) * iw;
-      const y = traceY + traceH * 0.5 - sampleI(k) * traceH * 0.4;
-      if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = PAL.info;
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    for (let k = 0; k < nPts; k++) {
-      const x = ix + (k / (nPts - 1)) * iw;
-      const y = traceY + traceH * 0.5 - sampleQ(k) * traceH * 0.4;
-      if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-
-    ctx.font = `500 8px ${FONT_MONO}`;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "top";
-    ctx.fillStyle = PAL.ink;
-    ctx.fillText("I(t)", ix, traceY);
-    ctx.fillStyle = PAL.info;
-    ctx.fillText("Q(t)", ix + 24, traceY);
-
-    // Bottom half: I/Q Imbalance Ellipse
-    const elTop = traceY + traceH + 6;
-    const elH = Math.max(24, iqPlate.y + iqPlate.h - elTop - 6);
-    const elCx = ix + iw * 0.5;
-    const elCy = elTop + elH * 0.5;
-    const elR = Math.max(10, Math.min(iw, elH) * 0.4);
-
-    ctx.strokeStyle = PAL.rule;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(elCx - elR - 4, px(elCy));
-    ctx.lineTo(elCx + elR + 4, px(elCy));
-    ctx.moveTo(px(elCx), elCy - elR - 4);
-    ctx.lineTo(px(elCx), elCy + elR + 4);
-    ctx.stroke();
-
-    ctx.setLineDash([2, 3]);
-    ctx.beginPath();
-    ctx.arc(elCx, elCy, elR * 0.82, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.strokeStyle = iqCorr ? PAL.info : PAL.fault;
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    const gScale = iqCorr ? 1.0 : clamp(gainImb, 0.7, 1.5);
-    const pShift = iqCorr ? 0.0 : clamp(phImb, -0.6, 0.6);
-    for (let k = 0; k <= 48; k++) {
-      const a = (k / 48) * Math.PI * 2;
-      const ex = elCx + Math.cos(a) * elR * 0.82;
-      const ey = elCy - Math.sin(a + pShift) * gScale * elR * 0.72;
-      if (k === 0) ctx.moveTo(ex, ey); else ctx.lineTo(ex, ey);
-    }
-    ctx.stroke();
-  }
-
-  // Hover crosshair on Spectrum Analyzer
-  if (inRect(ptr, specRect)) {
+  // Hover crosshair on Spectrum Analyzer or synced Waterfall
+  if (inRect(ptr, specRect) || inRect(ptr, wfRect)) {
+    const inWf = inRect(ptr, wfRect);
+    const activeRect = inWf ? wfRect : specRect;
     const u = clamp((ptr.x - specRect.x) / specRect.w, 0, 1);
     const bin = clamp(Math.round(u * 63), 0, 63);
     const fKhz = u * 48 - 24;
     const psdVal = cache.smoothPsd[bin];
     const pkVal = cache.peakHold[bin];
     const dFloor = psdVal - floorDb;
-    drawCrosshairBox(ctx, specRect, ptr.x, dbToY(psdVal), [
+    drawCrosshairBox(ctx, activeRect, ptr.x, inWf ? ptr.y : dbToY(psdVal), [
       `FREQ ${fKhz >= 0 ? "+" : ""}${fKhz.toFixed(2)} kHz`,
       `PSD  ${psdVal.toFixed(1)} dBFS`,
       `PEAK ${pkVal.toFixed(1)} dBFS`,
@@ -706,6 +618,130 @@ export function drawSpectrumStage(ctx, w, h, state = {}) {
   }
 
   return { specRect, wfRect, vfoXPx };
+}
+
+// =========================================================================
+// INSPECTOR WIDGET: BASEBAND I(t)/Q(t) & IMBALANCE ELLIPSE
+// =========================================================================
+export function drawBasebandIqWidget(ctx, w, h, state = {}) {
+  const s = state || {};
+  const iqCorr = Boolean(s.iqCorr);
+  const gainImb = Number.isFinite(s.gainImb) ? s.gainImb : 1.0;
+  const phImb = Number.isFinite(s.phImb) ? s.phImb : 0.0;
+  const iqRe = s.iqRe || s.i;
+  const iqIm = s.iqIm || s.q;
+  const nPts = iqRe && iqIm ? Math.min(64, iqRe.length, iqIm.length) : 64;
+
+  ctx.save();
+  ctx.fillStyle = PAL.stage;
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = PAL.rule;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
+
+  const headH = 19;
+  ctx.fillStyle = PAL.face;
+  ctx.fillRect(1, 1, w - 2, headH);
+  ctx.beginPath();
+  ctx.moveTo(0, px(headH));
+  ctx.lineTo(w, px(headH));
+  ctx.stroke();
+
+  ctx.font = `600 9.5px ${FONT_COND}`;
+  ctx.fillStyle = PAL.ink;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("BASEBAND I(t) / Q(t)", 7, headH * 0.5 + 0.5);
+  ctx.font = `500 9px ${FONT_MONO}`;
+  ctx.fillStyle = iqCorr ? PAL.ok : PAL.warn;
+  ctx.textAlign = "right";
+  ctx.fillText(`${gainImb.toFixed(2)}× · ${phImb.toFixed(2)}r`, w - 7, headH * 0.5 + 0.5);
+
+  const bodyY = headH + 4;
+  const bodyH = Math.max(32, h - bodyY - 5);
+  const ellW = Math.min(Math.floor(bodyH * 1.06), Math.floor(w * 0.38));
+  const waveX = 7;
+  const waveW = Math.max(40, w - ellW - 18);
+
+  // Left: I(t) & Q(t) baseband waveform
+  ctx.strokeStyle = PAL.rule;
+  ctx.beginPath();
+  ctx.moveTo(waveX, px(bodyY + bodyH * 0.5));
+  ctx.lineTo(waveX + waveW, px(bodyY + bodyH * 0.5));
+  ctx.stroke();
+
+  const sampleI = (k) => (iqRe && iqRe.length > k ? clamp(iqRe[k], -1.2, 1.2) : 0.7 * Math.cos(k * 0.35));
+  const sampleQ = (k) => (iqIm && iqIm.length > k ? clamp(iqIm[k], -1.2, 1.2) : 0.7 * Math.sin(k * 0.35));
+
+  ctx.strokeStyle = PAL.ink;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  for (let k = 0; k < nPts; k++) {
+    const x = waveX + (k / (nPts - 1)) * waveW;
+    const y = bodyY + bodyH * 0.5 - sampleI(k) * bodyH * 0.38;
+    if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = PAL.info;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  for (let k = 0; k < nPts; k++) {
+    const x = waveX + (k / (nPts - 1)) * waveW;
+    const y = bodyY + bodyH * 0.5 - sampleQ(k) * bodyH * 0.38;
+    if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  ctx.font = `500 8px ${FONT_MONO}`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillStyle = PAL.ink;
+  ctx.fillText("I", waveX, bodyY);
+  ctx.fillStyle = PAL.info;
+  ctx.fillText("Q", waveX + 10, bodyY);
+
+  // Vertical divider
+  const divX = waveX + waveW + 5;
+  ctx.strokeStyle = PAL.rule;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(px(divX), bodyY);
+  ctx.lineTo(px(divX), bodyY + bodyH);
+  ctx.stroke();
+
+  // Right: I/Q Imbalance Ellipse
+  const elCx = divX + 4 + ellW * 0.5;
+  const elCy = bodyY + bodyH * 0.5;
+  const elR = Math.max(12, Math.min(ellW, bodyH) * 0.42);
+
+  ctx.strokeStyle = PAL.rule;
+  ctx.beginPath();
+  ctx.moveTo(elCx - elR - 3, px(elCy));
+  ctx.lineTo(elCx + elR + 3, px(elCy));
+  ctx.moveTo(px(elCx), elCy - elR - 3);
+  ctx.lineTo(px(elCx), elCy + elR + 3);
+  ctx.stroke();
+
+  ctx.setLineDash([2, 2]);
+  ctx.beginPath();
+  ctx.arc(elCx, elCy, elR * 0.82, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.strokeStyle = iqCorr ? PAL.ok : PAL.fault;
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  const gScale = iqCorr ? 1.0 : clamp(gainImb, 0.7, 1.45);
+  const pShift = iqCorr ? 0.0 : clamp(phImb, -0.6, 0.6);
+  for (let k = 0; k <= 48; k++) {
+    const a = (k / 48) * Math.PI * 2;
+    const ex = elCx + Math.cos(a) * elR * 0.82;
+    const ey = elCy - Math.sin(a + pShift) * gScale * elR * 0.72;
+    if (k === 0) ctx.moveTo(ex, ey); else ctx.lineTo(ex, ey);
+  }
+  ctx.stroke();
+  ctx.restore();
 }
 
 // =========================================================================

@@ -9,6 +9,7 @@ import {
 import {
   PAL,
   drawSpectrumStage,
+  drawBasebandIqWidget,
   drawDemodStage,
   drawTransponderStage,
   drawLinkStage,
@@ -877,8 +878,12 @@ function render(dt = 0.016) {
   const mode = wasm.get_mode();
   currentMode = mode;
 
-  if (mode === 0) lastHit = drawSpectrumStage(scoped.ctx, scoped.w, scoped.h, buildSpectrumState(dt));
-  else if (mode === 1) lastHit = drawDemodStage(scoped.ctx, scoped.w, scoped.h, buildDemodState());
+  if (mode === 0) {
+    const specState = buildSpectrumState(dt);
+    lastHit = drawSpectrumStage(scoped.ctx, scoped.w, scoped.h, specState);
+    const bb = sizeCanvas($("baseband-iq"));
+    if (bb) drawBasebandIqWidget(bb.ctx, bb.w, bb.h, specState);
+  } else if (mode === 1) lastHit = drawDemodStage(scoped.ctx, scoped.w, scoped.h, buildDemodState());
   else if (mode === 2) lastHit = drawTransponderStage(scoped.ctx, scoped.w, scoped.h, buildTransponderState());
   else lastHit = drawLinkStage(scoped.ctx, scoped.w, scoped.h, buildLinkState());
 }
@@ -891,12 +896,39 @@ function tick(ts) {
 
   if (wasm) {
     const u = gU32();
+    const f = gF32();
     const running = !reducedMotion && u[G.RUN] !== 0;
     if (running) {
       wasm.step_studio(dt);
       if (currentMode === 0 && localIq) stepLocalIqWaterfall(dt);
-      if (currentMode === 2) radarAngle = (radarAngle + dt * 1.1) % (Math.PI * 2);
+      if (currentMode === 2) {
+        const prevA = radarAngle;
+        radarAngle = (radarAngle + dt * 1.1) % (Math.PI * 2);
+        if (audioCue.enabled) {
+          for (const [ang, hz] of [[0.62, 1040], [2.02, 740]]) {
+            if ((prevA < ang && radarAngle >= ang) || (prevA > radarAngle && (ang >= prevA || ang <= radarAngle))) {
+              audioCue.ping(hz, 0.065);
+            }
+          }
+        }
+      }
       if ((++clockFrame % 4) === 0) syncUi();
+    }
+    if (audioCue.enabled) {
+      audioCue.updateReceiver({
+        mode: currentMode,
+        running,
+        ncoHz: f[G.IQ_NCO_HZ],
+        peakHz: f[G.IQ_PEAK_HZ],
+        snrDb: f[G.IQ_SNR_DB],
+        iqCorr: u[G.IQ_CORR] !== 0,
+        locked: u[G.DM_LOCKED] !== 0,
+        cfo: f[G.DM_CFO],
+        evmPct: f[G.DM_EVM_PCT],
+        rain: f[G.CH_RAIN],
+        clrOk: u[G.CH_CLR_OK] !== 0,
+        marginDb: f[G.CH_MARGIN],
+      });
     }
     render(dt);
   }
@@ -1174,7 +1206,7 @@ function bindScopeGestures() {
     pointer.lastTick = -999;
     wakeClean();
 
-    if (currentMode === 0 && lastHit?.specRect && inRect(x, y, lastHit.specRect)) {
+    if (currentMode === 0 && ((lastHit?.specRect && inRect(x, y, lastHit.specRect)) || (lastHit?.wfRect && inRect(x, y, lastHit.wfRect)))) {
       pointer.dragging = "vfo";
       pointer.pid = e.pointerId;
       sc.setPointerCapture(e.pointerId);
