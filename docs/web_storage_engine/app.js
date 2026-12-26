@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// STORAGE ENGINE · LSM Compaction, Sketches, Hash Ring & WAL Bench (Zero-Import Blood WASM #69)
+// STORAGE ENGINE · Database Engine Operations Console (Zero-Import Blood WASM #69)
 
 import {
   PAL,
@@ -8,7 +8,6 @@ import {
   drawRingStage,
   drawWalStage,
 } from "../components/systems/storage_scopes.js";
-import { loadControls } from "../components/light/controls.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 const all = (sel) => (typeof document !== "undefined" ? [...document.querySelectorAll(sel)] : []);
@@ -19,6 +18,8 @@ const MODES = ["lsm_memtable", "prob_sketch", "consistent_ring", "wal_frames"];
 const ZONES = ["az-a", "az-b", "az-c"];
 const WAL_TYPES = ["?", "PUT", "DEL", "CKPT"];
 const WORKLOAD_NAMES = ["HOT+SCAN", "SCAN STORM", "ZIPF HOT"];
+const SHARD_ALGOS = ["CONSISTENT", "MAGLEV", "JUMP"];
+const EVICT_POLICIES = ["S3-FIFO", "CLOCK", "LRU"];
 
 // Exact WASM linear memory layout offsets relative to get_base_ptr()
 const OFF = {
@@ -68,13 +69,6 @@ const TOOLS = [
   { name: "reset", description: "Reset bench to deterministic seed defaults.", inputSchema: { type: "object", properties: {} } },
 ];
 
-const DIAL_MODES = [
-  { title: "Lookup Key ID", min: 0, max: 63, step: 1, origin: 12, page: 4, unit: "key", reading: (v) => kName(Math.round(v)), format: (v) => kName(Math.round(v)) },
-  { title: "Zipf Skew s", min: 0.5, max: 2.0, step: 0.05, origin: 1.3, page: 4, unit: "s", reading: (v) => v.toFixed(2), format: (v) => `s=${v.toFixed(2)}` },
-  { title: "Probe Key", min: 0, max: 999, step: 1, origin: 42, page: 25, unit: "key", reading: (v) => `#${Math.round(v)}`, format: (v) => `key #${Math.round(v)}` },
-  { title: "Tuple Size", min: 32, max: 512, step: 16, origin: 176, page: 4, unit: "B", reading: (v) => String(Math.round(v)), format: (v) => `${Math.round(v)} B` },
-];
-
 const MODE_PRESETS = [
   [
     { value: "0", label: "Nominal Write Mix" },
@@ -117,17 +111,16 @@ let snapPtrs = [0, 0, 0, 0];
 let wasmBytes = 0;
 let importCount = 0;
 let exportCount = 0;
-let controlsReady = false;
 let ready = false;
 let currentMode = 0;
 let edges = ui.edges || "square";
 let reducedMotion = Boolean(ui.reduced);
-let dialConfiguredMode = -1;
 let presetConfiguredMode = -1;
-let syncingDial = false;
 
 let probeKeyUi = 42;
 let rfUi = 3;
+let shardAlgo = 0;
+let evictPolicy = 0;
 let selectedWal = -1;
 let selectedSlot = -1;
 let lastHit = null;
@@ -216,6 +209,8 @@ function snapshot() {
     wasm_bytes: wasmBytes,
     mcpCommands: u[G.MCP_CMDS],
     mcpCode: u[G.MCP_CODE],
+    shardAlgo: SHARD_ALGOS[shardAlgo],
+    evictPolicy: EVICT_POLICIES[evictPolicy],
     lsm_memtable: safeJsonAbs(snapPtrs[0], u[G.M_SNAP_LEN]),
     prob_sketch: safeJsonAbs(snapPtrs[1], u[G.P_SNAP_LEN]),
     consistent_ring: safeJsonAbs(snapPtrs[2], u[G.R_SNAP_LEN]),
@@ -223,7 +218,7 @@ function snapshot() {
   };
 }
 
-// ---- Notice, Focus & Inspector Helpers ----
+// ---- Notice & Focus Mode ----
 function notice(text = "", ms = 3600) {
   const el = $("notice");
   if (!el) return;
@@ -248,102 +243,6 @@ function setClean(on) {
     btn.title = on ? "Show controls (F)" : "Focus / Clean view (F)";
   }
   wakeClean();
-  render(0.016);
-}
-
-function setInspector(open) {
-  const aside = $("inspector");
-  if (aside) aside.hidden = !open;
-  $("toggle")?.setAttribute("aria-pressed", String(open));
-  render(0.016);
-}
-
-// ---- Primary <bm-light-dial> Sync ----
-function getDialValueForMode(mode) {
-  if (!wasm) return DIAL_MODES[mode].origin;
-  const u = gU32();
-  const f = gF32();
-  if (mode === 0) return clamp(u[G.M_KEY_ID], 0, 63);
-  if (mode === 1) return clamp(f[G.P_ZIPF_S], 0.5, 2.0);
-  if (mode === 2) {
-    const wKey = u[G.R_PROBE_KEY];
-    return clamp((probeKeyUi & 255) === wKey ? probeKeyUi : wKey, 0, 999);
-  }
-  return clamp(u[G.W_TUPLE_SZ], 32, 512);
-}
-
-function configureDialForMode(mode) {
-  const cfg = DIAL_MODES[mode] || DIAL_MODES[0];
-  const titleEl = $("dial-title");
-  if (titleEl) titleEl.textContent = cfg.title;
-  const dial = $("primary-dial");
-  if (!dial) return;
-  const val = clamp(getDialValueForMode(mode), cfg.min, cfg.max);
-  syncingDial = true;
-  try {
-    dial.configure({
-      min: cfg.min,
-      max: cfg.max,
-      step: cfg.step,
-      origin: cfg.origin,
-      value: val,
-      page: cfg.page,
-      format: cfg.format,
-      label: cfg.title,
-    });
-    dial.reading = cfg.reading;
-    dial.unit = cfg.unit;
-    dialConfiguredMode = mode;
-  } catch {}
-  syncingDial = false;
-  updateDialButtons();
-}
-
-function syncDialValue() {
-  if (dialConfiguredMode !== currentMode) {
-    configureDialForMode(currentMode);
-    return;
-  }
-  const dial = $("primary-dial");
-  if (!dial) return;
-  const cfg = DIAL_MODES[currentMode];
-  const val = clamp(getDialValueForMode(currentMode), cfg.min, cfg.max);
-  if (Math.abs(dial.value - val) > 1e-4) {
-    syncingDial = true;
-    dial.value = val;
-    syncingDial = false;
-  }
-  updateDialButtons();
-}
-
-function updateDialButtons() {
-  const dial = $("primary-dial");
-  if (!dial) return;
-  const cfg = DIAL_MODES[currentMode];
-  const down = $("dial-down");
-  const up = $("dial-up");
-  if (down) down.disabled = dial.value <= cfg.min + 1e-6;
-  if (up) up.disabled = dial.value >= cfg.max - 1e-6;
-}
-
-function applyDialValue(v) {
-  const cfg = DIAL_MODES[currentMode];
-  const val = clamp(Number(v), cfg.min, cfg.max);
-  if (wasm) {
-    if (currentMode === 0) {
-      wasm.set_param(0, Math.round(val));
-      wasm.lsm_action(5, 0);
-    } else if (currentMode === 1) {
-      wasm.set_param(11, clamp(val, 0.6, 2.0));
-    } else if (currentMode === 2) {
-      probeKeyUi = Math.round(val);
-      wasm.set_param(22, probeKeyUi & 255);
-    } else {
-      wasm.set_param(31, clamp(Math.round(val), 48, 512));
-    }
-  }
-  updateDialButtons();
-  syncUi();
   render(0.016);
 }
 
@@ -431,28 +330,81 @@ function applyPresetSelect(mode, val) {
   render(0.016);
 }
 
-// ---- DOM & Telemetry Sync ----
-function setRangeFill(input, text) {
-  if (!input) return;
-  const min = Number(input.min);
-  const max = Number(input.max);
-  const val = Number(input.value);
-  const pct = max > min ? clamp(((val - min) / (max - min)) * 100, 0, 100) : 0;
-  input.style.setProperty("--at", `${pct}%`);
-  const out = document.querySelector(`output[for="${input.id}"]`);
-  if (out) out.textContent = text;
+// ---- Engine Actions & Steppers ----
+function lsmPutBatch(count = 16) {
+  if (!wasm) return;
+  const u = gU32();
+  const savedKey = u[G.M_KEY_ID] & 63;
+  const baseVal = Math.max(1, u[G.M_VAL_ID] || 420);
+  for (let i = 0; i < count; i++) {
+    const k = (savedKey + i * 3) & 63;
+    const v = 100 + ((baseVal + i * 37) % 880);
+    wasm.set_param(0, k);
+    wasm.set_param(1, v);
+    wasm.lsm_action(1, 0);
+  }
+  wasm.set_param(0, savedKey);
+  wasm.lsm_action(5, 0);
+  syncUi();
+  render(0.016);
 }
 
+function stepLsmKey(dir) {
+  if (!wasm) return;
+  const cur = gU32()[G.M_KEY_ID] & 63;
+  const next = clamp(cur + dir, 0, 63);
+  wasm.set_param(0, next);
+  wasm.lsm_action(5, 0);
+  syncUi();
+  render(0.016);
+}
+
+function stepSketchKey(dir) {
+  if (!wasm) return;
+  const cur = gU32()[G.M_KEY_ID] & 63;
+  const next = clamp(cur + dir, 0, 63);
+  wasm.set_param(0, next);
+  syncUi();
+  render(0.016);
+}
+
+function stepSketchSkew(dir) {
+  if (!wasm) return;
+  const cur = gF32()[G.P_ZIPF_S];
+  const next = clamp(Math.round((cur + dir * 0.1) * 100) / 100, 0.6, 2.0);
+  wasm.set_param(11, next);
+  syncUi();
+  render(0.016);
+}
+
+function stepRouteKey(dir) {
+  if (!wasm) return;
+  const u = gU32();
+  const wKey = u[G.R_PROBE_KEY];
+  const cur = (probeKeyUi & 255) === wKey ? probeKeyUi : wKey;
+  probeKeyUi = clamp(cur + dir, 0, 255);
+  wasm.set_param(22, probeKeyUi);
+  syncUi();
+  render(0.016);
+}
+
+function stepPageSlot(dir) {
+  if (!wasm) return;
+  const totalSlots = Math.max(0, gU32()[G.W_PAGE_SLOTS]);
+  if (totalSlots === 0) {
+    selectedSlot = -1;
+  } else {
+    selectedSlot = clamp(selectedSlot + dir, -1, totalSlots - 1);
+  }
+  selectedWal = -1;
+  syncUi();
+  render(0.016);
+}
+
+// ---- DOM & Telemetry Sync ----
 function setIcon(btnId, symbol) {
   const use = $(btnId)?.querySelector("use");
   if (use) use.setAttribute("href", `#i-${symbol}`);
-}
-
-function setReadout(id, text, tone = "") {
-  const el = $(id);
-  if (!el) return;
-  el.textContent = text;
-  el.className = tone;
 }
 
 function setFooterCell(id, text, tone = "") {
@@ -474,6 +426,8 @@ function syncUi() {
     const tab = $(`mode-${i}`);
     if (tab) {
       tab.setAttribute("aria-current", String(i === mode));
+      tab.setAttribute("aria-selected", String(i === mode));
+      tab.tabIndex = i === mode ? 0 : -1;
       tab.classList.toggle("is-active", i === mode);
     }
     const panel = $(`panel-${i}`);
@@ -481,7 +435,6 @@ function syncUi() {
   }
 
   populatePresetSelect(mode);
-  syncDialValue();
 
   // Transport controls
   const playBtn = $("play");
@@ -498,18 +451,32 @@ function syncUi() {
   const metaKb = Math.round(wasmBytes / 1024);
   const capEl = $("capture-rate");
   if (capEl) capEl.textContent = `WASM #69 · ${importCount} IMP · ${metaKb} KB`;
+  const hashEl = $("state-hash");
+  if (hashEl) hashEl.textContent = `HASH ${hex32(wasm.get_hash())}`;
   const helpWasm = $("help-wasm");
   if (helpWasm) helpWasm.textContent = `web_storage_engine.wasm · ${importCount} IMP · ${metaKb} KB`;
 
-  // Footer live 4-cell strip (always live across all 4 subsystems)
+  // Live metrics across all 4 engines (always live in footer)
+  const sstMeta = gU32At(OFF.M_SST_META, 12 * 12);
+  const wa = computeWriteAmp(u, sstMeta);
   const bloomPct = f[G.M_BLOOM_RATIO] * 100;
+  const crcOk = u[G.M_CRC_OK] === 1;
+  const fpObs = f[G.P_BLOOM_FP_OBS] * 100;
   const hllErr = f[G.P_HLL_ERR_PCT];
   const ringChurn = f[G.R_RING_CHURN];
+  const maglevChurn = f[G.R_MAGLEV_CHURN];
+  const jumpChurn = f[G.R_JUMP_CHURN];
+  const activeChurn = shardAlgo === 0 ? ringChurn : shardAlgo === 1 ? maglevChurn : jumpChurn;
   const s3Hit = f[G.W_S3_HIT];
-  setFooterCell("f-bloom", `${bloomPct.toFixed(0)}%`, bloomPct >= 70 ? "ok" : "warn");
-  setFooterCell("f-hll", `${hllErr.toFixed(1)}%`, hllErr < 8 ? "ok" : "warn");
-  setFooterCell("f-churn", `${ringChurn.toFixed(1)}%`, ringChurn < 35 ? "info" : "warn");
-  setFooterCell("f-s3", `${s3Hit.toFixed(1)}%`, s3Hit >= f[G.W_LRU_HIT] ? "ok" : "warn");
+  const clkHit = f[G.W_CLK_HIT];
+  const lruHit = f[G.W_LRU_HIT];
+  const activeHit = evictPolicy === 0 ? s3Hit : evictPolicy === 1 ? clkHit : lruHit;
+  const recSt = u[G.W_REC_STATUS];
+
+  setFooterCell("f-lsm", `WA ${wa.toFixed(1)}×`, !crcOk ? "fault" : wa <= 2.5 ? "ok" : "warn");
+  setFooterCell("f-sketch", `FPR ${fpObs.toFixed(1)}%`, hllErr < 8 ? "ok" : "warn");
+  setFooterCell("f-shard", `${activeChurn.toFixed(1)}% MOVED`, activeChurn < 35 ? "info" : "warn");
+  setFooterCell("f-wal", `HIT ${activeHit.toFixed(1)}%`, recSt === 2 ? "fault" : recSt === 1 ? "warn" : "ok");
 
   const eyebrow = $("hero-eyebrow");
   const metric = $("hero-metric");
@@ -518,63 +485,53 @@ function syncUi() {
   const detail = $("detail");
 
   if (mode === 0) {
-    const meta = gU32At(OFF.M_SST_META, 12 * 12);
-    const wa = computeWriteAmp(u, meta);
-    const crcOk = u[G.M_CRC_OK] === 1;
     const tamperOn = u[G.M_TAMPER] !== 0;
-    const keyId = u[G.M_KEY_ID];
-    const valId = u[G.M_VAL_ID];
+    const keyId = u[G.M_KEY_ID] & 63;
 
     if (eyebrow) eyebrow.textContent = "01 / LEVELED LSM-TREE · BLOOM SKIP & CRC-32C";
-    if (metric) metric.textContent = `${bloomPct.toFixed(0)}% BLOOM SKIP`;
+    if (metric) metric.textContent = `WRITE AMP ${wa.toFixed(1)}×`;
     if (stamp) {
-      if (!crcOk || tamperOn) { stamp.textContent = "TAMPER FAULT"; stamp.dataset.tone = "fault"; }
-      else { stamp.textContent = "CRC-32C OK"; stamp.dataset.tone = "ok"; }
+      if (!crcOk || tamperOn) { stamp.textContent = "CRC FAULT"; stamp.dataset.tone = "fault"; }
+      else if (u[G.M_COMPACTIONS] > 0) { stamp.textContent = "COMPACT"; stamp.dataset.tone = "live"; }
+      else { stamp.textContent = "OK"; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) srcLabel.textContent = "MemTable → L0 → L1 → L2 · Click Key for Lookup · Hover SSTable for Overlap Cone";
-    if (detail) detail.textContent = `KEY ${kName(keyId)} · SEQ #${u[G.M_SEQ]} · WA ${wa.toFixed(2)}×`;
+    if (detail) detail.textContent = `KEY ${kName(keyId)} · BLOOM ${bloomPct.toFixed(0)}% · LIVE ${u[G.M_LIVE_KEYS]} · GC ${u[G.M_GC_TOMBS]} · SEQ #${u[G.M_SEQ]}`;
 
-    $("lsm-tamper")?.setAttribute("aria-pressed", String(tamperOn));
-    const sVal = $("lsm-val");
-    if (sVal) { sVal.value = String(valId); setRangeFill(sVal, String(valId)); }
-
-    setReadout("r0-live", `${u[G.M_LIVE_KEYS]} (${u[G.M_MEM_CNT]}/12 mem)`, "info");
-    setReadout("r0-comp", String(u[G.M_COMPACTIONS]));
-    setReadout("r0-gc", `${u[G.M_GC_TOMBS]} reclaimed`, "ok");
-    setReadout("r0-crc", crcOk ? "VERIFIED" : "CRC FAULT", crcOk ? "ok" : "fault");
+    const tamperBtn = $("lsm-tamper");
+    if (tamperBtn) {
+      tamperBtn.textContent = tamperOn ? "CRC Tamper" : "CRC Guard";
+      tamperBtn.setAttribute("aria-pressed", String(tamperOn));
+    }
+    const keyVal = $("lsm-key-val");
+    if (keyVal) keyVal.textContent = kName(keyId);
+    if ($("lsm-key-down")) $("lsm-key-down").disabled = keyId <= 0;
+    if ($("lsm-key-up")) $("lsm-key-up").disabled = keyId >= 63;
   } else if (mode === 1) {
     const isZipf = u[G.P_DIST] === 0;
     const conserv = u[G.P_CMS_CONSERV] !== 0;
-    const batch = u[G.P_BATCH];
-    const overlap = f[G.P_OVERLAP];
-    const fpObs = f[G.P_BLOOM_FP_OBS] * 100;
-    const fpTh = f[G.P_BLOOM_FP_TH] * 100;
+    const skew = f[G.P_ZIPF_S];
+    const probeKey = u[G.M_KEY_ID] & 63;
 
-    if (eyebrow) eyebrow.textContent = `02 / PROBABILISTIC SKETCHES · ${isZipf ? `ZIPF s=${f[G.P_ZIPF_S].toFixed(2)}` : "UNIFORM"} STREAM`;
-    if (metric) metric.textContent = `${hllErr.toFixed(1)}% HLL ERR`;
+    if (eyebrow) eyebrow.textContent = `02 / PROBABILISTIC SKETCHES · ${isZipf ? `ZIPF s=${skew.toFixed(2)}` : "UNIFORM"} STREAM`;
+    if (metric) metric.textContent = `FPR ${fpObs.toFixed(1)}%`;
     if (stamp) {
-      if (hllErr < 6) { stamp.textContent = conserv ? "CMS CONSERVATIVE" : "HLL CONVERGED"; stamp.dataset.tone = "ok"; }
-      else { stamp.textContent = "HIGH VARIANCE"; stamp.dataset.tone = "warn"; }
+      if (hllErr < 6) { stamp.textContent = conserv ? "OK · CMS" : "OK"; stamp.dataset.tone = "ok"; }
+      else { stamp.textContent = "DRIFT"; stamp.dataset.tone = "warn"; }
     }
     if (srcLabel) srcLabel.textContent = "Bloom 32×8 · HLL++ · Count-Min · Quantiles · MinHash · Hover Cells to Inspect";
-    if (detail) detail.textContent = `OBS ${u[G.P_TOTAL_OBS]} · FILL ${(f[G.P_BLOOM_FILL] * 100).toFixed(1)}% · J=${f[G.P_MH_EST].toFixed(2)}`;
+    if (detail) detail.textContent = `HLL ${f[G.P_HLL_EST].toFixed(0)}/${u[G.P_TRUE_DISTINCT]} (${hllErr.toFixed(1)}%) · P99 ${f[G.P_Q99].toFixed(1)}ms · J=${f[G.P_MH_EST].toFixed(2)}`;
 
-    const distBtn = $("sk-dist");
-    if (distBtn) {
-      distBtn.textContent = isZipf ? "Dist: Zipf" : "Dist: Uniform";
-      distBtn.setAttribute("aria-pressed", String(isZipf));
+    for (const b of all("[data-sk-dist]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.skDist) === u[G.P_DIST]));
     }
     $("sk-conserv")?.setAttribute("aria-pressed", String(conserv));
-
-    const sBatch = $("sk-batch");
-    if (sBatch) { sBatch.value = String(batch); setRangeFill(sBatch, String(batch)); }
-    const sOvl = $("sk-overlap");
-    if (sOvl) { sOvl.value = String(overlap); setRangeFill(sOvl, `${Math.round(overlap * 100)}%`); }
-
-    setReadout("r1-distinct", `${f[G.P_HLL_EST].toFixed(0)} / ${u[G.P_TRUE_DISTINCT]}`, hllErr < 8 ? "ok" : "warn");
-    setReadout("r1-fp", `${fpObs.toFixed(2)}% (th ${fpTh.toFixed(1)}%)`, "info");
-    setReadout("r1-cms", `+${f[G.P_CMS_AVG_ERR].toFixed(2)}`, conserv ? "ok" : "warn");
-    setReadout("r1-p99", `${f[G.P_Q99].toFixed(1)} ms`, "info");
+    if ($("sk-key-val")) $("sk-key-val").textContent = kName(probeKey);
+    if ($("sk-key-down")) $("sk-key-down").disabled = probeKey <= 0;
+    if ($("sk-key-up")) $("sk-key-up").disabled = probeKey >= 63;
+    if ($("sk-skew-val")) $("sk-skew-val").textContent = skew.toFixed(2);
+    if ($("sk-skew-down")) $("sk-skew-down").disabled = !isZipf || skew <= 0.61;
+    if ($("sk-skew-up")) $("sk-skew-up").disabled = !isZipf || skew >= 1.99;
   } else if (mode === 2) {
     const nodes = gU32At(OFF.R_NODES, 8 * 8);
     const sel = u[G.R_SEL_NODE] & 7;
@@ -584,44 +541,42 @@ function syncUi() {
     const vnodes = u[G.R_VNODES];
     const zoneOk = u[G.R_ZONE_OK] !== 0;
     const jumpOk = u[G.R_JUMP_MONO_OK] !== 0;
+    const wKey = u[G.R_PROBE_KEY] & 255;
+    const routeKey = (probeKeyUi & 255) === wKey ? probeKeyUi : wKey;
 
-    if (eyebrow) eyebrow.textContent = `03 / CONSISTENT · MAGLEV · JUMP RING · ${u[G.R_HEALTHY_CNT]}/${u[G.R_NODE_CNT]} HEALTHY`;
-    if (metric) metric.textContent = `${rfUi} AZ REPLICAS`;
+    if (eyebrow) eyebrow.textContent = `03 / SHARDING · ${SHARD_ALGOS[shardAlgo]} · ${u[G.R_HEALTHY_CNT]}/${u[G.R_NODE_CNT]} HEALTHY`;
+    if (metric) metric.textContent = `${activeChurn.toFixed(1)}% MOVED`;
     if (stamp) {
-      if (zoneOk && rfUi >= 3) { stamp.textContent = "ZONE DIVERSE"; stamp.dataset.tone = "ok"; }
-      else if (zoneOk) { stamp.textContent = `RF=${rfUi} ACTIVE`; stamp.dataset.tone = "live"; }
-      else { stamp.textContent = "AZ DEGRADED"; stamp.dataset.tone = "fault"; }
+      if (!zoneOk) { stamp.textContent = "AZ DEGRADED"; stamp.dataset.tone = "fault"; }
+      else if (activeChurn > 0.05) { stamp.textContent = "REBALANCE"; stamp.dataset.tone = "warn"; }
+      else { stamp.textContent = "OK"; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) srcLabel.textContent = `Selected N${sel} (${ZONES[sel % 3]}) · Click Node to Select · Double-Click to Drain/Restore`;
-    if (detail) detail.textContent = `PROBE #${getDialValueForMode(2)} · VNODES ${vnodes}/nd · CV ${f[G.R_MAGLEV_CV].toFixed(1)}%`;
+    if (detail) detail.textContent = `${SHARD_ALGOS[shardAlgo]} · ROUTE #${routeKey} · VNODES ${vnodes} · JUMP ${jumpOk ? "MONO" : "ERR"} · CV ${f[G.R_MAGLEV_CV].toFixed(1)}%`;
 
+    for (const b of all("[data-shard-algo]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.shardAlgo) === shardAlgo));
+    }
     const drainBtn = $("rg-drain");
     if (drainBtn) {
-      drainBtn.textContent = selDrained ? `Restore N${sel}` : `Fail/Drain N${sel}`;
+      drainBtn.textContent = selDrained ? `Restore N${sel}` : `Fail N${sel}`;
       drainBtn.setAttribute("aria-pressed", String(selDrained));
     }
-
-    const sVnodes = $("rg-vnodes");
-    if (sVnodes) { sVnodes.value = String(vnodes); setRangeFill(sVnodes, String(vnodes)); }
-    const sRf = $("rg-rf");
-    if (sRf) { sRf.value = String(rfUi); setRangeFill(sRf, `${rfUi} AZ`); }
-
-    setReadout("r2-rchurn", `${ringChurn.toFixed(1)}%`, ringChurn < 35 ? "ok" : "warn");
-    setReadout("r2-mchurn", `${f[G.R_MAGLEV_CHURN].toFixed(1)}%`, "info");
-    setReadout("r2-jump", jumpOk ? "MONOTONIC" : "VIOLATED", jumpOk ? "ok" : "fault");
-    setReadout("r2-zone", zoneOk ? `${rfUi}/${rfUi} DISTINCT` : "DEGRADED", zoneOk ? "ok" : "fault");
+    if ($("rg-key-val")) $("rg-key-val").textContent = `#${routeKey}`;
+    if ($("rg-key-down")) $("rg-key-down").disabled = routeKey <= 0;
+    if ($("rg-key-up")) $("rg-key-up").disabled = routeKey >= 255;
   } else {
-    const recSt = u[G.W_REC_STATUS];
     const faultMode = u[G.W_FAULT_MODE];
     const workload = u[G.W_WORKLOAD] % 3;
+    const totalSlots = u[G.W_PAGE_SLOTS];
     const fragB = u[G.W_PAGE_FRAG];
-    const fragPct = (fragB / 4096) * 100;
-    const lruHit = f[G.W_LRU_HIT];
 
-    if (eyebrow) eyebrow.textContent = `04 / WAL RECOVERY & 4KB PAGE · ${WORKLOAD_NAMES[workload]} CACHE`;
-    if (metric) metric.textContent = `${s3Hit.toFixed(1)}% S3-FIFO`;
+    if (selectedSlot >= totalSlots) selectedSlot = totalSlots > 0 ? totalSlots - 1 : -1;
+
+    if (eyebrow) eyebrow.textContent = `04 / B-TREE SLOTTED PAGE & WAL · ${EVICT_POLICIES[evictPolicy]} · ${WORKLOAD_NAMES[workload]}`;
+    if (metric) metric.textContent = `HIT ${activeHit.toFixed(1)}%`;
     if (stamp) {
-      if (recSt === 0) { stamp.textContent = "RECOVERY OK"; stamp.dataset.tone = "ok"; }
+      if (recSt === 0) { stamp.textContent = "RECOVERED"; stamp.dataset.tone = "ok"; }
       else if (recSt === 1) { stamp.textContent = "TORN TAIL"; stamp.dataset.tone = "warn"; }
       else { stamp.textContent = "CRC HALT"; stamp.dataset.tone = "fault"; }
     }
@@ -636,26 +591,23 @@ function syncUi() {
         const pb = gU8At(OFF.W_PAGE, 4096);
         const off = pb[32 + selectedSlot * 4] | (pb[32 + selectedSlot * 4 + 1] << 8);
         const len = pb[32 + selectedSlot * 4 + 2] | (pb[32 + selectedSlot * 4 + 3] << 8);
-        detail.textContent = `SLOT s${selectedSlot} · OFF ${off}B · LEN ${len}B · ${len > 0 ? "LIVE" : "DEAD"}`;
+        detail.textContent = `SLOT s${selectedSlot} · OFF ${off}B · LEN ${len}B · ${len > 0 ? "LIVE" : "DEAD"} · FRAG ${fragB}B`;
       } else {
-        detail.textContent = `FREE ${u[G.W_PAGE_FREE]}B · LIVE ${u[G.W_PAGE_LIVE]} · DEAD ${u[G.W_PAGE_DEAD]}`;
+        detail.textContent = `LSN ${u[G.W_REC_VALID_LSN]}/${u[G.W_REC_CNT]} · FREE ${u[G.W_PAGE_FREE]}B · FRAG ${fragB}B · ${EVICT_POLICIES[evictPolicy]} ${activeHit.toFixed(1)}%`;
       }
     }
 
-    const tornBtn = $("wl-torn");
-    if (tornBtn) {
-      tornBtn.textContent = faultMode === 2 ? "Mid-CRC Fault" : "Torn Write";
-      tornBtn.setAttribute("aria-pressed", String(faultMode !== 0));
+    const crashBtn = $("wl-crash");
+    if (crashBtn) {
+      crashBtn.textContent = faultMode === 0 ? "Crash/Rec" : faultMode === 1 ? "Mid-CRC" : "Recover";
+      crashBtn.setAttribute("aria-pressed", String(faultMode !== 0));
     }
-
-    for (const b of all("[data-workload]")) {
-      b.setAttribute("aria-pressed", String(Number(b.dataset.workload) === workload));
+    for (const b of all("[data-evict]")) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.evict) === evictPolicy));
     }
-
-    setReadout("r3-lsn", `${u[G.W_REC_VALID_LSN]} / ${u[G.W_REC_CNT]}`, recSt === 0 ? "ok" : recSt === 1 ? "warn" : "fault");
-    setReadout("r3-frag", `${fragPct.toFixed(1)}% (${fragB}B)`, fragB > 0 ? "warn" : "ok");
-    setReadout("r3-s3", `${s3Hit.toFixed(1)}%`, "ok");
-    setReadout("r3-lru", `${lruHit.toFixed(1)}%`, "info");
+    if ($("wl-slot-val")) $("wl-slot-val").textContent = selectedSlot < 0 ? "ALL" : `s${selectedSlot}`;
+    if ($("wl-slot-down")) $("wl-slot-down").disabled = selectedSlot <= -1;
+    if ($("wl-slot-up")) $("wl-slot-up").disabled = totalSlots <= 0 || selectedSlot >= totalSlots - 1;
   }
 }
 
@@ -830,11 +782,6 @@ function setEdges(shape) {
 function setReducedMotion(on) {
   reducedMotion = Boolean(on);
   if (typeof document !== "undefined") document.documentElement.dataset.reducedMotion = String(reducedMotion);
-  const dial = $("primary-dial");
-  if (dial && reducedMotion) {
-    dial.setAttribute("quiet", "");
-    $("quiet")?.setAttribute("aria-pressed", "true");
-  }
   if (reducedMotion && wasm) wasm.set_run(0);
   syncUi();
   return reducedMotion;
@@ -851,7 +798,7 @@ function setParam(id, value) {
   if (!wasm) return false;
   const pid = resolveParamId(id);
   if (pid < 0) return false;
-  if (pid === 22) probeKeyUi = clamp(Math.round(Number(value)), 0, 999);
+  if (pid === 22) probeKeyUi = clamp(Math.round(Number(value)), 0, 255);
   const ok = wasm.set_param(pid, Number(value)) !== 0;
   syncUi();
   render(0.016);
@@ -868,7 +815,6 @@ function setMode(m) {
   if (!wasm) return idx;
   const out = wasm.set_mode(idx);
   currentMode = out;
-  configureDialForMode(out);
   syncUi();
   render(0.016);
   return out;
@@ -891,8 +837,8 @@ function runAction(domain, act, arg = 0) {
   if (!wasm) return null;
   if (domain === "lsm_memtable" || domain === "lsm") wasm.lsm_action(Number(act), Number(arg || 0));
   else if (domain === "prob_sketch" || domain === "sketch") wasm.sketch_action(Number(act), Number(arg || 0));
-  else if (domain === "consistent_ring" || domain === "ring") wasm.ring_action(Number(act), Number(arg || 0));
-  else if (domain === "wal_frames" || domain === "wal") wasm.wal_action(Number(act), Number(arg || 0));
+  else if (domain === "consistent_ring" || domain === "ring" || domain === "shard") wasm.ring_action(Number(act), Number(arg || 0));
+  else if (domain === "wal_frames" || domain === "wal" || domain === "page") wasm.wal_action(Number(act), Number(arg || 0));
   syncUi();
   render(0.016);
   return snapshot();
@@ -906,9 +852,10 @@ function resetStudio() {
   if (reducedMotion) wasm.set_run(0);
   probeKeyUi = 42;
   rfUi = 3;
+  shardAlgo = 0;
+  evictPolicy = 0;
   selectedWal = -1;
   selectedSlot = -1;
-  configureDialForMode(keepMode);
   syncUi();
   render(0.016);
 }
@@ -959,12 +906,11 @@ function callMcp(reqInput) {
         : Math.max(0, MODES.indexOf(String(a.mode || "").toLowerCase()));
       wasm.mcp_exec(7, idx, 0);
       currentMode = wasm.get_mode();
-      configureDialForMode(currentMode);
       result = { content: [{ type: "text", text: JSON.stringify(snapshot(), null, 2) }] };
     } else if (name === "set_param") {
       const pid = resolveParamId(a.pid !== undefined ? a.pid : a.id);
       const val = Number(a.val !== undefined ? a.val : a.value);
-      if (pid === 22) probeKeyUi = clamp(Math.round(val), 0, 999);
+      if (pid === 22) probeKeyUi = clamp(Math.round(val), 0, 255);
       const code = wasm.mcp_exec(3, pid < 0 ? 999 : pid, val);
       result = { content: [{ type: "text", text: JSON.stringify({ code, snapshot: snapshot() }, null, 2) }] };
     } else if (name === "lsm_action") {
@@ -973,10 +919,10 @@ function callMcp(reqInput) {
     } else if (name === "sketch_action") {
       wasm.mcp_exec(13, Number(a.act || 1), Number(a.arg || 0));
       result = { content: [{ type: "text", text: JSON.stringify(snapshot(), null, 2) }] };
-    } else if (name === "ring_action") {
+    } else if (name === "ring_action" || name === "shard_action") {
       wasm.mcp_exec(14, Number(a.act || 1), Number(a.arg || 0));
       result = { content: [{ type: "text", text: JSON.stringify(snapshot(), null, 2) }] };
-    } else if (name === "wal_action") {
+    } else if (name === "wal_action" || name === "page_action") {
       wasm.mcp_exec(15, Number(a.act || 1), Number(a.arg || 0));
       result = { content: [{ type: "text", text: JSON.stringify(snapshot(), null, 2) }] };
     } else if (name === "step") {
@@ -986,6 +932,8 @@ function callMcp(reqInput) {
       wasm.mcp_exec(5, 0, 0);
       probeKeyUi = 42;
       rfUi = 3;
+      shardAlgo = 0;
+      evictPolicy = 0;
       selectedWal = -1;
       selectedSlot = -1;
       result = { content: [{ type: "text", text: JSON.stringify(snapshot(), null, 2) }] };
@@ -1244,8 +1192,8 @@ function bindControls() {
   }
 
   $("about")?.addEventListener("click", () => $("help")?.showModal());
-  $("toggle")?.addEventListener("click", () => setInspector($("inspector").hidden));
   $("clean")?.addEventListener("click", () => setClean(!document.body.classList.contains("clean")));
+  $("exit-clean")?.addEventListener("click", () => setClean(false));
   $("reset")?.addEventListener("click", resetStudio);
   $("preset")?.addEventListener("change", (e) => applyPresetSelect(currentMode, e.target.value));
 
@@ -1274,52 +1222,35 @@ function bindControls() {
     }
   });
 
-  // Primary <bm-light-dial> + fine buttons + Quiet toggle
-  const dial = $("primary-dial");
-  dial?.addEventListener("input", () => {
-    if (syncingDial) return;
-    applyDialValue(dial.value);
-  });
-  const stepDial = (dir) => {
-    const cfg = DIAL_MODES[currentMode];
-    if (controlsReady && dial && typeof dial.increment === "function") {
-      dial.increment(dir);
-    } else if (dial) {
-      const next = clamp(getDialValueForMode(currentMode) + dir * cfg.step, cfg.min, cfg.max);
-      applyDialValue(next);
-    }
-  };
-  $("dial-down")?.addEventListener("click", () => stepDial(-1));
-  $("dial-up")?.addEventListener("click", () => stepDial(1));
-  $("dial-reset")?.addEventListener("click", () => {
-    const cfg = DIAL_MODES[currentMode];
-    if (controlsReady && dial && typeof dial.reset === "function") dial.reset();
-    else applyDialValue(cfg.origin);
-  });
-  $("quiet")?.addEventListener("click", () => {
-    if (!dial) return;
-    const flat = !dial.hasAttribute("quiet");
-    dial.toggleAttribute("quiet", flat);
-    $("quiet")?.setAttribute("aria-pressed", String(flat));
-  });
-
-  // Mode 0: LSM Tree
-  $("lsm-put")?.addEventListener("click", () => runAction("lsm_memtable", 1, 0));
-  $("lsm-del")?.addEventListener("click", () => runAction("lsm_memtable", 2, 0));
+  // Mode 0: LSM-Tree
+  $("lsm-put")?.addEventListener("click", () => lsmPutBatch(16));
   $("lsm-flush")?.addEventListener("click", () => runAction("lsm_memtable", 3, 0));
   $("lsm-compact")?.addEventListener("click", () => runAction("lsm_memtable", 4, 0));
-  $("lsm-bloom")?.addEventListener("click", () => runAction("lsm_memtable", 5, 0));
   $("lsm-tamper")?.addEventListener("click", () => runAction("lsm_memtable", 6, 0));
-  $("lsm-val")?.addEventListener("input", (e) => setParam(1, Number(e.target.value)));
+  $("lsm-key-down")?.addEventListener("click", () => stepLsmKey(-1));
+  $("lsm-key-up")?.addEventListener("click", () => stepLsmKey(1));
+  $("lsm-bloom")?.addEventListener("click", () => runAction("lsm_memtable", 5, 0));
 
   // Mode 1: Sketches
-  $("sk-ingest")?.addEventListener("click", () => runAction("prob_sketch", 1, 0));
-  $("sk-dist")?.addEventListener("click", () => runAction("prob_sketch", 2, 0));
+  $("sk-ingest")?.addEventListener("click", () => runAction("prob_sketch", 1, 32));
+  $("sk-key-down")?.addEventListener("click", () => stepSketchKey(-1));
+  $("sk-key-up")?.addEventListener("click", () => stepSketchKey(1));
+  for (const b of all("[data-sk-dist]")) {
+    b.addEventListener("click", () => setParam(10, Number(b.dataset.skDist)));
+  }
+  $("sk-skew-down")?.addEventListener("click", () => stepSketchSkew(-1));
+  $("sk-skew-up")?.addEventListener("click", () => stepSketchSkew(1));
   $("sk-conserv")?.addEventListener("click", () => runAction("prob_sketch", 3, 0));
-  $("sk-batch")?.addEventListener("input", (e) => setParam(12, Number(e.target.value)));
-  $("sk-overlap")?.addEventListener("input", (e) => setParam(13, Number(e.target.value)));
+  $("sk-reset")?.addEventListener("click", () => runAction("prob_sketch", 4, 0));
 
-  // Mode 2: Hash Ring
+  // Mode 2: Sharding
+  for (const b of all("[data-shard-algo]")) {
+    b.addEventListener("click", () => {
+      shardAlgo = clamp(Number(b.dataset.shardAlgo), 0, 2);
+      syncUi();
+      render(0.016);
+    });
+  }
   $("rg-add")?.addEventListener("click", () => runAction("consistent_ring", 1, 0));
   $("rg-drain")?.addEventListener("click", () => {
     if (!wasm) return;
@@ -1341,15 +1272,10 @@ function bindControls() {
     syncUi();
     render(0.016);
   });
-  $("rg-vnodes")?.addEventListener("input", (e) => setParam(21, Number(e.target.value)));
-  $("rg-rf")?.addEventListener("input", (e) => {
-    rfUi = clamp(Math.round(Number(e.target.value)), 1, 3);
-    if (wasm && memory) gU32()[G.R_RF] = rfUi;
-    syncUi();
-    render(0.016);
-  });
+  $("rg-key-down")?.addEventListener("click", () => stepRouteKey(-1));
+  $("rg-key-up")?.addEventListener("click", () => stepRouteKey(1));
 
-  // Mode 3: WAL & Page
+  // Mode 3: B-Tree / WAL
   $("wl-put")?.addEventListener("click", () => {
     if (!wasm) return;
     wasm.wal_action(1, 1);
@@ -1357,24 +1283,27 @@ function bindControls() {
     syncUi();
     render(0.016);
   });
-  $("wl-del")?.addEventListener("click", () => {
+  $("wl-ckpt")?.addEventListener("click", () => {
     if (!wasm) return;
-    wasm.wal_action(1, 2);
-    wasm.wal_action(4, 0);
+    wasm.wal_action(1, 3);
+    if (gU32()[G.W_PAGE_FRAG] > 0) wasm.wal_action(5, 0);
     syncUi();
     render(0.016);
   });
-  $("wl-ckpt")?.addEventListener("click", () => runAction("wal_frames", 1, 3));
-  $("wl-compact")?.addEventListener("click", () => runAction("wal_frames", 5, 0));
-  $("wl-torn")?.addEventListener("click", () => {
+  $("wl-crash")?.addEventListener("click", () => {
     if (!wasm) return;
-    const cur = gU32()[G.W_FAULT_MODE];
-    runAction("wal_frames", 2, cur === 1 ? 2 : 1);
+    const nextFault = (gU32()[G.W_FAULT_MODE] + 1) % 3;
+    runAction("wal_frames", 2, nextFault);
   });
-  $("wl-recover")?.addEventListener("click", () => runAction("wal_frames", 2, 0));
-  for (const b of all("[data-workload]")) {
-    b.addEventListener("click", () => setParam(33, Number(b.dataset.workload)));
+  for (const b of all("[data-evict]")) {
+    b.addEventListener("click", () => {
+      evictPolicy = clamp(Number(b.dataset.evict), 0, 2);
+      syncUi();
+      render(0.016);
+    });
   }
+  $("wl-slot-down")?.addEventListener("click", () => stepPageSlot(-1));
+  $("wl-slot-up")?.addEventListener("click", () => stepPageSlot(1));
 
   // Footer transport
   $("play")?.addEventListener("click", () => dispatch("toggle_run"));
@@ -1389,7 +1318,6 @@ function bindControls() {
     else if (k === " ") { e.preventDefault(); dispatch("toggle_run"); }
     else if (k === ".") { e.preventDefault(); step(0.05); }
     else if (k === "r") { e.preventDefault(); resetStudio(); }
-    else if (k === "i") { e.preventDefault(); $("toggle")?.click(); }
     else if (k === "f") { e.preventDefault(); $("clean")?.click(); }
     else if (k === "escape") { setClean(false); }
     else if (k === "?") { e.preventDefault(); $("about")?.click(); }
@@ -1424,7 +1352,9 @@ const mcpApi = {
   lsm_action: (a, b) => { if (!wasm) return 0; const r = wasm.lsm_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
   sketch_action: (a, b) => { if (!wasm) return 0; const r = wasm.sketch_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
   ring_action: (a, b) => { if (!wasm) return 0; const r = wasm.ring_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
+  shard_action: (a, b) => { if (!wasm) return 0; const r = wasm.ring_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
   wal_action: (a, b) => { if (!wasm) return 0; const r = wasm.wal_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
+  page_action: (a, b) => { if (!wasm) return 0; const r = wasm.wal_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
   set_mode: (m) => setMode(Number(m)),
   set_run: (v) => { if (!wasm) return 0; const r = wasm.set_run(Number(v)); syncUi(); render(0.016); return r; },
   set_param: (p, v) => { if (!wasm) return 0; const r = wasm.set_param(Number(p), Number(v)); syncUi(); render(0.016); return r; },
@@ -1466,16 +1396,14 @@ async function boot() {
   if (qs.get("edges")) setEdges(qs.get("edges"));
   if (qs.get("reduced") === "1" || ui.reduced) reducedMotion = true;
 
-  const [wasmBuf, ctrl] = await Promise.all([
+  const [wasmBuf] = await Promise.all([
     fetch("web_storage_engine.wasm").then((r) => {
       if (!r.ok) throw new Error(`Failed to load web_storage_engine.wasm (HTTP ${r.status})`);
       return r.arrayBuffer();
     }),
-    loadControls().catch(() => null),
     ui.loadFonts(),
   ]);
 
-  controlsReady = Boolean(ctrl);
   attachWasm(wasmBuf);
 
   const initialMode = ui.initialMode(4);
@@ -1483,19 +1411,7 @@ async function boot() {
   currentMode = initialMode;
 
   bindControls();
-  configureDialForMode(currentMode);
 
-  const dial = $("primary-dial");
-  if (dial && (reducedMotion || qs.get("quiet") === "1")) {
-    dial.setAttribute("quiet", "");
-    $("quiet")?.setAttribute("aria-pressed", "true");
-  }
-
-  const narrowMq = window.matchMedia("(max-width: 820px)");
-  narrowMq.addEventListener("change", (ev) => {
-    if (ev.matches && !qs.has("panel")) setInspector(false);
-  });
-  setInspector(qs.has("panel") ? qs.get("panel") === "1" : window.innerWidth > 820);
   if (qs.get("clean") === "1") setClean(true);
   if (reducedMotion || qs.get("still") === "1") wasm.set_run(0);
 
