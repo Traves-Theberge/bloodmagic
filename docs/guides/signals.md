@@ -1,6 +1,6 @@
 # Field Signals
 
-[Open the radar](../web_signals_studio/) · [Orbit the storm](../web_signals_studio/?view=volume) · [Boulder Creek](../web_signals_studio/?event=boulder&view=volume) · [Inspect the river](../web_signals_studio/?mode=1&time=1701874800000) · [Add data](../web_signals_studio/?mode=2)
+[Replay the survey](../web_signals_studio/recorder/) · [Try the device recorder](../web_signals_studio/recorder/?view=bench) · [Open the radar](../web_signals_studio/) · [Orbit the storm](../web_signals_studio/?view=volume) · [Boulder Creek](../web_signals_studio/?event=boulder&view=volume) · [Inspect the river](../web_signals_studio/?mode=1&time=1701874800000) · [Add data](../web_signals_studio/?mode=2)
 
 Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose **Peak**, then **Open channels**. At 15:00 UTC on 6 December 2023 the [USGS Toutle River station](https://waterdata.usgs.gov/monitoring-location/USGS-14242580/) recorded 20,500 ft³/s, a gauge height of 131.23 ft and turbidity of 2,640 FNU. **Scan time** selects the observation nearest the radar ray through Tower Road.
 
@@ -48,6 +48,72 @@ Choose **+ Data**, enter an 8–15 digit USGS station number and pick 6 hours, 2
 The request asks for instantaneous readings (statistic 00011) for discharge (00060, ft³/s), gauge height (00065, ft) and turbidity (63680, FNU). A site may have only some channels. Choose a shorter period if the response is paginated or exceeds 5,000 features or 8 MiB. Each parameter must have one consistent time series for the station. Close the dialog to cancel a pending read. An unsuccessful read leaves the previous source in place.
 
 **Checked** is when the response arrived. **Observed** is the newest finite measurement. **Current** means at most 60 minutes old at the time of the freshness check. Each trace also reports its own age status. Approval and qualifiers come from the provider. Recent observations may be provisional. A local file or bundled week always reads **Recorded**. Use this viewer for exploration, and consult the provider for operational decisions.
+
+## Replay LiDAR by acquisition time
+
+[Open Recorder](../web_signals_studio/recorder/) at Mount St. Helens. The four point sources contain 655,613 sampled returns from a [USGS 3DEP survey](../web_signals_studio/data/README.md). The lit band follows the times recorded at the returns. The survey provides no aircraft track.
+
+1. Choose a **Strip**. Use **Play** or Space to run through its returns. Drag to orbit, Shift-drag to pan, scroll to zoom and press Home to reset. Choose **Top** or **Side** to inspect the profile.
+2. Select a point or click in the footprint to inspect coordinates, elevation, scan angle, intensity and class. **Context** shows or hides other strips and the rest of this pass. The profile covers the most recent 0.3 seconds.
+3. Drag the timeline to inspect a moment. Shift-drag to select an interval or use the handles. The horizontal arrows step by return on the timeline. Use **Loop** to repeat the interval, or **Full strip** to restore its limits.
+4. **Export** saves the selected returns as CSV in the source coordinate system or the current view as PNG.
+
+Use **Open** for timed LAS 1.2–1.4 or LAZ. Formats 0 and 2 lack GPS times. Use [Map Atlas](../web_map_studio/?mode=5) for those. The decoder shares the [survey file limits](./field-survey.md). Recorder retains at most 1,000,000 points and reduces the sample for larger records. See the displayed stride. An individual point source can include multiple passes and scanner channels. Export retains each channel number. Local clock labels preserve adjusted GPS seconds or GPS week seconds. To avoid guessing a date or a leap-second offset, the bundled survey alone displays UTC.
+
+## Record devices
+
+[Try the loopback recording](../web_signals_studio/recorder/?view=bench) before connecting a source. This sample uses generated readings sent through a real pseudo-terminal and local UDP sockets. Each of 160 scans has 360 rays. Select a dot in **History** to inspect that ray and time in **Sweep**. X and Y are sensor-local metres. Height in History represents elapsed time. Each sweep retains the scanner frame in which it was measured. No georeferencing or pose alignment is inferred from a nearby GPS fix.
+
+**Connect** offers three independent inputs. Access begins only when you choose a source. The browser can use device permissions on HTTPS or localhost.
+
+- **Bloodstream** follows an append-only NDJSON recording. Run the [robotics CLI](https://github.com/voidfab/bloodstream/tree/main/examples/bs_robotics_cli) in a private directory. To test the connection with no hardware, start the command below and choose **Follow file** while it runs. For real serial input replace `--loopback` with `--serial /dev/ttyUSB0 --baud 9600` and substitute your device. Add `--lidar` to receive BLDR v1 scans on the loopback port printed by the CLI. If file follow is unavailable, choose **Open** once the take finishes.
+- **Location** requests the device's location, including the accuracy estimate. **Track** shows a local east/north plot relative to the first valid position, limited to 150 km. Browser altitude uses an ellipsoid reference. GGA altitude uses the receiver's mean sea level reference. A missing fix leaves the current position blank.
+- **Camera** requests a local video preview with audio disabled. **Take still** adds a JPEG to this take, up to 1,600 pixels on the longer side. Camera and location access stop when the tab becomes hidden. A pending camera permission can be cancelled. Reopening a recording never requests device permissions.
+
+```sh
+blood pkg fetch
+blood build bs_robotics_cli.main --release -o ./bs_robotics_cli
+umask 077
+./bs_robotics_cli capture --loopback --seconds 60 > bench.ndjson
+```
+
+**Sources** lets you stop a single input. **Stop all** disconnects the browser. The CLI runs independently until its duration expires or you stop it. **Clear** starts another take. Scrubbing pauses follow while recording continues. Choose **Latest** to return. A cursor reads the last value at or before that instant on each channel, preserving arrival order for ties. Use the horizontal arrows to step between timestamps.
+
+| Label | Meaning |
+| --- | --- |
+| Sample | A simulated row, even if it just arrived. |
+| Recorded | An opened file, initial contents of a followed file, a stopped source or a previous instant. |
+| Current | An incoming observation within its age threshold. The header says Live while following a current row. |
+| Stale | More than 2.5 seconds for scans, 5 seconds for telemetry or 15 seconds for position. |
+| Future | The timestamp is later than the browser clock. Check the device and system clocks. |
+
+Native rows carry `ts_ms` as UTC receipt time in Unix milliseconds. GGA time of day, RMC fields, scalar measurement timestamps and BLDR device microseconds stay separate. The reader also accepts [scalar sensor messages](#bring-a-recording). The original NDJSON lines preserve sequence numbers, observation metadata and sample labels. The reader checks NMEA checksums and BLDR CRC32C, skips rejected lines with a count, and stops following if the file shrinks or the read boundary changes. A trailing partial line waits for a newline.
+
+Takes stay in memory up to 32 MiB, 100,000 lines, 250,000 observations and 128 channels. Open `.ndjson`, `.jsonl` or their gzipped equivalents. Split larger takes before import. **Export** excludes position sentences and camera stills until you select them. Review the remaining sensor fields for sensitive information before sharing. The selected channel CSV can be opened in **Channels → + Data**. The original NDJSON retains the timing and provenance needed for replay.
+
+## Embed a scan view
+
+`bm-scan-view` accepts interleaved XYZ triples, optional elapsed seconds, normalized intensity and signed scan angles in degrees. Load the module from a page at the documentation root. The host owns playback and can share one clock between multiple views.
+
+```html
+<bm-scan-view id="survey" style="height:360px" aria-label="Sensor returns"></bm-scan-view>
+<script type="module">
+  import "./components/scan/scan-view.js"
+  const scan = document.getElementById("survey")
+  scan.setPoints({
+    xyz: [10, 5, 1, 11, 6, 2, 12, 6, 1],
+    seconds: [0, 0.25, 0.5],
+    intensity: [0.25, 0.9, 0.5]
+  })
+  scan.seek(0.25)
+  scan.addEventListener("pick", ({detail}) => {
+    scan.seek(detail.seconds, detail.index)
+    console.log(detail.sourceIndex)
+  })
+</script>
+```
+
+The component retains the source index when ordering points. It rebases coordinates before uploading a vertex buffer and falls back to Canvas on hosts without WebGL 2. Use `scan.toCanvas()` to capture the current view. See the [type declarations](../components/scan/scan-view.d.ts) and [recording reader](../components/scan/recording.js). For native code, `bm_map_signals.project_scan` takes a checked packet and two output values per ray. Non-returns stay in their original slots as pairs of NaNs. `bm_map_signals.as_of` finds the last eligible observation in a sorted channel.
 
 ## Bring a recording
 
@@ -133,10 +199,13 @@ The second query covers two readings and one break. Keep the index with the exac
 ## Rebuild and verify
 
 ```sh
-sh scripts/build_map_wasm.sh atlas_signals
-blood test bm_map_signals --timeout 180
-node --test scripts/check_signals_studio.mjs
+sh scripts/build_map_wasm.sh map_atlas_studio atlas_signals
+sh scripts/build_map_laz.sh
+blood test bm_geo bm_map_signals --timeout 180
+node --test scripts/check_signals_studio.mjs scripts/check_recorder.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
+
+For the recorder, run `node scripts/check_recorder_browser.cjs http://127.0.0.1:8080/` with Playwright Core and Chrome available. It uses controlled permission and stream fixtures. Set `BLOODSTREAM_RECORDER` to a built CLI path to add a PTY and UDP round trip. Set `ATLAS_WEBKIT=1` for WebKit.
 
 With the server running and `playwright-core` and Chrome available, run `node scripts/check_signals_browser.cjs http://127.0.0.1:8080/`. By default the checks use a simulated public response. Set `SIGNALS_USGS=1` for one real read or `SIGNALS_STRESS=1` for a 249,999-row load test. With `SIGNALS_BENCH=1` the script also reports median, 95th and 99th percentile frame callback intervals and event dispatch times in milliseconds. Compare repeated runs on the same machine. Combine the stress and benchmark flags to include 90 repeated interval edits in each dial mode. The timings exclude GPU presentation. Set `ATLAS_WEBKIT=1` and, if needed, `ATLAS_WEBKIT_BIN` to check a Playwright WebKit build.

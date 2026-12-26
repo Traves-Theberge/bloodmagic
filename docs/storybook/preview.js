@@ -978,7 +978,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
             <span class="reading"><output for="signal-time"></output> UTC</span>
             <input type="range" id="signal-time" aria-label="Time at Tower Road" min="0" max="672" step="1" value="281">
           </label>
-          <div class="transport"><button class="ghost-btn" data-high>Peak</button><button class="ghost-btn" data-ray>Scan time</button></div>
+          <div class="transport"><button class="ghost-btn" data-high>Peak</button><button class="ghost-btn" data-ray>Scan time</button><a class="ghost-btn" href="../web_signals_studio/recorder/" target="_blank" rel="noopener">Recorder ↗</a></div>
         </div>
       </div>`;
     const canvas=stage.querySelector("canvas"), ctx=canvas.getContext("2d");

@@ -36,6 +36,10 @@ Give the point a name and an optional observation. Save point records the elevat
 
 The list holds up to 256 points in the current tab. **Export GeoJSON before closing or reloading.** Import accepts WGS 84 Point features up to 2 MiB. Points outside the active map remain listed. Remove and Undo remove work on individual entries.
 
+## Replay a timed point cloud
+
+[Recorder](../web_signals_studio/recorder/) replays the USGS point source strips at the crater rim. Choose [a timed survey or device recording](./signals.md) to inspect returns at a particular instant or save an interval as CSV.
+
 ## Compare LiDAR with a map
 
 Open [LiDAR](../web_map_studio/?mode=5) and select Draw on map. Choose two locations inside the outline. The section opens with the new A–B line. Set its width to include nearby returns or choose Isolate strip for a view of just the section. The colour options include intensity, classification and recorded RGB when the file has colour channels.

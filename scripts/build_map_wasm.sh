@@ -7,14 +7,15 @@ cd "$(dirname "$0")/.."
 out="$PWD/docs/web_map_studio"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-atlas.XXXXXX")
 trap 'find "$tmp" -depth -delete' EXIT
-mkdir -p "$tmp/web" "$tmp/libs/maps"
+mkdir -p "$tmp/web" "$tmp/libs/maps" "$tmp/libs/core"
+cp -R libs/core/bm_nmea_gnss "$tmp/libs/core/"
 cp -R web/map_atlas_studio web/atlas_galaxy web/atlas_island web/atlas_vector web/atlas_analysis web/atlas_time web/atlas_signals "$tmp/web/"
 cp -R libs/maps/bm_geo libs/maps/bm_map_galaxy libs/maps/bm_map_topo libs/maps/bm_map_vector libs/maps/bm_map_time libs/maps/bm_map_signals "$tmp/libs/maps/"
 cp web/atlas_modules.lock "$tmp/package.lock"
 cat > "$tmp/workspace.blood" <<'EOF'
 Workspace {
     members: [
-        "libs/maps/bm_geo", "libs/maps/bm_map_galaxy", "libs/maps/bm_map_topo", "libs/maps/bm_map_vector", "libs/maps/bm_map_time", "libs/maps/bm_map_signals"
+        "libs/core/bm_nmea_gnss", "libs/maps/bm_geo", "libs/maps/bm_map_galaxy", "libs/maps/bm_map_topo", "libs/maps/bm_map_vector", "libs/maps/bm_map_time", "libs/maps/bm_map_signals"
         "web/map_atlas_studio", "web/atlas_galaxy", "web/atlas_island", "web/atlas_vector", "web/atlas_analysis", "web/atlas_time", "web/atlas_signals"
     ]
 }

@@ -71,6 +71,17 @@ fn layout_vlr(prefix: &[u8], size: usize) -> Option<LazVlr> {
     Some(vlr)
 }
 
+// One decompressed block fits within the existing Map Atlas byte budget,
+// whether it contains the original 240k wide records or a denser time strip.
+fn output_len(count: usize, size: usize, stride: usize) -> Option<usize> {
+    if !(1..=25_000_000).contains(&count) || !(20..=128).contains(&size) || stride == 0 {
+        return None;
+    }
+    let kept = count.div_ceil(stride);
+    let bytes = kept.checked_mul(size)?;
+    (kept <= 1_000_000 && bytes <= 240_000 * 128).then_some(bytes)
+}
+
 fn sample(
     input: &[u8],
     offset: usize,
@@ -78,14 +89,12 @@ fn sample(
     size: usize,
     stride: usize,
 ) -> Option<Vec<u8>> {
-    if !(1..=25_000_000).contains(&count) || stride == 0 || count.div_ceil(stride) > 240_000 {
-        return None;
-    }
+    let output = output_len(count, size, stride)?;
     let vlr = layout_vlr(input.get(..offset)?, size)?;
     let mut source = Cursor::new(input);
     source.set_position(offset as u64);
     let mut decoder = LasZipDecompressor::new(source, vlr).ok()?;
-    let mut records = Vec::with_capacity(count.div_ceil(stride) * size);
+    let mut records = Vec::with_capacity(output);
     let mut point = [0u8; 128];
     for i in 0..count {
         decoder.decompress_one(&mut point[..size]).ok()?;
@@ -165,4 +174,30 @@ pub extern "C" fn decode_node(offset: usize, count: usize, size: usize) -> *cons
             out.as_ptr()
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_have_independent_record_and_byte_limits() {
+        assert_eq!(output_len(1_000_000, 30, 1), Some(30_000_000));
+        assert_eq!(output_len(1_000_001, 30, 1), None);
+        assert_eq!(output_len(240_000, 128, 1), Some(30_720_000));
+        assert_eq!(output_len(480_001, 128, 2), None);
+        assert_eq!(output_len(655_613, 30, 1), Some(19_668_390));
+        assert_eq!(output_len(25_000_000, 30, 25), Some(30_000_000));
+        assert_eq!(output_len(25_000_001, 30, 26), None);
+    }
+
+    #[test]
+    fn rejects_invalid_layouts_before_decoding() {
+        for size in [0, 19, 129, usize::MAX] {
+            assert_eq!(output_len(20, size, 1), None);
+        }
+        assert_eq!(output_len(1000, 30, 0), None);
+        assert_eq!(output_len(0, 20, 1), None);
+        assert!(sample(&[], 0, 1, 30, 1).is_none());
+    }
 }

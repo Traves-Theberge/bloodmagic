@@ -153,41 +153,60 @@ pub fn survey_lonlat(x: f64, y: f64, epsg: u32) -> u32 {
 // a lossless 48-bit RGB value. 6553 records fit in the 256 KiB output.
 @export("survey_las")
 pub fn survey_las(header: [u8], size: u64, chunk: [u8], first: u32, stride: u32) -> i32 {
+    provide { StateSlot } { provide { std.Unsafe } { read_las(header,size,chunk,first,stride,false) } }
+}
+
+// Eight f64 slots keep time at source precision, even when withheld
+// points have been removed. A batch of 4,096 returns fits in SURVEY_OUT.
+@export("survey_pulses")
+pub fn survey_pulses(header: [u8], size: u64, chunk: [u8], first: u32, stride: u32) -> i32 {
+    provide { StateSlot } { provide { std.Unsafe } { read_las(header,size,chunk,first,stride,true) } }
+}
+
+priv fn read_las(header: [u8], size: u64, chunk: [u8], first: u32, stride: u32, timed: bool) -> i32 needs { StateSlot, std.Unsafe } {
     let h = try { bm_geo.LasHeader.decode(header, size)? } catch {
         bm_geo.LasError.Compressed => { return -2i32 }
         bm_geo.LasError.UnsupportedVersion => { return -3i32 }
         _ => { return -1i32 }
     }
-    provide { StateSlot } { provide { std.Unsafe } {
-        let out = std.ffi.MutPtr.from_raw<f64>(base_addr() + SURVEY_OUT)
-        if chunk.is_empty() {
-            out.write_at(0u64, h.data_offset.to_f64())
-            out.write_at(1u64, h.record_bytes.to_f64())
-            out.write_at(2u64, h.point_count.to_f64())
-            out.write_at(3u64, h.format.to_f64())
-            return 0i32
+    let out = std.ffi.MutPtr.from_raw<f64>(base_addr() + SURVEY_OUT)
+    if chunk.is_empty() {
+        out.write_at(0u64, h.data_offset.to_f64())
+        out.write_at(1u64, h.record_bytes.to_f64())
+        out.write_at(2u64, h.point_count.to_f64())
+        out.write_at(3u64, h.format.to_f64())
+        return 0i32
+    }
+    if stride == 0u32 || chunk.len() % h.record_bytes != 0u64 { return -1i32 }
+    let i = first.to_u64()
+    let n: u64 = 0u64
+    let slots = if timed { 8u64 } else { 5u64 }
+    while i < chunk.len() / h.record_bytes && n < 32768u64 / slots {
+        let offset = i * h.record_bytes
+        let .Some(p) = h.record_at(chunk, offset) else { return -1i32 }
+        i += stride.to_u64()
+        if p.withheld { continue }
+        let flags = p.intensity.to_u32() | (p.classification.to_u32() << 16u32)
+            | (p.return_number.to_u32() << 24u32) | (p.returns.to_u32() << 28u32)
+        let rgb = if p.rgb is .Some(c) {
+            c[0u64].to_u64() | (c[1u64].to_u64() << 16u64) | (c[2u64].to_u64() << 32u64)
+        } else { 0u64 }
+        let at = n * slots
+        out.write_at(at, p.x)
+        out.write_at(at + 1u64, p.y)
+        out.write_at(at + 2u64, p.z)
+        out.write_at(at + 3u64, flags.to_f64())
+        out.write_at(at + 4u64, rgb.to_f64())
+        if timed {
+            let .Some(tag) = h.pulse_at(chunk,offset) else { return -4i32 }
+            let channel = tag.source.to_u32() | (tag.scanner.to_u32() << 16u32)
+            out.write_at(at + 5u64, tag.gps_time)
+            out.write_at(at + 6u64, tag.angle_deg)
+            out.write_at(at + 7u64, channel.to_f64())
         }
-        if stride == 0u32 || chunk.len() % h.record_bytes != 0u64 { return -1i32 }
-        let i = first.to_u64()
-        let n: u64 = 0u64
-        while i < chunk.len() / h.record_bytes && n < 6553u64 {
-            let .Some(p) = h.record_at(chunk, i * h.record_bytes) else { return -1i32 }
-            i += stride.to_u64()
-            if p.withheld { continue }
-            let flags = p.intensity.to_u32() | (p.classification.to_u32() << 16u32)
-                | (p.return_number.to_u32() << 24u32) | (p.returns.to_u32() << 28u32)
-            let rgb = if p.rgb is .Some(c) {
-                c[0u64].to_u64() | (c[1u64].to_u64() << 16u64) | (c[2u64].to_u64() << 32u64)
-            } else { 0u64 }
-            out.write_at(n * 5u64, p.x)
-            out.write_at(n * 5u64 + 1u64, p.y)
-            out.write_at(n * 5u64 + 2u64, p.z)
-            out.write_at(n * 5u64 + 3u64, flags.to_f64())
-            out.write_at(n * 5u64 + 4u64, rgb.to_f64())
-            n += 1u64
-        }
-        n.to_i32()
-    } }
+        n += 1u64
+    }
+    n.to_i32()
 }
 
 @export("survey_affine")

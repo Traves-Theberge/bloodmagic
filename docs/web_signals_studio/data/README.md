@@ -73,3 +73,18 @@ done
 ```
 
 To try an independent import, choose a station CSV, its matching crop and a copy of the corresponding radar file named with a `.radar.gz` suffix. Keep the radar compressed.
+
+## Recorder inputs
+
+`rim-passes.laz` comes from [USGS 3DEP, WA_FEMAHQ_2018_D18, tile 10TES6215](https://rockyweb.usgs.gov/vdelivery/Datasets/Staged/Elevation/LPC/Projects/WA_FEMAHQ_2018_D18/WA_FEMAHQ_B2A_2018/LAZ/USGS_LPC_WA_FEMAHQ_2018_D18_10TES6215.laz). Acquisition was 5 August 2018. XY is NAD83(2011) / UTM zone 10N (EPSG 6339) and Z is NAVD88 height (EPSG 5703), in metres. The 10,561,185 source points were filtered for withheld and noise records, then sorted by GPS time within each point source ID. The extract keeps every 16th valid point, including both endpoints. The original LAS point records, projection and precision are retained. See the [LAS 1.4 specification](https://www.asprs.org/wp-content/uploads/2019/03/LAS_1_4_r14.pdf) for GPS encoding. For this survey date, UTC Unix seconds equal adjusted GPS seconds plus 1,315,964,782.
+
+| Source ID | Retained points |
+| --- | ---: |
+| 10004 | 9,480 |
+| 10005 | 277,593 |
+| 10006 | 328,953 |
+| 10007 | 39,587 |
+
+Run `uv run scripts/build_signals_flights.py /path/to/rim.laz` from the repository root. The builder verifies the full input digest and compares every retained point after decoding the result. The supplied extract has SHA-256 `e1778ff3c18f337dceaa8f4c84bdaed42930dab6676c51d1766069ea777fc93f`.
+
+`bench.bin` is a gzip stream of 480 NDJSON rows produced by [Bloodstream capture](https://github.com/voidfab/bloodstream/tree/5e533558dd206ec6dbdc54de43c89b76ca2df8fd/examples/bs_robotics_cli) with `capture --loopback --seconds 16` and `gzip -n -9`. All rows are marked as sample data. Receiver positions, two scalar signals and room scans are generated for testing. The host receipt clock is measured during a run and varies across runs. The position and scan streams are independent examples. The supplied file has SHA-256 `c83c3f33a67cf738168f22c11375f291c64ef19301f78524ab2050bccf5a7dc1`.

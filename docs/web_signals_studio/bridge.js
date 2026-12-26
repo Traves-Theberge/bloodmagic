@@ -87,5 +87,40 @@ export function bridge(wasm){
     const [b,d]=new Float64Array(buffer,ptr,2);
     return {b,d};
   }
-  return {envelope,index:wasm.indexed_stats?index:null,state,beam,range:wasm.range,stationOffset,release};
+  const encoder=new TextEncoder();
+  function gnss(line){
+    if(typeof line!=="string"||line.length>254||!/^\$[ -~]+$/.test(line))throw Error("Invalid receiver sentence.");
+    const raw=encoder.encode(line+"\r\n");
+    const buffer=reserve(304);
+    new Uint8Array(buffer,ptr,raw.length).set(raw);
+    const result=wasm.gnss(ptr,raw.length,ptr+256,6);
+    if(!result)throw Error("Invalid GGA or RMC sentence. Check the fields and checksum.");
+    const fields=line.split(",");
+    const fix={receiver:fields[0].slice(1),utc:fields[1],valid:result!==1};
+    if(!fix.valid)return fix;
+    const [lat,lon,a,b,c,d]=new Float64Array(wasm.memory.buffer,ptr+256,6);
+    if(!Number.isFinite(lat)||!Number.isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)throw Error("Invalid position.");
+    return result===2?{...fix,lat,lon,altitude:a,datum:"MSL",quality:b,satellites:c,hdop:d}:
+      {...fix,lat,lon,knots:a,course:b<0?null:b,date:fields[9]};
+  }
+  function projectScan(packet){
+    if(!(packet instanceof Uint8Array)||packet.length<68||packet.length>6204)throw Error("Invalid scan length.");
+    const raw=new DataView(packet.buffer,packet.byteOffset,packet.byteLength);
+    const n=raw.getUint16(6,true);
+    if(60+8*n!==packet.length)throw Error("Invalid scan size.");
+    const offset=packet.length+4;
+    new Uint8Array(reserve(offset+16*n),ptr,packet.length).set(packet);
+    const hits=wasm.project_scan(ptr,packet.length,ptr+offset,2*n);
+    if(hits<0)throw Error("Invalid BLDR scan. Check the packet and CRC32C.");
+    const xy=new Float64Array(wasm.memory.buffer,ptr+offset,2*n).slice();
+    return {n,hits,xy,seq:raw.getBigUint64(8,true).toString(),deviceUs:raw.getBigUint64(16,true).toString(),
+      start:raw.getFloat64(24,true),step:raw.getFloat64(32,true),min:raw.getFloat64(40,true),max:raw.getFloat64(48,true)};
+  }
+  function asOf(times,cursor){
+    if(!(times instanceof BigUint64Array)||times.length>1000000)throw Error("Invalid receipt times.");
+    if(!times.length)return -1;
+    new BigUint64Array(reserve(times.byteLength),ptr,times.length).set(times);
+    return wasm.as_of(ptr,times.length,ms(cursor));
+  }
+  return {gnss,projectScan,asOf,envelope,index:wasm.indexed_stats?index:null,state,beam,range:wasm.range,stationOffset,release};
 }

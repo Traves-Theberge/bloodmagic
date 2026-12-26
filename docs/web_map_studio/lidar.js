@@ -40,7 +40,7 @@ function unpackLAZ(file,layout,signal) {
 // The shared Blood decoder validates the public header before allocating
 // points. For large local LAS files read a systematic sample of records in
 // chunks. Raw coordinates stay double precision until camera subtraction.
-export async function readCloud(wasm, file, signal, progress=()=>{}) {
+export async function readCloud(wasm, file, signal, progress=()=>{}, {timed=false}={}) {
   let header = new Uint8Array(await file.slice(0,HEADER).arrayBuffer());
   if(header[0]===31 && header[1]===139) {
     if (file.size > 96*1024**2) throw new Error("Open large clouds as uncompressed LAS.");
@@ -81,7 +81,12 @@ export async function readCloud(wasm, file, signal, progress=()=>{}) {
       [epsg,vertical]=new Float64Array(wasm.memory.buffer,wasm.survey_xy(),2);
     }
   }
-  const stride=Math.max(1,Math.ceil(total/CAP)), count=Math.ceil(total/stride);
+  if(timed && (format===0 || format===2))throw new Error("This LAS format has no GPS times. Use LiDAR in Map Atlas.");
+  if(timed && !wasm.survey_pulses)throw new Error("Refresh this page to load the timed survey reader.");
+  const cap=timed?Math.min(1_000_000,Math.floor(CAP*128/recordBytes)):CAP;
+  const stride=Math.max(1,Math.ceil(total/cap)), count=Math.ceil(total/stride);
+  const pulses=timed?{adjusted:!!(header[6]&1),gps:new Float64Array(count),
+    angles:new Float32Array(count),sources:new Uint16Array(count),channels:new Uint8Array(count)}:null;
   let records=null;
   if(compressed){
     progress(0,"Decompressing LAZ · "+pretty(total)+" returns…");
@@ -92,7 +97,8 @@ export async function readCloud(wasm, file, signal, progress=()=>{}) {
   const points=new Float64Array(count*4);
   const colors=[2,3,5,7,8,10].includes(format)?new Uint16Array(count*3):null;
   let highColor=0;
-  const batch=Math.min(6553,Math.floor((INPUT-HEADER)/recordBytes));
+  const read=timed?wasm.survey_pulses:wasm.survey_las,slots=timed?8:5;
+  const batch=Math.min(Math.floor(32768/slots),Math.floor((INPUT-HEADER)/recordBytes));
   const block=Math.max(batch,Math.floor(8*1024**2/recordBytes));
   let used=0;
   for(let base=0; base<present; base+=block) {
@@ -107,10 +113,15 @@ export async function readCloud(wasm, file, signal, progress=()=>{}) {
       if (first>=n) continue;
       bytes.set(header);
       bytes.set(chunk.subarray(row*recordBytes,(row+n)*recordBytes),HEADER);
-      const got=wasm.survey_las(start,header.length,size,start+HEADER,n*recordBytes,first,step);
+      const got=read(start,header.length,size,start+HEADER,n*recordBytes,first,step);
+      if(got===-4)throw new Error("Invalid GPS time in a sampled LAS record.");
       if(got<0)throw new Error("Invalid LAS point record.");
       for(let k=0;k<got;k++,used++) {
-        const q=k*5,i=used*4;
+        const q=k*slots,i=used*4;
+        if(pulses){
+          pulses.gps[used]=out[q+5];pulses.angles[used]=out[q+6];
+          pulses.sources[used]=out[q+7]&65535;pulses.channels[used]=out[q+7]>>>16;
+        }
         points[i]=out[q];points[i+1]=out[q+1];points[i+2]=out[q+2];points[i+3]=out[q+3];
         if(colors) {
           const packed=out[q+4],r=packed&65535,g=(packed>>>16)&65535,b=Math.floor(packed/4294967296);
@@ -133,7 +144,7 @@ export async function readCloud(wasm, file, signal, progress=()=>{}) {
   }
   if(hi.some((v,k)=>!Number.isFinite(v-lo[k])))throw new Error("Invalid cloud bounds.");
   intensities.sort();
-  return {points:points.subarray(0,used*4),count:used,total,format,stride,compressed,lo,hi,counts,epsg,vertical,colors,colorShift:highColor>255?8:0,
+  return {points:points.subarray(0,used*4),count:used,total,format,stride,pulses,compressed,lo,hi,counts,epsg,vertical,colors,colorShift:highColor>255?8:0,
     top:Math.max(1,intensities[Math.floor(.99*used)])};
 }
 
