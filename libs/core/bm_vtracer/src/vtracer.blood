@@ -1,0 +1,1333 @@
+// SPDX-License-Identifier: MIT
+namespace bm_vtracer
+
+/// Hard upper bound on input raster width or height in pixels.
+pub const MAX_IMAGE_DIM: u64 = 4096u64
+/// Hard upper bound on total pixel count (2048 x 2048).
+pub const MAX_IMAGE_PIXELS: u64 = 4194304u64
+/// Maximum number of quantization bands supported for multi-level extraction.
+pub const MAX_QUANT_LEVELS: u64 = 16u64
+/// Hard upper bound on traced contours per binary mask or layer.
+pub const MAX_CONTOURS: u64 = 16384u64
+/// Hard upper bound on vertices per contour after tracing or smoothing.
+pub const MAX_CONTOUR_VERTICES: u64 = 65536u64
+/// Hard upper bound on Chaikin corner-cutting iterations.
+pub const MAX_CHAIKIN_ITERATIONS: u64 = 6u64
+/// Maximum decimal precision for deterministic SVG and DXF float formatting.
+pub const MAX_FLOAT_PRECISION: u64 = 6u64
+/// Maximum millimeters per pixel permitted in DXF export.
+pub const MAX_MM_PER_PX: f64 = 1000.0f64
+/// Hard upper bound on serialized SVG or DXF output bytes (16 MiB).
+pub const MAX_EXPORT_BYTES: u64 = 16777216u64
+
+priv const MAX_U64: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const MAX_FORMAT_MAG: f64 = 1.0e11f64
+
+priv const DIR_EAST: u8 = 0u8
+priv const DIR_SOUTH: u8 = 1u8
+priv const DIR_WEST: u8 = 2u8
+priv const DIR_NORTH: u8 = 3u8
+
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOT: u8 = 34u8
+priv const B_AMP: u8 = 38u8
+priv const B_APOS: u8 = 39u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_LT: u8 = 60u8
+priv const B_GT: u8 = 62u8
+priv const B_HASH: u8 = 35u8
+priv const B_DEL: u8 = 127u8
+
+priv const HEX_LOWER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Fail-closed error returned by `bm_vtracer` routines.
+@derive(Copy, Eq, Show)
+pub enum VtracerError {
+    ZeroDimension,
+    ImageTooLarge,
+    BufferLengthMismatch,
+    InvalidParameter,
+    NonFiniteValue,
+    IndexOutOfBounds,
+    CapacityExceeded,
+    InvalidUtf8,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn VtracerError.label(err: VtracerError) -> str {
+    match err {
+        .ZeroDimension => "zero_dimension",
+        .ImageTooLarge => "image_too_large",
+        .BufferLengthMismatch => "buffer_length_mismatch",
+        .InvalidParameter => "invalid_parameter",
+        .NonFiniteValue => "non_finite_value",
+        .IndexOutOfBounds => "index_out_of_bounds",
+        .CapacityExceeded => "capacity_exceeded",
+        .InvalidUtf8 => "invalid_utf8",
+    }
+}
+
+/// Supported raster pixel layouts.
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    Mask1,
+    Gray8,
+    Rgba8,
+}
+
+/// Returns byte stride per pixel for `fmt`.
+pub fn PixelFormat.channels(fmt: PixelFormat) -> u64 {
+    match fmt {
+        .Mask1 => 1u64,
+        .Gray8 => 1u64,
+        .Rgba8 => 4u64,
+    }
+}
+
+/// Threshold foreground selection polarity.
+@derive(Copy, Eq, Show)
+pub enum ThresholdPolarity {
+    ForegroundBright,
+    ForegroundDark,
+}
+
+/// Contour orientation determined by signed shoelace area in image coordinates.
+@derive(Copy, Eq, Show)
+pub enum ContourWinding {
+    Outer,
+    Hole,
+}
+
+/// SVG path emission mode.
+@derive(Copy, Eq, Show)
+pub enum SvgPathMode {
+    Polyline,
+    CubicBezier,
+}
+
+/// DXF vertical axis orientation convention.
+@derive(Copy, Eq, Show)
+pub enum DxfYAxis {
+    CadYUp,
+    ImageYDown,
+}
+
+/// 2D floating-point coordinate in image pixel units (or exported units).
+@derive(Copy)
+pub struct Point2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Constructs a `Point2`.
+pub fn Point2.new(x: f64, y: f64) -> Point2 {
+    Point2 { x: x, y: y }
+}
+
+/// Bounded row-major raster image in mask, grayscale, or RGBA format.
+pub struct RasterImage {
+    pub width: u64,
+    pub height: u64,
+    pub format: PixelFormat,
+    pub data: Vec<u8>,
+}
+
+/// Binary occupancy grid (`0` background, `1` foreground).
+pub struct BinaryMask {
+    pub width: u64,
+    pub height: u64,
+    pub cells: Vec<u8>,
+}
+
+/// Closed vector contour with orientation and area metadata.
+pub struct Contour {
+    pub points: Vec<Point2>,
+    pub winding: ContourWinding,
+    pub signed_area: f64,
+    pub area: f64,
+}
+
+/// Single vector layer (binary or quantized band) holding closed contours.
+pub struct VectorLayer {
+    pub level: u64,
+    pub fill: str,
+    pub contours: Vec<Contour>,
+}
+
+/// Complete vectorized scene ready for SVG or DXF export.
+pub struct VectorScene {
+    pub width: u64,
+    pub height: u64,
+    pub layers: Vec<VectorLayer>,
+}
+
+/// Configuration for binary/multi-level contour tracing and curve cleanup.
+@derive(Copy)
+pub struct TraceConfig {
+    pub threshold: u8,
+    pub polarity: ThresholdPolarity,
+    pub min_speckle_area: f64,
+    pub rdp_epsilon: f64,
+    pub chaikin_iterations: u64,
+    pub max_contours: u64,
+    pub max_vertices_per_contour: u64,
+}
+
+/// Styling and formatting options for standalone SVG export.
+pub struct SvgOptions {
+    pub precision: u64,
+    pub path_mode: SvgPathMode,
+    pub fill: str,
+    pub stroke: str,
+    pub stroke_width: f64,
+    pub background: str,
+    pub title: str,
+}
+
+/// Scaling and formatting options for millimeter-scaled ASCII DXF export.
+pub struct DxfOptions {
+    pub mm_per_px: f64,
+    pub precision: u64,
+    pub y_axis: DxfYAxis,
+    pub layer_name: str,
+}
+
+/// Returns conservative default tracing configuration.
+pub fn TraceConfig.default() -> TraceConfig {
+    TraceConfig {
+        threshold: 128u8,
+        polarity: .ForegroundBright,
+        min_speckle_area: 0.0f64,
+        rdp_epsilon: 0.0f64,
+        chaikin_iterations: 0u64,
+        max_contours: MAX_CONTOURS,
+        max_vertices_per_contour: MAX_CONTOUR_VERTICES,
+    }
+}
+
+/// Returns clean default SVG export options.
+pub fn SvgOptions.default() -> SvgOptions {
+    SvgOptions {
+        precision: 3u64,
+        path_mode: .Polyline,
+        fill: "#000000",
+        stroke: "none",
+        stroke_width: 0.0f64,
+        background: "",
+        title: "",
+    }
+}
+
+/// Returns default millimeter-scaled DXF export options with CAD Y-up coordinates.
+pub fn DxfOptions.default(mm_per_px: f64) -> DxfOptions {
+    DxfOptions {
+        mm_per_px: mm_per_px,
+        precision: 4u64,
+        y_axis: .CadYUp,
+        layer_name: "0",
+    }
+}
+
+priv fn checked_dims(width: u64, height: u64) -> Result<u64, VtracerError> {
+    if width == 0u64 || height == 0u64 {
+        return .Err(.ZeroDimension)
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return .Err(.ImageTooLarge)
+    }
+    if width > MAX_U64 / height {
+        return .Err(.ImageTooLarge)
+    }
+    let pixels = width * height
+    if pixels > MAX_IMAGE_PIXELS {
+        return .Err(.ImageTooLarge)
+    }
+    .Ok(pixels)
+}
+
+priv fn clone_u8_vec(src: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn clone_points(src: Vec<Point2>) -> Vec<Point2> {
+    let out: Vec<Point2> = Vec.with_capacity<Point2>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn validate_points_finite(points: Vec<Point2>) -> Result<(), VtracerError> {
+    for i in 0u64..points.len() {
+        if !std.f64.is_finite(points[i].x) || !std.f64.is_finite(points[i].y) {
+            return .Err(.NonFiniteValue)
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_trace_config(cfg: TraceConfig) -> Result<(), VtracerError> {
+    if !std.f64.is_finite(cfg.min_speckle_area) || !std.f64.is_finite(cfg.rdp_epsilon) {
+        return .Err(.NonFiniteValue)
+    }
+    if cfg.min_speckle_area < 0.0f64 || cfg.rdp_epsilon < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.chaikin_iterations > MAX_CHAIKIN_ITERATIONS {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.max_contours == 0u64 || cfg.max_contours > MAX_CONTOURS {
+        return .Err(.InvalidParameter)
+    }
+    if cfg.max_vertices_per_contour < 3u64 || cfg.max_vertices_per_contour > MAX_CONTOUR_VERTICES {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+/// Constructs a validated 1-channel binary mask `RasterImage`.
+pub fn RasterImage.from_mask(width: u64, height: u64, data: Vec<u8>) -> Result<RasterImage, VtracerError> {
+    let pixels = checked_dims(width, height)?
+    if data.len() != pixels {
+        return .Err(.BufferLengthMismatch)
+    }
+    let copied = clone_u8_vec(data)
+    .Ok(RasterImage { width: width, height: height, format: .Mask1, data: move copied })
+}
+
+/// Constructs a validated 8-bit grayscale `RasterImage`.
+pub fn RasterImage.from_gray(width: u64, height: u64, data: Vec<u8>) -> Result<RasterImage, VtracerError> {
+    let pixels = checked_dims(width, height)?
+    if data.len() != pixels {
+        return .Err(.BufferLengthMismatch)
+    }
+    let copied = clone_u8_vec(data)
+    .Ok(RasterImage { width: width, height: height, format: .Gray8, data: move copied })
+}
+
+/// Constructs a validated 32-bit RGBA `RasterImage`.
+pub fn RasterImage.from_rgba(width: u64, height: u64, data: Vec<u8>) -> Result<RasterImage, VtracerError> {
+    let pixels = checked_dims(width, height)?
+    if pixels > MAX_U64 / 4u64 {
+        return .Err(.ImageTooLarge)
+    }
+    if data.len() != pixels * 4u64 {
+        return .Err(.BufferLengthMismatch)
+    }
+    let copied = clone_u8_vec(data)
+    .Ok(RasterImage { width: width, height: height, format: .Rgba8, data: move copied })
+}
+
+/// Allocates a zero-initialized `Mask1` raster image.
+pub fn RasterImage.new_mask(width: u64, height: u64) -> Result<RasterImage, VtracerError> {
+    let pixels = checked_dims(width, height)?
+    let data: Vec<u8> = Vec.with_capacity<u8>(pixels)
+    for _i in 0u64..pixels {
+        data.push(0u8)
+    }
+    .Ok(RasterImage { width: width, height: height, format: .Mask1, data: move data })
+}
+
+/// Validates dimensions and buffer size invariants on `img`.
+pub fn RasterImage.validate(img: RasterImage) -> Result<u64, VtracerError> {
+    let pixels = checked_dims(img.width, img.height)?
+    let ch = PixelFormat.channels(img.format)
+    if pixels > MAX_U64 / ch {
+        return .Err(.ImageTooLarge)
+    }
+    if img.data.len() != pixels * ch {
+        return .Err(.BufferLengthMismatch)
+    }
+    .Ok(pixels)
+}
+
+/// Returns total pixel count (`width * height`).
+pub fn RasterImage.pixel_count(img: RasterImage) -> u64 {
+    img.width * img.height
+}
+
+priv fn pixel_luma_unchecked(img: RasterImage, pixel_idx: u64) -> u8 {
+    match img.format {
+        .Mask1 => if img.data[pixel_idx] != 0u8 { 255u8 } else { 0u8 },
+        .Gray8 => img.data[pixel_idx],
+        .Rgba8 => {
+            let base = pixel_idx * 4u64
+            let a = img.data[base + 3u64].to_u64()
+            if a == 0u64 {
+                0u8
+            } else {
+                let r = img.data[base].to_u64()
+                let g = img.data[base + 1u64].to_u64()
+                let b = img.data[base + 2u64].to_u64()
+                let luma = (77u64 * r + 150u64 * g + 29u64 * b + 128u64) >> 8u64
+                ((luma * a + 127u64) / 255u64).to_u8()
+            }
+        },
+    }
+}
+
+/// Computes luminance in `[0, 255]` for pixel `(x, y)` (alpha-weighted for `Rgba8`).
+pub fn RasterImage.luminance_at(img: RasterImage, x: u64, y: u64) -> Result<u8, VtracerError> {
+    let _ = RasterImage.validate(img)?
+    if x >= img.width || y >= img.height {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(pixel_luma_unchecked(img, y * img.width + x))
+}
+
+/// Allocates a zero-filled `BinaryMask`.
+pub fn BinaryMask.new(width: u64, height: u64) -> Result<BinaryMask, VtracerError> {
+    let pixels = checked_dims(width, height)?
+    let cells: Vec<u8> = Vec.with_capacity<u8>(pixels)
+    for _i in 0u64..pixels {
+        cells.push(0u8)
+    }
+    .Ok(BinaryMask { width: width, height: height, cells: move cells })
+}
+
+/// Constructs a validated `BinaryMask`, normalizing any non-zero cell to `1`.
+pub fn BinaryMask.from_vec(width: u64, height: u64, cells: Vec<u8>) -> Result<BinaryMask, VtracerError> {
+    let pixels = checked_dims(width, height)?
+    if cells.len() != pixels {
+        return .Err(.BufferLengthMismatch)
+    }
+    let norm: Vec<u8> = Vec.with_capacity<u8>(pixels)
+    for i in 0u64..pixels {
+        norm.push(if cells[i] != 0u8 { 1u8 } else { 0u8 })
+    }
+    .Ok(BinaryMask { width: width, height: height, cells: move norm })
+}
+
+/// Validates dimensions and cell buffer size of `mask`.
+pub fn BinaryMask.validate(mask: BinaryMask) -> Result<u64, VtracerError> {
+    let pixels = checked_dims(mask.width, mask.height)?
+    if mask.cells.len() != pixels {
+        return .Err(.BufferLengthMismatch)
+    }
+    .Ok(pixels)
+}
+
+/// Reads occupancy (`0` or `1`) at `(x, y)`.
+pub fn BinaryMask.get(mask: BinaryMask, x: u64, y: u64) -> Result<u8, VtracerError> {
+    let _ = BinaryMask.validate(mask)?
+    if x >= mask.width || y >= mask.height {
+        return .Err(.IndexOutOfBounds)
+    }
+    .Ok(if mask.cells[y * mask.width + x] != 0u8 { 1u8 } else { 0u8 })
+}
+
+/// Writes occupancy (`0` or `1`) at `(x, y)`.
+pub fn BinaryMask.set(mut mask: BinaryMask, x: u64, y: u64, value: u8) -> Result<(), VtracerError> {
+    let _ = BinaryMask.validate(mask)?
+    if x >= mask.width || y >= mask.height {
+        return .Err(.IndexOutOfBounds)
+    }
+    mask.cells[y * mask.width + x] = if value != 0u8 { 1u8 } else { 0u8 }
+    .Ok(())
+}
+
+/// Counts foreground cells in `mask`.
+pub fn BinaryMask.foreground_count(mask: BinaryMask) -> u64 {
+    let count = 0u64
+    for i in 0u64..mask.cells.len() {
+        if mask.cells[i] != 0u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns `true` when `contour` has inner-hole winding.
+pub fn Contour.is_hole(contour: Contour) -> bool {
+    match contour.winding {
+        .Hole => true,
+        .Outer => false,
+    }
+}
+
+/// Returns vertex count of `contour`.
+pub fn Contour.vertex_count(contour: Contour) -> u64 {
+    contour.points.len()
+}
+
+/// Counts total contours across all layers of `scene`.
+pub fn VectorScene.total_contours(scene: VectorScene) -> u64 {
+    let total = 0u64
+    for i in 0u64..scene.layers.len() {
+        total += scene.layers[i].contours.len()
+    }
+    total
+}
+
+/// Counts total vertices across all contours in `scene`.
+pub fn VectorScene.total_vertices(scene: VectorScene) -> u64 {
+    let total = 0u64
+    for i in 0u64..scene.layers.len() {
+        let layer = scene.layers[i]
+        for j in 0u64..layer.contours.len() {
+            total += layer.contours[j].points.len()
+        }
+    }
+    total
+}
+
+/// Computes net signed area across all contours in `scene` (outer positive, holes negative).
+pub fn VectorScene.net_area(scene: VectorScene) -> f64 {
+    let total = 0.0f64
+    for i in 0u64..scene.layers.len() {
+        let layer = scene.layers[i]
+        for j in 0u64..layer.contours.len() {
+            total += layer.contours[j].signed_area
+        }
+    }
+    total
+}
+
+/// Thresholds `img` into a binary foreground/background mask.
+pub fn extract_binary_mask(
+    img: RasterImage,
+    threshold: u8,
+    polarity: ThresholdPolarity,
+) -> Result<BinaryMask, VtracerError> {
+    let pixels = RasterImage.validate(img)?
+    let cells: Vec<u8> = Vec.with_capacity<u8>(pixels)
+    for i in 0u64..pixels {
+        let luma = pixel_luma_unchecked(img, i)
+        let fg = match polarity {
+            .ForegroundBright => luma >= threshold,
+            .ForegroundDark => luma < threshold,
+        }
+        cells.push(if fg { 1u8 } else { 0u8 })
+    }
+    .Ok(BinaryMask { width: img.width, height: img.height, cells: move cells })
+}
+
+/// Quantizes `img` luminance into `levels` disjoint bands (`2..=MAX_QUANT_LEVELS`).
+pub fn extract_level_masks(img: RasterImage, levels: u64) -> Result<Vec<BinaryMask>, VtracerError> {
+    let pixels = RasterImage.validate(img)?
+    if levels < 2u64 || levels > MAX_QUANT_LEVELS {
+        return .Err(.InvalidParameter)
+    }
+    let masks: Vec<BinaryMask> = Vec.with_capacity<BinaryMask>(levels)
+    for _lvl in 0u64..levels {
+        let cells: Vec<u8> = Vec.with_capacity<u8>(pixels)
+        for _p in 0u64..pixels {
+            cells.push(0u8)
+        }
+        masks.push(BinaryMask { width: img.width, height: img.height, cells: move cells })
+    }
+    for i in 0u64..pixels {
+        let luma = pixel_luma_unchecked(img, i).to_u64()
+        let band = (luma * levels) / 256u64
+        masks[band].cells[i] = 1u8
+    }
+    .Ok(masks)
+}
+
+/// Computes signed shoelace polygon area (`> 0` clockwise outer in image Y-down coordinates, `< 0` hole).
+pub fn signed_polygon_area(points: Vec<Point2>) -> f64 {
+    let n = points.len()
+    if n < 3u64 {
+        return 0.0f64
+    }
+    let twice = 0.0f64
+    for i in 0u64..n {
+        let next = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let p0 = points[i]
+        let p1 = points[next]
+        twice += p0.x * p1.y - p1.x * p0.y
+    }
+    0.5f64 * twice
+}
+
+priv fn point_dist_sq(a: Point2, b: Point2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+priv fn point_to_segment_dist(p: Point2, a: Point2, b: Point2) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1.0e-18f64 {
+        return std.f64.sqrt(point_dist_sq(p, a))
+    }
+    let cross = std.f64.abs((p.x - a.x) * dy - (p.y - a.y) * dx)
+    cross / std.f64.sqrt(len_sq)
+}
+
+/// Simplifies an open polyline via iterative Ramer-Douglas-Peucker with tolerance `epsilon`.
+pub fn rdp_simplify(points: Vec<Point2>, epsilon: f64) -> Result<Vec<Point2>, VtracerError> {
+    if !std.f64.is_finite(epsilon) {
+        return .Err(.NonFiniteValue)
+    }
+    if epsilon < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    validate_points_finite(points)?
+    let n = points.len()
+    if n <= 2u64 || epsilon == 0.0f64 {
+        return .Ok(clone_points(points))
+    }
+    let keep: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n {
+        keep.push(0u8)
+    }
+    keep[0u64] = 1u8
+    keep[n - 1u64] = 1u8
+
+    let stack_lo: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    let stack_hi: Vec<u64> = Vec.with_capacity<u64>(64u64)
+    stack_lo.push(0u64)
+    stack_hi.push(n - 1u64)
+    let sp = 1u64
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let lo = stack_lo[sp]
+        let hi = stack_hi[sp]
+        if hi <= lo + 1u64 {
+            continue
+        }
+        let best_idx = lo
+        let best_dist = -1.0f64
+        let p_lo = points[lo]
+        let p_hi = points[hi]
+        for idx in (lo + 1u64)..hi {
+            let d = point_to_segment_dist(points[idx], p_lo, p_hi)
+            if d > best_dist {
+                best_dist = d
+                best_idx = idx
+            }
+        }
+        if best_dist > epsilon {
+            keep[best_idx] = 1u8
+            if sp < stack_lo.len() {
+                stack_lo[sp] = lo
+                stack_hi[sp] = best_idx
+            } else {
+                stack_lo.push(lo)
+                stack_hi.push(best_idx)
+            }
+            sp += 1u64
+            if sp < stack_lo.len() {
+                stack_lo[sp] = best_idx
+                stack_hi[sp] = hi
+            } else {
+                stack_lo.push(best_idx)
+                stack_hi.push(hi)
+            }
+            sp += 1u64
+        }
+    }
+
+    let out: Vec<Point2> = Vec.with_capacity<Point2>(n)
+    for i in 0u64..n {
+        if keep[i] != 0u8 {
+            out.push(points[i])
+        }
+    }
+    .Ok(out)
+}
+
+/// Simplifies a closed contour via antipodal-split Ramer-Douglas-Peucker, preserving >= 3 vertices.
+pub fn rdp_simplify_closed(points: Vec<Point2>, epsilon: f64) -> Result<Vec<Point2>, VtracerError> {
+    if !std.f64.is_finite(epsilon) {
+        return .Err(.NonFiniteValue)
+    }
+    if epsilon < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    validate_points_finite(points)?
+    let n = points.len()
+    if n <= 3u64 || epsilon == 0.0f64 {
+        return .Ok(clone_points(points))
+    }
+
+    let p0 = points[0u64]
+    let split = 1u64
+    let max_d2 = -1.0f64
+    for i in 1u64..n {
+        let d2 = point_dist_sq(p0, points[i])
+        if d2 > max_d2 {
+            max_d2 = d2
+            split = i
+        }
+    }
+
+    let chain_a: Vec<Point2> = Vec.with_capacity<Point2>(split + 1u64)
+    for i in 0u64..(split + 1u64) {
+        chain_a.push(points[i])
+    }
+    let chain_b: Vec<Point2> = Vec.with_capacity<Point2>((n - split) + 1u64)
+    for i in split..n {
+        chain_b.push(points[i])
+    }
+    chain_b.push(p0)
+
+    let simp_a = rdp_simplify(chain_a, epsilon)?
+    let simp_b = rdp_simplify(chain_b, epsilon)?
+
+    let merged: Vec<Point2> = Vec.with_capacity<Point2>(simp_a.len() + simp_b.len())
+    for i in 0u64..simp_a.len() {
+        merged.push(simp_a[i])
+    }
+    if simp_b.len() > 2u64 {
+        for i in 1u64..(simp_b.len() - 1u64) {
+            merged.push(simp_b[i])
+        }
+    }
+    if merged.len() < 3u64 {
+        return .Ok(clone_points(points))
+    }
+    .Ok(merged)
+}
+
+/// Applies bounded Chaikin corner-cutting smoothing to an open or closed polyline.
+pub fn chaikin_smooth(
+    points: Vec<Point2>,
+    iterations: u64,
+    closed: bool,
+) -> Result<Vec<Point2>, VtracerError> {
+    if iterations > MAX_CHAIKIN_ITERATIONS {
+        return .Err(.InvalidParameter)
+    }
+    validate_points_finite(points)?
+    if points.len() > MAX_CONTOUR_VERTICES {
+        return .Err(.CapacityExceeded)
+    }
+    let cur = clone_points(points)
+    if iterations == 0u64 || cur.len() < 3u64 {
+        return .Ok(cur)
+    }
+    for _iter in 0u64..iterations {
+        let n = cur.len()
+        let next_len = if closed { n * 2u64 } else { (n - 1u64) * 2u64 + 2u64 }
+        if next_len > MAX_CONTOUR_VERTICES {
+            return .Err(.CapacityExceeded)
+        }
+        let next: Vec<Point2> = Vec.with_capacity<Point2>(next_len)
+        if closed {
+            for i in 0u64..n {
+                let p0 = cur[i]
+                let p1 = cur[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+                next.push(Point2 {
+                    x: 0.75f64 * p0.x + 0.25f64 * p1.x,
+                    y: 0.75f64 * p0.y + 0.25f64 * p1.y,
+                })
+                next.push(Point2 {
+                    x: 0.25f64 * p0.x + 0.75f64 * p1.x,
+                    y: 0.25f64 * p0.y + 0.75f64 * p1.y,
+                })
+            }
+        } else {
+            next.push(cur[0u64])
+            for i in 0u64..(n - 1u64) {
+                let p0 = cur[i]
+                let p1 = cur[i + 1u64]
+                next.push(Point2 {
+                    x: 0.75f64 * p0.x + 0.25f64 * p1.x,
+                    y: 0.75f64 * p0.y + 0.25f64 * p1.y,
+                })
+                next.push(Point2 {
+                    x: 0.25f64 * p0.x + 0.75f64 * p1.x,
+                    y: 0.25f64 * p0.y + 0.75f64 * p1.y,
+                })
+            }
+            next.push(cur[n - 1u64])
+        }
+        cur = move next
+    }
+    .Ok(cur)
+}
+
+priv fn mask_fg(mask: BinaryMask, x: u64, y: u64) -> bool {
+    mask.cells[y * mask.width + x] != 0u8
+}
+
+priv fn dir_bit(dir: u8) -> u8 {
+    1u8 << dir
+}
+
+priv fn lowest_dir(bits: u8) -> u8 {
+    if (bits & 1u8) != 0u8 {
+        DIR_EAST
+    } else if (bits & 2u8) != 0u8 {
+        DIR_SOUTH
+    } else if (bits & 4u8) != 0u8 {
+        DIR_WEST
+    } else {
+        DIR_NORTH
+    }
+}
+
+priv fn pick_next_dir(cur_dir: u8, avail_bits: u8) -> u8 {
+    let right_dir = (cur_dir + 1u8) & 3u8
+    if (avail_bits & dir_bit(right_dir)) != 0u8 {
+        return right_dir
+    }
+    if (avail_bits & dir_bit(cur_dir)) != 0u8 {
+        return cur_dir
+    }
+    let left_dir = (cur_dir + 3u8) & 3u8
+    if (avail_bits & dir_bit(left_dir)) != 0u8 {
+        return left_dir
+    }
+    lowest_dir(avail_bits)
+}
+
+priv fn canonicalize_ring(points: Vec<Point2>) -> Vec<Point2> {
+    let n = points.len()
+    if n <= 1u64 {
+        return clone_points(points)
+    }
+    let best = 0u64
+    for i in 1u64..n {
+        let p = points[i]
+        let b = points[best]
+        if p.y < b.y || (p.y == b.y && p.x < b.x) {
+            best = i
+        }
+    }
+    let out: Vec<Point2> = Vec.with_capacity<Point2>(n)
+    for k in 0u64..n {
+        let idx = (best + k) % n
+        out.push(points[idx])
+    }
+    out
+}
+
+/// Extracts exact closed pixel-boundary contours with outer/hole winding, speckle filtering, RDP, and Chaikin smoothing.
+pub fn trace_contours(mask: BinaryMask, config: TraceConfig) -> Result<Vec<Contour>, VtracerError> {
+    let _ = BinaryMask.validate(mask)?
+    validate_trace_config(config)?
+
+    let w = mask.width
+    let h = mask.height
+    let gw = w + 1u64
+    let gh = h + 1u64
+    let grid_n = gw * gh
+
+    let edges: Vec<u8> = Vec.with_capacity<u8>(grid_n)
+    for vy in 0u64..gh {
+        for vx in 0u64..gw {
+            let bits = 0u8
+            if vx < w && vy < h && mask_fg(mask, vx, vy) && (vy == 0u64 || !mask_fg(mask, vx, vy - 1u64)) {
+                bits = bits | 1u8
+            }
+            if vx > 0u64 && vy < h && mask_fg(mask, vx - 1u64, vy) && (vx == w || !mask_fg(mask, vx, vy)) {
+                bits = bits | 2u8
+            }
+            if vx > 0u64 && vy > 0u64 && mask_fg(mask, vx - 1u64, vy - 1u64) && (vy == h || !mask_fg(mask, vx - 1u64, vy)) {
+                bits = bits | 4u8
+            }
+            if vx < w && vy > 0u64 && mask_fg(mask, vx, vy - 1u64) && (vx == 0u64 || !mask_fg(mask, vx - 1u64, vy - 1u64)) {
+                bits = bits | 8u8
+            }
+            edges.push(bits)
+        }
+    }
+
+    let contours: Vec<Contour> = Vec.with_capacity<Contour>(16u64)
+    let max_steps = grid_n * 4u64 + 4u64
+
+    for sy in 0u64..gh {
+        for sx in 0u64..gw {
+            let start_idx = sy * gw + sx
+            while edges[start_idx] != 0u8 {
+                let start_dir = lowest_dir(edges[start_idx])
+                let vx = sx
+                let vy = sy
+                let cur_dir = start_dir
+                let raw_pts: Vec<Point2> = Vec.with_capacity<Point2>(16u64)
+                let steps = 0u64
+
+                while steps < max_steps {
+                    let vidx = vy * gw + vx
+                    edges[vidx] = edges[vidx] & (255u8 ^ dir_bit(cur_dir))
+
+                    if cur_dir == DIR_EAST {
+                        vx += 1u64
+                    } else if cur_dir == DIR_SOUTH {
+                        vy += 1u64
+                    } else if cur_dir == DIR_WEST {
+                        vx -= 1u64
+                    } else {
+                        vy -= 1u64
+                    }
+                    steps += 1u64
+
+                    let nidx = vy * gw + vx
+                    let avail = if vx == sx && vy == sy {
+                        edges[nidx] | dir_bit(start_dir)
+                    } else {
+                        edges[nidx]
+                    }
+                    if avail == 0u8 {
+                        break
+                    }
+                    let next_dir = pick_next_dir(cur_dir, avail)
+                    if next_dir != cur_dir {
+                        if raw_pts.len() >= config.max_vertices_per_contour {
+                            return .Err(.CapacityExceeded)
+                        }
+                        raw_pts.push(Point2 { x: vx.to_f64(), y: vy.to_f64() })
+                    }
+                    if vx == sx && vy == sy && next_dir == start_dir {
+                        break
+                    }
+                    cur_dir = next_dir
+                }
+
+                if raw_pts.len() < 3u64 {
+                    continue
+                }
+                let canonical = canonicalize_ring(raw_pts)
+                let raw_sa = signed_polygon_area(canonical)
+                let raw_area = std.f64.abs(raw_sa)
+                if raw_area < config.min_speckle_area {
+                    continue
+                }
+
+                let processed = if config.rdp_epsilon > 0.0f64 {
+                    rdp_simplify_closed(canonical, config.rdp_epsilon)?
+                } else {
+                    canonical
+                }
+                let final_pts = if config.chaikin_iterations > 0u64 {
+                    chaikin_smooth(processed, config.chaikin_iterations, true)?
+                } else {
+                    processed
+                }
+                if final_pts.len() > config.max_vertices_per_contour {
+                    return .Err(.CapacityExceeded)
+                }
+                let sa = signed_polygon_area(final_pts)
+                let abs_area = std.f64.abs(sa)
+                let winding: ContourWinding = if sa >= 0.0f64 { .Outer } else { .Hole }
+
+                if contours.len() >= config.max_contours {
+                    return .Err(.CapacityExceeded)
+                }
+                contours.push(Contour {
+                    points: move final_pts,
+                    winding: winding,
+                    signed_area: sa,
+                    area: abs_area,
+                })
+            }
+        }
+    }
+
+    .Ok(contours)
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, v: u8) {
+    let hi = ((v >> 4u8) & 15u8).to_u64()
+    let lo = (v & 15u8).to_u64()
+    out.push_byte(HEX_LOWER[hi])
+    out.push_byte(HEX_LOWER[lo])
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> Result<str, VtracerError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn gray_hex_for_level(level: u64, levels: u64) -> Result<str, VtracerError> {
+    let denom = if levels > 1u64 { levels - 1u64 } else { 1u64 }
+    let v = ((level * 255u64 + denom / 2u64) / denom).to_u8()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(B_HASH)
+    push_hex_byte(mut out, v)
+    push_hex_byte(mut out, v)
+    push_hex_byte(mut out, v)
+    bytes_to_str(out)
+}
+
+/// Vectorizes `img` as a single binary thresholded layer.
+pub fn vectorize_binary(img: RasterImage, config: TraceConfig) -> Result<VectorScene, VtracerError> {
+    let mask = extract_binary_mask(img, config.threshold, config.polarity)?
+    let contours = trace_contours(mask, config)?
+    let layers: Vec<VectorLayer> = Vec.with_capacity<VectorLayer>(1u64)
+    layers.push(VectorLayer {
+        level: 1u64,
+        fill: "#000000",
+        contours: move contours,
+    })
+    .Ok(VectorScene {
+        width: img.width,
+        height: img.height,
+        layers: move layers,
+    })
+}
+
+/// Vectorizes `img` into `levels` luminance-quantized vector layers (skipping empty bands).
+pub fn vectorize_multilevel(
+    img: RasterImage,
+    levels: u64,
+    config: TraceConfig,
+) -> Result<VectorScene, VtracerError> {
+    validate_trace_config(config)?
+    let masks = extract_level_masks(img, levels)?
+    let layers: Vec<VectorLayer> = Vec.with_capacity<VectorLayer>(levels)
+    for lvl in 0u64..levels {
+        let contours = trace_contours(masks[lvl], config)?
+        if contours.len() > 0u64 {
+            let fill = gray_hex_for_level(lvl, levels)?
+            layers.push(VectorLayer {
+                level: lvl,
+                fill: fill,
+                contours: move contours,
+            })
+        }
+    }
+    .Ok(VectorScene {
+        width: img.width,
+        height: img.height,
+        layers: move layers,
+    })
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let acc = 1u64
+    for _i in 0u64..exp {
+        acc *= 10u64
+    }
+    acc
+}
+
+priv fn push_fixed_f64(mut out: std.bytes.Bytes, val: f64, precision: u64) -> Result<(), VtracerError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteValue)
+    }
+    let ax = std.f64.abs(val)
+    if ax > MAX_FORMAT_MAG {
+        return .Err(.NonFiniteValue)
+    }
+    let scale = pow10_u64(precision)
+    let scaled = std.f64.round(ax * scale.to_f64()).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(B_ZERO)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    out.push_u64(whole)
+    if precision == 0u64 || frac == 0u64 {
+        return .Ok(())
+    }
+    let tmp = frac
+    let last_nonzero = for idx in 0u64..precision {
+        if (tmp % 10u64) != 0u64 {
+            break precision - idx
+        }
+        tmp /= 10u64
+    } else {
+        0u64
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale / 10u64
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_AMP {
+            out.push_str("&amp;")
+        } else if b == B_LT {
+            out.push_str("&lt;")
+        } else if b == B_GT {
+            out.push_str("&gt;")
+        } else if b == B_QUOT {
+            out.push_str("&quot;")
+        } else if b == B_APOS {
+            out.push_str("&apos;")
+        } else if b >= B_SPACE && b < B_DEL {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_contour_svg_path(
+    mut out: std.bytes.Bytes,
+    contour: Contour,
+    precision: u64,
+    mode: SvgPathMode,
+) -> Result<(), VtracerError> {
+    let n = contour.points.len()
+    if n < 3u64 {
+        return .Ok(())
+    }
+    let p0 = contour.points[0u64]
+    out.push_str("M ")
+    push_fixed_f64(mut out, p0.x, precision)?
+    out.push_byte(B_SPACE)
+    push_fixed_f64(mut out, p0.y, precision)?
+
+    match mode {
+        .Polyline => {
+            for i in 1u64..n {
+                let p = contour.points[i]
+                out.push_str(" L ")
+                push_fixed_f64(mut out, p.x, precision)?
+                out.push_byte(B_SPACE)
+                push_fixed_f64(mut out, p.y, precision)?
+            }
+        },
+        .CubicBezier => {
+            for i in 0u64..n {
+                let pm1 = contour.points[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+                let pi = contour.points[i]
+                let p1 = contour.points[(i + 1u64) % n]
+                let p2 = contour.points[(i + 2u64) % n]
+                let c1x = pi.x + (p1.x - pm1.x) / 6.0f64
+                let c1y = pi.y + (p1.y - pm1.y) / 6.0f64
+                let c2x = p1.x - (p2.x - pi.x) / 6.0f64
+                let c2y = p1.y - (p2.y - pi.y) / 6.0f64
+                out.push_str(" C ")
+                push_fixed_f64(mut out, c1x, precision)?
+                out.push_byte(B_SPACE)
+                push_fixed_f64(mut out, c1y, precision)?
+                out.push_byte(B_SPACE)
+                push_fixed_f64(mut out, c2x, precision)?
+                out.push_byte(B_SPACE)
+                push_fixed_f64(mut out, c2y, precision)?
+                out.push_byte(B_SPACE)
+                push_fixed_f64(mut out, p1.x, precision)?
+                out.push_byte(B_SPACE)
+                push_fixed_f64(mut out, p1.y, precision)?
+            }
+        },
+    }
+    out.push_str(" Z")
+    .Ok(())
+}
+
+/// Exports `scene` to a deterministic, standalone SVG document string.
+pub fn export_svg(scene: VectorScene, opts: SvgOptions) -> Result<str, VtracerError> {
+    let _ = checked_dims(scene.width, scene.height)?
+    if opts.precision > MAX_FLOAT_PRECISION {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(opts.stroke_width) {
+        return .Err(.NonFiniteValue)
+    }
+    if opts.stroke_width < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_u64(scene.width)
+    out.push_str("\" height=\"")
+    out.push_u64(scene.height)
+    out.push_str("\" viewBox=\"0 0 ")
+    out.push_u64(scene.width)
+    out.push_byte(B_SPACE)
+    out.push_u64(scene.height)
+    out.push_str("\">\n")
+
+    if opts.title.len() > 0u64 {
+        out.push_str("  <title>")
+        push_xml_escaped(mut out, opts.title)
+        out.push_str("</title>\n")
+    }
+
+    if opts.background.len() > 0u64 {
+        out.push_str("  <rect width=\"")
+        out.push_u64(scene.width)
+        out.push_str("\" height=\"")
+        out.push_u64(scene.height)
+        out.push_str("\" fill=\"")
+        push_xml_escaped(mut out, opts.background)
+        out.push_str("\"/>\n")
+    }
+
+    let multi_layer = scene.layers.len() > 1u64
+    for li in 0u64..scene.layers.len() {
+        let layer = scene.layers[li]
+        if layer.contours.len() == 0u64 {
+            continue
+        }
+        let fill_color = if multi_layer && layer.fill.len() > 0u64 {
+            layer.fill
+        } else if opts.fill.len() > 0u64 {
+            opts.fill
+        } else {
+            "none"
+        }
+
+        out.push_str("  <path d=\"")
+        let emitted = 0u64
+        for ci in 0u64..layer.contours.len() {
+            if layer.contours[ci].points.len() < 3u64 {
+                continue
+            }
+            if emitted > 0u64 {
+                out.push_byte(B_SPACE)
+            }
+            push_contour_svg_path(mut out, layer.contours[ci], opts.precision, opts.path_mode)?
+            emitted += 1u64
+            if out.len() > MAX_EXPORT_BYTES {
+                return .Err(.CapacityExceeded)
+            }
+        }
+        out.push_str("\" fill=\"")
+        push_xml_escaped(mut out, fill_color)
+        out.push_str("\" fill-rule=\"evenodd\"")
+        if opts.stroke.len() > 0u64 && opts.stroke != "none" {
+            out.push_str(" stroke=\"")
+            push_xml_escaped(mut out, opts.stroke)
+            out.push_str("\" stroke-width=\"")
+            push_fixed_f64(mut out, opts.stroke_width, opts.precision)?
+            out.push_byte(B_QUOT)
+        }
+        out.push_str("/>\n")
+        if out.len() > MAX_EXPORT_BYTES {
+            return .Err(.CapacityExceeded)
+        }
+    }
+
+    out.push_str("</svg>\n")
+    bytes_to_str(out)
+}
+
+priv fn validate_dxf_layer_name(name: str) -> Result<(), VtracerError> {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        return .Err(.InvalidParameter)
+    }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < B_SPACE || b >= B_DEL || b == B_LF || b == B_CR {
+            return .Err(.InvalidParameter)
+        }
+    }
+    .Ok(())
+}
+
+priv fn push_dxf_group_str(mut out: std.bytes.Bytes, code: str, val: str) {
+    out.push_str(code)
+    out.push_byte(B_LF)
+    out.push_str(val)
+    out.push_byte(B_LF)
+}
+
+priv fn push_dxf_group_u64(mut out: std.bytes.Bytes, code: str, val: u64) {
+    out.push_str(code)
+    out.push_byte(B_LF)
+    out.push_u64(val)
+    out.push_byte(B_LF)
+}
+
+priv fn push_dxf_group_f64(
+    mut out: std.bytes.Bytes,
+    code: str,
+    val: f64,
+    precision: u64,
+) -> Result<(), VtracerError> {
+    out.push_str(code)
+    out.push_byte(B_LF)
+    push_fixed_f64(mut out, val, precision)?
+    out.push_byte(B_LF)
+    .Ok(())
+}
+
+/// Exports `scene` to a deterministic millimeter-scaled ASCII DXF (`LWPOLYLINE`) document.
+pub fn export_dxf_mm(scene: VectorScene, opts: DxfOptions) -> Result<str, VtracerError> {
+    let _ = checked_dims(scene.width, scene.height)?
+    if !std.f64.is_finite(opts.mm_per_px) {
+        return .Err(.NonFiniteValue)
+    }
+    if opts.mm_per_px <= 0.0f64 || opts.mm_per_px > MAX_MM_PER_PX {
+        return .Err(.InvalidParameter)
+    }
+    if opts.precision > MAX_FLOAT_PRECISION {
+        return .Err(.InvalidParameter)
+    }
+    validate_dxf_layer_name(opts.layer_name)?
+
+    let w_mm = scene.width.to_f64() * opts.mm_per_px
+    let h_mm = scene.height.to_f64() * opts.mm_per_px
+    let h_px = scene.height.to_f64()
+
+    let out = std.bytes.Bytes.new()
+    push_dxf_group_str(mut out, "0", "SECTION")
+    push_dxf_group_str(mut out, "2", "HEADER")
+    push_dxf_group_str(mut out, "9", "$$ACADVER")
+    push_dxf_group_str(mut out, "1", "AC1015")
+    push_dxf_group_str(mut out, "9", "$$INSUNITS")
+    push_dxf_group_str(mut out, "70", "4")
+    push_dxf_group_str(mut out, "9", "$$MEASUREMENT")
+    push_dxf_group_str(mut out, "70", "1")
+    push_dxf_group_str(mut out, "9", "$$EXTMIN")
+    push_dxf_group_f64(mut out, "10", 0.0f64, opts.precision)?
+    push_dxf_group_f64(mut out, "20", 0.0f64, opts.precision)?
+    push_dxf_group_str(mut out, "9", "$$EXTMAX")
+    push_dxf_group_f64(mut out, "10", w_mm, opts.precision)?
+    push_dxf_group_f64(mut out, "20", h_mm, opts.precision)?
+    push_dxf_group_str(mut out, "0", "ENDSEC")
+
+    push_dxf_group_str(mut out, "0", "SECTION")
+    push_dxf_group_str(mut out, "2", "ENTITIES")
+
+    for li in 0u64..scene.layers.len() {
+        let layer = scene.layers[li]
+        for ci in 0u64..layer.contours.len() {
+            let contour = layer.contours[ci]
+            let n = contour.points.len()
+            if n < 3u64 {
+                continue
+            }
+            push_dxf_group_str(mut out, "0", "LWPOLYLINE")
+            push_dxf_group_str(mut out, "8", opts.layer_name)
+            push_dxf_group_u64(mut out, "90", n)
+            push_dxf_group_str(mut out, "70", "1")
+            for vi in 0u64..n {
+                let p = contour.points[vi]
+                let x_mm = p.x * opts.mm_per_px
+                let y_mm = match opts.y_axis {
+                    .CadYUp => (h_px - p.y) * opts.mm_per_px,
+                    .ImageYDown => p.y * opts.mm_per_px,
+                }
+                push_dxf_group_f64(mut out, "10", x_mm, opts.precision)?
+                push_dxf_group_f64(mut out, "20", y_mm, opts.precision)?
+            }
+            if out.len() > MAX_EXPORT_BYTES {
+                return .Err(.CapacityExceeded)
+            }
+        }
+    }
+
+    push_dxf_group_str(mut out, "0", "ENDSEC")
+    push_dxf_group_str(mut out, "0", "EOF")
+    bytes_to_str(out)
+}
