@@ -1,6 +1,6 @@
 import {download,mono,display} from "../web_map_studio/atlas.js";
 import {planSVG,wireSVG,visible,objModel,dxfModel,basename} from "./linework.js";
-import {pack} from "./project.js";
+import {pack,toWorkspace} from "./project.js";
 import {viewport,drawPlan,drawWire,dimension} from "./render.js";
 import {code,limit,clamp} from "./geometry.js";
 
@@ -48,6 +48,8 @@ export function exportMenu(dialog){
   const svg="image/svg+xml";
   dialog.show("Export drawing",`<button id="project" class="choice primary">Save project<span>JSON · All levels</span></button>
     <p>Includes source linework, calibrations and embedded reference images.</p>
+    <button class="choice" id="workspace">Open in Workspace ↗<span>Vector snapshot</span></button>
+    <p>Opens all levels, devices and site coordinates in this browser. Sheet images stay here.</p>
     <div class="pair rule">
       <label>PNG long edge<select id="size"><option>2048</option><option selected>4096</option><option>6144</option></select></label>
       <label>SVG print scale<select id="ratio"><option value="25">1∶25</option><option value="50">1∶50</option><option value="100" selected>1∶100</option><option value="200">1∶200</option><option value="500">1∶500</option></select></label>
@@ -82,6 +84,10 @@ export function exportMenu(dialog){
       finally{button.disabled=!enabled;}
     };
   }
+  $("workspace").onclick=()=>{
+    try{toWorkspace(doc,warn);dialog.dialog.close()}
+    catch(e){warn(e.message)}
+  };
   save("project",name+".blueprint.json",()=>pack(doc),"application/json");
   save("planPNG",plan+".png",()=>printPNG(scene,opts,cam,false,+$("size").value),"image/png");
   save("wirePNG",name+"-wire.png",()=>printPNG(scene,opts,cam,true,+$("size").value),"image/png",rows.length>0);

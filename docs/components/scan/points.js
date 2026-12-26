@@ -75,7 +75,9 @@ export function pointGPU(canvas){
     gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
     gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
   }
-  function draw(n,view,t,mode,context,start,end,size){
+  // An optional vertex offset lets a compositing host draw a single
+  // strip, its context, or the most recent interval from the same upload.
+  function draw(n,view,t,mode,context,start,end,size,offset=0){
     gl.viewport(0,0,canvas.width,canvas.height);
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.uniform3fv(at.rightAxis,view.u);
@@ -85,7 +87,7 @@ export function pointGPU(canvas){
     gl.uniform1f(at.stamp,t);gl.uniform1f(at.size,size);
     gl.uniform1i(at.mode,mode);gl.uniform1i(at.context,context);
     gl.uniform1i(at.layer,0);gl.enable(gl.DEPTH_TEST);
-    gl.drawArrays(gl.POINTS,0,n);
+    gl.drawArrays(gl.POINTS,offset,n);
     if(end>start){
       gl.uniform1i(at.layer,1);
       gl.depthMask(false);gl.depthFunc(gl.LEQUAL);

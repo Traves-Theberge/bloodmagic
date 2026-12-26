@@ -2,6 +2,7 @@ import "../../components/scan/scan-view.js";
 import "../../components/light/signal-window.js";
 import {loadControls} from "../../components/light/controls.js";
 import {project,lower} from "../../components/scan/view.js";
+import {sendProject,exampleURL} from "../../components/project/handoff.js";
 import {devices} from "./devices.js";
 import {timedSurvey,sceneOf,clockOf,count,clamp,nearest} from "./flight.js";
 import {$,set,charts,compass} from "./plots.js";
@@ -9,6 +10,7 @@ import {$,set,charts,compass} from "./plots.js";
 const params=new URLSearchParams(location.search);
 const scan=$("scan"),range=$("range"),canvas=$("envelope"),file=$("fileDialog");
 let survey,line,scene,plots,index=0,time=0,locked=false,playing=false,repeat=false,ticket=0,prev=0,job;
+let original=null;
 const stepSize=1_000_000;
 const frac=t=>line.duration?t/line.duration:0;
 const fromStop=n=>n/stepSize*line.duration;
@@ -21,7 +23,8 @@ const info=()=>({
 });
 const panel=devices(()=>{
   pause();job?.abort();job=null;
-  scan.setScene(null);survey=line=scene=plots=null;
+  scan.setScene(null);survey=line=scene=plots=original=null;
+  $("workspace").disabled=false;
   $("recording").hidden=true;
   $("progress").hidden=true;
   file.close();
@@ -166,9 +169,15 @@ async function install(input,bench=false){
     if(!await panel.askDiscard()){job=null;$("progress").hidden=true;return}
     if(job!==controller)return;
     job=null;
-    if(recorded){panel.display(candidate);return}
+    if(recorded){
+      panel.display(candidate);
+      const at=Number(params.get("at"));
+      if(bench&&params.has("at")&&Number.isFinite(at))panel.seek(candidate.first+at*1000);
+      return;
+    }
     panel.release();$("recording").hidden=false;
-    survey=candidate;
+    survey=candidate;original=input;
+    $("workspace").disabled=false;
     $("strip").replaceChildren(...survey.lines.map(l=>new Option("Strip "+l.id,l.id)));
     openLine(input?null:Number(params.get("pass")),input?NaN:parseFloat(params.get("at")));
     file.close();
@@ -226,6 +235,20 @@ $("sourceFile").onchange=e=>{
 file.addEventListener("close",()=>{
   if(job){job.abort();job=null;$("progress").hidden=!!scene;}
 });
+$("workspace").onclick=()=>{
+  if(panel.active()){panel.project();return}
+  if(!line)return;
+  pause();
+  const camera={...scan.view,strip:line.id,time,mode:scan.mode};
+  if(survey.archive){
+    window.open(exampleURL("rim",camera),"_blank","noopener");
+    return;
+  }
+  if(!confirm("Open this entire survey and the selected time in a local workspace tab? The file stays in memory until you choose to save a copy."))return;
+  const error=msg=>set("hint",msg);
+  try{sendProject(original,camera,error)}
+  catch(e){error(e.message)}
+};
 $("save").onclick=()=>{
   if(panel.active()){panel.exportTake();return}
   pause();const {first,last}=limits();

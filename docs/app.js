@@ -1540,17 +1540,41 @@ let days = bm_map_time.elapsed(before, after)`
 set_mode(0); step_studio(0.016);`
   },
   {
+    id: "project_studio",
+    cmdId: 86,
+    name: "Project Workspace",
+    primitive: "bm_map_workspace",
+    wasmSize: "12.3 KB",
+    wasmBytes: "12,345 B",
+    summary: "Layer tree · Bookmarks · Field notes",
+    metrics: [["Datasets", "03"], ["Storeys", "06"]],
+    wgslLines: "Blueprint · Survey · Recording",
+    href: "./web_project_studio/",
+    tagline: "Pin an annotation to a storey or a laser return. Save the camera and layer order for a portable review.",
+    guarantees: "0 WASM imports · Local originals by choice · ZIP · PNG · CSV",
+    code: `let layers = [
+    bm_map_workspace.Layer { id: 1, parent: 0,
+        folder: true, visible: true, opacity: 80 },
+    bm_map_workspace.Layer { id: 2, parent: 1,
+        folder: false, visible: true, opacity: 50 }
+]
+let plan = [bm_map_workspace.LayerState {
+    depth: 0, effective: 0.0
+}; 2]
+let ok = bm_map_workspace.resolve_layers(layers, mut plan)`
+  },
+  {
     id: "signals_studio",
     cmdId: 79,
     name: "Field Signals",
     primitive: "bm_map_signals",
-    wasmSize: "10.9 KB",
-    wasmBytes: "11,112 B",
+    wasmSize: "44.9 KB",
+    wasmBytes: "44,897 B",
     summary: "Weather radar · Sensor traces",
     metrics: [["Scans", "02"], ["Gates", "6.56M"]],
     wgslLines: "NEXRAD · USGS · Local logs",
     href: "./web_signals_studio/",
-    tagline: "Slice storms over Washington and Colorado, then compare the radar scans with river gauges. Read recent USGS observations or open a local recording.",
+    tagline: "Compare radar with river gauges. Replay survey returns, follow a growing recording or capture readings from a device.",
     guarantees: "0 WASM imports · 4K plates · CSV · JSON",
     code: `let window = bm_map_signals.TimeWindow {
     first_ms: 0, last_ms: 3000, gap_ms: 1500
@@ -1642,7 +1666,7 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "umbra_studio", "schematic_studio", "strata_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "umbra_studio", "schematic_studio", "strata_studio", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 

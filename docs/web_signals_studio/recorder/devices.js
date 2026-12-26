@@ -1,4 +1,5 @@
 import {Recording,readRecording,at,after,Capacity} from "../../components/scan/recording.js";
+import {sendProject,exampleURL} from "../../components/project/handoff.js";
 import {scanHistory,rayAt} from "../../components/scan/history.js";
 import {line} from "../../web_map_studio/csv-fields.js";
 import {signals} from "../bridge.js";
@@ -374,7 +375,7 @@ export function devices(onShow){
       ($("includeFix").checked?0:Array.from(r.positions.values()).reduce((n,rows)=>n+rows.length,0));
     $("includeFix").disabled=!r.positions.size;$("includeCamera").disabled=!r.frames.length;
     $("saveChannel").disabled=!channel().length;$("saveFrame").disabled=!picked();
-    $("saveTake").disabled=!n;
+    $("saveTake").disabled=$("projectTake").disabled=!n;
     set("saveSize",count(n)+" of "+count(r.size)+" records selected. "+count(r.frames.length)+" camera stills available.");
   }
   function exportTake(){
@@ -383,6 +384,19 @@ export function devices(onShow){
     updateSave();save.showModal();
   }
   $("includeFix").onchange=$("includeCamera").onchange=updateSave;
+  function project(){
+    if(!r.bench){exportTake();return}
+    pause();
+    window.open(exampleURL("bench",{...history.view,time:(ms-r.first)/1000}),"_blank","noopener");
+  }
+  $("projectTake").onclick=()=>{
+    const rows=r.lines({frames:$("includeCamera").checked,positions:$("includeFix").checked});
+    if(!rows.length)return;
+    try{
+      sendProject(new File(rows,"recording.ndjson"),{...history.view,ms,source:source.value,topic:topic.value},note);
+      save.close();
+    }catch(e){set("saveSize",e.message)}
+  };
   $("saveTake").onclick=()=>{
     const rows=r.lines({frames:$("includeCamera").checked,positions:$("includeFix").checked});
     if(!rows.length)return;
@@ -405,5 +419,5 @@ export function devices(onShow){
       frames:r.frames.length,sequence:scan?.seq,deviceUs:scan?.deviceUs,ray,renderer:history.dataset.render,
       status:$("feedStatus").textContent};
   }
-  return {active,display,read,askDiscard,release,pause,toggle,connect,exportTake,snapshot,seek};
+  return {active,display,read,askDiscard,release,pause,toggle,connect,exportTake,snapshot,seek,project};
 }

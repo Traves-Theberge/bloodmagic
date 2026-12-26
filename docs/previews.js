@@ -433,6 +433,31 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
   } else if (id === "map_studio" || id === "fluid_sdf") {
     grid();
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+  } else if (id === "project_studio") {
+    grid();
+    const yaw=.39+.13*Math.cos(t*.3),gap=4+1.9*Math.sin(t*.68);
+    const screen=(x,y,z)=>[203+(x*Math.cos(yaw)+y*Math.sin(yaw))*4.7,118+(x*Math.sin(yaw)-y*Math.cos(yaw))*1.43-3*z];
+    function deck(x,y,w,h,z,ink){
+      const corners=[[x,y],[x+w,y],[x+w,y+h],[x,y+h],[x,y]];
+      path(corners.map(p=>screen(...p,z)),ink,.95);
+      path(corners.map(p=>screen(...p,z+2.8)),ink,.65);
+      for(let i=0;i<4;i++){
+        const q=corners[i];
+        path([screen(...q,z),screen(...q,z+2.8)],ink,.68);
+      }
+      for(let a=x+4;a<x+w;a+=4)path([screen(a,y,z),screen(a,y+h,z)],border,.75);
+    }
+    for(let i=0;i<4;i++){
+      const z=gap*i,ink=i===1?text:muted;
+      deck(-29,-15,17,30,z,ink);
+      deck(12,-15,17,30,z,ink);
+      if(i!==2)deck(-12,-5,24,10,z,ink);
+    }
+    deck(17,5,11,9,4*gap,accent2);
+    const pin=screen(23,9,4*gap+3);
+    path([pin,[pin[0]+16,pin[1]-18],[384,pin[1]-18]],accent);
+    rect(pin[0]-2,pin[1]-2,5,5,accent);
+    label("01",362,pin[1]-26,accent,10);
   } else if (id === "signals_studio") {
     signalsDrawing(ctx,c,Math.round(316+146*Math.sin(.47*t)));
   } else if (id === "history_studio") {

@@ -193,7 +193,7 @@ async function main() {
         if (pathname.includes("/web_schematic_studio/") && ["2", "3"].includes(mode)) {
           await page.waitForSelector('#console #dial[data-render="vector"][aria-valuenow]', { timeout: transferTime });
         }
-        if (pathname.includes("/web_signals_studio/")) {
+        if (pathname.includes("/web_signals_studio/") || pathname.includes("/web_project_studio/")) {
           await page.waitForSelector("body[data-ready]", { timeout: transferTime });
         }
         if (pathname.includes("/web_umbra_studio/")) {

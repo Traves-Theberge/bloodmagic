@@ -1,11 +1,19 @@
 // Versioned projects have no file handles or remote URLs. A copied level
 // refers to the same underlay. Validate all records before replacing a drawing.
+import {sendProject} from "../components/project/handoff.js";
 import {capacity,roles,units,limit,level,project,siteControl} from "./geometry.js";
 import {checkFixture,maxFixtures} from "./fixtures.js";
 import {validateRoutes} from "./routes.js";
 import {check} from "./vector.js";
 export const maxDocument=128*1024*1024;
 const signature="bloodmagic-blueprint";
+
+export function toWorkspace(doc,onError){
+  check(doc.levels.every(l=>l.calibrated),"Set the scale on each level before opening a workspace.");
+  const levels=doc.levels.map(l=>({...l,reference:null,source:"Vector snapshot"}));
+  const data=pack({...doc,levels});
+  sendProject(new File([data],"project.blueprint.json",{type:"application/json"}),{},onError);
+}
 
 export function pack(doc){
   const references=[],ids=new Map();

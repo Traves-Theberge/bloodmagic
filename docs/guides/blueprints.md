@@ -4,6 +4,8 @@
 
 ## Explore Cascade 17
 
+Choose **Open in Workspace** in the export panel to [annotate a calibrated vector copy](./workspace.md), arrange layers and save viewpoints. The transfer omits sheet images. Keep the original drawing for editing.
+
 [Trace a placement in Strata](../web_strata_studio/?mode=2&view=flow&tag=CAM-202) to see how the six levels divide the equipment inventory. Pick a strand and choose **Blueprint** to open the matching tag here.
 
 [Open the 3D site](../web_blueprint_studio/?site=campus) · [Walkthrough](../web_blueprint_studio/?site=campus&view=walk) · [Eye level](../web_blueprint_studio/?site=campus&view=eye) · [Entrance](../web_blueprint_studio/?site=campus&view=eye&stop=3) · [Section](../web_blueprint_studio/?site=campus&view=section) · [Survey window](../web_blueprint_studio/?site=campus&view=window) · [Drawing set](../web_blueprint_studio/?site=campus&view=drawings) · [Edit the sheets](../web_blueprint_studio/?site=station&mode=1)

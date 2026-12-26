@@ -1,7 +1,7 @@
 import {code,local,sheet} from "./geometry.js";
 import {catalogue,optics,disciplines,fixture,tags,nextTag,checkFixture,angle} from "./fixtures.js";
 import {basename} from "./linework.js";
-import {pack} from "./project.js";
+import {pack,toWorkspace} from "./project.js";
 import {download} from "../web_map_studio/atlas.js";
 import {detail,thumbnail} from "./hardware.js";
 import {icon} from "./icons.js";
@@ -199,6 +199,8 @@ export function outputs(host){
   const {$,scene}=host,name=basename(scene.doc),pos=scene.doc.site;
   host.modal("Export site",`<button class="choice primary" id="fac-project">Save project<span>JSON · All levels</span></button>
     <p>Includes device tags, geometry and embedded sheets. Local survey data stays separate.</p>
+    <button class="choice" id="fac-workspace">Open in Workspace ↗<span>Vector snapshot</span></button>
+    <p>Opens all levels, devices and site coordinates in this browser. Sheet images stay here.</p>
     <div class="row"><button id="fac-csv">Device CSV</button><button id="fac-geo">Device GeoJSON</button></div>
     <p id="fac-geo-hint"></p>
     <button class="choice" id="fac-plot">Drawing set<span>A1 · SVG · Print / PDF</span></button>
@@ -212,6 +214,10 @@ export function outputs(host){
     catch(e){host.fail(e.message);}
     finally{if($(id))$(id).disabled=false;}
   };};
+  $("workspace").onclick=()=>{
+    try{toWorkspace(scene.doc,message=>host.fail(message));$("dialog").close()}
+    catch(e){host.fail(e.message)}
+  };
   save("project",".blueprint.json","application/json",()=>pack(scene.doc));
   save("csv","-devices.csv","text/csv",()=>scheduleCSV(scene));
   save("geo","-devices.geojson","application/geo+json",()=>JSON.stringify(deviceFeatures(scene)));

@@ -4,6 +4,8 @@
 
 Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose **Peak**, then **Open channels**. At 15:00 UTC on 6 December 2023 the [USGS Toutle River station](https://waterdata.usgs.gov/monitoring-location/USGS-14242580/) recorded 20,500 ft³/s, a gauge height of 131.23 ft and turbidity of 2,640 FNU. **Scan time** selects the observation nearest the radar ray through Tower Road.
 
+Choose **Workspace** in the recorder to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For local observations, choose which rows and optional location or camera data to transfer.
+
 ## Follow one storm
 
 1. Open **Radar** and choose **Tower Road**. The plan shows a sweep from NOAA's KRTX radar on 5 December 2023. North is up. The rings are 25 km apart. The orange line cuts through the radar and the probe.

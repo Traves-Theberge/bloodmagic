@@ -964,6 +964,21 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Code preview   /   Blood snippet";
   }
 
+  function projectSample(stage,res){
+    const controller=new AbortController();
+    let release;
+    stage.innerHTML='<div class="no-example" role="status">Preparing layers…</div>';
+    cleanup=()=>{controller.abort();release?.()};
+    import("./workspace-sample.js").then(async sample=>{
+      if(controller.signal.aborted)return;
+      release=await sample.mount(stage,res,controller.signal);
+      if(controller.signal.aborted)release?.();
+    }).catch(()=>{
+      if(!controller.signal.aborted)stage.textContent="The layer preview couldn’t load. Open the studio or see the API reference.";
+    });
+    return "Layer tree   /   Blood WASM";
+  }
+
   function signalsSample(stage,{tok}) {
     stage.innerHTML=`
       <div class="instrument">
@@ -1235,6 +1250,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
 
   function renderer(story) {
     switch (story.name) {
+      case "bm_map_workspace": return projectSample;
       case "bm_map_signals": return signalsSample;
       case "bm_map_time": return historySample;
       case "bm_light_controls": return lightSample;
