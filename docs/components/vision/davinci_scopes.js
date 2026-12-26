@@ -573,60 +573,120 @@ export function drawRgbParade(ctx, rect, scopeData) {
     ctx.fillStyle = PAL.stage;
     ctx.fillRect(cx0, gy, cw, gh);
 
-    // Render crisp high-contrast phosphor density image via offscreen ImageData
-    const scratch = getScratchCanvas(cache, `parade_${ch.key}`, cols, bins);
+    // Compute smooth per-column envelope (min, max, mean) + optical phosphor density cloud
+    const colMin = new Float32Array(cols);
+    const colMax = new Float32Array(cols);
+    const colMean = new Float32Array(cols);
+    const colHas = new Uint8Array(cols);
     let chSum = 0;
     let chCount = 0;
-    const [cr, cg, cb] = ch.rgb;
 
+    for (let col = 0; col < cols; col++) {
+      let lo = bins - 1;
+      let hi = 0;
+      let s = 0;
+      let c = 0;
+      for (let bin = 0; bin < bins; bin++) {
+        const cnt = ch.grid[bin * cols + col];
+        if (cnt > 0) {
+          if (bin < lo) lo = bin;
+          if (bin > hi) hi = bin;
+          s += cnt * bin;
+          c += cnt;
+        }
+      }
+      if (c > 0) {
+        colHas[col] = 1;
+        colMin[col] = lo / (bins - 1);
+        colMax[col] = hi / (bins - 1);
+        colMean[col] = (s / c) / (bins - 1);
+        chSum += s;
+        chCount += c;
+      }
+    }
+
+    const [cr, cg, cb] = ch.rgb;
+    const colStep = cw / cols;
+
+    // 1) Faint continuous vertical min-to-max waveform spread envelope per column
+    ctx.fillStyle = `rgba(${cr},${cg},${cb},0.16)`;
+    for (let col = 0; col < cols; col++) {
+      if (!colHas[col]) continue;
+      const yTop = gy + gh * (1 - colMax[col]);
+      const yBot = gy + gh * (1 - colMin[col]);
+      ctx.fillRect(cx0 + col * colStep, yTop, Math.max(1, colStep + 0.35), Math.max(1.5, yBot - yTop));
+    }
+
+    // 2) Smooth optical phosphor density cloud (vertically softened, bilinearly blended — never blocky!)
+    const scratch = getScratchCanvas(cache, `parade_${ch.key}`, cols, bins);
     if (scratch && scratch.ctx && scratch.img && typeof ctx.drawImage === "function") {
       const data = scratch.img.data;
       for (let bin = 0; bin < bins; bin++) {
         const yRow = bins - 1 - bin;
-        const srcRow = bin * cols;
         const dstRow = yRow * cols * 4;
+        const bPrev = bin > 0 ? bin - 1 : bin;
+        const bNext = bin + 1 < bins ? bin + 1 : bin;
         for (let col = 0; col < cols; col++) {
-          const cnt = ch.grid[srcRow + col];
+          const c0 = ch.grid[bin * cols + col];
+          const cUp = ch.grid[bNext * cols + col];
+          const cDn = ch.grid[bPrev * cols + col];
+          // Soft optical vertical Gaussian kernel [0.22, 0.56, 0.22]
+          const blurCnt = c0 * 0.62 + (cUp + cDn) * 0.24;
           const o = dstRow + (col << 2);
-          if (cnt === 0) {
-            data[o] = 3; data[o + 1] = 5; data[o + 2] = 7; data[o + 3] = 255;
+          if (blurCnt < 0.08) {
+            data[o] = 0; data[o + 1] = 0; data[o + 2] = 0; data[o + 3] = 0;
           } else {
-            chSum += cnt * bin;
-            chCount += cnt;
-            const norm = clamp(cnt / normDenom, 0, 1);
-            // Perceptual phosphor curve with luminous core lift
-            const gain = 0.22 + 0.78 * Math.pow(norm, 0.46);
-            const hot = norm > 0.65 ? (norm - 0.65) * 1.45 : 0;
-            const clipBoost = bin === bins - 1 ? 0.25 : 0;
-            data[o] = clamp(Math.round(3 + cr * gain + (255 - cr) * (hot * 0.48 + clipBoost)), 0, 255);
-            data[o + 1] = clamp(Math.round(5 + cg * gain + (255 - cg) * (hot * 0.48 + clipBoost)), 0, 255);
-            data[o + 2] = clamp(Math.round(7 + cb * gain + (255 - cb) * (hot * 0.48 + clipBoost)), 0, 255);
-            data[o + 3] = 255;
+            const norm = clamp(blurCnt / normDenom, 0, 1);
+            const gain = 0.28 + 0.72 * Math.pow(norm, 0.44);
+            const hot = norm > 0.55 ? (norm - 0.55) * 1.45 : 0;
+            const clipBoost = bin >= bins - 2 ? 0.28 : 0;
+            data[o] = clamp(Math.round(cr * gain + (255 - cr) * (hot * 0.52 + clipBoost)), 0, 255);
+            data[o + 1] = clamp(Math.round(cg * gain + (255 - cg) * (hot * 0.52 + clipBoost)), 0, 255);
+            data[o + 2] = clamp(Math.round(cb * gain + (255 - cb) * (hot * 0.52 + clipBoost)), 0, 255);
+            data[o + 3] = clamp(Math.round((0.28 + 0.72 * Math.pow(norm, 0.52)) * 255), 0, 255);
           }
         }
       }
       scratch.ctx.putImageData(scratch.img, 0, 0);
       ctx.save();
-      ctx.imageSmoothingEnabled = false;
+      ctx.imageSmoothingEnabled = true;
       ctx.drawImage(scratch.canvas, cx0, gy, cw, gh);
       ctx.restore();
-    } else {
-      // Headless fallback: crisp column density rects
-      const colStep = cw / cols;
-      const binStep = gh / bins;
-      for (let bin = 0; bin < bins; bin++) {
-        const py = gy + gh - (bin + 1) * binStep;
-        const srcRow = bin * cols;
-        for (let col = 0; col < cols; col++) {
-          const cnt = ch.grid[srcRow + col];
-          if (!cnt) continue;
-          chSum += cnt * bin;
-          chCount += cnt;
-          const a = clamp(0.24 + 0.76 * Math.pow(cnt / normDenom, 0.48), 0.24, 1);
-          ctx.fillStyle = `rgba(${cr},${cg},${cb},${a.toFixed(2)})`;
-          ctx.fillRect(cx0 + col * colStep, py, Math.max(1, colStep), Math.max(1, binStep));
-        }
-      }
+    }
+
+    // 3) Luminous white-cored mean phosphor filament gliding across the channel (DaVinci optical trace!)
+    const tracePts = [];
+    for (let col = 0; col < cols; col++) {
+      if (!colHas[col]) continue;
+      // 3-tap horizontal smoothing for liquid optical filament feel
+      const cL = col > 0 && colHas[col - 1] ? colMean[col - 1] : colMean[col];
+      const cR = col + 1 < cols && colHas[col + 1] ? colMean[col + 1] : colMean[col];
+      const sm = cL * 0.25 + colMean[col] * 0.5 + cR * 0.25;
+      tracePts.push([cx0 + (col + 0.5) * colStep, gy + gh * (1 - sm)]);
+    }
+    if (tracePts.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cx0 + 1, gy + 1, cw - 2, gh - 2);
+      ctx.clip();
+      const strokePath = () => {
+        ctx.beginPath();
+        ctx.moveTo(tracePts[0][0], tracePts[0][1]);
+        for (let k = 1; k < tracePts.length; k++) ctx.lineTo(tracePts[k][0], tracePts[k][1]);
+        ctx.stroke();
+      };
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.strokeStyle = `rgba(${cr},${cg},${cb},0.28)`;
+      ctx.lineWidth = 4.2;
+      strokePath();
+      ctx.strokeStyle = ch.hex;
+      ctx.lineWidth = 1.65;
+      strokePath();
+      ctx.strokeStyle = "rgba(255,255,255,0.82)";
+      ctx.lineWidth = 0.75;
+      strokePath();
+      ctx.restore();
     }
 
     // Channel frame border
@@ -917,7 +977,7 @@ function drawLumaWaveform(ctx, rect, scopeData, cannyLow, cannyHigh) {
     }
     scratch.ctx.putImageData(scratch.img, 0, 0);
     ctx.save();
-    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingEnabled = true;
     ctx.drawImage(scratch.canvas, gx, gy, gw, gh);
     ctx.restore();
   } else {

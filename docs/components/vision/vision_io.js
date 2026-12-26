@@ -335,7 +335,7 @@ export function gradeRgbaFrame(srcRgba, width, height, opts = {}) {
   return out;
 }
 
-export function computeDaVinciScopes(rgba, width, height, cols = 96, bins = 48) {
+export function computeDaVinciScopes(rgba, width, height, cols = 96, bins = 96) {
   const c = Math.max(8, cols | 0);
   const b = Math.max(8, bins | 0);
   const gridLen = c * b;
