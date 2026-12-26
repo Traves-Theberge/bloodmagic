@@ -8,7 +8,6 @@ import {
   drawQuantRiskStage,
   drawFixWireStage,
 } from "../components/finance/quant_scopes.js";
-import { loadControls } from "../components/light/controls.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 const all = (sel) => (typeof document !== "undefined" ? [...document.querySelectorAll(sel)] : []);
@@ -28,7 +27,6 @@ const ACCT_SHORT = ["1000 USD", "1010 EUR", "1200 CLR", "2000 PAY", "3000 EQT", 
 const ACCT_TYPES = ["ASSET", "ASSET", "ASSET", "LIAB", "EQTY", "REV"];
 const ORDER_TYPES = ["LMT GTC", "MARKET", "IOC", "POSTONLY"];
 const QUANT_REGIMES = ["BALANCED", "MOMENTUM", "FAT-TAIL"];
-const FIX_SHORT = ["35=A", "35=D", "35=8", "35=W"];
 const FIX_NAMES = ["Logon (35=A)", "NewOrderSingle (35=D)", "ExecutionReport (35=8)", "MarketDataSnapshot (35=W)"];
 
 const FIX_TAG_LABELS = {
@@ -40,7 +38,6 @@ const FIX_TAG_LABELS = {
   269: "MDType", 270: "MDPx", 271: "MDSize", 448: "PartyID", 553: "User", 554: "Pass",
 };
 
-// Exact WASM linear memory layout offsets relative to get_base_ptr()
 const OFF = {
   L_ACCTS: 1024, L_ENTRIES: 1280, L_SNAP: 16384,
   B_ORDERS: 3072, B_TRADES: 5120, B_L2_BIDS: 5888, B_L2_ASKS: 6016, B_SNAP: 17408,
@@ -48,7 +45,6 @@ const OFF = {
   F_RAW: 8192, F_PIPE: 8704, F_RESEND: 9216, F_SNAP: 19456,
 };
 
-// Exact register table in OFF_G (0..127)
 const G = {
   MODE: 0, FRAME: 1, SEED: 2, RUN: 3, HASH: 4, TIME: 5, MCP_CMDS: 6, MCP_CODE: 7,
   L_ENTRY_CNT: 16, L_DR_ACCT: 17, L_CR_ACCT: 18, L_AMOUNT: 19, L_FX_BPS: 20, L_TAMPER: 21,
@@ -77,7 +73,7 @@ const PARAM_IDS = {
 };
 
 const TOOLS = [
-  { name: "get_state", description: "Return deterministic Wave CX Quant Ledger snapshot across all 4 engines.", inputSchema: { type: "object", properties: {} } },
+  { name: "get_state", description: "Return deterministic Quant Ledger snapshot across all 4 engines.", inputSchema: { type: "object", properties: {} } },
   { name: "set_mode", description: "Switch active mode (ledger_double|orderbook_lob|quant_risk|fix_wire or 0..3).", inputSchema: { type: "object", properties: { mode: { type: "string" } }, required: ["mode"] } },
   { name: "set_param", description: "Set studio parameter by name or numeric id.", inputSchema: { type: "object", properties: { id: { type: "string" }, value: { type: "number" } }, required: ["id", "value"] } },
   { name: "ledger_action", description: "Run ledger action (1=post_usd, 2=post_fx, 3=toggle_tamper, 4=unbal_reject, 5=reset).", inputSchema: { type: "object", properties: { act: { type: "number" }, arg: { type: "number" } }, required: ["act"] } },
@@ -86,13 +82,6 @@ const TOOLS = [
   { name: "fix_action", description: "Run FIX 4.4 action (1=build_msg(0..3), 2=sim_gap, 3=toggle_bad_cs, 4=reset).", inputSchema: { type: "object", properties: { act: { type: "number" }, arg: { type: "number" } }, required: ["act"] } },
   { name: "step", description: "Advance terminal clock.", inputSchema: { type: "object", properties: { dt: { type: "number" } } } },
   { name: "reset", description: "Reset terminal to seed defaults.", inputSchema: { type: "object", properties: {} } },
-];
-
-const DIAL_MODES = [
-  { title: "Transfer Amount", min: 25, max: 2500, step: 25, origin: 250, page: 4, unit: "USD", reading: (v) => `$${Math.round(v)}`, format: (v) => `$${Math.round(v)}` },
-  { title: "Limit Price", min: 95, max: 105, step: 0.05, origin: 100.0, page: 10, unit: "USD", reading: (v) => v.toFixed(2), format: (v) => `$${v.toFixed(2)}` },
-  { title: "Spot Price S", min: 60, max: 140, step: 1, origin: 100, page: 5, unit: "USD", reading: (v) => `$${Math.round(v)}`, format: (v) => `$${Math.round(v)}` },
-  { title: "FIX Msg Type", min: 0, max: 3, step: 1, origin: 1, page: 1, unit: "msg", reading: (v) => FIX_SHORT[clamp(Math.round(v), 0, 3)], format: (v) => FIX_NAMES[clamp(Math.round(v), 0, 3)] },
 ];
 
 const MODE_PRESETS = [
@@ -141,31 +130,23 @@ let basePtr = 0;
 let wasmBytes = 0;
 let importCount = 0;
 let exportCount = 0;
-let controlsReady = false;
 let ready = false;
 let currentMode = 0;
 let edges = ui.edges || "square";
 let reducedMotion = Boolean(ui.reduced);
-let dialConfiguredMode = -1;
 let presetConfiguredMode = -1;
-let syncingDial = false;
 
 let nextLedgerLeg = 0;
 let selectedSeq = -1;
 let selectedTagIdx = 2;
-let draggingSpot = false;
+let draggingMode = "";
 let lastHit = null;
 let lastTs = 0;
 let rafId = 0;
 let noticeTimer = 0;
 let wakeTimer = 0;
-let clockFrame = 0;
 
-const pointer = {
-  x: -999,
-  y: -999,
-  inside: false,
-};
+const pointer = { x: -999, y: -999, inside: false };
 
 function hex32(h) { return "0x" + (h >>> 0).toString(16).padStart(8, "0"); }
 function gU32() { return new Uint32Array(memory.buffer, basePtr, 128); }
@@ -194,6 +175,12 @@ function fmtUsd(cents) {
   const parts = (Math.abs(n) / 100).toFixed(2).split(".");
   parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return `${sign}$${parts.join(".")}`;
+}
+function fmtUsdWhole(cents) {
+  const n = Number(cents) || 0;
+  const sign = n < 0 ? "-" : "";
+  const whole = Math.round(Math.abs(n) / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${sign}$${whole}`;
 }
 function formatClock(sec) {
   const s = Math.max(0, Number(sec) || 0);
@@ -462,7 +449,7 @@ function snapshot() {
   };
 }
 
-// ---- Notice, Focus & Inspector Helpers ----
+// ---- Notice, Focus & Ticket Helpers ----
 function notice(text = "", ms = 3600) {
   const el = $("notice");
   if (!el) return;
@@ -490,97 +477,12 @@ function setClean(on) {
   render(0.016);
 }
 
-function setInspector(open) {
-  const aside = $("inspector");
+function setTicket(open) {
+  const aside = $("ticket");
+  const mainEl = typeof document !== "undefined" ? document.querySelector("main") : null;
   if (aside) aside.hidden = !open;
+  if (mainEl) mainEl.classList.toggle("ticket-closed", !open);
   $("toggle")?.setAttribute("aria-pressed", String(open));
-  render(0.016);
-}
-
-// ---- Primary <bm-light-dial> Sync ----
-function getDialValueForMode(mode) {
-  if (!wasm) return DIAL_MODES[mode].origin;
-  const u = gU32();
-  const f = gF32();
-  if (mode === 0) return clamp(u[G.L_AMOUNT] / 100, 25, 2500);
-  if (mode === 1) return clamp(u[G.B_PRICE] / 100, 95, 105);
-  if (mode === 2) return clamp(f[G.Q_SPOT], 60, 140);
-  return clamp(u[G.F_MSG_KIND] % 4, 0, 3);
-}
-
-function configureDialForMode(mode) {
-  const cfg = DIAL_MODES[mode] || DIAL_MODES[0];
-  const titleEl = $("dial-title");
-  if (titleEl) titleEl.textContent = cfg.title;
-  const dial = $("primary-dial");
-  if (!dial) return;
-  const val = clamp(getDialValueForMode(mode), cfg.min, cfg.max);
-  syncingDial = true;
-  try {
-    dial.configure({
-      min: cfg.min,
-      max: cfg.max,
-      step: cfg.step,
-      origin: cfg.origin,
-      value: val,
-      page: cfg.page,
-      format: cfg.format,
-      label: cfg.title,
-    });
-    dial.reading = cfg.reading;
-    dial.unit = cfg.unit;
-    dialConfiguredMode = mode;
-  } catch {}
-  syncingDial = false;
-  updateDialButtons();
-}
-
-function syncDialValue() {
-  if (dialConfiguredMode !== currentMode) {
-    configureDialForMode(currentMode);
-    return;
-  }
-  const dial = $("primary-dial");
-  if (!dial) return;
-  const cfg = DIAL_MODES[currentMode];
-  const val = clamp(getDialValueForMode(currentMode), cfg.min, cfg.max);
-  if (Math.abs(dial.value - val) > 1e-4) {
-    syncingDial = true;
-    dial.value = val;
-    syncingDial = false;
-  }
-  updateDialButtons();
-}
-
-function updateDialButtons() {
-  const dial = $("primary-dial");
-  if (!dial) return;
-  const cfg = DIAL_MODES[currentMode];
-  const down = $("dial-down");
-  const up = $("dial-up");
-  if (down) down.disabled = dial.value <= cfg.min + 1e-6;
-  if (up) up.disabled = dial.value >= cfg.max - 1e-6;
-}
-
-function applyDialValue(v) {
-  const cfg = DIAL_MODES[currentMode];
-  const val = clamp(Number(v), cfg.min, cfg.max);
-  if (wasm) {
-    if (currentMode === 0) {
-      wasm.set_param(2, Math.round(val * 100));
-    } else if (currentMode === 1) {
-      wasm.set_param(12, Math.round(val * 100));
-    } else if (currentMode === 2) {
-      wasm.set_param(22, val);
-    } else {
-      const t0 = performance.now();
-      wasm.fix_action(1, Math.round(val));
-      recordFixLatency(t0);
-      selectedTagIdx = 2;
-    }
-  }
-  updateDialButtons();
-  syncUi();
   render(0.016);
 }
 
@@ -676,7 +578,7 @@ function applyPresetSelect(mode, val) {
   render(0.016);
 }
 
-// ---- DOM & Telemetry Sync ----
+// ---- DOM & Live Ticker Sync ----
 function setRangeFill(input, text) {
   if (!input) return;
   const min = Number(input.min);
@@ -700,17 +602,64 @@ function setReadout(id, text, tone = "") {
   el.className = tone;
 }
 
-function setFooterCell(id, text, tone = "") {
+function setTapeCell(id, text, tone = "") {
   const el = $(id);
   if (!el) return;
   el.textContent = text;
-  el.className = `ql-v${tone ? ` ${tone}` : ""}`;
+  el.className = `tape-v${tone ? ` ${tone}` : ""}`;
+}
+
+function updateLiveTicker() {
+  if (!wasm || typeof document === "undefined") return;
+  const u = gU32();
+  const f = gF32();
+
+  const clockEl = $("clock");
+  if (clockEl) clockEl.textContent = formatClock(f[G.TIME]);
+
+  const hashEl = $("footer-hash");
+  if (hashEl) hashEl.textContent = `HASH ${hex32(wasm.get_hash())}`;
+
+  const chainOk = u[G.L_CHAIN_OK] === 1 && u[G.L_BALANCED] === 1;
+  setTapeCell(
+    "t-ledger",
+    chainOk ? `${fmtUsdWhole(u[G.L_USD_DR])} DR=CR` : "TAMPER FAULT",
+    chainOk ? "ok" : "fault"
+  );
+
+  const mid = (u[G.B_BEST_BID] + u[G.B_BEST_ASK]) / 200;
+  const sprCents = u[G.B_SPREAD];
+  const lobOk = u[G.B_UNCROSSED] === 1 && u[G.B_CONSERV_OK] === 1;
+  setTapeCell(
+    "t-lob",
+    `$${mid.toFixed(2)} · ${sprCents}¢`,
+    lobOk ? "info" : "fault"
+  );
+
+  const isPut = (u[G.Q_KIND] & 1) === 1;
+  const fair = isPut ? f[G.Q_PUT] : f[G.Q_CALL];
+  const deltaVal = f[G.Q_DELTA];
+  const bsmK = $("t-bsm-k");
+  if (bsmK) bsmK.textContent = isPut ? "BSM PUT/Δ" : "BSM CALL/Δ";
+  setTapeCell(
+    "t-bsm",
+    `$${fair.toFixed(2)} · ${deltaVal >= 0 ? "+" : ""}${deltaVal.toFixed(2)}`,
+    "info"
+  );
+
+  const fixCsOk = u[G.F_VALID] === 1 && u[G.F_BAD_CS] === 0;
+  const fixGap = u[G.F_GAP_ACTIVE] === 1;
+  const fixWireCs = String(u[G.F_CS_WIRE]).padStart(3, "0");
+  setTapeCell(
+    "t-fix",
+    fixCsOk ? `#${u[G.F_SEQ_RCV]} · ${fixGap ? "GAP" : `10=${fixWireCs}`}` : `#${u[G.F_SEQ_RCV]} · CS ERR`,
+    !fixCsOk ? "fault" : fixGap ? "warn" : "ok"
+  );
 }
 
 function syncUi() {
   if (!wasm || typeof document === "undefined") return;
   const u = gU32();
-  const f = gF32();
   const mode = wasm.get_mode();
   currentMode = mode;
   const running = u[G.RUN] !== 0 && !reducedMotion;
@@ -721,12 +670,13 @@ function syncUi() {
       tab.setAttribute("aria-current", String(i === mode));
       tab.classList.toggle("is-active", i === mode);
     }
+    const tape = $(`tape-${i}`);
+    if (tape) tape.setAttribute("aria-current", String(i === mode));
     const panel = $(`panel-${i}`);
     if (panel) panel.hidden = i !== mode;
   }
 
   populatePresetSelect(mode);
-  syncDialValue();
 
   const playBtn = $("play");
   if (playBtn) {
@@ -736,26 +686,13 @@ function syncUi() {
     playBtn.title = `${label} (Space)`;
   }
 
-  const clockEl = $("clock");
-  if (clockEl) clockEl.textContent = formatClock(f[G.TIME]);
-
   const metaKb = Math.round(wasmBytes / 1024);
   const capEl = $("capture-rate");
   if (capEl) capEl.textContent = `WASM #68 · ${importCount} IMP · ${metaKb} KB`;
   const helpWasm = $("help-wasm");
   if (helpWasm) helpWasm.textContent = `web_quant_ledger.wasm · ${importCount} IMP · ${metaKb} KB`;
 
-  // Footer live 4-cell strip across all 4 subsystems
-  const chainOk = u[G.L_CHAIN_OK] === 1 && u[G.L_BALANCED] === 1;
-  const spreadUsd = u[G.B_SPREAD] / 100;
-  const deltaVal = f[G.Q_DELTA];
-  const fixCsOk = u[G.F_VALID] === 1 && u[G.F_BAD_CS] === 0;
-  const fixWireCs = String(u[G.F_CS_WIRE]).padStart(3, "0");
-
-  setFooterCell("f-chain", chainOk ? "VALID" : "FAULT", chainOk ? "ok" : "fault");
-  setFooterCell("f-spread", `$${spreadUsd.toFixed(2)}`, u[G.B_UNCROSSED] === 1 ? "info" : "fault");
-  setFooterCell("f-delta", `${deltaVal >= 0 ? "+" : ""}${deltaVal.toFixed(3)}`, "info");
-  setFooterCell("f-fixcs", fixCsOk ? `10=${fixWireCs}` : "FAULT", fixCsOk ? "ok" : "fault");
+  updateLiveTicker();
 
   const eyebrow = $("hero-eyebrow");
   const metric = $("hero-metric");
@@ -766,17 +703,30 @@ function syncUi() {
   if (mode === 0) {
     const l = readLedger();
     const intact = l.chainOk && l.balanced;
-    if (eyebrow) eyebrow.textContent = "01 / DOUBLE-ENTRY LEDGER · SHA-256 HASH CHAIN";
-    if (metric) metric.textContent = `${fmtUsd(l.usdDr)} ${l.balanced ? "DR=CR" : "DR≠CR"}`;
+    const driftCents = l.usdDr - l.usdCr;
+    if (eyebrow) eyebrow.textContent = "01 / DOUBLE-ENTRY · SHA-256 HASH CHAIN";
+    if (metric) metric.textContent = `TRIAL BAL ${fmtUsd(driftCents)}`;
     if (stamp) {
-      if (!l.chainOk || l.tamper) { stamp.textContent = "TAMPER FAULT"; stamp.dataset.tone = "fault"; }
-      else if (!l.balanced) { stamp.textContent = "DRIFT FAULT"; stamp.dataset.tone = "fault"; }
-      else { stamp.textContent = "SHA-256 VALID"; stamp.dataset.tone = "ok"; }
+      if (!l.chainOk || l.tamper) { stamp.textContent = "TAMPERED"; stamp.dataset.tone = "fault"; }
+      else if (!l.balanced) { stamp.textContent = "DRIFT"; stamp.dataset.tone = "fault"; }
+      else { stamp.textContent = "SEALED"; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) srcLabel.textContent = "Double-Entry Flow & SHA-256 Audit Chain · Click Any Account Block to Cycle Dr/Cr Legs";
     if (detail) detail.textContent = `DR ${ACCT_SHORT[l.drAcct]} → CR ${ACCT_SHORT[l.crAcct]} · FX ${(l.fxBps / 10000).toFixed(4)}`;
 
-    $("l-tamper")?.setAttribute("aria-pressed", String(l.tamper));
+    const legTag = $("l-leg-tag");
+    if (legTag) legTag.textContent = `${ACCT_SHORT[l.drAcct].slice(0, 4)} → ${ACCT_SHORT[l.crAcct].slice(0, 4)}`;
+
+    const amtDollars = Math.round(l.amount / 100);
+    if ($("l-amt-val")) $("l-amt-val").textContent = `$${amtDollars}`;
+    if ($("l-amt-dec")) $("l-amt-dec").disabled = amtDollars <= 25;
+    if ($("l-amt-inc")) $("l-amt-inc").disabled = amtDollars >= 2500;
+
+    const tamperBtn = $("l-tamper");
+    if (tamperBtn) {
+      tamperBtn.setAttribute("aria-pressed", String(l.tamper));
+      tamperBtn.textContent = l.tamper ? "Verify Hash" : "Tamper Hash";
+    }
     $("l-unbal")?.setAttribute("aria-pressed", String(l.rejects > 0));
 
     const sDr = $("l-dr");
@@ -793,42 +743,53 @@ function syncUi() {
   } else if (mode === 1) {
     const b = readLob();
     const ok = b.uncrossed && b.conservOk;
-    if (eyebrow) eyebrow.textContent = `02 / FIFO L2 ORDERBOOK · ${ORDER_TYPES[b.orderType]} · ${b.activeCount} ACTIVE`;
-    if (metric) metric.textContent = `SPREAD ${(b.spread / 100).toFixed(2)}`;
+    const mid = (b.bestBid + b.bestAsk) / 200;
+    if (eyebrow) eyebrow.textContent = `02 / FIFO L2 ORDERBOOK · ${ORDER_TYPES[b.orderType]}`;
+    if (metric) metric.textContent = `MID $${mid.toFixed(2)}`;
     if (stamp) {
-      if (!b.conservOk) { stamp.textContent = "CONSERV FAULT"; stamp.dataset.tone = "fault"; }
-      else if (!b.uncrossed) { stamp.textContent = "BOOK CROSSED"; stamp.dataset.tone = "fault"; }
-      else { stamp.textContent = "BOOK UNCROSSED"; stamp.dataset.tone = "ok"; }
+      if (!b.conservOk) { stamp.textContent = "CONSERV ERR"; stamp.dataset.tone = "fault"; }
+      else if (!b.uncrossed) { stamp.textContent = "CROSSED"; stamp.dataset.tone = "fault"; }
+      else { stamp.textContent = `SPR ${b.spread}¢`; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) srcLabel.textContent = "Cumulative L2 Depth & DOM Ladder · Click Price Row to Stage Tick · Hover Depth for Crosshair";
     if (detail) detail.textContent = `STAGE ${b.side === 0 ? "BID" : "ASK"} $${(b.price / 100).toFixed(2)} × ${b.qty} · ${b.tradeCount} FILLS`;
 
-    for (const btn of all("[data-side]")) {
-      btn.setAttribute("aria-pressed", String(Number(btn.dataset.side) === b.side));
-    }
+    if ($("b-active-tag")) $("b-active-tag").textContent = `${b.activeCount} ACTIVE · ${b.tradeCount} FILLS`;
+    if ($("b-conserv-tag")) $("b-conserv-tag").textContent = ok ? `EQ ${b.subQty}=${b.restQty}+${b.fillQty}+${b.cancQty}` : "MISMATCH";
+
+    const pxDollars = b.price / 100;
+    if ($("b-px-val")) $("b-px-val").textContent = `$${pxDollars.toFixed(2)}`;
+    if ($("b-px-dec")) $("b-px-dec").disabled = b.price <= 9500;
+    if ($("b-px-inc")) $("b-px-inc").disabled = b.price >= 10500;
+
+    if ($("b-qty-val")) $("b-qty-val").textContent = `${b.qty} SH`;
+    if ($("b-qty-dec")) $("b-qty-dec").disabled = b.qty <= 10;
+    if ($("b-qty-inc")) $("b-qty-inc").disabled = b.qty >= 300;
+
     for (const btn of all("[data-otype]")) {
       btn.setAttribute("aria-pressed", String(Number(btn.dataset.otype) === b.orderType));
     }
-    const sQty = $("b-qty");
-    if (sQty) { sQty.value = String(b.qty); setRangeFill(sQty, `${b.qty} SH`); }
 
     setReadout("r1-bid", `$${(b.bestBid / 100).toFixed(2)}`, "ok");
     setReadout("r1-ask", `$${(b.bestAsk / 100).toFixed(2)}`, "fault");
+    setReadout("r1-spread", `$${(b.spread / 100).toFixed(2)} (${b.spread}¢)`, ok ? "info" : "fault");
     setReadout("r1-vwap", `$${(b.vwap / 100).toFixed(3)}`, "info");
-    setReadout("r1-conserv", ok ? `${b.subQty}=${b.restQty}+${b.fillQty}+${b.cancQty}` : "MISMATCH", ok ? "ok" : "fault");
   } else if (mode === 2) {
     const q = readQuant();
     const isPut = q.kind === 1;
     const fair = isPut ? q.put : q.call;
     const parityOk = q.parityErr < 1e-3;
-    if (eyebrow) eyebrow.textContent = `03 / BLACK-SCHOLES-MERTON · ${QUANT_REGIMES[q.regime]} REGIME`;
+    if (eyebrow) eyebrow.textContent = `03 / BSM & RISK · ${QUANT_REGIMES[q.regime]}`;
     if (metric) metric.textContent = `${isPut ? "PUT" : "CALL"} $${fair.toFixed(2)}`;
     if (stamp) {
-      if (parityOk) { stamp.textContent = "PARITY LOCKED"; stamp.dataset.tone = "ok"; }
-      else { stamp.textContent = "PARITY DRIFT"; stamp.dataset.tone = "warn"; }
+      stamp.textContent = `Δ ${q.delta >= 0 ? "+" : ""}${q.delta.toFixed(2)}`;
+      stamp.dataset.tone = parityOk ? "info" : "warn";
     }
-    if (srcLabel) srcLabel.textContent = "BSM Payoff, IV Smile & Tail Risk · Drag Horizontally Inside Payoff Chart to Scrub Spot Price S";
+    if (srcLabel) srcLabel.textContent = "BSM Payoff & IV Smile · Drag Payoff Chart for Spot S · Drag Smile for Strike K";
     if (detail) detail.textContent = `S $${q.spot.toFixed(1)} · K $${q.strike.toFixed(0)} · σ ${(q.vol * 100).toFixed(0)}% · T ${q.maturity.toFixed(2)}y`;
+
+    if ($("q-parity-tag")) $("q-parity-tag").textContent = parityOk ? "PARITY LOCKED" : "PARITY DRIFT";
+    if ($("q-sharpe-tag")) $("q-sharpe-tag").textContent = `SHARPE ${q.sharpe.toFixed(2)}`;
 
     for (const btn of all("[data-kind]")) {
       btn.setAttribute("aria-pressed", String(Number(btn.dataset.kind) === q.kind));
@@ -836,27 +797,37 @@ function syncUi() {
     for (const btn of all("[data-regime]")) {
       btn.setAttribute("aria-pressed", String(Number(btn.dataset.regime) === q.regime));
     }
-    const sStrike = $("q-strike");
-    if (sStrike) { sStrike.value = String(Math.round(q.strike)); setRangeFill(sStrike, `$${Math.round(q.strike)}`); }
+
+    const sSpot = $("q-spot");
+    if (sSpot) { sSpot.value = String(Math.round(q.spot)); setRangeFill(sSpot, `$${Math.round(q.spot)}`); }
     const sVol = $("q-vol");
     if (sVol) { sVol.value = q.vol.toFixed(2); setRangeFill(sVol, `${Math.round(q.vol * 100)}%`); }
-    const sMat = $("q-mat");
-    if (sMat) { sMat.value = q.maturity.toFixed(2); setRangeFill(sMat, `${q.maturity.toFixed(2)}y`); }
 
-    setReadout("r2-delta", `${q.delta >= 0 ? "+" : ""}${q.delta.toFixed(4)}`, "info");
-    setReadout("r2-gamma", q.gamma.toFixed(5));
-    setReadout("r2-var", `-${(q.var95 * 100).toFixed(2)}%`, "warn");
-    setReadout("r2-sharpe", q.sharpe.toFixed(2), q.sharpe >= 1 ? "ok" : "warn");
+    const kVal = Math.round(q.strike);
+    if ($("q-strike-val")) $("q-strike-val").textContent = `$${kVal}`;
+    if ($("q-strike-dec")) $("q-strike-dec").disabled = kVal <= 60;
+    if ($("q-strike-inc")) $("q-strike-inc").disabled = kVal >= 140;
+
+    if ($("q-mat-val")) $("q-mat-val").textContent = `${q.maturity.toFixed(2)}y`;
+    if ($("q-mat-dec")) $("q-mat-dec").disabled = q.maturity <= 0.105;
+    if ($("q-mat-inc")) $("q-mat-inc").disabled = q.maturity >= 2.995;
+
+    setReadout("r2-delta", `${q.delta >= 0 ? "+" : ""}${q.delta.toFixed(3)}`, "gk-v info");
+    setReadout("r2-gamma", q.gamma.toFixed(4), "gk-v");
+    setReadout("r2-vega", q.vega.toFixed(3), "gk-v ok");
+    setReadout("r2-theta", q.theta.toFixed(3), "gk-v fault");
+    setReadout("r2-var", `-${(q.var95 * 100).toFixed(2)}%`, "gk-v warn");
+    setReadout("r2-cvar", `-${(q.cvar95 * 100).toFixed(2)}%`, "gk-v fault");
   } else {
     const fx = readFix();
     if (selectedTagIdx >= fx.tokens.length) selectedTagIdx = Math.min(2, Math.max(0, fx.tokens.length - 1));
     const selTok = fx.tokens[selectedTagIdx] || fx.tokens[0];
-    if (eyebrow) eyebrow.textContent = `04 / FIX 4.4 WIRE FRAMING · ${FIX_NAMES[fx.msgKind]} · FRAMING ONLY`;
-    if (metric) metric.textContent = fx.badCs ? "FIX 4.4 FAULT" : fx.gapActive ? "FIX 4.4 GAP" : "FIX 4.4 OK";
+    if (eyebrow) eyebrow.textContent = `04 / FIX 4.4 · ${FIX_NAMES[fx.msgKind]}`;
+    if (metric) metric.textContent = `FIX 4.4 #${fx.seqRcv}`;
     if (stamp) {
       if (fx.badCs || !fx.valid) { stamp.textContent = "CSUM FAULT"; stamp.dataset.tone = "fault"; }
-      else if (fx.gapActive) { stamp.textContent = `SEQ GAP ${fx.gapBegin}..${fx.gapEnd}`; stamp.dataset.tone = "warn"; }
-      else { stamp.textContent = "CHECKSUM VALID"; stamp.dataset.tone = "ok"; }
+      else if (fx.gapActive) { stamp.textContent = `GAP ${fx.gapBegin}..${fx.gapEnd}`; stamp.dataset.tone = "warn"; }
+      else { stamp.textContent = "CSUM OK"; stamp.dataset.tone = "ok"; }
     }
     if (srcLabel) srcLabel.textContent = "Interactive FIX 4.4 Tag-Value Wire Grid · Click Any Tag Block to Inspect Spec & Wire Bytes";
     if (detail) {
@@ -871,6 +842,13 @@ function syncUi() {
     $("f-gap")?.setAttribute("aria-pressed", String(fx.gapActive));
     $("f-badcs")?.setAttribute("aria-pressed", String(fx.badCs));
 
+    const pre = $("f-wire-preview");
+    if (pre) {
+      pre.textContent = fx.gapActive && fx.resendStr
+        ? `${fx.pipeStr}\n[35=2] ${fx.resendStr}`
+        : fx.pipeStr;
+    }
+
     setReadout("r3-body", `${fx.bodyLen} B (${fx.rawLen} B wire)`);
     setReadout("r3-csum", `10=${String(fx.csWire).padStart(3, "0")} (${fx.badCs ? `calc ${String(fx.csCalc).padStart(3, "0")}` : "OK"})`, fx.badCs ? "fault" : "ok");
     setReadout("r3-redact", `${fx.redactCount} PII fields`, fx.redactCount > 0 ? "warn" : "ok");
@@ -880,38 +858,19 @@ function syncUi() {
 
 // ---- Stage State Builders (matching quant_scopes.js signatures) ----
 function buildLedgerState() {
-  return {
-    ...readLedger(),
-    pointer,
-    selectedSeq,
-  };
+  return { ...readLedger(), pointer, selectedSeq };
 }
-
 function buildOrderbookState() {
   const b = readLob();
-  return {
-    ...b,
-    selectedPrice: b.price,
-    pointer,
-  };
+  return { ...b, selectedPrice: b.price, pointer };
 }
-
 function buildQuantState() {
-  return {
-    ...readQuant(),
-    pointer,
-  };
+  return { ...readQuant(), pointer };
 }
-
 function buildFixState() {
   const fx = readFix();
   if (selectedTagIdx >= fx.tokens.length) selectedTagIdx = Math.min(2, Math.max(0, fx.tokens.length - 1));
-  return {
-    ...fx,
-    latencyHistory: fixLatencyHistory,
-    selectedTagIdx,
-    pointer,
-  };
+  return { ...fx, latencyHistory: fixLatencyHistory, selectedTagIdx, pointer };
 }
 
 // ---- Canvas 60 FPS Renderer ----
@@ -932,10 +891,9 @@ function sizeCanvas(canvas) {
   return { ctx, w, h };
 }
 
-function render(dt = 0.016) {
+function render() {
   if (!wasm || typeof document === "undefined") return;
-  const scopeCanvas = $("scope");
-  const scoped = sizeCanvas(scopeCanvas);
+  const scoped = sizeCanvas($("scope"));
   if (!scoped) return;
 
   const mode = wasm.get_mode();
@@ -958,9 +916,9 @@ function tick(ts) {
     const running = !reducedMotion && u[G.RUN] !== 0;
     if (running) {
       wasm.step_studio(dt);
-      if ((++clockFrame % 4) === 0) syncUi();
+      updateLiveTicker();
     }
-    render(dt);
+    render();
   }
 }
 
@@ -974,11 +932,6 @@ function setEdges(shape) {
 function setReducedMotion(on) {
   reducedMotion = Boolean(on);
   if (typeof document !== "undefined") document.documentElement.dataset.reducedMotion = String(reducedMotion);
-  const dial = $("primary-dial");
-  if (dial && reducedMotion) {
-    dial.setAttribute("quiet", "");
-    $("quiet")?.setAttribute("aria-pressed", "true");
-  }
   if (reducedMotion && wasm) wasm.set_run(0);
   syncUi();
   return reducedMotion;
@@ -999,7 +952,7 @@ function setParam(id, value) {
   const ok = wasm.set_param(pid, Number(value)) !== 0;
   if (pid >= 30 && pid <= 39) recordFixLatency(t0);
   syncUi();
-  render(0.016);
+  render();
   return ok;
 }
 
@@ -1010,13 +963,12 @@ function setMode(m) {
     ? clamp(Number(m), 0, 3)
     : Math.max(0, MODES.indexOf(String(m || "").toLowerCase()));
   currentMode = idx;
-  draggingSpot = false;
+  draggingMode = "";
   if (!wasm) return idx;
   const out = wasm.set_mode(idx);
   currentMode = out;
-  configureDialForMode(out);
   syncUi();
-  render(0.016);
+  render();
   return out;
 }
 
@@ -1029,7 +981,7 @@ function step(dt) {
   const h = wasm.step_studio(stepDt);
   if (wasPaused) wasm.set_run(0);
   syncUi();
-  render(0.016);
+  render();
   return h;
 }
 
@@ -1037,15 +989,15 @@ function runAction(domain, act, arg = 0) {
   if (!wasm) return null;
   const t0 = performance.now();
   if (domain === "ledger_double" || domain === "ledger") wasm.ledger_action(Number(act), Number(arg || 0));
-  else if (domain === "orderbook_lob" || domain === "lob") wasm.lob_action(Number(act), Number(arg || 0));
-  else if (domain === "quant_risk" || domain === "quant") wasm.quant_action(Number(act), Number(arg || 0));
+  else if (domain === "orderbook_lob" || domain === "lob" || domain === "book") wasm.lob_action(Number(act), Number(arg || 0));
+  else if (domain === "quant_risk" || domain === "quant" || domain === "bsm") wasm.quant_action(Number(act), Number(arg || 0));
   else if (domain === "fix_wire" || domain === "fix") {
     wasm.fix_action(Number(act), Number(arg || 0));
     recordFixLatency(t0);
     if (Number(act) === 1 || Number(act) === 4) selectedTagIdx = 2;
   }
   syncUi();
-  render(0.016);
+  render();
   return snapshot();
 }
 
@@ -1058,10 +1010,9 @@ function resetStudio() {
   nextLedgerLeg = 0;
   selectedSeq = -1;
   selectedTagIdx = 2;
-  draggingSpot = false;
-  configureDialForMode(keepMode);
+  draggingMode = "";
   syncUi();
-  render(0.016);
+  render();
 }
 
 function dispatch(action, payload) {
@@ -1073,7 +1024,7 @@ function dispatch(action, payload) {
   else if (action === "step") step(Number(payload) || 0.05);
   else if (action === "reset") resetStudio();
   syncUi();
-  render(0.016);
+  render();
   return snapshot();
 }
 
@@ -1110,7 +1061,6 @@ function callMcp(reqInput) {
         : Math.max(0, MODES.indexOf(String(a.mode || "").toLowerCase()));
       wasm.mcp_exec(7, idx, 0);
       currentMode = wasm.get_mode();
-      configureDialForMode(currentMode);
       result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] };
     } else if (name === "set_param") {
       const pid = resolveParamId(a.pid !== undefined ? a.pid : a.id);
@@ -1122,10 +1072,10 @@ function callMcp(reqInput) {
     } else if (name === "ledger_action") {
       wasm.mcp_exec(12, Number(a.act || 1), Number(a.arg || 0));
       result = { content: [{ type: "text", text: JSON.stringify(readLedger().snap) }] };
-    } else if (name === "lob_action") {
+    } else if (name === "lob_action" || name === "book_action") {
       wasm.mcp_exec(13, Number(a.act || 1), Number(a.arg || 0));
       result = { content: [{ type: "text", text: JSON.stringify(readLob().snap) }] };
-    } else if (name === "quant_action") {
+    } else if (name === "quant_action" || name === "bsm_action") {
       wasm.mcp_exec(14, Number(a.act || 1), Number(a.arg || 0));
       result = { content: [{ type: "text", text: JSON.stringify(readQuant().snap) }] };
     } else if (name === "fix_action") {
@@ -1150,7 +1100,7 @@ function callMcp(reqInput) {
     return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown method: ${method}` } };
   }
   syncUi();
-  render(0.016);
+  render();
   return { jsonrpc: "2.0", id, result };
 }
 
@@ -1189,6 +1139,20 @@ function scrubSpotFromX(x) {
   }
 }
 
+function scrubStrikeFromX(x) {
+  if (!wasm || !lastHit || !lastHit.smileRect) return;
+  const sr = lastHit.smileRect;
+  const q = readQuant();
+  const minK = q.smile.length ? q.smile[0].strike : 60;
+  const maxK = q.smile.length ? q.smile[q.smile.length - 1].strike : 140;
+  const frac = clamp((x - sr.x) / Math.max(1, sr.w), 0, 1);
+  const nextK = clamp(Math.round(minK + frac * (maxK - minK)), 60, 140);
+  if (Math.abs(nextK - q.strike) >= 0.5) {
+    wasm.set_param(23, nextK);
+    syncUi();
+  }
+}
+
 function updateScopeCursor(x, y) {
   const sc = $("scope");
   if (!sc || !lastHit) return;
@@ -1201,14 +1165,14 @@ function updateScopeCursor(x, y) {
   } else if (currentMode === 1) {
     if (Array.isArray(lastHit.ladderHits) && lastHit.ladderHits.some((l) => inRect(x, y, l))) ptrHover = true;
   } else if (currentMode === 2) {
-    if (inRect(x, y, lastHit.payoffRect)) ewHover = true;
+    if (inRect(x, y, lastHit.payoffRect) || inRect(x, y, lastHit.smileRect)) ewHover = true;
   } else if (currentMode === 3) {
     if (Array.isArray(lastHit.tagHits) && lastHit.tagHits.some((t) => inRect(x, y, t))) ptrHover = true;
   }
 
-  sc.classList.toggle("is-grabbing", draggingSpot);
-  sc.classList.toggle("is-ew", !draggingSpot && ewHover);
-  sc.classList.toggle("is-pointer", !draggingSpot && !ewHover && ptrHover);
+  sc.classList.toggle("is-grabbing", Boolean(draggingMode));
+  sc.classList.toggle("is-ew", !draggingMode && ewHover);
+  sc.classList.toggle("is-pointer", !draggingMode && !ewHover && ptrHover);
 }
 
 function bindScopeGestures() {
@@ -1221,16 +1185,17 @@ function bindScopeGestures() {
     pointer.y = e.clientY - rect.top;
     pointer.inside = true;
     wakeClean();
-    if (draggingSpot && currentMode === 2) {
-      scrubSpotFromX(pointer.x);
+    if (currentMode === 2) {
+      if (draggingMode === "spot") scrubSpotFromX(pointer.x);
+      else if (draggingMode === "strike") scrubStrikeFromX(pointer.x);
     }
     updateScopeCursor(pointer.x, pointer.y);
-    render(0.016);
+    render();
   });
 
   const stopDrag = () => {
-    if (draggingSpot) {
-      draggingSpot = false;
+    if (draggingMode) {
+      draggingMode = "";
       updateScopeCursor(pointer.x, pointer.y);
     }
   };
@@ -1239,12 +1204,12 @@ function bindScopeGestures() {
   sc.addEventListener("pointercancel", stopDrag);
 
   sc.addEventListener("pointerleave", () => {
-    if (!draggingSpot) {
+    if (!draggingMode) {
       pointer.inside = false;
       pointer.x = -999;
       pointer.y = -999;
       updateScopeCursor(-999, -999);
-      render(0.016);
+      render();
     }
   });
 
@@ -1284,7 +1249,7 @@ function bindScopeGestures() {
             nextLedgerLeg = 0;
           }
           syncUi();
-          render(0.016);
+          render();
           return;
         }
       }
@@ -1293,7 +1258,7 @@ function bindScopeGestures() {
         if (hitEntry) {
           selectedSeq = selectedSeq === hitEntry.seq ? -1 : hitEntry.seq;
           syncUi();
-          render(0.016);
+          render();
         }
       }
     } else if (currentMode === 1 && Array.isArray(lastHit.ladderHits)) {
@@ -1302,20 +1267,28 @@ function bindScopeGestures() {
         wasm.set_param(10, hitRow.side === "bid" ? 0 : 1);
         wasm.set_param(12, Math.round(hitRow.price));
         syncUi();
-        render(0.016);
+        render();
       }
-    } else if (currentMode === 2 && inRect(x, y, lastHit.payoffRect)) {
-      draggingSpot = true;
-      sc.setPointerCapture?.(e.pointerId);
-      scrubSpotFromX(x);
-      updateScopeCursor(x, y);
-      render(0.016);
+    } else if (currentMode === 2) {
+      if (inRect(x, y, lastHit.payoffRect)) {
+        draggingMode = "spot";
+        sc.setPointerCapture?.(e.pointerId);
+        scrubSpotFromX(x);
+        updateScopeCursor(x, y);
+        render();
+      } else if (inRect(x, y, lastHit.smileRect)) {
+        draggingMode = "strike";
+        sc.setPointerCapture?.(e.pointerId);
+        scrubStrikeFromX(x);
+        updateScopeCursor(x, y);
+        render();
+      }
     } else if (currentMode === 3 && Array.isArray(lastHit.tagHits)) {
       const hitTag = lastHit.tagHits.find((t) => inRect(x, y, t));
       if (hitTag) {
         selectedTagIdx = hitTag.idx;
         syncUi();
-        render(0.016);
+        render();
       }
     }
   });
@@ -1399,6 +1372,18 @@ async function copyQuantSnapshotJson() {
   return "Clipboard unavailable — downloaded quant snapshot JSON.";
 }
 
+async function copyFixWire() {
+  if (!wasm) return;
+  const fx = readFix();
+  const payload = fx.gapActive && fx.resendStr ? `${fx.pipeStr}\n${fx.resendStr}` : fx.pipeStr;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(payload);
+    notice("Copied FIX 4.4 wire frame to clipboard.");
+  } else {
+    notice("FIX 4.4 frame ready in preview.");
+  }
+}
+
 // ---- Bind All Controls & Keyboard Shortcuts ----
 function bindControls() {
   for (const b of all("[data-mode]")) {
@@ -1406,8 +1391,9 @@ function bindControls() {
   }
 
   $("about")?.addEventListener("click", () => $("help")?.showModal());
-  $("toggle")?.addEventListener("click", () => setInspector($("inspector").hidden));
+  $("toggle")?.addEventListener("click", () => setTicket($("ticket").hidden));
   $("clean")?.addEventListener("click", () => setClean(!document.body.classList.contains("clean")));
+  $("focus-exit")?.addEventListener("click", () => setClean(false));
   $("reset")?.addEventListener("click", resetStudio);
   $("preset")?.addEventListener("change", (e) => applyPresetSelect(currentMode, e.target.value));
 
@@ -1436,74 +1422,107 @@ function bindControls() {
     }
   });
 
-  // Primary <bm-light-dial> + fine buttons + Quiet toggle
-  const dial = $("primary-dial");
-  dial?.addEventListener("input", () => {
-    if (syncingDial) return;
-    applyDialValue(dial.value);
-  });
-  const stepDial = (dir) => {
-    const cfg = DIAL_MODES[currentMode];
-    if (controlsReady && dial && typeof dial.increment === "function") {
-      dial.increment(dir);
-    } else if (dial) {
-      const next = clamp(getDialValueForMode(currentMode) + dir * cfg.step, cfg.min, cfg.max);
-      applyDialValue(next);
-    }
+  // Panel 0: Double-Entry Ledger
+  const stepLedgerAmount = (deltaDollars) => {
+    if (!wasm) return;
+    const cur = Math.round(gU32()[G.L_AMOUNT] / 100);
+    setParam(2, clamp(cur + deltaDollars, 25, 2500) * 100);
   };
-  $("dial-down")?.addEventListener("click", () => stepDial(-1));
-  $("dial-up")?.addEventListener("click", () => stepDial(1));
-  $("dial-reset")?.addEventListener("click", () => {
-    const cfg = DIAL_MODES[currentMode];
-    if (controlsReady && dial && typeof dial.reset === "function") dial.reset();
-    else applyDialValue(cfg.origin);
-  });
-  $("quiet")?.addEventListener("click", () => {
-    if (!dial) return;
-    const flat = !dial.hasAttribute("quiet");
-    dial.toggleAttribute("quiet", flat);
-    $("quiet")?.setAttribute("aria-pressed", String(flat));
-  });
-
-  // Mode 0: Ledger
+  $("l-amt-dec")?.addEventListener("click", () => stepLedgerAmount(-25));
+  $("l-amt-inc")?.addEventListener("click", () => stepLedgerAmount(25));
   $("l-post")?.addEventListener("click", () => runAction("ledger_double", 1, 0));
-  $("l-fx")?.addEventListener("click", () => runAction("ledger_double", 2, 0));
-  $("l-unbal")?.addEventListener("click", () => runAction("ledger_double", 4, 0));
+  $("l-batch")?.addEventListener("click", () => {
+    if (!wasm) return;
+    wasm.ledger_action(1, 0);
+    wasm.ledger_action(2, 0);
+    syncUi();
+    render();
+    notice("Posted 2-leg batch (USD transfer + FX USD→EUR sweep).");
+  });
   $("l-tamper")?.addEventListener("click", () => runAction("ledger_double", 3, 0));
+  $("l-unbal")?.addEventListener("click", () => runAction("ledger_double", 4, 0));
+  $("l-reset")?.addEventListener("click", () => runAction("ledger_double", 5, 0));
   $("l-dr")?.addEventListener("input", (e) => setParam(0, Number(e.target.value)));
   $("l-cr")?.addEventListener("input", (e) => setParam(1, Number(e.target.value)));
   $("l-fxrate")?.addEventListener("input", (e) => setParam(3, Number(e.target.value)));
 
-  // Mode 1: Orderbook
-  for (const b of all("[data-side]")) {
-    b.addEventListener("click", () => setParam(10, Number(b.dataset.side)));
-  }
+  // Panel 1: L2 Orderbook
+  const stepBookPrice = (deltaCents) => {
+    if (!wasm) return;
+    setParam(12, clamp(gU32()[G.B_PRICE] + deltaCents, 9500, 10500));
+  };
+  const stepBookQty = (deltaQty) => {
+    if (!wasm) return;
+    setParam(13, clamp(gU32()[G.B_QTY] + deltaQty, 10, 300));
+  };
+  $("b-px-dec")?.addEventListener("click", () => stepBookPrice(-5));
+  $("b-px-inc")?.addEventListener("click", () => stepBookPrice(5));
+  $("b-qty-dec")?.addEventListener("click", () => stepBookQty(-10));
+  $("b-qty-inc")?.addEventListener("click", () => stepBookQty(10));
   for (const b of all("[data-otype]")) {
     b.addEventListener("click", () => setParam(11, Number(b.dataset.otype)));
   }
-  $("b-sub")?.addEventListener("click", () => runAction("orderbook_lob", 1, 0));
-  $("b-mbuy")?.addEventListener("click", () => runAction("orderbook_lob", 2, 0));
-  $("b-msell")?.addEventListener("click", () => runAction("orderbook_lob", 3, 0));
-  $("b-qty")?.addEventListener("input", (e) => setParam(13, Number(e.target.value)));
+  $("b-buy")?.addEventListener("click", () => {
+    if (!wasm) return;
+    wasm.set_param(10, 0);
+    if (gU32()[G.B_TYPE] === 1) wasm.set_param(11, 0);
+    runAction("orderbook_lob", 1, 0);
+  });
+  $("b-sell")?.addEventListener("click", () => {
+    if (!wasm) return;
+    wasm.set_param(10, 1);
+    if (gU32()[G.B_TYPE] === 1) wasm.set_param(11, 0);
+    runAction("orderbook_lob", 1, 0);
+  });
+  $("b-sweep")?.addEventListener("click", () => {
+    if (!wasm) return;
+    const isAsk = (gU32()[G.B_SIDE] & 1) === 1;
+    runAction("orderbook_lob", isAsk ? 3 : 2, 0);
+  });
+  $("b-cancel")?.addEventListener("click", () => runAction("orderbook_lob", 4, 0));
 
-  // Mode 2: BSM & Risk
+  // Panel 2: BSM & Risk
   for (const b of all("[data-kind]")) {
     b.addEventListener("click", () => setParam(20, Number(b.dataset.kind)));
   }
   for (const b of all("[data-regime]")) {
     b.addEventListener("click", () => runAction("quant_risk", 2, Number(b.dataset.regime)));
   }
-  $("q-strike")?.addEventListener("input", (e) => setParam(23, Number(e.target.value)));
+  $("q-spot")?.addEventListener("input", (e) => setParam(22, Number(e.target.value)));
   $("q-vol")?.addEventListener("input", (e) => setParam(24, Number(e.target.value)));
-  $("q-mat")?.addEventListener("input", (e) => setParam(26, Number(e.target.value)));
+  $("q-strike-dec")?.addEventListener("click", () => {
+    if (!wasm) return;
+    setParam(23, clamp(Math.round(gF32()[G.Q_STRIKE]) - 1, 60, 140));
+  });
+  $("q-strike-inc")?.addEventListener("click", () => {
+    if (!wasm) return;
+    setParam(23, clamp(Math.round(gF32()[G.Q_STRIKE]) + 1, 60, 140));
+  });
+  $("q-mat-dec")?.addEventListener("click", () => {
+    if (!wasm) return;
+    const next = Math.round(clamp(gF32()[G.Q_MATURITY] - 0.05, 0.10, 3.00) * 100) / 100;
+    setParam(26, next);
+  });
+  $("q-mat-inc")?.addEventListener("click", () => {
+    if (!wasm) return;
+    const next = Math.round(clamp(gF32()[G.Q_MATURITY] + 0.05, 0.10, 3.00) * 100) / 100;
+    setParam(26, next);
+  });
 
-  // Mode 3: FIX 4.4
+  // Panel 3: FIX 4.4
   for (const b of all("[data-fixmsg]")) {
     b.addEventListener("click", () => runAction("fix_wire", 1, Number(b.dataset.fixmsg)));
   }
+  $("f-send")?.addEventListener("click", () => {
+    if (!wasm) return;
+    runAction("fix_wire", 1, gU32()[G.F_MSG_KIND] % 4);
+  });
   $("f-gap")?.addEventListener("click", () => runAction("fix_wire", 2, 0));
   $("f-badcs")?.addEventListener("click", () => runAction("fix_wire", 3, 0));
   $("f-reset")?.addEventListener("click", () => runAction("fix_wire", 4, 0));
+  $("f-copy")?.addEventListener("click", () => {
+    copyFixWire().catch((e) => notice(e.message));
+  });
 
   // Footer transport
   $("play")?.addEventListener("click", () => dispatch("toggle_run"));
@@ -1527,7 +1546,7 @@ function bindControls() {
   window.addEventListener("studio-motion", () => {
     setReducedMotion(ui.reduced);
   });
-  new ResizeObserver(() => render(0.016)).observe($("stage"));
+  new ResizeObserver(() => render()).observe($("stage"));
   bindScopeGestures();
 }
 
@@ -1548,16 +1567,18 @@ const mcpApi = {
   setReducedMotion,
   attachWasm,
   exports: null,
-  init_studio: (seed) => { if (!wasm) return 0; const r = wasm.init_studio(Number(seed || 6800)); syncUi(); render(0.016); return r; },
-  step_studio: (dt) => { if (!wasm) return 0; const r = wasm.step_studio(Number(dt || 0.016)); syncUi(); render(0.016); return r; },
-  ledger_action: (a, b) => { if (!wasm) return 0; const r = wasm.ledger_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
-  lob_action: (a, b) => { if (!wasm) return 0; const r = wasm.lob_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
-  quant_action: (a, b) => { if (!wasm) return 0; const r = wasm.quant_action(Number(a), Number(b || 0)); syncUi(); render(0.016); return r; },
-  fix_action: (a, b) => { if (!wasm) return 0; const t0 = performance.now(); const r = wasm.fix_action(Number(a), Number(b || 0)); recordFixLatency(t0); syncUi(); render(0.016); return r; },
+  init_studio: (seed) => { if (!wasm) return 0; const r = wasm.init_studio(Number(seed || 6800)); syncUi(); render(); return r; },
+  step_studio: (dt) => { if (!wasm) return 0; const r = wasm.step_studio(Number(dt || 0.016)); syncUi(); render(); return r; },
+  ledger_action: (a, b) => { if (!wasm) return 0; const r = wasm.ledger_action(Number(a), Number(b || 0)); syncUi(); render(); return r; },
+  lob_action: (a, b) => { if (!wasm) return 0; const r = wasm.lob_action(Number(a), Number(b || 0)); syncUi(); render(); return r; },
+  book_action: (a, b) => { if (!wasm) return 0; const r = wasm.lob_action(Number(a), Number(b || 0)); syncUi(); render(); return r; },
+  quant_action: (a, b) => { if (!wasm) return 0; const r = wasm.quant_action(Number(a), Number(b || 0)); syncUi(); render(); return r; },
+  bsm_action: (a, b) => { if (!wasm) return 0; const r = wasm.quant_action(Number(a), Number(b || 0)); syncUi(); render(); return r; },
+  fix_action: (a, b) => { if (!wasm) return 0; const t0 = performance.now(); const r = wasm.fix_action(Number(a), Number(b || 0)); recordFixLatency(t0); syncUi(); render(); return r; },
   set_mode: (m) => setMode(Number(m)),
-  set_run: (v) => { if (!wasm) return 0; const r = wasm.set_run(Number(v)); syncUi(); render(0.016); return r; },
-  set_param: (p, v) => { if (!wasm) return 0; const r = wasm.set_param(Number(p), Number(v)); syncUi(); render(0.016); return r; },
-  mcp_exec: (op, a, v) => { if (!wasm) return 0; const r = wasm.mcp_exec(Number(op), Number(a || 0), Number(v || 0)); syncUi(); render(0.016); return r; },
+  set_run: (v) => { if (!wasm) return 0; const r = wasm.set_run(Number(v)); syncUi(); render(); return r; },
+  set_param: (p, v) => { if (!wasm) return 0; const r = wasm.set_param(Number(p), Number(v)); syncUi(); render(); return r; },
+  mcp_exec: (op, a, v) => { if (!wasm) return 0; const r = wasm.mcp_exec(Number(op), Number(a || 0), Number(v || 0)); syncUi(); render(); return r; },
   get_mode: () => (wasm ? wasm.get_mode() : currentMode),
   get_hash: () => (wasm ? wasm.get_hash() : 0),
   get_base_ptr: () => basePtr,
@@ -1590,16 +1611,14 @@ async function boot() {
   if (qs.get("edges")) setEdges(qs.get("edges"));
   if (qs.get("reduced") === "1" || ui.reduced) reducedMotion = true;
 
-  const [wasmBuf, ctrl] = await Promise.all([
+  const [wasmBuf] = await Promise.all([
     fetch("web_quant_ledger.wasm").then((r) => {
       if (!r.ok) throw new Error(`Failed to load web_quant_ledger.wasm (HTTP ${r.status})`);
       return r.arrayBuffer();
     }),
-    loadControls().catch(() => null),
     ui.loadFonts(),
   ]);
 
-  controlsReady = Boolean(ctrl);
   attachWasm(wasmBuf);
 
   const initialMode = ui.initialMode(4);
@@ -1607,25 +1626,14 @@ async function boot() {
   currentMode = initialMode;
 
   bindControls();
-  configureDialForMode(currentMode);
 
-  const dial = $("primary-dial");
-  if (dial && (reducedMotion || qs.get("quiet") === "1")) {
-    dial.setAttribute("quiet", "");
-    $("quiet")?.setAttribute("aria-pressed", "true");
-  }
-
-  const narrowMq = window.matchMedia("(max-width: 820px)");
-  narrowMq.addEventListener("change", (ev) => {
-    if (ev.matches && !qs.has("panel")) setInspector(false);
-  });
-  setInspector(qs.has("panel") ? qs.get("panel") === "1" : window.innerWidth > 820);
+  setTicket(qs.has("panel") ? qs.get("panel") === "1" : true);
   if (qs.get("clean") === "1") setClean(true);
   if (reducedMotion || qs.get("still") === "1") wasm.set_run(0);
 
   ready = true;
   syncUi();
-  render(0.016);
+  render();
   rafId = requestAnimationFrame(tick);
 }
 
