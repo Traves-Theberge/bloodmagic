@@ -99,7 +99,7 @@
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
     { slug: "web_magic_page", title: "Magic Page", pkg: "bm_magic_motion", desc: "4-page kinetic console: ARM wavefront, Swarm, Meridian Island & HALFTONE FanDial." },
     { slug: "web_history_studio", title: "Survey History", pkg: "bm_map_time", desc: "Compare two flights, play a season of satellite views or trace the construction of a six-level station." },
-    { slug: "web_project_studio", title: "Project Workspace", pkg: "bm_map_workspace", desc: "Arrange layers, annotate a measured point and save a portable review of blueprints, surveys and device recordings." },
+    { slug: "web_project_studio", title: "Project Workspace", pkg: "bm_map_workspace", desc: "Arrange layers, annotate a measured point and save a review of plans, terrain profiles, point clouds and recordings." },
     { slug: "web_signals_studio", title: "Field Signals", pkg: "bm_map_signals", desc: "Follow a river gauge, slice weather radar or inspect timed LiDAR and device recordings." },
     { slug: "web_umbra_studio", title: "Umbra Studio", pkg: "bm_light_controls", desc: "Scrub the Cassini recording, inspect frequency peaks, open local audio or play the light field." },
     { slug: "web_schematic_studio", title: "Schematic Studio", pkg: "bm_schematic", desc: "Measure moving parts, cut a local OBJ or STL, print an assembly drawing and follow Cassini’s final orbits." },

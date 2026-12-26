@@ -2,6 +2,8 @@
 
 [Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/?mode=3) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
 
+For routes with height profiles, open [Mount St. Helens trails](../web_project_studio/?dataset=trails) in Project Workspace. The [workspace guide](./workspace.md) covers GPX, GeoJSON, terrain sampling and section export.
+
 ## Trace a street route
 
 [Open Seattle](../web_map_studio/?mode=7) to follow a walking sketch from the Space Needle through Olympic Sculpture Park to Pike Place Market. The three stops are connected through the mapped street and path network. Use **Trace** or drag the distance slider to move along the route.

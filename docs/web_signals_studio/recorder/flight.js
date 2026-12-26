@@ -13,7 +13,7 @@ export function clockOf(line,t) {
   return seconds.toFixed(6);
 }
 
-export async function timedSurvey(file,signal,progress=()=>{}) {
+export async function timedSurvey(file,signal,progress=()=>{},allowStatic=false) {
   const archive=!file;
   const response=await fetch(new URL("../../web_map_studio/map_atlas_studio.wasm",import.meta.url),{signal});
   if(!response.ok)throw Error("Survey reader unavailable.");
@@ -23,8 +23,15 @@ export async function timedSurvey(file,signal,progress=()=>{}) {
     if(!sample.ok)throw Error("Could not load the recording. Choose a local file.");
     file=await sample.blob();
   }
-  const cloud=await readCloud(instance.exports,file,signal,progress,{timed:true});
+  const cloud=await readCloud(instance.exports,file,signal,progress,{timed:allowStatic?"auto":true});
+  if(!cloud.pulses)return {cloud,static:true,reader:instance.exports};
   const {pulses,count:n,points,lo,hi}=cloud;
+  // Many terrestrial writers choose a timed point format but leave
+  // the GPS column constant. There is no timeline to scrub in that case.
+  if(allowStatic&&pulses.gps.subarray(0,n).every(t=>t===pulses.gps[0])){
+    cloud.pulses=null;
+    return {cloud,static:true,reader:instance.exports};
+  }
   const groups=new Map();
   for(let i=0;i<n;i++){
     const source=pulses.sources[i];

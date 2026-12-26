@@ -1,4 +1,4 @@
-import {check,manifestLimit,parse,serialize} from "./model.js";
+import {check,manifestLimit,parse,serialize,sources} from "./model.js";
 import {limitLocal,maxEmbedded,matchSource} from "./identity.js";
 import {bundle,unbundle} from "./bundle.js";
 
@@ -12,10 +12,11 @@ const readUtf8=async file=>{
 // Test every embedded source before changing the open session. External
 // references remain usable without a network, a handle or a retained path.
 export async function checkSources(project,input,signal){
-  const files=new Map();let total=0;
+  const files=new Map(),refs=project.datasets.flatMap(sources);
+  let total=0;
   for(const [id,blob] of input){
     signal?.throwIfAborted();
-    const data=project.datasets.find(d=>d.id===id);
+    const data=refs.find(d=>d.id===id);
     check(data&&!data.ref.builtin&&!files.has(id)&&blob instanceof Blob,"Unexpected project source.");
     total+=blob.size;
     check(blob.size<=maxEmbedded&&total<=limitLocal,
@@ -31,7 +32,7 @@ export async function openProject(file,kernel,signal){
   const entries=await unbundle(file,signal);
   const project=parse(await readUtf8(entries.get("manifest.json")),kernel);
   const contents=new Map();
-  for(const data of project.datasets){
+  for(const data of project.datasets.flatMap(sources)){
     if(data.ref.builtin)continue;
     const path=dataPath(data);
     if(entries.has(path)){
@@ -44,17 +45,21 @@ export async function openProject(file,kernel,signal){
 }
 
 // Quote text as text, including common spreadsheet formula prefixes.
-function cell(v){
+export function cell(v){
   if(typeof v==="number")return String(v);
   const s=String(v);
   return '"'+(/^\s*[=+@-]/.test(s)?"'":"")+s.replaceAll('"','""')+'"';
 }
 export function annotationsCSV(project){
-  const rows=[["dataset_id","dataset","kind","note_id","title","detail","frame","x","y","z","level_index","strip","seconds"]];
+  const routes=project.datasets.some(d=>d.kind==="route");
+  const credits=project.datasets.some(d=>d.credit);
+  const rows=[["dataset_id","dataset","kind","note_id","title","detail","frame","x","y","z","level_index","strip","seconds",...(routes?["section_index","distance_m"]:[]),...(credits?["source_credit"]:[])]];
   for(const d of project.datasets)for(const n of d.notes){
     rows.push([d.id,d.name,d.kind,n.id,n.title,n.detail,
-      d.kind==="site"?"local metres":d.kind==="survey"?"LAS source units":n.clock?"elapsed seconds":"sensor XY metres, elapsed seconds",
-      ...(n.clock?["","",n.time]:n.at),n.level===-1?"":n.level,d.kind==="survey"?n.strip:"",d.kind==="site"?"":n.time]);
+      d.kind==="site"?"local metres":d.kind==="route"?"WGS 84 lon/lat · "+n.datum:
+        d.kind==="cloud"?"LAS XYZ · "+(d.units||"source units"):d.kind==="survey"?"LAS source units":n.clock?"elapsed seconds":"sensor XY metres, elapsed seconds",
+      ...(n.clock?["","",n.time]:n.at.map(v=>v??"")),n.level===-1?"":n.level,d.kind==="survey"?n.strip:"",["survey","log"].includes(d.kind)?n.time:"",
+      ...(routes?(d.kind==="route"?[n.route,n.distance]:["",""]):[]),...(credits?[d.credit||""]:[])]);
   }
   return rows.map(row=>row.map(cell).join(",")).join("\r\n")+"\r\n";
 }
@@ -74,11 +79,12 @@ export async function exportProject(project,kernel,selected,render,signal){
   async function* entries(){
     yield ["manifest.json",asText(text)];
     yield ["notes.csv",asText(annotationsCSV(snapshot))];
-    for(const d of snapshot.datasets){
+    for(const d of snapshot.datasets.flatMap(sources)){
       const attached=files.get(d.id);
       lines.push([d.id,d.name,d.ref.builtin|| (attached?dataPath(d):"external reference")].join("    "));
       if(attached)yield [dataPath(d),attached];
     }
+    for(const d of snapshot.datasets)if(d.credit)lines.push("",d.name+"    "+d.credit);
     if(render){
       lines.push("","Views of "+active.name);
       const views=[null,...active.bookmarks];

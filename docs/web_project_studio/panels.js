@@ -1,6 +1,6 @@
 import "../components/project/layer-tree.js";
 import {$,button,el,text,options,press} from "../components/project/dom.js";
-import {byId,className,copy,recall} from "../components/project/model.js";
+import {byId,className,copy,recall,missingSource} from "../components/project/model.js";
 import {neighbor} from "../components/project/tree.js";
 import {timeSpan,hasLayer} from "./sources.js";
 import {moment,sourceLabel} from "./painter.js";
@@ -17,7 +17,7 @@ function stats(parent,rows){
     parent.append(line);
   }
 }
-const sourceNames={campus:"Fictional",rim:"USGS",bench:"Sample"};
+const sourceNames={campus:"Fictional",rim:"USGS",bench:"Sample",bedretto:"ETH",trails:"USFS"};
 export const status=(message,warn=false)=>{
   text("status",message);$("status").title=message;$("status").classList.toggle("warn",warn);
 };
@@ -28,7 +28,7 @@ function datasets(app){
   const top=parent.scrollTop;
   parent.replaceChildren();
   for(const d of project.datasets){
-    const own=files.has(d.id),missing=!d.ref.builtin&&!own;
+    const missing=!!missingSource(d,files),own=files.has(d.id)&&!missing;
     const b=button(className[d.kind]+" · "+d.name,d.kind,d.name,()=>app.focus(d.id));
     b.className="dataItem";b.dataset.dataset=d.id;b.classList.toggle("missing",missing);
     b.setAttribute("aria-current",String(project.focus===d.id));
@@ -63,7 +63,7 @@ export function layers(app){
 
 function info(app){
   const {data:d,source:s}=app;
-  const panel=$("stats"),fields=["mode","strip","topic","position"];
+  const panel=$("stats"),fields=["mode","strip","topic","position","route","angle","thickness"];
   panel.replaceChildren();
   for(const id of fields)$(id+"Wrap").hidden=true;
   if(!s){
@@ -81,6 +81,24 @@ function info(app){
     if(s.grid)rows.push(["Laser returns",number(s.grid.cloud.ids.length)],["Project zero","2,242 m NAVD88"]);
     else rows.push(["Reference",s.doc.site?"Site control":"Local metres"]);
     stats(panel,rows);
+  }else if(d.kind==="route"){
+    const l=s.lines[d.pose.route];
+    stats(panel,[["Sections",number(s.lines.length)],["Vertices",number(s.vertices)],
+      ["Length",unit(l.length/1000,3)+" km"],["Height",l.seen?s.datum:"Unavailable"],
+      ["Range",l.seen?unit(l.min,0)+" – "+unit(l.max,0)+" m":"Plan only"]]);
+    config("route",s.lines.map((r,i)=>[i,r.name]),d.pose.route);
+  }else if(d.kind==="cloud"){
+    const {cloud}=s;
+    stats(panel,[["Source",number(cloud.total)],["Displayed",number(cloud.count)],
+      ["Grid",cloud.epsg?"EPSG "+cloud.epsg:"Local XYZ"],["XYZ units",d.units&&d.units!=="units"?d.units:"Undeclared"],["Z range",unit(s.lo[2])+" – "+unit(s.hi[2])]]);
+    const choices=[[0,"Elevation"]];
+    if(cloud.hasIntensity)choices.push([1,"Intensity"]);
+    if(cloud.colors)choices.push([2,d.ref.builtin==="bedretto"?"RGB · uniform":"RGB"]);
+    config("mode",choices,d.pose.mode);
+    const angles=new Set([...Array.from({length:13},(_,i)=>i*15),d.pose.angle]);
+    config("angle",[...angles].sort((a,b)=>a-b).map(n=>[n,n+"°"]),d.pose.angle);
+    const widths=new Set([.002,.005,.01,.02,.03,.05,.1,.25,1,d.pose.thickness]);
+    config("thickness",[...widths].sort((a,b)=>a-b).map(n=>[n,unit(n*100,2)+"%"]),d.pose.thickness);
   }else if(d.kind==="survey"){
     stats(panel,[["Returns",number(s.cloud.count)],["Point sources",s.lines.length],
       ["Grid",s.cloud.epsg?"EPSG "+s.cloud.epsg:"Source units"],["Coordinates",s.archive?"NAVD88 · m":"Source XYZ"]]);
@@ -106,7 +124,8 @@ export function selection(app){
     b.className="noteRow";b.dataset.note=n.id;
     b.setAttribute("aria-current",String(selected===n.id));
     b.prepend(el("i","num",two(n.id)));
-    b.append(el("small","",d.kind!=="site"?unit(n.time)+"s":n.level<0?"XYZ":"L"+two(n.level+1)));
+    b.append(el("small","",d.kind==="route"?unit(n.distance/1000,2)+" km":d.kind==="cloud"?"XYZ":
+      d.kind!=="site"?unit(n.time)+"s":n.level<0?"XYZ":"L"+two(n.level+1)));
     notes.append(b);
   }
   notes.scrollTop=top;
@@ -118,7 +137,7 @@ export function selection(app){
     sel.append(el("p","","Select a point in the scene to inspect its coordinates."));
     return;
   }
-  sel.append(el("b","",n.title||n.tag||(d.kind==="log"?n.clock?"Recording time":"Recorded point":d.kind==="survey"?"Laser return":"Site point")));
+  sel.append(el("b","",n.title||n.tag||(d.kind==="log"?n.clock?"Recording time":"Recorded point":d.kind==="route"?"Route point":d.kind!=="site"?"Laser return":"Site point")));
   if(n.detail)sel.append(el("p","",n.detail));
   const xyz=n.at;
   if(d.kind==="site"){
@@ -126,6 +145,12 @@ export function selection(app){
     stats(coords,[["Plane",l?l.name:"Project zero"],["X",unit(xyz[0])+" m"],["Y",unit(xyz[1])+" m"],["Z",unit(xyz[2])+" m"]]);
   }else if(d.kind==="survey"){
     stats(coords,[["Strip",n.strip],["X",unit(xyz[0])],["Y",unit(xyz[1])],["Z",unit(xyz[2])],["Time",unit(n.time,4)+" s"]]);
+  }else if(d.kind==="route"){
+    stats(coords,[["Section",app.source?.lines[n.route]?.name||String(n.route+1)],
+      ["Distance",unit(n.distance,1)+" m"],["Longitude",unit(xyz[0],6)+"°"],["Latitude",unit(xyz[1],6)+"°"],
+      ["Height",xyz[2]===null?"Unavailable":unit(xyz[2])+" m"],["Reference",n.datum]]);
+  }else if(d.kind==="cloud"){
+    stats(coords,[["X",unit(xyz[0],3)],["Y",unit(xyz[1],3)],["Z",unit(xyz[2],3)],["Cut",unit(n.angle,1)+"°"]]);
   }else{
     const rows=n.clock?[]:[["Sensor X",unit(xyz[0],3)+" m"],["Sensor Y",unit(xyz[1],3)+" m"]];
     rows.push(["Elapsed",unit(n.time,3)+" s"]);
@@ -163,7 +188,7 @@ function bookmarks(app){
   },{root:parent,rootMargin:"0px 80px"});
   parent.replaceChildren();
   text("viewCount",two(data.bookmarks.length));
-  if(!data.bookmarks.length)parent.append(el("p","empty","Save this camera, time and layer stack for review."));
+  if(!data.bookmarks.length)parent.append(el("p","empty","Save this view and layer stack for review."));
   for(const b of data.bookmarks){
     const box=el("div","view"),preview=el("canvas");
     preview.setAttribute("aria-hidden","true");
@@ -182,23 +207,26 @@ export function cursor(app){
   const d=app.data,s=app.source,site=d.kind==="site",p=d.pose;
   if(!s)return;
   const el=$("cursor");
-  const total=site?30:timeSpan(s,p);
+  const route=d.kind==="route",cloud=d.kind==="cloud";
+  const total=site?30:route?s.lines[p.route].length:cloud?1:timeSpan(s,p);
   el.disabled=!total;
   el.max=total||1;el.step=site?".05":"any";
-  el.value=site?p.gap:p.time;
+  el.value=site?p.gap:route?p.distance:cloud?p.cut:p.time;
   text("reading",site?unit(p.gap,1)+" m":moment(d,s).split("   /   ").at(-1));
   el.setAttribute("aria-valuetext",$("reading").textContent);
-  text("cursorName",site?"Floor spread":"Time");
-  $("play").hidden=site;$("play").disabled=!total;
-  $("resetValue").hidden=!site;
+  text("cursorName",site?"Floor spread":route?"Distance":cloud?"Section":"Time");
+  $("play").hidden=site||cloud;$("play").disabled=!total;
+  $("resetValue").hidden=!site&&!cloud;
   $("bar").hidden=false;
 }
 export function camera(app){
   const {pose:p}=app.data;
-  $("orientation").value=p.yaw===0&&p.tilt===Math.PI/2?"top":p.yaw===0&&p.tilt===.04?"front":
+  $("orientation").querySelector('[value="section"]').hidden=app.data.kind!=="cloud";
+  $("orientation").value=p.face?"section":p.yaw===0&&p.tilt===Math.PI/2?"top":p.yaw===0&&p.tilt===.04?"front":
     Math.abs(p.yaw-app.home.yaw)<.00001&&p.tilt===app.home.tilt?"iso":"custom";
-  const angle=((deg(p.yaw)%360)+360)%360;
-  $("axes").querySelector("svg").style.transform="rotate("+(-p.yaw)+"rad)";
+  const yaw=p.face?-p.angle*Math.PI/180:p.yaw;
+  const angle=((deg(yaw)%360)+360)%360;
+  $("axes").querySelector("svg").style.transform="rotate("+(-yaw)+"rad)";
   text("bearing",String(angle).padStart(3,"0")+"°");
   $("in").disabled=p.zoom>=80;
   $("out").disabled=p.zoom<=.08;
@@ -219,6 +247,9 @@ function link(app){
   let href,caption;
   if(d.kind==="site"){
     href="../web_blueprint_studio/";caption="Blueprint Studio";
+  }else if(d.kind==="route"||d.kind==="cloud"){
+    href="../web_map_studio/?mode="+(d.kind==="cloud"?5:8);
+    caption=d.kind==="cloud"?"Atlas LiDAR":"Atlas Region";
   }else{
     href="../web_signals_studio/recorder/";
     if(s?.archive)href+="?pass="+d.pose.strip+"&at="+d.pose.time;
@@ -240,7 +271,10 @@ export function panels(app,refresh=true){
   document.querySelector(".viewportControls").inert=!s;
   $("capture").disabled=$("addNote").disabled=!s;
   $("axes").hidden=!s||(d.kind==="log"&&!s.scans.length);
-  if(!s)text("missingText",d.name+" · "+number(d.ref.bytes)+" bytes. Your notes and bookmarks are intact. Choose the original ."+d.ref.ext+" file to restore the view.");
+  if(!s){
+    const target=missingSource(d,app.files)||d;
+    text("missingText",target.name+" · "+number(target.ref.bytes)+" bytes. Your notes and bookmarks are intact. Choose the original ."+target.ref.ext+" file to restore the view.");
+  }
   cursor(app);camera(app);
   if(!s)status("Relink the original source to display this dataset.",true);
   else if(d.kind==="log"&&s.rejected)status(number(s.rejected)+" invalid rows skipped · "+s.reason,true);
@@ -254,6 +288,6 @@ export function tool(app){
     const row=byId(app.data.layers,app.layer);
     hint.textContent=app.data.kind==="site"?
       "Pin on "+(row?.role==="floor"?row.name:"project zero")+" or snap to a device":
-      app.data.kind==="survey"?"Select a return":"Select a ray or time";
+      app.data.kind==="route"?"Select a route or profile":app.data.kind!=="log"?"Select a return":"Select a ray or time";
   }
 }

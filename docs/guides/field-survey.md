@@ -8,6 +8,8 @@ Use [Survey control](./survey-control.md) to transform a point at its coordinate
 
 To compare two elevation grids, open [Terrain analysis](../web_blueprint_studio/?site=campus&view=analysis&tool=change&angle=plan). Select **Open an elevation GeoTIFF** to register a second survey. See [Measure terrain](./blueprints.md#measure-terrain) for the grading tools, coverage, vertical sensitivity and analysis exports.
 
+For an untimed point cloud or a route with terrain, open [the Bedretto tunnel](../web_project_studio/?dataset=bedretto) or [Mount St. Helens trails](../web_project_studio/?dataset=trails). The [workspace guide](./workspace.md) covers cross-sections, linked profiles, local files and saved views.
+
 ## Trace a section
 
 1. In Terrain, drag the map to pan. Scroll or pinch to zoom. Fit shows the complete raster. Click a location to pin the inspector. The coordinate readout includes latitude, longitude and the local UTM zone.

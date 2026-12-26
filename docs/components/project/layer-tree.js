@@ -1,7 +1,7 @@
 import {button,el,icon} from "./dom.js";
 import {visibleRows,moveLayer,dropLayer} from "./tree.js";
 
-const roles={notes:"note",terrain:"survey",contours:"survey",cloud:"cloud",grid:"grid",floor:"floor",
+const roles={path:"route",network:"route",points:"cloud",slice:"cloud",profile:"log",progress:"select",limits:"select",notes:"note",terrain:"survey",contours:"survey",cloud:"cloud",grid:"grid",floor:"floor",
   sensor:"log",aerial:"floor",strip:"cloud",context:"cloud"};
 const css=`
   :host{display:block;overflow:auto;min-width:0;min-height:0;font:500 12px/1.4 var(--bm-ui,system-ui);color:var(--bm-ink,#ebeff1)}

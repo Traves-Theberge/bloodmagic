@@ -1,4 +1,4 @@
-import {check,detect} from "./model.js";
+import {check,detect,builtins} from "./model.js";
 
 // Public examples can use bookmarkable links. Local bytes and coordinates
 // travel through a one-use port to a specific, same-origin workspace tab.
@@ -6,10 +6,13 @@ import {check,detect} from "./model.js";
 const destination=new URL("../../web_project_studio/",import.meta.url);
 const ready="bloodmagic.workspace.ready.1";
 export function exampleURL(dataset,pose={}){
-  check(["campus","rim","bench"].includes(dataset),"Unknown public dataset.");
+  check(typeof dataset==="string"&&Object.hasOwn(builtins,dataset),"Unknown public dataset.");
   const url=new URL(destination);
   url.searchParams.set("dataset",dataset);
-  for(const key of ["strip","time","yaw","tilt","dx","dy","zoom","gap","mode"]){
+  const keys=["strip","time","yaw","tilt","dx","dy","zoom","gap","mode"];
+  if(dataset==="bedretto")keys.push("cut","angle","thickness");
+  if(dataset==="trails")keys.push("route","distance");
+  for(const key of keys){
     if(Number.isFinite(pose[key]))url.searchParams.set(key==="time"?"at":key,pose[key]);
   }
   return url;

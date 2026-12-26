@@ -44,5 +44,13 @@ export function workspaceKernel(wasm){
     const [u,v]=new Float64Array(wasm.memory.buffer,p+40,2);
     return [u,v,z];
   }
-  return {compose,project,anchor,close};
+  function metres(lonlat){
+    const n=lonlat.length/2;
+    if(!Number.isInteger(n)||n<2||n>200000)throw Error("Expected 2–200,000 geographic points.");
+    const mem=reserve(24*n);
+    new Float64Array(mem,p,n*2).set(lonlat);
+    if(!wasm.route_metres(p,n*2,p+16*n,n))throw Error("Use distinct WGS 84 points with legs up to 100 km and routes up to 5,000 km.");
+    return new Float64Array(wasm.memory.buffer,p+16*n,n).slice();
+  }
+  return {compose,project,anchor,metres,close};
 }

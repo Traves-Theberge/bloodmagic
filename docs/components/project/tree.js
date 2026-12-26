@@ -51,6 +51,21 @@ export function layers(kind,levels=[]){
     add(4,"strip","Active strip",2);
     add(5,"context","Other strips",2,82);
   }
+  if(kind==="route"){
+    add(2,"folder","Routes");
+    add(3,"progress","Distance trace",2);
+    add(4,"path","Selected route",2);
+    add(5,"network","Other sections",2,80);
+    add(6,"terrain","Elevation surface",0,93);
+    add(7,"profile","Route profile");
+  }
+  if(kind==="cloud"){
+    add(2,"folder","Section");
+    add(3,"slice","Cut points",2);
+    add(4,"limits","Section edges",2,70);
+    add(5,"points","Point cloud",0,87);
+    add(7,"profile","Cross-section");
+  }
   if(kind==="log"){
     add(2,"folder","Recording");
     add(3,"sweep","Latest sweep",2);

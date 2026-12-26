@@ -1,6 +1,6 @@
 # Project Workspace
 
-[Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
+[Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Follow a trail](../web_project_studio/?dataset=trails) · [Inspect a tunnel](../web_project_studio/?dataset=bedretto) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
 
 ## Leave a note on a floor
 
@@ -17,10 +17,39 @@ The six-storey station and its utility network are fictional. Its terrain and re
 Use **New** to start a project, **Add** to include a dataset and **Open** to restore an existing workspace. Every dataset has its own view, layer stack, notes and bookmarks. Switching datasets preserves each coordinate frame and clock.
 
 - **Blueprint** accepts calibrated `.blueprint.json` projects up to 128 MiB. Pick **Export** and **Open in Workspace** in [Blueprint Studio](../web_blueprint_studio/) to transfer a vector copy. Sheet images stay in the drawing tab. The viewer uses local metres. Exploding the floors changes only their display positions.
-- **Survey** accepts timed LAS or LAZ, including gzip wrappers. Select a flight strip and move the timeline, then select a return. A note keeps the source XYZ, strip ID and elapsed seconds. The bundled USGS survey is dated 5 August 2018. Local GPS week seconds and adjusted GPS seconds keep their source convention. For an untimed cloud, use [Map Atlas LiDAR](../web_map_studio/?mode=5).
+- **Survey** accepts timed LAS or LAZ, including gzip wrappers. Select a flight strip and move the timeline, then select a return. A note keeps the source XYZ, strip ID and elapsed seconds. The bundled USGS survey is dated 5 August 2018. Local GPS week seconds and adjusted GPS seconds keep their source convention.
+- **Point cloud** opens LAS and LAZ without GPS channels or with one constant GPS time as static surveys. For a timed file, select **Inspect as a static point cloud**. Use **Manage dataset** to label local XYZ in metres or feet. Labels do not rescale coordinates. The plotted section assumes Cartesian XYZ with the same units on all axes.
+- **Route** accepts GPX and line GeoJSON. Pair it with an elevation GeoTIFF to compare the path with terrain.
 - **Recording** accepts Recorder NDJSON or JSONL, optionally gzip compressed. Use a stable copy of a finished recording. The [device recorder](../web_signals_studio/recorder/?view=bench) can open a selected take in a workspace. Review the location and camera options before transfer. Scan XY is in sensor metres. The third axis is elapsed seconds. A timestamp alone has no assumed sensor position. Loopback is a simulated device example.
 
-The [Field Signals guide](./signals.md) covers row formats, sampling and clocks. The survey reader samples large files and displays up to a million timed returns. A source can be at most 2 GiB. LAZ is limited to 96 MiB and 25 million input points. Gzip input is limited to 96 MiB and expands to at most 160 MiB for surveys. Recordings have a 32 MiB limit before and after decompression.
+The [Field Signals guide](./signals.md) covers row formats, sampling and clocks. The survey reader samples large files and displays up to a million points. The cloud inspector reports the input and displayed counts. Selection and section exports refer to the displayed sample. A source can be at most 2 GiB. LAZ is limited to 96 MiB and 25 million input points. Gzip input is limited to 96 MiB and expands to at most 160 MiB for surveys. Recordings have a 32 MiB limit before and after decompression.
+
+## Follow a trail
+
+Open [Mount St. Helens](../web_project_studio/?dataset=trails). The workspace loads nine Forest Service sections with 3,162 vertices and a USGS elevation grid. **Monitor Ridge** starts with the cursor 3 km along the line. Drag across the lower plot or use **Distance**. The orange trace follows the same station in the map. Select another line in the scene or choose **Route** in the inspector. Consecutive sections with the same trail name stay independent.
+
+Choose **Annotate**, then select the route or plot to pin the distance, longitude, latitude and height reference. Choose **Export** and **Selected route · CSV** to keep the sampled profile. A blank height indicates a missing measurement. Ground estimates derived from terrain can differ from a bridge, tunnel or actual tread. Check conditions and access with the land manager.
+
+For your own data, use **Add**, **Local file** and one of the following inputs.
+
+- **GeoJSON** accepts WGS 84 LineString and MultiLineString geometries in longitude, latitude order. The optional third coordinate is in metres. Points and polygons are ignored.
+- **GPX** accepts track segments and routes. Each track segment with at least two positions stays separate. Waypoints, times and extensions do not contribute to the profile.
+- **Elevation GeoTIFF** is optional. Choose it in the same dialog as the route. A grid replaces track heights in the displayed profile and leaves the source file intact. Use a single elevation band up to 16 megapixels with a supported reference such as EPSG 4326, 3857 or WGS 84 UTM. Declared metres, international feet and US survey feet convert to metres. An unspecified unit defaults to metres. The sampler honours the source height scale, offset and masked cells. No vertical datum transformation is applied.
+
+The map uses a locally scaled Mercator plane. Horizontal stationing integrates short steps on the WGS 84 ellipsoid along each coordinate segment. Height does not contribute to that distance. The profile preserves all route vertices and adds terrain samples up to a total of 200,000. With partial coverage the tilted trace breaks at missing heights. Switch to **Plan** to see the full line. A route without heights has a distance axis only.
+
+Use a regional extract up to 300 km across, 16 MiB, 256 sections, 150,000 vertices and 5,000 km total. Keep individual legs under 100 km and latitude within approximately ±85.05°. A track may cross the antimeridian. A single elevation grid must stay on one side.
+
+## Inspect a tunnel
+
+Open [Bedretto](../web_project_studio/?dataset=bedretto) for a terrestrial laser scan of a Swiss tunnel. The dataset contains all 327,263 returns in the 10 cm subsample. **Parallel passages** shows two cuts in one plane. The slashes in the plot mark omitted empty space. The axes on each side use the same scale.
+
+1. Choose **Junction** or **Crown detail**. Slide **Section** to translate the band. **Cut angle** rotates its horizontal axis counterclockwise from source X. **Band width** sets its thickness as a percentage of the observed perpendicular span.
+2. Choose **Face cut** under Orientation for a head-on view that tracks the band. The bookmark with the same name dims the surrounding cloud. Blue, cream and orange mark signed offsets across the band. Orbit to leave that view.
+3. Select a point in either view. Choosing a point in the 3D overview moves the section to that return. Choosing one in the plot preserves the cut. **Annotate here** stores its original XYZ, angle, width and band position.
+4. Choose **Export** and **Section points · CSV**. Each row includes the displayed index, sample stride, original XYZ, angle, station and signed offset from the centre plane. Station X′ starts at the projection of the cloud bounding-box centre. Z is the original source height. The local Swiss coordinates do not describe depth below ground or align with the Washington terrain.
+
+The sample adapts [Pooya Hamdi's 2026 Bedretto dataset](https://doi.org/10.3929/ethz-c-000801363) from E57 to LAZ under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The original RGB is uniform. Intensity and class are absent. See the [sample sources and conversion steps](../web_project_studio/data/README.md) for credits, geographic bounds and the rebuild command.
 
 ## Arrange layers
 
@@ -38,6 +67,10 @@ Undo and redo affect the current session. A continuous drag counts as one edit. 
 | Review package | A workspace ZIP plus numbered views of the active dataset at 1600, 2400 or 3840 pixels wide. |
 | Current view | A single 16:10 PNG with optional annotation labels. |
 | Annotations | CSV for every dataset. Read the frame column before using the coordinates. |
+| Selected route | CSV of all stations on the current line, including gaps. |
+| Section points | CSV of the displayed points inside the current band. |
+
+Use **Manage dataset** to record a local source credit for views and exports. A route and its elevation file have separate checkboxes and fingerprints. Keep either file, both files or just references. Relink the track and terrain in order if both are missing.
 
 Local sources start as references. Their identity is the byte length and ordered SHA-256 digests of 8 MiB blocks. **Relink original** checks all blocks, so renaming a file is fine. Recompressing it changes the bytes. Use **Manage dataset** and **Download source** to keep a transferred copy. **Release file** detaches it from this tab. Save again with that original unchecked to remove a retained copy from browser storage.
 
@@ -102,12 +135,31 @@ let ok = bm_map_workspace.resolve_layers(layers, mut plan)
 
 When `ok` is true, the child has depth 1 and effective opacity 0.4. The resolver accepts up to 512 rows and 16 levels and leaves the output untouched on failure. `ProjectView.project` projects local XYZ into screen coordinates and signed depth. `ProjectView.anchor` inverts a picked screen point on a specified horizontal plane. An edge-on plane has no unique inverse.
 
+## Read a route in a component
+
+Use the same `kernel` as the layer example. This code accepts the text of a local file. Set `gpx` for GPX XML in a browser. GeoJSON needs no DOM. The [typed route helpers](../components/project/routes.d.ts) keep each section's station and height arrays separate.
+
+```js
+import {readRoutes, atDistance} from "./components/project/routes.js";
+
+function midpoint(raw, kernel, gpx = false) {
+  const {lines} = readRoutes(raw, gpx, kernel);
+  return lines.map(line => ({
+    name: line.name,
+    metres: line.length,
+    position: atDistance(line, line.length / 2)
+  }));
+}
+```
+
+A position is a longitude, latitude and height triple. Unknown height is `null` in positions and `NaN` in typed arrays. To supply ground elevations from a registered raster, call `terrainProfiles(routes, cellMetres, sample)` with a function of longitude and latitude returning metres or `null`.
+
 ## Verify locally
 
 ```sh
 sh scripts/build_map_wasm.sh atlas_workspace
-node --test scripts/check_workspace.mjs
+node --test scripts/check_workspace.mjs scripts/check_routes.mjs
 python3 -m http.server 8000 --directory docs
 ```
 
-With Playwright Core available, run `node scripts/check_workspace_browser.cjs http://127.0.0.1:8000/` in another terminal. The browser test covers the layer controls, note anchors, relinking, stale saves, exports and transfers from both studios.
+With Playwright Core available, run `node scripts/check_workspace_browser.cjs http://127.0.0.1:8000/` in another terminal. The browser test covers the layer controls, note anchors, relinking, stale saves, exports and transfers from both studios. Run `node scripts/check_sections_browser.cjs http://127.0.0.1:8000/` to verify both public field samples, a local GPX, paired source relinking and software rendering.

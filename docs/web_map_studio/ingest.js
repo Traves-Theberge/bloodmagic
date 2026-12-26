@@ -221,7 +221,7 @@ export async function importSurvey({module,files,url,epsg,kind,unit,target,epoch
   if(url || /\.pmtiles$/i.test(file?.name)) {
     source=await archive(url||file,kind,target);
   } else if(files?.length===1 && /\.tiff?$/i.test(file.name)){
-    source=await readTiff(file);
+    source=await readTiff(file,{bandInfo:true});
   } else {
     source=await imageFile(wasm,files,epsg);
     source.source="World file · EPSG:"+epsg;

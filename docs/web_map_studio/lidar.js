@@ -40,7 +40,7 @@ function unpackLAZ(file,layout,signal) {
 // The shared Blood decoder validates the public header before allocating
 // points. For large local LAS files read a systematic sample of records in
 // chunks. Raw coordinates stay double precision until camera subtraction.
-export async function readCloud(wasm, file, signal, progress=()=>{}, {timed=false}={}) {
+export async function readCloud(wasm, file, signal, progress=()=>{}, {timed=false,large=false}={}) {
   let header = new Uint8Array(await file.slice(0,HEADER).arrayBuffer());
   if(header[0]===31 && header[1]===139) {
     if (file.size > 96*1024**2) throw new Error("Open large clouds as uncompressed LAS.");
@@ -81,9 +81,12 @@ export async function readCloud(wasm, file, signal, progress=()=>{}, {timed=fals
       [epsg,vertical]=new Float64Array(wasm.memory.buffer,wasm.survey_xy(),2);
     }
   }
+  // Workspace can use an untimed cloud as a static section. Recorder
+  // continues to require a GPS channel for every survey.
+  if(timed==="auto"){large=true;timed=format!==0&&format!==2}
   if(timed && (format===0 || format===2))throw new Error("This LAS format has no GPS times. Use LiDAR in Map Atlas.");
   if(timed && !wasm.survey_pulses)throw new Error("Refresh this page to load the timed survey reader.");
-  const cap=timed?Math.min(1_000_000,Math.floor(CAP*128/recordBytes)):CAP;
+  const cap=(timed||large)?Math.min(1_000_000,Math.floor(CAP*128/recordBytes)):CAP;
   const stride=Math.max(1,Math.ceil(total/cap)), count=Math.ceil(total/stride);
   const pulses=timed?{adjusted:!!(header[6]&1),gps:new Float64Array(count),
     angles:new Float32Array(count),sources:new Uint16Array(count),channels:new Uint8Array(count)}:null;
@@ -145,7 +148,7 @@ export async function readCloud(wasm, file, signal, progress=()=>{}, {timed=fals
   if(hi.some((v,k)=>!Number.isFinite(v-lo[k])))throw new Error("Invalid cloud bounds.");
   intensities.sort();
   return {points:points.subarray(0,used*4),count:used,total,format,stride,pulses,compressed,lo,hi,counts,epsg,vertical,colors,colorShift:highColor>255?8:0,
-    top:Math.max(1,intensities[Math.floor(.99*used)])};
+    hasIntensity:intensities[used-1]>0,top:Math.max(1,intensities[Math.floor(.99*used)])};
 }
 
 const $=id=>document.getElementById(id);

@@ -1,5 +1,6 @@
 // Small, single-stroke controls. Visible captions carry the primary actions.
 const paths={
+  route:"M5 18h9a3.5 3.5 0 0 0 0-7h-4a3 3 0 0 1 0-6h7M4 16a2 2 0 1 0 .1 0M19 3a2 2 0 1 0 .1 0",
   site:"M3 8 12 3l9 5v9l-9 5-9-5zM3 8l9 5 9-5M12 13v9M7 6l9 5v8",
   survey:"M2 19 9 6l4 8 3-5 6 10zM7 10l3 2 2-1",
   log:"M2 12h4l3-8 5 16 3-8h5",

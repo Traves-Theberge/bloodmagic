@@ -426,6 +426,7 @@ async function boot(){
   window.addEventListener("resize",redraw);
   switchView(view);
   ready=true;sync();paint();installAPI();
+  $("export").disabled=false;
   if(site==="campus"){
     await openFacility();
     if(workspace?.visible)await workspace.exampleView(query);

@@ -1,3 +1,4 @@
+import {routeSource,checkRoutes} from "./route-source.js";
 import {geometry} from "../web_blueprint_studio/geometry.js";
 import {station} from "../web_blueprint_studio/station.js";
 import {Drawing} from "../web_blueprint_studio/drawing.js";
@@ -58,9 +59,29 @@ async function readSite(file,signal){
   site.grid=grid;
   return site;
 }
-export async function readData(kind,file,signal,progress){
+function staticSurvey(cloud,reader){
+  const {lo,hi}=cloud,span=hi.map((v,i)=>v-lo[i]);
+  check(span.every(v=>v<=1e12)&&span[0]+span[1]>1e-6,"Check the horizontal extent of the point cloud.");
+  return {cloud,reader,lo,hi,span,center:lo.map((q,i)=>q+span[i]/2),static:true};
+}
+export async function readData(kind,file,signal,progress,{surface,kernel,auto=false}={}){
   if(kind==="site")return readSite(file,signal);
-  if(kind==="survey")return timedSurvey(file,signal,progress);
+  if(kind==="route"){
+    if(!file)[file,surface]=await Promise.all([
+      sampleFile("data/trails.geojson",signal),sampleFile("data/terrain.tif",signal)
+    ]);
+    const reader=surface?await wasm(atlas+"map_atlas_studio.wasm",signal):null;
+    return routeSource(file,surface,kernel,reader,signal,progress);
+  }
+  if(kind==="cloud"){
+    if(!file)file=await sampleFile("data/bedretto.laz",signal);
+    const reader=await wasm(atlas+"map_atlas_studio.wasm",signal);
+    return staticSurvey(await readCloud(reader,file,signal,progress,{large:true}),reader);
+  }
+  if(kind==="survey"){
+    const result=await timedSurvey(file,signal,progress,auto);
+    return result.static?staticSurvey(result.cloud,result.reader):result;
+  }
   const core=await signals();
   const input=file||new File([await (await asset("../web_signals_studio/data/bench.bin",signal)).blob()],"bench.ndjson.gz");
   return readRecording(input,core,signal);
@@ -70,7 +91,9 @@ export function hasLayer(source,role){
   switch(role){
     case "routes":return !!source.doc?.context?.some(r=>r.kind!=="boundary");
     case "boundary":return !!source.doc?.context?.some(r=>r.kind==="boundary");
-    case "cloud":case "aerial":case "terrain":case "contours":return !!source.grid;
+    case "cloud":case "aerial":case "contours":return !!source.grid;
+    case "terrain":return !!(source.grid||source.terrain);
+    case "network":return source.lines?.length>1;
     case "sweep":case "strip":return !!(source.cloud||source.scans?.length);
     case "context":return source.lines?.length>1;
     case "fix":return !!source.positions?.size;
@@ -82,9 +105,32 @@ export function hasLayer(source,role){
 }
 export const lineOf=(source,pose)=>source.cloud?source.lines.find(l=>l.id===pose.strip):null;
 export function timeSpan(source,pose){
-  return source.cloud?lineOf(source,pose)?.duration:(source.duration||0)/1000;
+  return source.static?0:source.cloud?lineOf(source,pose)?.duration:(source.duration||0)/1000;
 }
 export function checkData(data,source){
+  if(data.kind==="route")return checkRoutes(data,source);
+  if(data.kind==="cloud"){
+    for(const p of [data.pose,...data.bookmarks.map(b=>b.pose)]){
+      check(p.mode!==2||source.cloud.colors,"This cloud has no RGB values.");
+      check(p.mode!==1||source.cloud.hasIntensity,"This cloud has no intensity values.");
+    }
+    // An imported pin must be an observed return. Index just the anchors,
+    // then walk the bounded display buffer once, independent of note count.
+    const need=new Map();
+    for(const {at:[x,y,z]} of data.notes){
+      if(!need.has(x))need.set(x,new Set());
+      need.get(x).add(y+","+z);
+    }
+    const {points}=source.cloud;
+    for(let j=0;need.size&&j<points.length;j+=4){
+      const yz=need.get(points[j]);
+      if(!yz)continue;
+      yz.delete(points[j+1]+","+points[j+2]);
+      if(!yz.size)need.delete(points[j]);
+    }
+    check(!need.size,"A note is not linked to a displayed point in this cloud.");
+    return;
+  }
   if(data.kind==="site"){
     check(source.parts.length===data.layers.filter(r=>r.role==="floor").length,"Storey count changed. Check the project source.");
     return;
@@ -106,7 +152,10 @@ export function makeDataset(id,kind,name,ref,source){
     if(ref.builtin!=="campus"&&!hasLayer(source,r.role))r.visible=false;
     if(r.role==="floor")r.visible=source.doc.levels[r.level].visible;
   }
-  if(kind==="survey"){
+  if(kind==="route"){
+    data.pose.distance=source.lines[0].length*.55;
+    if(!source.terrain&&source.missing===source.vertices)Object.assign(data.pose,{tilt:Math.PI/2,yaw:0});
+  }else if(kind==="survey"){
     const line=source.lines.reduce((a,b)=>a.n>b.n?a:b);
     data.pose.strip=line.id;data.pose.time=line.duration*.47;
   }else if(kind==="log"){
@@ -152,6 +201,26 @@ export function demoSite(id,source){
 
 export function sample(kind,id,site){
   if(kind==="site")return demoSite(id,site);
+  if(kind==="route"){
+    const item=createDataset(id,kind,"Mount St. Helens",{builtin:"trails"});
+    Object.assign(item.pose,{route:4,distance:3000});
+    saveView(item,"Monitor Ridge",{});
+    saveView(item,"Loowit",{yaw:0,tilt:Math.PI/2,route:3,distance:12100});
+    saveView(item,"Toutle drainage",{yaw:.794,tilt:.595,route:5,distance:7700});
+    saveView(item,"North flank",{yaw:.38,tilt:.47,zoom:1.19,route:0,distance:8764});
+    return item;
+  }
+  if(kind==="cloud"){
+    const item=createDataset(id,kind,"Bedretto tunnel",{builtin:"bedretto"});
+    saveView(item,"Parallel passages",{});
+    saveView(item,"Junction",{cut:.57,angle:60});
+    saveView(item,"Crown detail",{cut:.32,thickness:.01,angle:105});
+    saveView(item,"Face cut",{cut:.57,angle:60,face:true},rows=>{
+      byId(rows,4).visible=false;byId(rows,5).opacity=12;
+    });
+    saveView(item,"Plan",{yaw:0,tilt:Math.PI/2,cut:.67,thickness:.01,angle:15});
+    return item;
+  }
   if(kind==="survey"){
     const item=createDataset(id,kind,"Crater rim",{builtin:"rim"});
     Object.assign(item.pose,{strip:10006,time:11,yaw:.82,tilt:.61,zoom:1.06});
@@ -167,7 +236,9 @@ export function sample(kind,id,site){
   saveView(item,"Time profile",{yaw:0,tilt:.02,zoom:1.23});
   return item;
 }
-export async function example(signal){
+export async function example(signal,focus){
+  if(focus==="trails"||focus==="bedretto")
+    return createProject("Field sections",[sample("route",1),sample("cloud",2)]);
   const doc=station(),kit=geometry(await wasm("../web_blueprint_studio/atlas_plans.wasm",signal));
   const site=new Drawing(kit,doc);
   const campus=sample("site",1,site);

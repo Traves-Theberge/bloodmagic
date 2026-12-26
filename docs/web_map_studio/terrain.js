@@ -29,20 +29,20 @@ function buffers(wasm, palette) {
           new Uint8ClampedArray(buffer, wasm.survey_output(), 4096*16*4)];
 }
 
-export function relief(wasm, values, options) {
+export function relief(wasm, values, options, frame=GRID) {
   const {azimuth, altitude, gain, style} = options;
-  const {width:w, height:h} = GRID;
+  const {width:w, height:h} = frame;
   const output = new ImageData(w,h);
   const [input,pixels] = buffers(wasm,palettes[style] || palettes.terrain);
   const mode = {hillshade:1, slope:2, normal:3}[style] || 0;
   for (let y = 0; y < h; y += 16) {
     const rows = Math.min(16,h-y);
-    const [east,south] = spacing(y + rows/2);
+    const [east,south] = spacing(y + rows/2,frame);
     const first = Math.max(0,y-1) * w, last = Math.min(h, y+rows+1) * w;
     input.set(values.subarray(first,last), y ? 0 : w);
     if (!y) input.set(values.subarray(0,w));
     if (y+rows === h) input.set(values.subarray(last-w,last), (rows+1)*w);
-    const count = wasm.survey_relief(w, rows, east, south, azimuth, altitude, gain, GRID.low,GRID.high,mode);
+    const count = wasm.survey_relief(w, rows, east, south, azimuth, altitude, gain, frame.low,frame.high,mode);
     if (count !== rows*w) throw new Error("Invalid terrain stripe");
     output.data.set(pixels.subarray(0,count*4),y*w*4);
   }

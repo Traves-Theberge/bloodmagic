@@ -193,8 +193,16 @@ function describe({tags,le},base=null) {
 // Optional, bounded GDAL ASCII metadata for the first elevation band.
 // Only scalar, unescaped Item values have meaning here. Do not load XML
 // resources or infer height units from the projected horizontal axes.
-function elevationBand(text){
+function elevationBand(tags){
+  const text=tags.get(42112)?.[0];
   const out={scale:1,offset:0};
+  // GeoTIFF 1.1 ModelPixelScaleZ maps sample values to model heights.
+  // A nonzero raster K in a tie point shifts the model-space origin.
+  const pixel=tags.get(33550),tie=tags.get(33922);
+  if(pixel?.length>=3&&pixel[2]!==0&&tie?.length===6&&!tags.has(34264)){
+    out.scale=pixel[2];out.offset=tie[5]-out.scale*tie[2];
+    check(Number.isFinite(out.scale)&&Number.isFinite(out.offset),"Invalid vertical tie point or scale.");
+  }
   if(!text)return out;
   const units=new Map([["m",9001],["metre",9001],["meter",9001],["metres",9001],["meters",9001],
     ["ft",9002],["foot",9002],["feet",9002],["us survey foot",9003],["us survey feet",9003],
@@ -231,7 +239,7 @@ export async function openTiff(file,{bandInfo=false}={}){
     "This analysis grid contains measurements. Choose an elevation GeoTIFF for terrain.");
   check(!base.mask,"Expected a base image before its mask.");
   if(bandInfo&&base.dem){
-    const band=elevationBand(first.tags.get(42112)?.[0]);
+    const band=elevationBand(first.tags);
     check(!geo.verticalUnit||!band.unit||geo.verticalUnit===band.unit,"Conflicting elevation units.");
     geo.verticalUnit??=band.unit;
     geo.band=band;
@@ -450,8 +458,8 @@ export async function tiffWindow(file,source,bounds,{factor=1,limit=MAX_PIXELS,p
 
 // Read native pixels only, but inspect the index for a full-resolution
 // validity mask just as the windowed reader does.
-export async function readTiff(file){
-  const source=await openTiff(file),{width,height}=source;
+export async function readTiff(file,options){
+  const source=await openTiff(file,options),{width,height}=source;
   check(width*height<=MAX_PIXELS,"Crop this GeoTIFF to 16 megapixels or less, or use the survey window.");
   const raster=await tiffWindow(file,source,[0,0,width,height]);
   delete raster.blocks;delete raster.factor;

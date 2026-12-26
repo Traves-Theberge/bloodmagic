@@ -1,11 +1,12 @@
 import {$,el,text,button,options,icon} from "../components/project/dom.js";
-import {active,byId,bookmark,nextId,removeNote,check,maxNotes,className,copy,serialize,types} from "../components/project/model.js";
+import {active,byId,bookmark,nextId,removeNote,check,maxNotes,className,copy,serialize,types,sources as originals,missingSource} from "../components/project/model.js";
 import {openProject,exportProject,manifestBlob,annotationsCSV} from "../components/project/portable.js";
 import {maxEmbedded} from "../components/project/identity.js";
+import {fieldCSV} from "./field-csv.js";
 import {status,title} from "./panels.js";
 
 const projectTypes=".json,.zip";
-const sources=Object.values(types).flat().map(t=>"."+t).join(",");
+const sources=[...new Set(Object.values(types).flat())].map(t=>"."+t).join(",");
 const size=n=>n>1048576?(n/1048576).toFixed(1)+" MiB":Math.ceil(n/1024)+" KiB";
 const safeName=name=>name.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")||"field";
 const clean=input=>input.value.replace(/[\x00-\x1f\x7f]/g," ").trim();
@@ -137,7 +138,9 @@ export class Dialogs{
         else{
           check(d.notes.length<maxNotes,"A dataset supports up to 500 annotations.");
           const {at,level,time,strip}=n;
-          d.notes.push({id:key,title,detail,at:at.slice(),level,time,strip,clock:!!n.clock});
+          const position=d.kind==="route"?{distance:n.distance,route:n.route,datum:n.datum}:
+            d.kind==="cloud"?{cut:n.cut,thickness:n.thickness,angle:n.angle}:{};
+          d.notes.push({...position,id:key,title,detail,at:at.slice(),level,time,strip,clock:!!n.clock});
           const layer=byId(d.layers,1);
           layer.visible=true;if(!layer.opacity)layer.opacity=100;
         }
@@ -147,6 +150,8 @@ export class Dialogs{
     input("Label","noteTitle",n.title||n.tag||"");
     input("Details","noteBody",n.detail||"",360,true);
     paragraph(a.data.kind==="site"?"The anchor uses model coordinates. Floor spread affects the view only.":
+      a.data.kind==="route"?"Selecting the note restores this route and distance.":
+      a.data.kind==="cloud"?"Selecting the note restores this section and width.":
       "Selecting the saved note returns to this time.");
     if(id)this.destroy("Delete note",()=>{
       a.edit(d=>removeNote(d,id),true);
@@ -169,34 +174,59 @@ export class Dialogs{
     if(v){
       toggle("Replace with current view and layers","updateView").disabled=!a.source;
       this.destroy("Delete view",()=>a.edit(d=>d.bookmarks=d.bookmarks.filter(b=>b.id!==id),true));
-    }else paragraph("Captures the camera, time, layer stack and selected annotation. Save the project to keep this view after closing.");
+    }else paragraph("Captures the view, layer stack and selected annotation. Save the project to keep this view after closing.");
   }
   manage(){
     const a=this.app,d=a.data,ref=d.ref;
     this.start("Dataset","Apply",()=>{
-      const name=required($("datasetName"));a.edit(data=>data.name=name);
+      const name=required($("datasetName"));
+      a.edit(data=>{
+        data.name=name;
+        const credit=clean($("creditInput"));
+        if(credit)data.credit=credit;else delete data.credit;
+        if(data.kind==="cloud")data.units=$("units").value;
+      },true);
     });
     input("Display name","datasetName",d.name);
+    const credited=ref.builtin==="trails"||ref.builtin==="bedretto";
+    input(credited?"Source credit for exports":"Source credit for exports (optional)","creditInput",d.credit||"",320,true).readOnly=credited;
+    if(d.kind==="cloud"){
+      choice("XYZ labels · no conversion","units",[["units","Source units"],["m","Metres"],["ft","Feet"],["US ft","US survey feet"]],d.units||"units").disabled=credited;
+    }
     paragraph(className[d.kind]+" · "+(ref.builtin?"Bundled example":size(ref.bytes)+" · ."+ref.ext),"notice");
     if(!ref.builtin){
       paragraph("File fingerprint · "+ref.sha256.length+" SHA-256 blocks · "+ref.sha256[0].slice(0,24)+"…");
-      if(a.files.has(d.id)){
-        const keep=button("Download source","export","Download source",()=>{
-          download("source-"+d.id+"."+d.ref.ext,a.files.get(d.id));
+      const files=originals(d).filter(item=>a.files.has(item.id));
+      for(const item of files){
+        const main=item.id===d.id,label=main?"Download source":"Download terrain";
+        const keep=button(label,"export",label,()=>{
+          download("source-"+item.id+"."+item.ref.ext,a.files.get(item.id));
         });
-        keep.id="keepSource";$("fields").append(keep);
+        keep.id=main?"keepSource":"keepTerrain";$("fields").append(keep);
+      }
+      if(files.length){
         const release=button("Release file","unlink","Release file",()=>this.do(()=>{
-          a.files.delete(d.id);a.setSource(null,0);$("replacement").value="";
+          for(const item of files)a.files.delete(item.id);
+          a.setSource(null,0);$("replacement").value="";
         }));
         release.id="release";$("fields").append(release);
         paragraph("Releasing detaches the file from this session. Save again to remove a retained copy from this browser.");
-      }else{
+      }
+      if(missingSource(d,a.files)){
         const b=button("Relink original","open","Relink original",()=>{this.close();$("relink").click()});
         $("fields").append(b);
       }
     }else if(ref.builtin==="campus")paragraph("The building and service routes are fictional. Elevation and laser returns are from USGS 3DEP. Imagery is from NAIP.");
     else if(ref.builtin==="rim")paragraph("USGS 3DEP · Mount St. Helens · 5 August 2018. The example retains a sample of eligible returns in four flight strips.");
-    else paragraph("Simulated readings captured with the Bloodstream serial and UDP loopback.");
+    else if(credited){
+      const bedretto=ref.builtin==="bedretto";
+      const detail=paragraph(bedretto?
+        "BedrettoLab local metres. All points in this June 2025 sample share one RGB value. The file provides XYZ without intensity or classification. ":
+        "Separate Forest Service lines with estimates from USGS terrain. Check current access with the land manager. ");
+      const link=el("a","","Source and license ↗");
+      link.href=bedretto?"https://doi.org/10.3929/ethz-c-000801363":"https://data.fs.usda.gov/geodata/edw/datasets.php?xmlKeyword=trailnfs";
+      link.target="_blank";link.rel="noopener noreferrer";detail.append(link);
+    }else paragraph("Simulated readings captured with the Bloodstream serial and UDP loopback.");
     if(a.project.datasets.length>1)this.destroy("Remove",async()=>{
       if(!confirm("Remove this dataset, its notes and views? This clears undo history."))return false;
       await a.during("Removing dataset…",s=>a.remove(d.id,s));
@@ -210,19 +240,35 @@ export class Dialogs{
       const file=type==="local"?picker.input.files[0]:null;
       check(type!=="local"||file,"Choose a file first.");
       if(replace&&!this.canReplace())return false;
-      await a.during("Reading source…",s=>a.add({title,file,kind:type,replace},s));
+      const surface=terrain.host.hidden?null:terrain.input.files[0];
+      const staticView=!cloud.parentElement.hidden&&cloud.checked;
+      await a.during("Reading source…",s=>a.add({title,file,kind:type,replace,surface,staticView},s));
     });
     if(replace)input("Name","projectName","Untitled project");
     const kind=choice("Dataset","kind",[["local","Local file"],["site","Cascade 17 · demonstrator"],
+      ["route","Mount St. Helens · Trails"],["cloud","Bedretto · Tunnel scan"],
       ["survey","Crater rim · USGS"],["log","Loopback · simulated recording"]],replace?"site":"local");
-    const picker=fileInput("Choose dataset","sourceFile",sources);
-    const hint=paragraph("Blueprint Studio .blueprint.json (calibrated vectors), timed LAS or LAZ, or Recorder NDJSON. Files stay in your browser. Use a stable copy of a finished recording.");
-    const refresh=()=>{picker.host.hidden=hint.hidden=kind.value!=="local"};
+    const picker=fileInput("Choose dataset","sourceFile",sources,()=>refresh());
+    const hint=paragraph("Blueprint Studio .blueprint.json (calibrated vectors), LAS or LAZ, Recorder NDJSON, or routes in GeoJSON or GPX. Files stay in your browser.");
+    const terrain=fileInput("Add elevation GeoTIFF (optional)","routeTerrain",".tif,.tiff",()=>refresh());
+    const help=paragraph("Use an elevation grid to sample ground heights along the routes. Original tracks stay intact. Without a grid, only heights supplied by the track are shown.");
+    const clear=button("Remove elevation grid","close","Remove elevation grid",()=>{
+      terrain.input.value="";terrain.host.querySelector("span").textContent="Add elevation GeoTIFF (optional)";refresh();
+    });
+    $("fields").append(clear);
+    const cloud=toggle("Inspect as a static point cloud even if GPS time is available","staticView");
+    const refresh=()=>{
+      const local=kind.value==="local",file=picker.input.files[0],name=file?.name||"";
+      const path=local&&/\.(geojson|gpx)$/i.test(name);
+      picker.host.hidden=hint.hidden=!local;
+      terrain.host.hidden=help.hidden=!path;clear.hidden=!path||!terrain.input.files.length;
+      cloud.parentElement.hidden=!local||!/\.la[sz](\.gz)?$/i.test(name);
+    };
     kind.onchange=refresh;refresh();
   }
   inputs(parent,saving=false){
     const a=this.app,options=new Map();
-    const local=a.project.datasets.filter(d=>!d.ref.builtin);
+    const local=a.project.datasets.filter(d=>!d.ref.builtin).flatMap(originals);
     if(local.length){
       paragraph(saving?"Retain originals on this browser":"Include original files","caption",parent);
       for(const d of local){
@@ -265,7 +311,7 @@ export class Dialogs{
       });
     });
     const picker=fileInput("Choose workspace ZIP or JSON","projectFile",projectTypes);
-    paragraph("Use Add in Datasets to open a blueprint, survey or recording by itself.");
+    paragraph("Use Add in Datasets to open a blueprint, survey, recording or route by itself.");
     $("fields").append(el("h3","","Saved in this browser"));
     const list=group("shelf");
     paragraph("Reading projects…","hint",list);
@@ -313,6 +359,12 @@ export class Dialogs{
       const prefix=safeName(project.title);
       const [name,blob]=await a.during("Preparing download…",async signal=>{
         if(type==="manifest")return [prefix+".workspace.json",manifestBlob(project,a.kernel)];
+        if(type==="field"){
+          const d=active(project);
+          check(a.source,"Relink this dataset to export its measurements.");
+          const ext=d.kind==="route"?"profile":"section";
+          return [prefix+"-"+ext+".csv",await fieldCSV(d,a.source,signal)];
+        }
         if(type==="csv")return [prefix+"-notes.csv",new Blob([annotationsCSV(project)],{type:"text/csv;charset=utf-8"})];
         if(type==="png"){
           const image=await a.painter.png(active(project),null,project.output);
@@ -329,14 +381,15 @@ export class Dialogs{
         const archive=await exportProject(project,a.kernel,selected(),render,signal);
         signal.throwIfAborted();
         return [prefix+"."+type+".zip",archive];
-      },type==="review"||type==="workspace");
+      },type==="review"||type==="workspace"||type==="field");
       if(images&&JSON.stringify(a.project.output)!==JSON.stringify(project.output))
         a.edit((_,p)=>{p.output=project.output});
       download(name,blob);a.invalidate();
       status(name+" · "+size(blob.size));
     });
     const kind=choice("Format","format",[["workspace","Workspace · ZIP"],["manifest","References only · JSON"],
-      ["review","Review package · ZIP"],["png","Current view · PNG"],["csv","Annotations · CSV"]]);
+      ["review","Review package · ZIP"],["png","Current view · PNG"],["csv","Annotations · CSV"],
+      ...(["route","cloud"].includes(a.data.kind)?[["field",a.data.kind==="route"?"Selected route · CSV":"Section points · CSV"]]:[])]);
     const info=paragraph("","notice");
     const renders=group("renderSettings");
     const width=choice("Image size","width",[[1600,"1,600 × 1,000"],[2400,"2,400 × 1,500"],[3840,"3,840 × 2,400"]],a.project.output.width,renders);
@@ -346,6 +399,8 @@ export class Dialogs{
     const attach=group("attachments");
     const selected=this.inputs(attach);
     const details={
+      field:a.data.kind==="route"?"Selected section with distance, coordinates and height where available.":
+        "XYZ, station and signed offset for displayed points in the active section. Large scans may be sampled.",
       workspace:"Editable project with all datasets, bookmarks, layer settings and notes, plus a CSV of annotations.",
       manifest:"Small editable project. Local files must be relinked by the recipient.",
       csv:"All annotations, including their text, coordinates and time. Project data is excluded.",
@@ -357,10 +412,10 @@ export class Dialogs{
       info.textContent=details[type];
       renders.hidden=!["review","png"].includes(type);
       warning.hidden=renders.hidden;
-      summary.hidden=["png","csv"].includes(type);
+      summary.hidden=["png","csv","field"].includes(type);
       attach.hidden=!["workspace","review"].includes(type);
-      $("submit").disabled=!renders.hidden&&!a.source;
-      if($("submit").disabled)info.textContent="Relink the original file to export images.";
+      $("submit").disabled=(!renders.hidden||type==="field")&&!a.source;
+      if($("submit").disabled)info.textContent="Relink the originals to export this data.";
     };
     kind.onchange=update;update();
   }

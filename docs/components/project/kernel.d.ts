@@ -28,6 +28,8 @@ export interface WorkspaceKernel {
   /** XYZ triples become screen X, screen Y and signed depth triples. */
   project(camera: Camera, xyz: ArrayLike<number>): Float64Array;
   anchor(camera: Camera, x: number, y: number, z: number): [number, number, number] | null;
+  /** Cumulative WGS 84 horizontal metres, one station per input lon/lat pair. */
+  metres(lonlat: ArrayLike<number>): Float64Array;
   close(): void;
 }
 /** Pass the exports of atlas_workspace.wasm. */
