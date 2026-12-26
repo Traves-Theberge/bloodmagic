@@ -4,7 +4,7 @@ The host uses the C ABI in `libs/ffi/bm_cabi/include/bm_gpui.h` and the Rust cra
 
 ## Run the example
 
-From the repository root on macOS with Metal, Blood 0.0.19 and Rust installed, build the library and run the GPUI 0.2 example.
+From the repository root on macOS with Metal, Blood 0.0.24 and Rust installed, build the library and run the GPUI 0.2 example.
 
 ```sh
 export BLOODMAGIC_CABI_DIR="$(mktemp -d)"

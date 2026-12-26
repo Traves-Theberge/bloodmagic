@@ -2,7 +2,7 @@
 
 **`v2.0.0`** · [Playground](https://voidfab.github.io/bloodmagic/) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
 
-BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.19**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
+BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.24**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
 
 ## Industrial components
 
@@ -416,7 +416,7 @@ bloodmagic/
 | Path | Role | Stack |
 | --- | --- | --- |
 | `web/kinetic_board/` | **`KINETIC BOARD // BLOOD WASM + WEBGPU`** — Zero-build static browser showcase (~98 KB total) running a **19.1 KB** freestanding Blood `wasm32-unknown-unknown` physics engine (`kinetic_board.wasm`) driving a real-time **WebGPU WGSL** split-flap / VFD / Nixie shader (`splitflap.wgsl`), automatic Canvas 2D fallback, live custom text input, and procedural Web Audio Solari flap acoustics. See [`web/README.md`](web/README.md). | Blood WASM (`19.1 KB`), WebGPU WGSL, Web Audio |
-| `web/bm_splitflap_wasm/` | Standalone Blood `wasm32-unknown-unknown` package (`package.blood`, `state_slot.c`, `src/bm_splitflap_wasm.blood`) compiling the 144-drum split-flap, VFD & Nixie engine into a zero-alloc 16 KB linear-memory slab (kept outside root `workspace.blood` so native `blood test` stays 100% macOS Metal clean) | Freestanding Blood `0.0.19` (`wasm32-unknown-unknown`) |
+| `web/bm_splitflap_wasm/` | Standalone Blood `wasm32-unknown-unknown` package (`package.blood`, `state_slot.c`, `src/bm_splitflap_wasm.blood`) compiling the 144-drum split-flap, VFD & Nixie engine into a zero-alloc 16 KB linear-memory slab (kept outside root `workspace.blood` so native `blood test` stays 100% macOS Metal clean) | Freestanding Blood `0.0.24` (`wasm32-unknown-unknown`) |
 
 #### Studio, Fluid Physics & Spatial Desktop (`6` Apps)
 
@@ -465,7 +465,7 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 
 ## Quick Start
 
-The native demos use macOS and Metal. Install Blood 0.0.19, the Xcode Metal tools and Python 3. The capture examples also use FFmpeg. Run these commands from the repository root.
+The native demos use macOS and Metal. Install Blood 0.0.24, the Xcode Metal tools and Python 3. The capture examples also use FFmpeg. Run these commands from the repository root.
 
 ```sh
 # Resolve the native workspace and generate local Metal libraries before testing.
