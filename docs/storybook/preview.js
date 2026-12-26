@@ -964,6 +964,18 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Code preview   /   Blood snippet";
   }
 
+  function routeSample(stage){
+    const controller=new AbortController();
+    stage.innerHTML='<div class="no-example" role="status">Opening schedule…</div>';
+    cleanup=()=>controller.abort();
+    import("./trace-sample.js").then(sample=>{
+      if(!controller.signal.aborted)return sample.mount(stage,controller.signal);
+    }).catch(()=>{
+      if(!controller.signal.aborted)stage.textContent="The schedule couldn’t load. Open Interchange or see the API reference.";
+    });
+    return "Route trace   /   Blood WASM";
+  }
+
   function projectSample(stage,res){
     const controller=new AbortController();
     let release;
@@ -1250,6 +1262,7 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
 
   function renderer(story) {
     switch (story.name) {
+      case "bm_route_trace": return routeSample;
       case "bm_map_workspace": return projectSample;
       case "bm_map_signals": return signalsSample;
       case "bm_map_time": return historySample;

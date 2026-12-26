@@ -1540,6 +1540,28 @@ let days = bm_map_time.elapsed(before, after)`
 set_mode(0); step_studio(0.016);`
   },
   {
+    id: "interchange_studio",
+    cmdId: 87,
+    name: "Interchange",
+    primitive: "bm_route_trace",
+    wasmSize: "11.1 KB",
+    wasmBytes: "11,138 B",
+    summary: "City · Time · Diagram",
+    metrics: [["Routes", "07"], ["Scheduled runs", "124"]],
+    wgslLines: "Route selection · Stop intervals · Time sections",
+    href: "./web_interchange_studio/",
+    tagline: "Separate the streets from the tracks, follow a train through Midtown or inspect a conveyor schedule in local metres.",
+    guarantees: "0 WASM imports · Local JSON · SVG · PNG · CSV",
+    code: `// Metres along the route, arrival and departure.
+let calls: [f64; 9] = [
+    0.0,  0.0,  4.0,
+    42.0, 24.0, 32.0,
+    82.0, 52.0, 52.0,
+]
+let marker = bm_route_trace.at_time(calls, 28.0)
+let dwell = bm_route_trace.at_distance(calls, 42.0)`
+  },
+  {
     id: "project_studio",
     cmdId: 86,
     name: "Project Workspace",
@@ -1666,7 +1688,7 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "umbra_studio", "schematic_studio", "strata_studio", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 

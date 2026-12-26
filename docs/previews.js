@@ -433,6 +433,27 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
   } else if (id === "map_studio" || id === "fluid_sdf") {
     grid();
     contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+  } else if (id === "interchange_studio") {
+    const split=20+7*Math.sin(.94*t);
+    const route=[[42,86],[42,70],[51,63],[189,48],[240,45],[263,38],[272,36],[365,29]];
+    for(let j=0;j<3;j++)for(let i=0;i<15;i++){
+      const x=23+i*23+j*5,y=79+j*9-i*3,h=11+7*((i*7+j*5)%6);
+      path([[x,y],[x,y-h],[x+13,y-h-2],[x+13,y-2],[x,y]],border);
+      path([[x,y-h],[x-4,y-h-3],[x+9,y-h-5],[x+13,y-h-2]],muted,.62);
+      path([[x-4,y-h-3],[x-4,y-3],[x,y]],border);
+    }
+    for(let i=0;i<4;i++){
+      const [x,y]=route[[0,3,5,7][i]];
+      path([[x,y],[x,y+split+48]],muted,.75);
+    }
+    for(let j=0;j<4;j++){
+      const pts=route.map(([x,y],i)=>[x,y+split+j*12+(i-3)*((j%2?1:-1)*1.65)]);
+      path(pts,j===2?accent:accent2,j===2?2.5:.8);
+      const p=(.5-.48*Math.cos(.83*t+j))*7,i=Math.floor(p),f=p-i;
+      const x=pts[i][0]*(1-f)+pts[i+1][0]*f,y=pts[i][1]*(1-f)+pts[i+1][1]*f;
+      rect(x-6,y-3,12,6,bg);rect(x-4,y-1.7,8,3.4,j===2?text:accent2);
+    }
+    label("07   /   MIDTOWN",210,159,muted,10);
   } else if (id === "project_studio") {
     grid();
     const yaw=.39+.13*Math.cos(t*.3),gap=4+1.9*Math.sin(t*.68);

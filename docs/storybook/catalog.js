@@ -340,7 +340,8 @@ const StoryCatalog = [
   {"id":338,"name":"bm_light_controls","cat":"Data & Canvas","desc":"Turn a calibrated dial, scrub a signal, pick an event and inspect the spectrum of a recording.","code":"let gain = bm_light_controls.Scale {\n    low:-60.0, high:6.0, step:0.1\n}\nlet value = gain.move_by(-6.0,1)\nlet dial = bm_light_controls.Dial {\n    scale:gain, value, reference:0.0,\n    aperture:gain.fraction(value)\n}\nlet bgra = [0u8;65536]\nlet ok = dial.marks(\n    bm_light_controls.Marks.graphite(128u32,128u32),\n    mut bgra\n)","studio":"web_umbra_studio","pure":true,"verify":false,"wasmKb":65.6},
   {"id":339,"name":"bm_caustics","cat":"Core","desc":"Project a moving sheet of light and drive its shape with measured mono or stereo sound.","code":"let lens = bm_caustics.Projector {\n    width:640u32, height:360u32,\n    columns:32u32, rows:16u32,\n    samples:200000u32\n}\nlet controls = [0.0f32;44]\nlet grid = [0.0f32;4096]\nlet ok = lens.frame(51.0,mut controls,mut grid)","studio":null,"pure":true,"verify":false,"wasmKb":null},
   {"id":340,"name":"bm_light_metal","cat":"Blood-Native","desc":"Accumulate light samples, build the glow pyramid and render into a BGRA8 surface on Metal.","code":"// Reuse one surface for each output size.\npub fn paint(target: bm_light_metal.Surface,\n             controls: [f32], grid: [f32], mut pixels: [u8]) -> u64\n    needs { metal.MetalSys } fails { metal.Error } {\n    target.render(controls,grid,mut pixels)?\n}","studio":null,"pure":false,"verify":false,"wasmKb":null},
-  {"id":341,"name":"bm_map_workspace","cat":"Data & Canvas","desc":"Arrange layers, mark trail heights and tunnel returns, and save views across plans, surveys and recordings.","code":"let layers = [\n    bm_map_workspace.Layer { id: 1, parent: 0,\n        folder: true, visible: true, opacity: 80 },\n    bm_map_workspace.Layer { id: 2, parent: 1,\n        folder: false, visible: true, opacity: 50 }\n]\nlet plan = [bm_map_workspace.LayerState {\n    depth: 0, effective: 0.0\n}; 2]\nlet ok = bm_map_workspace.resolve_layers(layers, mut plan)","studio":"web_project_studio","pure":true,"verify":false,"wasmKb":13.7}
+  {"id":341,"name":"bm_map_workspace","cat":"Data & Canvas","desc":"Arrange layers, mark trail heights and tunnel returns, and save views across plans, surveys and recordings.","code":"let layers = [\n    bm_map_workspace.Layer { id: 1, parent: 0,\n        folder: true, visible: true, opacity: 80 },\n    bm_map_workspace.Layer { id: 2, parent: 1,\n        folder: false, visible: true, opacity: 50 }\n]\nlet plan = [bm_map_workspace.LayerState {\n    depth: 0, effective: 0.0\n}; 2]\nlet ok = bm_map_workspace.resolve_layers(layers, mut plan)","studio":"web_project_studio","pure":true,"verify":false,"wasmKb":13.7},
+  {"id":342,"name":"bm_route_trace","cat":"Data & Canvas","desc":"Link a route, a moving marker and a time chart. Follow a run or recover the whole stop interval from a position.","code":"// Metres along the route, arrival and departure.\nlet calls: [f64; 9] = [\n    0.0,  0.0,  4.0,\n    42.0, 24.0, 32.0,\n    82.0, 52.0, 52.0,\n]\nlet marker = bm_route_trace.at_time(calls, 28.0)\nlet dwell = bm_route_trace.at_distance(calls, 42.0)","studio":"web_interchange_studio","pure":true,"verify":false,"wasmKb":11.1}
 ];
 
 const StoryDesktop = {
@@ -354,22 +355,22 @@ const StoryDesktop = {
 };
 
 const StoryPanels = { width: 256, height: 160, entries: [
-  {theme: "Obsidian", edges: "square", hash: "9732854930239159191"},
-  {theme: "Obsidian", edges: "chamfered", hash: "8803946032108632383"},
-  {theme: "Obsidian", edges: "rounded", hash: "14059234087401053027"},
-  {theme: "Paper", edges: "square", hash: "5806991902582345251"},
-  {theme: "Paper", edges: "chamfered", hash: "14255602897266005123"},
-  {theme: "Paper", edges: "rounded", hash: "15597240935847251947"},
-  {theme: "Swiss", edges: "square", hash: "10804685382950603631"},
-  {theme: "Swiss", edges: "chamfered", hash: "13482695032688129487"},
-  {theme: "Swiss", edges: "rounded", hash: "17172640731135828711"},
-  {theme: "HighContrast", edges: "square", hash: "11106282173324829617"},
-  {theme: "HighContrast", edges: "chamfered", hash: "7794451566024515601"},
-  {theme: "HighContrast", edges: "rounded", hash: "4370013284500243797"},
-  {theme: "DarkAero", edges: "square", hash: "10807120512391387172"},
-  {theme: "DarkAero", edges: "chamfered", hash: "16859651280445414284"},
-  {theme: "DarkAero", edges: "rounded", hash: "1710942667414049772"},
-  {theme: "PostIndustrial", edges: "square", hash: "15782704790196307883"},
-  {theme: "PostIndustrial", edges: "chamfered", hash: "8931663103337504883"},
-  {theme: "PostIndustrial", edges: "rounded", hash: "16811250661825516659"},
+  {theme: "Obsidian", edges: "square", hash: "7600265298411259498"},
+  {theme: "Obsidian", edges: "chamfered", hash: "2458182108933783298"},
+  {theme: "Obsidian", edges: "rounded", hash: "18390736244106949490"},
+  {theme: "Paper", edges: "square", hash: "4651437318328819937"},
+  {theme: "Paper", edges: "chamfered", hash: "16553460455214861041"},
+  {theme: "Paper", edges: "rounded", hash: "12656137097572870861"},
+  {theme: "Swiss", edges: "square", hash: "12364585939540831828"},
+  {theme: "Swiss", edges: "chamfered", hash: "11522792343427122444"},
+  {theme: "Swiss", edges: "rounded", hash: "5469841756044760136"},
+  {theme: "HighContrast", edges: "square", hash: "378279976418348727"},
+  {theme: "HighContrast", edges: "chamfered", hash: "9606820089043301415"},
+  {theme: "HighContrast", edges: "rounded", hash: "2287285464366310651"},
+  {theme: "DarkAero", edges: "square", hash: "371766365929095362"},
+  {theme: "DarkAero", edges: "chamfered", hash: "15963419938466879346"},
+  {theme: "DarkAero", edges: "rounded", hash: "17722663441743501778"},
+  {theme: "PostIndustrial", edges: "square", hash: "5831211402378287560"},
+  {theme: "PostIndustrial", edges: "chamfered", hash: "2155289453152198856"},
+  {theme: "PostIndustrial", edges: "rounded", hash: "7683893393441198080"},
 ] };
