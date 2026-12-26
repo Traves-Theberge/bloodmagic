@@ -1,0 +1,1011 @@
+// SPDX-License-Identifier: MIT
+namespace bm_hex_grid
+
+/// Maximum supported hierarchical hex resolution (inclusive).
+pub const MAX_RESOLUTION: u8 = 10u8
+/// Maximum ring radius permitted for `grid_disk`.
+pub const MAX_DISK_K: u32 = 32u32
+/// Maximum ring radius permitted for `grid_ring`.
+pub const MAX_RING_K: u32 = 1024u32
+/// Maximum children returned by a single `cell_to_children` expansion (7^5).
+pub const MAX_CHILDREN: u64 = 16807u64
+/// Maximum cell count accepted or emitted by compaction / uncompaction routines.
+pub const MAX_BATCH_CELLS: u64 = 65536u64
+/// Maximum candidate hex cells scanned during `polygon_to_cells`.
+pub const MAX_POLYGON_SCAN: u64 = 1048576u64
+/// IUGG mean Earth radius in kilometers.
+pub const EARTH_RADIUS_KM: f64 = 6371.0088f64
+/// Resolution-0 hexagon circumradius in degrees on the global chart.
+pub const BASE_HEX_RADIUS_DEG: f64 = 20.0f64
+
+priv const SQRT3: f64 = 1.7320508075688772f64
+priv const HALF_SQRT3: f64 = 0.8660254037844386f64
+priv const TWO_OVER_SQRT3: f64 = 1.1547005383792517f64
+priv const INV_SQRT3: f64 = 0.5773502691896257f64
+priv const HALF_INV_SQRT3: f64 = 0.28867513459481287f64
+priv const DEG_TO_RAD: f64 = 0.017453292519943295f64
+priv const INV_ALPHA_RE: f64 = 0.35714285714285715f64
+priv const INV_ALPHA_IM: f64 = -0.12371791482634838f64
+priv const SQRT7: f64 = 2.6457513110645907f64
+
+priv const CELL_MAGIC: u64 = 0x8u64
+priv const COORD_BIAS: i64 = 8388608i64
+priv const MAX_COORD: i64 = 4194303i64
+priv const COORD_MASK: u64 = 0xFFFFFFu64
+
+priv const HEX_LOWER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+priv const DIR_Q: [i64; 6] = [1i64, 0i64, -1i64, -1i64, 0i64, 1i64]
+priv const DIR_R: [i64; 6] = [0i64, 1i64, 1i64, 0i64, -1i64, -1i64]
+
+priv const CHILD_DQ: [i64; 7] = [0i64, 1i64, 0i64, -1i64, -1i64, 0i64, 1i64]
+priv const CHILD_DR: [i64; 7] = [0i64, 0i64, 1i64, 1i64, 0i64, -1i64, -1i64]
+
+priv const VERTEX_U: [f64; 6] = [0.5f64, 0.0f64, -0.5f64, -0.5f64, 0.0f64, 0.5f64]
+priv const VERTEX_V: [f64; 6] = [
+    HALF_INV_SQRT3,
+    INV_SQRT3,
+    HALF_INV_SQRT3,
+    -HALF_INV_SQRT3,
+    -INV_SQRT3,
+    -HALF_INV_SQRT3,
+]
+
+/// Fail-closed error returned by `bm_hex_grid` routines.
+@derive(Copy, Eq, Show)
+pub enum HexError {
+    InvalidCoord,
+    InvalidResolution,
+    InvalidCell,
+    InvalidPolygon,
+    LimitExceeded,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn HexError.label(err: HexError) -> str {
+    match err {
+        .InvalidCoord => "invalid_coord",
+        .InvalidResolution => "invalid_resolution",
+        .InvalidCell => "invalid_cell",
+        .InvalidPolygon => "invalid_polygon",
+        .LimitExceeded => "limit_exceeded",
+    }
+}
+
+/// Geographic coordinate in WGS 84 degrees (`-90 <= lat_deg <= 90`, `-180 <= lon_deg <= 180`).
+@derive(Copy, Show)
+pub struct GeoCoord {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+}
+
+/// Constructs a validated `GeoCoord`, rejecting NaN, Inf, and out-of-range degrees.
+pub fn GeoCoord.new(lat_deg: f64, lon_deg: f64) -> Result<GeoCoord, HexError> {
+    let c = GeoCoord { lat_deg: lat_deg, lon_deg: lon_deg }
+    if !GeoCoord.is_valid(c) {
+        return .Err(.InvalidCoord)
+    }
+    .Ok(c)
+}
+
+/// Returns `true` when `c` has finite latitude in `[-90, 90]` and longitude in `[-180, 180]`.
+pub fn GeoCoord.is_valid(c: GeoCoord) -> bool {
+    std.f64.is_finite(c.lat_deg)
+        && std.f64.is_finite(c.lon_deg)
+        && c.lat_deg >= -90.0f64
+        && c.lat_deg <= 90.0f64
+        && c.lon_deg >= -180.0f64
+        && c.lon_deg <= 180.0f64
+}
+
+/// Two-component axial hexagon lattice coordinate `(q, r)`.
+@derive(Copy, Eq, Show)
+pub struct AxialCoord {
+    pub q: i64,
+    pub r: i64,
+}
+
+/// Constructs an `AxialCoord`.
+pub fn AxialCoord.new(q: i64, r: i64) -> AxialCoord {
+    AxialCoord { q: q, r: r }
+}
+
+/// Converts `a` into its zero-sum cube coordinate `(q, r, -q - r)`.
+pub fn AxialCoord.to_cube(a: AxialCoord) -> CubeCoord {
+    CubeCoord { q: a.q, r: a.r, s: -a.q - a.r }
+}
+
+/// Exact hexagonal lattice distance between `a` and `b`.
+pub fn AxialCoord.distance(a: AxialCoord, b: AxialCoord) -> u64 {
+    CubeCoord.distance(AxialCoord.to_cube(a), AxialCoord.to_cube(b))
+}
+
+/// Three-component cube hexagon coordinate satisfying `q + r + s == 0`.
+@derive(Copy, Eq, Show)
+pub struct CubeCoord {
+    pub q: i64,
+    pub r: i64,
+    pub s: i64,
+}
+
+/// Constructs a validated `CubeCoord` requiring `q + r + s == 0`.
+pub fn CubeCoord.new(q: i64, r: i64, s: i64) -> Result<CubeCoord, HexError> {
+    let c = CubeCoord { q: q, r: r, s: s }
+    if !CubeCoord.is_valid(c) {
+        return .Err(.InvalidCoord)
+    }
+    .Ok(c)
+}
+
+/// Returns `true` when `c.q + c.r + c.s == 0`.
+pub fn CubeCoord.is_valid(c: CubeCoord) -> bool {
+    c.q + c.r + c.s == 0i64
+}
+
+/// Converts an `AxialCoord` into a valid `CubeCoord`.
+pub fn CubeCoord.from_axial(a: AxialCoord) -> CubeCoord {
+    AxialCoord.to_cube(a)
+}
+
+/// Projects a `CubeCoord` onto its `(q, r)` axial coordinates.
+pub fn CubeCoord.to_axial(c: CubeCoord) -> AxialCoord {
+    AxialCoord { q: c.q, r: c.r }
+}
+
+priv fn abs_i64_u64(v: i64) -> u64 {
+    if v < 0i64 { (-v).to_u64() } else { v.to_u64() }
+}
+
+/// Exact cube-metric hexagon distance `(|dq| + |dr| + |ds|) / 2`.
+pub fn CubeCoord.distance(a: CubeCoord, b: CubeCoord) -> u64 {
+    let dq = abs_i64_u64(a.q - b.q)
+    let dr = abs_i64_u64(a.r - b.r)
+    let ds = abs_i64_u64(a.s - b.s)
+    (dq + dr + ds) / 2u64
+}
+
+/// Compact deterministic 64-bit aperture-7 hierarchical hexagonal cell index.
+/// Bit layout: `[63:60]=0x8 magic | [59:56]=0 reserved | [55:52]=res(0..=10) | [51:48]=base_zone(0) | [47:24]=q+bias | [23:0]=r+bias`.
+@derive(Copy, Eq, Show)
+pub struct HexCell {
+    pub raw: u64,
+}
+
+/// Validates and wraps a raw 64-bit cell identifier.
+pub fn HexCell.from_raw(raw: u64) -> Result<HexCell, HexError> {
+    let cell = HexCell { raw: raw }
+    if !HexCell.is_valid(cell) {
+        return .Err(.InvalidCell)
+    }
+    .Ok(cell)
+}
+
+/// Strict structural validation of a packed `HexCell`.
+pub fn HexCell.is_valid(cell: HexCell) -> bool {
+    let magic = (cell.raw >> 60u64) & 0xFu64
+    let reserved = (cell.raw >> 56u64) & 0xFu64
+    let res = (cell.raw >> 52u64) & 0xFu64
+    let zone = (cell.raw >> 48u64) & 0xFu64
+    if magic != CELL_MAGIC || reserved != 0u64 || res > MAX_RESOLUTION.to_u64() || zone != 0u64 {
+        return false
+    }
+    let q = ((cell.raw >> 24u64) & COORD_MASK).to_i64() - COORD_BIAS
+    let r = (cell.raw & COORD_MASK).to_i64() - COORD_BIAS
+    q >= -MAX_COORD && q <= MAX_COORD && r >= -MAX_COORD && r <= MAX_COORD
+}
+
+/// Returns the resolution (`0..=10`) of `cell`.
+pub fn HexCell.resolution(cell: HexCell) -> Result<u8, HexError> {
+    if !HexCell.is_valid(cell) {
+        return .Err(.InvalidCell)
+    }
+    .Ok(((cell.raw >> 52u64) & 0xFu64).to_u8())
+}
+
+/// Returns the base zone (`0`) of `cell`.
+pub fn HexCell.base_zone(cell: HexCell) -> Result<u8, HexError> {
+    if !HexCell.is_valid(cell) {
+        return .Err(.InvalidCell)
+    }
+    .Ok(((cell.raw >> 48u64) & 0xFu64).to_u8())
+}
+
+/// Unpacks the axial lattice coordinate of `cell`.
+pub fn HexCell.axial(cell: HexCell) -> Result<AxialCoord, HexError> {
+    if !HexCell.is_valid(cell) {
+        return .Err(.InvalidCell)
+    }
+    let q = ((cell.raw >> 24u64) & COORD_MASK).to_i64() - COORD_BIAS
+    let r = (cell.raw & COORD_MASK).to_i64() - COORD_BIAS
+    .Ok(AxialCoord { q: q, r: r })
+}
+
+/// Unpacks the zero-sum cube lattice coordinate of `cell`.
+pub fn HexCell.cube(cell: HexCell) -> Result<CubeCoord, HexError> {
+    let ax = HexCell.axial(cell)?
+    .Ok(AxialCoord.to_cube(ax))
+}
+
+priv fn pack_cell(res: u8, q: i64, r: i64) -> Result<HexCell, HexError> {
+    if res > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if q < -MAX_COORD || q > MAX_COORD || r < -MAX_COORD || r > MAX_COORD {
+        return .Err(.LimitExceeded)
+    }
+    let q_bits = (q + COORD_BIAS).to_u64() & COORD_MASK
+    let r_bits = (r + COORD_BIAS).to_u64() & COORD_MASK
+    let raw = (CELL_MAGIC << 60u64) | (res.to_u64() << 52u64) | (q_bits << 24u64) | r_bits
+    .Ok(HexCell { raw: raw })
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> Result<str, HexError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidCell)
+    }
+}
+
+/// Encodes a valid `HexCell` as a 16-character lowercase hexadecimal string.
+pub fn HexCell.to_hex_str(cell: HexCell) -> Result<str, HexError> {
+    if !HexCell.is_valid(cell) {
+        return .Err(.InvalidCell)
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((cell.raw >> shift) & 0xFu64)
+        out.push_byte(HEX_LOWER[nib])
+    }
+    bytes_to_str(out)
+}
+
+priv fn parse_hex_nibble(b: u8) -> Result<u64, HexError> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Ok((b - 48u8).to_u64())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Ok((b - 97u8 + 10u8).to_u64())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Ok((b - 65u8 + 10u8).to_u64())
+    }
+    .Err(.InvalidCell)
+}
+
+/// Decodes a 16-character hexadecimal cell identifier (upper or lower case) and validates it.
+pub fn HexCell.from_hex_str(s: str) -> Result<HexCell, HexError> {
+    if s.len() != 16u64 {
+        return .Err(.InvalidCell)
+    }
+    let raw = 0u64
+    for i in 0u64..16u64 {
+        let nib = parse_hex_nibble(s.byte(i))?
+        raw = (raw << 4u64) | nib
+    }
+    HexCell.from_raw(raw)
+}
+
+@derive(Copy)
+priv struct Basis2 {
+    sx: f64,
+    sy: f64,
+}
+
+// Complex scale factor s_res = (R_0 * sqrt(3)) / (2 + omega)^res so parent center == digit-0 child center.
+priv fn resolution_basis(res: u8) -> Basis2 {
+    let sx = BASE_HEX_RADIUS_DEG * SQRT3
+    let sy = 0.0f64
+    for _i in 0u8..res {
+        let next_x = sx * INV_ALPHA_RE - sy * INV_ALPHA_IM
+        let next_y = sx * INV_ALPHA_IM + sy * INV_ALPHA_RE
+        sx = next_x
+        sy = next_y
+    }
+    Basis2 { sx: sx, sy: sy }
+}
+
+/// Returns the hexagon outer radius (center-to-vertex) in degrees at resolution `res`.
+pub fn cell_radius_deg(res: u8) -> Result<f64, HexError> {
+    if res > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    let r = BASE_HEX_RADIUS_DEG
+    for _i in 0u8..res {
+        r /= SQRT7
+    }
+    .Ok(r)
+}
+
+/// Returns the upper-bound spherical cell circumradius in kilometers at resolution `res`.
+pub fn cell_radius_km(res: u8) -> Result<f64, HexError> {
+    let r_deg = cell_radius_deg(res)?
+    .Ok(r_deg * DEG_TO_RAD * EARTH_RADIUS_KM)
+}
+
+@derive(Copy)
+priv struct Plane2 {
+    x: f64,
+    y: f64,
+}
+
+priv fn axial_to_plane(ax: AxialCoord, basis: Basis2) -> Plane2 {
+    let qf = ax.q.to_f64()
+    let rf = ax.r.to_f64()
+    let u = qf + 0.5f64 * rf
+    let v = HALF_SQRT3 * rf
+    Plane2 {
+        x: basis.sx * u - basis.sy * v,
+        y: basis.sy * u + basis.sx * v,
+    }
+}
+
+priv fn plane_to_frac_axial(x: f64, y: f64, basis: Basis2) -> Plane2 {
+    let inv_norm2 = 1.0f64 / (basis.sx * basis.sx + basis.sy * basis.sy)
+    let u = (x * basis.sx + y * basis.sy) * inv_norm2
+    let v = (y * basis.sx - x * basis.sy) * inv_norm2
+    let rf = v * TWO_OVER_SQRT3
+    let qf = u - 0.5f64 * rf
+    Plane2 { x: qf, y: rf }
+}
+
+priv fn cube_round_axial(qf: f64, rf: f64) -> AxialCoord {
+    let sf = -qf - rf
+    let rq = std.f64.round(qf)
+    let rr = std.f64.round(rf)
+    let rs = std.f64.round(sf)
+    let dq = std.f64.abs(rq - qf)
+    let dr = std.f64.abs(rr - rf)
+    let ds = std.f64.abs(rs - sf)
+    let iq = rq.to_i64()
+    let ir = rr.to_i64()
+    let is_c = rs.to_i64()
+    if dq > dr && dq > ds {
+        iq = -ir - is_c
+    } else if dr > ds {
+        ir = -iq - is_c
+    }
+    AxialCoord { q: iq, r: ir }
+}
+
+priv fn wrap_lon(deg: f64) -> f64 {
+    let v = deg - 360.0f64 * std.f64.floor((deg + 180.0f64) / 360.0f64)
+    if v > 180.0f64 {
+        return v - 360.0f64
+    }
+    if v < -180.0f64 {
+        return v + 360.0f64
+    }
+    if std.f64.abs(std.f64.abs(v) - 180.0f64) <= 1.0e-12f64 {
+        return if deg >= 0.0f64 { 180.0f64 } else { -180.0f64 }
+    }
+    v
+}
+
+priv fn clamp_lat(deg: f64) -> f64 {
+    if deg > 90.0f64 {
+        return 90.0f64
+    }
+    if deg < -90.0f64 {
+        return -90.0f64
+    }
+    deg
+}
+
+priv fn plane_to_geo(p: Plane2) -> GeoCoord {
+    GeoCoord {
+        lat_deg: clamp_lat(p.y),
+        lon_deg: wrap_lon(p.x),
+    }
+}
+
+/// Indexes geographic coordinate `coord` into its containing `HexCell` at resolution `res`.
+pub fn lat_lon_to_cell(coord: GeoCoord, res: u8) -> Result<HexCell, HexError> {
+    if !GeoCoord.is_valid(coord) {
+        return .Err(.InvalidCoord)
+    }
+    if res > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    let basis = resolution_basis(res)
+    let frac = plane_to_frac_axial(coord.lon_deg, coord.lat_deg, basis)
+    let ax = cube_round_axial(frac.x, frac.y)
+    pack_cell(res, ax.q, ax.r)
+}
+
+/// Returns the geographic center coordinate of `cell`.
+pub fn cell_to_lat_lon(cell: HexCell) -> Result<GeoCoord, HexError> {
+    let res = HexCell.resolution(cell)?
+    let ax = HexCell.axial(cell)?
+    let basis = resolution_basis(res)
+    let p = axial_to_plane(ax, basis)
+    .Ok(plane_to_geo(p))
+}
+
+/// Returns the 6 counter-clockwise ordered hexagon vertices surrounding `cell`.
+pub fn cell_boundary(cell: HexCell) -> Result<Vec<GeoCoord>, HexError> {
+    let res = HexCell.resolution(cell)?
+    let ax = HexCell.axial(cell)?
+    let basis = resolution_basis(res)
+    let center = axial_to_plane(ax, basis)
+    let verts: Vec<GeoCoord> = Vec.with_capacity<GeoCoord>(6u64)
+    for k in 0u64..6u64 {
+        let u = VERTEX_U[k]
+        let v = VERTEX_V[k]
+        let vx = center.x + basis.sx * u - basis.sy * v
+        let vy = center.y + basis.sy * u + basis.sx * v
+        verts.push(plane_to_geo(Plane2 { x: vx, y: vy }))
+    }
+    .Ok(verts)
+}
+
+/// Exact spherical great-circle distance in kilometers using the haversine formula.
+pub fn haversine_km(a: GeoCoord, b: GeoCoord) -> Result<f64, HexError> {
+    if !GeoCoord.is_valid(a) || !GeoCoord.is_valid(b) {
+        return .Err(.InvalidCoord)
+    }
+    let lat1 = a.lat_deg * DEG_TO_RAD
+    let lat2 = b.lat_deg * DEG_TO_RAD
+    let dlat = (b.lat_deg - a.lat_deg) * DEG_TO_RAD
+    let dlon = (b.lon_deg - a.lon_deg) * DEG_TO_RAD
+    let s_lat = std.f64.sin(dlat * 0.5f64)
+    let s_lon = std.f64.sin(dlon * 0.5f64)
+    let h = s_lat * s_lat + std.f64.cos(lat1) * std.f64.cos(lat2) * s_lon * s_lon
+    let hc = std.f64.max(0.0f64, std.f64.min(1.0f64, h))
+    let c = 2.0f64 * std.f64.atan2(std.f64.sqrt(hc), std.f64.sqrt(1.0f64 - hc))
+    .Ok(EARTH_RADIUS_KM * c)
+}
+
+/// Exact cube-metric hexagon distance between two valid cells at the same resolution.
+pub fn grid_distance(a: HexCell, b: HexCell) -> Result<u64, HexError> {
+    let ra = HexCell.resolution(a)?
+    let rb = HexCell.resolution(b)?
+    if ra != rb {
+        return .Err(.InvalidResolution)
+    }
+    let ca = HexCell.cube(a)?
+    let cb = HexCell.cube(b)?
+    .Ok(CubeCoord.distance(ca, cb))
+}
+
+/// Returns the hollow ring of cells at exact grid distance `k` from `origin` (`1` cell for `k == 0`, `6*k` cells for `k >= 1`).
+pub fn grid_ring(origin: HexCell, k: u32) -> Result<Vec<HexCell>, HexError> {
+    let res = HexCell.resolution(origin)?
+    if k > MAX_RING_K {
+        return .Err(.LimitExceeded)
+    }
+    if k == 0u32 {
+        let single: Vec<HexCell> = Vec.with_capacity<HexCell>(1u64)
+        single.push(origin)
+        return .Ok(single)
+    }
+    let ax = HexCell.axial(origin)?
+    let ki = k.to_i64()
+    let count = 6u64 * k.to_u64()
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(count)
+    let cur_q = ax.q + ki * DIR_Q[4u64]
+    let cur_r = ax.r + ki * DIR_R[4u64]
+    for side in 0u64..6u64 {
+        let dq = DIR_Q[side]
+        let dr = DIR_R[side]
+        for _step in 0u32..k {
+            out.push(pack_cell(res, cur_q, cur_r)?)
+            cur_q += dq
+            cur_r += dr
+        }
+    }
+    .Ok(out)
+}
+
+/// Returns the filled `k`-ring disk of `1 + 3*k*(k+1)` cells centered on `origin`, bounded by `k <= 32`.
+pub fn grid_disk(origin: HexCell, k: u32) -> Result<Vec<HexCell>, HexError> {
+    let _res = HexCell.resolution(origin)?
+    if k > MAX_DISK_K {
+        return .Err(.LimitExceeded)
+    }
+    let ku = k.to_u64()
+    let total = 1u64 + 3u64 * ku * (ku + 1u64)
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(total)
+    for ring_idx in 0u32..(k + 1u32) {
+        let ring = grid_ring(origin, ring_idx)?
+        for i in 0u64..ring.len() {
+            out.push(ring[i])
+        }
+    }
+    .Ok(out)
+}
+
+// Exact Eisenstein aperture-7 inverse of (Q + R*omega)*(2 + omega) + child_offset.
+priv fn step_to_parent(q: i64, r: i64) -> AxialCoord {
+    let m = (3i64 * q + r) % 7i64
+    let rem = if m < 0i64 { m + 7i64 } else { m }
+    let dq = 0i64
+    let dr = 0i64
+    if rem == 1i64 {
+        dr = 1i64
+    } else if rem == 2i64 {
+        dq = 1i64
+        dr = -1i64
+    } else if rem == 3i64 {
+        dq = 1i64
+    } else if rem == 4i64 {
+        dq = -1i64
+    } else if rem == 5i64 {
+        dq = -1i64
+        dr = 1i64
+    } else if rem == 6i64 {
+        dr = -1i64
+    }
+    let qc = q - dq
+    let rc = r - dr
+    AxialCoord {
+        q: (3i64 * qc + rc) / 7i64,
+        r: (2i64 * rc - qc) / 7i64,
+    }
+}
+
+/// Returns the unique ancestor cell of `cell` at resolution `parent_res <= cell.resolution()`.
+pub fn cell_to_parent(cell: HexCell, parent_res: u8) -> Result<HexCell, HexError> {
+    let res = HexCell.resolution(cell)?
+    if parent_res > MAX_RESOLUTION || parent_res > res {
+        return .Err(.InvalidResolution)
+    }
+    if parent_res == res {
+        return .Ok(cell)
+    }
+    let ax = HexCell.axial(cell)?
+    let steps = res - parent_res
+    for _s in 0u8..steps {
+        ax = step_to_parent(ax.q, ax.r)
+    }
+    pack_cell(parent_res, ax.q, ax.r)
+}
+
+priv fn pow7_checked(depth: u8) -> Result<u64, HexError> {
+    let acc = 1u64
+    for _i in 0u8..depth {
+        if acc > MAX_CHILDREN / 7u64 {
+            return .Err(.LimitExceeded)
+        }
+        acc *= 7u64
+    }
+    .Ok(acc)
+}
+
+/// Returns all `7^(child_res - cell.resolution())` descendant cells of `cell` at `child_res`.
+pub fn cell_to_children(cell: HexCell, child_res: u8) -> Result<Vec<HexCell>, HexError> {
+    let res = HexCell.resolution(cell)?
+    if child_res > MAX_RESOLUTION || child_res < res {
+        return .Err(.InvalidResolution)
+    }
+    let depth = child_res - res
+    let final_count = pow7_checked(depth)?
+    let cur: Vec<AxialCoord> = Vec.with_capacity<AxialCoord>(1u64)
+    cur.push(HexCell.axial(cell)?)
+    for _step in 0u8..depth {
+        let next: Vec<AxialCoord> = Vec.with_capacity<AxialCoord>(cur.len() * 7u64)
+        for i in 0u64..cur.len() {
+            let p = cur[i]
+            let qc = 2i64 * p.q - p.r
+            let rc = p.q + 3i64 * p.r
+            for d in 0u64..7u64 {
+                next.push(AxialCoord {
+                    q: qc + CHILD_DQ[d],
+                    r: rc + CHILD_DR[d],
+                })
+            }
+        }
+        cur = move next
+    }
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(final_count)
+    for i in 0u64..cur.len() {
+        out.push(pack_cell(child_res, cur[i].q, cur[i].r)?)
+    }
+    .Ok(out)
+}
+
+priv fn sift_down_u64(mut arr: Vec<u64>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if arr[swap_idx] < arr[left] {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && arr[swap_idx] < arr[right] {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_u64(mut arr: Vec<u64>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_u64(mut arr, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end_excl]
+        arr[end_excl] = tmp
+        sift_down_u64(mut arr, 0u64, end_excl)
+    }
+}
+
+@derive(Copy)
+priv struct ParentChild {
+    parent_raw: u64,
+    child_raw: u64,
+}
+
+priv fn pc_less(a: ParentChild, b: ParentChild) -> bool {
+    a.parent_raw < b.parent_raw || (a.parent_raw == b.parent_raw && a.child_raw < b.child_raw)
+}
+
+priv fn sift_down_pc(mut arr: Vec<ParentChild>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if pc_less(arr[swap_idx], arr[left]) {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && pc_less(arr[swap_idx], arr[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_pc(mut arr: Vec<ParentChild>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sift_down_pc(mut arr, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end_excl]
+        arr[end_excl] = tmp
+        sift_down_pc(mut arr, 0u64, end_excl)
+    }
+}
+
+priv fn dedup_sorted_u64(sorted: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(sorted.len())
+    for i in 0u64..sorted.len() {
+        let v = sorted[i]
+        if i == 0u64 || v != sorted[i - 1u64] {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Losslessly compacts `cells` by replacing every complete 7-child sibling set with its parent cell.
+pub fn compact_cells(cells: [HexCell]) -> Result<Vec<HexCell>, HexError> {
+    let n = cells.len()
+    if n > MAX_BATCH_CELLS {
+        return .Err(.LimitExceeded)
+    }
+    if n == 0u64 {
+        let empty: Vec<HexCell> = []
+        return .Ok(empty)
+    }
+
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(11u64)
+    for _r in 0u64..11u64 {
+        let b: Vec<u64> = []
+        buckets.push(move b)
+    }
+    for i in 0u64..n {
+        let c = cells[i]
+        let res = HexCell.resolution(c)?
+        buckets[res.to_u64()].push(c.raw)
+    }
+
+    let kept_raw: Vec<u64> = []
+    let r = MAX_RESOLUTION.to_u64()
+    while r > 0u64 {
+        let cur = buckets[r]
+        if cur.len() > 0u64 {
+            sort_u64(mut cur)
+            let uniq = dedup_sorted_u64(cur)
+            let pairs: Vec<ParentChild> = Vec.with_capacity<ParentChild>(uniq.len())
+            let parent_res = (r - 1u64).to_u8()
+            for i in 0u64..uniq.len() {
+                let child = HexCell { raw: uniq[i] }
+                let parent = cell_to_parent(child, parent_res)?
+                pairs.push(ParentChild { parent_raw: parent.raw, child_raw: child.raw })
+            }
+            sort_pc(mut pairs)
+
+            let idx = 0u64
+            while idx < pairs.len() {
+                let p_raw = pairs[idx].parent_raw
+                let run_end = idx + 1u64
+                while run_end < pairs.len() && pairs[run_end].parent_raw == p_raw {
+                    run_end += 1u64
+                }
+                let run_len = run_end - idx
+                if run_len == 7u64 {
+                    buckets[r - 1u64].push(p_raw)
+                } else {
+                    for k in idx..run_end {
+                        kept_raw.push(pairs[k].child_raw)
+                    }
+                }
+                idx = run_end
+            }
+        }
+        r -= 1u64
+    }
+
+    let top = buckets[0u64]
+    if top.len() > 0u64 {
+        sort_u64(mut top)
+        let uniq_top = dedup_sorted_u64(top)
+        for i in 0u64..uniq_top.len() {
+            kept_raw.push(uniq_top[i])
+        }
+    }
+
+    sort_u64(mut kept_raw)
+    let final_raw = dedup_sorted_u64(kept_raw)
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(final_raw.len())
+    for i in 0u64..final_raw.len() {
+        out.push(HexCell { raw: final_raw[i] })
+    }
+    .Ok(out)
+}
+
+/// Expands compacted `cells` to uniform resolution `target_res`, failing if any cell is finer than `target_res`.
+pub fn uncompact_cells(cells: [HexCell], target_res: u8) -> Result<Vec<HexCell>, HexError> {
+    if target_res > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if cells.len() > MAX_BATCH_CELLS {
+        return .Err(.LimitExceeded)
+    }
+    let raw_out: Vec<u64> = []
+    for i in 0u64..cells.len() {
+        let c = cells[i]
+        let res = HexCell.resolution(c)?
+        if res > target_res {
+            return .Err(.InvalidResolution)
+        }
+        let depth = target_res - res
+        let add_count = pow7_checked(depth)?
+        if raw_out.len() + add_count > MAX_BATCH_CELLS {
+            return .Err(.LimitExceeded)
+        }
+        if depth == 0u8 {
+            raw_out.push(c.raw)
+        } else {
+            let children = cell_to_children(c, target_res)?
+            for j in 0u64..children.len() {
+                raw_out.push(children[j].raw)
+            }
+        }
+    }
+    sort_u64(mut raw_out)
+    let uniq = dedup_sorted_u64(raw_out)
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(uniq.len())
+    for i in 0u64..uniq.len() {
+        out.push(HexCell { raw: uniq[i] })
+    }
+    .Ok(out)
+}
+
+priv fn point_on_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    let eps = 1.0e-11f64
+    let min_x = std.f64.min(x1, x2) - eps
+    let max_x = std.f64.max(x1, x2) + eps
+    let min_y = std.f64.min(y1, y2) - eps
+    let max_y = std.f64.max(y1, y2) + eps
+    if px < min_x || px > max_x || py < min_y || py > max_y {
+        return false
+    }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len2 = dx * dx + dy * dy
+    if len2 <= eps * eps {
+        return (px - x1) * (px - x1) + (py - y1) * (py - y1) <= eps * eps
+    }
+    let cross = (px - x1) * dy - (py - y1) * dx
+    cross * cross <= eps * eps * len2
+}
+
+priv fn point_in_ring(px: f64, py: f64, xs: [f64], ys: [f64]) -> bool {
+    let n = xs.len()
+    let inside = false
+    let j = n - 1u64
+    for i in 0u64..n {
+        let xi = xs[i]
+        let yi = ys[i]
+        let xj = xs[j]
+        let yj = ys[j]
+        if point_on_segment(px, py, xi, yi, xj, yj) {
+            return true
+        }
+        let crosses = (yi > py) != (yj > py)
+        if crosses {
+            let x_int = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < x_int {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn ceil_i64(v: f64) -> i64 {
+    (-std.f64.floor(-v)).to_i64()
+}
+
+/// Fills a geographic polygon ring with all resolution-`res` cells whose centers lie inside `ring`, bounded by `max_cells`.
+pub fn polygon_to_cells(ring: [GeoCoord], res: u8, max_cells: u64) -> Result<Vec<HexCell>, HexError> {
+    if res > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    let raw_len = ring.len()
+    if raw_len < 3u64 {
+        return .Err(.InvalidPolygon)
+    }
+    for i in 0u64..raw_len {
+        if !GeoCoord.is_valid(ring[i]) {
+            return .Err(.InvalidCoord)
+        }
+    }
+
+    let n = raw_len
+    if n >= 4u64
+        && std.f64.abs(ring[0u64].lat_deg - ring[n - 1u64].lat_deg) <= 1.0e-12f64
+        && std.f64.abs(ring[0u64].lon_deg - ring[n - 1u64].lon_deg) <= 1.0e-12f64
+    {
+        n -= 1u64
+    }
+    if n < 3u64 {
+        return .Err(.InvalidPolygon)
+    }
+
+    // Unwrap longitudes continuously across the antimeridian so the bounding box stays compact.
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n)
+    let cur_lon = ring[0u64].lon_deg
+    xs.push(cur_lon)
+    ys.push(ring[0u64].lat_deg)
+    let unwrapped_shift = false
+    for i in 1u64..n {
+        let target = ring[i].lon_deg
+        let delta = target - cur_lon
+        while delta > 180.0f64 {
+            delta -= 360.0f64
+            unwrapped_shift = true
+        }
+        while delta < -180.0f64 {
+            delta += 360.0f64
+            unwrapped_shift = true
+        }
+        cur_lon += delta
+        xs.push(cur_lon)
+        ys.push(ring[i].lat_deg)
+    }
+
+    // Reject zero-area / collinear degenerate polygons.
+    let area2 = 0.0f64
+    let j_prev = n - 1u64
+    for i in 0u64..n {
+        area2 += xs[j_prev] * ys[i] - xs[i] * ys[j_prev]
+        j_prev = i
+    }
+    if std.f64.abs(area2) <= 1.0e-15f64 {
+        return .Err(.InvalidPolygon)
+    }
+
+    let min_x = xs[0u64]
+    let max_x = xs[0u64]
+    let min_y = ys[0u64]
+    let max_y = ys[0u64]
+    for i in 1u64..n {
+        min_x = std.f64.min(min_x, xs[i])
+        max_x = std.f64.max(max_x, xs[i])
+        min_y = std.f64.min(min_y, ys[i])
+        max_y = std.f64.max(max_y, ys[i])
+    }
+
+    let basis = resolution_basis(res)
+    let c0 = plane_to_frac_axial(min_x, min_y, basis)
+    let c1 = plane_to_frac_axial(max_x, min_y, basis)
+    let c2 = plane_to_frac_axial(max_x, max_y, basis)
+    let c3 = plane_to_frac_axial(min_x, max_y, basis)
+
+    let min_qf = std.f64.min(std.f64.min(c0.x, c1.x), std.f64.min(c2.x, c3.x))
+    let max_qf = std.f64.max(std.f64.max(c0.x, c1.x), std.f64.max(c2.x, c3.x))
+    let min_rf = std.f64.min(std.f64.min(c0.y, c1.y), std.f64.min(c2.y, c3.y))
+    let max_rf = std.f64.max(std.f64.max(c0.y, c1.y), std.f64.max(c2.y, c3.y))
+
+    let q_min = std.f64.floor(min_qf).to_i64() - 1i64
+    let q_max = ceil_i64(max_qf) + 1i64
+    let r_min = std.f64.floor(min_rf).to_i64() - 1i64
+    let r_max = ceil_i64(max_rf) + 1i64
+
+    let q_span = (q_max - q_min + 1i64).to_u64()
+    let r_span = (r_max - r_min + 1i64).to_u64()
+    if q_span == 0u64 || r_span == 0u64 || q_span > MAX_POLYGON_SCAN / r_span {
+        return .Err(.LimitExceeded)
+    }
+
+    let raw_hits: Vec<u64> = []
+    let q = q_min
+    while q <= q_max {
+        let r = r_min
+        while r <= r_max {
+            let center = axial_to_plane(AxialCoord { q: q, r: r }, basis)
+            if center.x >= min_x - 1.0e-9f64
+                && center.x <= max_x + 1.0e-9f64
+                && center.y >= min_y - 1.0e-9f64
+                && center.y <= max_y + 1.0e-9f64
+                && point_in_ring(center.x, center.y, xs, ys)
+            {
+                if raw_hits.len() >= max_cells {
+                    return .Err(.LimitExceeded)
+                }
+                let cell = if unwrapped_shift && (center.x < -180.0f64 || center.x > 180.0f64) {
+                    lat_lon_to_cell(plane_to_geo(center), res)?
+                } else {
+                    pack_cell(res, q, r)?
+                }
+                raw_hits.push(cell.raw)
+            }
+            r += 1i64
+        }
+        q += 1i64
+    }
+
+    sort_u64(mut raw_hits)
+    let uniq = dedup_sorted_u64(raw_hits)
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(uniq.len())
+    for i in 0u64..uniq.len() {
+        out.push(HexCell { raw: uniq[i] })
+    }
+    .Ok(out)
+}

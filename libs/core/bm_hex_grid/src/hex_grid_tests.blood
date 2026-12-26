@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+namespace bm_hex_grid
+
+priv fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= tol
+}
+
+priv fn cells_equal(a: [HexCell], b: [HexCell]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cell_in_slice(target: HexCell, items: [HexCell]) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+test "1. Lat/lon <-> cell round-trip error bounds across resolutions 0..=10" {
+    let samples: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 },
+        GeoCoord { lat_deg: 37.7749f64, lon_deg: -122.4194f64 },
+        GeoCoord { lat_deg: 51.5074f64, lon_deg: -0.1278f64 },
+        GeoCoord { lat_deg: -33.8688f64, lon_deg: 151.2093f64 },
+        GeoCoord { lat_deg: 0.25f64, lon_deg: 179.99f64 },
+        GeoCoord { lat_deg: -0.25f64, lon_deg: -179.99f64 },
+        GeoCoord { lat_deg: 89.5f64, lon_deg: 45.0f64 },
+        GeoCoord { lat_deg: -89.5f64, lon_deg: -135.0f64 },
+    ]
+    for res in 0u8..11u8 {
+        let max_km = match cell_radius_km(res) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        for i in 0u64..samples.len() {
+            let pt = samples[i]
+            let cell = match lat_lon_to_cell(pt, res) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            assert HexCell.is_valid(cell)
+            let got_res = match HexCell.resolution(cell) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            assert got_res == res
+            let center = match cell_to_lat_lon(cell) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            assert GeoCoord.is_valid(center)
+            let dist = match haversine_km(pt, center) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            assert dist <= max_km + 1.0e-6f64
+        }
+    }
+    // Cell centers in the interior map strictly back to the same cell.
+    let sf = GeoCoord { lat_deg: 37.7749f64, lon_deg: -122.4194f64 }
+    for res in 0u8..11u8 {
+        let c1 = match lat_lon_to_cell(sf, res) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let ctr = match cell_to_lat_lon(c1) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let c2 = match lat_lon_to_cell(ctr, res) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert c1 == c2
+    }
+}
+
+test "2. grid_disk counts (1, 7, 19, 37), grid_ring counts (1, 6, 12, 18), and grid_distance symmetry" {
+    let origin = match lat_lon_to_cell(GeoCoord { lat_deg: 40.7128f64, lon_deg: -74.0060f64 }, 5u8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let expected_disk: [u64; 4] = [1u64, 7u64, 19u64, 37u64]
+    let expected_ring: [u64; 4] = [1u64, 6u64, 12u64, 18u64]
+    for k in 0u32..4u32 {
+        let disk = match grid_disk(origin, k) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let ring = match grid_ring(origin, k) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert disk.len() == expected_disk[k.to_u64()]
+        assert ring.len() == expected_ring[k.to_u64()]
+        // Every ring cell has exact distance k and is distinct.
+        for i in 0u64..ring.len() {
+            let d = match grid_distance(origin, ring[i]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            let d_rev = match grid_distance(ring[i], origin) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            assert d == k.to_u64()
+            assert d_rev == d
+            for j in (i + 1u64)..ring.len() {
+                assert ring[i] != ring[j]
+            }
+        }
+        // Every disk cell has distance <= k.
+        for i in 0u64..disk.len() {
+            let d = match grid_distance(origin, disk[i]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+            assert d <= k.to_u64()
+        }
+    }
+    // Bound enforcement on grid_disk k > 32.
+    let over_disk = grid_disk(origin, MAX_DISK_K + 1u32)
+    assert match over_disk { .Err(.LimitExceeded) => true, _ => false }
+
+    // Triangle inequality and symmetry across arbitrary distant cells.
+    let a = match lat_lon_to_cell(GeoCoord { lat_deg: 35.6762f64, lon_deg: 139.6503f64 }, 4u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let b = match lat_lon_to_cell(GeoCoord { lat_deg: 48.8566f64, lon_deg: 2.3522f64 }, 4u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let c = match lat_lon_to_cell(GeoCoord { lat_deg: -23.5505f64, lon_deg: -46.6333f64 }, 4u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let dab = match grid_distance(a, b) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let dba = match grid_distance(b, a) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let dbc = match grid_distance(b, c) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let dac = match grid_distance(a, c) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let daa = match grid_distance(a, a) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert daa == 0u64
+    assert dab == dba
+    assert dac <= dab + dbc
+}
+
+test "3. Exact parent/child aperture-7 hierarchy invariant across multi-level expansion" {
+    let root = match lat_lon_to_cell(GeoCoord { lat_deg: 12.34f64, lon_deg: -56.78f64 }, 2u8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let root_center = match cell_to_lat_lon(root) { .Ok(v) => v, .Err(_) => { assert false; return } }
+
+    let children1 = match cell_to_children(root, 3u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert children1.len() == 7u64
+    // Digit-0 child center matches parent center identically.
+    let center_child_geo = match cell_to_lat_lon(children1[0u64]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert approx_f64(center_child_geo.lat_deg, root_center.lat_deg, 1.0e-10f64)
+    assert approx_f64(center_child_geo.lon_deg, root_center.lon_deg, 1.0e-10f64)
+    for i in 0u64..children1.len() {
+        let p = match cell_to_parent(children1[i], 2u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert p == root
+    }
+
+    let children3 = match cell_to_children(root, 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert children3.len() == 343u64
+    for i in 0u64..children3.len() {
+        let p2 = match cell_to_parent(children3[i], 2u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert p2 == root
+        let p3 = match cell_to_parent(children3[i], 3u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert cell_in_slice(p3, children1)
+    }
+
+    // Excessive expansion fails closed with LimitExceeded.
+    let too_deep = cell_to_children(root, 8u8)
+    assert match too_deep { .Err(.LimitExceeded) => true, _ => false }
+}
+
+test "4. Lossless compact_cells -> uncompact_cells round-trip" {
+    let base = match lat_lon_to_cell(GeoCoord { lat_deg: 37.5f64, lon_deg: -122.2f64 }, 3u8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    // All 49 grandchildren of `base` at res 5 compact strictly to `[base]`.
+    let full49 = match cell_to_children(base, 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert full49.len() == 49u64
+    let compacted_single = match compact_cells(full49) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert compacted_single.len() == 1u64
+    assert compacted_single[0u64] == base
+
+    let expanded49 = match uncompact_cells(compacted_single, 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert expanded49.len() == 49u64
+    // Normalize original order via uncompact_cells(full49, 5) for set equality.
+    let norm49 = match uncompact_cells(full49, 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert cells_equal(expanded49, norm49)
+
+    // Partial set: 49 grandchildren + 3 cells from a neighboring res-3 cell -> 4 compacted cells.
+    let ring1 = match grid_ring(base, 1u32) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let neighbor_kids = match cell_to_children(ring1[0u64], 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let mixed: Vec<HexCell> = []
+    for i in 0u64..full49.len() {
+        mixed.push(full49[i])
+    }
+    mixed.push(neighbor_kids[0u64])
+    mixed.push(neighbor_kids[1u64])
+    mixed.push(neighbor_kids[2u64])
+    // Also inject a duplicate to verify deduplication.
+    mixed.push(neighbor_kids[0u64])
+
+    let compacted_mixed = match compact_cells(mixed) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert compacted_mixed.len() == 4u64
+    assert cell_in_slice(base, compacted_mixed)
+
+    let uncompacted_mixed = match uncompact_cells(compacted_mixed, 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert uncompacted_mixed.len() == 52u64
+    let expected_mixed = match uncompact_cells(mixed, 5u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert cells_equal(uncompacted_mixed, expected_mixed)
+
+    // Uncompacting to a coarser resolution fails closed.
+    let bad_uncompact = uncompact_cells(compacted_mixed, 4u8)
+    assert match bad_uncompact { .Err(.InvalidResolution) => true, _ => false }
+}
+
+test "5. polygon_to_cells fill, cell_boundary 6-vertex regularity, and haversine_km accuracy" {
+    // NYC to London great-circle distance (~5570 km).
+    let nyc = GeoCoord { lat_deg: 40.7128f64, lon_deg: -74.0060f64 }
+    let lon = GeoCoord { lat_deg: 51.5074f64, lon_deg: -0.1278f64 }
+    let nyc_lon = match haversine_km(nyc, lon) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert approx_f64(nyc_lon, 5570.2f64, 5.0f64)
+    let zero_d = match haversine_km(nyc, nyc) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert approx_f64(zero_d, 0.0f64, 1.0e-12f64)
+
+    // Equatorial cell boundary: all 6 vertices equidistant from center and adjacent vertices equally spaced.
+    let eq_cell = match lat_lon_to_cell(GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 }, 4u8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let eq_center = match cell_to_lat_lon(eq_cell) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let verts = match cell_boundary(eq_cell) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert verts.len() == 6u64
+    let r_expected = match cell_radius_km(4u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    for k in 0u64..6u64 {
+        let d_center = match haversine_km(eq_center, verts[k]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert approx_f64(d_center, r_expected, 0.25f64)
+        let d_edge = match haversine_km(verts[k], verts[(k + 1u64) % 6u64]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert approx_f64(d_edge, r_expected, 0.25f64)
+    }
+
+    // Polygon fill over a 4x4 degree box at resolution 4.
+    let box_ring: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 36.0f64, lon_deg: -122.0f64 },
+        GeoCoord { lat_deg: 36.0f64, lon_deg: -118.0f64 },
+        GeoCoord { lat_deg: 40.0f64, lon_deg: -118.0f64 },
+        GeoCoord { lat_deg: 40.0f64, lon_deg: -122.0f64 },
+        GeoCoord { lat_deg: 36.0f64, lon_deg: -122.0f64 },
+    ]
+    let filled = match polygon_to_cells(box_ring, 4u8, 1000u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert filled.len() >= 15u64
+    let mid_cell = match lat_lon_to_cell(GeoCoord { lat_deg: 38.0f64, lon_deg: -120.0f64 }, 4u8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert cell_in_slice(mid_cell, filled)
+    for i in 0u64..filled.len() {
+        let ctr = match cell_to_lat_lon(filled[i]) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        assert ctr.lat_deg >= 35.999f64 && ctr.lat_deg <= 40.001f64
+        assert ctr.lon_deg >= -122.001f64 && ctr.lon_deg <= -117.999f64
+    }
+
+    // Strict max_cells limit enforcement.
+    let capped = polygon_to_cells(box_ring, 4u8, 3u64)
+    assert match capped { .Err(.LimitExceeded) => true, _ => false }
+}
+
+test "6. Hex string encode/decode round-trip and fail-closed error handling" {
+    let cell = match lat_lon_to_cell(GeoCoord { lat_deg: -33.8688f64, lon_deg: 151.2093f64 }, 7u8) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let hex = match HexCell.to_hex_str(cell) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert hex.len() == 16u64
+    let decoded = match HexCell.from_hex_str(hex) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert decoded == cell
+
+    // Fail-closed rejection of invalid hex strings and corrupt cell IDs.
+    assert match HexCell.from_hex_str("") { .Err(.InvalidCell) => true, _ => false }
+    assert match HexCell.from_hex_str("8070") { .Err(.InvalidCell) => true, _ => false }
+    assert match HexCell.from_hex_str("807080000080000z") { .Err(.InvalidCell) => true, _ => false }
+    assert match HexCell.from_hex_str("0000000000000000") { .Err(.InvalidCell) => true, _ => false }
+    assert match HexCell.from_hex_str("80b0800000800000") { .Err(.InvalidCell) => true, _ => false }
+    assert !HexCell.is_valid(HexCell { raw: 0u64 })
+    assert match HexCell.to_hex_str(HexCell { raw: 0u64 }) { .Err(.InvalidCell) => true, _ => false }
+
+    // Fail-closed rejection of NaN, Inf, and out-of-range coordinates.
+    let nan = std.f64.from_bits(0x7ff8000000000000u64)
+    let inf = std.f64.from_bits(0x7ff0000000000000u64)
+    assert match GeoCoord.new(nan, 0.0f64) { .Err(.InvalidCoord) => true, _ => false }
+    assert match GeoCoord.new(0.0f64, inf) { .Err(.InvalidCoord) => true, _ => false }
+    assert match lat_lon_to_cell(GeoCoord { lat_deg: 90.001f64, lon_deg: 0.0f64 }, 3u8) { .Err(.InvalidCoord) => true, _ => false }
+    assert match lat_lon_to_cell(GeoCoord { lat_deg: 0.0f64, lon_deg: -180.001f64 }, 3u8) { .Err(.InvalidCoord) => true, _ => false }
+    assert match haversine_km(GeoCoord { lat_deg: nan, lon_deg: 0.0f64 }, GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 }) {
+        .Err(.InvalidCoord) => true,
+        _ => false,
+    }
+
+    // Fail-closed rejection of bad resolutions, mismatched-resolution distances, bad cubes, and bad polygons.
+    assert match lat_lon_to_cell(GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 }, 11u8) { .Err(.InvalidResolution) => true, _ => false }
+    let r2 = match lat_lon_to_cell(GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 }, 2u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let r3 = match lat_lon_to_cell(GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 }, 3u8) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert match grid_distance(r2, r3) { .Err(.InvalidResolution) => true, _ => false }
+    assert match cell_to_parent(r2, 3u8) { .Err(.InvalidResolution) => true, _ => false }
+    assert match cell_to_children(r3, 2u8) { .Err(.InvalidResolution) => true, _ => false }
+    assert match CubeCoord.new(1i64, 1i64, 1i64) { .Err(.InvalidCoord) => true, _ => false }
+    assert match polygon_to_cells([GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 }, GeoCoord { lat_deg: 1.0f64, lon_deg: 1.0f64 }], 3u8, 100u64) {
+        .Err(.InvalidPolygon) => true,
+        _ => false,
+    }
+    let collinear: Vec<GeoCoord> = [
+        GeoCoord { lat_deg: 0.0f64, lon_deg: 0.0f64 },
+        GeoCoord { lat_deg: 1.0f64, lon_deg: 1.0f64 },
+        GeoCoord { lat_deg: 2.0f64, lon_deg: 2.0f64 },
+    ]
+    assert match polygon_to_cells(collinear, 3u8, 100u64) { .Err(.InvalidPolygon) => true, _ => false }
+}
