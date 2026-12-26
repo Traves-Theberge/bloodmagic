@@ -35,7 +35,7 @@ struct StorageBenchUniforms {
     float4 sw_col[2];           // 480..512: (r, g, b, active_01)
 
     float4 card_rect[4];        // 512..576: (x, y, w, h)
-    float4 card_fx[4];          // 576..640: (r, g, b, flash_glow)
+    float4 card_fx[4];          // 576..640: (r, g, b, active_01)
     float4 card_spark[16];      // 640..896: 4 cards x 16 sparkline samples
 };
 
@@ -76,14 +76,31 @@ constant uint SE_TILE_RECT_CAP = 512u;
 constant uint SE_TILE_LINE_CAP = 512u;
 constant uint SE_TILE_DOT_CAP = 256u;
 
+// PostIndustrial Prestige linear-space palette constants (exact sRGB -> linear)
+constant float3 SE_BED    = float3(0.00152f, 0.00182f, 0.00213f); // #050607
+constant float3 SE_FACE   = float3(0.00439f, 0.00518f, 0.00605f); // #0e1012
+constant float3 SE_RAISED = float3(0.01096f, 0.01298f, 0.01520f); // #1b1e21
+constant float3 SE_RULE   = float3(0.02956f, 0.03560f, 0.04092f); // #303539
+constant float3 SE_EDGE   = float3(0.13843f, 0.16513f, 0.17789f); // #687175
+constant float3 SE_INK    = float3(0.89627f, 0.88792f, 0.83077f); // #f3f2eb
+constant float3 SE_SEC    = float3(0.55834f, 0.59720f, 0.59720f); // #c5cbcb
+constant float3 SE_MUTED  = float3(0.33716f, 0.38643f, 0.40198f); // #9da7aa
+constant float3 SE_ORANGE = float3(1.00000f, 0.16513f, 0.04667f); // #ff713d
+constant float3 SE_ICE    = float3(0.33245f, 0.59720f, 0.70838f); // #9ccbdb
+constant float3 SE_OK     = float3(0.32778f, 0.68669f, 0.44520f); // #9bd8b2
+constant float3 SE_WARN   = float3(0.92158f, 0.59720f, 0.17144f); // #f6cb73
+constant float3 SE_FAULT  = float3(1.00000f, 0.21953f, 0.18116f); // #ff8176
+
+static inline float se_srgb_to_lin(float c) {
+    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
 static inline float4 se_unpack_lin(uint p) {
-    float4 s = float4(
-        float(p & 255u) / 255.0f,
-        float((p >> 8u) & 255u) / 255.0f,
-        float((p >> 16u) & 255u) / 255.0f,
-        float((p >> 24u) & 255u) / 255.0f
-    );
-    return float4(pow(max(s.rgb, 0.0f), float3(2.2f)), s.a);
+    float r = float(p & 255u) / 255.0f;
+    float g = float((p >> 8u) & 255u) / 255.0f;
+    float b = float((p >> 16u) & 255u) / 255.0f;
+    float a = float((p >> 24u) & 255u) / 255.0f;
+    return float4(se_srgb_to_lin(r), se_srgb_to_lin(g), se_srgb_to_lin(b), a);
 }
 
 static inline float3 se_over(float3 dst, float3 src, float a) {
@@ -91,12 +108,14 @@ static inline float3 se_over(float3 dst, float3 src, float a) {
     return dst * (1.0f - c) + src * c;
 }
 
-static inline float se_sd_round_box(float2 p, float4 box, float r) {
-    float2 half_sz = box.zw * 0.5f;
-    float2 c = box.xy + half_sz;
-    float cr = min(r, min(half_sz.x, half_sz.y));
-    float2 q = fabs(p - c) - (half_sz - cr);
-    return length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - cr;
+static inline bool se_in_box(float2 p, float4 box) {
+    return p.x >= box.x && p.x < box.x + box.z && p.y >= box.y && p.y < box.y + box.w;
+}
+
+static inline bool se_on_border_1px(float2 p, float4 box) {
+    if (!se_in_box(p, box)) return false;
+    return p.x < box.x + 1.0f || p.x >= box.x + box.z - 1.0f
+        || p.y < box.y + 1.0f || p.y >= box.y + box.w - 1.0f;
 }
 
 static inline float se_sd_seg(float2 p, float2 a, float2 b) {
@@ -129,71 +148,50 @@ static inline float2 se_sample_phosphor(device const float2* grid, float2 uv) {
     return mix(mix(a, b, fx), mix(c, d, fx), fy);
 }
 
+// Crisp 0px square PostIndustrial rectangle primitive (zero rounded corners, zero foggy bloom)
 static inline void se_apply_rect(
     thread float3& col, thread float& bloom,
     float2 p, float2 uv, RectCmd rc, float aa, constant SurfaceFxUniforms& sfx
 ) {
-    float4 fc = se_unpack_lin(rc.fill_rgba);
-    if ((rc.flags & 127u) == 0u && rc.radius <= 0.01f && rc.border_w <= 0.01f) {
-        if (fc.a > 0.001f && p.x >= rc.x && p.x <= rc.x + rc.w && p.y >= rc.y && p.y <= rc.y + rc.h) {
-            col = (fc.a >= 0.995f) ? fc.rgb : se_over(col, fc.rgb, fc.a);
-        }
-        return;
-    }
     float4 box = float4(rc.x, rc.y, rc.w, rc.h);
-    float4 bc = se_unpack_lin(rc.border_rgba);
-    float d = se_sd_round_box(p, box, rc.radius);
+    if (!se_in_box(p, box)) return;
 
-    // 1: Floating elevation shadow
-    if ((rc.flags & 1u) != 0u && d > -1.0f && d < 20.0f) {
-        float sd_sh = se_sd_round_box(p - float2(0.0f, 3.5f), box, rc.radius);
-        if (sd_sh > -1.0f) {
-            col = se_over(col, float3(0.0f), exp(-max(sd_sh, 0.0f) * 0.18f) * 0.48f);
-        }
-    }
-    // 4: Optical glow aura
-    if ((rc.flags & 4u) != 0u && d > -2.0f && d < 16.0f) {
-        float halo = exp(-max(d, 0.0f) * 0.24f) * bc.a;
-        col += bc.rgb * halo * 0.24f;
-        bloom += halo * 0.26f;
-    }
-    // Fill with subtle smoked-glass / well shading
-    if (fc.a > 0.001f && d < aa + 0.5f) {
+    float4 fc = se_unpack_lin(rc.fill_rgba);
+    float4 bc = se_unpack_lin(rc.border_rgba);
+
+    if (fc.a > 0.001f) {
         float3 fill_rgb = fc.rgb;
-        float v_frac = clamp((p.y - rc.y) / max(rc.h, 1.0f), 0.0f, 1.0f);
         if ((rc.flags & 16u) != 0u) {
             float spot = eval_cursor_sheen(sfx, uv);
-            float lift = (1.0f - v_frac) * 0.009f;
-            fill_rgb = fill_rgb + lift + spot * float3(0.006f, 0.007f, 0.010f);
-        } else if ((rc.flags & 32u) != 0u) {
-            float inset = exp(-max(p.y - rc.y, 0.0f) * 0.32f) * 0.010f;
-            fill_rgb = max(fill_rgb - inset, 0.0f);
+            fill_rgb += SE_RULE * (spot * 0.025f);
         }
-        float m = fc.a * smoothstep(aa, -aa, d);
-        col = se_over(col, fill_rgb, m);
-        if ((rc.flags & 4u) != 0u && (fc.r + fc.g + fc.b) > 0.55f) {
-            bloom += m * 0.22f;
-        }
+        col = (fc.a >= 0.995f) ? fill_rgb : se_over(col, fill_rgb, fc.a);
     }
-    // Crisp 1px border + specular top catch-light
+
+    // Optional 2px solid top accent bar (flags & 128u)
+    if ((rc.flags & 128u) != 0u && bc.a > 0.001f && p.y < rc.y + 2.0f) {
+        col = se_over(col, bc.rgb, bc.a);
+        if ((rc.flags & 4u) != 0u) bloom += 0.08f;
+        return;
+    }
+
+    // Crisp 1px square border
     if (rc.border_w > 0.01f && bc.a > 0.001f) {
-        float bd = fabs(d + rc.border_w * 0.5f) - rc.border_w * 0.5f;
-        if (bd < aa + 0.5f) {
+        float bw = max(1.0f, floor(rc.border_w + 0.5f));
+        bool on_edge = (p.x < rc.x + bw || p.x >= rc.x + rc.w - bw
+                     || p.y < rc.y + bw || p.y >= rc.y + rc.h - bw);
+        if (on_edge) {
             float mask = 1.0f;
             if ((rc.flags & 2u) != 0u) {
                 float perim = (p.x - rc.x) + (p.y - rc.y);
                 mask = (fmod(fabs(perim), 10.0f) < 5.5f) ? 1.0f : 0.0f;
             }
             float3 rim_rgb = bc.rgb;
-            float rim_a = bc.a;
-            if ((rc.flags & 16u) != 0u) {
-                float top_edge = smoothstep(3.0f, 0.0f, p.y - rc.y);
-                rim_rgb = mix(rim_rgb, float3(0.75f, 0.82f, 0.92f), top_edge * 0.35f);
-                rim_a = clamp(rim_a + top_edge * 0.22f, 0.0f, 1.0f);
+            if ((rc.flags & 16u) != 0u && p.y < rc.y + bw) {
+                rim_rgb = se_over(rim_rgb, SE_EDGE, 0.25f);
             }
-            float bm = min(rim_a * mask, 1.0f) * smoothstep(aa, -aa, bd);
-            col = se_over(col, rim_rgb, bm);
-            if ((rc.flags & 4u) != 0u) bloom += bm * 0.28f;
+            col = se_over(col, rim_rgb, min(bc.a * mask, 1.0f));
+            if ((rc.flags & 4u) != 0u) bloom += 0.06f;
         }
     }
 }
@@ -202,50 +200,41 @@ static inline void se_apply_line(thread float3& col, thread float& bloom, float2
     float2 a = float2(ln.x0, ln.y0);
     float2 b = float2(ln.x1, ln.y1);
     float d = se_sd_seg(p, a, b) - ln.width * 0.5f;
+    if (d > aa + 2.0f) return;
     float4 c = se_unpack_lin(ln.rgba);
-    if ((ln.flags & 8u) != 0u && d < 12.0f) {
-        float halo = exp(-max(d, 0.0f) * 0.34f) * 0.32f + exp(-max(d, 0.0f) * 0.14f) * 0.10f;
-        col += c.rgb * halo * c.a;
-        bloom += halo * c.a * 0.55f;
+    float mask = 1.0f;
+    if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
+        float2 ba = b - a;
+        float along = dot(p - a, normalize(ba + float2(1.0e-5f, 0.0f)));
+        mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
     }
-    if (d < aa + 1.0f) {
-        float mask = 1.0f;
-        if ((ln.flags & 1u) != 0u && ln.dash_period > 1.0f) {
-            float2 ba = b - a;
-            float along = dot(p - a, normalize(ba + float2(1.0e-5f, 0.0f)));
-            mask = (fmod(max(along, 0.0f), ln.dash_period) < ln.dash_period * 0.56f) ? 1.0f : 0.0f;
-        }
-        float lm = c.a * mask * smoothstep(aa, -aa, d);
-        float3 core = ((ln.flags & 8u) != 0u) ? mix(c.rgb, float3(1.0f, 0.98f, 0.94f), 0.24f) * 1.15f : c.rgb;
-        col = se_over(col, core, lm);
-        if ((ln.flags & 8u) != 0u) bloom += lm * 0.45f;
+    float lm = c.a * mask * smoothstep(aa, -aa, d);
+    col = se_over(col, c.rgb, lm);
+    if ((ln.flags & 8u) != 0u) {
+        float edge = exp(-max(d, 0.0f) * 1.15f) * 0.10f * c.a * mask;
+        col += c.rgb * edge;
+        bloom += lm * 0.14f;
     }
 }
 
 static inline void se_apply_dot(thread float3& col, thread float& bloom, float2 p, DotCmd dt, float aa) {
     float d = length(p - float2(dt.x, dt.y)) - dt.r;
+    if (d > aa + 3.0f) return;
     float4 c = se_unpack_lin(dt.rgba);
-    if (dt.glow > 0.01f && d < dt.r * 3.0f + 12.0f) {
-        float g = exp(-max(d, 0.0f) / max(dt.glow, 0.5f)) * c.a;
-        col += c.rgb * g * 0.44f;
-        bloom += g * 0.55f;
-    }
     if ((dt.flags & 2u) != 0u) {
-        float half_w = ((dt.flags & 4u) != 0u) ? 0.65f : 1.25f;
+        float half_w = ((dt.flags & 4u) != 0u) ? 0.65f : 1.10f;
         float rd = fabs(d) - half_w;
         if (rd < aa + 1.0f) {
-            float m = c.a * smoothstep(aa, -aa, rd);
-            col = se_over(col, c.rgb, m);
+            col = se_over(col, c.rgb, c.a * smoothstep(aa, -aa, rd));
         }
     } else if (d < aa + 1.0f) {
         float m = c.a * smoothstep(aa, -aa, d);
-        float3 core = (dt.glow > 0.5f) ? mix(c.rgb, float3(1.0f, 0.99f, 0.96f), 0.30f) * 1.15f : c.rgb;
-        col = se_over(col, core, m);
-        if (dt.glow > 0.5f) bloom += m * 0.52f;
+        col = se_over(col, c.rgb, m);
+        if (dt.glow > 0.5f) bloom += m * 0.12f;
     }
 }
 
-// Machined lathe-turned aluminum rotary encoder with LED value arc & detents (`bm_tactile_deck`)
+// Machined anodized titanium-steel rotary encoder (zero fuzzy halo)
 static inline void se_draw_knob(
     thread float3& col, thread float& bloom,
     float2 p, float4 geom, float4 arc, float4 kcol,
@@ -261,36 +250,31 @@ static inline void se_draw_knob(
     float hover = arc.w;
     float3 acc = kcol.rgb;
     float arc_r = rad + 8.0f;
-    float arc_half_w = 1.6f;
-
+    float arc_half_w = 1.55f;
     float p_ang = atan2(dp.x, -dp.y);
     float min_ang = -2.3561945f;
     float max_ang =  2.3561945f;
 
-    // 1. Recessed LED value arc track + glowing active LED arc
     float d_ring = fabs(r - arc_r) - arc_half_w;
     if (p_ang >= min_ang - 0.05f && p_ang <= max_ang + 0.05f) {
-        float in_span = smoothstep(min_ang - 0.04f, min_ang + 0.02f, p_ang)
-                      * (1.0f - smoothstep(max_ang - 0.02f, max_ang + 0.04f, p_ang));
-        float track_m = smoothstep(0.95f, -0.65f, d_ring) * in_span;
-        col = se_over(col, float3(0.015f, 0.018f, 0.024f), track_m * 0.94f);
+        float in_span = smoothstep(min_ang - 0.03f, min_ang + 0.02f, p_ang)
+                      * (1.0f - smoothstep(max_ang - 0.02f, max_ang + 0.03f, p_ang));
+        float track_m = smoothstep(0.85f, -0.55f, d_ring) * in_span;
+        col = se_over(col, SE_RULE * 0.72f, track_m);
 
         float a_lo = min(arc.x, arc.y);
         float a_hi = max(arc.x, arc.y);
         if (a_hi - a_lo > 0.01f) {
-            float act_span = smoothstep(a_lo - 0.03f, a_lo + 0.02f, p_ang)
+            float act_span = smoothstep(a_lo - 0.02f, a_lo + 0.02f, p_ang)
                            * (1.0f - smoothstep(a_hi - 0.02f, a_hi + 0.03f, p_ang));
-            float led_core = smoothstep(0.85f, -0.55f, d_ring) * act_span;
-            float led_halo = exp(-max(d_ring, 0.0f) * 0.46f) * act_span;
-            float3 led_c = mix(acc, float3(1.0f, 0.98f, 0.94f), 0.25f * led_core);
-            col += led_c * led_core * (0.95f + 0.22f * hover) + acc * led_halo * (0.20f + 0.12f * hover);
-            bloom += (led_core * 0.42f + led_halo * 0.14f);
+            float led_core = smoothstep(0.75f, -0.50f, d_ring) * act_span;
+            col = se_over(col, acc * (0.94f + 0.06f * hover), led_core);
+            bloom += led_core * 0.12f;
         }
     }
 
-    // 2. Radial detent ticks outside LED arc
     int detents = int(kcol.w + 0.5f);
-    if (detents >= 2 && r >= arc_r + 3.0f && r <= arc_r + 9.0f) {
+    if (detents >= 2 && r >= arc_r + 3.0f && r <= arc_r + 9.2f) {
         float steps = float(detents - 1);
         float u = (p_ang - min_ang) / (max_ang - min_ang);
         if (u >= -0.04f && u <= 1.04f) {
@@ -300,69 +284,61 @@ static inline void se_draw_knob(
             float is_end = (nearest < 0.5f || nearest > steps - 0.5f || fabs(nearest - steps * 0.5f) < 0.5f) ? 1.0f : 0.0f;
             float r0 = arc_r + 3.8f;
             float r1 = arc_r + (is_end > 0.5f ? 7.8f : 6.0f);
-            float dtick = se_sd_seg(dp, td * r0, td * r1) - (is_end > 0.5f ? 0.62f : 0.42f);
+            float dtick = se_sd_seg(dp, td * r0, td * r1) - (is_end > 0.5f ? 0.55f : 0.40f);
             float active_tick = (t_ang <= arc.y + 0.04f) ? 1.0f : 0.0f;
-            float3 tc = mix(float3(0.22f, 0.25f, 0.30f), acc * 0.95f, active_tick * 0.85f);
-            col = se_over(col, tc, smoothstep(0.75f, -0.55f, dtick) * (0.58f + 0.34f * is_end));
+            float3 tc = mix(SE_RULE * 1.4f, acc * 0.85f, active_tick * 0.78f);
+            col = se_over(col, tc, smoothstep(0.70f, -0.45f, dtick) * (0.65f + 0.30f * is_end));
         }
     }
 
-    // 3. Soft directional contact shadow
-    float d_sh = length(p - (c + float2(0.0f, 3.6f))) - (rad + 1.2f);
-    if (d_sh < 12.0f) {
-        col = se_over(col, float3(0.0f), exp(-max(d_sh, 0.0f) * 0.24f) * 0.62f);
+    float d_sh = length(p - (c + float2(0.0f, 2.2f))) - (rad + 0.8f);
+    if (d_sh < 6.0f) {
+        col = se_over(col, SE_BED, exp(-max(d_sh, 0.0f) * 0.55f) * 0.52f);
     }
 
-    // 4. Machined Anodized Obsidian-Titanium Cap
     float d_cap = r - rad;
     if (d_cap < 1.5f) {
-        float cap_m = smoothstep(0.85f, -0.75f, d_cap);
+        float cap_m = smoothstep(0.80f, -0.70f, d_cap);
         float rn = clamp(r / max(rad, 1.0f), 0.0f, 1.0f);
-        float knurl = 0.5f + 0.5f * cos(p_ang * 44.0f);
-        float is_knurl = smoothstep(0.79f, 0.85f, rn);
-        float bevel_ring = exp(-pow((rn - 0.81f) * 26.0f, 2.0f));
-        float lathe = 0.92f + 0.08f * sin(r * 5.0f);
+        float knurl = 0.5f + 0.5f * cos(p_ang * 48.0f);
+        float is_knurl = smoothstep(0.81f, 0.87f, rn);
+        float bevel_ring = exp(-pow((rn - 0.82f) * 28.0f, 2.0f));
+        float lathe = 0.94f + 0.06f * sin(r * 4.8f);
 
         float2 uv = p * inv_vp;
         float2 ldir = normalize(sfx.cursor_light_pos.xy - uv + float2(0.001f, -0.22f));
         float top_light = clamp(0.55f - 0.45f * (dp.y / max(rad, 1.0f)), 0.0f, 1.0f);
-        float cone_spec = pow(max(0.0f, 1.0f - fabs(dot(normalize(dp + float2(1e-4f, 0.0f)), ldir))), 6.0f);
-        float rim_catch = smoothstep(0.85f, 0.99f, rn) * (0.35f + 0.65f * top_light);
+        float cone_spec = pow(max(0.0f, 1.0f - fabs(dot(normalize(dp + float2(1e-4f, 0.0f)), ldir))), 7.0f);
 
-        float3 metal_base = float3(0.017f, 0.019f, 0.024f) * lathe;
-        float3 face_c = metal_base * (0.82f + 0.42f * top_light)
-                      + float3(0.085f, 0.098f, 0.125f) * cone_spec * (1.0f - is_knurl) * (0.45f + 0.35f * hover)
-                      + float3(0.14f, 0.16f, 0.20f) * bevel_ring * (0.35f + 0.45f * top_light);
-        float3 knurl_c = float3(0.006f, 0.007f, 0.010f) * (0.65f + 0.70f * knurl)
-                       + float3(0.11f, 0.13f, 0.16f) * rim_catch * 0.48f;
+        float3 face_c = SE_RAISED * lathe * (0.86f + 0.24f * top_light)
+                      + SE_EDGE * cone_spec * (1.0f - is_knurl) * (0.14f + 0.12f * hover)
+                      + SE_RULE * bevel_ring * (0.55f + 0.40f * top_light);
+        float3 knurl_c = SE_FACE * (0.72f + 0.58f * knurl)
+                       + SE_RULE * (0.18f + 0.22f * top_light);
         float3 cap_c = mix(face_c, knurl_c, is_knurl);
-        cap_c += acc * (0.04f * hover + 0.09f * bevel_ring * hover);
 
-        float edge_hl = exp(-pow(fabs(d_cap + 0.6f) * 1.8f, 2.0f)) * (0.28f + 0.55f * top_light);
-        cap_c += mix(float3(0.48f, 0.54f, 0.62f), acc, 0.28f * hover) * edge_hl * 0.55f;
+        float edge_hl = exp(-pow(fabs(d_cap + 0.5f) * 2.0f, 2.0f));
+        cap_c = se_over(cap_c, mix(SE_RULE, SE_EDGE, 0.35f + 0.40f * top_light + 0.25f * hover), edge_hl * 0.85f);
         col = se_over(col, cap_c, cap_m);
 
-        // 5. Milled luminous pointer notch
         float2 pdir = float2(sin(ang), -cos(ang));
-        float d_ptr = se_sd_seg(dp, pdir * (rad * 0.30f), pdir * (rad * 0.78f)) - 1.4f;
-        if (d_ptr < 6.0f) {
-            float pm = smoothstep(0.75f, -0.55f, d_ptr);
-            float pg = exp(-max(d_ptr, 0.0f) * 0.48f);
-            float3 pc = mix(acc, float3(1.0f, 0.99f, 0.96f), 0.50f);
-            col = se_over(col, pc * 1.18f, pm);
-            col += acc * pg * 0.34f;
-            bloom += pm * 0.72f + pg * 0.24f;
+        float d_ptr = se_sd_seg(dp, pdir * (rad * 0.30f), pdir * (rad * 0.78f)) - 1.35f;
+        if (d_ptr < 3.0f) {
+            float pm = smoothstep(0.65f, -0.50f, d_ptr);
+            col = se_over(col, acc, pm);
+            bloom += pm * 0.14f;
         }
     }
 }
 
-// Recessed motorized ballistic vertical cache-size fader (`bm_tactile_deck.LinearFader`)
+// Square 0px calibrated vertical cache-capacity fader
 static inline void se_draw_fader(
     thread float3& col, thread float& bloom,
     float2 p, float4 track, float4 val, float4 fcol
 ) {
-    if (p.x < track.x - 18.0f || p.x > track.x + track.z + 18.0f ||
-        p.y < track.y - 8.0f || p.y > track.y + track.w + 8.0f) return;
+    if (track.z <= 1.0f) return;
+    if (p.x < track.x - 16.0f || p.x > track.x + track.z + 16.0f ||
+        p.y < track.y - 6.0f || p.y > track.y + track.w + 6.0f) return;
 
     float level = clamp(val.x, 0.0f, 1.0f);
     float peak = clamp(val.y, 0.0f, 1.0f);
@@ -375,168 +351,152 @@ static inline void se_draw_fader(
         float t_idx = round(ny * 8.0f);
         float ty = track.y + (t_idx / 8.0f) * track.w;
         float is_maj = (fmod(t_idx, 2.0f) < 0.5f) ? 1.0f : 0.0f;
-        float x0 = track.x - (is_maj > 0.5f ? 10.5f : 7.5f);
-        float dt = se_sd_seg(p, float2(x0, ty), float2(track.x - 3.5f, ty)) - 0.45f;
-        col = se_over(col, float3(0.36f, 0.42f, 0.50f), smoothstep(0.7f, -0.5f, dt) * (0.45f + 0.35f * is_maj));
+        float x0 = track.x - (is_maj > 0.5f ? 11.0f : 7.5f);
+        if (p.x >= x0 && p.x <= track.x - 3.0f && fabs(p.y - ty) < 0.6f) {
+            col = se_over(col, is_maj > 0.5f ? SE_EDGE : SE_RULE, 0.90f);
+        }
     }
 
-    float d_tr = se_sd_round_box(p, track, 3.0f);
-    if (d_tr < 2.0f) {
-        float tm = smoothstep(0.75f, -0.65f, d_tr);
-        col = se_over(col, float3(0.012f, 0.015f, 0.020f), tm);
-        float rim = exp(-pow(fabs(d_tr) * 1.6f, 2.0f));
-        col = se_over(col, float3(0.20f, 0.24f, 0.30f), rim * 0.48f);
-
-        if (d_tr < -0.6f) {
+    if (se_in_box(p, track)) {
+        col = SE_BED;
+        if (se_on_border_1px(p, track)) {
+            col = SE_RULE;
+        } else if (p.x >= track.x + 2.0f && p.x < track.x + track.z - 2.0f) {
             float y_from_bot = clamp(1.0f - (p.y - track.y) / max(track.w, 1.0f), 0.0f, 1.0f);
             float seg_f = fract(y_from_bot * 20.0f);
-            float seg_m = smoothstep(0.10f, 0.22f, seg_f) * (1.0f - smoothstep(0.84f, 0.94f, seg_f));
-            float3 seg_c = (y_from_bot > 0.85f) ? float3(1.00f, 0.46f, 0.16f) : fcol.rgb;
-            if (y_from_bot <= level) {
-                col = se_over(col, seg_c * 1.12f, seg_m * 0.92f);
-                bloom += seg_m * 0.36f;
-            } else {
-                col = se_over(col, seg_c * 0.10f, seg_m * 0.40f);
+            if (seg_f >= 0.16f && seg_f <= 0.84f) {
+                float3 seg_c = (y_from_bot > 0.85f) ? SE_WARN : fcol.rgb;
+                if (y_from_bot <= level) {
+                    col = seg_c;
+                    bloom += 0.08f;
+                } else {
+                    col = se_over(SE_BED, seg_c, 0.11f);
+                }
             }
         }
     }
 
-    float tgt_y = track.y + (1.0f - tgt_v) * track.w;
-    float d_tgt = se_sd_seg(p, float2(track.x - 3.0f, tgt_y), float2(track.x + track.z + 3.0f, tgt_y)) - 0.55f;
-    if (d_tgt < 2.0f) {
-        col = se_over(col, float3(0.98f, 0.72f, 0.20f), smoothstep(0.7f, -0.5f, d_tgt) * 0.88f);
+    float tgt_y = floor(track.y + (1.0f - tgt_v) * track.w);
+    if (p.x >= track.x - 2.0f && p.x <= track.x + track.z + 2.0f && fabs(p.y - tgt_y) < 0.65f) {
+        col = SE_WARN;
     }
 
     if (peak > 0.02f) {
-        float py = track.y + (1.0f - peak) * track.w;
-        float4 pbox = float4(track.x - 1.5f, py - 1.2f, track.z + 3.0f, 2.4f);
-        float dp = se_sd_round_box(p, pbox, 1.0f);
-        if (dp < 6.0f) {
-            float3 pc = float3(0.96f, 0.98f, 0.94f);
-            float pm = smoothstep(0.75f, -0.55f, dp);
-            col = se_over(col, pc * 1.2f, pm);
-            bloom += pm * 0.65f;
+        float py = floor(track.y + (1.0f - peak) * track.w);
+        float4 pbox = float4(track.x - 1.0f, py - 1.0f, track.z + 2.0f, 2.0f);
+        if (se_in_box(p, pbox)) {
+            col = SE_INK;
         }
     }
 
-    // Machined motorized index cap
-    float ty = track.y + (1.0f - thumb_v) * (track.w - 9.0f);
-    float4 cap = float4(track.x + track.z + 2.5f, ty, 10.0f, 9.0f);
-    float d_cap = se_sd_round_box(p, cap, 2.0f);
-    if (d_cap < 2.0f) {
-        float cm = smoothstep(0.75f, -0.60f, d_cap);
-        float3 cc = mix(float3(0.18f, 0.21f, 0.26f), fcol.rgb, 0.22f + 0.30f * hover);
-        col = se_over(col, cc, cm);
-        float mid_d = fabs(p.y - (ty + 4.5f));
-        col = se_over(col, fcol.rgb * 1.25f, smoothstep(1.1f, 0.2f, mid_d) * cm);
+    // Square 0px machined fader cap straddling the track
+    float ty = floor(track.y + (1.0f - thumb_v) * (track.w - 9.0f));
+    float4 cap = float4(track.x - 4.0f, ty, track.z + 8.0f, 9.0f);
+    if (se_in_box(p, cap)) {
+        col = se_over(SE_RAISED, fcol.rgb, 0.12f + 0.18f * hover);
+        if (se_on_border_1px(p, cap)) {
+            col = SE_EDGE;
+        } else if (fabs(p.y - (ty + 4.5f)) < 0.75f) {
+            col = fcol.rgb;
+        }
     }
 }
 
-// Recessed Braun-style hardware LED switch (`bm_tactile_deck.HardwareSwitch`)
+// Square 0px PostIndustrial hardware toggle switch with crisp 6x6 square status pip
 static inline void se_draw_switch(
     thread float3& col, thread float& bloom,
     float2 p, float4 rect, float4 scol
 ) {
-    float d = se_sd_round_box(p, rect, 5.0f);
-    if (d > 6.0f) return;
+    if (rect.z <= 1.0f || !se_in_box(p, rect)) return;
 
     float act = clamp(scol.w, 0.0f, 1.0f);
     float3 acc = scol.rgb;
-    if (d > 0.0f) {
-        col = se_over(col, float3(0.0f), exp(-d * 0.38f) * 0.42f);
+    bool active = act > 0.5f;
+
+    col = active ? se_over(SE_RAISED, acc, 0.05f) : SE_BED;
+    if (se_on_border_1px(p, rect)) {
+        col = active ? SE_EDGE : SE_RULE;
+        if (p.x < rect.x + 1.0f && active) col = acc;
         return;
     }
-    float v_g = clamp((p.y - rect.y) / max(rect.w, 1.0f), 0.0f, 1.0f);
-    float3 body = mix(float3(0.020f, 0.023f, 0.029f), float3(0.011f, 0.013f, 0.017f), v_g);
-    body += acc * act * 0.045f;
-    col = se_over(col, body, smoothstep(0.75f, -0.65f, d));
+    if (p.x < rect.x + 2.0f) {
+        col = active ? acc : SE_RULE;
+        return;
+    }
 
-    float rim = exp(-pow(fabs(d + 0.5f) * 1.7f, 2.0f));
-    float3 rim_c = mix(float3(0.24f, 0.28f, 0.34f), acc, act * 0.62f);
-    col = se_over(col, rim_c, rim * 0.72f);
-
-    // Milled status LED pill on left side of switch
-    float2 led_c = float2(rect.x + 12.0f, rect.y + rect.w * 0.5f);
-    float d_led = length(p - led_c) - 3.0f;
-    if (d_led < 9.0f) {
-        float lm = smoothstep(0.75f, -0.55f, d_led);
-        float lh = exp(-max(d_led, 0.0f) * 0.38f);
-        float3 lc = mix(float3(0.06f, 0.07f, 0.09f), mix(acc, float3(1.0f), 0.32f) * 1.25f, act);
-        col = se_over(col, lc, lm);
-        col += acc * lh * act * 0.36f;
-        bloom += (lm * 0.65f + lh * 0.28f) * act;
+    float4 pip = float4(rect.x + 10.0f, floor(rect.y + rect.w * 0.5f - 3.0f), 6.0f, 6.0f);
+    if (se_in_box(p, pip)) {
+        col = active ? acc : SE_RULE;
+        if (active) bloom += 0.08f;
     }
 }
 
-// Smoked-glass OLED rolling kinetic odometer card (`bm_kinetic_readout`)
+// Square 0px PostIndustrial kinetic readout well with crisp micro-sparkline
 static inline void se_draw_readout_card(
     thread float3& col, thread float& bloom,
     float2 p, uint card_i, float4 rect, float4 fx,
-    constant float4* sparks, constant SurfaceFxUniforms& sfx, float2 inv_vp
+    constant float4* sparks
 ) {
-    float d = se_sd_round_box(p, rect, 7.0f);
-    if (d > 8.0f) return;
+    if (!se_in_box(p, rect)) return;
 
     float3 acc = fx.rgb;
-    float flash = clamp(fx.w, 0.0f, 1.0f);
-    if (d > 0.0f) {
-        col = se_over(col, float3(0.0f), exp(-d * 0.38f) * 0.38f);
+    bool is_active = fx.w > 0.08f;
+
+    col = is_active ? se_over(SE_BED, SE_FACE, 0.55f) : SE_BED;
+    if (se_on_border_1px(p, rect)) {
+        col = is_active ? SE_EDGE : SE_RULE;
+        if (p.x < rect.x + 1.0f && is_active) col = acc;
+        return;
+    }
+    if (p.x < rect.x + 3.0f) {
+        col = is_active ? acc : SE_RULE;
         return;
     }
 
-    float v_grad = clamp((p.y - rect.y) / max(rect.w, 1.0f), 0.0f, 1.0f);
-    float3 glass = mix(float3(0.0055f, 0.0070f, 0.0100f), float3(0.0026f, 0.0034f, 0.0050f), v_grad);
-    glass += acc * flash * 0.055f;
+    float sx0 = rect.x + rect.z * 0.58f;
+    float sx1 = rect.x + rect.z - 12.0f;
+    float sy0 = rect.y + 24.0f;
+    float sy1 = rect.y + rect.w - 10.0f;
+    if (p.x >= sx0 - 4.0f && p.x <= sx1 + 4.0f && p.y >= sy0 - 4.0f && p.y <= sy1 + 4.0f) {
+        float sw = sx1 - sx0;
+        float sh = sy1 - sy0;
 
-    float spot = eval_cursor_sheen(sfx, p * inv_vp);
-    glass += sfx.cursor_light_color.rgb * spot * 0.008f;
+        if (p.x >= sx0 && p.x <= sx1 && fabs(p.y - sy1) < 0.6f) {
+            col = SE_RULE;
+        }
 
-    // Left vertical accent edge strip
-    if (p.x < rect.x + 3.2f && p.y > rect.y + 8.0f && p.y < rect.y + rect.w - 8.0f) {
-        glass = mix(glass, acc * 1.15f, 0.90f);
-        bloom += 0.24f;
-    }
-
-    // Inline 16-point micro-sparkline in right half of card
-    float sp_x0 = rect.x + rect.z * 0.56f;
-    float sp_w = rect.z * 0.40f;
-    float sp_y0 = rect.y + 22.0f;
-    float sp_h = rect.w - 30.0f;
-    if (p.x >= sp_x0 - 4.0f && p.x <= sp_x0 + sp_w + 6.0f &&
-        p.y >= sp_y0 - 4.0f && p.y <= sp_y0 + sp_h + 6.0f) {
+        float u = clamp((p.x - sx0) / max(sw, 1.0f), 0.0f, 1.0f);
+        int c_idx = clamp(int(floor(u * 15.0f)), 0, 14);
+        int k0 = max(c_idx - 2, 0);
+        int k1 = min(c_idx + 2, 14);
         float best_d = 1.0e5f;
-        float dx = sp_w / 15.0f;
-        for (int k = 0; k < 15; ++k) {
-            float x0 = sp_x0 + float(k) * dx;
+        float dx = sw / 15.0f;
+        for (int k = k0; k <= k1; ++k) {
+            float x0 = sx0 + float(k) * dx;
             float x1 = x0 + dx;
-            float y0 = sp_y0 + (1.0f - se_fetch_spark(sparks, card_i, k)) * sp_h;
-            float y1 = sp_y0 + (1.0f - se_fetch_spark(sparks, card_i, k + 1)) * sp_h;
-            float sd = se_sd_seg(p, float2(x0, y0), float2(x1, y1));
-            if (sd < best_d) best_d = sd;
+            float y0 = sy1 - se_fetch_spark(sparks, card_i, k) * sh;
+            float y1 = sy1 - se_fetch_spark(sparks, card_i, k + 1) * sh;
+            best_d = min(best_d, se_sd_seg(p, float2(x0, y0), float2(x1, y1)));
         }
-        float line_m = smoothstep(1.25f, 0.25f, best_d);
-        float line_h = exp(-max(best_d - 0.3f, 0.0f) * 0.60f);
-        glass += acc * (line_m * 0.95f + line_h * 0.24f);
-        bloom += line_m * 0.42f + line_h * 0.14f;
+        float sp_y = sy1 - mix(
+            se_fetch_spark(sparks, card_i, c_idx),
+            se_fetch_spark(sparks, card_i, min(c_idx + 1, 15)),
+            u * 15.0f - float(c_idx)
+        ) * sh;
+        if (p.x >= sx0 && p.x <= sx1 && p.y >= sp_y && p.y <= sy1) {
+            float f_t = clamp((sy1 - p.y) / max(sy1 - sp_y, 1.0f), 0.0f, 1.0f);
+            col = se_over(col, acc, (0.04f + 0.08f * f_t) * (0.45f + 0.55f * u));
+        }
 
-        // Head glowing dot
-        float hx = sp_x0 + sp_w;
-        float hy = sp_y0 + (1.0f - se_fetch_spark(sparks, card_i, 15)) * sp_h;
-        float hd = length(p - float2(hx, hy)) - 2.3f;
-        if (hd < 8.0f) {
-            float hm = smoothstep(0.75f, -0.55f, hd);
-            float hh = exp(-max(hd, 0.0f) * 0.40f);
-            glass = se_over(glass, mix(acc, float3(1.0f), 0.42f) * 1.3f, hm);
-            glass += acc * hh * 0.35f;
-            bloom += hm * 0.72f + hh * 0.24f;
+        float sm = smoothstep(1.30f, 0.30f, best_d);
+        col = se_over(col, acc, sm * (0.76f + 0.24f * u));
+        bloom += sm * 0.08f;
+
+        float hy = sy1 - se_fetch_spark(sparks, card_i, 15) * sh;
+        if (fabs(p.x - sx1) <= 2.0f && fabs(p.y - hy) <= 2.0f) {
+            col = is_active ? SE_INK : acc;
         }
     }
-
-    col = se_over(col, glass, smoothstep(0.75f, -0.65f, d));
-    float rim = exp(-pow(fabs(d + 0.5f) * 1.7f, 2.0f));
-    float top_hl = smoothstep(rect.y + 10.0f, rect.y, p.y);
-    float3 rim_c = mix(float3(0.20f, 0.25f, 0.33f), acc, 0.25f + 0.45f * flash);
-    col = se_over(col, rim_c * (0.75f + 0.55f * top_hl), rim * 0.72f);
 }
 
 kernel void storage_bench_hdr(
@@ -567,8 +527,7 @@ kernel void storage_bench_hdr(
 
     for (uint i = lidx; i < u.rect_count; i += 256u) {
         RectCmd rc = rects[i];
-        float pad = ((rc.flags & 127u) == 0u && rc.radius <= 0.01f && rc.border_w <= 0.01f)
-            ? 0.5f : (((rc.flags & 1u) != 0u) ? 20.0f : (((rc.flags & 4u) != 0u) ? 16.0f : 3.0f));
+        float pad = 1.5f;
         if (rc.x + rc.w + pad >= tx0 && rc.x - pad <= tx1 &&
             rc.y + rc.h + pad >= ty0 && rc.y - pad <= ty1) {
             uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_rcnt, 1u, memory_order_relaxed);
@@ -577,7 +536,7 @@ kernel void storage_bench_hdr(
     }
     for (uint i = lidx; i < u.line_count; i += 256u) {
         LineCmd ln = lines[i];
-        float pad = ln.width + (((ln.flags & 8u) != 0u) ? 12.0f : 3.0f);
+        float pad = ln.width + 3.0f;
         if (max(ln.x0, ln.x1) + pad >= tx0 && min(ln.x0, ln.x1) - pad <= tx1 &&
             max(ln.y0, ln.y1) + pad >= ty0 && min(ln.y0, ln.y1) - pad <= ty1) {
             uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_lcnt, 1u, memory_order_relaxed);
@@ -586,7 +545,7 @@ kernel void storage_bench_hdr(
     }
     for (uint i = lidx; i < u.dot_count; i += 256u) {
         DotCmd dt = dots[i];
-        float pad = dt.r + dt.glow * 3.0f + 12.0f;
+        float pad = dt.r + 3.0f;
         if (dt.x + pad >= tx0 && dt.x - pad <= tx1 &&
             dt.y + pad >= ty0 && dt.y - pad <= ty1) {
             uint slot = atomic_fetch_add_explicit((threadgroup atomic_uint*)&t_dcnt, 1u, memory_order_relaxed);
@@ -625,176 +584,143 @@ kernel void storage_bench_hdr(
     float bloom = 0.0f;
 
     // ---------------------------------------------------------------------
-    // 1. Full-Bleed Brushed Anodized Obsidian-Slate Fascia (`bm_surface_fx`)
+    // 1. Calibrated Bed (#050607) + Top Header Faceplate (#0e1012)
     // ---------------------------------------------------------------------
     float spot = eval_cursor_sheen(u.sfx, uv);
     float aniso = eval_brushed_aniso(u.sfx, uv);
-    float brush_grain = 0.94f + 0.06f * sin(p.y * 2.8f + sfx_hash21(float2(floor(p.x * 0.25f), floor(p.y))) * 1.4f);
-    float3 col = mix(float3(0.0095f, 0.0112f, 0.0148f), float3(0.0046f, 0.0056f, 0.0078f), uv.y) * brush_grain;
-    col += u.sfx.cursor_light_color.rgb * (spot * 0.014f + aniso * 0.016f);
+    float3 col = SE_BED;
 
-    // ---------------------------------------------------------------------
-    // 2. Top Spring-Gliding Mode Rail (`bm_motion_choreo.SpringTrack`)
-    // ---------------------------------------------------------------------
-    float4 rb = u.rail_bounds;
-    float d_rail = se_sd_round_box(p, rb, rb.w * 0.5f);
-    if (d_rail < 10.0f) {
-        if (d_rail > 0.0f) {
-            col = se_over(col, float3(0.0f), exp(-d_rail * 0.36f) * 0.40f);
-        } else {
-            float rm = smoothstep(0.8f, -0.7f, d_rail);
-            float3 track_c = float3(0.0042f, 0.0052f, 0.0072f) + float3(0.003f, 0.004f, 0.006f) * spot;
-            col = se_over(col, track_c, rm * 0.96f);
-            float rim_r = exp(-pow(fabs(d_rail + 0.5f) * 1.6f, 2.0f));
-            col = se_over(col, float3(0.18f, 0.22f, 0.30f), rim_r * 0.65f);
-        }
-    }
-    float4 ind = u.rail_ind;
-    float d_ind = se_sd_round_box(p, ind, ind.w * 0.5f);
-    if (d_ind < 12.0f) {
-        float3 acc = u.accent_rgb.rgb;
-        if (d_ind > 0.0f) {
-            float ih = exp(-d_ind * 0.32f) * (0.20f + 0.12f * u.accent_rgb.w);
-            col += acc * ih;
-            bloom += ih * 0.55f;
-        } else {
-            float im = smoothstep(0.75f, -0.65f, d_ind);
-            float ig = clamp((p.y - ind.y) / max(ind.w, 1.0f), 0.0f, 1.0f);
-            float3 pill_c = mix(float3(0.024f, 0.030f, 0.042f), float3(0.012f, 0.016f, 0.024f), ig) + acc * 0.09f;
-            col = se_over(col, pill_c, im);
-            float rim_i = exp(-pow(fabs(d_ind + 0.6f) * 1.7f, 2.0f));
-            col = se_over(col, mix(acc, float3(1.0f, 0.97f, 0.92f), 0.25f) * 1.15f, rim_i * 0.88f);
-            bloom += rim_i * 0.35f;
+    if (p.y < 52.0f) {
+        col = SE_FACE + SE_RULE * (aniso * 0.035f + spot * 0.015f);
+        if (p.y >= 51.0f) {
+            col = SE_RULE;
         }
     }
 
     // ---------------------------------------------------------------------
-    // 3. Recessed Full-Bleed Optical Hero Workbench Bay
+    // 2. Square 0px Spring-Gliding Mode Rail
+    // ---------------------------------------------------------------------
+    if (p.y < 51.0f) {
+        float4 rb = u.rail_bounds;
+        if (se_in_box(p, rb)) {
+            col = SE_BED;
+            float tab_w = rb.z * 0.25f;
+            for (uint ti = 1u; ti < 4u; ++ti) {
+                float sx = floor(rb.x + float(ti) * tab_w) + 0.5f;
+                if (fabs(p.x - sx) < 0.6f) col = SE_RULE;
+            }
+            if (se_on_border_1px(p, rb)) col = SE_RULE;
+        }
+
+        // Spring-animated square 0px active tab plate (Raised #1b1e21 + 2px Signal Orange top bar)
+        float4 ind = u.rail_ind;
+        if (se_in_box(p, ind)) {
+            col = SE_RAISED;
+            if (p.y < ind.y + 2.0f) {
+                col = SE_ORANGE;
+                bloom += 0.10f;
+            } else if (se_on_border_1px(p, ind)) {
+                col = SE_EDGE;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Square 0px Optical Hero Workbench Bay
     // ---------------------------------------------------------------------
     float4 hr = u.hero_rect;
-    float d_hero = se_sd_round_box(p, hr, 10.0f);
-    if (d_hero < 14.0f) {
-        if (d_hero > 0.0f) {
-            col = se_over(col, float3(0.0f), exp(-d_hero * 0.30f) * 0.52f);
-        } else {
-            float hm = smoothstep(0.85f, -0.75f, d_hero);
-            float hv = clamp((p.y - hr.y) / max(hr.w, 1.0f), 0.0f, 1.0f);
-            float3 wcol = mix(float3(0.0038f, 0.0048f, 0.0070f), float3(0.0022f, 0.0028f, 0.0044f), hv);
-            wcol += u.accent_rgb.rgb * spot * 0.006f;
+    if (se_in_box(p, hr)) {
+        float3 wcol = SE_BED;
 
-            // Subtle precision drafting dot matrix (32px pitch) inside hero bay
-            float2 cell = fmod(p - hr.xy, 32.0f) - 16.0f;
-            float dot_d = length(cell) - 0.75f;
-            wcol = se_over(wcol, float3(0.07f, 0.10f, 0.15f), (0.30f + spot * 0.32f) * smoothstep(aa, -aa, dot_d));
+        // Subtle calibrated drafting dot matrix (32px pitch) inside hero bay
+        float2 cell = fmod(p - hr.xy, 32.0f) - 16.0f;
+        float dot_d = max(fabs(cell.x), fabs(cell.y)) - 0.65f;
+        wcol = se_over(wcol, SE_RULE, (0.34f + spot * 0.14f) * smoothstep(aa, -aa, dot_d));
 
-            // Mode 2 (MAGLEV HASH RING): Polar phosphor persistence aperture (`bm_phosphor_scope`)
-            if (u.polar_scope.w > 0.5f) {
-                float2 pc = u.polar_scope.xy;
-                float prad = u.polar_scope.z;
-                float2 dp = p - pc;
-                float dist = length(dp);
-                if (dist < prad + 28.0f) {
-                    float2 puv = (dp / (prad * 2.15f)) + 0.5f;
-                    float2 ph = se_sample_phosphor(phosphor_grid, puv);
-                    float mask_r = smoothstep(prad + 24.0f, prad - 6.0f, dist);
-                    float3 ph_c = u.accent_rgb.rgb * (ph.x * 0.22f + ph.y * 0.14f) * mask_r;
-                    wcol += ph_c;
-                    bloom += (ph.x * 0.26f + ph.y * 0.12f) * mask_r;
+        // Mode 2 (MAGLEV HASH RING): Restrained Polar Graticule & Persistence Aperture
+        if (u.polar_scope.w > 0.5f) {
+            float2 pc = u.polar_scope.xy;
+            float prad = u.polar_scope.z;
+            float2 dp = p - pc;
+            float dist = length(dp);
+            if (dist < prad + 16.0f) {
+                float2 puv = (dp / (prad * 2.15f)) + 0.5f;
+                float2 ph = se_sample_phosphor(phosphor_grid, puv);
+                float mask_r = smoothstep(prad + 12.0f, prad - 8.0f, dist);
+                wcol += SE_ICE * (ph.x * 0.030f + ph.y * 0.018f) * mask_r;
 
-                    // Subtle concentric optical graticule circles
-                    float g1 = fabs(dist - prad * 0.55f);
-                    float g2 = fabs(dist - prad * 0.80f);
-                    float g3 = fabs(dist - prad);
-                    float g_min = min(min(g1, g2), g3);
-                    wcol = se_over(wcol, float3(0.06f, 0.11f, 0.16f), smoothstep(1.1f, 0.2f, g_min) * 0.55f);
+                // Concentric optical graticule rings in calibrated Rule
+                float g1 = fabs(dist - prad * 0.55f);
+                float g2 = fabs(dist - prad * 0.80f);
+                float g3 = fabs(dist - prad);
+                float g_min = min(min(g1, g2), g3);
+                wcol = se_over(wcol, SE_RULE, smoothstep(0.95f, 0.15f, g_min) * 0.72f);
+
+                // Subtle cardinal axis hairlines inside ring
+                if (dist <= prad) {
+                    float ax = min(fabs(dp.x), fabs(dp.y));
+                    wcol = se_over(wcol, SE_RULE, smoothstep(0.85f, 0.15f, ax) * 0.40f);
                 }
             }
-
-            // Inner glass inset shadow & 1px frosted optical rim (`eval_frosted_rim`)
-            float inset_sh = exp(-max(-d_hero, 0.0f) * 0.26f);
-            wcol *= (1.0f - 0.32f * inset_sh);
-            float2 rim_n = normalize(float2(
-                (p.x < hr.x + hr.z * 0.5f) ? -1.0f : 1.0f,
-                (p.y < hr.y + hr.w * 0.5f) ? -1.0f : 1.0f
-            ));
-            float frosted = eval_frosted_rim(u.sfx, uv, d_hero * inv_vp.y, rim_n);
-            float inner_rim = exp(-pow(fabs(d_hero + 0.8f) * 1.55f, 2.0f));
-            float top_e = smoothstep(hr.y + 18.0f, hr.y, p.y);
-            wcol += mix(float3(0.18f, 0.24f, 0.34f), u.accent_rgb.rgb, 0.20f)
-                  * (inner_rim * (0.45f + 0.30f * top_e) + frosted * 0.06f);
-            col = se_over(col, wcol, hm);
         }
+
+        if (se_on_border_1px(p, hr)) {
+            wcol = (p.y < hr.y + 1.0f) ? se_over(SE_RULE, SE_EDGE, 0.35f) : SE_RULE;
+        }
+        col = wcol;
     }
 
     // ---------------------------------------------------------------------
-    // 4. Bottom Machined Tactile Hardware Deck (`bm_tactile_deck` + `bm_kinetic_readout`)
+    // 4. Bottom Square 0px Tactile Hardware Deck
     // ---------------------------------------------------------------------
     float4 dk = u.deck_rect;
-    float d_dk = se_sd_round_box(p, dk, 10.0f);
-    if (d_dk < 12.0f) {
-        if (d_dk > 0.0f) {
-            col = se_over(col, float3(0.0f), exp(-d_dk * 0.34f) * 0.44f);
-        } else {
-            float cm = smoothstep(0.85f, -0.75f, d_dk);
-            float cv = clamp((p.y - dk.y) / max(dk.w, 1.0f), 0.0f, 1.0f);
-            float h_brush = 0.94f + 0.06f * sin(p.y * 3.2f);
-            float3 deck_c = mix(float3(0.0118f, 0.0132f, 0.0162f), float3(0.0056f, 0.0066f, 0.0086f), cv) * h_brush;
-            deck_c += u.sfx.cursor_light_color.rgb * (aniso * 0.024f + spot * 0.009f);
+    if (se_in_box(p, dk)) {
+        float h_brush = 0.985f + 0.015f * sin(p.y * 3.0f);
+        float3 deck_c = SE_FACE * h_brush + SE_RULE * (aniso * 0.045f + spot * 0.018f);
 
-            // Recessed machined bay dividers (Knobs | Fader+Switches | OLED Odometers)
-            float div1 = fabs(p.x - 392.0f);
-            float div2 = fabs(p.x - 548.0f);
-            if (p.y > dk.y + 12.0f && p.y < dk.y + dk.w - 12.0f) {
-                deck_c = se_over(deck_c, float3(0.005f, 0.007f, 0.010f), smoothstep(1.1f, 0.2f, min(div1, div2)) * 0.85f);
-                deck_c = se_over(deck_c, float3(0.22f, 0.26f, 0.32f), smoothstep(1.0f, 0.2f, min(fabs(p.x - 393.2f), fabs(p.x - 549.2f))) * 0.35f);
+        // Crisp 1px bay dividers (Knobs | Fader+Switches | OLED Odometers)
+        if (p.y > dk.y + 12.0f && p.y < dk.y + dk.w - 12.0f) {
+            if (fabs(p.x - 392.5f) < 0.6f || fabs(p.x - 548.5f) < 0.6f) {
+                deck_c = SE_RULE;
             }
+        }
 
-            float top_bevel = exp(-pow(fabs(d_dk + 0.7f) * 1.7f, 2.0f));
-            float top_mask = smoothstep(dk.y + 14.0f, dk.y, p.y);
-            deck_c += float3(0.38f, 0.44f, 0.54f) * top_bevel * (0.18f + 0.45f * top_mask + 0.22f * spot);
-            col = se_over(col, deck_c, cm);
+        if (se_on_border_1px(p, dk)) {
+            deck_c = (p.y < dk.y + 1.0f) ? se_over(SE_RULE, SE_EDGE, 0.30f) : SE_RULE;
+        }
+        col = deck_c;
 
-            // 3 Machined Rotary Encoders
-            for (uint ki = 0u; ki < 3u; ++ki) {
-                se_draw_knob(col, bloom, p, u.knob_geom[ki], u.knob_arc[ki], u.knob_col[ki], u.sfx, inv_vp);
-            }
-            // 1 Motorized Cache-Size Vertical Fader
-            se_draw_fader(col, bloom, p, u.fader_rect, u.fader_val, u.fader_col);
-            // 2 Hardware Rocker/LED Switches
-            for (uint si = 0u; si < 2u; ++si) {
-                se_draw_switch(col, bloom, p, u.sw_rect[si], u.sw_col[si]);
-            }
-            // 4 Smoked-Glass OLED Rolling Kinetic Odometer Cards
-            for (uint ri = 0u; ri < 4u; ++ri) {
-                se_draw_readout_card(col, bloom, p, ri, u.card_rect[ri], u.card_fx[ri], u.card_spark, u.sfx, inv_vp);
-            }
+        for (uint ki = 0u; ki < 3u; ++ki) {
+            se_draw_knob(col, bloom, p, u.knob_geom[ki], u.knob_arc[ki], u.knob_col[ki], u.sfx, inv_vp);
+        }
+        se_draw_fader(col, bloom, p, u.fader_rect, u.fader_val, u.fader_col);
+        for (uint si = 0u; si < 2u; ++si) {
+            se_draw_switch(col, bloom, p, u.sw_rect[si], u.sw_col[si]);
+        }
+        for (uint ri = 0u; ri < 4u; ++ri) {
+            se_draw_readout_card(col, bloom, p, ri, u.card_rect[ri], u.card_fx[ri], u.card_spark);
         }
     }
 
     // ---------------------------------------------------------------------
-    // 5. Tiled GPU SDF Vector Primitives (Hero Stage Cards, Spans, Beziers, Matrix, Dots)
+    // 5. Tiled GPU Vector Primitives (0px Square Cards, Spans, Beziers, Matrix, Dots)
     // ---------------------------------------------------------------------
-    // Layer 0 background rects (flags & 8 == 0 && flags & 64 == 0)
     for (uint i = 0u; i < rcnt; ++i) {
         RectCmd rc = rects[t_rects[i]];
         if ((rc.flags & 8u) == 0u && (rc.flags & 64u) == 0u) se_apply_rect(col, bloom, p, uv, rc, aa, u.sfx);
     }
-    // Layer 0 lines (Beziers, probe beams, chords, spans)
     for (uint i = 0u; i < lcnt; ++i) {
         LineCmd ln = lines[t_lines[i]];
         if ((ln.flags & 4u) == 0u) se_apply_line(col, bloom, p, ln, aa);
     }
-    // Layer 0 foreground rects (flags & 8 == 0 && flags & 64 != 0)
     for (uint i = 0u; i < rcnt; ++i) {
         RectCmd rc = rects[t_rects[i]];
         if ((rc.flags & 8u) == 0u && (rc.flags & 64u) != 0u) se_apply_rect(col, bloom, p, uv, rc, aa, u.sfx);
     }
-    // Layer 0 dots
     for (uint i = 0u; i < dcnt; ++i) {
         DotCmd dt = dots[t_dots[i]];
         if ((dt.flags & 1u) == 0u) se_apply_dot(col, bloom, p, dt, aa);
     }
-    // Layer 1 overlay rects, lines, dots
     for (uint i = 0u; i < rcnt; ++i) {
         RectCmd rc = rects[t_rects[i]];
         if ((rc.flags & 8u) != 0u) se_apply_rect(col, bloom, p, uv, rc, aa, u.sfx);
@@ -808,18 +734,16 @@ kernel void storage_bench_hdr(
         if ((dt.flags & 1u) != 0u) se_apply_dot(col, bloom, p, dt, aa);
     }
 
-    // Subtle organic ink-dissolve transition shimmer (`bm_surface_fx`)
     if (u.sfx.transition_params.x > 0.001f && u.sfx.transition_params.x < 0.999f) {
         float2 tr = eval_ink_dissolve(u.sfx, uv);
-        col += u.accent_rgb.rgb * tr.y * 0.42f;
-        bloom += tr.y * 0.50f;
+        col += SE_ORANGE * tr.y * 0.12f;
     }
 
-    hdr_out[gid.y * u.px_w + gid.x] = float4(col, clamp(bloom, 0.0f, 3.0f));
+    hdr_out[gid.y * u.px_w + gid.x] = float4(col, clamp(bloom, 0.0f, 1.0f));
 }
 
 // =========================================================================
-// Pass 2: Quarter-Res Separable Optical Bloom
+// Pass 2: Quarter-Res Restrained Separable Highlight Sheen
 // =========================================================================
 kernel void storage_bloom_down(
     constant StorageBenchUniforms& u [[buffer(0)]],
@@ -837,9 +761,7 @@ kernel void storage_bloom_down(
     for (uint dy = 0u; dy < 4u; ++dy) {
         for (uint dx = 0u; dx < 4u; ++dx) {
             float4 s = hdr_in[(by + dy) * u.px_w + (bx + dx)];
-            float lum = max(max(s.r, s.g), s.b);
-            float w = max(s.w, max(lum - 0.52f, 0.0f));
-            acc += s.rgb * clamp(w, 0.0f, 1.5f);
+            acc += s.rgb * clamp(s.w, 0.0f, 1.0f);
         }
     }
     bloom_out[gid.y * bw + gid.x] = float4(acc * 0.0625f, 1.0f);
@@ -935,27 +857,22 @@ kernel void storage_bench_compose(
 
     float3 hdr = hdr_in[gid.y * u.width + gid.x].rgb;
     float3 bloom = se_sample_bloom_bilerp(bloom_in, bw, bh, uv);
-    float3 lin = hdr + bloom * u.bloom_grain_exp.x;
+    float3 lin = max(hdr + bloom * min(u.bloom_grain_exp.x, 0.03f), 0.0f) * u.bloom_grain_exp.z;
 
-    // Subtle optical vignette
-    float2 vc = uv * 2.0f - 1.0f;
-    float vig = 1.0f - u.bloom_grain_exp.w * dot(vc, vc) * 0.22f;
-    lin *= clamp(vig, 0.80f, 1.0f);
-
-    // ACES filmic tonemapping from `bm_surface_fx`
-    float3 toned = surface_finish_aces(lin, u.bloom_grain_exp.z);
+    // Direct plate: identity in [0, 1] for exact PostIndustrial hex accuracy, gentle shoulder > 1
+    float3 plated = lin / (1.0f + max(lin - 1.0f, 0.0f));
 
     // Composite crisp Layer 0 + Layer 1 GPU typography in linear space, then sRGB
     float3 with_txt = bmtg_apply_tile_glyphs(
-        toned, gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
+        plated, gid.x, gid.y, 0u, tp, atlas, quads, tile_counts, tile_indices
     );
     with_txt = bmtg_apply_tile_glyphs(
         with_txt, gid.x, gid.y, 1u, tp, atlas, quads, tile_counts, tile_indices
     );
     float3 srgb = bmtg_lin_to_srgb(with_txt);
 
-    // Whisper-fine organic micro-grain
-    float gr = (sfx_hash21(float2(gid) + float2(u.time_s * 17.3f, u.time_s * 7.1f)) - 0.5f) * u.bloom_grain_exp.y;
+    // Static sub-LSB anti-banding micro-dither (zero frame-to-frame flicker)
+    float gr = (sfx_hash21(float2(gid)) - 0.5f) * u.bloom_grain_exp.y;
     srgb = clamp(srgb + gr, 0.0f, 1.0f);
 
     uint idx = gid.y * u.width + gid.x;
