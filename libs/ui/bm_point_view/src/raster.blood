@@ -1,0 +1,243 @@
+namespace bm_point_view
+
+@derive(Copy,Eq,Show)
+pub enum Color {Elevation, Intensity, Angle, Class, Recorded}
+
+@derive(Copy)
+pub struct Style {
+    pub mode:Color = .Elevation
+    pub strip:Option<u16> = .None
+    pub class_id:Option<u8> = .None
+    pub context:bool = true
+    pub size:f64 = 1.6
+    pub shade:bool = true
+    /// Optional projection budget during gestures. Zero retains every point.
+    pub budget:u64 = 0
+    /// Resolve one depth sample per two-by-two cell during motion.
+    pub coarse:bool = false
+}
+
+/// Nearest point and depth per physical pixel. Reuse the raster while the
+/// cloud, pose and filter are unchanged. All point IDs refer to Cloud.points.
+pub struct Raster {
+    pub lens:Projection
+    pub area:bm_folio.Rect
+    left:u64,top:u64,width:u64,height:u64
+    hits:Vec<u32>
+    depth:Vec<f32>
+    style:Style
+}
+
+pub fn raster(p:bm_folio.Panel,cloud:bm_point_cloud.Cloud,pose:Pose,style:Style) -> Option<Raster> {
+    let s=Raster.empty()
+    if !s.update(p,cloud,pose,style) {return .None}
+    .Some(move s)
+}
+
+pub fn Raster.empty() -> Raster {
+    let lens=Projection {scale:1.0,gain:1.0,center:bm_folio.pt(0.0,0.0),east:0.0,north:0.0,
+        height:0.0,co:1.0,si:0.0,up:0.0,forward:1.0}
+    Raster {lens,area:bm_folio.rect(0.0,0.0,0.0,0.0),left:0,top:0,width:0,height:0,hits:[],depth:[],style:Style {}}
+}
+
+/// Reproject in place. Resizing the pixel count is the only operation that
+/// needs new storage. A rejected viewport leaves the previous view intact.
+pub fn Raster.update(mut s:Raster,p:bm_folio.Panel,cloud:bm_point_cloud.Cloud,pose:Pose,style:Style) -> bool {
+    let area=p.bounds()
+    if !(area.w>=1.0 && area.h>=1.0 && area.x>=0.0 && area.y>=0.0 && area.x+area.w<=8193.0 &&
+        area.y+area.h<=8193.0 && area.w*area.h<=12000000.0 && p.scale>0.0) {return false}
+    let x=(area.x+0.5).to_u64()
+    let y=(area.y+0.5).to_u64()
+    let w=(area.x+area.w+0.5).to_u64()-x
+    let h=(area.y+area.h+0.5).to_u64()-y
+    let lens=project(p,pose,cloud.bounds)
+    let count=w*h
+    if s.hits.len()!=count {
+        s.hits=Vec.filled(count,0u32)
+        s.depth=Vec.filled(count,-1.0e20f32)
+    } else {
+        let active=if style.coarse {((w+1)/2)*((h+1)/2)} else {count}
+        for i in 0u64..active {s.hits[i]=0}
+        for i in 0u64..active {s.depth[i]= -1.0e20f32}
+    }
+    s.area=area
+    s.lens=lens
+    s.left=x
+    s.top=y
+    s.width=w
+    s.height=h
+    s.style=style
+    s.splat(cloud,p.scale)
+    true
+}
+
+fn Raster.splat(mut s:Raster,cloud:bm_point_cloud.Cloud,scale:f64) {
+    let x=s.left
+    let y=s.top
+    let style=s.style
+    let step_px=if style.coarse {0.5} else {1.0}
+    let w=if style.coarse {(s.width+1)/2} else {s.width}
+    let h=if style.coarse {(s.height+1)/2} else {s.height}
+    let lens=s.lens
+    let size=if style.coarse {1i64} else {bm_folio.clamp(style.size*scale+0.5,1.0,6.0).to_i64()}
+    let r=size.to_f64()*0.5
+    let interior_x=w.to_f64()+1.0-size.to_f64()
+    let interior_y=h.to_f64()+1.0-size.to_f64()
+    let left=x.to_f64()+r-0.5
+    let top=y.to_f64()+r-0.5
+    let count=cloud.points.len()
+    let step=if style.budget==0 || count<=style.budget {1u64} else {1+(count-1)/style.budget}
+    let draws=if count==0 {0u64} else {1+(count-1)/step}
+    for j in 0u64..draws {
+        let i=j*step
+        let point=cloud.points[i]
+        if style.class_id is .Some(id) && point.class_id!=id {continue}
+        if !style.context && style.strip is .Some(id) && point.source!=id {continue}
+        let q=lens.place(point.x,point.y,point.z)
+        let sx=(q.x-left)*step_px
+        let sy=(q.y-top)*step_px
+        let z=q.depth.to_f32()
+        if size<=2 && sx>=0.0 && sy>=0.0 && sx<interior_x && sy<interior_y {
+            let k=sy.to_u64()*w+sx.to_u64()
+            let id=i.to_u32()+1
+            if z>s.depth[k] {s.hits[k]=id;s.depth[k]=z}
+            if size==2 {
+                if z>s.depth[k+1] {s.hits[k+1]=id;s.depth[k+1]=z}
+                if z>s.depth[k+w] {s.hits[k+w]=id;s.depth[k+w]=z}
+                if z>s.depth[k+w+1] {s.hits[k+w+1]=id;s.depth[k+w+1]=z}
+            }
+            continue
+        }
+        let u=std.f64.floor(sx)
+        let v=std.f64.floor(sy)
+        if !(u<w.to_f64() && v<h.to_f64() && u> -size.to_f64() && v> -size.to_f64()) {continue}
+        let a=u.to_i64()
+        let b=v.to_i64()
+        let ix=if a<0 {0u64} else {a.to_u64()}
+        let iy=if b<0 {0u64} else {b.to_u64()}
+        let end_x=if a+size>w.to_i64() {w} else {(a+size).to_u64()}
+        let end_y=if b+size>h.to_i64() {h} else {(b+size).to_u64()}
+        for row in iy..end_y {
+            for col in ix..end_x {
+                let k=row*w+col
+                if z>s.depth[k] {s.hits[k]=i.to_u32()+1;s.depth[k]=z}
+            }
+        }
+    }
+}
+
+@inline(always)
+fn shade(k:u64,depth:[f32],w:u64,delta:u64) -> f64 {
+    let z=depth[k]
+    let up=depth[k-w*delta]
+    let down=depth[k+w*delta]
+    let left=depth[k-delta]
+    let right=depth[k+delta]
+    let occ=std.f32.max(0.0,up-z)+std.f32.max(0.0,down-z)+std.f32.max(0.0,left-z)+std.f32.max(0.0,right-z)
+    1.0/(1.0+0.093*std.f64.min(occ.to_f64(),27.0))
+}
+
+fn category(class_id:u8) -> u32 {
+    match class_id {
+        1=>0x8cabb9u32,2=>0xf1c184u32,3=>0x5d8665u32,4=>0x82b782u32,
+        5=>0xc1e885u32,6=>0xe5e2d9u32,7 | 18=>0xfe602du32,9=>0x4098dbu32,
+        11=>0xc4ced4u32,17=>0xe8c3d3u32,21=>0x97cce7u32,_=>0xb295b8u32
+    }
+}
+
+@inline
+fn ink(p:bm_point_cloud.Point,style:Style,b:bm_point_cloud.Bounds,top:f64,bits:u8,shade:f64) -> u32 {
+    let z=bm_folio.clamp((p.z-b.low)/std.f64.max(1.0e-12,b.depth()))
+    let power=bm_folio.clamp(p.intensity.to_f64()/top)
+    let v=shade
+    if style.strip is .Some(id) && p.source!=id {v*=0.31}
+    if style.mode==.Class {
+        let col=category(p.class_id)
+        return bm_folio.rgb((col>>16u32).to_f64()*v,((col>>8u32)&255).to_f64()*v,(col&255).to_f64()*v)
+    }
+    if style.mode==.Recorded && p.rgb is .Some(rgb) {
+        if bits>8 {v/=257.0}
+        return bm_folio.rgb(rgb[0].to_f64()*v,rgb[1].to_f64()*v,rgb[2].to_f64()*v)
+    }
+    if style.mode==.Intensity {
+        let q=std.f64.sqrt(power)*v
+        return bm_folio.rgb(q*224.0,q*241.0,q*250.0)
+    }
+    if style.mode==.Angle {
+        let a=bm_folio.clamp((p.angle+32.0)/64.0)
+        return bm_folio.rgb(v*(48.0+205.0*a),v*(208.0-104.0*a),v*(242.0-193.0*a))
+    }
+    let heat=std.f64.max(0.0,(z-0.7)/0.3)
+    let gain=v*(0.81+0.29*power)
+    bm_folio.rgb(gain*(35.0+137.0*z+71.0*heat),gain*(66.0+144.0*z+26.0*heat),gain*(81.0+163.0*z))
+}
+
+@inline
+fn put(mut pixels:[u8],j:u64,col:u32) {
+    pixels[j]=(col>>16u32).to_u8()
+    pixels[j+1]=((col>>8u32)&255).to_u8()
+    pixels[j+2]=(col&255).to_u8()
+}
+
+@inline
+fn Raster.slot(s:Raster,x:u64,y:u64) -> u64 {
+    if s.style.coarse {(y/2)*((s.width+1)/2)+x/2} else {y*s.width+x}
+}
+
+/// Shade only occupied pixels. Gaps retain their underlying color and can
+/// never be selected unless there is a real return within the pick radius.
+pub fn Raster.paint(s:Raster,mut c:bm_folio.Canvas,cloud:bm_point_cloud.Cloud) {
+    if s.left+s.width>c.width || s.top+s.height>c.height {return}
+    let coarse=s.style.coarse
+    let stride=if coarse {2u64} else {1u64}
+    let w=if coarse {(s.width+1)/2} else {s.width}
+    let h=if coarse {(s.height+1)/2} else {s.height}
+    let top=std.f64.max(1.0,cloud.p99.to_f64())
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let i=y*w+x
+            let hit=s.hits[i]
+            if hit==0 || hit.to_u64()>cloud.points.len() {continue}
+            let factor=if s.style.shade && x>=2 && y>=2 && x+2<w && y+2<h {
+                if coarse {shade(i,s.depth,w,1)} else {0.34*shade(i,s.depth,w,1)+0.66*shade(i,s.depth,w,2)}
+            } else {1.0}
+            let color=ink(cloud.points[hit.to_u64()-1],s.style,cloud.bounds,top,cloud.color_bits,factor)
+            let j=((y*stride+s.top)*c.width+x*stride+s.left)*4
+            put(mut c.pixels,j,color)
+            if coarse {
+                if x*2+1<s.width {put(mut c.pixels,j+4,color)}
+                if y*2+1<s.height {
+                    let below=j+4*c.width
+                    put(mut c.pixels,below,color)
+                    if x*2+1<s.width {put(mut c.pixels,below+4,color)}
+                }
+            }
+        }
+    }
+}
+
+pub fn Raster.pick(s:Raster,q:bm_folio.Point,radius:f64=8.0) -> Option<u64> {
+    if !s.area.has(q) {return .None}
+    let r=bm_folio.clamp(radius,0.0,48.0)
+    let x=q.x-s.left.to_f64()
+    let y=q.y-s.top.to_f64()
+    let x1=bm_folio.clamp(x+r+1.0,0.0,s.width.to_f64()).to_u64()
+    let y1=bm_folio.clamp(y+r+1.0,0.0,s.height.to_f64()).to_u64()
+    let best:Option<u64> = .None
+    let distance=r*r+0.5
+    let depth= -1.0e20f32
+    for row in std.f64.max(y-r,0.0).to_u64()..y1 {
+        let dy=row.to_f64()+0.5-y
+        for col in std.f64.max(x-r,0.0).to_u64()..x1 {
+            let i=s.slot(col,row)
+            let dx=col.to_f64()+0.5-x
+            let d=dx*dx+dy*dy
+            if s.hits[i]!=0 && (d<distance || (d==distance && s.depth[i]>depth)) {
+                distance=d
+                depth=s.depth[i]
+                best=.Some(s.hits[i].to_u64()-1)
+            }
+        }
+    }
+    best
+}

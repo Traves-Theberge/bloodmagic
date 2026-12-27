@@ -1,0 +1,128 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+// Point14 starts with one literal record followed by a point count and
+// per-layer lengths. Zero bytes mean a constant column. Keep ranges disjoint.
+fn directory(l:Layout,b:[u8],count:u64) -> Vec<Decoder> fails {Error} {
+    let n=9u64+l.extra
+    if l.rgb {n+=1}
+    if l.nir {n+=1}
+    if l.wave {n+=1}
+    let head=l.width+4
+    let pos=head+n*4
+    if b.len()<pos {fail Error.Truncated}
+    if dword(b,l.width).to_u64()!=count {fail Error.Directory}
+    let columns:Vec<Decoder> = []
+    for i in 0u64..n {
+        let size=dword(b,head+4*i).to_u64()
+        if size==0 {columns.push(Decoder {})}
+        else {
+            columns.push(Decoder.open(b,pos,pos+size)?)
+            pos+=size
+        }
+    }
+    if pos!=b.len() || (count>1 && columns[0].end==0) {fail Error.Directory}
+    move columns
+}
+
+fn layered(l:Layout,b:[u8],count:u64,mut output:Samples) fails {Error} {
+    let layers=directory(l,b,count)?
+    let first=pulse(b)
+    let channel=((first.flags>>4u8)&3).to_u64()
+    let columns=Columns.new(l,b,channel)
+    let bank:Vec<Scanner> = []
+    let slots:[u64;4]=[4,4,4,4]
+    let slot=0u64
+    slots[channel]=slot
+    bank.push(Scanner.new(first))
+    output.literal(b)
+    for i in 1u64..count {
+        let mask=bank[slot].mask(mut layers[0],b)?
+        if (mask&64)!=0 {
+            let jump=layers[0].symbol(b,mut bank[slot].switcher,3)?.to_u64()
+            channel=(channel+jump+1)&3
+            if slots[channel]==4 {
+                let last=bank[slot].previous
+                slots[channel]=bank.len()
+                bank.push(Scanner.new(last))
+            }
+            slot=slots[channel]
+        }
+        bank[slot].point(mut layers,b,mask,channel)?
+        let keep=output.keep()
+        if keep {write_pulse(bank[slot].previous,mut output.data,output.at)}
+        if l.width>30 {
+            let key=if (mask&64)!=0 || l.version==4 {channel} else {0u64}
+            let index=columns.read(l,b,mut layers,key)?
+            if keep {
+                for j in 0u64..l.width-30 {output.data[output.at+30+j]=columns.values[index][j]}
+            }
+        }
+    }
+}
+
+// LASzip 3 reuses the previous value on an already-seen channel switch.
+// In version 4 both the model and the previous value follow the new channel.
+struct Columns {
+    values:Vec<Vec<u8>>
+    fields:Vec<Attributes>
+    used:[bool;4]
+    last:u64
+}
+
+fn Columns.new(l:Layout,b:[u8],channel:u64) -> Columns {
+    let values:Vec<Vec<u8>> = []
+    let fields:Vec<Attributes> = []
+    let used:[bool;4]=[false,false,false,false]
+    used[channel]=true
+    if l.width>30 {
+        for i in 0u64..4 {
+            values.push(b[30..l.width].to_vec())
+            fields.push(Attributes.new(l.extra))
+        }
+    }
+    Columns {values:move values,fields:move fields,used,last:channel}
+}
+
+fn update_column(l:Layout,b:[u8],mut layers:Vec<Decoder>,mut m:Attributes,mut row:Vec<u8>) fails {Error} {
+    let col=9u64
+    let at=0u64
+    if l.rgb {
+        if layers[col].end!=0 {m.color(mut layers[col],b,mut row,at,false)?}
+        at+=6
+        col+=1
+    }
+    if l.nir {
+        if layers[col].end!=0 {m.infrared(mut layers[col],b,mut row,at)?}
+        at+=2
+        col+=1
+    }
+    if l.wave {
+        if layers[col].end!=0 {m.wave.read(mut layers[col],b,mut row,at)?}
+        at+=29
+        col+=1
+    }
+    for i in 0u64..l.extra {
+        if layers[col+i].end!=0 {
+            let diff=layers[col+i].symbol(b,mut m.extras[i],256)?.to_u8()
+            row[at+i]=row[at+i].wrapping_add(diff)
+        }
+    }
+}
+
+fn Columns.read(mut a:Columns,l:Layout,b:[u8],mut layers:Vec<Decoder>,channel:u64) -> u64 fails {Error} {
+    let index=a.last
+    if !a.used[channel] {
+        let previous=a.values[index].clone()
+        a.values[channel]=move previous
+        a.used[channel]=true
+        index=channel
+    }
+    if l.version==4 {index=channel}
+    a.last=channel
+    update_column(l,b,mut layers,mut a.fields[channel],mut a.values[index])?
+    index
+}

@@ -1,0 +1,143 @@
+namespace bm_field_recorder
+
+/// Seek to a time relative to the active flight strip, in seconds.
+pub fn Studio.scrub(mut a:Studio,t:f64) -> bool {
+    let .Some(c)=a.flight.cloud else {return false}
+    if !std.f64.is_finite(t) {return false}
+    let line=c.strips[a.flight.playback.strip]
+    a.flight.playback.select(line,line.nearest(t))
+    a.invalidate()
+    true
+}
+
+fn Flight.camera(mut f:Flight,pose:bm_point_view.Pose,which:u64=0,moving:bool=false) {
+    let s=pose
+    s.limit()
+    f.playback.pose=s
+    f.playback.camera=which
+    f.moving=moving
+    f.settle=.None
+    f.refresh()
+}
+
+fn Studio.survey_control(mut a:Studio,id:u32,i:u64) -> bool {
+    let .Some(c)=a.flight.cloud else {return false}
+    let s=a.flight.playback
+    let line=c.strips[s.strip]
+    match id {
+        PLAY=>a.flight.playback.toggle(line),
+        BACK=>{if s.index>0 {a.flight.playback.select(line,s.index-1)}},
+        NEXT=>{if s.index+1<line.keys.len() {a.flight.playback.select(line,s.index+1)}},
+        SPEED=>{a.flight.playback.speed=(s.speed+1)%6},
+        LOOP=>{a.flight.playback.looping=!s.looping},
+        FULL=>{
+            a.flight.playback.start=0.0
+            a.flight.playback.end=line.duration
+        },
+        CAMERA_VIEW | RESET=>{
+            let pose=match i {1=>bm_point_view.Pose.plan(),2=>bm_point_view.Pose.side(),_=>bm_point_view.Pose {}}
+            a.flight.camera(pose,i)
+        },
+        CONTEXT=>{a.flight.playback.context=!s.context;a.flight.refresh()},
+        SHADE=>a.dialog(.Colors),
+        STRIP=>a.dialog(.Strips),
+        DETAILS=>a.dialog(.Details),
+        SELECT_STRIP=>{a.flight.strip(i);a.dialog(.None)},
+        STRIP_PAGE=>{
+            if i==0 && a.page_index>0 {a.page_index-=1}
+            if i==1 && (a.page_index+1)*7<c.strips.len() {a.page_index+=1}
+            a.focus=.None
+        },
+        PALETTE=>{
+            if i>4 || (i==4 && c.color_bits==0) {return true}
+            a.flight.playback.mode=palette(i)
+            a.flight.refresh()
+            a.dialog(.None)
+        },
+        WHOLE=>{if a.modal==.Transfer {a.export_survey(id)}},
+        CSV | IMAGE | PROJECT=>{if a.modal==.Export {a.export_survey(id)}},
+        _=>{return false}
+    }
+    true
+}
+
+fn Studio.survey_drag(mut a:Studio,d:Drag,q:bm_folio.Point,release:bool,scale:f64) -> bool {
+    let .Some(c)=a.flight.cloud else {return false}
+    let h=d.hit
+    let s=a.flight.playback
+    let line=c.strips[s.strip]
+    let interval=line.duration
+    let t=interval*h.fraction(q)
+    match h.id {
+        POINT_CLOUD=>{
+            if d.moved {
+                let pose=d.pose
+                let x=(q.x-d.start.x)/h.area.w
+                let y=(q.y-d.start.y)/h.area.h
+                if d.shift {pose.dx+=x;pose.dy+=y} else {pose.yaw+=x*3.6;pose.tilt-=y*2.0}
+                a.flight.camera(pose,0,!release)
+            } else if release && h.has(q) {
+                if a.flight.raster.pick(q,8.0*scale) is .Some(id) {a.flight.select(id)}
+            }
+        },
+        PLAN | PROFILE=>{
+            if release && h.has(q) {
+                let area=bm_folio.Panel.in_rect(h.area,scale)
+                if a.flight.near(area,q,h.id==PLAN) is .Some(n) {a.flight.playback.select(line,n)}
+            }
+        },
+        BIN=>{
+            if d.shift {a.flight.playback.limit(line,d.time*interval,t,t<d.time*interval)}
+            else {a.flight.playback.select(line,line.nearest(t))}
+        },
+        LIMIT_A=>a.flight.playback.limit(line,std.f64.min(t,s.end),s.end,true),
+        LIMIT_B=>a.flight.playback.limit(line,s.start,std.f64.max(t,s.start),false),
+        _=>{return false}
+    }
+    a.dirty=true
+    if release {a.describe=true}
+    true
+}
+
+fn Studio.survey_key(mut a:Studio,key:str,shift:bool) {
+    let .Some(c)=a.flight.cloud else {return}
+    let s=a.flight.playback
+    let line=c.strips[s.strip]
+    if key.starts_with("Arrow") {
+        let right=key=="ArrowRight" || key=="ArrowUp"
+        let direction=if right {1.0} else {-1.0}
+        if shift || (a.focus is .Some(h) && h.id==POINT_CLOUD) {
+            let pose=s.pose
+            if key=="ArrowLeft" || key=="ArrowRight" {pose.yaw+=direction*0.08726646259971647}
+            else {pose.tilt+=direction*0.08726646259971647}
+            a.flight.camera(pose)
+        } else if a.focus is .Some(slot) && (slot.id==LIMIT_A || slot.id==LIMIT_B) {
+            let step=direction*line.duration/1000.0
+            if slot.id==LIMIT_A {a.flight.playback.limit(line,std.f64.min(s.end,s.start+step),s.end,true)}
+            else {a.flight.playback.limit(line,s.start,std.f64.max(s.start,s.end+step),false)}
+        } else {a.activate(if right {NEXT} else {BACK})}
+        a.invalidate()
+        return
+    }
+    match key {
+        " " | "k"=>a.activate(PLAY),
+        "Home"=>a.flight.playback.select(line,0),
+        "End"=>a.flight.playback.select(line,line.keys.len()-1),
+        "PageUp" | "PageDown"=>{
+            let step=line.duration*0.05*if key=="PageUp" {1.0} else {-1.0}
+            let _=a.scrub(s.time+step)
+        },
+        "+" | "=" | "-"=>{let o=s.pose;o.zoom*=if key=="-" {0.86} else {1.16};a.flight.camera(o,s.camera)},
+        "1" | "2" | "3"=>a.activate(CAMERA_VIEW,key.byte(0).to_u64()-49),
+        "0" | "r"=>a.activate(RESET),
+        "l"=>a.activate(LOOP),
+        "f"=>a.activate(FULL),
+        "c"=>a.activate(CONNECT),
+        "e"=>a.activate(SAVE),
+        "o"=>a.activate(OPEN),
+        "s"=>a.activate(STRIP),
+        "t"=>a.activate(SHADE),
+        _=>{return}
+    }
+    a.invalidate()
+}

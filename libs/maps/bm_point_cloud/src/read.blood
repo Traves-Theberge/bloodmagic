@@ -1,0 +1,99 @@
+namespace bm_point_cloud
+
+pub const LIMIT:u64=1000000
+pub const COMPRESSED_LIMIT:u64=100663296
+
+fn percentile(bins:[u64],n:u64) -> u16 {
+    let rank=n*99/100
+    for i in 0u64..bins.len() {
+        if bins[i]>rank {return i.to_u16()}
+        rank-=bins[i]
+    }
+    0u16
+}
+
+fn step(h:bm_geo.LasHeader,cap:u64) -> u64 fails {Issue} {
+    if h.point_count==0 {fail Issue.Empty}
+    let size=30720000u64/h.record_bytes
+    let limit=if cap<LIMIT {cap} else {LIMIT}
+    if size<limit {limit=size}
+    if limit==0 {fail Issue.Limits}
+    1+(h.point_count-1)/limit
+}
+
+fn collect(h:bm_geo.LasHeader,prefix:[u8],records:[u8],compressed:bool,stride:u64,mode:Timing) -> Cloud fails {Issue} {
+    let reference=try {h.reference(prefix)?} catch {_=>{fail Issue.Header}}
+    let clock=if h.format==0 || h.format==2 || mode==.Ignore {Clock.None}
+        else if (prefix[6]&1)!=0 {Clock.Adjusted} else {Clock.Week}
+    if clock==.None && mode==.Required {fail Issue.Untimed}
+    let n=1+(h.point_count-1)/stride
+    let bins=Vec.filled(65536,0u64)
+    let classes=Vec.filled(256,0u64)
+    let color_bits=0u8
+    let points:Vec<Point> = Vec.with_capacity(n)
+    let varying=false
+    for i in 0u64..n {
+        let ordinal=i*stride
+        let at=(if compressed {i} else {ordinal})*h.record_bytes
+        let .Some(p)=h.record_at(records,at) else {fail Issue.Record}
+        if p.withheld {continue}
+        let t=0.0
+        let angle=0.0
+        let source=0u16
+        let scanner=0u8
+        if clock!=.None {
+            let .Some(pulse)=h.pulse_at(records,at) else {fail Issue.Clock}
+            t=pulse.gps_time
+            angle=pulse.angle_deg
+            source=pulse.source
+            scanner=pulse.scanner
+            if !points.is_empty() && t!=points[0].time {varying=true}
+        }
+        if p.rgb is .Some(rgb) {
+            if color_bits==0 {color_bits=8}
+            if rgb[0]>255 || rgb[1]>255 || rgb[2]>255 {color_bits=16}
+        }
+        bins[p.intensity.to_u64()]+=1
+        classes[p.classification.to_u64()]+=1
+        points.push(Point {x:p.x,y:p.y,z:p.z,time:t,angle,record:ordinal,
+            intensity:p.intensity,source,scanner,class_id:p.classification,
+            number:p.return_number,returns:p.returns,synthetic:p.synthetic,
+            key_point:p.key_point,overlap:p.overlap,rgb:p.rgb})
+    }
+    let box=bounds(points)?
+    if !varying && mode==.Automatic {clock=.None}
+    let strips=if clock!=.None {index_strips(points)?} else {[]}
+    let p99=percentile(bins,points.len())
+    let excluded=n-points.len()
+    Cloud {points:move points,strips:move strips,bounds:box,reference,clock,format:h.format,
+        compressed,total:h.point_count,stride,excluded,p99,classes:move classes,color_bits}
+}
+
+fn parse(bytes:[u8],mode:Timing,cap:u64) -> Cloud fails {Issue} {
+    if bytes.len()<227 {fail Issue.Header}
+    if (bytes[104]&128)!=0 {
+        if bytes.len()>COMPRESSED_LIMIT {fail Issue.Limits}
+        let l=try {bm_laz.layout(bytes)?} catch {_=>{fail Issue.Format}}
+        let stride=step(l.header,cap)?
+        let records=try {l.decode(bytes,stride)?} catch {
+            bm_laz.Error.Limit=>{fail Issue.Limits},
+            _=>{fail Issue.Format}
+        }
+        return collect(l.header,bytes,records,true,stride,mode)?
+    }
+    let h=try {bm_geo.LasHeader.decode(bytes,bytes.len())?} catch {_=>{fail Issue.Header}}
+    let stride=step(h,cap)?
+    collect(h,bytes,bytes[h.data_offset..bytes.len()],false,stride,mode)?
+}
+
+/// Retain at most cap records, before excluding withheld returns. Use
+/// Required to preserve even constant timestamps. Automatic leaves an
+/// untimed cloud or a constant-GPS survey available for spatial inspection.
+pub fn read(bytes:[u8],mode:Timing=.Automatic,cap:u64=LIMIT) -> Cloud fails {Issue} {
+    if bytes.len()>=2 && bytes[0]==31 && bytes[1]==139 {
+        if bytes.len()>COMPRESSED_LIMIT {fail Issue.Limits}
+        let data=try {std.compress.gzip.decompress(bytes,167772160)?} catch {_=>{fail Issue.Encoding}}
+        return parse(data,mode,cap)?
+    }
+    parse(bytes,mode,cap)?
+}

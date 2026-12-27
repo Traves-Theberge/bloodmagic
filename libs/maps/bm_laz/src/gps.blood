@@ -1,0 +1,90 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+// LASzip predicts the 64-bit representation of the timestamp, including
+// interleaved pulses from four independent sequences. Keep the exact bits.
+struct TimeTags {
+    ticks:[u64;4]
+    step:[u32;4]
+    extremes:[u32;4]
+    current:u64 = 0
+    newest:u64 = 0
+    initial:Distribution
+    multiple:Distribution
+    residual:Delta
+}
+
+fn TimeTags.new(bits:u64) -> TimeTags {
+    TimeTags {ticks:[bits,0,0,0],step:[0,0,0,0],extremes:[0,0,0,0],
+        initial:Distribution.empty(),multiple:Distribution.empty(),residual:Delta.new(32,9)}
+}
+
+fn TimeTags.read(mut t:TimeTags,mut d:Decoder,b:[u8],layered:bool) -> u64 fails {Error} {
+    let extra=if layered {0u32} else {1u32}
+    // A time tag needs at most three switches across four sequences.
+    for attempt in 0u64..4 {
+        let i=t.current
+        let first=t.step[i]==0
+        let code=if first {d.symbol(b,mut t.initial,5+extra.to_u64())?}
+            else {d.symbol(b,mut t.multiple,515+extra.to_u64())?}
+        let escape=if first {1u32+extra} else {511u32+extra}
+        if code>escape {
+            t.current=(i+code.to_u64()-escape.to_u64()) & 3u64
+            continue
+        }
+        if code==escape {
+            let high=t.residual.read(mut d,b,(t.ticks[i]>>32u64).to_u32(),8)?
+            let low=d.bits(b,32)?
+            t.newest=(t.newest+1)&3u64
+            t.current=t.newest
+            t.ticks[t.current]=(high.to_u64()<<32u64) | low.to_u64()
+            t.step[t.current]=0
+            t.extremes[t.current]=0
+            return t.ticks[t.current]
+        }
+        if !layered && ((first && code==0) || (!first && code==511)) {return t.ticks[i]}
+        let context=if first {0u64}
+            else if code==1 {1u64}
+            else if code==0 {7u64}
+            else if code<10 {2u64}
+            else if code<500 {3u64}
+            else if code==500 {4u64}
+            else if code<510 {5u64} else {6u64}
+        let factor=if code>500 {500u32.wrapping_sub(code)} else {code}
+        let predicted=factor.wrapping_mul(t.step[i])
+        let step=t.residual.read(mut d,b,predicted,context)?
+        if first {t.step[i]=step;t.extremes[i]=0}
+        else if code==1 {t.extremes[i]=0}
+        else if code==0 || code==500 || code==510 {
+            t.extremes[i]+=1
+            if t.extremes[i]>3 {t.step[i]=step;t.extremes[i]=0}
+        }
+        t.ticks[i]=t.ticks[i].wrapping_add(step.to_i32().to_i64().to_u64())
+        return t.ticks[i]
+    }
+    fail Error.Corrupt
+}
+
+fn TimeTags.old(mut t:TimeTags,mut d:Decoder,b:[u8]) -> u64 fails {Error} {
+    let first=t.step[0]==0
+    let code=if first {d.symbol(b,mut t.initial,3)?} else {d.symbol(b,mut t.multiple,512)?}
+    if (first && code==0) || code==511 {return t.ticks[0]}
+    if (first && code==2) || code==510 {
+        let low=d.bits(b,32)?
+        let high=d.bits(b,32)?
+        t.ticks[0]=(high.to_u64()<<32u64) | low.to_u64()
+    } else {
+        let index=if first {0u64} else if code==1 {1u64} else if code==0 {2u64}
+            else if code<10 {3u64} else if code<50 {4u64} else {5u64}
+        let pred=if code==0 {(t.step[0].to_i32()/4).to_u32()}
+            else {t.step[0].wrapping_mul(code)}
+        let step=t.residual.read(mut d,b,pred,index)?
+        if code==0 || code==509 {t.extremes[0]+=1}
+        if code==1 || t.extremes[0]>3 {t.step[0]=step;t.extremes[0]=0}
+        t.ticks[0]=t.ticks[0].wrapping_add(step.to_i32().to_i64().to_u64())
+    }
+    t.ticks[0]
+}

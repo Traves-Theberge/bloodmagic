@@ -1,0 +1,158 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+struct Distribution {
+    counts:Vec<u32>
+    lower:Vec<u32>
+    cycle:u32 = 0
+    remaining:u32 = 0
+    total:u32 = 0
+}
+
+// Contexts such as the previous classification often occur only once within
+// a chunk. Allocate a model on first use, retaining counts between symbols.
+fn Distribution.empty() -> Distribution {Distribution {counts:[],lower:[]}}
+
+fn Distribution.refresh(mut m:Distribution) {
+    let n=m.counts.len()
+    if m.total>32768 {
+        m.total=0
+        for i in 0u64..n {
+            let v=(m.counts[i]+1)>>1u32
+            m.counts[i]=v
+            m.total+=v
+        }
+    }
+    let step=2147483648u32/m.total
+    let sum=0u32
+    for i in 0u64..n {
+        m.lower[i]=(sum*step)>>16u32
+        sum+=m.counts[i]
+    }
+    let limit=(n.to_u32()+6)*8
+    let next=(m.cycle*5)>>2u32
+    m.cycle=if next>limit {limit} else {next}
+    m.remaining=m.cycle
+}
+
+fn Distribution.init(mut m:Distribution,n:u64) {
+    m.counts=Vec.filled(n,1u32)
+    m.lower=Vec.filled(n,0u32)
+    m.total=n.to_u32()
+    m.refresh()
+    m.cycle=(n.to_u32()+6)>>1u32
+    m.remaining=m.cycle
+}
+
+fn models(n:u64) -> Vec<Distribution> {
+    let v:Vec<Distribution> = []
+    for i in 0u64..n {v.push(Distribution.empty())}
+    move v
+}
+
+struct Bit {
+    zeros:u32 = 1
+    total:u32 = 2
+    split:u32 = 4096
+    cycle:u32 = 4
+    remaining:u32 = 4
+}
+
+fn Bit.update(mut m:Bit) {
+    m.total+=m.cycle
+    if m.total>8192 {
+        m.zeros=(m.zeros+1)>>1u32
+        m.total=(m.total+1)>>1u32
+        if m.total==m.zeros {m.total+=1}
+    }
+    m.split=(m.zeros*(2147483648u32/m.total))>>18u32
+    m.cycle=(m.cycle*5)>>2u32
+    if m.cycle>64 {m.cycle=64}
+    m.remaining=m.cycle
+}
+
+// All streams address the original byte slice. Independent layered cursors
+// carry hard end offsets, including when decoding one COPC node in isolation.
+struct Decoder {
+    next:u64 = 0
+    end:u64 = 0
+    value:u32 = 0
+    span:u32 = 4294967295
+}
+
+fn Decoder.open(b:[u8],at:u64,end:u64) -> Decoder fails {Error} {
+    if end>b.len() || at>end || end-at<4 {fail Error.Truncated}
+    let v=0u32
+    for i in at..at+4 {v=(v<<8u32) | b[i].to_u32()}
+    if v==4294967295 {fail Error.Corrupt}
+    Decoder {next:at+4,end,value:v}
+}
+
+fn Decoder.fill(mut d:Decoder,b:[u8]) fails {Error} {
+    while d.span<16777216 {
+        if d.next>=d.end {fail Error.Truncated}
+        d.value=(d.value<<8u32) | b[d.next].to_u32()
+        d.span=d.span<<8u32
+        d.next+=1
+    }
+}
+
+fn Decoder.symbol(mut d:Decoder,b:[u8],mut m:Distribution,n:u64) -> u32 fails {Error} {
+    if m.total==0 {m.init(n)}
+    let factor=d.span>>15u32
+    let lo=0u64
+    let hi=n
+    let a=0u32
+    let z=d.span
+    while hi-lo>1 {
+        let j=(lo+hi)>>1u64
+        let edge=m.lower[j]*factor
+        if edge>d.value {hi=j;z=edge}
+        else {lo=j;a=edge}
+    }
+    d.span=z-a
+    d.value-=a
+    if d.span<16777216 {d.fill(b)?}
+    m.counts[lo]+=1
+    m.total+=1
+    m.remaining-=1
+    if m.remaining==0 {m.refresh()}
+    lo.to_u32()
+}
+
+fn Decoder.bit(mut d:Decoder,b:[u8],mut m:Bit) -> u32 fails {Error} {
+    let edge=m.split*(d.span>>13u32)
+    let v=if d.value>=edge {
+        d.span-=edge
+        d.value-=edge
+        1u32
+    } else {
+        d.span=edge
+        m.zeros+=1
+        0u32
+    }
+    if d.span<16777216 {d.fill(b)?}
+    m.remaining-=1
+    if m.remaining==0 {m.update()}
+    v
+}
+
+fn Decoder.raw(mut d:Decoder,b:[u8],bits:u32) -> u32 fails {Error} {
+    let span=d.span>>bits
+    let v=d.value/span
+    if v>=(1u32<<bits) {fail Error.Corrupt}
+    d.value-=v*span
+    d.span=span
+    if span<16777216 {d.fill(b)?}
+    v
+}
+
+fn Decoder.bits(mut d:Decoder,b:[u8],bits:u32) -> u32 fails {Error} {
+    if bits<=19 {return d.raw(b,bits)?}
+    let lower=d.raw(b,16)?
+    let upper=d.raw(b,bits-16)?
+    lower | (upper<<16u32)
+}

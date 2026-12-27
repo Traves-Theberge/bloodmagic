@@ -1,0 +1,135 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+struct Legacy {
+    mask:Distribution
+    flags:Vec<Distribution>
+    classes:Vec<Distribution>
+    angles:Vec<Distribution>
+    user:Vec<Distribution>
+    dx:Delta,dy:Delta,z:Delta
+    strength:Delta,angle:Delta,source:Delta
+    mx:Vec<Median>,my:Vec<Median>
+    heights:Vec<u32>,intensities:Vec<u32>
+    previous_x:[i32;3],previous_y:[i32;3]
+    cursor:u64 = 0
+}
+
+fn Legacy.new() -> Legacy {
+    Legacy {mask:Distribution.empty(),flags:models(256),classes:models(256),angles:models(2),user:models(256),
+        dx:Delta.new(32,2),dy:Delta.new(32,22),z:Delta.new(32,20),
+        strength:Delta.new(16,4),angle:Delta.new(8,2),source:Delta.new(16,1),
+        mx:Vec.filled(16,Median {}),my:Vec.filled(16,Median {}),
+        heights:Vec.filled(8,0u32),intensities:Vec.filled(16,0u32),
+        previous_x:[0,0,0],previous_y:[0,0,0]}
+}
+
+fn Legacy.attributes(mut s:Legacy,mut d:Decoder,b:[u8],mut row:Vec<u8>,mask:u32,v1:bool) fails {Error} {
+    if mask&8!=0 {row[15]=d.symbol(b,mut s.classes[row[15].to_u64()],256)?.to_u8()}
+    if mask&4!=0 {
+        if v1 {
+            let j=if (s.dx.k+s.dy.k)/2<3 {1u64} else {0u64}
+            row[16]=s.angle.read(mut d,b,row[16].to_u32(),j)?.to_u8()
+        } else {
+            let j=(row[14]>>6u8)&1
+            let v=d.symbol(b,mut s.angles[j.to_u64()],256)?.to_u8()
+            row[16]=row[16].wrapping_add(v)
+        }
+    }
+    if mask&2!=0 {row[17]=d.symbol(b,mut s.user[row[17].to_u64()],256)?.to_u8()}
+    if mask&1!=0 {
+        let id=s.source.read(mut d,b,word(row,18).to_u32(),0)?
+        set16(mut row,18,id.to_u16())
+    }
+}
+
+fn move_xy(mut row:Vec<u8>,dx:u32,dy:u32,height:u32) {
+    let x=dword(row,0).wrapping_add(dx)
+    let y=dword(row,4).wrapping_add(dy)
+    set32(mut row,0,x)
+    set32(mut row,4,y)
+    set32(mut row,8,height)
+}
+
+fn Legacy.point(mut s:Legacy,mut d:Decoder,b:[u8],mut row:Vec<u8>) fails {Error} {
+    let mask=d.symbol(b,mut s.mask,64)?
+    if mask&32!=0 {row[14]=d.symbol(b,mut s.flags[row[14].to_u64()],256)?.to_u8()}
+    let r=(row[14]&7).to_u64()
+    let n=((row[14]>>3u8)&7).to_u64()
+    let j=MAP10[8*n+r].to_u64()
+    if mask!=0 {
+        if mask&16!=0 {
+            let key=if j<3 {j} else {3u64}
+            s.intensities[j]=s.strength.read(mut d,b,s.intensities[j],key)?
+        }
+        set16(mut row,12,s.intensities[j].to_u16())
+        s.attributes(mut d,b,mut row,mask,false)?
+    }
+    let one=n==1
+    let dx=s.dx.read(mut d,b,s.mx[j].value.to_u32(),if one {1u64} else {0u64})?
+    s.mx[j].add(dx)
+    let dy=s.dy.read(mut d,b,s.my[j].value.to_u32(),context(s.dx.k,20,one))?
+    s.my[j].add(dy)
+    let z=level(n,r)
+    let height=s.z.read(mut d,b,s.heights[z],context((s.dx.k+s.dy.k)/2,18,one))?
+    s.heights[z]=height
+    move_xy(mut row,dx,dy,height)
+}
+
+fn middle(v:[i32;3]) -> u32 {
+    let a=v[0]
+    let b=v[1]
+    let c=v[2]
+    if (a<=b && b<=c) || (a>=b && b>=c) {b.to_u32()}
+    else if (b<=a && a<=c) || (b>=a && a>=c) {a.to_u32()}
+    else {c.to_u32()}
+}
+
+fn ctx19(k:u32) -> u64 {if k>19 {19u64} else {k.to_u64()}}
+
+fn Legacy.point1(mut s:Legacy,mut d:Decoder,b:[u8],mut row:Vec<u8>) fails {Error} {
+    let dx=s.dx.read(mut d,b,middle(s.previous_x),0)?
+    let dy=s.dy.read(mut d,b,middle(s.previous_y),ctx19(s.dx.k))?
+    let height=s.z.read(mut d,b,dword(row,8),ctx19((s.dx.k+s.dy.k)/2))?
+    move_xy(mut row,dx,dy,height)
+    s.previous_x[s.cursor]=dx.to_i32()
+    s.previous_y[s.cursor]=dy.to_i32()
+    s.cursor=(s.cursor+1)%3
+    let mask=d.symbol(b,mut s.mask,64)?
+    if mask&32!=0 {
+        let value=s.strength.read(mut d,b,word(row,12).to_u32(),0)?
+        set16(mut row,12,value.to_u16())
+    }
+    if mask&16!=0 {row[14]=d.symbol(b,mut s.flags[row[14].to_u64()],256)?.to_u8()}
+    s.attributes(mut d,b,mut row,mask,true)?
+}
+
+fn sequential(l:Layout,b:[u8],count:u64,mut out:Samples) fails {Error} {
+    let d=Decoder.open(b,l.width,b.len())?
+    let v1=l.version==1
+    let row=b[0..l.width].to_vec()
+    out.literal(row)
+    if !v1 {set16(mut row,12,0)}
+    let s=Legacy.new()
+    let tags=TimeTags.new(if l.gps {qword(b,20)} else {0u64})
+    let m=Attributes.new(l.extra)
+    for i in 1u64..count {
+        if v1 {s.point1(mut d,b,mut row)?} else {s.point(mut d,b,mut row)?}
+        let p=20u64
+        if l.gps {
+            let ticks=if v1 {tags.old(mut d,b)?} else {tags.read(mut d,b,false)?}
+            set64(mut row,p,ticks)
+            p+=8
+        }
+        if l.rgb {m.color(mut d,b,mut row,p,v1)?;p+=6}
+        if l.wave {m.wave.read(mut d,b,mut row,p)?;p+=29}
+        for j in 0u64..l.extra {
+            let diff=d.symbol(b,mut m.extras[j],256)?.to_u8()
+            row[p+j]=row[p+j].wrapping_add(diff)
+        }
+        out.literal(row)
+    }
+}

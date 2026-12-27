@@ -4,7 +4,7 @@
 
 Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose **Peak**, then **Open channels**. At 15:00 UTC on 6 December 2023 the [USGS Toutle River station](https://waterdata.usgs.gov/monitoring-location/USGS-14242580/) recorded 20,500 ft³/s, a gauge height of 131.23 ft and turbidity of 2,640 FNU. **Scan time** selects the observation nearest the radar ray through Tower Road.
 
-Choose **Workspace** in the recorder to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For local observations, choose which rows and optional location or camera data to transfer.
+Choose **Export → Workspace** in the recorder to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For a local survey, confirm sending the entire file to a same-site tab. For a device recording, choose which rows and optional location or camera data to transfer.
 
 ## Follow one storm
 
@@ -55,12 +55,12 @@ The request asks for instantaneous readings (statistic 00011) for discharge (000
 
 [Open Recorder](../web_signals_studio/recorder/) at Mount St. Helens. The four point sources contain 655,613 sampled returns from a [USGS 3DEP survey](../web_signals_studio/data/README.md). The lit band follows the times recorded at the returns. The survey provides no aircraft track.
 
-1. Choose a **Strip**. Use **Play** or Space to run through its returns. Drag to orbit, Shift-drag to pan, scroll to zoom and press Home to reset. Choose **Top** or **Side** to inspect the profile.
-2. Select a point or click in the footprint to inspect coordinates, elevation, scan angle, intensity and class. **Context** shows or hides other strips and the rest of this pass. The profile covers the most recent 0.3 seconds.
-3. Drag the timeline to inspect a moment. Shift-drag to select an interval or use the handles. The horizontal arrows step by return on the timeline. Use **Loop** to repeat the interval, or **Full strip** to restore its limits.
+1. Choose a **Strip**. Use **Play** or Space to run through its returns. Drag to orbit, Shift-drag to pan, scroll to zoom and press **R** to reset. Use **1–3** for Orbit, Top and Side. Press **T** to color by elevation, intensity, scan angle, classification or recorded RGB when present.
+2. Select a point or click in the footprint to inspect coordinates, elevation, scan angle, intensity and class. **Context** shows or hides other strips. Select the elevation profile to inspect an individual return within the last 0.3 seconds. On a narrow screen, choose **Details** to see the footprint and profile.
+3. Drag the timeline to inspect a moment. Shift-drag to select an interval or use the handles. Use the arrow keys to step by return, Home and End to reach the first or last return, and Page Up and Page Down to move by 5% of the duration. Use **Loop** to repeat the interval, or **Full strip** to restore its limits.
 4. **Export** saves the selected returns as CSV in the source coordinate system or the current view as PNG.
 
-Use **Open** for timed LAS 1.2–1.4 or LAZ. Formats 0 and 2 lack GPS times. Use [Map Atlas](../web_map_studio/?mode=5) for those. The decoder shares the [survey file limits](./field-survey.md). Recorder retains at most 1,000,000 points and reduces the sample for larger records. See the displayed stride. An individual point source can include multiple passes and scanner channels. Export retains each channel number. Local clock labels preserve adjusted GPS seconds or GPS week seconds. To avoid guessing a date or a leap-second offset, the bundled survey alone displays UTC.
+Use **Open** for timed LAS 1.2–1.4 or LAZ. Formats 0 and 2 lack GPS times. Use [Map Atlas](../web_map_studio/?mode=5) for those. The recorder opens LAS files up to 160 MiB and LAZ or gzip inputs up to 96 MiB. The expanded gzip payload must fit in 160 MiB. For larger files, extract a smaller area first. Recorder retains at most 1,000,000 points and reduces the sample for larger records. See the displayed stride. An individual point source can include multiple passes and scanner channels. Export retains each channel number. Local clock labels preserve adjusted GPS seconds or GPS week seconds. To avoid guessing a date or a leap-second offset, the bundled survey alone displays UTC.
 
 ## Record devices
 
@@ -93,21 +93,24 @@ Native rows carry `ts_ms` as UTC receipt time in Unix milliseconds. GGA time of 
 
 Takes stay in memory up to 32 MiB, 100,000 lines, 250,000 observations and 128 channels. Open `.ndjson`, `.jsonl` or their gzipped equivalents. Split larger takes before import. **Export** excludes position sentences and camera stills until you select them. Review the remaining sensor fields for sensitive information before sharing. The selected channel CSV can be opened in **Channels → + Data**. The original NDJSON retains the timing and provenance needed for replay.
 
-### Run the device recorder in Blood
+### Run the field recorder in Blood
 
 [Open the recorder](../web_signals_studio/recorder/bench.html) or [start at 8.5 seconds](../web_signals_studio/recorder/bench.html?at=8.5). The macOS window and the browser both run [bm_field_recorder](../api/bm_field_recorder.html). Blood handles drawing, hit testing, permission requests, packet validation, timestamps and exports. The shared web host passes through the browser's file, camera and location services. The native host reads devices through a local recording. The browser and the desktop never need access to a raw serial port.
 
 ```sh
 blood build field_recorder.main --release -o ./field_recorder
-./field_recorder
+./field_recorder --survey
+./field_recorder --query '?pass=10005&at=3.5' --png pass.png
+./field_recorder --open local.laz
+./field_recorder --bench
 ./field_recorder --follow bench.ndjson
 ./field_recorder --open bench.ndjson --png review.png
-./field_recorder --query '?at=8.5' --png loopback.png
+./field_recorder --bench --query '?at=8.5' --png loopback.png
 ```
 
 Run from the repository root or pass `--assets` with the path to the docs directory. A growing log must end each new row with a newline. Use **Open** for a completed file including gzip. Location and camera controls are available only on a supported browser. The preview contains no audio. A still is added only when you request it. If a device permission is pending, close **Local inputs** to cancel.
 
-Use **1–5** for History, Sweep, Track, Trace and Camera. Drag the scan history to orbit, Shift-drag to pan and scroll to zoom. **R** resets the view. With keyboard focus on the recorder, press **Space** to play or pause, **Home** or **End** to seek and **L** to loop. Press **T** to choose a channel, **C** for inputs, **O** to open and **E** to export. Use Tab and Enter for a specific control. **Export → Open selected rows** sends those rows to a new Project Workspace tab on the same site. Local observations stay out of the URL. For a PNG, include all rows and close camera preview first.
+In the device recorder, use **1–5** for History, Sweep, Track, Trace and Camera. Drag the scan history to orbit, Shift-drag to pan and scroll to zoom. **R** resets the view. With keyboard focus on the recorder, press **Space** to play or pause, **Home** or **End** to seek and **L** to loop. Press **T** to choose a channel, **C** for inputs, **O** to open and **E** to export. Use Tab and Enter for a specific control. **Export → Open selected rows** sends those rows to a new Project Workspace tab on the same site. Local observations stay out of the URL. For a PNG, include all rows and close camera preview first.
 
 [bm_recording](../api/bm_recording.html) also works without any UI or host capabilities. The following function returns the most recent valid hit for the selected ray on the last sweep at or before the cursor. A missing return or an earlier cursor produces `.None`.
 
@@ -122,29 +125,31 @@ fn range_at(bytes: [u8], ms: u64, ray: u64) -> Option<f64> fails {bm_recording.I
 
 For a retained take, call `read` once and keep it across queries. To stream, retain a `Lines` decoder across chunks or use `Follower` with the byte offset from `start()`. For direct calls to `Recording.accept`, call `order()` at the end of the batch. A late arrival can move a timeline key without invalidating the original row or ray index. `take.lines(bm_recording.Selection {})` exports accepted rows in stable time order and omits position and camera rows. The original sensor payloads may contain other private fields. Review them before sharing.
 
-## Embed a scan view
+## Embed the recorder
 
-`bm-scan-view` accepts interleaved XYZ triples, optional elapsed seconds, normalized intensity and signed scan angles in degrees. Load the module from a page at the documentation root. The host owns playback and can share one clock between multiple views.
+The browser embed now runs Blood WebAssembly inside an iframe. Use a public strip ID and elapsed seconds to open the [second survey strip](../web_signals_studio/recorder/?pass=10005&at=3.5). Use `bench.html?at=8.5` to start with the device loopback.
 
 ```html
-<bm-scan-view id="survey" style="height:360px" aria-label="Sensor returns"></bm-scan-view>
-<script type="module">
-  import "./components/scan/scan-view.js"
-  const scan = document.getElementById("survey")
-  scan.setPoints({
-    xyz: [10, 5, 1, 11, 6, 2, 12, 6, 1],
-    seconds: [0, 0.25, 0.5],
-    intensity: [0.25, 0.9, 0.5]
-  })
-  scan.seek(0.25)
-  scan.addEventListener("pick", ({detail}) => {
-    scan.seek(detail.seconds, detail.index)
-    console.log(detail.sourceIndex)
-  })
-</script>
+<iframe title="Mount St. Helens LiDAR recorder"
+  src="https://voidfab.github.io/bloodmagic/web_signals_studio/recorder/?pass=10005&amp;at=3.5"
+  width="100%" height="800" style="border:0"></iframe>
 ```
 
-The component retains the source index when ordering points. It rebases coordinates before uploading a vertex buffer and falls back to Canvas on hosts without WebGL 2. Use `scan.toCanvas()` to capture the current view. See the [type declarations](../components/scan/scan-view.d.ts) and [recording reader](../components/scan/recording.js). For native code, `bm_map_signals.project_scan` takes a checked packet and two output values per ray. Non-returns stay in their original slots as pairs of NaNs. `bm_map_signals.as_of` finds the last eligible observation in a sorted channel.
+The `bm-scan-view` custom element and its JavaScript methods and events have retired. Users can open a local survey from inside the frame. The embed has no remote file or device control API. For a programmable view in a Blood application, use [bm_point_cloud](../api/bm_point_cloud.html) and [bm_point_view](../api/bm_point_view.html). The same functions work on desktop and WebAssembly.
+
+```blood
+fn point_at(bytes:[u8],source:u16,t:f64) -> Option<bm_point_cloud.Point>
+    fails {bm_point_cloud.Issue} {
+    let cloud=bm_point_cloud.read(bytes,.Required)?
+    let .Some(i)=cloud.strip(source) else {return .None}
+    let j=cloud.strips[i].nearest(t)
+    .Some(cloud.points[cloud.strips[i].keys[j].index])
+}
+```
+
+Keep the cloud across queries in an interactive application. Each point retains its record number in the original file. `Strip.interval` includes all returns tied at the boundaries. `Raster.update` reuses the depth and picking buffers at a fixed viewport size. `Raster.pick` returns an index in `Cloud.points`. For compressed records, [bm_laz](../api/bm_laz.html) handles decoding in Blood. Use `bm_map_signals.project_scan` for a checked device packet with two output coordinates per ray.
+
+See the [native and WebAssembly benchmark](https://github.com/voidfab/bloodmagic/tree/main/tools/bm_benchmark) for reproducible timing and memory measurements.
 
 ## Bring a recording
 
@@ -232,12 +237,12 @@ The second query covers two readings and one break. Keep the index with the exac
 ```sh
 sh scripts/build_map_wasm.sh map_atlas_studio atlas_signals
 sh scripts/build_map_laz.sh
-blood test bm_geo bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
+blood test bm_geo bm_laz bm_point_cloud bm_point_view bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
 sh scripts/build_field_recorder.sh
-node --test scripts/check_signals_studio.mjs scripts/check_recorder.mjs
+node --test scripts/check_signals_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
 
-For the recorder, run `node scripts/check_recorder_browser.cjs http://127.0.0.1:8080/` with Playwright Core and Chrome available. It uses controlled permission and stream fixtures. Set `BLOODSTREAM_RECORDER` to a built CLI path to add a PTY and UDP round trip. Set `ATLAS_WEBKIT=1` for WebKit.
+The Blood tests cover the input, selection, device and export paths using fixtures. Use `./field_recorder --smoke` and `./field_recorder --bench --smoke` for offscreen native window checks. In a browser, open a strip, select a small time window and export CSV. Check the row count against the footer. Open the same survey in Workspace to check its strip and time.
 
 With the server running and `playwright-core` and Chrome available, run `node scripts/check_signals_browser.cjs http://127.0.0.1:8080/`. By default the checks use a simulated public response. Set `SIGNALS_USGS=1` for one real read or `SIGNALS_STRESS=1` for a 249,999-row load test. With `SIGNALS_BENCH=1` the script also reports median, 95th and 99th percentile frame callback intervals and event dispatch times in milliseconds. Compare repeated runs on the same machine. Combine the stress and benchmark flags to include 90 repeated interval edits in each dial mode. The timings exclude GPU presentation. Set `ATLAS_WEBKIT=1` and, if needed, `ATLAS_WEBKIT_BIN` to check a Playwright WebKit build.

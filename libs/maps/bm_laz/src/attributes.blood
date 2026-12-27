@@ -1,0 +1,118 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+struct Attributes {
+    rgb:Distribution
+    nir:Distribution
+    bands:Vec<Distribution>
+    extras:Vec<Distribution>
+    color1:Delta
+    wave:Wave
+}
+
+fn Attributes.new(n:u64) -> Attributes {
+    Attributes {rgb:Distribution.empty(),nir:Distribution.empty(),bands:models(8),
+        extras:models(n),color1:Delta.new(8,6),wave:Wave.new()}
+}
+
+fn clamp8(v:i32) -> u8 {
+    if v<=0 {0u8} else if v>=255 {255u8} else {v.to_u8()}
+}
+
+fn Attributes.color(mut m:Attributes,mut d:Decoder,b:[u8],mut row:Vec<u8>,start:u64,old:bool) fails {Error} {
+    if old {
+        let mask=d.symbol(b,mut m.rgb,64)?
+        for i in 0u64..6 {
+            if mask&(1u32<<i.to_u32())!=0 {
+                row[start+i]=m.color1.read(mut d,b,row[start+i].to_u32(),i)?.to_u8()
+            }
+        }
+        return
+    }
+    // The red deltas predict green. Red and green together predict blue.
+    // The two halves of each 16-bit channel are coded independently.
+    let mask=d.symbol(b,mut m.rgb,128)?
+    let red=[row[start],row[start+1]]
+    for i in 0u64..2 {
+        if mask&(1u32<<i.to_u32())!=0 {
+            let v=d.symbol(b,mut m.bands[i],256)?.to_u8()
+            row[start+i]=red[i].wrapping_add(v)
+        }
+    }
+    for i in 0u64..2 {
+        let r=row[start+i]
+        let green=start+2+i
+        let blue=start+4+i
+        if (mask&64)==0 {
+            row[green]=r
+            row[blue]=r
+        } else {
+            let dr=r.to_i32()-red[i].to_i32()
+            let old_green=row[green].to_i32()
+            if mask&(4u32<<i.to_u32())!=0 {
+                let v=d.symbol(b,mut m.bands[i+2],256)?.to_u8()
+                row[green]=clamp8(old_green+dr).wrapping_add(v)
+            }
+            if mask&(16u32<<i.to_u32())!=0 {
+                let v=d.symbol(b,mut m.bands[i+4],256)?.to_u8()
+                let predicted=(dr+row[green].to_i32()-old_green)/2
+                row[blue]=clamp8(row[blue].to_i32()+predicted).wrapping_add(v)
+            }
+        }
+    }
+}
+
+fn Attributes.infrared(mut m:Attributes,mut d:Decoder,b:[u8],mut row:Vec<u8>,start:u64) fails {Error} {
+    let mask=d.symbol(b,mut m.nir,4)?
+    for i in 0u64..2 {
+        if mask&(1u32<<i.to_u32())!=0 {
+            let v=d.symbol(b,mut m.bands[i+6],256)?.to_u8()
+            row[start+i]=row[start+i].wrapping_add(v)
+        }
+    }
+}
+
+struct Wave {
+    index:Distribution
+    modes:Vec<Distribution>
+    step:Delta
+    size:Delta
+    position:Delta
+    xyz:Delta
+    mode:u64 = 0
+    last:u32 = 0
+}
+
+fn Wave.new() -> Wave {
+    Wave {index:Distribution.empty(),modes:models(4),step:Delta.new(32,1),
+        size:Delta.new(32,1),position:Delta.new(32,1),xyz:Delta.new(32,3)}
+}
+
+fn Wave.read(mut m:Wave,mut d:Decoder,b:[u8],mut row:Vec<u8>,at:u64) fails {Error} {
+    row[at]=d.symbol(b,mut m.index,256)?.to_u8()
+    m.mode=d.symbol(b,mut m.modes[m.mode],4)?.to_u64()
+    let offset=qword(row,at+1)
+    let size=dword(row,at+9)
+    if m.mode==1 {offset=offset.wrapping_add(size.to_u64())}
+    else if m.mode==2 {
+        m.last=m.step.read(mut d,b,m.last,0)?
+        offset=offset.wrapping_add(m.last.to_i32().to_i64().to_u64())
+    } else if m.mode==3 {
+        let low=d.bits(b,32)?
+        let high=d.bits(b,32)?
+        offset=(high.to_u64()<<32u64) | low.to_u64()
+    }
+    let packet=m.size.read(mut d,b,size,0)?
+    let location=m.position.read(mut d,b,dword(row,at+13),0)?
+    set64(mut row,at+1,offset)
+    set32(mut row,at+9,packet)
+    set32(mut row,at+13,location)
+    for i in 0u64..3 {
+        let p=at+17+4*i
+        let v=m.xyz.read(mut d,b,dword(row,p),i)?
+        set32(mut row,p,v)
+    }
+}

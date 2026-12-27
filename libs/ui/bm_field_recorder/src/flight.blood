@@ -1,0 +1,162 @@
+namespace bm_field_recorder
+
+@derive(Copy)
+pub struct Playback {
+    pub strip:u64 = 0
+    pub index:u64 = 0
+    pub time:f64 = 0.0
+    pub start:f64 = 0.0
+    pub end:f64 = 0.0
+    pub pinned:bool = false
+    pub playing:bool = false
+    pub looping:bool = false
+    pub speed:u64 = 3
+    pub camera:u64 = 0
+    pub pose:bm_point_view.Pose
+    pub mode:bm_point_view.Color = .Elevation
+    pub context:bool = true
+    last:f64 = -1.0
+}
+
+pub fn Playback.new() -> Playback {Playback {pose:bm_point_view.Pose {}}}
+
+pub fn Playback.pause(mut s:Playback) {
+    s.playing=false
+    s.last= -1.0
+}
+
+pub fn Playback.select(mut s:Playback,line:bm_point_cloud.Strip,index:u64,pin:bool=true) {
+    if index>=line.keys.len() {return}
+    s.pause()
+    s.index=index
+    s.time=line.keys[index].seconds
+    s.pinned=pin
+}
+
+pub fn Playback.window(s:Playback,line:bm_point_cloud.Strip) -> bm_point_cloud.Range {
+    line.interval(s.start,s.end)
+}
+
+pub fn Playback.limit(mut s:Playback,line:bm_point_cloud.Strip,a:f64,b:f64,start:bool) {
+    s.pause()
+    s.start=cap(std.f64.min(a,b),0.0,line.duration)
+    s.end=cap(std.f64.max(a,b),s.start,line.duration)
+    let w=s.window(line)
+    if w.end>w.first {s.select(line,if start {w.first} else {w.end-1})}
+}
+
+pub fn Playback.rate(s:Playback) -> f64 {[0.1f64,0.25,0.5,1.0,2.0,5.0][s.speed]}
+
+pub fn Playback.toggle(mut s:Playback,line:bm_point_cloud.Strip) {
+    if s.playing {s.select(line,s.index,false);return}
+    let w=s.window(line)
+    if w.first>=w.end || s.end<=s.start {return}
+    if s.index<w.first || s.index>=w.end-1 {s.select(line,w.first)}
+    s.pinned=false
+    s.playing=true
+    s.last= -1.0
+}
+
+pub fn Playback.advance(mut s:Playback,line:bm_point_cloud.Strip,now:f64) {
+    if !s.playing {return}
+    if s.last<0.0 || now<s.last {s.last=now;return}
+    let t=s.time+(now-s.last)*s.rate()
+    s.last=now
+    let span=s.end-s.start
+    let window=s.window(line)
+    if !std.f64.is_finite(t) || span<=0.0 || window.end<=window.first {s.pause();return}
+    if t>=s.end {
+        if !s.looping {s.select(line,window.end-1,false);return}
+        t=s.start+(t-s.start-std.f64.floor((t-s.start)/span)*span)
+    }
+    let k=line.bound(t,true)
+    s.index=if k>window.first {k-1} else {window.first}
+    s.time=std.f64.max(t,line.keys[window.first].seconds)
+}
+
+pub struct Flight {
+    pub cloud:Option<bm_point_cloud.Cloud> = .None
+    pub playback:Playback
+    pub archive:bool = false
+    pub name:str = ""
+    original:Vec<u8>
+    ext:str = ""
+    raster:bm_point_view.Raster
+    bounds:SurveyBounds
+    scene:bm_folio.Layer
+    cached:bool = false
+    map:Option<bm_folio.Layer> = .None
+    chart:Option<bm_folio.Layer> = .None
+    moving:bool = false
+    settle:Option<f64> = .None
+}
+
+fn Flight.new() -> Flight {Flight {scene:bm_folio.Layer.empty(),playback:Playback.new(),original:[],raster:bm_point_view.Raster.empty(),bounds:SurveyBounds {}}}
+
+fn Flight.refresh(mut f:Flight,all:bool=false) {
+    f.cached=false
+    if all {
+        f.map=.None
+        f.chart=.None
+        f.bounds=SurveyBounds {}
+        f.moving=false
+        f.settle=.None
+    }
+}
+
+fn Flight.strip(mut f:Flight,i:u64,seconds:f64= -1.0) {
+    let .Some(c)=f.cloud else {return}
+    if i>=c.strips.len() {return}
+    let d=c.strips[i].duration
+    let t=if seconds<0.0 {d*0.47} else {seconds}
+    let cursor=Playback {strip:i,end:d,pose:bm_point_view.Pose {},mode:f.playback.mode,
+        context:f.playback.context,looping:f.playback.looping,speed:f.playback.speed}
+    cursor.select(c.strips[i],c.strips[i].nearest(t),false)
+    f.playback=cursor
+    f.refresh(true)
+}
+
+fn Flight.read(bytes:[u8],name:str,archive:bool) -> Flight fails {bm_point_cloud.Issue} {
+    let c=bm_point_cloud.read(bytes,.Required)?
+    let .Some(best)=c.longest() else {fail bm_point_cloud.Issue.Empty}
+    let ext=if c.compressed {"laz"} else {"las"}
+    if bytes[0]==31 && bytes[1]==139 {ext.push(".gz")}
+    let copy=if archive {[]} else {bytes.to_vec()}
+    let result=Flight {scene:bm_folio.Layer.empty(),raster:bm_point_view.Raster.empty(),bounds:SurveyBounds {},cloud:.Some(move c),playback:Playback.new(),archive,name:name.clone(),original:move copy,ext}
+    result.strip(best)
+    move result
+}
+
+fn Flight.select(mut f:Flight,id:u64) {
+    let .Some(c)=f.cloud else {return}
+    if id>=c.points.len() {return}
+    let p=c.points[id]
+    let .Some(i)=c.strip(p.source) else {return}
+    let time=p.time-c.strips[i].origin
+    let j=c.strips[i].bound(time)
+    while j<c.strips[i].keys.len() && c.strips[i].keys[j].index!=id {j+=1}
+    if j>=c.strips[i].keys.len() {return}
+    let switched=i!=f.playback.strip
+    if switched {
+        f.playback.strip=i
+        f.playback.start=0.0
+        f.playback.end=c.strips[i].duration
+    }
+    f.playback.select(c.strips[i],j)
+    if switched {f.refresh(true)}
+}
+
+pub fn Studio.has_survey(a:Studio) -> bool {a.flight.cloud is .Some}
+
+fn axis(c:bm_point_cloud.Cloud,archive:bool) -> str {
+    if archive {"UTC"} else if c.clock==.Adjusted {"Adjusted GPS · s"} else {"GPS week · s"}
+}
+
+fn flight_time(s:Playback,line:bm_point_cloud.Strip,archive:bool) -> str {
+    let t=line.origin+s.time
+    if archive {
+        // The bundled survey is from 2018-08-05. Only its acquisition day
+        // has a known GPS to UTC offset. Never apply that date to local data.
+        bm_recording.clock(std.f64.round((t+1315964782.0)*1000.0).to_u64())
+    } else {fixed(t,6)}
+}

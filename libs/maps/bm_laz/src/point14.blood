@@ -1,0 +1,135 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+@derive(Copy)
+struct Pulse {
+    x:u32, y:u32, z:u32
+    strength:u32
+    r:u64, n:u64
+    flags:u8, class_id:u8, user:u8
+    angle:u32, source:u32
+    gps:u64
+    timed:bool = false
+}
+
+fn pulse(b:[u8]) -> Pulse {
+    Pulse {x:dword(b,0),y:dword(b,4),z:dword(b,8),strength:word(b,12).to_u32(),
+        r:(b[14]&15).to_u64(),n:(b[14]>>4u8).to_u64(),flags:b[15],class_id:b[16],user:b[17],
+        angle:word(b,18).to_u32(),source:word(b,20).to_u32(),gps:qword(b,22)}
+}
+
+fn write_pulse(p:Pulse,mut out:Vec<u8>,at:u64) {
+    set32(mut out,at,p.x)
+    set32(mut out,at+4,p.y)
+    set32(mut out,at+8,p.z)
+    set16(mut out,at+12,p.strength.to_u16())
+    out[at+14]=(p.r+p.n*16).to_u8()
+    out[at+15]=p.flags
+    out[at+16]=p.class_id
+    out[at+17]=p.user
+    set16(mut out,at+18,p.angle.to_u16())
+    set16(mut out,at+20,p.source.to_u16())
+    set64(mut out,at+22,p.gps)
+}
+
+struct Scanner {
+    previous:Pulse
+    changes:Vec<Distribution>
+    switcher:Distribution
+    counts:Vec<Distribution>
+    returns:Vec<Distribution>
+    same:Distribution
+    classes:Vec<Distribution>
+    flags:Vec<Distribution>
+    user:Vec<Distribution>
+    dx:Delta,dy:Delta,z:Delta
+    strength:Delta,angle:Delta,source:Delta
+    mx:Vec<Median>,my:Vec<Median>
+    heights:Vec<u32>,intensities:Vec<u32>
+    tags:TimeTags
+}
+
+fn Scanner.new(p:Pulse) -> Scanner {
+    let first=p
+    first.timed=false
+    Scanner {previous:first,changes:models(8),switcher:Distribution.empty(),
+        counts:models(16),returns:models(16),same:Distribution.empty(),
+        classes:models(64),flags:models(64),user:models(64),
+        dx:Delta.new(32,2),dy:Delta.new(32,22),z:Delta.new(32,20),
+        strength:Delta.new(16,4),angle:Delta.new(16,2),source:Delta.new(16,1),
+        mx:Vec.filled(12,Median {}),my:Vec.filled(12,Median {}),
+        heights:Vec.filled(8,p.z),intensities:Vec.filled(8,p.strength),
+        tags:TimeTags.new(p.gps)}
+}
+
+fn Scanner.mask(mut s:Scanner,mut d:Decoder,b:[u8]) -> u32 fails {Error} {
+    let p=s.previous
+    let index=if p.r==1 {1u64} else {0u64}
+    if p.r>=p.n {index+=2}
+    if p.timed {index+=4}
+    d.symbol(b,mut s.changes[index],128)?
+}
+
+fn Scanner.point(mut s:Scanner,mut layers:Vec<Decoder>,b:[u8],mask:u32,channel:u64) fails {Error} {
+    let p=s.previous
+    let timed=(mask&16)!=0
+    let bit=if timed {1u64} else {0u64}
+    if (mask&4)!=0 {p.n=layers[0].symbol(b,mut s.counts[p.n],16)?.to_u64()}
+    let change=mask&3
+    if change==1 {p.r=(p.r+1)&15}
+    else if change==2 {p.r=(p.r+15)&15}
+    else if change==3 {
+        if timed {p.r=layers[0].symbol(b,mut s.returns[p.r],16)?.to_u64()}
+        else {p.r=(p.r+2+layers[0].symbol(b,mut s.same,13)?.to_u64())&15}
+    }
+    let one=p.n==1
+    let index=2*MAP14[16*p.n+p.r].to_u64()+bit
+    let dx=s.dx.read(mut layers[0],b,s.mx[index].value.to_u32(),if one {1u64} else {0u64})?
+    s.mx[index].add(dx)
+    p.x=p.x.wrapping_add(dx)
+    let dy=s.dy.read(mut layers[0],b,s.my[index].value.to_u32(),context(s.dx.k,20,one))?
+    s.my[index].add(dy)
+    p.y=p.y.wrapping_add(dy)
+
+    if layers[1].end!=0 {
+        let z=level(p.n,p.r)
+        p.z=s.z.read(mut layers[1],b,s.heights[z],context((s.dx.k+s.dy.k)/2,18,one))?
+        s.heights[z]=p.z
+    }
+    let group=if p.r==1 {2u64} else {0u64}
+    if p.r>=p.n {group+=1}
+    if layers[2].end!=0 {
+        let idx=2*(p.class_id&31).to_u64()
+        if group==3 {idx+=1}
+        p.class_id=layers[2].symbol(b,mut s.classes[idx],256)?.to_u8()
+    }
+    p.flags=(p.flags&207) | (channel.to_u8()<<4u8)
+    if layers[3].end!=0 {
+        let flags=((p.flags>>2u8)&48) | (p.flags&15)
+        let v=layers[3].symbol(b,mut s.flags[flags.to_u64()],64)?.to_u8()
+        p.flags=((v&48)<<2u8) | (channel.to_u8()<<4u8) | (v&15)
+    }
+    if layers[4].end!=0 {
+        let idx=2*group+bit
+        p.strength=s.strength.read(mut layers[4],b,s.intensities[idx],group)?
+        s.intensities[idx]=p.strength
+    }
+    if (mask&8)!=0 {
+        if layers[5].end==0 {fail Error.Corrupt}
+        p.angle=s.angle.read(mut layers[5],b,p.angle,bit)?
+    }
+    if layers[6].end!=0 {p.user=layers[6].symbol(b,mut s.user[p.user.to_u64()/4],256)?.to_u8()}
+    if (mask&32)!=0 {
+        if layers[7].end==0 {fail Error.Corrupt}
+        p.source=s.source.read(mut layers[7],b,p.source,0)?
+    }
+    if timed {
+        if layers[8].end==0 {fail Error.Corrupt}
+        p.gps=s.tags.read(mut layers[8],b,true)?
+    }
+    p.timed=timed
+    s.previous=p
+}

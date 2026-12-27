@@ -1,0 +1,164 @@
+namespace bm_laz
+
+// Blood implementation of the LASzip decoding algorithms. Derived from
+// LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
+// See NOTICE and LICENSE-APACHE in this package for attribution.
+
+/// Validated LASzip item list and LAS public header. Point bytes produced by
+/// the decoder are in the original LAS format, including optional attributes.
+pub struct Layout {
+    pub header:bm_geo.LasHeader
+    pub adjusted_gps:bool
+    chunk:u64
+    codec:u16
+    version:u16
+    width:u64
+    format:u8
+    extra:u64
+    rgb:bool
+    nir:bool
+    wave:bool
+    gps:bool
+}
+
+// Validate the entire VLR walk against the point-data offset. A file may
+// also have extra padding, WKT or COPC records following the LASzip record.
+fn find(b:[u8],end:u64) -> u64 fails {Error} {
+    let at=word(b,94).to_u64()
+    let count=dword(b,100).to_u64()
+    let found=0u64
+    let id=std.bytes.of_str("laszip encoded")
+    for i in 0u64..count {
+        if at>end || end-at<54 {fail Error.Layout}
+        let n=word(b,at+20).to_u64()
+        if n>end-at-54 {fail Error.Layout}
+        if word(b,at+18)==22204 {
+            let match_id=true
+            for j in 0u64..id.len() {if b[at+2+j]!=id[j] {match_id=false}}
+            if match_id {
+                if found!=0 || n<40 {fail Error.Layout}
+                found=at+54
+                let size=word(b,found+32).to_u64()
+                if size==0 || size>6 || n!=34+6*size {fail Error.Layout}
+            }
+        }
+        at+=54+n
+    }
+    if found==0 {fail Error.Layout}
+    found
+}
+
+fn item(b:[u8],at:u64,end:u64,kind:u16,size:u16,version:u16) -> u64 fails {Error} {
+    if at+6>end || word(b,at)!=kind || word(b,at+2)!=size {fail Error.Layout}
+    if word(b,at+4)!=version {fail Error.Unsupported}
+    at+6
+}
+
+/// Decode a prefix including all VLRs. No point-data read or allocation
+/// proportional to the file's advertised point count occurs here.
+pub fn layout(prefix:[u8]) -> Layout fails {Error} {
+    if prefix.len()<227 {fail Error.Truncated}
+    if (prefix[104]&128)==0 {fail Error.Header}
+    let n=if prefix.len()<375 {prefix.len()} else {375u64}
+    let h=prefix[0..n].to_vec()
+    h[104]=h[104]&127
+    // Some LASzip writers mirror the extended count into the legacy slot,
+    // including the COPC fixture. Accept only exact agreement on this copy.
+    if n>=375 && h[25]==4 && h[104]>=6 && dword(h,107).to_u64()==qword(h,247) {
+        set32(mut h,107,0)
+    }
+    let header=try {bm_geo.LasHeader.decode(h,std.u64.MAX)?} catch {_=>{fail Error.Header}}
+    let width=header.record_bytes
+    if width>128 {fail Error.Limit}
+    if header.data_offset>prefix.len() {fail Error.Truncated}
+    let offset=find(prefix,header.data_offset)?
+    let codec=word(prefix,offset)
+    let chunk=dword(prefix,offset+12).to_u64()
+    let format=header.format
+    let modern=format>=6
+    if word(prefix,offset+2)!=0 {fail Error.Unsupported}
+    if modern && codec!=3 {fail Error.Unsupported}
+    if !modern && codec!=1 && codec!=2 {fail Error.Unsupported}
+    if codec!=1 && chunk==0 {fail Error.Unsupported}
+
+    let p=offset+34
+    let end=p+6*word(prefix,offset+32).to_u64()
+    let version=word(prefix,p+4)
+    let rgb=format==2 || format==3 || format==5 || format==7 || format==8 || format==10
+    let nir=format==8 || format==10
+    let wave=format==4 || format==5 || format==9 || format==10
+    let gps=format!=0 && format!=2
+    let size=if modern {30u64} else {20u64}
+    if modern {
+        if version!=3 && version!=4 {fail Error.Unsupported}
+        p=item(prefix,p,end,10,30,version)?
+        if nir {p=item(prefix,p,end,12,8,version)?;size+=8}
+        else if rgb {p=item(prefix,p,end,11,6,version)?;size+=6}
+        if wave {p=item(prefix,p,end,13,29,version)?;size+=29}
+    } else {
+        if version!=1 && version!=2 {fail Error.Unsupported}
+        p=item(prefix,p,end,6,20,version)?
+        if gps {p=item(prefix,p,end,7,8,version)?;size+=8}
+        if rgb {p=item(prefix,p,end,8,6,version)?;size+=6}
+        if wave {
+            let wave_version=if p+6<=end && word(prefix,p+4)==1 {1u16} else {version}
+            p=item(prefix,p,end,9,29,wave_version)?
+            size+=29
+        }
+    }
+    if width<size {fail Error.Layout}
+    let extra=width-size
+    if extra>0 {p=item(prefix,p,end,if modern {14u16} else {0u16},extra.to_u16(),version)?}
+    if p!=end {fail Error.Layout}
+    Layout {header:move header,adjusted_gps:prefix[6]&1!=0,chunk,codec,version,width,format,extra,rgb,nir,wave,gps}
+}
+
+/// Point ordinal and byte ranges are half open. File offsets are absolute.
+@derive(Copy,Show)
+pub struct Chunk {
+    pub first:u64
+    pub count:u64
+    pub begin:u64
+    pub end:u64
+}
+
+pub fn Layout.chunks(l:Layout,file:[u8]) -> Vec<Chunk> fails {Error} {
+    let count=l.header.point_count
+    let start=l.header.data_offset
+    let out:Vec<Chunk> = []
+    if start>file.len() {fail Error.Truncated}
+    if count==0 {return move out}
+    if l.codec==1 {
+        out.push(Chunk {first:0,count,begin:start,end:file.len()})
+        return move out
+    }
+    if file.len()-start<16 {fail Error.Truncated}
+    let offset=qword(file,start)
+    let end=file.len()
+    if offset==std.u64.MAX {end-=8;offset=qword(file,end)}
+    if offset<start+8 || offset>end || end-offset<12 {fail Error.Directory}
+    if dword(file,offset)!=0 {fail Error.Unsupported}
+    let n=dword(file,offset+4).to_u64()
+    let variable=l.chunk==4294967295
+    if n==0 || n>count || n>262144 || n>(offset-start-8)/l.width {fail Error.Directory}
+    if !variable && (count-1)/l.chunk+1!=n {fail Error.Directory}
+    let d=Decoder.open(file,offset+8,end)?
+    let delta=Delta.new(32,2)
+    let points=0u32
+    let bytes=0u32
+    let pos=start+8
+    let first=0u64
+    for i in 0u64..n {
+        if variable {points=delta.read(mut d,file,points,0)?}
+        bytes=delta.read(mut d,file,bytes,1)?
+        let used=if variable {points.to_u64()}
+            else if l.chunk>count-first {count-first} else {l.chunk}
+        let next=pos+bytes.to_u64()
+        if used==0 || used>count-first || next>offset || bytes.to_u64()<l.width {fail Error.Directory}
+        out.push(Chunk {first,count:used,begin:pos,end:next})
+        first+=used
+        pos=next
+    }
+    if first!=count || pos!=offset {fail Error.Directory}
+    move out
+}

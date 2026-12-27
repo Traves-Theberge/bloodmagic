@@ -148,19 +148,22 @@ async function handoffs(p){
     return q;
   }
   const recorder=new URL("web_signals_studio/recorder/",root);
+  // The recorder draws its controls in Blood and announces selections.
+  await p.setViewportSize({width:1504,height:945});
   await p.goto(recorder+"?pass=10005&at=3.5");
-  await idle(p);
-  const before=await snap(p);
-  let q=await openTab(()=>p.click("#workspace"));
+  const live=p.locator("[data-blood-live]");
+  await p.getByText("Strip 10005.",{exact:false}).waitFor({state:"attached"});
+  await p.keyboard.press("e");await frame(p);
+  let q=await openTab(()=>p.mouse.click(760,544));
   assert.equal((await snap(q)).builtin,"rim");
   assert.equal((await snap(q)).pose.strip,10005);
-  assert.equal((await snap(q)).pose.time,before.time);await q.close();
-  await p.click("#open");await p.setInputFiles("#sourceFile",file("private-recording.ndjson",fixture));
-  await p.waitForFunction(()=>document.querySelector("#field").hidden===false&&!document.querySelector("#fileDialog").open);
-  await p.evaluate(()=>window.__bloodmagic.seek(4.125));
-  await p.click("#workspace");
-  assert.ok(!await p.isChecked("#includeFix")&&!await p.isChecked("#includeCamera"));
-  q=await openTab(()=>p.click("#projectTake"));
+  assert.ok(Math.abs((await snap(q)).pose.time-3.5)<.005);await q.close();
+  await p.setInputFiles("[data-blood-file]",file("private-recording.ndjson",fixture));
+  await p.getByText("480 records",{exact:false}).waitFor({state:"attached"});
+  await p.mouse.click(458,852);
+  await p.keyboard.press("e");await frame(p);
+  assert.match(await live.textContent(),/without positions, without camera/);
+  q=await openTab(()=>p.mouse.click(740,606));
   let s=await snap(q);
   assert.equal(s.kind,"log");
   assert.equal(s.datasets,1,await q.locator("#status").textContent());
