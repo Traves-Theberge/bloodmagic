@@ -1,0 +1,178 @@
+namespace bm_route_profile
+
+pub const MAX_BYTES:u64=16777216
+pub const MAX_VERTICES:u64=150000
+pub const MAX_SAMPLES:u64=200000
+pub const MAX_SECTIONS:u64=256
+
+@derive(Copy, Eq, Show)
+pub enum Issue {Size,Encoding,GeoJSON,GPX,Empty,Coordinate,Height,Length,Extent,Raster,Projection,Unit,Overlap}
+
+pub fn Issue.message(e:Issue) -> str {
+    match e {
+        .Size=>"Use up to 16 MiB, 256 line sections and 150,000 source vertices.",
+        .Encoding=>"Use UTF-8 for the track file.",
+        .GeoJSON=>"Use GeoJSON line features with longitude first and no CRS override.",
+        .GPX=>"Use GPX routes or track segments without document types or entity declarations.",
+        .Empty=>"No line sections with at least two points.",
+        .Coordinate=>"Use WGS 84 longitudes and latitudes within the Web Mercator coverage.",
+        .Height=>"Check elevation values and vertical units.",
+        .Length=>"Use distinct points, legs up to 100 km and at most 5,000 km in total.",
+        .Extent=>"Select a regional view up to 300 km across.",
+        .Raster=>"Open a supported single-band elevation GeoTIFF.",
+        .Projection=>"Provide a supported reference system and pixel transform.",
+        .Unit=>"Select a vertical unit for the elevation samples.",
+        .Overlap=>"No valid elevation samples overlap the selected lines."
+    }
+}
+
+/// Horizontal distance from the start of one continuous line. A missing
+/// height is distinct from sea level and cannot bridge an unobserved leg.
+@derive(Copy, Show)
+pub struct Sample {
+    pub point:bm_geo.LonLat
+    pub metres:f64
+    pub height:Option<f64> = .None
+}
+
+/// Each GPX segment and each line of a MultiLineString has its own origin.
+pub struct Section {
+    pub name:str
+    priv xy:Vec<f64>
+    priv heights:Vec<Option<f64>>
+    priv stations:Vec<f64>
+}
+
+pub struct Routes {
+    pub lines:Vec<Section>
+    pub vertices:u64
+    pub total:f64
+    pub datum:str
+}
+
+pub fn Section.len(s:Section) -> u64 {s.stations.len()}
+
+pub fn Section.length(s:Section) -> f64 {
+    if s.len()==0 {0.0} else {s.stations[s.len()-1]}
+}
+
+fn Section.measured(s:Section,i:u64) -> Sample {
+    Sample {point:bm_geo.LonLat {lon:s.xy[2*i],lat:s.xy[2*i+1]},metres:s.stations[i],height:s.heights[i]}
+}
+
+pub fn Section.vertex(s:Section,i:u64) -> Option<Sample> {
+    if i<s.len() {.Some(s.measured(i))} else {.None}
+}
+
+/// Interpolate on the short side of the antimeridian. At an exact source
+/// vertex retain its own elevation, even next to a gap.
+fn between(a:Sample,b:Sample,t:f64) -> Sample {
+    if t<=0.0 {return a}
+    if t>=1.0 {return b}
+    let lon=bm_geo.longitude(a.point.lon+t*bm_geo.longitude(b.point.lon-a.point.lon))
+    let lat=a.point.lat+(b.point.lat-a.point.lat)*t
+    let height:Option<f64> = .None
+    if a.height is .Some(m) && b.height is .Some(n) {height=.Some(m+(n-m)*t)}
+    Sample {point:bm_geo.LonLat {lon,lat},metres:a.metres+(b.metres-a.metres)*t,height}
+}
+
+/// Query a station in metres, clamping both ends. Repeated vertices have
+/// the same distance. Use the first one at an exact interior station.
+pub fn Section.at(s:Section,metres:f64) -> Option<Sample> {
+    if !std.f64.is_finite(metres) || s.len()<2 {return .None}
+    if metres<=0.0 {return .Some(s.measured(0))}
+    if metres>=s.length() {return .Some(s.measured(s.len()-1))}
+    let l=1u64
+    let r=s.len()-1
+    while l<r {
+        let j=l+(r-l)/2
+        if s.stations[j]<metres {l=j+1} else {r=j}
+    }
+    let a=s.measured(l-1)
+    let b=s.measured(l)
+    if b.metres==metres {return .Some(b)}
+    let sample=between(a,b,(metres-a.metres)/(b.metres-a.metres))
+    sample.metres=metres
+    .Some(sample)
+}
+
+fn clean(raw:str) -> str {
+    let t=raw.trim()
+    let n=0u64
+    let out:Vec<u8>=[]
+    for ch in t.chars() {
+        n+=if ch>65535 {2u64} else {1u64}
+        if n>96 {break}
+        if ch<32 || ch==127 {out.push(32u8)} else {let _=out.push_scalar(ch)}
+    }
+    std.text.from_utf8_lossy(out).trim().clone()
+}
+
+fn empty_section(label:str) -> Section {
+    Section {name:clean(label),xy:[],heights:[],stations:[]}
+}
+
+fn Section.add(mut s:Section,p:bm_geo.LonLat,height:Option<f64>,prior:u64) fails {Issue} {
+    if s.heights.len()+prior>=MAX_VERTICES {fail Issue.Size}
+    if !p.valid() || std.f64.abs(p.lat)>85.05112877 {fail Issue.Coordinate}
+    if height is .Some(z) && (!std.f64.is_finite(z) || std.f64.abs(z)>1e6) {fail Issue.Height}
+    s.xy.push(p.lon)
+    s.xy.push(p.lat)
+    s.heights.push(height)
+}
+
+fn Routes.accept(mut r:Routes,move s:Section) fails {Issue} {
+    if r.lines.len()>=MAX_SECTIONS || s.heights.len()+r.vertices>MAX_VERTICES {fail Issue.Size}
+    if s.heights.len()<2 {fail Issue.Empty}
+    if s.name=="" {s.name="Section ${r.lines.len()+1}"}
+    s.stations=Vec.filled(s.heights.len(),0.0)
+    if !bm_geo.route_metres(s.xy,mut s.stations) {fail Issue.Length}
+    if r.total+s.length()>5000000.0 {fail Issue.Length}
+    r.total+=s.length()
+    r.vertices+=s.len()
+    r.lines.push(move s)
+}
+
+fn Routes.renumber(mut r:Routes) {
+    let counts:Map<str,u64> = Map.new()
+    let index:Map<str,u64> = Map.new()
+    for line in r.lines {
+        let n=counts.get_cloned(line.name) ?? 0u64
+        let _=counts.insert(line.name.clone(),n+1)
+    }
+    for i in 0u64..r.lines.len() {
+        let label=r.lines[i].name.clone()
+        if (counts.get_cloned(label) ?? 0u64)>1 {
+            let n=(index.get_cloned(label) ?? 0u64)+1
+            let _=index.insert(label.clone(),n)
+            r.lines[i].name="${label} · ${n}"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format {GeoJSON, GPX}
+
+/// Read independent line sections. Heights use GeoJSON Z or GPX elevation
+/// until a terrain source is explicitly sampled.
+pub fn read(bytes:[u8],format:Format) -> Routes fails {Issue} {
+    if bytes.len()>MAX_BYTES {fail Issue.Size}
+    let offset=if bytes.len()>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191 {3u64} else {0u64}
+    if !std.bytes.is_valid_utf8(bytes) {fail Issue.Encoding}
+    let raw=bytes[offset..bytes.len()]
+    let r=Routes {lines:[],vertices:0,total:0.0,datum:if format==.GPX {"GPX height · m"} else {"GeoJSON Z · m"}}
+    if format==.GeoJSON {geojson(raw,mut r)?}
+    else {gpx(raw,mut r)?}
+    if r.lines.is_empty() {fail Issue.Empty}
+    r.renumber()
+    move r
+}
+
+/// Own one independent line, keeping its label and vertical reference.
+/// Useful for measuring a single section of a multi-line source.
+pub fn Routes.section(r:Routes,index:u64) -> Routes fails {Issue} {
+    if index>=r.lines.len() {fail Issue.Empty}
+    let line=r.lines[index]
+    if line.len()>MAX_VERTICES {fail Issue.Size}
+    Routes {lines:[line.clone()],vertices:line.len(),total:line.length(),datum:r.datum.clone()}
+}

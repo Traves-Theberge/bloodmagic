@@ -1,0 +1,108 @@
+namespace bm_route_profile
+
+test "Station each source line independently and name duplicate trail features" {
+    provide {std.sys.Host} {
+        let bytes=std.sys.Fs.read("docs/web_project_studio/data/trails.geojson")?
+        let .Ok(r)=try read(bytes,.GeoJSON) else {assert false;return}
+        assert r.lines.len()==9 && r.vertices==3162 && std.f64.abs(r.total-74056.95979086)<1e-5
+        assert r.lines[0].name=="Loowit · 1" && r.lines[3].name=="Loowit · 2"
+        assert r.lines[4].name=="Monitor Ridge (Climbing Route)"
+        assert std.f64.abs(r.lines[4].length()-3566.81769538)<1e-5
+        let .Some(p)=r.lines[4].at(3000.0) else {assert false;return}
+        assert p.height is .None && std.f64.abs(p.point.lon+122.189374942391)<1e-10
+        assert std.f64.abs(p.point.lat-46.18777958414)<1e-10
+    }
+}
+
+test "Densify each USFS trail against the USGS grid in UTM 10N, keeping its original distance" {
+    provide {std.sys.Host} {
+        let r=read(std.sys.Fs.read("docs/web_project_studio/data/trails.geojson")?,.GeoJSON)?
+        let bytes=std.sys.Fs.read("docs/web_project_studio/data/terrain.tif")?
+        let grid=Terrain.open(bytes)?
+        assert grid.vertical==5703 && grid.display.width==1598 && grid.display.height==1603
+        assert std.f64.abs(grid.display.spacing-10.118456798)<0.00001
+        let lines=r.profile(grid)?
+        let windowed=r.measure(bytes)?
+        assert windowed.epsg==32610 && windowed.routes.datum==lines.datum
+        assert windowed.routes.lines.len()==lines.lines.len()
+        assert lines.datum=="NAVD88" && lines.total==r.total && lines.vertices==3162
+        let measured=0u64
+        for i in 0u64..lines.lines.len() {
+            let line=lines.lines[i]
+            assert line.length()==r.lines[i].length() && line.summary().gaps==0
+            let cut=windowed.routes.lines[i]
+            assert cut.heights==line.heights && cut.stations==line.stations && cut.xy==line.xy
+            measured+=line.len()
+        }
+        assert measured==8907
+        let route=lines.lines[4]
+        let s=route.summary()
+        assert s.valid==435 && s.gaps==0
+        assert std.f64.abs((s.low ?? 0.0)-1428.980032)<0.001 && std.f64.abs((s.high ?? 0.0)-2516.386018)<0.001
+        let .Some(sample)=route.at(3000.0) else {assert false;return}
+        assert std.f64.abs((sample.height ?? 0.0)-2401.764945)<0.001
+    }
+}
+
+test "GeoJSON dates and extra point attributes never change an elevation gap" {
+    let doc="{\"type\":\"Feature\",\"properties\":{\"TRAIL_NAME\":\"Upper\"},\"geometry\":{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[0,0]},{\"type\":\"MultiLineString\",\"coordinates\":[[[0,0,5],[0.01,0,6],[0.02,0,null,1000],[0.03,0,11]],[[0.01,0,0],[0.02,0,1],[0.02,0,3],[0.03,0,4]]]}]}}"
+    let r=read(std.bytes.of_str(doc),.GeoJSON)?
+    assert r.lines.len()==2 && r.lines[0].name=="Upper · 1"
+    let a=r.lines[0]
+    let b=r.lines[1]
+    let .Some(v)=a.at(a.measured(1).metres) else {assert false;return}
+    let .Some(gap)=a.at(a.length()/2.0) else {assert false;return}
+    let .Some(same)=b.at(b.measured(2).metres) else {assert false;return}
+    assert v.height==.Some(6.0) && gap.height is .None && same.height==.Some(1.0)
+    assert a.summary().gain==1.0 && a.summary().loss==0.0 && a.summary().gaps==1
+    assert a.vertex(4) is .None && a.at(std.f64.from_bits(0x7ff8000000000000u64)) is .None
+}
+
+test "Reject overrides, unbounded or degenerate routes and concatenated documents" {
+    for src in [
+        "{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}",
+        "{\"type\":\"LineString\",\"coordinates\":[[0,0],[0,0]]}",
+        "{\"type\":\"LineString\",\"coordinates\":[[0,86],[0,86.1]]}",
+        "{\"type\":\"LineString\",\"coordinates\":[[0,30,1000001],[0,30.1]]}",
+        "{\"type\":\"LineString\",\"crs\":{\"name\":\"wrong\"},\"coordinates\":[[0,30],[0,30.1]]}",
+        "{\"type\":\"LineString\",\"coordinates\":[[0,30],[0,30.1]]}{}",
+        "{\"type\":\"LineString\",\"coordinates\":[[0,30],[\"0\",30.1]]}"
+    ] {assert (try read(std.bytes.of_str(src),.GeoJSON)) is .Err(_)}
+}
+
+test "Keep the display local across the date line and reject widely separated regions" {
+    let doc="{\"type\":\"LineString\",\"coordinates\":[[179.99,0,-10],[-179.99,0,20]]}"
+    let r=read(std.bytes.of_str(doc),.GeoJSON)?
+    let area=r.display_region()?
+    assert std.f64.abs(area.east-area.west-2226.38981587)<0.00001 && area.low== -10.0 && area.high==20.0
+    let other="{\"type\":\"MultiLineString\",\"coordinates\":[[[0,0],[0.3,0]],[[3,0],[3.5,0]]]}"
+    let wide=read(std.bytes.of_str(other),.GeoJSON)?
+    assert (try wide.display_region()) is .Err(.Extent)
+}
+
+test "Read a small project window, preserve missing cells and outside stations, reject a disjoint line" {
+    provide {std.sys.Host} {
+        let bytes=std.sys.Fs.read("docs/web_project_studio/data/terrain.tif")?
+        let grid=Terrain.open(bytes)?
+        let raw="{\"type\":\"LineString\",\"coordinates\":[[-122.1905,46.1646],[-122.1901,46.165]]}"
+        let track=read(std.bytes.of_str(raw),.GeoJSON)?
+        let measured=track.measure(bytes)?
+        assert measured.window.x>0 && measured.window.y>0
+        assert measured.window.width<20 && measured.window.height<20
+        let whole=track.profile(grid)?
+        assert measured.routes.lines[0].heights==whole.lines[0].heights
+        let feet=Terrain.open(bytes,.Some(9002))?
+        let scaled=track.measure(bytes,.Some(9002))?
+        let check=track.profile(feet)?
+        assert check.lines[0].heights==scaled.routes.lines[0].heights
+        assert check.lines[0].heights!=whole.lines[0].heights
+        let outer="{\"type\":\"LineString\",\"coordinates\":[[-122.19,46.16],[-122.19,46.3]]}"
+        let through=read(std.bytes.of_str(outer),.GeoJSON)?
+        let wide=through.profile(grid)?
+        let clipped=through.measure(bytes)?
+        assert wide.lines[0].summary().gaps>0 && clipped.routes.lines[0].heights==wide.lines[0].heights
+        let away="{\"type\":\"LineString\",\"coordinates\":[[10,44],[10.01,44.01]]}"
+        let missing=read(std.bytes.of_str(away),.GeoJSON)?
+        assert (try missing.measure(bytes)) is .Err(.Overlap)
+    }
+}

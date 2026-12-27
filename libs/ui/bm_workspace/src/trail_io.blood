@@ -1,0 +1,172 @@
+namespace bm_workspace
+
+fn limited_text(s:str) -> str {
+    let out:Vec<u8>=[]
+    let units=0u64
+    for c in s.chars() {
+        if c<32 || c==127 {continue}
+        units+=if c>65535 {2u64} else {1u64}
+        if units>80 {break}
+        let _=out.push_scalar(c)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn safe_title(s:str) -> str {
+    let t=limited_text(s).trim().clone()
+    if t=="" {"Field route"} else {move t}
+}
+
+fn Trails.dismiss(mut a:Trails) {
+    a.menu=.None
+    a.pending=.None
+    a.draft=""
+    a.focus=.None
+    a.editing=0
+    a.error=false
+    a.dirty=true
+}
+
+fn Trails.install(mut a:Trails,move bundle:Replacement) -> bool {
+    let .Ok(history)=try bundle.history() else {a.say("Could not open this project.",true);return false}
+    a.dismiss()
+    a.history=move history
+    match move bundle {
+        .Reuse {project}=>{a.book.project=move project},
+        .New {book}=>{a.book=move book},
+        .OnGrid {project,scene,track,format}=>{
+            // Delay the move until acceptance so Cancel preserves the old view.
+            scene.relief=std.mem.replace(mut a.book.scene.relief,.None)
+            a.book.project=move project
+            a.book.scene=move scene
+            a.book.local=move track
+            a.book.format=format
+        }
+    }
+    a.drag=.None
+    a.selected=0
+    a.prior=.None
+    a.cache_key=.None
+    a.key_tree=false
+    a.tree=bm_layer_tree.Tree.new(4)
+    a.vertical=1.0
+    a.page=if a.compact {.Map} else {.Sections}
+    a.offset=0
+    a.camera=.None
+    a.profile=.None
+    a.changed=false
+    a.generation=a.generation.wrapping_add(1)
+    let name=a.book.project.datasets[0].name.clone()
+    a.say("Opened ${name}.")
+    true
+}
+
+fn Trails.offer(mut a:Trails,move next:Replacement) -> bool {
+    if !a.changed {return a.install(move next)}
+    a.dismiss()
+    a.menu=.Replace
+    a.pending=.Some(move next)
+    a.message="Replace this project and its unsaved edits?"
+    true
+}
+
+pub fn Trails.can_open(mut a:Trails,value:bool) {a.allow_open=value}
+
+pub fn Trails.take_request(mut a:Trails) -> u32 {std.mem.replace(mut a.request,0u32)}
+
+pub fn Trails.file_id(a:Trails) -> u32 {a.generation}
+
+pub fn Trails.text_input(a:Trails) -> bool {a.menu==.Note || a.menu==.Bookmark}
+
+fn Trails.open_picker(mut a:Trails,limit:u64) {
+    a.dismiss()
+    if !a.allow_open {a.say("Launch with --track, --terrain or --project to open local files.");return}
+    a.generation=a.generation.wrapping_add(1)
+    a.request=limit.to_u32()
+}
+
+pub fn Trails.example(mut a:Trails) -> bool {
+    let b=try {TrailBook.example(a.demo,a.surface)?} catch {_=>{a.say("Cannot read the example.",true);return false}}
+    a.offer(.New {book:move b})
+}
+
+/// Decode before changing the active document. A plain JSON file here is
+/// a project manifest. Use the GeoJSON extension for line collections.
+pub fn Trails.upload(mut a:Trails,name:str,data:[u8],failure:u32=0) -> bool {
+    if a.drag is .Some(_) || a.text_input() || a.menu==.Replace || a.menu==.Remove {return false}
+    a.dismiss()
+    a.generation=a.generation.wrapping_add(1)
+    let lower=name.lower()
+    if failure==1 || data.len()>TRAIL_PACKAGE_BYTES {
+        if lower.ends_with(".tif") || lower.ends_with(".tiff") {a.say("Use an elevation GeoTIFF up to 64 MiB.",true)}
+        else if lower.ends_with(".geojson") || lower.ends_with(".gpx") {a.say("Use a GPX or GeoJSON file up to 16 MiB.",true)}
+        else {a.say("Use a route package up to 96 MiB.",true)}
+        return false
+    }
+    if failure!=0 || data.len()==0 {a.say("Could not read the selected file.",true);return false}
+    if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        if a.book.local.is_empty() {a.say("Open a local GPX or GeoJSON before pairing a GeoTIFF.",true);return false}
+        if data.len()>GRID_BYTES {a.say("Use an elevation GeoTIFF up to 64 MiB.",true);return false}
+        let ext=if lower.ends_with(".tif") {"tif"} else {"tiff"}
+        try {a.book.attach(ext,data)?} catch {
+            bm_project.Issue.Note=>{a.say("A saved note uses different heights. The current survey is unchanged.",true);return false},
+            RouteError {issue}=>{
+                a.say(if issue==.Size {"Use an elevation grid with up to 16,777,216 cells."} else {issue.message()},true)
+                return false
+            },
+            e=>{a.say(e.message(),true);return false}
+        }
+        a.history.clear()
+        a.cache_key=.None
+        a.changed=true
+        a.open_map()
+        let label=a.book.scene.routes.datum.clone()
+        a.say("Elevation grid attached. ${label}.")
+        return true
+    }
+    let next=try {
+        if lower.ends_with(".geojson") || lower.ends_with(".gpx") {
+            let format:bm_route_profile.Format=if lower.ends_with(".gpx") {.GPX} else {.GeoJSON}
+            let book=TrailBook.open_track(safe_title(name),data,format)?
+            Replacement.New {book:move book}
+        } else if lower.ends_with(".json") || lower.ends_with(".zip") {
+            a.prepare(data)?
+        } else {
+            a.say("Choose GPX, GeoJSON, GeoTIFF or a single-route project.",true)
+            return false
+        }
+    } catch {
+        RouteError {issue}=>{a.say(issue.message(),true);return false},
+        bm_project.Issue.Dataset=>{a.say("Use Project Workspace for files with multiple datasets or other data types.",true);return false},
+        e=>{a.say(e.message(),true);return false}
+    }
+    a.offer(move next)
+}
+
+pub fn Trails.take_download(mut a:Trails) -> Option<Download> {std.mem.replace(mut a.download,.None)}
+
+fn Trails.export_view(mut a:Trails,choice:u64) {
+    a.dismiss()
+    a.status=""
+    let fresh:Option<Download> = .None
+    if choice==0 {
+        if section_csv(a.book.scene,a.book.project.datasets[0]) is .Some(bytes) {
+            fresh=.Some(Download {name:"route-profile.csv",bytes:move bytes})
+        }
+    } else if choice==1 {
+        if (try a.book.portable()) is .Ok(bytes) {
+            fresh=.Some(Download {name:"trail-survey.zip",bytes:move bytes})
+        }
+    } else if choice==2 {
+        a.hover=.None
+        a.compose()
+        fresh=.Some(Download {name:"trail-survey.png",bytes:a.board.c.png()})
+    } else if choice==3 {
+        if (try a.book.project.serialize()) is .Ok(text) {
+            fresh=.Some(Download {name:"trail-survey.workspace.json",bytes:std.bytes.of_str(text)})
+        }
+    }
+    if fresh is .None {a.say("Cannot export this view.",true);return}
+    a.download=move fresh
+    a.say("Export prepared.")
+}

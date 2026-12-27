@@ -1,0 +1,96 @@
+namespace bm_section_view
+
+/// A north-up display cache. The authoritative elevations remain in the
+/// measured sections. Three bytes per sample, at most 2048 by 2048 samples.
+pub struct Relief {
+    pub grid:bm_route_profile.Display
+    pub minimum:f64
+    pub maximum:f64
+    priv heights:Vec<u16>
+    priv shades:Vec<u8>
+}
+
+fn source_pixel(t:bm_route_profile.Terrain,x:u64,y:u64) -> Option<bm_geo.XY> {
+    let g=t.display
+    let world=bm_geo.XY {x:g.left+(x.to_f64()+0.5)*g.step,y:g.top-(y.to_f64()+0.5)*g.step}
+    let .Some(point)=bm_geo.Crs.WebMercator.unproject(world) else {return .None}
+    let .Some(q)=t.source.crs.project(point) else {return .None}
+    t.source.transform.pixel(q)
+}
+
+// Approximate only smooth stretches of the display transform, with a
+// midpoint check in source pixels. Never interpolate across a missing
+// source cell. Section measurements always sample at the exact position.
+fn scan(t:bm_route_profile.Terrain,mut out:[f32],y:u64,w:u64) {
+    let start=0u64
+    while start<w {
+        let end=if start+63<w {start+63} else {w-1}
+        let m=(start+end)/2
+        if end>start+1 && source_pixel(t,start,y) is .Some(a) &&
+                source_pixel(t,end,y) is .Some(b) && source_pixel(t,m,y) is .Some(mid) {
+            let dx=(b.x-a.x)/(end-start).to_f64()
+            let dy=(b.y-a.y)/(end-start).to_f64()
+            let ex=std.f64.abs(a.x+(m-start).to_f64()*dx-mid.x)
+            let ey=std.f64.abs(a.y+(m-start).to_f64()*dy-mid.y)
+            if ex<0.01 && ey<0.01 {
+                for i in start..(end+1) {
+                    let u=(i-start).to_f64()
+                    let p=bm_geo.XY {x:a.x+dx*u,y:a.y+dy*u}
+                    if t.source.observation(t.pixels,p,.None) is .Some(z) {out[i]=z.to_f32()}
+                }
+                start=end+1
+                continue
+            }
+        }
+        for i in start..(end+1) {
+            if source_pixel(t,i,y) is .Some(p) && t.source.observation(t.pixels,p,.None) is .Some(z) {
+                out[i]=z.to_f32()
+            }
+        }
+        start=end+1
+    }
+}
+
+pub fn Relief.new(t:bm_route_profile.Terrain,contour:f64=100.0) -> Relief fails {bm_route_profile.Issue} {
+    let g=t.display
+    let w=g.width.to_u64()
+    let h=g.height.to_u64()
+    if w<2 || h<2 || w>2048 || h>2048 || !(g.step>0.0 && g.spacing>0.0) ||
+            !std.f64.is_finite(contour) || (contour>0.0 && contour<0.000001) {fail bm_route_profile.Issue.Raster}
+    // Reserve the largest code for nodata. Keep the shading stencil
+    // in floating point, retaining only its seven live scanlines.
+    let rows=Vec.filled(7*w,std.f32.from_bits(0x7fc00000u32))
+    let heights=Vec.filled(w*h,65535u16)
+    let delta=t.maximum-t.minimum
+    let scale=if delta>0.0 {65534.0/delta} else {0.0}
+    let shades=Vec.filled(w*h,0u8)
+    let k=lighting(t,g.spacing,g.spacing,contour)
+    let valid=false
+    for j in 0u64..(h+3) {
+        if j<h {
+            let start=j%7*w
+            for i in start..(start+w) {rows[i]=std.f32.from_bits(0x7fc00000u32)}
+            scan(t,mut rows[start..start+w],j,w)
+        }
+        if j<3 {continue}
+        let y=j-3
+        let start=y%7*w
+        for x in 0u64..w {
+            let z=rows[start+x]
+            if std.f32.is_finite(z) {
+                shades[y*w+x]=intensity(rows,x,y,w,h,k,true)
+                let code=(z.to_f64()-t.minimum)*scale+0.5
+                heights[y*w+x]=if code>=65534.0 {65534u16} else if code>0.0 {code.to_u16()} else {0u16}
+                valid=true
+            }
+        }
+    }
+    if !valid {fail bm_route_profile.Issue.Overlap}
+    Relief {grid:g,minimum:t.minimum,maximum:t.maximum,heights:move heights,shades:move shades}
+}
+
+pub fn Relief.bytes(v:Relief) -> u64 {v.heights.len()*2+v.shades.len()}
+
+/// Metres per display code. Sampling and exporting use the original
+/// observations, never the compact codes. A flat grid has zero interval.
+pub fn Relief.interval(v:Relief) -> f64 {(v.maximum-v.minimum)/65534.0}

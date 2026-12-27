@@ -1,0 +1,191 @@
+namespace bm_route_profile
+
+// Keep the scanner buffer fixed so spans stay valid until the end of the
+// file. Only the element stack and active namespace declarations survive
+// a token. There is no document tree or external entity resolver.
+@derive(Copy, Eq)
+enum Tag {Root,Track,Segment,Route,Point,Elevation,Name,Other}
+
+@derive(Copy)
+struct Frame {
+    token:xml.Token
+    role:Tag
+    bound:u64
+}
+
+struct Binding {
+    attr:xml.Attribute
+    uri:str
+}
+
+fn equals(bytes:[u8],value:str) -> bool {std.bytes.eq(bytes,std.bytes.of_str(value))}
+
+fn blank(b:u8) -> bool {b==32 || b==9 || b==10 || b==13}
+
+/// XML's five named entities and numeric references have shorter decoded
+/// forms. The tokenizer leaves unknown entities literal, so reject them
+/// explicitly even in metadata and attributes we do not display.
+fn unescape(src:[u8],mut out:Vec<u8>,keep:bool) fails {Issue} {
+    let i=0u64
+    while i<src.len() {
+        if src[i]!=38 {
+            if keep {out.push(src[i])}
+            i+=1
+            continue
+        }
+        let start=i
+        i+=1
+        while i<src.len() && src[i]!=59 && i-start<64 {i+=1}
+        if i>=src.len() || src[i]!=59 {fail Issue.GPX}
+        i+=1
+        let part=std.bytes.Bytes.new()
+        xml.decode_into(src[start..i],mut part)
+        if part.view_of().len()>=i-start {fail Issue.GPX}
+        if keep {for b in part.view_of() {out.push(b)}}
+    }
+}
+
+fn decimal(src:[u8]) -> Option<f64> {
+    let a=0u64
+    let b=src.len()
+    while a<b && blank(src[a]) {a+=1}
+    while b>a && blank(src[b-1]) {b-=1}
+    if a==b || b-a>64 {return .None}
+    let i=a
+    if src[i]==43 || src[i]==45 {i+=1}
+    let dot=false
+    let digits=0u64
+    while i<b {
+        if src[i]>=48 && src[i]<=57 {digits+=1}
+        else if src[i]==46 && !dot {dot=true}
+        else {return .None}
+        i+=1
+    }
+    if digits==0 {return .None}
+    let .Ok(v)=try std.num.parse_f64_bytes(src[a..b]) else {return .None}
+    .Some(v)
+}
+
+fn coordinate(a:xml.Attribute,buf:[u8]) -> f64 fails {Issue} {
+    let raw=a.raw_value(buf)
+    for b in raw {
+        if b==38 {
+            let decoded=a.value(buf)
+            let .Some(value)=decimal(std.bytes.of_str(decoded)) else {fail Issue.Coordinate}
+            return value
+        }
+    }
+    let .Some(value)=decimal(raw) else {fail Issue.Coordinate}
+    value
+}
+
+fn qualify(q:[u8]) fails {Issue} {
+    if q.len()==0 || q[0]==58 || q[q.len()-1]==58 || q.len()>512 {fail Issue.GPX}
+    let colon=false
+    for b in q {
+        if b==58 {
+            if colon {fail Issue.GPX}
+            colon=true
+        }
+    }
+}
+
+fn namespace_index(buf:[u8],bindings:Vec<Binding>,prefix:[u8]) -> Option<u64> fails {Issue} {
+    let i=bindings.len()
+    while i>0 {
+        i-=1
+        let a=bindings[i].attr
+        if a.prefix(buf).len()==0 {
+            if prefix.len()==0 {return .Some(i)}
+        } else if std.bytes.eq(a.local(buf),prefix) {return .Some(i)}
+    }
+    if prefix.len()>0 {fail Issue.GPX}
+    .None
+}
+
+fn child(buf:[u8],t:xml.Token,parent:Tag) -> Tag {
+    if parent==.Root {
+        if t.named(buf,"trk") {return .Track}
+        if t.named(buf,"rte") {return .Route}
+    }
+    if parent==.Track && t.named(buf,"trkseg") {return .Segment}
+    if parent==.Track || parent==.Route {
+        if t.named(buf,"name") {return .Name}
+    }
+    if (parent==.Segment && t.named(buf,"trkpt")) || (parent==.Route && t.named(buf,"rtept")) {return .Point}
+    if parent==.Point && t.named(buf,"ele") {return .Elevation}
+    .Other
+}
+
+struct Document {
+    stack:Vec<Frame>
+    bindings:Vec<Binding>
+    root:Option<str>
+    text:Vec<u8>
+}
+
+fn Document.parent(doc:Document) -> Tag {
+    if doc.stack.is_empty() {.Other} else {doc.stack[doc.stack.len()-1].role}
+}
+
+fn Document.start(mut doc:Document,buf:[u8],t:xml.Token) -> Tag fails {Issue} {
+    if doc.stack.len()>=64 {fail Issue.GPX}
+    qualify(t.qualified(buf))?
+    let before=doc.bindings.len()
+    let attrs=t.attrs(buf)
+    while attrs.next(buf) is .Some(a) {
+        qualify(a.qualified(buf))?
+        unescape(a.raw_value(buf),mut doc.text,false)?
+        let prefixed=equals(a.prefix(buf),"xmlns")
+        if prefixed || equals(a.qualified(buf),"xmlns") {
+            if doc.bindings.len()>=256 || a.raw_value(buf).len()>2048 {fail Issue.GPX}
+            let uri=a.value(buf)
+            if prefixed && (uri=="" || a.named(buf,"xmlns")) {fail Issue.GPX}
+            doc.bindings.push(Binding {attr:a,uri:move uri})
+        }
+    }
+    let check=t.attrs(buf)
+    while check.next(buf) is .Some(a) {
+        let p=a.prefix(buf)
+        if p.len()>0 && !equals(p,"xmlns") && !equals(p,"xml") {
+            let _=namespace_index(buf,doc.bindings,p)?
+        }
+    }
+    let ns=namespace_index(buf,doc.bindings,t.prefix(buf))?
+    let role=Tag.Other
+    if doc.root is .Some(root) {
+        if doc.stack.is_empty() {fail Issue.GPX}
+        let parent=doc.parent()
+        if parent==.Name || parent==.Elevation {fail Issue.GPX}
+        let matches=if ns is .Some(i) {root==doc.bindings[i].uri} else {root==""}
+        if matches {role=child(buf,t,parent)}
+    } else {
+        if !t.named(buf,"gpx") {fail Issue.GPX}
+        doc.root=if ns is .Some(i) {.Some(doc.bindings[i].uri.clone())} else {.Some("")}
+        role=.Root
+    }
+    if role==.Name || role==.Elevation {doc.text.clear()}
+    doc.stack.push(Frame {token:t,role,bound:before})
+    role
+}
+
+fn Document.append(mut doc:Document,raw:[u8],literal:bool) fails {Issue} {
+    if doc.stack.is_empty() {
+        if literal {fail Issue.GPX}
+        for b in raw {if !blank(b) {fail Issue.GPX}}
+        return
+    }
+    let keep=doc.parent()==.Name || doc.parent()==.Elevation
+    if keep && doc.text.len()+raw.len()>65536 {fail Issue.GPX}
+    if !literal {unescape(raw,mut doc.text,keep)?}
+    else if keep {for b in raw {doc.text.push(b)}}
+}
+
+fn Document.end(mut doc:Document,buf:[u8],t:xml.Token) -> Tag fails {Issue} {
+    let .Ok(f)=try doc.stack.pop() else {fail Issue.GPX}
+    if !std.bytes.eq(t.qualified(buf),f.token.qualified(buf)) {fail Issue.GPX}
+    while doc.bindings.len()>f.bound {
+        let .Ok(_)=try doc.bindings.pop() else {fail Issue.GPX}
+    }
+    f.role
+}

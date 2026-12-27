@@ -1,0 +1,124 @@
+namespace bm_workspace
+
+pub const TRACK_BYTES:u64=bm_route_profile.MAX_BYTES
+pub const GRID_BYTES:u64=67108864
+pub const TRAIL_PACKAGE_BYTES:u64=100663296
+
+/// One open route. Files belong to the host document independently of
+/// history. A failed load cannot replace a working scene or its annotations.
+pub struct TrailBook {
+    pub project:bm_project.Project
+    pub scene:bm_section_view.Scene
+    priv local:Vec<u8>
+    priv grid:Vec<u8>
+    priv format:bm_route_profile.Format
+}
+
+/// Preserve the typed reader failure alongside manifest errors.
+@derive(Copy, Show)
+pub struct RouteError { pub issue:bm_route_profile.Issue }
+
+fn landscape(track:[u8],format:bm_route_profile.Format,grid:[u8],reuse:bool=false) -> bm_section_view.Scene fails {RouteError} {
+    try {load_lines(track,format,grid,reuse)?} catch {e=>{fail RouteError {issue:e}}}
+}
+
+fn load_lines(track:[u8],format:bm_route_profile.Format,grid:[u8],reuse:bool) -> bm_section_view.Scene fails {bm_route_profile.Issue} {
+    let lines=bm_route_profile.read(track,format)?
+    if grid.len()==0 {return bm_section_view.Scene.tracks(move lines)?}
+    if grid.len()>GRID_BYTES {fail bm_route_profile.Issue.Size}
+    if reuse {
+        let m=lines.measure(grid)?
+        let scene=bm_section_view.Scene.tracks(move m.routes)?
+        scene.epsg=m.epsg
+        scene.contour=100.0
+        return move scene
+    }
+    let t=bm_route_profile.Terrain.open(grid)?
+    bm_section_view.Scene.survey(lines,t)?
+}
+
+pub fn TrailBook.example(track:[u8],grid:[u8]) -> TrailBook fails {bm_project.Issue,RouteError} {
+    let project=bm_project.Project.new("Trail survey",[trail_example()?])?
+    let scene=landscape(track,.GeoJSON,grid)?
+    if !route_matches(scene,project.datasets[0]) {fail bm_project.Issue.Pose}
+    TrailBook {project:move project,scene:move scene,local:[],grid:[],format:.GeoJSON}
+}
+
+pub fn TrailBook.open_track(name:str,bytes:[u8],format:bm_route_profile.Format) -> TrailBook fails {bm_project.Issue,RouteError} {
+    let scene=landscape(bytes,format,[])?
+    let ext=if format==.GPX {"gpx"} else {"geojson"}
+    let .Some(f)=bm_project.identify(ext,bytes) else {fail bm_project.Issue.Identity}
+    let item=bm_project.Dataset.new(1,.Route,name,bm_project.Source.local(move f))?
+    item.pose.tilt=1.5707963267948966
+    item.pose.yaw=0.0
+    let project=bm_project.Project.new(name,[move item])?
+    TrailBook {project:move project,scene:move scene,local:bytes.to_vec(),grid:[],format}
+}
+
+/// Replacing terrain invalidates positions derived from the previous DEM.
+/// Validate the entire document, including annotations, before committing.
+pub fn TrailBook.attach(mut b:TrailBook,ext:str,bytes:[u8]) fails {bm_project.Issue,RouteError} {
+    if b.local.is_empty() || (ext!="tif" && ext!="tiff") {fail bm_project.Issue.Reference}
+    if bytes.len()==0 || bytes.len()>GRID_BYTES {fail bm_project.Issue.Size}
+    let scene=landscape(b.local,b.format,bytes)?
+    if !route_matches(scene,b.project.datasets[0]) {fail bm_project.Issue.Note}
+    let .Some(f)=bm_project.identify(ext,bytes) else {fail bm_project.Issue.Identity}
+    b.project.datasets[0].r#ref.surface=.Some(move f)
+    b.scene=move scene
+    b.grid=bytes.to_vec()
+}
+
+/// Single-dataset route inspection. Accept the built-in fixture or an
+/// embedded pair. A manifest for a local pair can also use its current
+/// original files, subject to the same identity checks.
+pub fn TrailBook.restore(src:[u8],current:TrailBook,example:[u8],surface:[u8]) -> TrailBook fails {bm_project.Issue,RouteError} {
+    let opened=read_survey(src)?
+    restore_scene(src,move opened,current,example,surface)?
+}
+
+fn read_survey(src:[u8]) -> bm_project.Opened fails {bm_project.Issue} {
+    if src.len()>TRAIL_PACKAGE_BYTES {fail bm_project.Issue.Size}
+    let opened=bm_project.open(src)?
+    if opened.project.datasets.len()!=1 || opened.project.datasets[0].kind!="route" {fail bm_project.Issue.Dataset}
+    move opened
+}
+
+fn source_track(src:[u8],opened:bm_project.Opened,current:TrailBook) -> Vec<u8> fails {bm_project.Issue} {
+    let d=opened.project.datasets[0]
+    let .Some(main)=d.reference() else {fail bm_project.Issue.Reference}
+    if main.bytes>TRACK_BYTES {fail bm_project.Issue.Size}
+    if opened.lookup(bm_project.Key {id:d.id}) is .Some(f) {return src[f.start..f.end].to_vec()}
+    if main.matches(current.local) {return current.local.clone()}
+    fail bm_project.Issue.Missing
+}
+
+fn restore_scene(src:[u8],move opened:bm_project.Opened,current:TrailBook,example:[u8],surface:[u8]) -> TrailBook
+        fails {bm_project.Issue,RouteError} {
+    let d=opened.project.datasets[0]
+    let track:Vec<u8>=[]
+    let grid:Vec<u8>=[]
+    let format=bm_route_profile.Format.GeoJSON
+    let builtin=d.r#ref.builtin==.Some("trails")
+    if !builtin {
+        let .Some(main)=d.reference() else {fail bm_project.Issue.Reference}
+        if main.ext=="gpx" {format=.GPX}
+        track=source_track(src,opened,current)?
+        if d.reference(true) is .Some(attached) {
+            if attached.bytes>GRID_BYTES {fail bm_project.Issue.Size}
+            if opened.lookup(bm_project.Key {id:d.id,terrain:true}) is .Some(g) {grid=src[g.start..g.end].to_vec()}
+            else if attached.matches(current.grid) {grid=current.grid.clone()}
+            else {fail bm_project.Issue.Missing}
+        }
+    }
+    let scene=if builtin {landscape(example,.GeoJSON,surface)?} else {landscape(track,format,grid)?}
+    if !route_matches(scene,d) {fail bm_project.Issue.Note}
+    TrailBook {project:move opened.project,scene:move scene,local:move track,grid:move grid,format}
+}
+
+pub fn TrailBook.portable(b:TrailBook) -> Vec<u8> fails {bm_project.Issue} {
+    let review=bm_project.Review.begin(b.project)?
+    let id=b.project.datasets[0].id
+    if !b.local.is_empty() {review.attach(bm_project.Key {id},b.local)?}
+    if !b.grid.is_empty() {review.attach(bm_project.Key {id,terrain:true},b.grid)?}
+    review.finish()?
+}

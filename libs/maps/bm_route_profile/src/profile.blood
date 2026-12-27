@@ -1,0 +1,94 @@
+namespace bm_route_profile
+
+/// Summary over observed segments. A gap ends an ascent or descent.
+@derive(Copy, Show)
+pub struct Summary {
+    pub low:Option<f64> = .None
+    pub high:Option<f64> = .None
+    pub gain:f64=0.0
+    pub loss:f64=0.0
+    pub valid:u64=0
+    pub gaps:u64=0
+}
+
+pub fn Section.summary(s:Section) -> Summary {
+    let out=Summary {}
+    let previous:Option<f64> = .None
+    for h in s.heights {
+        if h is .Some(z) {
+            if out.low is .None || z<(out.low ?? z) {out.low=.Some(z)}
+            if out.high is .None || z>(out.high ?? z) {out.high=.Some(z)}
+            if previous is .Some(p) {
+                if z>p {out.gain+=z-p} else {out.loss+=p-z}
+            }
+            out.valid+=1
+        } else {out.gaps+=1}
+        previous=h
+    }
+    out
+}
+
+fn Section.station(mut s:Section,p:Sample,mut count:u64) fails {Issue} {
+    if count>=MAX_SAMPLES {fail Issue.Size}
+    s.stations.push(p.metres)
+    s.xy.push(p.point.lon)
+    s.xy.push(p.point.lat)
+    s.heights.push(.None)
+    count+=1
+}
+
+// Compute the same WGS 84 addresses for whole-grid and windowed reads.
+fn Routes.dense(r:Routes,spacing:f64,datum:str) -> Routes fails {Issue} {
+    if r.vertices>MAX_VERTICES || r.lines.len()>MAX_SECTIONS {fail Issue.Size}
+    let interval=std.f64.max(spacing,r.total/(MAX_SAMPLES-r.vertices).to_f64())
+    if !(interval>0.0 && std.f64.is_finite(interval)) {fail Issue.Raster}
+    let out=Routes {lines:[],vertices:r.vertices,total:r.total,datum:datum.clone()}
+    let count=0u64
+    for line in r.lines {
+        if line.len()<2 {fail Issue.Empty}
+        let s=Section {name:line.name.clone(),xy:[],heights:[],stations:[]}
+        let a=line.measured(0)
+        for j in 1u64..line.len() {
+            let b=line.measured(j)
+            let steps=std.f64.max(1.0,std.f64.ceil((b.metres-a.metres)/interval))
+            if steps>MAX_SAMPLES.to_f64() {fail Issue.Size}
+            for k in 0u64..steps.to_u64() {
+                let p=between(a,b,k.to_f64()/steps)
+                s.station(p,mut count)?
+            }
+            a=b
+        }
+        s.station(a,mut count)?
+        out.lines.push(move s)
+    }
+    move out
+}
+
+fn Routes.elevate(mut r:Routes,source:bm_geo.RasterRef,pixels:[f32],window:bm_geotiff.Window) fails {Issue} {
+    let local=source
+    local.width=window.width.to_u32()
+    local.height=window.height.to_u32()
+    let valid=false
+    for line in mut r.lines {
+        for i in 0u64..line.len() {
+            // Project against the original transform before subtracting
+            // integer offsets. Translating the affine transform first
+            // can change the owning cell at a raster boundary.
+            let .Some(p)=source.locate(line.measured(i).point) else {continue}
+            let q=bm_geo.XY {x:p.x-window.x.to_f64(),y:p.y-window.y.to_f64()}
+            if local.observation(pixels,q,.None) is .Some(z) {
+                line.heights[i]=.Some(z)
+                valid=true
+            }
+        }
+    }
+    if !valid {fail Issue.Overlap}
+}
+
+/// Preserve each source vertex. Densify the individual legs to a raster
+/// cell or coarser. The distance axis is always the original WGS 84 line.
+pub fn Routes.profile(r:Routes,t:Terrain) -> Routes fails {Issue} {
+    let out=r.dense(t.display.spacing,t.datum)?
+    out.elevate(t.source,t.pixels,bm_geotiff.Window {x:0,y:0,width:t.source.width.to_u64(),height:t.source.height.to_u64()})?
+    move out
+}

@@ -1,6 +1,6 @@
 # Project Workspace
 
-[Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Follow a trail](../web_project_studio/?dataset=trails) · [Inspect a tunnel](../web_project_studio/?dataset=bedretto) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
+[Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Trail Survey](../web_trail_inspector/) · [Inspect a tunnel](../web_project_studio/?dataset=bedretto) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
 
 ## Leave a note on a floor
 
@@ -23,6 +23,38 @@ Use **New** to start a project, **Add** to include a dataset and **Open** to res
 - **Recording** accepts Recorder NDJSON or JSONL, optionally gzip compressed. Use a stable copy of a finished recording. The [device recorder](../web_signals_studio/recorder/?view=bench) can open a selected take in a workspace. Review the location and camera options before transfer. Scan XY is in sensor metres. The third axis is elapsed seconds. A timestamp alone has no assumed sensor position. Loopback is a simulated device example.
 
 The [Field Signals guide](./signals.md) covers row formats, sampling and clocks. The survey reader samples large files and displays up to a million points. The cloud inspector reports the input and displayed counts. Selection and section exports refer to the displayed sample. A source can be at most 2 GiB. LAZ is limited to 96 MiB and 25 million input points. Gzip input is limited to 96 MiB and expands to at most 160 MiB for surveys. Recordings have a 32 MiB limit before and after decompression.
+
+## Trail Survey
+
+[Open Monitor Ridge](../web_trail_inspector/?section=4&distance=3000) or [start in plan](../web_trail_inspector/?section=4&distance=3000&view=plan). Trail Survey pairs nine Forest Service trail sections around Mount St. Helens with a USGS elevation grid. The same Blood view runs on desktop and in the browser. It shares a WebAssembly module with the [layer inspector](#embed-a-layer-tree).
+
+1. Select a section in the list, click a line on the map or use **[** and **]**. Drag the profile to move the station. With the chart focused, use the arrow keys for a one percent step or add Shift for ten percent. Home and End go to the limits.
+2. Drag the map to orbit. Shift-drag to pan and scroll to zoom. **P** changes between plan and oblique. **R** resets the camera. The vertical scale control exaggerates relief for inspection. The readout, profile and export keep measured heights.
+3. Press **L** for layers. Use the arrows to select and expand, Space to toggle visibility and plus or minus for opacity. Shift with Up or Down reorders siblings. **Z** and **Y** undo and redo edits.
+4. Use **N** to pin a field note at the current station and **B** to save a view. Enter saves and Escape cancels. A saved view restores the camera, station and layers.
+5. Press **E** to export the selected section as CSV, the current screen as PNG or the whole survey as a project. A ZIP includes local source files. Sample data travels by reference. A JSON manifest holds references only. To open a local manifest, load the same originals first.
+
+Press **O** to open a local GPX or GeoJSON. To add elevations, open the track first, then choose **Elevation grid**. Browser users can also drop one file at a time. The files stay on the device. A different grid that would invalidate a pinned height is rejected. Keep tracks under 16 MiB, GeoTIFF grids under 64 MiB and single-route packages under 96 MiB. See [route inputs and limits](#follow-a-trail) for supported coordinates and height handling. For projects that combine several datasets, use [Project Workspace](../web_project_studio/).
+
+Place this iframe beside `docs/index.html` or prefix the source with `https://voidfab.github.io/bloodmagic/` for use on another site. The optional `section` is zero-based and `distance` is in metres from the start of that section. Links can address the bundled survey only.
+
+```html
+<iframe title="Monitor Ridge elevation survey"
+  src="./web_trail_inspector/?section=4&amp;distance=3000"
+  width="100%" height="740" style="display:block;border:0"></iframe>
+```
+
+From the repository root, build the desktop host and choose a workflow. The first three commands use the bundled assets. The local example expects your own track and elevation grid. On macOS you can also select files in a system dialog.
+
+```sh
+blood build project_workspace.main --release --opt 3 -o ./project_workspace
+./project_workspace --trails
+./project_workspace --trails --query '?section=4&distance=3000' --csv ridge.csv
+./project_workspace --trails --track walk.gpx --terrain hill.tif --zip walk.zip
+./project_workspace --trails --project walk.zip --png walk.png
+```
+
+Use `./project_workspace --trails --memory` for the desktop replay, including resize and replacement of a local survey. Use `bm_measure --trails` and `bm_measure --trails --memory` for the [component benchmarks](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_benchmark/README.md) on the same fixtures.
 
 ## Follow a trail
 
@@ -161,27 +193,54 @@ When `ok` is true, the child has depth 1 and effective opacity 0.4. The resolver
 
 ## Read a route in a component
 
-Use the same `kernel` as the layer example. This code accepts the text of a local file. Set `gpx` for GPX XML in a browser. GeoJSON needs no DOM. The [typed route helpers](../components/project/routes.d.ts) keep each section's station and height arrays separate.
+Add [bm_route_profile](../api/bm_route_profile.html) to read track bytes without a window or browser. Each GPX segment or GeoJSON line has its own distance axis. The returned sample contains a WGS 84 point and an optional height in metres. A missing elevation remains `.None`.
 
-```js
-import {readRoutes, atDistance} from "./components/project/routes.js";
-
-function midpoint(raw, kernel, gpx = false) {
-  const {lines} = readRoutes(raw, gpx, kernel);
-  return lines.map(line => ({
-    name: line.name,
-    metres: line.length,
-    position: atDistance(line, line.length / 2)
-  }));
+```blood
+fn halfway(bytes:[u8]) -> Option<bm_route_profile.Sample> {
+    let .Ok(routes) = try bm_route_profile.read(bytes,.GPX) else {return .None}
+    let first = routes.lines[0]
+    first.at(first.length()*0.5)
 }
 ```
 
-A position is a longitude, latitude and height triple. Unknown height is `null` in positions and `NaN` in typed arrays. To supply ground elevations from a registered raster, call `terrainProfiles(routes, cellMetres, sample)` with a function of longitude and latitude returning metres or `null`.
+For a profile without a relief map, select a section and call `measure` with the GeoTIFF bytes. It reads a window around the sample positions with a margin for interpolation. Compressed tiles and strips can extend beyond that window. The example uses `trails.geojson` and `terrain.tif` from `docs/web_project_studio/data/`. Section 4 is Monitor Ridge.
+
+```blood
+fn ridge(track:[u8], grid:[u8]) -> Option<bm_route_profile.Sample> {
+    let .Ok(lines) = try bm_route_profile.read(track,.GeoJSON) else {return .None}
+    let .Ok(line) = try lines.section(4) else {return .None}
+    let .Ok(result) = try line.measure(grid) else {return .None}
+    result.routes.lines[0].at(3000.0)
+}
+```
+
+For an interactive terrain panel, use [bm_section_view](../api/bm_section_view.html). The scene keeps the shaded relief alongside measured stations and their coordinate frame. Render the paths and profile from the same station. `Routes.profile` can also reuse an already opened `Terrain` for additional routes.
+
+```blood
+fn survey(track:[u8], grid:[u8]) -> Option<bm_section_view.Scene> {
+    let .Ok(lines) = try bm_route_profile.read(track,.GeoJSON) else {return .None}
+    let .Ok(terrain) = try bm_route_profile.Terrain.open(grid) else {return .None}
+    let .Ok(scene) = try bm_section_view.Scene.survey(lines,terrain) else {return .None}
+    .Some(move scene)
+}
+```
+
+For a complete inspector, [bm_workspace](../api/bm_workspace.html) expects the condensed, body and monospace fonts in that order, followed by the example GeoJSON and GeoTIFF. The [Trail Survey page](../web_trail_inspector/) lists the exact paths in `data-files`. A local track can then replace the example through `Trails.upload`.
+
+```blood
+fn open_survey(move files:Vec<Vec<u8>>) -> Option<bm_workspace.Trails> {
+    let .Some(app) = bm_workspace.Trails.load(move files,1440,886) else {return .None}
+    let _ = app.route("?section=4&distance=3000")
+    let _ = app.frame()
+    .Some(move app)
+}
+```
 
 ## Verify locally
 
 ```sh
 blood test bm_project bm_stored_zip bm_map_workspace --timeout 180
+blood test bm_route_profile bm_section_view bm_workspace project_workspace_wasm --timeout 180
 sh scripts/build_map_wasm.sh atlas_workspace
 node --test scripts/check_workspace.mjs scripts/check_routes.mjs
 python3 -m http.server 8000 --directory docs

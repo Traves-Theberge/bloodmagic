@@ -36,23 +36,47 @@ async function component(p){
   await p.goto(new URL("guides/?read=workspace#embed-a-layer-tree",root).href);
   await p.waitForSelector("#embed-a-layer-tree");
   const source=readFileSync(join(__dirname,"../docs/guides/workspace.md"),"utf8");
-  const sample=source.split("```html\n")[1].split("\n```")[0];
-  assert.ok((await p.locator(".guide-content pre").allTextContents()).some(t=>t.trim()===sample));
-  // Serve the local guide example from the docs root with its published
-  // frame. Only this intercepted navigation is synthetic.
-  const pageURL=new URL("workspace-example.html",root).href;
-  await p.route(pageURL,route=>route.fulfill({contentType:"text/html",body:'<!doctype html><meta charset="utf-8">'+sample}),{times:1});
-  await p.goto(pageURL);
-  const embed=p.frameLocator("iframe");
-  const canvas=embed.locator("body[data-ready] canvas[data-blood]");
-  await canvas.waitFor();
-  const status=embed.locator("[data-blood-live]");
-  assert.match(await status.textContent(),/CAM-201/);
-  await canvas.focus();
-  await p.keyboard.press("]");
-  await status.filter({hasText:"CAM-202"}).waitFor({state:"attached"});
-  assert.match(await status.textContent(),/CAM-202/);
+  const examples=source.split("```html\n").slice(1).map(s=>s.split("\n```")[0]);
+  const rendered=await p.locator(".guide-content pre").allTextContents();
+  for(const [name,first,next] of [["layer","CAM-201","CAM-202"],["trail","Monitor Ridge","Toutle"]]){
+    const sample=examples.find(s=>s.includes("./web_"+name+"_inspector/"));
+    assert.ok(sample&&rendered.some(t=>t.trim()===sample));
+    // Only the page containing the documented iframe is synthetic.
+    const pageURL=new URL(name+"-example.html",root).href;
+    await p.route(pageURL,route=>route.fulfill({contentType:"text/html",body:'<!doctype html><meta charset="utf-8">'+sample}),{times:1});
+    await p.goto(pageURL);
+    const embed=p.frameLocator("iframe");
+    const canvas=embed.locator("body[data-ready] canvas[data-blood]");
+    await canvas.waitFor();
+    const status=embed.locator("[data-blood-live]");
+    await status.filter({hasText:first}).waitFor({state:"attached"});
+    await canvas.focus();
+    await p.keyboard.press("]");
+    await status.filter({hasText:next}).waitFor({state:"attached"});
+  }
   console.log("Storybook, keyboard moves, narrow layout and published inspector iframe passed");
+}
+
+async function surveyEmbeds(p){
+  for(const name of ["bm_section_view","bm_route_profile","bm_workspace"]){
+    await p.goto(new URL("storybook/?story="+name,root).href);
+    const sample=p.locator("#mini-stage .workspace-preview iframe");
+    await sample.contentFrame().locator("body[data-ready] canvas[data-blood]").waitFor();
+    assert.match(await sample.getAttribute("src"),/web_trail_inspector/);
+    assert.equal(await p.locator("#tab-preview").textContent(),"Design preview");
+    await p.click("#tab-studio");
+    if(name==="bm_section_view"){
+      const frame=p.frameLocator("#studio-iframe");
+      await frame.locator("body[data-ready] canvas").focus();
+      await p.keyboard.press("n");
+      assert.ok(await frame.locator("[data-blood-input]").evaluate(e=>e===document.activeElement));
+      await p.keyboard.press("Escape");
+    }else{
+      await p.locator("#shared-studio").waitFor();
+      assert.match(await p.locator("#shared-studio").getAttribute("href"),/web_trail_inspector/);
+    }
+  }
+  console.log("Trail Survey design previews, live inspector and shared studio links passed");
 }
 
 async function viewTest(p){
@@ -267,4 +291,5 @@ run("Workspace",async p=>{
   await interact(p);
   await handoffs(p);
   await component(p);
+  await surveyEmbeds(p);
 }).catch(e=>{console.error(e);process.exitCode=1});

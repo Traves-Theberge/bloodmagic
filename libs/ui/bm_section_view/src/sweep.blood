@@ -1,0 +1,165 @@
+namespace bm_section_view
+
+// Each orthographic sightline crosses one vertical column of the screen.
+// Walk its intersection with the raster from near to far. Track the highest
+// visible pixel so distant slopes cannot overwrite a nearer ridge. No
+// screen-sized depth allocation, including during a drag or resize.
+@derive(Copy)
+struct Limits {near:f64,far:f64}
+
+fn Limits.trim(mut s:Limits,at:f64,change:f64,span:f64) -> bool {
+    if std.f64.abs(change)<1e-12 {return at>=0.0 && at<span}
+    let a= -at/change
+    let b=(span-at)/change
+    s.near=std.f64.max(s.near,std.f64.min(a,b))
+    s.far=std.f64.min(s.far,std.f64.max(a,b))
+    s.near<s.far
+}
+
+fn Relief.smooth(v:Relief,x:f64,y:f64,w:u64,h:u64,fallback:f64) -> f64 {
+    if x<0.5 || y<0.5 || x>=w.to_f64()-0.5 || y>=h.to_f64()-0.5 {return fallback}
+    let u=x-0.5
+    let r=y-0.5
+    let i=u.to_u64()
+    let j=r.to_u64()
+    let a=u-i.to_f64()
+    let b=r-j.to_f64()
+    let n=j*w+i
+    if v.heights[n]==65535 || v.heights[n+1]==65535 || v.heights[n+w]==65535 || v.heights[n+w+1]==65535 {
+        return fallback
+    }
+    let upper=bm_folio.ramp(v.heights[n].to_f64(),v.heights[n+1].to_f64(),a)
+    let lower=bm_folio.ramp(v.heights[n+w].to_f64(),v.heights[n+w+1].to_f64(),a)
+    let value=bm_folio.ramp(upper,lower,b)
+    if std.f64.is_finite(value) {value} else {fallback}
+}
+
+// Low-pass the display tint when several raster cells land in one
+// screen pixel. Preserve the original elevation, visibility and masks.
+// A separable 1-2-1 stencil needs no additional pyramid or frame buffer.
+@inline
+fn Relief.tone(v:Relief,i:u64,w:u64,r:u64) -> u64 {
+    let a=v.shades
+    let center=a[i].to_u64()
+    if r==0 || i%w<r || i%w+r>=w {return center}
+    let stride=r*w
+    if i<stride || i+stride>=a.len() {return center}
+    let up=i-stride
+    let down=i+stride
+    let cross=a[up].to_u64()+a[down].to_u64()+a[i-r].to_u64()+a[i+r].to_u64()
+    let corners=a[up-r].to_u64()+a[up+r].to_u64()+a[down-r].to_u64()+a[down+r].to_u64()
+    (4*center+2*cross+corners+8)/16
+}
+
+@derive(Copy)
+struct Tint {rgba:u32,r:u32,g:u32,b:u32}
+
+fn tint(value:u64,alpha:u32) -> Tint {
+    let rgb=color(value.to_f64())
+    let r=rgb>>16
+    let g=(rgb>>8)&255
+    let b=rgb & 255
+    Tint {rgba:0xff000000u32 | (b<<16) | (g<<8) | r,r:r*alpha+127,g:g*alpha+127,b:b*alpha+127}
+}
+
+// Same integer rounding as Canvas.pixel. Caller supplies the already
+// intersected pixels, 8-bit inverse alpha and premultiplied tint.
+@inline
+fn blend(mut pixels:[u8],at:u64,ink:Tint,inverse:u32) {
+    pixels[at]=((pixels[at].to_u32()*inverse+ink.r)/255).to_u8()
+    pixels[at+1]=((pixels[at+1].to_u32()*inverse+ink.g)/255).to_u8()
+    pixels[at+2]=((pixels[at+2].to_u32()*inverse+ink.b)/255).to_u8()
+}
+
+/// Paint relief in the same local frame as the path network. Use coarse
+/// samples while moving. There are never more than two columns per step.
+pub fn Relief.draw(v:Relief,mut c:bm_folio.Canvas,plane:bm_route_profile.Plane,cam:Camera,
+        moving:bool=false,opacity:f64=1.0) -> bool {
+    let g=v.grid
+    let w=g.width.to_u64()
+    let h=g.height.to_u64()
+    let step=g.step*plane.scale
+    let pixels=cam.scale*step
+    let box=intersection(c.scissor(),cam.area)
+    if w<2 || w>2048 || h<2 || h>2048 || v.heights.len()!=w*h || v.shades.len()!=w*h ||
+            !(pixels>1e-10 && pixels<1e12 && step>0.0 && bounds(box) && opacity>0.0 &&
+            std.f64.abs(cam.sine)<=1.0 && std.f64.abs(cam.cosine)<=1.0 &&
+            cam.rise>=0.0 && cam.rise<=1.0 && cam.lift>=0.0 && cam.lift<=100.0) {return false}
+    let origin=plane.local(bm_geo.XY {x:g.left,y:g.top})
+    let midx=(cam.center.x-origin.x)/step
+    let midy=(origin.y-cam.center.y)/step
+    if !std.f64.is_finite(midx) || !std.f64.is_finite(midy) {return false}
+    let x0=(box.x+0.5).to_i64()
+    let y0=(box.y+0.5).to_i64()
+    let x1=(box.x+box.w+0.5).to_i64()
+    let y1=(box.y+box.h+0.5).to_i64()
+    let stride=if moving {2i64} else {1i64}
+    let advance=std.f64.max(0.25,(if moving {1.6} else {0.81})/pixels)
+    let unit=v.interval()
+    let rate=cam.rise*pixels
+    let vertical=cam.scale*cam.lift
+    let cap=if moving {2048.0} else {8192.0}
+    let x=x0
+    let radius=if pixels>=0.77 {0u64} else {bm_folio.clamp(0.36/pixels+0.5,1.0,8.0).to_u64()}
+    let alpha=(bm_folio.clamp(opacity)*255.0+0.5).to_u32()
+    let inverse=255u32-alpha
+    let palette=[tint(0,alpha);256]
+    for n in 0u64..256 {palette[n]=tint(n,alpha)}
+    while x<x1 {
+        let across=(x.to_f64()+stride.to_f64()*0.5-cam.pivot.x)/pixels
+        let col=midx+cam.cosine*across
+        let row=midy+cam.sine*across
+        let s=Limits {near: -1e14,far:1e14}
+        if rate>1e-8 {
+            s.near=(cam.pivot.y-y1.to_f64()-(v.maximum-cam.level)*vertical)/rate-advance
+            s.far=(cam.pivot.y-y0.to_f64()-(v.minimum-cam.level)*vertical)/rate+advance
+        }
+        if s.trim(col,cam.sine,w.to_f64()) && s.trim(row,-cam.cosine,h.to_f64()) {
+            let delta=std.f64.max(advance,(s.far-s.near)/cap)
+            let base=s.near+std.f64.min((s.far-s.near)*0.5,delta*0.5)
+            let cover=y1
+            let connected=false
+            let n=0u64
+            while n<=cap.to_u64() && cover>y0 {
+                let d=base+delta*n.to_f64()
+                if d>=s.far {break}
+                n+=1
+                let u=col+cam.sine*d
+                let q=row-cam.cosine*d
+                if !(u>=0.0 && q>=0.0 && u<w.to_f64() && q<h.to_f64()) {break}
+                let i=q.to_u64()*w+u.to_u64()
+                let code=v.heights[i]
+                if code==65535 {connected=false;continue}
+                let z=code.to_f64()
+                if pixels>1.25 && !moving && vertical!=0.0 {z=v.smooth(u,q,w,h,z)}
+                z=v.minimum+z*unit
+                let py=cam.pivot.y-rate*d-(z-cam.level)*vertical+0.5
+                let y=if py>=y1.to_f64() {y1} else if py>y0.to_f64() {py.to_i64()} else {y0}
+                if y<cover {
+                    let limit=if connected {cover} else {y+1}
+                    let j=y
+                    let ink=palette[v.tone(i,w,radius)]
+                    if inverse==0 {
+                        while j<limit {
+                            let at=4*(j.to_u64()*c.width+x.to_u64())
+                            std.bytes.store_u32_le_slice(mut c.pixels,at,ink.rgba)
+                            if moving && x+1<x1 {std.bytes.store_u32_le_slice(mut c.pixels,at+4,ink.rgba)}
+                            j+=1
+                        }
+                    } else {
+                        while j<limit {
+                            let at=4*(j.to_u64()*c.width+x.to_u64())
+                            blend(mut c.pixels,at,ink,inverse)
+                            if moving && x+1<x1 {blend(mut c.pixels,at+4,ink,inverse)}
+                            j+=1
+                        }
+                    }
+                    cover=y
+                }
+                connected=true
+            }
+        }
+        x+=stride
+    }
+    true
+}

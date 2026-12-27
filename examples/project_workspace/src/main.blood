@@ -2,25 +2,32 @@ namespace project_workspace
 
 fn usage() -> u8 needs {std.sys.Stdio} {
     std.sys.Stdio.eprintln("project_workspace [--assets docs] [--query '?tag=CAM-201&view=plan'] [--width px --height px] [--quiet] [--png path | --smoke | --memory [--wait]]")
+    std.sys.Stdio.eprintln("project_workspace --trails [--track file.gpx|file.geojson [--terrain grid.tif] | --project file.zip] [--query '?section=4&distance=3000'] [--csv path | --zip path | --manifest path | --png path]")
     1u8
 }
 
-fn launch() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,ui.WindowHost}
+fn launch() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process,ui.WindowHost}
     fails {std.sys.IoError} {
     let args=std.os.args()
     let root="docs"
     let output=""
     let query=""
+    let track=""
+    let grid=""
+    let project=""
+    let export_kind=2u64
     let w=1440u64
     let h=886u64
     let smoke=false
     let quiet=false
+    let trails=false
     let memory=false
     let wait=false
     let i=0u64
     while i<args.len() {
         let flag=args[i]
         i+=1
+        if flag=="--trails" {trails=true;continue}
         if flag=="--memory" {memory=true;continue}
         if flag=="--wait" {wait=true;continue}
         if flag=="--smoke" {smoke=true;continue}
@@ -29,7 +36,14 @@ fn launch() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,ui.W
         match flag {
             "--assets"=>{root=args[i].clone()},
             "--query"=>{query=args[i].clone()},
-            "--png"=>{if output!="" {return usage()};output=args[i].clone()},
+            "--track"=>{track=args[i].clone()},
+            "--terrain"=>{grid=args[i].clone()},
+            "--project"=>{project=args[i].clone()},
+            "--png" | "--csv" | "--zip" | "--manifest"=>{
+                if output!="" || args[i]=="" {return usage()}
+                export_kind=if flag=="--csv" {0} else if flag=="--zip" {1} else if flag=="--manifest" {3} else {2}
+                output=args[i].clone()
+            },
             "--width"=>{w=try {std.num.parse_u64(args[i])?} catch {_=>{return usage()}}},
             "--height"=>{h=try {std.num.parse_u64(args[i])?} catch {_=>{return usage()}}},
             _=>{return usage()}
@@ -37,25 +51,54 @@ fn launch() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,ui.W
         i+=1
     }
     if w<128 || h<128 || w>4096 || h>4096 || (output!="" && smoke) {return usage()}
+    let local=track!="" || project!="" || grid!=""
+    if (local || export_kind!=2) && !trails {return usage()}
+    if (grid!="" && track=="") || (track!="" && project!="") || (local && query!="") {return usage()}
     if wait && !memory {return usage()}
-    if memory && (output!="" || smoke || query!="" || w!=1440 || h!=886) {return usage()}
+    if memory && (local || output!="" || smoke || query!="" || w!=1440 || h!=886) {return usage()}
     let files:Vec<Vec<u8>> = []
-    for asset in ["fonts/IBMPlexSansCondensed-SemiBold.woff2","fonts/Inter-Medium.woff2",
-        "fonts/JetBrainsMono-Regular.woff2","web_project_studio/data/cascade.blueprint.json.gz"] {
+    for asset in ["fonts/IBMPlexSansCondensed-SemiBold.woff2","fonts/Inter-Medium.woff2","fonts/JetBrainsMono-Regular.woff2"] {
         files.push(std.sys.Fs.read("${root}/${asset}")?)
     }
-    let .Some(app)=bm_workspace.Studio.load(move files,w,h) else {return 3u8}
-    if memory {return profile(mut app,wait)}
-    app.route(query)
+    let data="${root}/web_project_studio/data"
+    if trails {
+        files.push(std.sys.Fs.read("${data}/trails.geojson")?)
+        files.push(std.sys.Fs.read("${data}/terrain.tif")?)
+    } else {files.push(std.sys.Fs.read("${data}/cascade.blueprint.json.gz")?)}
+    let .Some(app)=bm_workspace.Viewer.load(move files,w,h) else {return 3u8}
+    if memory {return profile(mut app,wait,data)}
+    if local {
+        let t=track.lower()
+        let g=grid.lower()
+        let z=project.lower()
+        if (t!="" && !t.ends_with(".gpx") && !t.ends_with(".geojson")) ||
+            (g!="" && !g.ends_with(".tif") && !g.ends_with(".tiff")) ||
+            (z!="" && !z.ends_with(".zip") && !z.ends_with(".json")) {return usage()}
+        let inputs=[track,grid,project]
+        let limits=[bm_workspace.TRACK_BYTES,bm_workspace.GRID_BYTES,bm_workspace.TRAIL_PACKAGE_BYTES]
+        for j in 0u64..3 {
+            let path=inputs[j]
+            let limit=limits[j]
+            if path!="" && !open_data(mut app,path,limit) {
+                std.sys.Stdio.eprintln(app.announcement())
+                return 4u8
+            }
+        }
+    } else {app.route(query)}
     if output!="" {
-        let _=app.frame(0.0,quiet)
-        std.sys.Fs.write_atomic(output,app.board.c.png())?
+        if export_kind==2 {
+            let _=app.frame(0.0,quiet)
+            std.sys.Fs.write_atomic(output,app.canvas().png())?
+        } else {
+            let .Some(file)=app.export_survey(export_kind) else {return 5u8}
+            std.sys.Fs.write_atomic(output,file.bytes)?
+        }
         return 0u8
     }
     run(mut app,smoke,quiet)
 }
 
-pub fn main() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock} {
+pub fn main() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process} {
     provide {ui.WindowHost} {
         try {launch()?} catch {
             _=>{std.sys.Stdio.eprintln("Cannot read the assets or write the output. Check --assets and the output path.");2u8}

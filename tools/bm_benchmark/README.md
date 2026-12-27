@@ -19,6 +19,8 @@ blood build bm_benchmark --release --opt 3 --target wasm32-unknown-unknown --emi
 ./bm_measure --project --memory > project-memory.csv
 ./bm_measure --layers > layers.csv
 ./bm_measure --layers --memory > layers-memory.csv
+./bm_measure --trails > trails.csv
+./bm_measure --trails --memory > trails-memory.csv
 ```
 
 To select individual cases, append their names to the group command, as in `./bm_measure --project open_project pack_project`. Every timing row has the workload name, zero-based sample, elapsed nanoseconds and one final result check for the case. Compute median and p95 separately per workload using nearest rank. Record compiler and engine versions, CPU, power state and whether other work was running. Use multiple rounds on the same machine, alternating which target runs first.
@@ -53,6 +55,17 @@ To select individual cases, append their names to the group command, as in `./bm
 | 25 | full_building | Rotate and redraw all visible structural segments and placements | 12 | 61 |
 | 26 | plan_building | Zoom the isolated process hall in plan and redraw the inspector | 12 | 61 |
 | 27 | pick_devices_8192 | Project and pick every mount 32 times at the original camera position | 12 | 61 |
+| 28 | read_trails | Read nine GeoJSON sections, 3,162 vertices and cumulative distances | 12 | 61 |
+| 29 | open_dem | Open and materialize the single-band elevation GeoTIFF in metres | 2 | 9 |
+| 30 | measure_trails | Densify, sample a decoded grid and prepare 8,907 display positions | 12 | 61 |
+| 31 | shade_terrain | Build the projected relief cache with hillshade and contours | 2 | 9 |
+| 32 | drag_terrain | Draw moving terrain, paths, profile and cursor at full opacity | 12 | 121 |
+| 33 | full_terrain | Draw the settled view at full opacity | 12 | 61 |
+| 34 | scrub_trail | Restore a cached map and profile, then update progress and cursor | 12 | 121 |
+| 35 | pick_trails_32 | Project and pick 32 stations against the visible paths | 12 | 61 |
+| 36 | measure_window | Read a GeoTIFF window and sample 435 Monitor Ridge stations | 12 | 61 |
+| 37 | drag_translucent | Draw moving terrain with the survey default of 93% opacity | 12 | 121 |
+| 38 | full_translucent | Draw the settled view with 93% opacity | 12 | 61 |
 
 Cases 0–5 keep one survey, a point renderer and a device recorder live. Opening another cloud briefly holds two. **Use the isolated survey group (6–8) to estimate memory during single-survey interaction.** The sample is [655,613 real returns at Mount St. Helens](../../docs/web_signals_studio/data/README.md). The [device take](../../docs/guides/signals.md) is a simulated loopback.
 
@@ -61,6 +74,8 @@ Cases 9–17 draw the complete 1504 × 945 [Field Signals](../../docs/guides/sig
 Cases 19–22 use the [Project Workspace](../../docs/guides/workspace.md) v1 document model. The fixture holds 4,564,976 bytes of originals for Monitor Ridge, its elevation grid and the Bedretto tunnel, plus a Cascade 17 reference. Opening verifies the original bytes without decoding point clouds, raster pixels or routes. Repacking includes the stored ZIP writer, source validation and checksums. The first export reserves the expected archive size. Warm exports reuse its buffer. The timing for each edit or layer case covers the whole batch.
 
 Cases 23–27 run the [layer inspector](../../docs/guides/workspace.md#embed-a-layer-tree) with the illustrative Cascade 17 drawing, 34,974 structural segments and 256 placements. The three redraws include the controls and the 1440 × 886 RGBA frame. A memory cycle keeps the compressed input and an inspector alive during replacement. Track the second drag, full wireframe and plan frame separately to see recurring allocation costs. The first drag also begins an undo step.
+
+Cases 28–38 use [Trail Survey](../../docs/guides/workspace.md#trail-survey) with the Forest Service sections and USGS terrain around Mount St. Helens. Case 30 starts with a full grid already decoded. Case 36 starts with GeoTIFF bytes and a selected section. Both check the same Monitor Ridge station at 3,000 m against a height of 2,401.765 m rounded to the nearest millimetre. Relief and paths draw in a 760 × 760 panel. Controls, file I/O and screen presentation are outside these timers. Use `project_workspace --trails --memory` for a separate desktop replay with the complete interface and file replacement.
 
 ## Browser protocol
 
@@ -72,9 +87,9 @@ Start each group in a fresh instance. Read the following assets as binary, in or
 4. `docs/web_signals_studio/data/bench.bin`
 5. `docs/web_signals_studio/data/rim-passes.laz`
 
-The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading. For 19–22 the only inputs are `trails.geojson`, `terrain.tif` and `bedretto.laz` in that order under `docs/web_project_studio/data/`. For 23–27 supply the three fonts followed by `docs/web_project_studio/data/cascade.blueprint.json.gz`.
+The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading. For 19–22 the only inputs are `trails.geojson`, `terrain.tif` and `bedretto.laz` in that order under `docs/web_project_studio/data/`. For 23–27 supply the three fonts followed by `docs/web_project_studio/data/cascade.blueprint.json.gz`. For 28–38 supply `trails.geojson` followed by `terrain.tif` from `docs/web_project_studio/data/`.
 
-For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. From `project_first()` to `project_end()` exclusive use `project`. From `layers_first()` to `layers_end()` exclusive use `layers`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
+For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. From `project_first()` to `project_end()` exclusive use `project`. From `layers_first()` to `layers_end()` exclusive use `layers`. From `trails_first()` to `trails_end()` exclusive use `trails`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
 
 For each index, call `run(handle, index, j)` for `j` from zero up to `warmup(index)` exclusive. Restart `j` at zero and time each of `samples(index)` calls using the browser's monotonic clock. Store the raw durations and the unsigned 32-bit `result(handle, index)` after the final call. Finish the group with `stop(handle)`. Results for views are CRC32 of the final RGBA buffer. Picking returns an ID sum. Decode and open return counts plus a data probe. The CSV check covers every timestamp, value and sequence number. Project checks cover the serialized manifest for open and undo, byte equality plus a CRC32 for the repacked ZIP, and an opacity sum for the layer stack. Reject a zero project result. The drawing loader combines segment and placement counts. The picking batch sums placement indices plus one. These are lightweight comparisons. Run the independent decoder and view tests for correctness.
 
@@ -98,6 +113,8 @@ blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --sig
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --ingest --memory
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --project --memory
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --layers --memory
+blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --trails --memory
+blood test bm_route_profile bm_section_view bm_geotiff bm_benchmark bm_measure --timeout 180
 blood test bm_blueprint bm_blueprint_view bm_workspace project_workspace_wasm bm_layer_tree --timeout 180
 blood test bm_project bm_map_workspace bm_stored_zip bm_benchmark bm_measure --timeout 180
 blood test bm_field_data bm_field_signals field_signals_wasm bm_benchmark bm_measure --timeout 180

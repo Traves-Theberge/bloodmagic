@@ -1,0 +1,134 @@
+namespace bm_workspace
+
+fn Trails.track(mut a:Trails,q:bm_folio.Point) {
+    let .Some(drag)=a.drag else {return}
+    let id=drag.hit.id
+    if id==SEEK {
+        if a.profile is .Some(chart) {
+            let i=a.cursor().line
+            a.seek(i,chart.station(q.x))
+        }
+        return
+    }
+    if id==a.tree.base+bm_layer_tree.OPACITY {
+        let change=a.tree.opacity(mut a.book.project.datasets[0].layers,drag.hit.fraction(q))
+        a.layer_change(change)
+        return
+    }
+    let dx=q.x-drag.start.x
+    let dy=q.y-drag.start.y
+    if !drag.moved && dx*dx+dy*dy<9.0*a.board.density*a.board.density {return}
+    let next=drag
+    next.moved=true
+    a.drag=.Some(next)
+    if id==ORBIT {
+        let p=drag.pose
+        if drag.pan {
+            p.dx=cap(p.dx+dx/drag.hit.area.w,-180.0,180.0)
+            p.dy=cap(p.dy+dy/drag.hit.area.h,-180.0,180.0)
+        } else {
+            let units=0.0065/a.board.density
+            p.yaw=cap(p.yaw+dx*units,-65536.0,65536.0)
+            p.tilt=cap(p.tilt+dy*units,0.05,1.5707963267948966)
+        }
+        a.book.project.datasets[0].pose=p
+    }
+    a.dirty=true
+}
+
+fn Trails.end_gesture(mut a:Trails,cancel:bool=false) {
+    if a.drag is .None {return}
+    a.drag=.None
+    if cancel {
+        let _=try a.history.cancel(mut a.book.project)
+        a.cache_key=.None
+        a.reveal()
+    }
+    else {let _=a.finish_edit()}
+    a.dirty=true
+}
+
+fn Trails.pick(mut a:Trails,q:bm_folio.Point) {
+    let .Some(f)=a.camera else {return}
+    let radius=if a.compact {16.0} else {10.0}
+    let rows=a.book.project.datasets[0].layers
+    let state=[bm_map_workspace.LayerState {depth:0,effective:0.0};16]
+    if rows.len()>16 || !bm_project.resolve(rows,mut state[0u64..rows.len()]) {return}
+    let paths=a.paths(state[0u64..rows.len()])
+    if paths.pick(f,a.book.scene.routes,a.book.scene.area,q,radius*a.board.density) is .Some(hit) {
+        a.seek(hit.line,hit.metres)
+        a.announce_station()
+    } else {a.selected=0}
+    a.dirty=true
+}
+
+pub fn Trails.pointer(mut a:Trails,phase:u32,x:f64,y:f64,shift:bool=false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || phase>4 {return}
+    let q=bm_folio.pt(x,y)
+    if phase>=3 {
+        if phase==3 {a.end_gesture(true)}
+        a.hover=.None
+        a.dirty=true
+        return
+    }
+    if phase==1 && a.dirty {a.compose()}
+    let current=a.board.hit(q)
+    let last:Option<bm_surface.Target> = if a.hover is .Some(old) {a.board.hit(old)} else {.None}
+    a.hover=.Some(q)
+    if last!=current {a.dirty=true}
+    if phase==1 {
+        a.end_gesture()
+        a.focus=.None
+        a.key_tree=false
+        a.dirty=true
+        let .Some(t)=current else {return}
+        let id=t.id
+        if a.menu==.None {a.status="";a.error=false}
+        a.key_tree=a.tree.owns(id)
+        if id==ORBIT || id==SEEK || id==a.tree.base+bm_layer_tree.OPACITY || id==a.tree.base+bm_layer_tree.SELECT {
+            if !a.begin_edit() {return}
+            if id==a.tree.base+bm_layer_tree.SELECT {
+                let change=a.tree.activate(mut a.book.project.datasets[0].layers,id,t.index.to_u32())
+                a.layer_change(change)
+            }
+            a.drag=.Some(Drag {hit:t,start:q,pose:a.book.project.datasets[0].pose,pan:shift})
+            a.track(q)
+        } else {a.activate(id,t.index)}
+    } else if a.drag is .Some(_) {
+        a.track(q)
+        if phase==2 && a.drag is .Some(g) {
+            if g.hit.id==ORBIT && !g.moved {a.pick(q)}
+            if g.hit.id==SEEK {a.announce_station()}
+            if g.hit.id==a.tree.base+bm_layer_tree.SELECT && g.moved && current is .Some(target) &&
+                a.tree.owns(target.id) && target.index>0 {
+                let after=q.y>=target.area.y+target.area.h*0.5
+                let change=a.tree.drag(mut a.book.project.datasets[0].layers,target.index.to_u32(),after)
+                a.layer_change(change)
+            }
+            a.end_gesture()
+        }
+    }
+}
+
+pub fn Trails.wheel(mut a:Trails,x:f64,y:f64,dy:f64,mode:u32=0) {
+    if !(std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(dy)) ||
+        dy==0.0 || a.drag is .Some(_) || a.menu!=.None {return}
+    if a.dirty {a.compose()}
+    let p=bm_folio.pt(x,y)
+    let amount=dy*(if mode==1 {16.0} else if mode==2 {320.0} else {1.0})
+    if a.page==.Layers && a.tree.area.has(p) {
+        if a.tree.scroll(dy>0.0,cap(std.f64.round(std.f64.abs(amount)/40.0),1.0,6.0).to_u64()) {a.dirty=true}
+    } else if a.camera is .Some(f) && f.area.has(p) && a.begin_edit() {
+        a.zoom(std.f64.exp(cap(-amount*0.0018,-1.0,1.0)),.Some(p))
+        let _=a.finish_edit()
+    } else {
+        for t in a.board.targets() {
+            if t.id==LIST_AREA && t.has(p) {
+                a.page_by(dy>0.0,cap(std.f64.round(std.f64.abs(amount)/40.0),1.0,6.0).to_u64())
+                return
+            }
+        }
+    }
+}
+
+pub fn Trails.hidden(mut a:Trails) {a.end_gesture(true);a.hover=.None;a.dirty=true}

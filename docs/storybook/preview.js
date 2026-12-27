@@ -1175,10 +1175,9 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
   }
 
   function renderer(story) {
+    // The HTML embed is the registration, shared by the tab label and the preview.
+    if (document.getElementById("sample-" + story.name) instanceof HTMLTemplateElement) return embeddedSample;
     switch (story.name) {
-      case "bm_route_trace": case "bm_light_controls": return embeddedSample;
-      case "bm_map_workspace": case "bm_blueprint_view": case "bm_layer_tree": return embeddedSample;
-      case "bm_map_signals": return embeddedSample;
       case "bm_map_time": return historySample;
       case "bm_schematic": return schematicSample;
       case "bm_strata": return strataSample;

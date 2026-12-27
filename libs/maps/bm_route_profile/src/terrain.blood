@@ -1,0 +1,130 @@
+namespace bm_route_profile
+
+const HALF:f64=20037508.342789244
+const DEG:f64=0.017453292519943295
+const DISPLAY:f64=2048.0
+
+/// A north-up frame in Web Mercator metres for the display. Sampling uses
+/// the original raster's transform and horizontal reference system.
+@derive(Copy, Show)
+pub struct Display {
+    pub left:f64
+    pub top:f64
+    pub step:f64
+    pub width:u32
+    pub height:u32
+    pub spacing:f64
+}
+
+/// Single-band elevation in metres at the original resolution.
+pub struct Terrain {
+    pub source:bm_geo.RasterRef
+    pub display:Display
+    pub vertical:u32
+    pub datum:str
+    pub pixels:Vec<f32>
+    pub minimum:f64
+    pub maximum:f64
+}
+
+/// Estimate a north-up bounding box with sixteen subdivisions per edge.
+/// Avoid changing sample density just because a square source is rotated.
+fn display(r:bm_geo.RasterRef) -> Display fails {Issue} {
+    let west=HALF
+    let north= -HALF
+    let east= -HALF
+    let south=HALF
+    let w=r.width.to_f64()
+    let h=r.height.to_f64()
+    let web=bm_geo.Crs.WebMercator
+    for i in 0u64..17 {
+        let t=i.to_f64()/16.0
+        for edge in 0u64..4 {
+            let x=if edge<2 {t*w} else if edge==2 {0.0} else {w}
+            let y=if edge>=2 {t*h} else if edge==0 {0.0} else {h}
+            let world=r.transform.world(x,y)
+            let .Some(at)=r.crs.unproject(world) else {fail Issue.Projection}
+            let .Some(q)=web.project(at) else {fail Issue.Projection}
+            west=std.f64.min(west,q.x)
+            east=std.f64.max(east,q.x)
+            north=std.f64.max(north,q.y)
+            south=std.f64.min(south,q.y)
+        }
+    }
+    let dx=east-west
+    let dy=north-south
+    if !(dx>0.0 && dy>0.0) || dx>2.0*HALF {fail Issue.Projection}
+    let step=std.f64.max(std.f64.max(dx,dy)/DISPLAY,std.f64.sqrt(dx*dy/(w*h)))
+    if !(step>0.0 && std.f64.is_finite(step)) {fail Issue.Projection}
+    let width=std.f64.ceil(dx/step-1e-7).to_u32()
+    let height=std.f64.ceil(dy/step-1e-7).to_u32()
+    if width<2 || height<2 || width>2048 || height>2048 {fail Issue.Projection}
+    let .Some(mid)=web.unproject(bm_geo.XY {x:west,y:north-step*height.to_f64()*0.5}) else {fail Issue.Projection}
+    let phi=mid.lat*DEG
+    let s=std.f64.sin(phi)
+    let spacing=step*std.f64.cos(phi)/std.f64.sqrt(1.0-bm_geo.E2*s*s)
+    Display {left:west,top:north,step,width,height,spacing}
+}
+
+struct GridInfo {
+    source:bm_geo.RasterRef
+    grid:Display
+    factor:f64
+    vertical:u32
+    datum:str
+}
+
+struct Cells {
+    pixels:Vec<f32>
+    minimum:f64
+    maximum:f64
+}
+
+fn info(t:bm_geotiff.Elevation,units:Option<u32>) -> GridInfo fails {Issue} {
+    let w=t.width()
+    let h=t.height()
+    if w<2 || h<2 || w>16777216 || h>16777216 || w*h>16777216 {fail Issue.Size}
+    let r=t.reference
+    let .Some(crs)=bm_geo.Crs.from_epsg(r.epsg) else {fail Issue.Projection}
+    if units is .Some(code) {r.unit=code}
+    else if r.unit==0 {r.unit=9001}
+    let .Some(factor)=r.metres() else {fail Issue.Unit}
+    let source=bm_geo.RasterRef {crs,transform:r.transform,width:w.to_u32(),height:h.to_u32()}
+    let grid=display(source)?
+    let datum=if r.vertical==5703 {"NAVD88"} else if r.vertical==0 || r.vertical==32767 {"Datum unknown"}
+        else {"EPSG:${r.vertical}"}
+    GridInfo {source,grid,factor,vertical:r.vertical,datum:move datum}
+}
+
+fn read_cells(t:bm_geotiff.Elevation,bytes:[u8],window:bm_geotiff.Window,factor:f64) -> Cells fails {Issue} {
+    let .Ok(pixels)=try t.read_f32(bytes,window) else {fail Issue.Raster}
+    let minimum=1e6
+    let maximum= -1e6
+    for i in 0u64..pixels.len() {
+        let z=pixels[i].to_f64()*factor
+        if std.f64.abs(z)<=1e6 {
+            minimum=std.f64.min(minimum,z)
+            maximum=std.f64.max(maximum,z)
+            pixels[i]=z.to_f32()
+        } else {pixels[i]=std.f32.from_bits(0x7fc00000u32)}
+    }
+    if maximum<minimum {fail Issue.Overlap}
+    Cells {pixels:move pixels,minimum,maximum}
+}
+
+/// Use the source units or an explicit EPSG metre, international foot or
+/// US survey foot code. Untagged heights follow the workspace default of
+/// metres. No vertical datum transformation is implied.
+pub fn Terrain.open(bytes:[u8],units:Option<u32> = .None) -> Terrain fails {Issue} {
+    let .Ok(t)=try bm_geotiff.elevation(bytes) else {fail Issue.Raster}
+    let meta=info(t,units)?
+    let window=bm_geotiff.Window {x:0,y:0,width:t.width(),height:t.height()}
+    let cells=read_cells(t,bytes,window,meta.factor)?
+    Terrain {source:meta.source,display:meta.grid,vertical:meta.vertical,datum:move meta.datum,
+        pixels:move cells.pixels,minimum:cells.minimum,maximum:cells.maximum}
+}
+
+pub fn Terrain.sample(t:Terrain,p:bm_geo.LonLat) -> Option<f64> {
+    let .Some(pixel)=t.source.locate(p) else {return .None}
+    t.source.observation(t.pixels,pixel,.None)
+}
