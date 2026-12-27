@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16) continue;
+    if (id === 15 || id === 16 || id === 17) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -1470,6 +1470,239 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 17 GPU load failed:", e); }
+
+  // Study 18 (id=17): Abyssal Rift — Cathedral of the Torn Sky
+  // Multi-pass HDR: indigo-amethyst vortex nebula + vertical tear (alpha=0 void) + fractal cyan-silver/orchid lightning
+  // + gothic cathedral ruins + backlit sweeping shadow tendrils & dead oak + drifting void motes.
+  try {
+    const code = await fetchWgsl("./study_18_abyssal_rift.wgsl");
+    const occludeBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+    };
+    const skyPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_sky_rift", stdlib: true, label: "s18-sky" });
+    const boltPipe = stage.createPipeline(code, { vsEntry: "vs_bolt", fsEntry: "fs_bolt", stdlib: true, additive: true, label: "s18-bolt" });
+    const ruinsPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_ruins_mid", stdlib: true, blend: occludeBlend, label: "s18-ruins" });
+    const tendrilPipe = stage.createPipeline(code, { vsEntry: "vs_tendril", fsEntry: "fs_tendril", stdlib: true, blend: occludeBlend, label: "s18-tendril" });
+    const motePipe = stage.createPipeline(code, { vsEntry: "vs_mote", fsEntry: "fs_mote", stdlib: true, additive: true, label: "s18-mote" });
+
+    let rs = 0x18ab7c4d;
+    const rng = () => {
+      rs = (rs + 0x6d2b79f5) | 0;
+      let z = Math.imul(rs ^ (rs >>> 15), 1 | rs);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const boltBackData = [];
+    const boltFrontData = [];
+    const pushBolt = (arr, x0, y0, w0, t0, x1, y1, w1, t1, kind, seed, inten, layer) => {
+      arr.push(x0, y0, w0, t0, x1, y1, w1, t1, kind, seed, inten, layer);
+    };
+    const buildBolt = (arr, p0, p1, depth, jitter, w0, w1, kind, seed, inten, layer, t0, t1, forks) => {
+      if (depth === 0) {
+        pushBolt(arr, p0[0], p0[1], w0, t0, p1[0], p1[1], w1, t1, kind, seed, inten, layer);
+        return;
+      }
+      const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+      const len = Math.hypot(dx, dy) || 1e-4;
+      const nx = -dy / len, ny = dx / len;
+      const disp = (rng() - 0.5) * 2.0 * jitter * len;
+      const mid = [0.5 * (p0[0] + p1[0]) + nx * disp, 0.5 * (p0[1] + p1[1]) + ny * disp];
+      const tm = 0.5 * (t0 + t1), wm = 0.5 * (w0 + w1);
+      if (forks && depth >= 2 && rng() < 0.52) {
+        const ang = Math.atan2(dy, dx) + (rng() < 0.5 ? 1 : -1) * (0.28 + rng() * 0.48);
+        const fl = len * (0.45 + rng() * 0.55);
+        forks.push([mid, [mid[0] + Math.cos(ang) * fl, mid[1] + Math.sin(ang) * fl], wm * 0.62, kind, rng(), inten * 0.72, layer, tm]);
+      }
+      buildBolt(arr, p0, mid, depth - 1, jitter * 0.90, w0, wm, kind, seed, inten, layer, t0, tm, forks);
+      buildBolt(arr, mid, p1, depth - 1, jitter * 0.90, wm, w1, kind, seed, inten, layer, tm, t1, forks);
+    };
+
+    const forksBack = [];
+    // Restrained, organic lower-left cascading ghostly cyan-silver lightning veins hugging the plasma rivers.
+    const llSpecs = [
+      [[-0.04, 0.12], [-0.44, 0.72], 0.0026, 0.98],
+      [[-0.06, 0.18], [-0.35, 0.74], 0.0020, 0.86],
+      [[-0.09, 0.16], [-0.50, 0.54], 0.0016, 0.76],
+    ];
+    for (const [a, b, w, inten] of llSpecs) {
+      buildBolt(boltBackData, a, b, 5, 0.24, w, w * 0.22, 0, rng(), inten, 0, 0, 1, forksBack);
+    }
+    // Upper-right surging ghostly cyan-silver sky fissures framing the sweeping dark boughs.
+    const urSpecs = [
+      [[0.03, -0.06], [0.42, -0.72], 0.0024, 0.92],
+      [[0.06, -0.10], [0.48, -0.54], 0.0017, 0.78],
+      [[0.02, -0.22], [0.28, -0.74], 0.0014, 0.70],
+    ];
+    for (const [a, b, w, inten] of urSpecs) {
+      buildBolt(boltBackData, a, b, 5, 0.24, w, w * 0.20, 1, rng(), inten, 0, 0, 1, forksBack);
+    }
+    // Delicate inner-rift orchid-violet fracture arcs snapping off the torn vertical lips.
+    const riftSpecs = [
+      [[-0.08, -0.22], [-0.22, -0.34], 0.0014, 0.80],
+      [[-0.09, -0.08], [-0.25, -0.12], 0.0012, 0.74],
+      [[0.06, -0.20], [0.20, -0.30], 0.0013, 0.76],
+      [[0.08, -0.04], [0.24, -0.06], 0.0012, 0.72],
+      [[0.07, 0.14], [0.21, 0.24], 0.0012, 0.68],
+      [[-0.05, 0.34], [-0.18, 0.48], 0.0011, 0.66],
+    ];
+    for (const [a, b, w, inten] of riftSpecs) {
+      buildBolt(boltBackData, a, b, 4, 0.30, w, 0.00035, 2, rng(), inten, 0, 0, 1, forksBack);
+    }
+    for (const [a, b, w, kind, sd, inten, layer, tStart] of forksBack) {
+      buildBolt(boltBackData, a, b, 3, 0.30, w, 0.00028, kind, sd, inten * 0.8, layer, tStart, Math.min(1.0, tStart + 0.34), null);
+    }
+
+    // Sparse razor-fine foreground arcs skimming over the hero diagonal.
+    const forksFg = [];
+    const fgSpecs = [
+      [[-0.05, 0.14], [-0.36, 0.62], 0.0012, 0.92],
+      [[0.05, -0.08], [0.34, -0.52], 0.0010, 0.84],
+    ];
+    for (const [a, b, w, inten] of fgSpecs) {
+      buildBolt(boltFrontData, a, b, 4, 0.28, w, 0.00025, 3, rng(), inten, 1, 0, 1, forksFg);
+    }
+    for (const [a, b, w, kind, sd, inten, layer, tStart] of forksFg) {
+      buildBolt(boltFrontData, a, b, 2, 0.28, w * 0.7, 0.0002, kind, sd, inten * 0.7, layer, tStart, Math.min(1.0, tStart + 0.30), null);
+    }
+
+    // Sweeping organic cubic Bezier obsidian shadow-root tendrils & gnarled ancient dead oak.
+    const tendrilData = [];
+    const pushTendril = (x0, y0, w0, t0, x1, y1, w1, t1, kind, seed, depth, sideHint) => {
+      tendrilData.push(x0, y0, w0, t0, x1, y1, w1, t1, kind, seed, depth, sideHint);
+    };
+    const buildCubic = (p0, p1, p2, p3, wStart, wEnd, segs, kind, seed, depth, wiggleAmp, tFrom = 0, tTo = 1) => {
+      let prev = p0;
+      for (let i = 1; i <= segs; i++) {
+        const u0 = (i - 1) / segs, u1 = i / segs;
+        const iv = 1 - u1;
+        const bx = iv * iv * iv * p0[0] + 3 * iv * iv * u1 * p1[0] + 3 * iv * u1 * u1 * p2[0] + u1 * u1 * u1 * p3[0];
+        const by = iv * iv * iv * p0[1] + 3 * iv * iv * u1 * p1[1] + 3 * iv * u1 * u1 * p2[1] + u1 * u1 * u1 * p3[1];
+        const env = Math.sin(u1 * Math.PI);
+        const wig = (Math.sin(u1 * 9.5 + seed * 17.0) * 0.65 + Math.sin(u1 * 21.0 + seed * 9.0) * 0.35) * wiggleAmp * env;
+        const cur = [bx + wig, by + wig * 0.65];
+        const w0 = wStart * Math.pow(1 - u0, 1.35) + wEnd * u0;
+        const w1 = wStart * Math.pow(1 - u1, 1.35) + wEnd * u1;
+        pushTendril(prev[0], prev[1], w0, tFrom + (tTo - tFrom) * u0, cur[0], cur[1], w1, tFrom + (tTo - tFrom) * u1, kind, seed, depth, 0);
+        prev = cur;
+      }
+    };
+    const evalCubic = (p0, p1, p2, p3, u) => {
+      const iv = 1 - u;
+      return [
+        iv * iv * iv * p0[0] + 3 * iv * iv * u * p1[0] + 3 * iv * u * u * p2[0] + u * u * u * p3[0],
+        iv * iv * iv * p0[1] + 3 * iv * iv * u * p1[1] + 3 * iv * u * u * p2[1] + u * u * u * p3[1],
+      ];
+    };
+
+    // Kind 0: Sinuous fanned obsidian shadow-root tendrils weaving & clawing across the glowing rift (no thick solid bar!).
+    const heroBundles = [
+      [[0.54, -0.68], [0.22, -0.34], [0.06, -0.06], [-0.52, 0.22], 0.026, 0.0020, 0.022],
+      [[0.54, -0.48], [0.28, -0.18], [-0.02, 0.00], [-0.50, 0.32], 0.022, 0.0016, 0.025],
+      [[0.52, -0.32], [0.18, -0.10], [-0.06, 0.06], [-0.46, 0.46], 0.017, 0.0013, 0.022],
+      [[0.46, -0.16], [0.16, -0.02], [-0.08, 0.06], [-0.52, 0.14], 0.013, 0.0011, 0.020],
+      [[0.02, -0.02], [-0.10, 0.12], [-0.26, 0.24], [-0.46, 0.56], 0.011, 0.0010, 0.016],
+      [[-0.02, 0.04], [-0.14, 0.18], [-0.24, 0.34], [-0.38, 0.64], 0.0082, 0.0008, 0.014],
+    ];
+    for (const [p0, p1, p2, p3, w0, w1, wig] of heroBundles) {
+      const sd = rng();
+      buildCubic(p0, p1, p2, p3, w0, w1, 36, 0, sd, 1.0, wig);
+      for (let k = 0; k < 2; k++) {
+        const ts = 0.20 + k * 0.40 + rng() * 0.08;
+        const st = evalCubic(p0, p1, p2, p3, ts);
+        const dirA = Math.atan2(p3[1] - p0[1], p3[0] - p0[0]) + (k === 0 ? -0.48 : 0.44) + (rng() - 0.5) * 0.24;
+        const fl = 0.12 + rng() * 0.17;
+        const en = [st[0] + Math.cos(dirA) * fl, st[1] + Math.sin(dirA) * fl];
+        const c1 = [st[0] + Math.cos(dirA + 0.35) * fl * 0.36, st[1] + Math.sin(dirA + 0.35) * fl * 0.36];
+        const c2 = [st[0] + Math.cos(dirA - 0.38) * fl * 0.72, st[1] + Math.sin(dirA - 0.38) * fl * 0.72];
+        buildCubic(st, c1, c2, en, w0 * 0.24, 0.0007, 16, 0, rng(), 0.7, 0.009, ts, 1.0);
+      }
+    }
+
+    // Kind 1: Sweeping gnarled upper-right boughs anchored squarely into the hero diagonal trunks (no floating root caps!).
+    const urBoughs = [
+      [[0.29, -0.36], [0.31, -0.49], [0.35, -0.63], [0.38, -0.78], 0.012, 0.0018, 0.012],
+      [[0.36, -0.42], [0.42, -0.52], [0.47, -0.62], [0.52, -0.76], 0.011, 0.0016, 0.012],
+      [[0.40, -0.38], [0.44, -0.40], [0.48, -0.48], [0.52, -0.58], 0.009, 0.0013, 0.009],
+      [[0.24, -0.30], [0.22, -0.48], [0.18, -0.62], [0.18, -0.78], 0.0072, 0.0010, 0.008],
+    ];
+    for (const [p0, p1, p2, p3, w0, w1, wig] of urBoughs) {
+      buildCubic(p0, p1, p2, p3, w0, w1, 24, 1, rng(), 0.55, wig);
+    }
+
+    // Kind 2: Massive gnarled ancient dead gothic oak rising from lower-right corner framing the chasm.
+    const oakCurves = [
+      [[0.49, 0.80], [0.28, 0.66], [0.44, 0.48], [0.40, 0.34], 0.056, 0.018, 0.012],
+      [[0.40, 0.34], [0.48, 0.22], [0.38, 0.12], [0.28, 0.04], 0.018, 0.0018, 0.010],
+      [[0.36, 0.52], [0.25, 0.48], [0.22, 0.34], [0.15, 0.26], 0.016, 0.0016, 0.010],
+      [[0.39, 0.44], [0.29, 0.34], [0.27, 0.22], [0.21, 0.12], 0.012, 0.0013, 0.009],
+      [[0.43, 0.36], [0.50, 0.28], [0.46, 0.20], [0.49, 0.12], 0.011, 0.0013, 0.008],
+      [[0.38, 0.68], [0.24, 0.66], [0.16, 0.72], [0.06, 0.79], 0.028, 0.0026, 0.010],
+      [[0.42, 0.70], [0.32, 0.74], [0.24, 0.76], [0.16, 0.80], 0.022, 0.0022, 0.009],
+      [[0.46, 0.70], [0.51, 0.74], [0.48, 0.78], [0.42, 0.80], 0.025, 0.0030, 0.007],
+      [[0.26, 0.38], [0.21, 0.32], [0.15, 0.32], [0.12, 0.28], 0.0062, 0.0009, 0.006],
+      [[0.32, 0.24], [0.27, 0.20], [0.23, 0.20], [0.19, 0.16], 0.0055, 0.0009, 0.006],
+    ];
+    for (const [p0, p1, p2, p3, w0, w1, wig] of oakCurves) {
+      buildCubic(p0, p1, p2, p3, w0, w1, 22, 2, rng(), 0.35, wig);
+    }
+
+    // Kind 3: Faint gnarled foreground twigs peeking from lower-left ruins edge.
+    const leftWisps = [
+      [[-0.52, 0.46], [-0.38, 0.48], [-0.32, 0.56], [-0.26, 0.66], 0.0085, 0.0012, 0.007],
+      [[-0.50, 0.62], [-0.36, 0.60], [-0.28, 0.66], [-0.22, 0.75], 0.0075, 0.0010, 0.006],
+    ];
+    for (const [p0, p1, p2, p3, w0, w1, wig] of leftWisps) {
+      buildCubic(p0, p1, p2, p3, w0, w1, 16, 3, rng(), 0.45, wig);
+    }
+
+    const boltBackCount = boltBackData.length / 12;
+    const boltFrontCount = boltFrontData.length / 12;
+    const tendrilCount = tendrilData.length / 12;
+    const boltBackBuf = stage.createStorageBuffer(boltBackData.length * 4, new Float32Array(boltBackData));
+    const boltFrontBuf = stage.createStorageBuffer(boltFrontData.length * 4, new Float32Array(boltFrontData));
+    const tendrilBuf = stage.createStorageBuffer(tendrilData.length * 4, new Float32Array(tendrilData));
+
+    let cached = null;
+    let skyBG = null, boltBackBG = null, ruinsBG = null, tendrilBG = null, boltFrontBG = null, moteBG = null;
+    registry.set(17, {
+      gpu: [512, 768],
+      gpuHi: [768, 1152],
+      evalSize: [384, 576],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0038,
+        selectiveBloom: true,
+        bloomThreshold: 0.92,
+        bloomStrength: 0.30,
+        caStrength: 0.00040,
+        exposure: 1.05,
+        agxLook: 0,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          skyBG = dev.createBindGroup({ layout: skyPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          boltBackBG = dev.createBindGroup({ layout: boltPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: boltBackBuf } }] });
+          ruinsBG = dev.createBindGroup({ layout: ruinsPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          tendrilBG = dev.createBindGroup({ layout: tendrilPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 2, resource: { buffer: tendrilBuf } }] });
+          boltFrontBG = dev.createBindGroup({ layout: boltPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: boltFrontBuf } }] });
+          moteBG = dev.createBindGroup({ layout: motePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0003, g: 0.0003, b: 0.0006, a: 0.0 } }],
+        });
+        p.setPipeline(skyPipe); p.setBindGroup(0, skyBG); p.draw(3);
+        p.setPipeline(boltPipe); p.setBindGroup(0, boltBackBG); p.draw(6, boltBackCount);
+        p.setPipeline(ruinsPipe); p.setBindGroup(0, ruinsBG); p.draw(3);
+        p.setPipeline(tendrilPipe); p.setBindGroup(0, tendrilBG); p.draw(6, tendrilCount);
+        p.setPipeline(boltPipe); p.setBindGroup(0, boltFrontBG); p.draw(6, boltFrontCount);
+        p.setPipeline(motePipe); p.setBindGroup(0, moteBG); p.draw(6, 360);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 18 GPU load failed:", e); }
 
   return registry;
 }
