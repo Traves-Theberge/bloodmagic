@@ -63,10 +63,13 @@
   let basePtr = 0, snapPtr = 0, sqlPtr = 0;
   let wasmBytes = 0, importCount = 0, exportCount = 0;
   let W = 960, H = 600, dpr = 1, lastTs = 0, reducedMotion = false;
+  let smoothFps = 60.0, trialAccum = 0, fpsDomAccum = 0, lastDomKey = "";
+  const TRIAL_PERIOD = 1.45;
 
   const offCanvas = document.createElement("canvas");
   offCanvas.width = IMG_W; offCanvas.height = IMG_H;
   const offCtx = offCanvas.getContext("2d");
+  const offImg = offCtx ? offCtx.createImageData(IMG_W, IMG_H) : null;
 
   const gU32 = () => new Uint32Array(memory.buffer, basePtr, 64);
   const gF32 = () => new Float32Array(memory.buffer, basePtr, 64);
@@ -108,17 +111,24 @@
     };
   }
 
-  function syncDom() {
+  function syncDom(force) {
     const u = gU32(), f = gF32();
     const mode = u[G.MODE], sqlP = u[G.SQL_PRESET], rels = u[G.OPT_RELS];
     const iso = u[G.MVCC_ISO], sched = u[G.MVCC_SCHED], codec = u[G.VEC_CODEC], dist = u[G.VEC_DIST];
-    const slab = u[G.SLAB_KIB], fps = f[G.RENDER_FPS];
+    const domKey = `${mode}:${u[G.FRAME]}:${u[G.RUN]}:${u[G.HASH]}:${sqlP}:${rels}:${iso}:${sched}:${codec}:${dist}`;
+    if (!force && domKey === lastDomKey) {
+      setText("k3-v", `${u[G.SLAB_KIB]} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+      return;
+    }
+    lastDomKey = domKey;
+    const slab = u[G.SLAB_KIB];
 
     setText("b-hash", hex32(u[G.HASH]));
     setText("b-slab", `${slab} KiB · ${u[G.HEAP_ALLOCS]} allocs`);
     setText("ctl-sub", "mode=" + MODES[mode]);
     for (let i = 0; i < 4; i++) {
       toggleCls("mode-" + i, "active", i === mode);
+      toggleCls("grp-" + i, "active", i === mode);
       const t = $("mode-" + i); if (t) t.setAttribute("aria-selected", String(i === mode));
       toggleCls("btn-sql-" + i, "active", i === sqlP);
       toggleCls("btn-cod-" + i, "active", i === codec);
@@ -184,7 +194,18 @@
       setText("k2-k", "Masked SUM Agg"); setText("k2-v", `SUM=${u[G.VEC_SUM]} · aux=${u[G.VEC_AUX]}`);
     }
     setText("k3-k", "Static Slab & FPS");
-    setText("k3-v", `${slab} KiB (0 alloc) · ${fps.toFixed(1)} FPS`);
+    setText("k3-v", `${slab} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+  }
+
+  function fitText(str, maxW) {
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + "…").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + "…" : "";
   }
 
   function box(x, y, w, h, title, right) {
@@ -192,19 +213,23 @@
     ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = C.raised; ctx.fillRect(x + 1, y + 1, w - 2, 19);
-    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
-    ctx.fillText(title, x + 8, y + 14);
+    let rightW = 0;
     if (right) {
-      ctx.fillStyle = C.signal; ctx.font = MONO; ctx.textAlign = "right";
+      ctx.font = MONO;
+      rightW = ctx.measureText(right).width + 12;
+      ctx.fillStyle = C.signal; ctx.textAlign = "right";
       ctx.fillText(right, x + w - 8, y + 14);
       ctx.textAlign = "left";
     }
+    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
+    ctx.fillText(fitText(title, Math.max(40, w - 16 - rightW)), x + 8, y + 14);
   }
 
   function blitFb(offBytes, x, y, w, h) {
+    if (!offImg) return;
     const view = new Uint8ClampedArray(memory.buffer, basePtr + offBytes, IMG_W * IMG_H * 4);
-    const img = new ImageData(new Uint8ClampedArray(view), IMG_W, IMG_H);
-    offCtx.putImageData(img, 0, 0);
+    offImg.data.set(view);
+    offCtx.putImageData(offImg, 0, 0);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offCanvas, x, y, w, h);
@@ -265,7 +290,9 @@
       ctx.fillText(`"${lex}"`, ind + 88, ry);
       ctx.fillStyle = err ? C.fault : C.warn;
       const badge = err ? `ERR: unknown col @${a0 + 1}` : (nk === 9 ? `prec=${a0} : ${TYPE_NAMES[tid]}` : `: ${TYPE_NAMES[tid]}`);
-      ctx.fillText(badge, x + lw - 165, ry);
+      ctx.textAlign = "right";
+      ctx.fillText(badge, x + lw - 10, ry);
+      ctx.textAlign = "left";
     }
 
     const rx = x + lw + gap;
@@ -281,15 +308,15 @@
       "orders    (id:INT, cid:INT, amount:FLOAT)",
       "customers (id:INT, rid:INT, name:TEXT)",
       "regions   (id:INT, name:TEXT)",
-      "nodes/tree(id:INT, parent_id:INT, depth:INT)",
-      "employees (emp_id:INT, dept:TEXT, salary:FLOAT, active:INT)",
+      "nodes     (id:INT, parent_id:INT, depth:INT)",
+      "employees (emp_id:INT, dept:TEXT, salary:FLOAT)",
     ];
     ctx.font = MONO;
     lines.forEach((ln, idx) => {
       const ly = by2 + 34 + idx * 17;
       if (ly < by2 + botR - 6) {
         ctx.fillStyle = idx < 3 ? C.ink : C.sec;
-        ctx.fillText(ln, rx + 10, ly);
+        ctx.fillText(fitText(ln, rw - 20), rx + 10, ly);
       }
     });
   }
@@ -341,7 +368,7 @@
       ctx.fillStyle = mCols[meth] || C.ink; ctx.font = MONO_B;
       ctx.fillText(mLabels[meth] || "OP", rx + 16, ry + 3);
       ctx.fillStyle = C.ink; ctx.font = MONO;
-      ctx.fillText(maskLabel(mask), rx + 104, ry + 3);
+      ctx.fillText(fitText(maskLabel(mask), Math.max(48, pw2 - 260)), rx + 104, ry + 3);
       ctx.fillStyle = C.muted; ctx.textAlign = "right";
       ctx.fillText(`rows=${Math.round(rows)} · cost=${Math.round(cost)}`, rx + pw2 - 16, ry + 3);
       ctx.textAlign = "left";
@@ -352,7 +379,7 @@
     box(x, by, pw, botH, "NAIVE LEFT-DEEP vs SYSTEM-R DP COST", `${f[G.OPT_SPEEDUP].toFixed(2)}× FASTER`);
     const naiveC = Math.max(1, f[G.OPT_NAIVE]), dpC = Math.max(1, f[G.OPT_DP]);
     const maxC = Math.max(naiveC, dpC);
-    const barW = pw - 140;
+    const barW = Math.max(40, pw - 208);
     const drawBar = (label, val, rowY, col) => {
       ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.fillText(label, x + 12, rowY + 15);
       ctx.fillStyle = C.bed; ctx.fillRect(x + 120, rowY, barW, 22);
@@ -533,15 +560,16 @@
   function resize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(640, Math.floor(r.width));
-    H = Math.max(400, Math.floor(r.height));
+    W = Math.max(520, Math.floor(r.width));
+    H = Math.max(360, Math.floor(r.height));
     stage.width = Math.floor(W * dpr);
     stage.height = Math.floor(H * dpr);
     renderStage();
   }
 
-  function refresh() { syncDom(); renderStage(); }
+  function refresh() { syncDom(true); renderStage(); }
 
   function mcpCall(req) {
     const id = req && req.id !== undefined ? req.id : 1;
@@ -630,10 +658,24 @@
 
   function tick(ts) {
     if (wasm && lastTs) {
-      const dt = Math.min(0.05, Math.max(0.008, (ts - lastTs) / 1000));
-      wasm.step_studio(dt);
-      if (gU32()[G.RUN]) refresh();
-      else setText("b-hash", hex32(wasm.get_hash()));
+      const dt = Math.min(0.1, Math.max(0.004, (ts - lastTs) / 1000));
+      const instFps = Math.min(144, Math.max(1, 1 / dt));
+      smoothFps = smoothFps * 0.9 + instFps * 0.1;
+      const running = !reducedMotion && gU32()[G.RUN] !== 0;
+      if (running) {
+        trialAccum += dt;
+        if (trialAccum >= TRIAL_PERIOD) {
+          trialAccum = trialAccum % TRIAL_PERIOD;
+          wasm.step_studio(dt);
+          syncDom(false);
+        }
+      }
+      fpsDomAccum += dt;
+      if (fpsDomAccum >= 0.45) {
+        fpsDomAccum = 0;
+        syncDom(false);
+      }
+      renderStage();
     }
     lastTs = ts;
     requestAnimationFrame(tick);
@@ -694,6 +736,9 @@
 
       wireUi();
       window.addEventListener("resize", resize);
+      if (typeof ResizeObserver !== "undefined" && stage && stage.parentElement) {
+        new ResizeObserver(() => resize()).observe(stage.parentElement);
+      }
       resize();
       refresh();
       setText("mcp-out", JSON.stringify(buildState(), null, 2));

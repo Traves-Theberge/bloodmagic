@@ -51,10 +51,13 @@
   let basePtr = 0, snapPtr = 0;
   let wasmBytes = 0, importCount = 0, exportCount = 0;
   let W = 960, H = 600, dpr = 1, lastTs = 0, reducedMotion = false;
+  let smoothFps = 60.0, trialAccum = 0, fpsDomAccum = 0, lastDomKey = "";
+  const TRIAL_PERIOD = 1.45;
 
   const offCanvas = document.createElement("canvas");
   offCanvas.width = IMG_W; offCanvas.height = IMG_H;
   const offCtx = offCanvas.getContext("2d");
+  const offImg = offCtx ? offCtx.createImageData(IMG_W, IMG_H) : null;
 
   const gU32 = () => new Uint32Array(memory.buffer, basePtr, 64);
   const gF32 = () => new Float32Array(memory.buffer, basePtr, 64);
@@ -99,16 +102,23 @@
     };
   }
 
-  function syncDom() {
+  function syncDom(force) {
     const u = gU32(), f = gF32();
     const mode = u[G.MODE], mesh = u[G.CSR_MESH], pde = u[G.MG_PDE], cyc = u[G.MG_CYCLES];
-    const slab = u[G.SLAB_KIB], fps = f[G.RENDER_FPS];
+    const domKey = `${mode}:${u[G.FRAME]}:${u[G.RUN]}:${u[G.HASH]}:${mesh}:${pde}:${cyc}`;
+    if (!force && domKey === lastDomKey) {
+      setText("k3-v", `${u[G.SLAB_KIB]} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+      return;
+    }
+    lastDomKey = domKey;
+    const slab = u[G.SLAB_KIB];
 
     setText("b-hash", hex32(u[G.HASH]));
     setText("b-slab", `${slab} KiB · ${u[G.HEAP_ALLOCS]} allocs`);
     setText("ctl-sub", "mode=" + MODES[mode]);
     for (let i = 0; i < 4; i++) {
       toggleCls("mode-" + i, "active", i === mode);
+      toggleCls("grp-" + i, "active", i === mode);
       const t = $("mode-" + i); if (t) t.setAttribute("aria-selected", String(i === mode));
       toggleCls("btn-mesh-" + i, "active", i === mesh);
     }
@@ -140,8 +150,8 @@
         setText("banner-right", `${f[G.CSR_BW_DROP].toFixed(2)}× BW DROP`);
       } else if (mode === 1) {
         cls = f[G.KRY_RES_ICPCG] <= -10.0 && f[G.KRY_RES_GMRES] <= -10.0 ? "ok-banner" : "warn-banner";
-        setText("banner-text", `KRYLOV CG / GMRES — α=${f[G.KRY_ANISO].toFixed(1)}, Pe=${f[G.KRY_PECLET].toFixed(1)} · CG=${u[G.KRY_IT_CG]}it · J-PCG=${u[G.KRY_IT_JPCG]}it · IC(0)-PCG=${u[G.KRY_IT_ICPCG]}it (10^${f[G.KRY_RES_ICPCG].toFixed(1)}) · GMRES+ILU(0)=${u[G.KRY_IT_GMRES]}it (10^${f[G.KRY_RES_GMRES].toFixed(1)})`);
-        setText("banner-right", `TOL ≤ 1e-10 · ${f[G.KRY_SPEEDUP].toFixed(1)}× SPEEDUP`);
+        setText("banner-text", `KRYLOV · α ${f[G.KRY_ANISO].toFixed(1)}, Pe ${f[G.KRY_PECLET].toFixed(1)} · CG ${u[G.KRY_IT_CG]}it · J-PCG ${u[G.KRY_IT_JPCG]}it · IC0 ${u[G.KRY_IT_ICPCG]}it (10^${f[G.KRY_RES_ICPCG].toFixed(1)}) · GMRES ${u[G.KRY_IT_GMRES]}it (10^${f[G.KRY_RES_GMRES].toFixed(1)})`);
+        setText("banner-right", `≤1e-10 · ${f[G.KRY_SPEEDUP].toFixed(1)}×`);
       } else if (mode === 2) {
         cls = u[G.SPEC_MONO_OK] ? "ok-banner" : "fault-banner";
         setText("banner-text", `SPECTRAL GRAPH — λ₂=${f[G.SPEC_LAM2].toFixed(4)} · Cheeger ${f[G.SPEC_CHEEG_LO].toFixed(4)} ≤ h(S)=${f[G.SPEC_COND].toFixed(4)} ≤ ${f[G.SPEC_CHEEG_HI].toFixed(4)} · Heat Kernel E(${f[G.SPEC_TIME].toFixed(1)})=${f[G.SPEC_ET].toFixed(3)} / ${f[G.SPEC_E0].toFixed(3)}`);
@@ -172,7 +182,18 @@
       setText("k2-k", "Discretization Order"); setText("k2-v", `O(h^${f[G.MG_ORDER].toFixed(2)}) · e=${f[G.MG_ERR_H].toExponential(1)}`);
     }
     setText("k3-k", "Static Slab & FPS");
-    setText("k3-v", `${slab} KiB (0 alloc) · ${fps.toFixed(1)} FPS`);
+    setText("k3-v", `${slab} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+  }
+
+  function fitText(str, maxW) {
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + "…").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + "…" : "";
   }
 
   function box(x, y, w, h, title, right) {
@@ -180,19 +201,23 @@
     ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = C.raised; ctx.fillRect(x + 1, y + 1, w - 2, 19);
-    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
-    ctx.fillText(title, x + 8, y + 14);
+    let rightW = 0;
     if (right) {
-      ctx.fillStyle = C.signal; ctx.font = MONO; ctx.textAlign = "right";
+      ctx.font = MONO;
+      rightW = ctx.measureText(right).width + 12;
+      ctx.fillStyle = C.signal; ctx.textAlign = "right";
       ctx.fillText(right, x + w - 8, y + 14);
       ctx.textAlign = "left";
     }
+    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
+    ctx.fillText(fitText(title, Math.max(40, w - 16 - rightW)), x + 8, y + 14);
   }
 
   function blitFb(offBytes, x, y, w, h) {
+    if (!offImg) return;
     const view = new Uint8ClampedArray(memory.buffer, basePtr + offBytes, IMG_W * IMG_H * 4);
-    const img = new ImageData(new Uint8ClampedArray(view), IMG_W, IMG_H);
-    offCtx.putImageData(img, 0, 0);
+    offImg.data.set(view);
+    offCtx.putImageData(offImg, 0, 0);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offCanvas, x, y, w, h);
@@ -299,12 +324,12 @@
     ctx.font = MONO; ctx.fillStyle = C.muted;
     ctx.fillText("1e0", x + 8, gy + 10);
     ctx.fillText("1e-6", x + 6, mapY(-6) + 3);
-    ctx.fillStyle = C.ok; ctx.fillText("1e-10", x + 4, y10 + 3);
-    ctx.fillStyle = C.muted; ctx.fillText("0 it", gx, y + topH - 10); ctx.fillText("47 it", gx + gw - 28, y + topH - 10);
-    ctx.fillStyle = C.fault; ctx.fillText("■ CG", gx + 48, y + topH - 10);
-    ctx.fillStyle = C.warn; ctx.fillText("■ J-PCG", gx + 92, y + topH - 10);
-    ctx.fillStyle = C.ok; ctx.fillText("■ IC(0)-PCG", gx + 154, y + topH - 10);
-    ctx.fillStyle = C.signal; ctx.fillText("■ GMRES+ILU(0)", gx + 232, y + topH - 10);
+    ctx.fillStyle = C.ok; ctx.fillText("1e-10", x + 5, y10 + 3);
+    ctx.fillStyle = C.muted; ctx.fillText("0", gx, y + topH - 10); ctx.fillText("47 it", gx + gw - 30, y + topH - 10);
+    ctx.fillStyle = C.fault; ctx.fillText("■ CG", gx + 28, y + topH - 10);
+    ctx.fillStyle = C.warn; ctx.fillText("■ J-PCG", gx + 76, y + topH - 10);
+    ctx.fillStyle = C.ok; ctx.fillText("■ IC(0)-PCG", gx + 142, y + topH - 10);
+    ctx.fillStyle = C.signal; ctx.fillText("■ GMRES+ILU(0)", gx + 230, y + topH - 10);
 
     const rx = x + lw + gap;
     box(rx, y, rw, topH, "2D CONVECTION-DIFFUSION FIELD (FB_L)", `Pe=${f[G.KRY_PECLET].toFixed(1)}`);
@@ -519,15 +544,16 @@
   function resize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(640, Math.floor(r.width));
-    H = Math.max(400, Math.floor(r.height));
+    W = Math.max(520, Math.floor(r.width));
+    H = Math.max(360, Math.floor(r.height));
     stage.width = Math.floor(W * dpr);
     stage.height = Math.floor(H * dpr);
     renderStage();
   }
 
-  function refresh() { syncDom(); renderStage(); }
+  function refresh() { syncDom(true); renderStage(); }
 
   function mcpCall(req) {
     const id = req && req.id !== undefined ? req.id : 1;
@@ -613,10 +639,24 @@
 
   function tick(ts) {
     if (wasm && lastTs) {
-      const dt = Math.min(0.05, Math.max(0.008, (ts - lastTs) / 1000));
-      wasm.step_studio(dt);
-      if (gU32()[G.RUN]) refresh();
-      else setText("b-hash", hex32(wasm.get_hash()));
+      const dt = Math.min(0.1, Math.max(0.004, (ts - lastTs) / 1000));
+      const instFps = Math.min(144, Math.max(1, 1 / dt));
+      smoothFps = smoothFps * 0.9 + instFps * 0.1;
+      const running = !reducedMotion && gU32()[G.RUN] !== 0;
+      if (running) {
+        trialAccum += dt;
+        if (trialAccum >= TRIAL_PERIOD) {
+          trialAccum = trialAccum % TRIAL_PERIOD;
+          wasm.step_studio(dt);
+          syncDom(false);
+        }
+      }
+      fpsDomAccum += dt;
+      if (fpsDomAccum >= 0.45) {
+        fpsDomAccum = 0;
+        syncDom(false);
+      }
+      renderStage();
     }
     lastTs = ts;
     requestAnimationFrame(tick);
@@ -675,6 +715,9 @@
 
       wireUi();
       window.addEventListener("resize", resize);
+      if (typeof ResizeObserver !== "undefined" && stage && stage.parentElement) {
+        new ResizeObserver(() => resize()).observe(stage.parentElement);
+      }
       resize();
       refresh();
       setText("mcp-out", JSON.stringify(buildState(), null, 2));

@@ -57,10 +57,13 @@
   let basePtr = 0, snapPtr = 0, lzPtr = 0, bwtPtr = 0;
   let wasmBytes = 0, importCount = 0, exportCount = 0;
   let W = 960, H = 600, dpr = 1, lastTs = 0, reducedMotion = false;
+  let smoothFps = 60.0, trialAccum = 0, fpsDomAccum = 0, lastDomKey = "";
+  const TRIAL_PERIOD = 1.45;
 
   const offCanvas = document.createElement("canvas");
   offCanvas.width = IMG_W; offCanvas.height = IMG_H;
   const offCtx = offCanvas.getContext("2d");
+  const offImg = offCtx ? offCtx.createImageData(IMG_W, IMG_H) : null;
 
   const gU32 = () => new Uint32Array(memory.buffer, basePtr, 64);
   const gF32 = () => new Float32Array(memory.buffer, basePtr, 64);
@@ -98,18 +101,25 @@
     };
   }
 
-  function syncDom() {
+  function syncDom(force) {
     const u = gU32(), f = gF32();
     const mode = u[G.MODE], lzc = u[G.LZ_CORPUS], lzp = u[G.LZ_PARSER];
     const ansM = u[G.ANS_MODEL], bwtc = u[G.BWT_CORPUS];
     const wfilt = u[G.WAV_FILTER], wll = u[G.WAV_LOSSLESS], wsc = u[G.WAV_SCENE];
-    const slab = u[G.SLAB_KIB], fps = f[G.RENDER_FPS];
+    const domKey = `${mode}:${u[G.FRAME]}:${u[G.RUN]}:${u[G.HASH]}:${lzc}:${lzp}:${ansM}:${bwtc}:${wfilt}:${wll}:${wsc}`;
+    if (!force && domKey === lastDomKey) {
+      setText("k3-v", `${u[G.SLAB_KIB]} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+      return;
+    }
+    lastDomKey = domKey;
+    const slab = u[G.SLAB_KIB];
 
     setText("b-hash", hex32(u[G.HASH]));
     setText("b-slab", `${slab} KiB · ${u[G.HEAP_ALLOCS]} allocs`);
     setText("ctl-sub", "mode=" + MODES[mode]);
     for (let i = 0; i < 4; i++) {
       toggleCls("mode-" + i, "active", i === mode);
+      toggleCls("grp-" + i, "active", i === mode);
       const t = $("mode-" + i); if (t) t.setAttribute("aria-selected", String(i === mode));
       toggleCls("btn-lzc-" + i, "active", i === lzc);
       toggleCls("btn-lzp-" + i, "active", i === lzp);
@@ -151,7 +161,7 @@
         setText("banner-right", u[G.BWT_RT_OK] ? "INVERSE BWT EXACT" : "RT ERR");
       } else {
         cls = wll ? "ok-banner" : "";
-        setText("banner-text", `CDF ${wll ? "5/3 LOSSLESS" : WAV_FILTERS[wfilt]} 3-LEVEL WAVELET — ${WAV_SCENES[wsc]} @ ${wll ? "LOSSLESS" : f[G.WAV_BPP].toFixed(2) + " bpp"} · PSNR=${f[G.WAV_PSNR].toFixed(2)} dB · SSIM=${f[G.WAV_SSIM].toFixed(4)} · NZ=${u[G.WAV_NZ]}/1536 · MaxErr=${u[G.WAV_MAX_ERR]}`);
+        setText("banner-text", `${wll ? "CDF 5/3 LOSSLESS" : WAV_FILTERS[wfilt]} 3-LEVEL WAVELET · ${WAV_SCENES[wsc]} @ ${wll ? "LOSSLESS" : f[G.WAV_BPP].toFixed(2) + " bpp"} · PSNR ${f[G.WAV_PSNR].toFixed(2)} dB · SSIM ${f[G.WAV_SSIM].toFixed(4)} · NZ ${u[G.WAV_NZ]}/1536 · MaxErr ${u[G.WAV_MAX_ERR]}`);
         setText("banner-right", wll ? "MAX ERR = 0 (EXACT)" : `${f[G.WAV_PSNR].toFixed(1)} dB · SSIM ${f[G.WAV_SSIM].toFixed(3)}`);
       }
       banner.className = "status-banner" + (cls ? " " + cls : "");
@@ -175,7 +185,18 @@
       setText("k2-k", "Bitrate & Max Err"); setText("k2-v", `${f[G.WAV_EFF_BPP].toFixed(2)} bpp · err≤${u[G.WAV_MAX_ERR]}`);
     }
     setText("k3-k", "Static Slab & FPS");
-    setText("k3-v", `${slab} KiB (0 alloc) · ${fps.toFixed(1)} FPS`);
+    setText("k3-v", `${slab} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+  }
+
+  function fitText(str, maxW) {
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + "…").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + "…" : "";
   }
 
   function box(x, y, w, h, title, right) {
@@ -183,19 +204,23 @@
     ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = C.raised; ctx.fillRect(x + 1, y + 1, w - 2, 19);
-    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
-    ctx.fillText(title, x + 8, y + 14);
+    let rightW = 0;
     if (right) {
-      ctx.fillStyle = C.signal; ctx.font = MONO; ctx.textAlign = "right";
+      ctx.font = MONO;
+      rightW = ctx.measureText(right).width + 12;
+      ctx.fillStyle = C.signal; ctx.textAlign = "right";
       ctx.fillText(right, x + w - 8, y + 14);
       ctx.textAlign = "left";
     }
+    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
+    ctx.fillText(fitText(title, Math.max(40, w - 16 - rightW)), x + 8, y + 14);
   }
 
   function blitFb(offBytes, x, y, w, h) {
+    if (!offImg) return;
     const view = new Uint8ClampedArray(memory.buffer, basePtr + offBytes, IMG_W * IMG_H * 4);
-    const img = new ImageData(new Uint8ClampedArray(view), IMG_W, IMG_H);
-    offCtx.putImageData(img, 0, 0);
+    offImg.data.set(view);
+    offCtx.putImageData(offImg, 0, 0);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offCanvas, x, y, w, h);
@@ -310,16 +335,15 @@
     ctx.fillText(`${maxY.toFixed(1)}b`, x + 6, gy + 10);
     ctx.fillText("0.0b", x + 6, gy + gh);
     ctx.fillText("50%", gx, y + topH - 12);
-    ctx.fillText("75%", gx + gw * 0.52, y + topH - 12);
     ctx.fillText("97%", gx + gw - 20, y + topH - 12);
-    ctx.fillStyle = C.fault; ctx.fillText("■ Huff", gx + 48, y + topH - 12);
+    ctx.fillStyle = C.fault; ctx.fillText("■ Huff", gx + 42, y + topH - 12);
     ctx.fillStyle = C.signal; ctx.fillText("■ rANS/tANS", gx + 96, y + topH - 12);
-    ctx.fillStyle = C.info; ctx.fillText("┄ H(X)", gx + 174, y + topH - 12);
-    ctx.fillStyle = C.ok; ctx.fillText("■ Ord-1", gx + 224, y + topH - 12);
+    ctx.fillStyle = C.info; ctx.fillText("┄ H(X)", gx + 178, y + topH - 12);
+    ctx.fillStyle = C.ok; ctx.fillText("■ Ord-1", gx + 234, y + topH - 12);
 
     // Top-Right: Live 64-State tANS Transition Matrix (8x8 table)
     const rx = x + lw + gap;
-    box(rx, y, rw, topH, "LIVE 64-STATE tANS (FSE) TRANSITION TABLE", "64 STATES · SPREAD +43");
+    box(rx, y, rw, topH, "64-STATE tANS (FSE) TRANSITION TABLE", "SPREAD +43");
     const cellW = Math.floor((rw - 24) / 8), cellH = Math.floor((topH - 42) / 8);
     const pal = [C.signal, C.ok, C.info, C.warn, "#d89be8", "#ff9d76", "#88c0d0", "#a3be8c"];
     for (let s = 0; s < 64; s++) {
@@ -501,7 +525,7 @@
     const sbCols = [C.info, C.ok, C.warn, C.signal];
     let maxE = 1.0;
     for (let i = 0; i < 4; i++) maxE = Math.max(maxE, subF[i * 4]);
-    const barW = pw2 - 195;
+    const barW = Math.max(40, pw2 - 224);
     for (let i = 0; i < 4; i++) {
       const ry = by + 30 + i * 26;
       const en = subF[i * 4], cnt = subU[i * 4 + 1];
@@ -554,15 +578,16 @@
   function resize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(640, Math.floor(r.width));
-    H = Math.max(400, Math.floor(r.height));
+    W = Math.max(520, Math.floor(r.width));
+    H = Math.max(360, Math.floor(r.height));
     stage.width = Math.floor(W * dpr);
     stage.height = Math.floor(H * dpr);
     renderStage();
   }
 
-  function refresh() { syncDom(); renderStage(); }
+  function refresh() { syncDom(true); renderStage(); }
 
   function mcpCall(req) {
     const id = req && req.id !== undefined ? req.id : 1;
@@ -656,10 +681,24 @@
 
   function tick(ts) {
     if (wasm && lastTs) {
-      const dt = Math.min(0.05, Math.max(0.008, (ts - lastTs) / 1000));
-      wasm.step_studio(dt);
-      if (gU32()[G.RUN]) refresh();
-      else setText("b-hash", hex32(wasm.get_hash()));
+      const dt = Math.min(0.1, Math.max(0.004, (ts - lastTs) / 1000));
+      const instFps = Math.min(144, Math.max(1, 1 / dt));
+      smoothFps = smoothFps * 0.9 + instFps * 0.1;
+      const running = !reducedMotion && gU32()[G.RUN] !== 0;
+      if (running) {
+        trialAccum += dt;
+        if (trialAccum >= TRIAL_PERIOD) {
+          trialAccum = trialAccum % TRIAL_PERIOD;
+          wasm.step_studio(dt);
+          syncDom(false);
+        }
+      }
+      fpsDomAccum += dt;
+      if (fpsDomAccum >= 0.45) {
+        fpsDomAccum = 0;
+        syncDom(false);
+      }
+      renderStage();
     }
     lastTs = ts;
     requestAnimationFrame(tick);
@@ -722,6 +761,9 @@
 
       wireUi();
       window.addEventListener("resize", resize);
+      if (typeof ResizeObserver !== "undefined" && stage && stage.parentElement) {
+        new ResizeObserver(() => resize()).observe(stage.parentElement);
+      }
       resize();
       refresh();
       setText("mcp-out", JSON.stringify(buildState(), null, 2));
