@@ -31,22 +31,51 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 01 GPU load failed:", e); }
 
-  // Study 03 (id=2): Gravity Dot Field (48,400 instanced spheres!)
+  // Study 03 (id=2): Gravity Dot Field (4x MSAA depth-occluded obsidian sheet + 37,888 optical-bokeh spheres)
   try {
     const code = await fetchWgsl("./study_03_gravity_dot_field.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_dot", fsEntry: "fs_dot", additive: true, label: "s03-dots" });
-    let cached = null, bg = null;
+    const sheetPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_sheet", fsEntry: "fs_sheet", depthCompare: "less", depthWrite: true, label: "s03-sheet" });
+    const dotPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_dot",
+      fsEntry: "fs_dot",
+      depthCompare: "less",
+      depthWrite: false,
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s03-dots",
+    });
+    let cached = null, sheetBG = null, dotBG = null;
     registry.set(2, {
       gpu: [720, 720],
       gpuHi: [1080, 1080],
       evalSize: [480, 480],
-      record(enc, sceneView, uBuf) {
+      record(enc, _sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sheetBG = dev.createBindGroup({ layout: sheetPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          dotBG = dev.createBindGroup({ layout: dotPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0008, g: 0.0008, b: 0.001, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(6, 168 * 168); p.end();
+        const ma = stage.getMsaaAttachments();
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: ma.colorView,
+            resolveTarget: ma.resolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0005, g: 0.0005, b: 0.0006, a: 1 },
+          }],
+          depthStencilAttachment: {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p.setPipeline(sheetPipe); p.setBindGroup(0, sheetBG); p.draw(6, 96 * 72);
+        p.setPipeline(dotPipe); p.setBindGroup(0, dotBG); p.draw(6, 256 * 148);
+        p.end();
       },
     });
   } catch (e) { console.warn("Study 03 GPU load failed:", e); }
