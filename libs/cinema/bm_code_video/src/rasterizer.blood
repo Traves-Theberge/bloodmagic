@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: MIT
+namespace bm_code_video
+
+/// Maximum number of data points allowed in a `LineChartReveal` shot.
+pub const MAX_LINE_POINTS: u64 = 64u64
+/// Maximum number of metric tiles allowed in a `KpiGrid` shot.
+pub const MAX_KPI_ITEMS: u64 = 6u64
+
+priv fn shot_template_kind_name(tmpl: ShotTemplate) -> str {
+    match tmpl {
+        .TitleCard { .. } => "title_card",
+        .LowerThird { .. } => "lower_third",
+        .SplitMetric { .. } => "split_metric",
+        .BarChartReveal { .. } => "bar_chart_reveal",
+        .TransitionWipe { .. } => "transition_wipe",
+        .LineChartReveal { .. } => "line_chart_reveal",
+        .KpiGrid { .. } => "kpi_grid",
+    }
+}
+
+priv fn preflight_v2_template(
+    shot: Shot,
+    idx: i64,
+    base_scale: u32,
+    safe_w: u32,
+    mut findings: Vec<PreflightFinding>,
+) {
+    match shot.template {
+        .LineChartReveal { title, subtitle, values, unit: _, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "line chart text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            if text_pixel_width(title, base_scale) > safe_w || text_pixel_width(subtitle, base_scale) > safe_w {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "line chart title or subtitle overflows 5% TV safe area",
+                })
+            }
+            if values.len() < 2u64 || values.len() > MAX_LINE_POINTS {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "line chart must contain between 2 and 64 finite values",
+                })
+            } else {
+                let bad_pt = false
+                for vi in 0u64..values.len() {
+                    if !std.f64.is_finite(values[vi].to_f64()) {
+                        bad_pt = true
+                    }
+                }
+                if bad_pt {
+                    findings.push(PreflightFinding {
+                        kind: .InvalidBarValue,
+                        shot_index: idx,
+                        message: "line chart contains non-finite value",
+                    })
+                }
+            }
+        },
+        .KpiGrid { title, subtitle, labels, values, deltas, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "kpi grid text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            if text_pixel_width(title, base_scale) > safe_w || text_pixel_width(subtitle, base_scale) > safe_w {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "kpi grid title or subtitle overflows 5% TV safe area",
+                })
+            }
+            if labels.len() == 0u64
+                || labels.len() > MAX_KPI_ITEMS
+                || labels.len() != values.len()
+                || deltas.len() != values.len()
+            {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "kpi grid must have 1..6 aligned label/value/delta entries",
+                })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn emit_v2_template_bloodshot(tmpl: ShotTemplate, mut out: std.bytes.Bytes) {
+    match tmpl {
+        .LineChartReveal { title, subtitle, values, unit, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.line_chart(\"")
+            push_json_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_json_escaped(mut out, subtitle)
+            out.push_str("\", ")
+            out.push_u64(values.len())
+            out.push_str("u64, \"")
+            push_json_escaped(mut out, unit)
+            out.push_str("\", \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        .KpiGrid { title, subtitle, labels, values: _, deltas: _, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.kpi_grid(\"")
+            push_json_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_json_escaped(mut out, subtitle)
+            out.push_str("\", ")
+            out.push_u64(labels.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        _ => {},
+    }
+}
+
+priv fn render_frame_ppm_v2(proj: VideoProject, frame_idx: u64) -> Result<Vec<u8>, VideoError> {
+    let _ = VideoSpec.validate(proj.spec)?
+    let total = VideoProject.total_frames(proj)
+    if total == 0u64 || proj.shots.len() == 0u64 {
+        return .Err(.EmptyProject)
+    }
+    if frame_idx >= total {
+        return .Err(.FrameOutOfRange)
+    }
+
+    let w = proj.spec.width
+    let h = proj.spec.height
+    let pixel_count = w.to_u64() * h.to_u64()
+    let rgb: Vec<u8> = []
+    for _ in 0u64..(pixel_count * 3u64) {
+        rgb.push(0u8)
+    }
+
+    let t_ms = (frame_idx * 1000u64) / proj.spec.fps.to_u64()
+    let active_idx = find_active_shot(proj, t_ms)
+    let hf = h.to_f64()
+
+    match active_idx {
+        .None => {
+            draw_studio_backdrop(mut rgb, w, h, Rgb8.new(11u8, 15u8, 23u8), Rgb8.new(56u8, 189u8, 248u8), Rgb8.new(241u8, 245u8, 249u8))
+        },
+        .Some(si) => {
+            let shot = proj.shots[si]
+            let margin_pct = match shot.safe_margin_override_pct {
+                .Some(p) => p,
+                .None => proj.spec.safe_margin_pct,
+            }
+            let mx = (w * margin_pct) / 100u32
+            let my = (h * margin_pct) / 100u32
+            let sw = w - mx * 2u32
+            let sh = h - my * 2u32
+            let mxf = mx.to_f64()
+            let myf = my.to_f64()
+            let swf = sw.to_f64()
+            let shf = sh.to_f64()
+            let raw_t = if shot.duration_ms > 0u64 {
+                (t_ms - shot.start_ms).to_f64() / shot.duration_ms.to_f64()
+            } else {
+                0.0f64
+            }
+            let p = eval_ease(shot.ease, raw_t)
+            let p_clamped = clamp01(p)
+            let px_scale = hf / 720.0f64
+            let hairline = if px_scale < 1.0f64 { 1.0f64 } else { px_scale }
+
+            match shot.template {
+                .TitleCard { title, subtitle, accent_rgb, bg_rgb } => {
+                    draw_studio_backdrop(mut rgb, w, h, bg_rgb, accent_rgb, shot.text_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, shot.text_rgb, 0.18f64)
+
+                    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+                    let card_w = swf * 0.86f64
+                    let card_h = shf * 0.56f64
+                    let card_x = (w.to_f64() - card_w) * 0.5f64
+                    let slide_y = (1.0f64 - p_clamped) * (shf * 0.055f64)
+                    let card_y = (hf - card_h) * 0.5f64 + slide_y
+                    let rad = 14.0f64 * px_scale
+
+                    fill_rounded_rect_aa(
+                        mut rgb, w, h,
+                        card_x, card_y + 12.0f64 * px_scale, card_w, card_h,
+                        rad + 4.0f64 * px_scale,
+                        Rgb8.new(2u8, 4u8, 8u8),
+                        if is_dark { 0.42f64 } else { 0.10f64 },
+                    )
+
+                    let card_top = if is_dark {
+                        Rgb8.lerp(bg_rgb, Rgb8.white(), 0.065f64)
+                    } else {
+                        Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64)
+                    }
+                    let card_bot = if is_dark {
+                        Rgb8.lerp(bg_rgb, Rgb8.white(), 0.028f64)
+                    } else {
+                        Rgb8.lerp(bg_rgb, Rgb8.black(), 0.025f64)
+                    }
+                    let border_c = if is_dark { Rgb8.white() } else { Rgb8.black() }
+                    fill_rounded_rect_vgrad_aa(
+                        mut rgb, w, h, card_x, card_y, card_w, card_h, rad,
+                        card_top, card_bot, 0.94f64,
+                        border_c, if is_dark { 0.11f64 } else { 0.12f64 },
+                    )
+
+                    let top_bar_w = card_w * (0.18f64 + 0.52f64 * p_clamped)
+                    let top_bar_x = card_x + (card_w - top_bar_w) * 0.5f64
+                    fill_rounded_rect_aa(
+                        mut rgb, w, h,
+                        top_bar_x, card_y + hairline, top_bar_w, 2.5f64 * hairline,
+                        hairline, accent_rgb, 0.92f64,
+                    )
+
+                    let rule_w = card_w * (0.12f64 + 0.56f64 * p_clamped)
+                    let rule_h = 2.0f64 * hairline
+                    let rule_x = (w.to_f64() - rule_w) * 0.5f64
+                    let rule_y = card_y + card_h * 0.57f64
+                    fill_rounded_rect_aa(mut rgb, w, h, rule_x, rule_y, rule_w, rule_h, rule_h * 0.5f64, accent_rgb, 0.88f64)
+                    let core_w = rule_w * 0.34f64
+                    fill_rounded_rect_aa(
+                        mut rgb, w, h,
+                        (w.to_f64() - core_w) * 0.5f64, rule_y, core_w, rule_h,
+                        rule_h * 0.5f64, Rgb8.lerp(accent_rgb, Rgb8.white(), 0.55f64), 0.72f64,
+                    )
+
+                    let inner_pad = card_w * 0.075f64
+                    let max_text_w = card_w - inner_pad * 2.0f64
+                    let title_cap = fit_vector_cap_h(title, max_text_w, hf * 0.088f64, hf * 0.036f64, 0.055f64)
+                    let title_y = rule_y - title_cap - hf * 0.044f64
+                    let title_alpha = clamp01(0.18f64 + p_clamped * 0.82f64)
+                    draw_vector_text_centered(
+                        mut rgb, w, h, w.to_f64() * 0.5f64, title_y,
+                        title, title_cap, 0.056f64, 0.055f64,
+                        shot.text_rgb, title_alpha, is_dark,
+                    )
+
+                    let sub_cap = fit_vector_cap_h(subtitle, max_text_w, hf * 0.030f64, hf * 0.018f64, 0.14f64)
+                    let sub_y = rule_y + rule_h + hf * 0.042f64
+                    let sub_alpha = clamp01((p_clamped - 0.12f64) / 0.88f64)
+                    let sub_col = Rgb8.lerp(shot.text_rgb, bg_rgb, 0.24f64)
+                    draw_vector_text_centered(
+                        mut rgb, w, h, w.to_f64() * 0.5f64, sub_y,
+                        subtitle, sub_cap, 0.046f64, 0.14f64,
+                        sub_col, sub_alpha, false,
+                    )
+                },
+                .LowerThird { headline, caption, bar_rgb, bg_rgb } => {
+                    draw_studio_backdrop(mut rgb, w, h, bg_rgb, bar_rgb, shot.text_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, shot.text_rgb, 0.16f64)
+
+                    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+                    let band_h = shf * 0.21f64
+                    let target_w = swf * 0.72f64
+                    let band_w = target_w * (0.24f64 + 0.76f64 * p_clamped)
+                    let band_x = mxf + 14.0f64 * px_scale
+                    let band_y = (h - my).to_f64() - band_h - hf * 0.030f64
+                    let rad = 10.0f64 * px_scale
+
+                    fill_rounded_rect_aa(
+                        mut rgb, w, h,
+                        band_x, band_y + 8.0f64 * px_scale, band_w, band_h, rad,
+                        Rgb8.new(2u8, 4u8, 8u8), if is_dark { 0.42f64 } else { 0.12f64 },
+                    )
+                    let plate_top = if is_dark {
+                        Rgb8.lerp(bg_rgb, Rgb8.white(), 0.07f64)
+                    } else {
+                        Rgb8.lerp(bg_rgb, Rgb8.white(), 0.75f64)
+                    }
+                    let plate_bot = if is_dark {
+                        Rgb8.lerp(bg_rgb, Rgb8.white(), 0.03f64)
+                    } else {
+                        Rgb8.lerp(bg_rgb, Rgb8.black(), 0.03f64)
+                    }
+                    fill_rounded_rect_vgrad_aa(
+                        mut rgb, w, h, band_x, band_y, band_w, band_h, rad,
+                        plate_top, plate_bot, 0.95f64,
+                        if is_dark { Rgb8.white() } else { Rgb8.black() }, 0.12f64,
+                    )
+
+                    let bar_w = 5.0f64 * px_scale
+                    let bar_h = band_h * clamp01(p_clamped * 1.15f64)
+                    fill_rounded_rect_vgrad_aa(
+                        mut rgb, w, h, band_x, band_y, bar_w, bar_h, 2.5f64 * px_scale,
+                        Rgb8.lerp(bar_rgb, Rgb8.white(), 0.25f64), bar_rgb, 1.0f64,
+                        bar_rgb, 0.0f64,
+                    )
+
+                    let tx = band_x + bar_w + 22.0f64 * px_scale
+                    let max_tw = if target_w > 48.0f64 * px_scale { target_w - 48.0f64 * px_scale } else { target_w }
+                    let head_cap = fit_vector_cap_h(headline, max_tw, band_h * 0.30f64, hf * 0.022f64, 0.055f64)
+                    let cap_cap = fit_vector_cap_h(caption, max_tw, band_h * 0.175f64, hf * 0.015f64, 0.13f64)
+                    let head_y = band_y + band_h * 0.22f64
+                    let cap_y = band_y + band_h * 0.62f64
+                    draw_vector_text(
+                        mut rgb, w, h, tx, head_y, headline, head_cap, 0.055f64, 0.055f64,
+                        shot.text_rgb, clamp01(0.20f64 + p_clamped * 0.80f64), is_dark,
+                    )
+                    draw_vector_text(
+                        mut rgb, w, h, tx, cap_y, caption, cap_cap, 0.046f64, 0.13f64,
+                        Rgb8.lerp(shot.text_rgb, bg_rgb, 0.26f64), clamp01((p_clamped - 0.18f64) / 0.82f64), false,
+                    )
+                },
+                .SplitMetric { left_label, left_value, right_label, right_value, accent_rgb, bg_rgb } => {
+                    draw_studio_backdrop(mut rgb, w, h, bg_rgb, accent_rgb, shot.text_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, shot.text_rgb, 0.16f64)
+
+                    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+                    let inset_x = 18.0f64 * px_scale
+                    let content_l = mxf + inset_x
+                    let content_w = if swf > inset_x * 2.0f64 { swf - inset_x * 2.0f64 } else { swf }
+                    let gap = 28.0f64 * px_scale
+                    let panel_w = (content_w - gap) * 0.5f64
+                    let panel_h = shf * 0.64f64
+                    let panel_y = (hf - panel_h) * 0.5f64
+                    let left_x = content_l
+                    let right_x = left_x + panel_w + gap
+                    let rad = 12.0f64 * px_scale
+                    let p_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.065f64) } else { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64) }
+                    let p_bot = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.025f64) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.025f64) }
+                    let border_c = if is_dark { Rgb8.white() } else { Rgb8.black() }
+
+                    let p_left = p_clamped
+                    let p_right = clamp01((p_clamped - 0.12f64) / 0.88f64)
+                    let dy_l = (1.0f64 - p_left) * 18.0f64 * px_scale
+                    let dy_r = (1.0f64 - p_right) * 18.0f64 * px_scale
+
+                    fill_rounded_rect_vgrad_aa(mut rgb, w, h, left_x, panel_y + dy_l, panel_w, panel_h, rad, p_top, p_bot, 0.93f64, border_c, 0.11f64)
+                    fill_rounded_rect_aa(mut rgb, w, h, left_x, panel_y + dy_l, panel_w * p_left, 3.0f64 * hairline, hairline, accent_rgb, 0.95f64)
+
+                    fill_rounded_rect_vgrad_aa(mut rgb, w, h, right_x, panel_y + dy_r, panel_w, panel_h, rad, p_top, p_bot, 0.93f64, border_c, 0.11f64)
+                    fill_rounded_rect_aa(mut rgb, w, h, right_x, panel_y + dy_r, panel_w * p_right, 3.0f64 * hairline, hairline, accent_rgb, 0.95f64)
+
+                    let pad_x = 32.0f64 * px_scale
+                    let max_cw = if panel_w > pad_x * 2.0f64 { panel_w - pad_x * 2.0f64 } else { panel_w }
+                    let lbl_col = Rgb8.lerp(shot.text_rgb, bg_rgb, 0.30f64)
+
+                    let l_lbl_h = fit_vector_cap_h(left_label, max_cw, hf * 0.030f64, hf * 0.016f64, 0.14f64)
+                    let l_val_h = fit_vector_cap_h(left_value, max_cw, hf * 0.115f64, hf * 0.042f64, 0.04f64)
+                    let r_lbl_h = fit_vector_cap_h(right_label, max_cw, hf * 0.030f64, hf * 0.016f64, 0.14f64)
+                    let r_val_h = fit_vector_cap_h(right_value, max_cw, hf * 0.115f64, hf * 0.042f64, 0.04f64)
+
+                    draw_vector_text(mut rgb, w, h, left_x + pad_x, panel_y + dy_l + panel_h * 0.22f64, left_label, l_lbl_h, 0.046f64, 0.14f64, lbl_col, p_left, false)
+                    draw_vector_text(mut rgb, w, h, left_x + pad_x, panel_y + dy_l + panel_h * 0.48f64, left_value, l_val_h, 0.058f64, 0.04f64, shot.text_rgb, p_left, is_dark)
+
+                    draw_vector_text(mut rgb, w, h, right_x + pad_x, panel_y + dy_r + panel_h * 0.22f64, right_label, r_lbl_h, 0.046f64, 0.14f64, lbl_col, p_right, false)
+                    draw_vector_text(mut rgb, w, h, right_x + pad_x, panel_y + dy_r + panel_h * 0.48f64, right_value, r_val_h, 0.058f64, 0.04f64, accent_rgb, p_right, is_dark)
+                },
+                .BarChartReveal { title, bars, accent_rgb, bg_rgb } => {
+                    draw_studio_backdrop(mut rgb, w, h, bg_rgb, accent_rgb, shot.text_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, shot.text_rgb, 0.15f64)
+
+                    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+                    let muted = Rgb8.lerp(shot.text_rgb, bg_rgb, 0.36f64)
+                    let nb = bars.len()
+                    let raw_max = 0.0f64
+                    for bi in 0u64..nb {
+                        let bv = bars[bi].to_f64()
+                        if std.f64.is_finite(bv) && bv > raw_max {
+                            raw_max = bv
+                        }
+                    }
+                    let axis_max = nice_bar_axis_ceil(if raw_max > 0.0f64 { raw_max * 1.08f64 } else { 10.0f64 })
+
+                    let inset_x = 18.0f64 * px_scale
+                    let content_l = mxf + inset_x
+                    let content_r = mxf + swf - inset_x
+                    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+                    let accent_pill_w = 4.0f64 * px_scale
+                    let header_cap = fit_vector_cap_h(title, content_w * 0.70f64, hf * 0.044f64, hf * 0.024f64, 0.07f64)
+                    let header_y = myf + 16.0f64 * px_scale
+                    fill_rounded_rect_aa(mut rgb, w, h, content_l, header_y - 2.0f64 * px_scale, accent_pill_w, header_cap + 4.0f64 * px_scale, 2.0f64 * px_scale, accent_rgb, 0.95f64)
+                    draw_vector_text(
+                        mut rgb, w, h,
+                        content_l + accent_pill_w + 14.0f64 * px_scale, header_y,
+                        title, header_cap, 0.054f64, 0.07f64,
+                        shot.text_rgb, 1.0f64, is_dark,
+                    )
+
+                    let peak_str = concat_str("PEAK ", format_metric_fixed1(raw_max))
+                    let peak_cap = hf * 0.024f64
+                    draw_vector_text_right(
+                        mut rgb, w, h,
+                        content_r, header_y + (header_cap - peak_cap) * 0.55f64,
+                        peak_str, peak_cap, 0.046f64, 0.11f64,
+                        accent_rgb, 0.92f64, false,
+                    )
+
+                    let sep_y = header_y + header_cap + 18.0f64 * px_scale
+                    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, shot.text_rgb, 0.13f64, hairline)
+
+                    let gutter_l = content_w * 0.082f64
+                    let plot_l = content_l + gutter_l
+                    let plot_r = content_r
+                    let plot_w = if plot_r > plot_l { plot_r - plot_l } else { 1.0f64 }
+                    let plot_t = sep_y + 42.0f64 * px_scale
+                    let plot_b = (h - my).to_f64() - 48.0f64 * px_scale
+                    let plot_h = if plot_b > plot_t { plot_b - plot_t } else { 1.0f64 }
+
+                    let tick_cap = hf * 0.020f64
+                    for gi in 0u32..5u32 {
+                        let frac = gi.to_f64() / 4.0f64
+                        let gy = plot_b - plot_h * frac
+                        let rule_a = if gi == 0u32 { 0.34f64 } else { 0.10f64 }
+                        let rule_t = if gi == 0u32 { 1.5f64 * hairline } else { hairline }
+                        draw_hairline_h(mut rgb, w, h, plot_l, plot_r, gy, shot.text_rgb, rule_a, rule_t)
+                        let tick_lbl = format_metric_f64(axis_max * frac)
+                        draw_vector_text_right(
+                            mut rgb, w, h,
+                            plot_l - 14.0f64 * px_scale, gy - tick_cap * 0.50f64,
+                            tick_lbl, tick_cap, 0.045f64, 0.05f64,
+                            muted, 0.85f64, false,
+                        )
+                    }
+
+                    if nb > 0u64 {
+                        let slot_w = plot_w / nb.to_f64()
+                        let bar_w = slot_w * 0.56f64
+                        let bar_pad = (slot_w - bar_w) * 0.5f64
+                        let val_cap = hf * 0.022f64
+                        let idx_cap = hf * 0.019f64
+                        let bar_rad = 5.0f64 * px_scale
+                        let bar_bot_col = Rgb8.lerp(accent_rgb, bg_rgb, 0.56f64)
+                        let top_spec_col = Rgb8.lerp(accent_rgb, Rgb8.white(), 0.58f64)
+
+                        for bi in 0u64..nb {
+                            let stagger = (bi.to_f64() / nb.to_f64()) * 0.32f64
+                            let local_raw = clamp01((p - stagger) / (1.0f64 - stagger))
+                            let bv = bars[bi].to_f64()
+                            let norm = if std.f64.is_finite(bv) && bv > 0.0f64 { bv / axis_max } else { 0.0f64 }
+                            let bh = plot_h * norm * local_raw
+                            let bx = plot_l + bi.to_f64() * slot_w + bar_pad
+                            let b_cx = bx + bar_w * 0.5f64
+
+                            if bh >= 1.5f64 {
+                                let by = plot_b - bh
+                                let bar_top_col = Rgb8.lerp(accent_rgb, Rgb8.white(), 0.14f64)
+                                fill_rounded_rect_aa(
+                                    mut rgb, w, h,
+                                    bx - 2.0f64 * px_scale, by, bar_w + 4.0f64 * px_scale, bh,
+                                    bar_rad + 2.0f64 * px_scale, accent_rgb, 0.09f64,
+                                )
+                                fill_rounded_rect_vgrad_aa(
+                                    mut rgb, w, h, bx, by, bar_w, bh, bar_rad,
+                                    bar_top_col, bar_bot_col, 0.96f64,
+                                    Rgb8.lerp(accent_rgb, Rgb8.white(), 0.35f64), 0.22f64,
+                                )
+                                let cap_h_bar = if bh < 3.0f64 * hairline { bh } else { 2.5f64 * hairline }
+                                fill_rounded_rect_aa(
+                                    mut rgb, w, h,
+                                    bx + 1.5f64 * px_scale, by,
+                                    if bar_w > 3.0f64 * px_scale { bar_w - 3.0f64 * px_scale } else { bar_w },
+                                    cap_h_bar, hairline, top_spec_col, 0.95f64,
+                                )
+                                let lbl_a = clamp01((local_raw - 0.30f64) / 0.55f64)
+                                if lbl_a > 0.01f64 {
+                                    let vtxt = format_metric_f64(bv)
+                                    let vcap = fit_vector_cap_h(vtxt, slot_w * 0.92f64, val_cap, hf * 0.014f64, 0.04f64)
+                                    draw_vector_text_centered(
+                                        mut rgb, w, h,
+                                        b_cx, by - vcap - 10.0f64 * px_scale,
+                                        vtxt, vcap, 0.050f64, 0.04f64,
+                                        shot.text_rgb, lbl_a * 0.95f64, is_dark,
+                                    )
+                                }
+                            }
+                            let idx_txt = format_two_digit_index(bi + 1u64)
+                            draw_vector_text_centered(
+                                mut rgb, w, h,
+                                b_cx, plot_b + 14.0f64 * px_scale,
+                                idx_txt, idx_cap, 0.045f64, 0.08f64,
+                                muted, 0.80f64, false,
+                            )
+                        }
+                    }
+                },
+                .LineChartReveal { title, subtitle, values, unit, accent_rgb, bg_rgb } => {
+                    draw_studio_backdrop(mut rgb, w, h, bg_rgb, accent_rgb, shot.text_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, shot.text_rgb, 0.15f64)
+
+                    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+                    let muted = Rgb8.lerp(shot.text_rgb, bg_rgb, 0.36f64)
+                    let nv = values.len()
+
+                    let data_min = 1.0e18f64
+                    let data_max = -1.0e18f64
+                    for vi in 0u64..nv {
+                        let vv = values[vi].to_f64()
+                        if std.f64.is_finite(vv) {
+                            if vv < data_min { data_min = vv }
+                            if vv > data_max { data_max = vv }
+                        }
+                    }
+                    if data_min > data_max {
+                        data_min = 0.0f64
+                        data_max = 10.0f64
+                    }
+                    let span = data_max - data_min
+                    let pad_v = if span > 1.0e-6f64 { span * 0.12f64 } else { 2.0f64 }
+                    let raw_lo = if data_min >= 0.0f64 && data_min - pad_v < 0.0f64 { 0.0f64 } else { data_min - pad_v }
+                    let raw_hi = data_max + pad_v
+                    let step_v = nice_axis_step(raw_hi - raw_lo)
+                    let axis_lo = std.f64.floor(raw_lo / step_v) * step_v
+                    let axis_hi = std.f64.ceil(raw_hi / step_v) * step_v
+                    let raw_steps = std.f64.round((axis_hi - axis_lo) / step_v)
+                    if raw_steps < 4.0f64 {
+                        axis_hi = axis_lo + 4.0f64 * step_v
+                    } else if raw_steps > 4.0f64 {
+                        let step2 = nice_axis_step(axis_hi - axis_lo)
+                        axis_lo = std.f64.floor(raw_lo / step2) * step2
+                        axis_hi = axis_lo + 4.0f64 * step2
+                        while axis_hi < raw_hi {
+                            axis_hi = axis_hi + step2
+                        }
+                    }
+                    let axis_span = if axis_hi > axis_lo { axis_hi - axis_lo } else { 1.0f64 }
+
+                    let reveal_u = clamp01(0.04f64 + 0.96f64 * p_clamped)
+                    let live_val = if nv >= 2u64 {
+                        sample_catmull_rom(values, reveal_u)
+                    } else if nv == 1u64 {
+                        values[0u64].to_f64()
+                    } else {
+                        0.0f64
+                    }
+
+                    let inset_x = 18.0f64 * px_scale
+                    let content_l = mxf + inset_x
+                    let content_r = mxf + swf - inset_x
+                    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+                    let accent_pill_w = 4.0f64 * px_scale
+                    let title_cap = fit_vector_cap_h(title, content_w * 0.62f64, hf * 0.044f64, hf * 0.024f64, 0.065f64)
+                    let sub_cap = fit_vector_cap_h(subtitle, content_w * 0.62f64, hf * 0.022f64, hf * 0.015f64, 0.13f64)
+                    let header_y = myf + 14.0f64 * px_scale
+                    fill_rounded_rect_aa(
+                        mut rgb, w, h,
+                        content_l, header_y, accent_pill_w, title_cap + sub_cap + 12.0f64 * px_scale,
+                        2.0f64 * px_scale, accent_rgb, 0.95f64,
+                    )
+                    draw_vector_text(
+                        mut rgb, w, h,
+                        content_l + accent_pill_w + 14.0f64 * px_scale, header_y,
+                        title, title_cap, 0.054f64, 0.065f64,
+                        shot.text_rgb, 1.0f64, is_dark,
+                    )
+                    draw_vector_text(
+                        mut rgb, w, h,
+                        content_l + accent_pill_w + 14.0f64 * px_scale, header_y + title_cap + 10.0f64 * px_scale,
+                        subtitle, sub_cap, 0.045f64, 0.13f64,
+                        muted, 0.90f64, false,
+                    )
+
+                    let readout_txt = if unit.len() > 0u64 {
+                        concat_str(concat_str(format_metric_fixed1(live_val), " "), unit)
+                    } else {
+                        format_metric_fixed1(live_val)
+                    }
+                    let readout_cap = fit_vector_cap_h(readout_txt, content_w * 0.30f64, hf * 0.054f64, hf * 0.028f64, 0.04f64)
+                    draw_vector_text_right(
+                        mut rgb, w, h,
+                        content_r, header_y + 4.0f64 * px_scale,
+                        readout_txt, readout_cap, 0.056f64, 0.04f64,
+                        accent_rgb, 0.98f64, is_dark,
+                    )
+
+                    let sep_y = header_y + title_cap + sub_cap + 24.0f64 * px_scale
+                    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, shot.text_rgb, 0.13f64, hairline)
+
+                    let gutter_l = content_w * 0.088f64
+                    let plot_l = content_l + gutter_l
+                    let plot_r = content_r - 6.0f64 * px_scale
+                    let plot_w = if plot_r > plot_l { plot_r - plot_l } else { 1.0f64 }
+                    let plot_t = sep_y + 30.0f64 * px_scale
+                    let plot_b = (h - my).to_f64() - 46.0f64 * px_scale
+                    let plot_h = if plot_b > plot_t { plot_b - plot_t } else { 1.0f64 }
+
+                    let tick_cap = hf * 0.020f64
+                    for gi in 0u32..5u32 {
+                        let frac = gi.to_f64() / 4.0f64
+                        let gy = plot_b - plot_h * frac
+                        let rule_a = if gi == 0u32 { 0.32f64 } else { 0.10f64 }
+                        draw_hairline_h(mut rgb, w, h, plot_l, plot_r, gy, shot.text_rgb, rule_a, if gi == 0u32 { 1.5f64 * hairline } else { hairline })
+                        let tv = axis_lo + axis_span * frac
+                        let tlbl = format_metric_f64(tv)
+                        draw_vector_text_right(
+                            mut rgb, w, h,
+                            plot_l - 14.0f64 * px_scale, gy - tick_cap * 0.50f64,
+                            tlbl, tick_cap, 0.045f64, 0.05f64,
+                            muted, 0.85f64, false,
+                        )
+                    }
+
+                    if nv >= 2u64 {
+                        let reveal_x = plot_l + plot_w * reveal_u
+                        let ix0 = clamp_i32_f64(std.f64.floor(plot_l), 0i32, w.to_i32())
+                        let ix1 = clamp_i32_f64(std.f64.ceil(reveal_x), 0i32, w.to_i32())
+                        let ib = clamp_i32_f64(std.f64.ceil(plot_b), 0i32, h.to_i32())
+
+                        for xi in ix0..ix1 {
+                            let fx = xi.to_f64() + 0.5f64
+                            if fx < plot_l || fx > reveal_x {
+                                continue
+                            }
+                            let u = clamp01((fx - plot_l) / plot_w)
+                            let cv = sample_catmull_rom(values, u)
+                            let cy = plot_b - clamp01((cv - axis_lo) / axis_span) * plot_h
+                            let iy_start = clamp_i32_f64(std.f64.floor(cy), 0i32, h.to_i32())
+                            let col_h = if plot_b > cy { plot_b - cy } else { 1.0f64 }
+                            for yi in iy_start..ib {
+                                let fy = yi.to_f64() + 0.5f64
+                                if fy > plot_b {
+                                    continue
+                                }
+                                let top_cov = clamp01(fy - cy + 0.5f64)
+                                let depth = clamp01((fy - cy) / col_h)
+                                let inv_d = 1.0f64 - depth
+                                let area_a = (0.02f64 + 0.25f64 * inv_d * inv_d) * top_cov
+                                blend_pixel_rgb(mut rgb, w, h, xi, yi, accent_rgb, area_a)
+                            }
+                        }
+
+                        let seg_count = 96u64
+                        let prev_x = plot_l
+                        let prev_y = plot_b - clamp01((sample_catmull_rom(values, 0.0f64) - axis_lo) / axis_span) * plot_h
+                        let stroke_r = 1.85f64 * px_scale
+                        let core_r = if stroke_r < 1.1f64 { 1.1f64 } else { stroke_r }
+                        let halo_r = core_r * 3.2f64
+                        let bright_line = Rgb8.lerp(accent_rgb, Rgb8.white(), 0.24f64)
+
+                        for si_step in 1u64..(seg_count + 1u64) {
+                            let u = reveal_u * (si_step.to_f64() / seg_count.to_f64())
+                            let cx = plot_l + plot_w * u
+                            let cv = sample_catmull_rom(values, u)
+                            let cy = plot_b - clamp01((cv - axis_lo) / axis_span) * plot_h
+                            draw_aa_segment_glow(mut rgb, w, h, prev_x, prev_y, cx, cy, halo_r, accent_rgb, 0.16f64)
+                            draw_aa_segment(mut rgb, w, h, prev_x, prev_y, cx, cy, core_r, bright_line, 0.98f64)
+                            prev_x = cx
+                            prev_y = cy
+                        }
+
+                        let denom_k = (nv - 1u64).to_f64()
+                        for vi in 0u64..nv {
+                            let ku = vi.to_f64() / denom_k
+                            if ku <= reveal_u - 0.015f64 {
+                                let kx = plot_l + plot_w * ku
+                                let ky = plot_b - clamp01((values[vi].to_f64() - axis_lo) / axis_span) * plot_h
+                                draw_aa_disc(mut rgb, w, h, kx, ky, 3.2f64 * px_scale, bg_rgb, 0.95f64)
+                                draw_aa_ring(mut rgb, w, h, kx, ky, 3.2f64 * px_scale, 1.3f64 * hairline, accent_rgb, 0.85f64)
+                            }
+                        }
+
+                        draw_hairline_v(mut rgb, w, h, prev_x, prev_y + 6.0f64 * px_scale, plot_b, accent_rgb, 0.26f64, hairline)
+                        draw_glow_cursor(mut rgb, w, h, prev_x, prev_y, px_scale, accent_rgb)
+
+                        let stat_y = plot_b + 14.0f64 * px_scale
+                        let min_lbl = concat_str("MIN ", format_metric_fixed1(data_min))
+                        let max_lbl = concat_str("MAX ", format_metric_fixed1(data_max))
+                        draw_vector_text(mut rgb, w, h, plot_l, stat_y, min_lbl, tick_cap, 0.046f64, 0.10f64, muted, 0.82f64, false)
+                        draw_vector_text_right(mut rgb, w, h, plot_r, stat_y, max_lbl, tick_cap, 0.046f64, 0.10f64, muted, 0.82f64, false)
+                    }
+                },
+                .KpiGrid { title, subtitle, labels, values, deltas, accent_rgb, bg_rgb } => {
+                    draw_studio_backdrop(mut rgb, w, h, bg_rgb, accent_rgb, shot.text_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, shot.text_rgb, 0.15f64)
+
+                    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+                    let muted = Rgb8.lerp(shot.text_rgb, bg_rgb, 0.34f64)
+                    let border_c = if is_dark { Rgb8.white() } else { Rgb8.black() }
+
+                    let inset_x = 18.0f64 * px_scale
+                    let content_l = mxf + inset_x
+                    let content_r = mxf + swf - inset_x
+                    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+                    let accent_pill_w = 4.0f64 * px_scale
+                    let title_cap = fit_vector_cap_h(title, content_w * 0.72f64, hf * 0.044f64, hf * 0.024f64, 0.065f64)
+                    let sub_cap = fit_vector_cap_h(subtitle, content_w * 0.72f64, hf * 0.022f64, hf * 0.015f64, 0.13f64)
+                    let header_y = myf + 14.0f64 * px_scale
+                    fill_rounded_rect_aa(
+                        mut rgb, w, h,
+                        content_l, header_y, accent_pill_w, title_cap + sub_cap + 12.0f64 * px_scale,
+                        2.0f64 * px_scale, accent_rgb, 0.95f64,
+                    )
+                    draw_vector_text(
+                        mut rgb, w, h,
+                        content_l + accent_pill_w + 14.0f64 * px_scale, header_y,
+                        title, title_cap, 0.054f64, 0.065f64,
+                        shot.text_rgb, 1.0f64, is_dark,
+                    )
+                    draw_vector_text(
+                        mut rgb, w, h,
+                        content_l + accent_pill_w + 14.0f64 * px_scale, header_y + title_cap + 10.0f64 * px_scale,
+                        subtitle, sub_cap, 0.045f64, 0.13f64,
+                        muted, 0.90f64, false,
+                    )
+                    let sep_y = header_y + title_cap + sub_cap + 24.0f64 * px_scale
+                    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, shot.text_rgb, 0.13f64, hairline)
+
+                    let count = labels.len()
+                    if count > 0u64 {
+                        let cols = if count == 3u64 || count >= 5u64 { 3u64 } else if count == 1u64 { 1u64 } else { 2u64 }
+                        let rows = (count + cols - 1u64) / cols
+                        let gap_x = 22.0f64 * px_scale
+                        let gap_y = 22.0f64 * px_scale
+                        let grid_t = sep_y + 22.0f64 * px_scale
+                        let grid_b = (h - my).to_f64() - 22.0f64 * px_scale
+                        let grid_h = if grid_b > grid_t { grid_b - grid_t } else { 1.0f64 }
+                        let cell_w = (content_w - gap_x * (cols - 1u64).to_f64()) / cols.to_f64()
+                        let cell_h = (grid_h - gap_y * (rows - 1u64).to_f64()) / rows.to_f64()
+                        let rad = 11.0f64 * px_scale
+                        let card_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.062f64) } else { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64) }
+                        let card_bot = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.025f64) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.025f64) }
+
+                        for ki in 0u64..count {
+                            let col_i = ki % cols
+                            let row_i = ki / cols
+                            let stagger = (ki.to_f64() / count.to_f64()) * 0.28f64
+                            let lp = clamp01((p_clamped - stagger) / (1.0f64 - stagger))
+                            let slide = (1.0f64 - lp) * 16.0f64 * px_scale
+                            let cx = content_l + col_i.to_f64() * (cell_w + gap_x)
+                            let cy = grid_t + row_i.to_f64() * (cell_h + gap_y) + slide
+
+                            fill_rounded_rect_aa(
+                                mut rgb, w, h,
+                                cx, cy + 8.0f64 * px_scale, cell_w, cell_h, rad,
+                                Rgb8.new(2u8, 4u8, 8u8), if is_dark { 0.34f64 * lp } else { 0.08f64 * lp },
+                            )
+                            fill_rounded_rect_vgrad_aa(
+                                mut rgb, w, h, cx, cy, cell_w, cell_h, rad,
+                                card_top, card_bot, 0.94f64 * lp,
+                                border_c, 0.11f64 * lp,
+                            )
+
+                            let d_txt = if ki < deltas.len() { deltas[ki] } else { "" }
+                            let d_col = kpi_delta_color(d_txt, accent_rgb)
+                            let bar_w = cell_w * (0.16f64 + 0.30f64 * lp)
+                            fill_rounded_rect_aa(mut rgb, w, h, cx + 26.0f64 * px_scale, cy + hairline, bar_w, 2.5f64 * hairline, hairline, d_col, 0.92f64 * lp)
+
+                            let pad_x = 28.0f64 * px_scale
+                            let max_iw = if cell_w > pad_x * 2.0f64 { cell_w - pad_x * 2.0f64 } else { cell_w }
+                            let lbl_txt = labels[ki]
+                            let val_txt = if ki < values.len() { values[ki] } else { "" }
+
+                            let lbl_h = fit_vector_cap_h(lbl_txt, max_iw, cell_h * 0.105f64, hf * 0.015f64, 0.14f64)
+                            let val_h = fit_vector_cap_h(val_txt, max_iw, cell_h * 0.275f64, hf * 0.032f64, 0.035f64)
+
+                            draw_vector_text(
+                                mut rgb, w, h,
+                                cx + pad_x, cy + cell_h * 0.14f64,
+                                lbl_txt, lbl_h, 0.046f64, 0.14f64,
+                                muted, lp * 0.92f64, false,
+                            )
+                            draw_vector_text(
+                                mut rgb, w, h,
+                                cx + pad_x, cy + cell_h * 0.35f64,
+                                val_txt, val_h, 0.058f64, 0.035f64,
+                                shot.text_rgb, lp, is_dark,
+                            )
+
+                            if d_txt.len() > 0u64 {
+                                let d_h = fit_vector_cap_h(d_txt, max_iw * 0.84f64, cell_h * 0.095f64, hf * 0.014f64, 0.09f64)
+                                let d_tw = measure_vector_text(d_txt, d_h, 0.09f64)
+                                let pill_px = 14.0f64 * px_scale
+                                let pill_py = 7.0f64 * px_scale
+                                let pill_w = d_tw + pill_px * 2.0f64
+                                let pill_h = d_h + pill_py * 2.0f64
+                                let pill_y = cy + cell_h - pill_h - cell_h * 0.11f64
+                                fill_rounded_rect_vgrad_aa(
+                                    mut rgb, w, h, cx + pad_x, pill_y, pill_w, pill_h, pill_h * 0.48f64,
+                                    d_col, d_col, 0.14f64 * lp,
+                                    d_col, 0.34f64 * lp,
+                                )
+                                draw_vector_text(
+                                    mut rgb, w, h,
+                                    cx + pad_x + pill_px, pill_y + pill_py,
+                                    d_txt, d_h, 0.050f64, 0.09f64,
+                                    d_col, lp * 0.98f64, false,
+                                )
+                            }
+                        }
+                    }
+                },
+                .TransitionWipe { from_rgb, to_rgb, accent_rgb } => {
+                    let slant = w.to_f64() * 0.14f64
+                    let edge_base = -slant + (w.to_f64() + slant * 2.0f64) * p_clamped
+                    let band = 14.0f64 * px_scale
+                    for y in 0u32..h {
+                        let yf = y.to_f64() / hf
+                        let edge = edge_base - slant * yf
+                        let row = y.to_u64() * w.to_u64() * 3u64
+                        for x in 0u32..w {
+                            let d = x.to_f64() - edge
+                            let c = if d < -band {
+                                to_rgb
+                            } else if d > band {
+                                from_rgb
+                            } else {
+                                let blend = clamp01((d + band) / (2.0f64 * band))
+                                let base_c = Rgb8.lerp(to_rgb, from_rgb, blend)
+                                let g = 1.0f64 - std.f64.abs(d) / band
+                                Rgb8.lerp(base_c, accent_rgb, g * g * 0.90f64)
+                            }
+                            let off = row + x.to_u64() * 3u64
+                            rgb[off] = c.r
+                            rgb[off + 1u64] = c.g
+                            rgb[off + 2u64] = c.b
+                        }
+                    }
+                },
+            }
+
+            let global_p = if proj.total_ms > 0u64 {
+                clamp01(t_ms.to_f64() / proj.total_ms.to_f64())
+            } else {
+                0.0f64
+            }
+            let pb_h = 2.0f64 * hairline
+            let pb_y = (h - my).to_f64() + 10.0f64 * px_scale
+            if pb_y + pb_h < hf {
+                fill_rounded_rect_aa(mut rgb, w, h, mxf, pb_y, swf, pb_h, pb_h * 0.5f64, shot.text_rgb, 0.14f64)
+                fill_rounded_rect_aa(mut rgb, w, h, mxf, pb_y, swf * global_p, pb_h, pb_h * 0.5f64, shot.text_rgb, 0.72f64)
+            }
+        },
+    }
+
+    let out: Vec<u8> = []
+    out.push(80u8)
+    out.push(54u8)
+    out.push(10u8)
+    push_u32_ascii(mut out, w)
+    out.push(32u8)
+    push_u32_ascii(mut out, h)
+    out.push(10u8)
+    out.push(50u8)
+    out.push(53u8)
+    out.push(53u8)
+    out.push(10u8)
+    for i in 0u64..rgb.len() {
+        out.push(rgb[i])
+    }
+    .Ok(out)
+}
+
+priv fn draw_hairline_h(mut rgb: Vec<u8>, w: u32, h: u32, x0: f64, x1: f64, y: f64, color: Rgb8, alpha: f64, thickness: f64) {
+    fill_rounded_rect_aa(mut rgb, w, h, x0, y - thickness * 0.5f64, x1 - x0, thickness, 0.0f64, color, alpha)
+}
+
+priv fn draw_hairline_v(mut rgb: Vec<u8>, w: u32, h: u32, x: f64, y0: f64, y1: f64, color: Rgb8, alpha: f64, thickness: f64) {
+    fill_rounded_rect_aa(mut rgb, w, h, x - thickness * 0.5f64, y0, thickness, y1 - y0, 0.0f64, color, alpha)
+}
+
+priv fn draw_aa_ring(mut rgb: Vec<u8>, w: u32, h: u32, cx: f64, cy: f64, radius: f64, half_w: f64, color: Rgb8, alpha: f64) {
+    let pad = radius + half_w + 1.5f64
+    let ix0 = clamp_i32_f64(std.f64.floor(cx - pad), 0i32, w.to_i32())
+    let ix1 = clamp_i32_f64(std.f64.ceil(cx + pad), 0i32, w.to_i32())
+    let iy0 = clamp_i32_f64(std.f64.floor(cy - pad), 0i32, h.to_i32())
+    let iy1 = clamp_i32_f64(std.f64.ceil(cy + pad), 0i32, h.to_i32())
+    for yi in iy0..iy1 {
+        let dy = yi.to_f64() + 0.5f64 - cy
+        for xi in ix0..ix1 {
+            let dx = xi.to_f64() + 0.5f64 - cx
+            let d = std.f64.abs(std.f64.sqrt(dx * dx + dy * dy) - radius)
+            let cov = clamp01(0.5f64 + (half_w - d) / 1.12f64)
+            if cov > 0.0f64 {
+                blend_pixel_rgb(mut rgb, w, h, xi, yi, color, alpha * cov)
+            }
+        }
+    }
+}
+
+priv fn draw_glow_cursor(mut rgb: Vec<u8>, w: u32, h: u32, cx: f64, cy: f64, px_scale: f64, accent: Rgb8) {
+    let halo_r = 16.0f64 * px_scale
+    let pad = halo_r + 1.0f64
+    let ix0 = clamp_i32_f64(std.f64.floor(cx - pad), 0i32, w.to_i32())
+    let ix1 = clamp_i32_f64(std.f64.ceil(cx + pad), 0i32, w.to_i32())
+    let iy0 = clamp_i32_f64(std.f64.floor(cy - pad), 0i32, h.to_i32())
+    let iy1 = clamp_i32_f64(std.f64.ceil(cy + pad), 0i32, h.to_i32())
+    let inv_r = 1.0f64 / halo_r
+    for yi in iy0..iy1 {
+        let dy = yi.to_f64() + 0.5f64 - cy
+        for xi in ix0..ix1 {
+            let dx = xi.to_f64() + 0.5f64 - cx
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d < halo_r {
+                let u = 1.0f64 - d * inv_r
+                blend_pixel_rgb(mut rgb, w, h, xi, yi, accent, 0.42f64 * u * u * u)
+            }
+        }
+    }
+    draw_aa_disc(mut rgb, w, h, cx, cy, 6.2f64 * px_scale, accent, 0.96f64)
+    draw_aa_disc(mut rgb, w, h, cx, cy, 3.0f64 * px_scale, Rgb8.white(), 1.0f64)
+}
+
+priv fn sample_catmull_rom(values: Vec<f32>, u_raw: f64) -> f64 {
+    let n = values.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    if n == 1u64 {
+        return values[0u64].to_f64()
+    }
+    let u = clamp01(u_raw)
+    let scaled = u * (n - 1u64).to_f64()
+    let seg_f = std.f64.floor(scaled)
+    let seg = seg_f.to_u64()
+    if seg >= n - 1u64 {
+        return values[n - 1u64].to_f64()
+    }
+    let t = scaled - seg_f
+    let i0 = if seg > 0u64 { seg - 1u64 } else { 0u64 }
+    let i1 = seg
+    let i2 = seg + 1u64
+    let i3 = if seg + 2u64 < n { seg + 2u64 } else { n - 1u64 }
+    let p0 = values[i0].to_f64()
+    let p1 = values[i1].to_f64()
+    let p2 = values[i2].to_f64()
+    let p3 = values[i3].to_f64()
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5f64 * (
+        (2.0f64 * p1)
+        + (-p0 + p2) * t
+        + (2.0f64 * p0 - 5.0f64 * p1 + 4.0f64 * p2 - p3) * t2
+        + (-p0 + 3.0f64 * p1 - 3.0f64 * p2 + p3) * t3
+    )
+}
+
+priv fn nice_axis_step(span: f64) -> f64 {
+    if !std.f64.is_finite(span) || span <= 0.0f64 {
+        return 1.0f64
+    }
+    let raw = span / 4.0f64
+    let mag = 1.0f64
+    while raw / mag >= 10.0f64 {
+        mag = mag * 10.0f64
+    }
+    while raw / mag < 1.0f64 && mag > 1.0e-6f64 {
+        mag = mag * 0.1f64
+    }
+    let norm = raw / mag
+    if norm <= 1.0f64 {
+        1.0f64 * mag
+    } else if norm <= 2.0f64 {
+        2.0f64 * mag
+    } else if norm <= 2.5f64 {
+        2.5f64 * mag
+    } else if norm <= 5.0f64 {
+        5.0f64 * mag
+    } else {
+        10.0f64 * mag
+    }
+}
+
+priv fn nice_bar_axis_ceil(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        return 10.0f64
+    }
+    let mag = 1.0f64
+    while v / mag > 10.0f64 {
+        mag = mag * 10.0f64
+    }
+    while v / mag <= 1.0f64 && mag > 1.0e-6f64 {
+        mag = mag * 0.1f64
+    }
+    let norm = v / mag
+    let mult = if norm <= 1.0f64 {
+        1.0f64
+    } else if norm <= 1.2f64 {
+        1.2f64
+    } else if norm <= 1.6f64 {
+        1.6f64
+    } else if norm <= 2.0f64 {
+        2.0f64
+    } else if norm <= 2.4f64 {
+        2.4f64
+    } else if norm <= 3.0f64 {
+        3.0f64
+    } else if norm <= 4.0f64 {
+        4.0f64
+    } else if norm <= 5.0f64 {
+        5.0f64
+    } else if norm <= 6.0f64 {
+        6.0f64
+    } else if norm <= 8.0f64 {
+        8.0f64
+    } else {
+        10.0f64
+    }
+    mult * mag
+}
+
+priv fn format_metric_fixed1(val: f64) -> str {
+    if !std.f64.is_finite(val) {
+        return "0.0"
+    }
+    let out = std.bytes.Bytes.new()
+    let neg = val < 0.0f64
+    let av = if neg { 0.0f64 - val } else { val }
+    let scaled = std.f64.round(av * 10.0f64).to_u64()
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(scaled / 10u64)
+    out.push_byte(46u8)
+    out.push_u64(scaled % 10u64)
+    bytes_to_str_fallback(out, "0.0")
+}
+
+priv fn format_metric_f64(val: f64) -> str {
+    if !std.f64.is_finite(val) {
+        return "0"
+    }
+    let out = std.bytes.Bytes.new()
+    let neg = val < 0.0f64
+    let av = if neg { 0.0f64 - val } else { val }
+    let scaled = std.f64.round(av * 10.0f64).to_u64()
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    out.push_u64(whole)
+    if frac != 0u64 {
+        out.push_byte(46u8)
+        out.push_u64(frac)
+    }
+    bytes_to_str_fallback(out, "0")
+}
+
+priv fn format_two_digit_index(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if n < 10u64 {
+        out.push_byte(48u8)
+    }
+    out.push_u64(n)
+    bytes_to_str_fallback(out, "01")
+}
+
+priv fn concat_str(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(a)
+    out.push_str(b)
+    bytes_to_str_fallback(out, "")
+}
+
+priv fn kpi_delta_color(delta: str, accent: Rgb8) -> Rgb8 {
+    if delta.len() == 0u64 {
+        return accent
+    }
+    let first = delta.byte(0u64)
+    if first == 43u8 {
+        return Rgb8.new(52u8, 211u8, 153u8)
+    }
+    if first == 45u8 {
+        return Rgb8.new(251u8, 113u8, 133u8)
+    }
+    if delta == "NOMINAL" || delta == "OK" || delta == "PASS" || delta == "UP" {
+        return Rgb8.new(52u8, 211u8, 153u8)
+    }
+    if delta == "WARN" || delta == "ERR" || delta == "DOWN" {
+        return Rgb8.new(251u8, 113u8, 133u8)
+    }
+    accent
+}
+
+priv fn draw_safe_corners(mut rgb: Vec<u8>, w: u32, h: u32, mx: u32, my: u32, color: Rgb8, alpha: f64) {
+    let px = h.to_f64() / 720.0f64
+    let tf = 16.0f64 * px
+    let thick = if px < 1.0f64 { 1.0f64 } else { 1.25f64 * px }
+    let left = mx.to_f64()
+    let top = my.to_f64()
+    let right = (w - mx).to_f64()
+    let bottom = (h - my).to_f64()
+    fill_rounded_rect_aa(mut rgb, w, h, left, top, tf, thick, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, left, top, thick, tf, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, right - tf, top, tf, thick, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, right - thick, top, thick, tf, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, left, bottom - thick, tf, thick, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, left, bottom - tf, thick, tf, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, right - tf, bottom - thick, tf, thick, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, right - thick, bottom - tf, thick, tf, 0.0f64, color, alpha)
+}
