@@ -970,25 +970,35 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     path([[324,108],[372,96],[384,140],[334,148],[326,102]], "#ff4d4d", 1.2);
     label("ICP · LOOP CLOSED", 224, 154, muted, 9);
   } else if (id === "spatial_master") {
-    pane(6, 8, 198, 76, "HRTF / FOA");
-    const itd = [];
-    for (let i=0; i<=18; i++) itd.push([16+i*9, 54-Math.round(14*Math.sin((i/18)*Math.PI*2-Math.PI/2+t*0.3))]);
-    path(itd, accent, 1.8);
-    pane(6, 92, 198, 74, "PITCH / GRANULAR");
-    for (let i=0; i<4; i++) rect(16+i*46, 114, 38, 18-i*2, bg, i===0?accent:(i===1?accent2:(i===2?ok:muted)));
-    const gr = [];
-    for (let i=0; i<=16; i++) gr.push([16+i*10, 148-Math.round(8*Math.sin(t+i*0.9))]);
-    path(gr, ok, 1.6);
-    pane(212, 8, 182, 158, "4X TRUE-PEAK LIMITER");
-    path([[222,52],[384,52]], "#ff4d4d", 1.2);
-    const lim = [];
-    for (let i=0; i<=20; i++) {
-      const raw = 96 - Math.round(52*Math.abs(Math.sin(i*0.65+t*0.4)));
-      lim.push([222+i*8, Math.max(52, raw)]);
+    pane(6, 8, 198, 158, "7.1.4 SOUNDFIELD DOME");
+    const cx = 104, cy = 94, rad = 52;
+    ctx.strokeStyle = "#303539";
+    for (const f of [0.4, 0.72, 1.0]) { ctx.beginPath(); ctx.arc(cx, cy, rad * f, 0, Math.PI * 2); ctx.stroke(); }
+    const lobe = [];
+    for (let i = 0; i <= 24; i++) {
+      const a = (i / 24) * Math.PI * 2 - Math.PI / 2;
+      const r = rad * (0.45 + 0.42 * Math.cos(a - 0.6 - t * 0.4));
+      lobe.push([cx + Math.cos(a) * Math.max(10, r), cy + Math.sin(a) * Math.max(10, r)]);
     }
-    path(lim, ok, 1.8);
-    for (const [gx,gy,ink] of [[248,122,accent],[288,136,accent2],[334,120,ok],[362,138,accent]]) rect(gx-3, gy-3, 6, 6, ink);
-    label("CEIL -1.0 dBTP", 224, 154, muted, 9);
+    path(lobe, accent, 1.6);
+    const sa = 0.6 + t * 0.4 - Math.PI / 2;
+    const sx = cx + Math.cos(sa) * 34, sy = cy + Math.sin(sa) * 34;
+    path([[cx - 6, cy], [sx, sy]], accent2, 1.2);
+    path([[cx + 6, cy], [sx, sy]], accent, 1.2);
+    rect(cx - 5, cy - 5, 10, 10, bg, text);
+    rect(sx - 3, sy - 3, 6, 6, accent);
+    label("WOODWORTH ITD · FOA", 16, 154, muted, 9);
+    pane(212, 8, 182, 76, "SOFT-KNEE + TP");
+    path([[222, 34], [384, 34]], "#ff4d4d", 1.1);
+    path([[222, 72], [292, 46], [344, 36], [384, 34]], accent, 1.8);
+    label("CEIL -1.0 dBTP · M/S", 224, 74, muted, 9);
+    pane(212, 92, 182, 74, "DFT PITCH / GRANULAR");
+    for (let i = 0; i < 12; i++) {
+      const h0 = 8 + Math.round(24 * Math.abs(Math.sin(i * 0.6 + t * 0.5)));
+      rect(222 + i * 13, 142 - h0, 5, h0, i === 3 ? ok : accent2);
+      rect(228 + i * 13, 142 - Math.round(h0 * 0.75), 4, Math.round(h0 * 0.75), accent);
+    }
+    label("HANN DFT · 24-VOICE", 224, 154, muted, 9);
   } else if (id === "policy_mesh") {
     pane(6, 8, 198, 76, "POLICY / TOKEN");
     for (const [i,[w,ink]] of [[148,ok],[96,"#ff4d4d"],[124,accent2]].entries()) rect(16, 36+i*12, w, 7, ink);
