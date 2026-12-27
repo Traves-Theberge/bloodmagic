@@ -1,0 +1,188 @@
+namespace bm_interchange
+
+/// An imported timetable and every cache derived from it change together.
+/// The untouched input is kept for lossless export of extra feed metadata.
+pub struct Journey {
+    pub sample: Sample
+    pub net: bm_timetable.Schedule
+    pub cursor: bm_timetable.Cursor
+    pub camera: Camera
+    pub layers: Layers
+    pub scene: Option<bm_map_city.City>
+    pub framing: Framing
+    pub map: Map
+    pub chart: Option<bm_instruments.TracePlot>
+    priv original: Vec<u8>
+}
+
+pub fn Journey.read(data: [u8], blocks: [u8], entry: Entry) -> Journey fails {bm_timetable.Issue} {
+    let sample=entry.sample
+    let net=read_network(data,sample)?
+    let .Some(cursor)=entry.cursor(net) else {fail bm_timetable.Issue.Count}
+    let scene: Option<bm_map_city.City> = .None
+    if sample==.Midtown {
+        let city=try {bm_map_city.City.read(blocks)?} catch {_ => {fail bm_timetable.Issue.Fixture}}
+        scene=.Some(move city)
+    } else if !net.fixtures.is_empty() {
+        let city=try {bm_map_city.City.fixtures(net.fixtures)?} catch {_ => {fail bm_timetable.Issue.Fixture}}
+        scene=.Some(move city)
+    }
+    let camera=Camera.new(entry.view,net.lines[net.runs[cursor.run].line])
+    let framing=Framing.new(net,sample,scene)
+    let layers=Layers.new()
+    layers.mass=scene.is_some()
+    Journey {sample,net,cursor,camera,layers,scene,framing,map:Map.new(),chart:.None,original:data.to_vec()}
+}
+
+pub fn Journey.bytes(j: Journey) -> [u8] {j.original.view_of()}
+
+pub fn Journey.line(j: Journey) -> u64 {j.net.runs[j.cursor.run].line}
+
+pub fn Journey.view(mut j: Journey, mode: View, instant: bool = false) {
+    let i=j.line()
+    j.camera.set(mode,j.net.lines[i],instant)
+}
+
+pub fn Journey.url(j: Journey) -> Option<str> {link(j.sample,j.net,j.cursor,j.camera.view)}
+
+@derive(Copy, Eq, Show)
+pub enum Menu {None, Layers, Routes, Runs, Speed, Stops, Open, Export, Info}
+
+@derive(Copy)
+struct Drag {
+    id: u32
+    origin: bm_folio.Point
+    point: bm_folio.Point
+    on: bm_surface.Target
+    hit: Option<Pick>
+    pose: Pose
+    pan: bool
+    moved: bool
+}
+
+@derive(Copy)
+struct Pinch {
+    id: u32
+    point: bm_folio.Point
+    pivot: bm_folio.Point
+    distance: f64
+    pose: Pose
+}
+
+struct Interaction {
+    drag: Option<Drag>
+    pinch: Option<Pinch>
+    hover: Option<bm_folio.Point>
+    focus: Option<bm_surface.Target>
+    pan: bool
+    index: u64
+    menu: Menu
+    problem: str
+    opening: bool
+    destination: str
+    postpone: u32
+    settle: bool
+}
+
+fn Interaction.new() -> Interaction {
+    Interaction {drag:.None,pinch:.None,hover:.None,focus:.None,pan:false,index:0,menu:.None,problem:"",
+        opening:false,destination:"",postpone:0u32,settle:false}
+}
+
+pub struct Download {pub name: str, pub data: Vec<u8>}
+
+/// A single state machine drives the native window, Storybook and web
+/// studio. Only file I/O and delivery of input events belong to the host.
+pub struct Studio {
+    pub board: bm_surface.Board
+    pub journey: Journey
+    pub embedded: bool
+    pub download: Option<Download>
+    priv midtown: Vec<u8>
+    priv blocks: Vec<u8>
+    priv parcel: Vec<u8>
+    priv ui: Interaction
+    priv last: f64
+    priv quiet: bool
+    priv reduced: bool
+    priv dirty: bool
+    priv describe: bool
+}
+
+/// Ordered assets are display, body and mono fonts, Midtown JSON, BM01
+/// footprints and the editable parcel exchange schedule.
+pub fn Studio.load(files: [Vec<u8>], width: u64, height: u64, density: f64) -> Option<Studio> {
+    if files.len!=6 {return .None}
+    let .Some(c)=bm_folio.Canvas.new(width,height) else {return .None}
+    let fonts=try {bm_folio.Type.load(files[0],files[1],files[2])?} catch {_ => {return .None}}
+    let journey=try {Journey.read(files[3],files[4],Entry.parse(""))?} catch {_ => {return .None}}
+    .Some(Studio {board:bm_surface.Board.new(move c,move fonts,density),journey,embedded:false,download:.None,
+        midtown:files[3].view_of().to_vec(),blocks:files[4].view_of().to_vec(),parcel:files[5].view_of().to_vec(),
+        ui:Interaction.new(),last:0.0,quiet:false,reduced:false,dirty:true,describe:true})
+}
+
+pub fn Studio.resize(mut a: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !a.board.resize(w,h,density) {return false}
+    a.ui.hover=.None
+    a.ui.drag=.None
+    a.ui.pinch=.None
+    a.ui.focus=.None
+    a.dirty=true
+    true
+}
+
+pub fn Studio.route(mut a: Studio, query: str) -> bool {
+    let e=Entry.parse(query.split("#")[0])
+    let j=a.journey.sample
+    if j!=e.sample {
+        let data=if e.sample==.Parcel {a.parcel.view_of()} else {a.midtown.view_of()}
+        let next=try {Journey.read(data,a.blocks,e)?} catch {_ => {return false}}
+        a.journey=move next
+    } else {
+        let .Some(c)=e.cursor(a.journey.net) else {return false}
+        a.journey.cursor=c
+        a.journey.view(e.view,true)
+        a.journey.layers=Layers.new()
+        a.journey.layers.mass=a.journey.scene.is_some()
+    }
+    a.embedded=e.embedded
+    a.quiet=e.reduced
+    a.ui=Interaction.new()
+    a.dirty=true
+    a.describe=true
+    true
+}
+
+pub fn Studio.open_file(mut a: Studio) -> u32 {
+    if !a.ui.opening {return 0u32}
+    a.ui.opening=false
+    8388608u32
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len!=b.len {return false}
+    for i in 0u64..a.len {if a[i]!=b[i] {return false}}
+    true
+}
+
+pub fn Studio.upload(mut a: Studio, data: [u8], failure: u32 = 0u32) -> bool {
+    a.dirty=true
+    a.describe=true
+    a.ui.menu=.Open
+    if failure!=0u32 || data.len>8388608 {
+        a.ui.problem=if failure==1u32 || data.len>8388608 {"Choose a JSON file up to 8 MiB."} else {"Unable to read this file."}
+        return false
+    }
+    let e=Entry.parse("")
+    e.sample=if same(data,a.midtown) {Sample.Midtown} else if same(data,a.parcel) {Sample.Parcel} else {Sample.Local}
+    let next=try {Journey.read(data,a.blocks,e)?} catch {
+        error => {a.ui.problem=error.message();return false}
+    }
+    a.journey=move next
+    a.ui=Interaction.new()
+    true
+}
+
+pub fn Studio.menu(a: Studio) -> Menu {a.ui.menu}
+pub fn Studio.problem(a: Studio) -> str {a.ui.problem.clone()}
+pub fn Studio.take_link(mut a: Studio) -> str {std.mem.replace(mut a.ui.destination,"")}

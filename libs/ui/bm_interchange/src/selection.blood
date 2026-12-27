@@ -1,0 +1,101 @@
+namespace bm_interchange
+
+/// Source identity controls attribution, fixtures and whether a link can
+/// faithfully recreate the schedule on another machine.
+@derive(Copy, Eq, Show)
+pub enum Sample {Midtown, Parcel, Local}
+
+@derive(Copy, Eq, Show)
+pub enum View {City, Separate, Time, Diagram}
+
+pub fn View.tag(v: View) -> str {
+    match v {.City => "city", .Separate => "split", .Time => "section", .Diagram => "lines"}
+}
+
+pub fn View.title(v: View, sample: Sample) -> str {
+    match v {
+        .City => if sample==.Midtown {"City"} else {"Plan"}
+        .Separate => "Separate"
+        .Time => "Time"
+        .Diagram => "Diagram"
+    }
+}
+
+pub fn views() -> [View;4] {[View.City,View.Separate,View.Time,View.Diagram]}
+
+fn param(items: [bm_http_codec.QueryParam], key: str) -> str {
+    for pair in items {if pair.key==key {return pair.value.clone()}}
+    ""
+}
+
+/// A portable studio URL only names a sample, route, run, service second
+/// and projection. A private schedule never becomes part of a link.
+pub struct Entry {
+    pub sample: Sample
+    pub line: str
+    pub run: str
+    pub second: Option<f64>
+    pub view: View
+    pub reduced: bool
+    pub embedded: bool
+}
+
+pub fn Entry.parse(query: str) -> Entry {
+    let args: Vec<bm_http_codec.QueryParam> = match bm_http_codec.parse_query_string(query) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+    let second: Option<f64> = try {.Some(bm_timetable.seconds(param(args,"time"))?)} catch {_ => .None}
+    let sample=if param(args,"sample")=="parcel" {Sample.Parcel} else {Sample.Midtown}
+    let view=View.City
+    for item in views() {if param(args,"view")==item.tag() {view=item}}
+    Entry {sample,second,line:param(args,"line"),run:param(args,"run"),view,
+        reduced:param(args,"reduced")=="1",embedded:param(args,"embed")=="trace"}
+}
+
+pub fn read_network(data: [u8], sample: Sample) -> bm_timetable.Schedule fails {bm_timetable.Issue} {
+    let projection: Option<bm_timetable.Tangent> = if sample==.Midtown {
+        .Some(bm_timetable.Tangent {lon: -73.9858,lat:40.7556,rotation:29.0,east:84438.0,north:111054.0})
+    } else {.None}
+    bm_timetable.Schedule.read(data,projection)?
+}
+
+pub fn Entry.cursor(e: Entry, s: bm_timetable.Schedule) -> Option<bm_timetable.Cursor> {
+    let line: Option<u64> = .None
+    let run: Option<u64> = .None
+    for i in 0u64..s.lines.len() {if e.line==s.lines[i].id {line=.Some(i)}}
+    let time=match e.sample {.Midtown => 29340.0f64, .Parcel => 50521.0f64, .Local => s.start}
+    for i in 0u64..s.runs.len() {
+        let r=s.runs[i]
+        if e.run==r.id && (line.is_none() || line==.Some(r.line)) {
+            line=.Some(r.line)
+            run=.Some(i)
+            time=r.start
+            break
+        }
+    }
+    if e.second is .Some(t) {time=t}
+    let .Some(cursor)=bm_timetable.Cursor.new(s,line.unwrap_or(0u64),time,30.0) else {return .None}
+    if run is .Some(i) {cursor.run=i}
+    .Some(cursor)
+}
+
+pub fn link(sample: Sample, s: bm_timetable.Schedule, c: bm_timetable.Cursor, view: View) -> Option<str> {
+    if sample==.Local || c.run>=s.runs.len() {return .None}
+    let r=s.runs[c.run]
+    let line=bm_http_codec.percent_encode(s.lines[r.line].id)
+    let run=bm_http_codec.percent_encode(r.id)
+    let at=bm_http_codec.percent_encode(bm_timetable.clock(c.time))
+    let extra=if sample==.Parcel {"sample=parcel&"} else {""}
+    .Some("?${extra}line=${line}&run=${run}&time=${at}&view=${view.tag()}")
+}
+
+pub fn step(s: bm_timetable.Schedule, mut c: bm_timetable.Cursor, forward: bool) {
+    let run=s.runs[c.run]
+    for i in 0u64..run.count() {
+        let j=if forward {i} else {run.count()-1-i}
+        let t=run.calls[j*3+1]
+        if (forward && t>c.time) || (!forward && t<c.time) {let _=c.seek(s,t);return}
+    }
+    let _=c.seek(s,if forward {run.end} else {run.start})
+}

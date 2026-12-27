@@ -1,0 +1,152 @@
+namespace bm_interchange
+
+const TAU: f64 = 6.283185307179586
+const NORTH: f64 = -0.5061454830783556
+
+fn mix(a: f64, b: f64, t: f64) -> f64 {a+(b-a)*t}
+fn clamp(x: f64, lo: f64 = 0.0, hi: f64 = 1.0) -> f64 {bm_folio.clamp(x,lo,hi)}
+fn high(a: f64, b: f64) -> f64 {std.f64.max(a,b)}
+fn low(a: f64, b: f64) -> f64 {std.f64.min(a,b)}
+
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    pub yaw: f64, pub tilt: f64
+    pub x: f64, pub y: f64, pub zoom: f64
+    pub spread: f64, pub temporal: f64, pub flat: f64
+}
+
+pub fn Pose.home(view: View, line: bm_timetable.Line) -> Pose {
+    let p=Pose {yaw:0.48,tilt:0.497,x:0.0,y:0.0,zoom:1.0,spread:0.0,temporal:0.0,flat:0.0}
+    match view {
+        .City => {}
+        .Separate => {p.yaw=0.55;p.tilt=0.216;p.spread=1.0}
+        .Diagram => {p.flat=1.0}
+        .Time => {
+            let i=line.path.len()-3
+            p.yaw=0.28-std.f64.atan2(line.path[i+1]-line.path[1],line.path[i]-line.path[0])
+            p.tilt=0.187
+            p.temporal=1.0
+        }
+    }
+    p
+}
+
+fn Pose.blend(a: Pose, b: Pose, f: f64) -> Pose {
+    Pose {yaw:mix(a.yaw,b.yaw,f),tilt:mix(a.tilt,b.tilt,f),x:mix(a.x,b.x,f),y:mix(a.y,b.y,f),
+        zoom:mix(a.zoom,b.zoom,f),spread:mix(a.spread,b.spread,f),temporal:mix(a.temporal,b.temporal,f),
+        flat:mix(a.flat,b.flat,f)}
+}
+
+/// World-space orbit with a fixed framing centre. Changes in bearing do
+/// not refit the map or slide the pivot around the screen.
+@derive(Copy, Show)
+pub struct Camera {
+    pub pose: Pose
+    pub view: View
+    pub north: bool
+    priv start: Pose, priv goal: Pose, priv elapsed: f64
+}
+
+pub fn Camera.new(view: View, line: bm_timetable.Line) -> Camera {
+    let p=Pose.home(view,line)
+    Camera {pose:p,view,north:false,start:p,goal:p,elapsed:1.0}
+}
+
+pub fn Camera.set(mut camera: Camera, view: View, line: bm_timetable.Line, instant: bool = false) {
+    let goal=Pose.home(view,line)
+    let p=camera.pose
+    if view==.Diagram {
+        goal.yaw=p.yaw;goal.tilt=p.tilt;goal.zoom=p.zoom;goal.x=p.x;goal.y=p.y
+    }
+    goal.yaw+=TAU*std.f64.round((p.yaw-goal.yaw)/TAU)
+    camera.view=view
+    camera.north=false
+    camera.start=p
+    camera.goal=goal
+    camera.elapsed=if instant || p==goal {1.0} else {0.0}
+    if camera.elapsed==1.0 {camera.pose=goal}
+}
+
+pub fn Camera.orient(mut camera: Camera, midtown: bool) {
+    camera.view=.City
+    camera.north=true
+    camera.pose=Pose {yaw:if midtown {NORTH} else {0.0},tilt:TAU/4.0,
+        x:0.0,y:0.0,zoom:1.0,spread:0.0,temporal:0.0,flat:0.0}
+    camera.elapsed=1.0
+}
+
+pub fn Camera.moving(camera: Camera) -> bool {camera.elapsed<1.0}
+
+pub fn Camera.advance(mut camera: Camera, dt: f64, reduced: bool) -> bool {
+    if !camera.moving() {return false}
+    let t=if reduced {1.0} else {clamp(camera.elapsed+high(0.0,dt)/0.79)}
+    camera.elapsed=t
+    camera.pose=if t==1.0 {camera.goal} else {camera.start.blend(camera.goal,t*t*(3.0-2.0*t))}
+    true
+}
+
+pub fn Camera.zoom_by(mut camera: Camera, factor: f64) {
+    if camera.view==.Diagram || !(factor>0.0) {return}
+    let _=camera.advance(0.0,true)
+    camera.pose.zoom=clamp(camera.pose.zoom*factor,0.35,9.0)
+}
+
+pub fn Camera.drag(mut camera: Camera, origin: Pose, dx: f64, dy: f64, w: f64, h: f64, pan: bool) {
+    if camera.view==.Diagram || camera.moving() {return}
+    if pan {
+        camera.pose.x=clamp(origin.x+dx/high(1.0,w),-8.0,8.0)
+        camera.pose.y=clamp(origin.y+dy/high(1.0,h),-8.0,8.0)
+    } else {
+        camera.pose.yaw=origin.yaw-dx*0.005
+        camera.pose.tilt=clamp(origin.tilt+dy*0.004,0.08,TAU/4.0)
+    }
+}
+
+fn level(i: u64, n: u64, amount: f64) -> f64 {
+    -amount*(0.10+0.49*i.to_f64()/high(1.0,n.to_f64()-1.0))
+}
+
+@derive(Copy)
+struct Fit {x: f64, y: f64, z: f64, width: f64, height: f64}
+
+fn fit(s: bm_timetable.Schedule, pose: Pose, unit: f64, fixtures: Option<bm_map_city.Extent>,
+       section: Option<u64> = .None) -> Fit {
+    let p=bm_map_city.Projection.new(0.0,0.0,1.0,pose.yaw,pose.tilt)
+    let left=1.0e30f64
+    let bottom=left
+    let right= -left
+    let top=right
+    let amount=pose.spread*unit*0.264
+    for i in 0u64..s.lines.len() {
+        if section is .Some(one) {if i!=one {continue}}
+        let path=s.lines[i].path
+        let z=level(i,s.lines.len(),amount)
+        for j in 0u64..(path.len()/3) {
+            let x=path[j*3]
+            let y=path[j*3+1]
+            let east=x*p.u-y*p.v
+            let north=x*p.v+y*p.u
+            left=low(left,east);right=high(right,east)
+            let up=if section.is_some() {north} else {north*p.s}
+            bottom=low(bottom,up+z*p.c)
+            top=high(top,up+(amount*0.9+unit*0.046*pose.spread)*p.c)
+        }
+    }
+    if fixtures is .Some(box) {
+        for x in [box.left,box.right] {
+            for y in [box.bottom,box.top] {
+                let point=p.point(x,y,amount*0.9)
+                left=low(left,point.x);right=high(right,point.x)
+                bottom=low(bottom,-point.y)
+                top=high(top,-point.y+box.height*(1.0-0.21*pose.spread)*p.c)
+            }
+        }
+    }
+    let mid=(left+right)*0.5
+    let center=(top+bottom)*0.5
+    let b=s.bounds
+    let north=if section.is_some() {center} else {((b.min_x+b.max_x)*p.v+(b.min_y+b.max_y)*p.u)*0.5}
+    let margin=if section.is_some() {0.1} else {unit*0.02}
+    Fit {x:mid*p.u+north*p.v,y:north*p.u-mid*p.v,z:center-north*p.s,
+        width:high(right-left,margin),height:high(top-bottom,margin)}
+}

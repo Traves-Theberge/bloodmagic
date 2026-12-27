@@ -100,35 +100,32 @@ blood test bm_instruments bm_route_trace instruments_wasm --timeout 180
 blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
 ```
 
-### Existing browser custom element
+### Embed a single route
 
-The hosted catalog still provides this interface for existing integrations. The starter uses the Blood components above.
-
-This example runs from the root of the hosted docs. The component fetches its own Blood module. A WGS 84 schedule also loads the workspace distance module. It draws a draggable route strip and time chart in Canvas 2D without downloading the building renderer or city geometry.
+The [hosted panel](../web_interchange_studio/?embed=trace) uses the same Blood clock, hit testing and renderer as Interchange. For a static page, use the iframe below. **Open this run** carries the selected service second, line and trip into the full studio.
 
 ```html
-<bm-route-trace id="trace" aria-label="Parcel exchange"></bm-route-trace>
-<output id="position"></output>
-<script type="module">
-  import "./components/trace/route-trace.js";
-
-  const trace = document.querySelector("#trace");
-  const output = document.querySelector("#position");
-  const response = await fetch("./web_interchange_studio/data/parcel.json");
-  await trace.load(await response.json(), {line: "A", time: 50521, rate: 5});
-  function update(state) {
-    output.textContent = state.distance == null
-      ? "Outside this run"
-      : state.distance.toFixed(1) + " m along " + state.line;
-  }
-  update(trace.snapshot());
-  trace.addEventListener("tracechange", event => update(event.detail));
-</script>
+<iframe title="Midtown route timetable" width="100%" height="520"
+  src="https://voidfab.github.io/bloodmagic/web_interchange_studio/?embed=trace&amp;line=7&amp;time=08%3A09%3A00">
+</iframe>
 ```
 
-`load` takes seconds from the start of the service day and a playback multiplier. Pass a `run` ID to select an exact trip. To open another instance on the same trip, pass its `snapshot()` as the second argument to `load` with the same data. It resolves to false when a newer load or a close takes precedence. Use `select("B")`, `seek(50530)`, `play()` and `pause()` to drive the component. Read `snapshot()` after loading. Each `tracechange` includes the current time, route ID, run ID, distance from the first route vertex, current or next stop ID and whether the marker is stopped. Removal pauses playback. Call `close()` to discard the model.
+For an indoor example add `sample=parcel` and select line A, B, C or D. To load a private schedule from your own application, use the Blood [timetable](../api/bm_timetable.html) and [instrument](../api/bm_instruments.html) packages or serve your own copy of the starter.
 
-The [typed interface](../components/trace/route-trace.d.ts) and [input types](../components/trace/network.d.ts) live beside the component. Set `--trace-chart-height` to adjust the plot. For a custom layout use [routeMap and routeChart](../components/trace/trace.js) with one network. Sample the network once at the shared time before drawing both views.
+**Migrating an existing embed.** The hosted `bm-route-trace` JavaScript custom element has been retired. The iframe replaces the visual embed. For programmatic control use `Schedule.read`, `Cursor.select_line`, `Cursor.select_run`, `Cursor.seek`, `Cursor.toggle` and `Run.at`. The iframe does not provide JavaScript methods or dispatch `tracechange`. The [previous interface and sources](https://github.com/voidfab/bloodmagic/tree/9f4557f/docs/components/trace) remain in Git history. The standalone Blood kernel is still available for integrations using its binary interface.
+
+### Build the full studio
+
+The [Interchange package](../api/bm_interchange.html) owns the journey, camera, interactions and drawing. [City geometry](../api/bm_map_city.html) handles the projected solids and depth buffer. The native example uses the Blood window host. Its interactive file chooser, save dialog and external links use macOS services. You can also pass a schedule and output filename directly.
+
+```sh
+blood run interchange_studio.main
+blood run interchange_studio.main -- --query '?sample=parcel&view=split' --png parcel.png
+blood run interchange_studio.main -- --open schedule.json --width 1440 --height 890 --png schedule.png
+blood run interchange_studio.main -- --smoke
+```
+
+Use 1–4 to switch projections. A opens routes, T opens runs, S shows stops, V opens display options, O opens schedules and E opens exports. In the export dialog, use P for PNG, S for SVG, C for CSV, J for JSON or L for a link to a built-in run. Escape dismisses a panel.
 
 ## Use the Blood library
 
@@ -154,15 +151,16 @@ At 28 seconds the marker is stopped at 42 metres. Its valid time range is 24 thr
 
 ## Export and verify
 
-For the built-in examples, **Link to this run** reopens the selected run, view and scheduled second. The camera resets to fit the route. Local schedules stay in the browser. Send the exported network file to share one.
+For the built-in examples, **Link to this run** reopens the selected run, view and scheduled second. The camera resets to fit the route. Local schedules stay on the device. Send the exported network file to share one.
 
 **View PNG** renders the camera and timetable at 3600 × 2400. **Print sheet SVG** fits a fresh plan to the route and adds a ruler, stop sequence and chart. Long runs show up to 11 table entries around the selected call. **Run CSV** contains the full ordered stop list, dwell seconds and cumulative distance from this run’s first stop. **Network JSON** preserves the input schedule, including indoor fixtures. City geometry stays separate. Reopening the unchanged Midtown sample restores its building layer.
 
+From the repository root, run the same Blood interaction and file tests used by the native and WASM hosts. The last command serves the local documentation.
+
 ```sh
-blood test bm_route_trace --timeout 180
-./scripts/build_route_trace_wasm.sh
-node --test scripts/check_route_trace.mjs
-python3 -m http.server 8080 --directory docs
+blood test bm_map_city bm_timetable bm_route_trace bm_interchange interchange_wasm --timeout 180
+blood build interchange_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_interchange_studio/interchange.wasm
+python3 -m http.server 8080 --bind 127.0.0.1 --directory docs
 ```
 
-With the [browser test prerequisites](./industrial-components.md#check-the-hosted-docs) in place, run `node scripts/check_interchange_browser.cjs http://localhost:8080/` in another shell. Add `?software=1` to the studio URL to try the Canvas 2D fallback. Deep links accept `sample=parcel`, `line=R`, an optional `run` ID, `time=08:09:00` and `view=city`, `split`, `section` or `lines`.
+Open [Interchange on localhost](http://127.0.0.1:8080/web_interchange_studio/). Deep links accept `sample=parcel`, `line=R`, an optional `run` ID, `time=08:09:00` and `view=city`, `split`, `section` or `lines`. Add `reduced=1` for immediate changes. Both hosts use the Blood renderer and CPU projection. The older `software=1` option has no effect.

@@ -1,0 +1,150 @@
+namespace bm_map_city
+
+@derive(Copy, Eq, Show)
+pub enum GeometryError {Header, Size, Incomplete, Counts, Contour, Index, Fixture}
+
+/// X and Y are metres in the caller's local reference frame. Each vertex
+/// points at its successor. Exterior rings and courtyards close separately.
+@derive(Copy, Show)
+pub struct Corner {pub x: f64, pub y: f64, pub next: u64}
+
+@derive(Copy, Show)
+pub struct Solid {
+    pub first: u64, pub end: u64
+    pub start_index: u64, pub end_index: u64
+    pub x: f64, pub y: f64, pub height: f64
+    pub radius: f64
+}
+
+@derive(Copy, Show)
+pub struct Extent {
+    pub left: f64, pub right: f64, pub bottom: f64, pub top: f64, pub height: f64
+}
+
+/// A packed set of polygon extrusions in metres. The same roof triangles
+/// and wall contours serve a plan, oblique view and exported line drawing.
+pub struct City {
+    priv blocks: Vec<Solid>
+    priv corners: Vec<Corner>
+    priv indices: Vec<u64>
+    pub bounds: Extent
+    pub local: bool
+}
+
+pub fn City.solids(c: City) -> [Solid] {c.blocks.view_of()}
+pub fn City.vertices(c: City) -> [Corner] {c.corners.view_of()}
+pub fn City.roofs(c: City) -> [u64] {c.indices.view_of()}
+
+fn empty(local: bool) -> City {
+    City {blocks:[],corners:[],indices:[],local,bounds:Extent {left:1.0e20,right: -1.0e20,
+        bottom:1.0e20,top: -1.0e20,height:0.0}}
+}
+
+fn City.close(mut c: City, first: u64, idx: u64, height: f64) {
+    let end=c.corners.len()
+    let x=0.0f64
+    let y=0.0f64
+    for i in first..end {
+        let v=c.corners[i]
+        x+=v.x
+        y+=v.y
+        c.bounds.left=std.f64.min(c.bounds.left,v.x)
+        c.bounds.right=std.f64.max(c.bounds.right,v.x)
+        c.bounds.bottom=std.f64.min(c.bounds.bottom,v.y)
+        c.bounds.top=std.f64.max(c.bounds.top,v.y)
+    }
+    c.bounds.height=std.f64.max(c.bounds.height,height)
+    x/=(end-first).to_f64()
+    y/=(end-first).to_f64()
+    let r2=0.0f64
+    for i in first..end {
+        let dx=c.corners[i].x-x
+        let dy=c.corners[i].y-y
+        r2=std.f64.max(r2,dx*dx+dy*dy)
+    }
+    let finish=c.indices.len()
+    c.blocks.push(Solid {first,end,start_index:idx,end_index:finish,x,y,height,radius:std.f64.sqrt(r2)})
+}
+
+@inline
+fn word(bytes: [u8], i: u64) -> u64 {
+    bytes[i].to_u64()+bytes[i+1].to_u64()*256
+}
+
+@inline
+fn signed(a: u64) -> f64 {
+    if a<32768 {a.to_f64()*0.1} else {(a.to_f64()-65536.0)*0.1}
+}
+
+/// Decode BM01. Validate each record before reading its rings, coordinates
+/// and triangle indices. Coordinates on disk are signed decimetres.
+pub fn City.read(bytes: [u8]) -> City fails {GeometryError} {
+    if bytes.len<8 || bytes.len>8388608 {fail GeometryError.Size}
+    if bytes[0]!='B' || bytes[1]!='M' || bytes[2]!='0' || bytes[3]!='1' {fail GeometryError.Header}
+    let count=word(bytes,4)+word(bytes,6)*65536
+    if count==0 || count>80000 {fail GeometryError.Counts}
+    let c=empty(false)
+    let pos=8u64
+    for i in 0u64..count {
+        if pos+8>bytes.len {fail GeometryError.Incomplete}
+        let n=word(bytes,pos)
+        let m=word(bytes,pos+2)
+        let height=word(bytes,pos+4).to_f64()/10.0
+        let rings=word(bytes,pos+6)
+        pos+=8
+        if n<3 || n>8192 || m<1 || m>n*3 || height<=0.0 || rings<1 || rings>n/3 ||
+            c.corners.len()+n>450000 {fail GeometryError.Counts}
+        if pos+2*rings+4*n+6*m>bytes.len {fail GeometryError.Incomplete}
+        let first=c.corners.len()
+        let start_index=c.indices.len()
+        let xy=pos+2*rings
+        for j in 0u64..rings {
+            let length=word(bytes,pos+2*j)
+            let start=c.corners.len()
+            if length<3 || start+length>first+n {fail GeometryError.Contour}
+            for k in 0u64..length {
+                let x=signed(word(bytes,xy))
+                let y=signed(word(bytes,xy+2))
+                xy+=4
+                let next=if k+1==length {start} else {start+k+1}
+                c.corners.push(Corner {x,y,next})
+            }
+        }
+        if c.corners.len()!=first+n {fail GeometryError.Contour}
+        pos=xy
+        for j in 0u64..(m*3) {
+            let index=word(bytes,pos)
+            if index>=n {fail GeometryError.Index}
+            c.indices.push(first+index)
+            pos+=2
+        }
+        c.close(first,start_index,height)
+    }
+    if pos!=bytes.len {fail GeometryError.Size}
+    c
+}
+
+/// Expand [x,y,width,depth,height] boxes in local metres into indexed
+/// roofs and closed walls. GPS coordinates require a projection first.
+pub fn City.fixtures(rows: [f64]) -> City fails {GeometryError} {
+    if rows.len<5 || rows.len%5!=0 || rows.len>160000 {fail GeometryError.Counts}
+    let c=empty(true)
+    for j in 0u64..(rows.len/5) {
+        let x=rows[j*5]
+        let y=rows[j*5+1]
+        let w=rows[j*5+2]
+        let d=rows[j*5+3]
+        let h=rows[j*5+4]
+        if !(std.f64.abs(x)<=100000.0 && std.f64.abs(y)<=100000.0 && w>=0.02 && d>=0.02 &&
+            h>=0.02 && w<=10000.0 && d<=10000.0 && h<=10000.0) {fail GeometryError.Fixture}
+        let i=c.corners.len()
+        let k=c.indices.len()
+        c.corners.push(Corner {x,y,next:i+1})
+        c.corners.push(Corner {x:x+w,y,next:i+2})
+        c.corners.push(Corner {x:x+w,y:y+d,next:i+3})
+        c.corners.push(Corner {x,y:y+d,next:i})
+        for idx in [0u64,1u64,2u64,0u64,2u64,3u64] {c.indices.push(i+idx)}
+        c.close(i,k,h)
+    }
+    c
+}

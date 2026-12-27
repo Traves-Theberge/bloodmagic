@@ -1,0 +1,267 @@
+namespace bm_map_city
+
+@inline
+fn sat(t: f64) -> f64 {std.f64.max(0.0,std.f64.min(1.0,t))}
+
+@inline
+fn ease(t: f64) -> f64 {
+    let x=sat(t)
+    x*x*(3.0-2.0*x)
+}
+
+@inline
+fn start(x: f64, end: u64) -> u64 {
+    std.f64.min(end.to_f64(),std.f64.max(0.0,std.f64.ceil(x-0.5))).to_u64()
+}
+
+@inline
+fn light(mut px: [u8], offset: u64, value: f64, warmth: f64) {
+    px[offset]=std.f64.min(255.0,6.0+value*167.0+warmth*141.0).to_u8()
+    px[offset+1]=std.f64.min(255.0,9.0+value*200.0+warmth*54.0).to_u8()
+    px[offset+2]=std.f64.min(255.0,11.0+value*220.0+warmth*13.0).to_u8()
+}
+
+@inline
+fn hash(a: u64, b: u64) -> f64 {
+    let n=(a*63299+b*17093)%65521
+    let m=(n*n+99*n+947)%65521
+    m.to_f64()/65521.0
+}
+
+@derive(Copy)
+struct Shade {
+    fade: f64, height: f64, strength: f64, roof: f64
+    seed: u64, local: bool
+}
+
+fn tint(b: Solid, local: bool, p: Projection, settings: Finish, id: u64) -> Shade {
+    let r=std.f64.sqrt(b.x*b.x+b.y*b.y)
+    let distance=if local {1.0} else {1.0-ease((r-1060.0)/1060.0)}
+    let depth=if local {1.0} else {bm_folio.clamp(0.93-(b.x*p.v+b.y*p.u)*p.c/3460.0,0.46,1.0)}
+    let strength=if local {ease((b.height-1.0)/6.0)} else {ease((b.height-8.0)/219.0)}
+    Shade {fade:distance*depth*settings.opacity,height:b.height*settings.height,strength,
+        roof:0.11+0.07*hash(id,9)+0.084*strength,seed:id,local}
+}
+
+// Scan a horizontal roof triangle with a half-open edge convention. Every
+// shared edge belongs to just one triangle, even at a subpixel camera pose.
+fn roof(mut z: Relief, mut pixels: [u8], stride: u64, a: bm_folio.Point, b: bm_folio.Point,
+        c: bm_folio.Point, ink: Shade, p: Projection, detail: bool) {
+    let low=a
+    let mid=b
+    let high=c
+    if low.y>mid.y {let q=low;low=mid;mid=q}
+    if mid.y>high.y {let q=high;high=mid;mid=q}
+    if low.y>mid.y {let q=low;low=mid;mid=q}
+    let y0=start(low.y,z.height)
+    let y1=start(high.y,z.height)
+    if y0>=y1 || high.y-low.y<=1.0e-9 {return}
+    let slope=(high.x-low.x)/(high.y-low.y)
+    let value=ink.height.to_f32()
+    for y in y0..y1 {
+        let v=y.to_f64()+0.5
+        let x=low.x+(v-low.y)*slope
+        let t=if v<mid.y {low.x+(v-low.y)*(mid.x-low.x)/(mid.y-low.y)}
+              else {mid.x+(v-mid.y)*(high.x-mid.x)/(high.y-mid.y)}
+        let x0=start(std.f64.min(x,t),z.width)
+        let x1=start(std.f64.max(x,t),z.width)
+        for col in x0..x1 {
+            let i=y*z.width+col
+            if z.field[i]>=value {continue}
+            z.field[i]=value
+            let j=((z.top+y)*stride+z.left+col)*4
+            let k=ink.roof
+            if detail {
+                k+=0.026*hash(col+ink.seed,y)
+                if ink.local && p.scale>3.0 {
+                    let e=(col.to_f64()-p.cx)/p.scale
+                    let n=((p.cy-v)/p.scale-ink.height*p.c)/std.f64.max(0.01,p.s)
+                    let u=e*p.u+n*p.v
+                    let w=n*p.u-e*p.v
+                    if std.f64.min(std.f64.abs(u-std.f64.round(u)),std.f64.abs(w-std.f64.round(w)))<0.053 {k+=0.068}
+                }
+            }
+            light(mut pixels,j,ink.fade*k,0.0)
+        }
+    }
+}
+
+// Vertical sides project to columns. Deliberately draw both windings so
+// courtyard walls remain visible regardless of the source ring order.
+fn wall(mut z: Relief, mut pixels: [u8], stride: u64, p: Projection, a: bm_folio.Point,
+        b: bm_folio.Point, from: Corner, to: Corner, ink: Shade, settings: Finish) {
+    let x0=start(std.f64.min(a.x,b.x),z.width)
+    let x1=start(std.f64.max(a.x,b.x),z.width)
+    let rise=ink.height*p.scale*p.c
+    if x1<=x0 || rise<=0.0001 || std.f64.abs(a.x-b.x)<1.0e-8 {return}
+    let dx=to.x-from.x
+    let dy=to.y-from.y
+    let length=std.f64.sqrt(dx*dx+dy*dy)
+    if length<=0.0001 {return}
+    let normal=sat(0.5+(0.6*dx-0.8*dy)*0.5/length)
+    let brightness=0.028+0.024*normal+0.01*hash(ink.seed,7)
+    let floor=if ink.local {1.0} else {3.85}
+    let pane=if ink.local {0.74} else {2.7}
+    let resolution=std.f64.min(std.f64.abs(a.x-b.x)*pane/length,p.scale*p.c*floor)
+    let detail=if settings.detail {ease((resolution-0.27)*0.95)} else {0.0}
+    let brightness_step=0.035+0.105*normal
+    let dy_metres=1.0/(p.scale*p.c)
+    for x in x0..x1 {
+        let u=(x.to_f64()+0.5-a.x)/(b.x-a.x)
+        let top=a.y+u*(b.y-a.y)
+        let y0=start(top,z.height)
+        let y1=start(top+rise,z.height)
+        let col=u*length/pane
+        let edge=if settings.wire>0.0 {1.0-sat(std.f64.min(u,1.0-u)*std.f64.abs(b.x-a.x))} else {0.0}
+        let h=ink.height-(y0.to_f64()+0.5-top)*dy_metres
+        for y in y0..y1 {
+            let value=std.f64.max(0.0,h)
+            h-=dy_metres
+            let i=y*z.width+x
+            if z.field[i]>=value.to_f32() {continue}
+            z.field[i]=value.to_f32()
+            let j=((z.top+y)*stride+z.left+x)*4
+            let t=value/ink.height
+            let k=brightness+t*brightness_step+edge*settings.wire*(0.081+t*0.141)
+            let warm=0.0f64
+            if detail>0.0 {
+                let row=value/floor
+                let u0=std.f64.abs(col-std.f64.floor(col)-0.5)
+                let v0=std.f64.abs(row-std.f64.floor(row)-0.5)
+                let glass=sat((0.41-u0)*7.0)*sat((0.38-v0)*8.0)
+                k+=detail*(glass*0.044+if v0>0.43 {0.037} else {0.0})
+                if glass>0.0 && !ink.local {
+                    let r=row.to_u64()
+                    let q=hash(ink.seed+r,col.to_u64())
+                    if q>0.74 && hash(ink.seed,r)>0.52 {
+                        k+=glass*0.42*detail
+                        if q>0.89 {warm=glass*detail}
+                    }
+                }
+            }
+            light(mut pixels,j,ink.fade*k,ink.fade*warm)
+        }
+    }
+}
+
+// At interactive rates, integrate the edge lighting into each projected
+// wall. This keeps the same footprints, elevations, depth and occlusions
+// without the separate pass over every individual window and wire.
+@inline
+fn flat_color(value: f64) -> u32 {
+    let r=(6.0+value*167.0).to_u32()
+    let g=(9.0+value*200.0).to_u32()
+    let b=(11.0+value*220.0).to_u32()
+    0xff000000u32 | r | (g<<8u32) | (b<<16u32)
+}
+
+fn sweep(mut z: Relief, mut pixels: [u8], stride: u64, p: Projection, a: bm_folio.Point,
+         b: bm_folio.Point, ink: Shade, wire: f64) {
+    let x0=start(std.f64.min(a.x,b.x),z.width)
+    let x1=start(std.f64.max(a.x,b.x),z.width)
+    let rise=ink.height*p.scale*p.c
+    if x1<=x0 || rise<=0.0001 {return}
+    let slope=(b.y-a.y)/(b.x-a.x)
+    let glow=wire*(0.14+ink.strength*0.23)
+    let shade=ink.fade*(0.09+0.046*ink.strength+0.032*sat(slope*0.8+0.5))
+    let facade=flat_color(shade)
+    let corner=flat_color(shade+ink.fade*glow*0.7)
+    let rim=flat_color(shade+ink.fade*glow*1.3)
+    let decrement=(1.0/(p.scale*p.c)).to_f32()
+    for x in x0..x1 {
+        let top=a.y+(x.to_f64()+0.5-a.x)*slope
+        let y0=start(top,z.height)
+        let y1=start(top+rise,z.height)
+        let edge=x==x0 || x+1==x1
+        let color=if edge {corner} else {facade}
+        let h=ink.height.to_f32()-(y0.to_f64()+0.5-top).to_f32()*decrement
+        let i=y0*z.width+x
+        let j=((z.top+y0)*stride+z.left+x)*4
+        for y in y0..y1 {
+            if z.field[i]<h {
+                z.field[i]=h
+                let _=std.bytes.store_u32_le_slice(mut pixels,j,if y==y0 {rim} else {color})
+            }
+            h-=decrement
+            i+=z.width
+            j+=stride*4
+        }
+    }
+}
+
+fn edges(mut canvas: bm_folio.Canvas, p: Projection, vertices: [Corner],
+         projected: [bm_folio.Point], b: Solid, ink: Shade, settings: Finish) {
+    let alpha=settings.wire*ink.fade
+    if alpha<0.005 {return}
+    let rise=ink.height*p.scale*p.c
+    let x0=canvas.scissor().x
+    let y0=canvas.scissor().y
+    for i in b.first..b.end {
+        let a=projected[i-b.first]
+        let v=projected[vertices[i].next-b.first]
+        let top=bm_folio.pt(a.x+x0,a.y+y0)
+        let next=bm_folio.pt(v.x+x0,v.y+y0)
+        let stroke=if ink.strength>0.5 {0.95} else {0.76}
+        canvas.line(top,next,0xc8e5eeu32,stroke,alpha*(0.14+0.25*ink.strength),true)
+        if rise>1.0 {
+            canvas.line(top,bm_folio.pt(top.x,top.y+rise),0x95b8cbu32,0.72,alpha*(0.08+0.11*ink.strength),true)
+        }
+    }
+}
+
+@derive(Copy)
+struct Visible {id: u64, ink: Shade}
+
+/// Draw in the current scissor. Preserve the surrounding canvas and keep
+/// the depth buffer for point inspection. No platform graphics API is used.
+pub fn City.draw(city: City, mut c: bm_folio.Canvas, mut depth: Relief, projection: Projection,
+                 finish: Finish) -> bool {
+    if !projection.valid() || !(finish.height>0.0 && finish.height<=100.0 &&
+        finish.wire>=0.0 && finish.wire<=1.0 && finish.opacity>=0.0 && finish.opacity<=1.0 &&
+        std.f64.abs(finish.lift)<=1.0e7) {return false}
+    depth.reset(c)
+    if depth.width==0 || depth.height==0 || finish.opacity==0.0 {return true}
+    let p=projection
+    p.cx-=depth.left.to_f64()
+    p.cy-=depth.top.to_f64()+p.scale*p.c*finish.lift
+    let points: Vec<bm_folio.Point> = Vec.filled(city.corners.len(),bm_folio.pt(0.0,0.0))
+    let visible: Vec<Visible> = []
+    let width=depth.width.to_f64()
+    let height=depth.height.to_f64()
+    let stride=c.width
+    for i in 0u64..city.blocks.len() {
+        let b=city.blocks[i]
+        let center=p.point(b.x,b.y)
+        let r=b.radius*p.scale+1.0
+        if center.x+r<0.0 || center.x-r>width || center.y+r<0.0 ||
+           center.y-r-b.height*finish.height*p.scale*p.c>height {continue}
+        let ink=tint(b,city.local,p,finish,i)
+        if ink.fade<0.006 {continue}
+        for j in b.first..b.end {
+            let v=city.corners[j]
+            points[j]=p.point(v.x,v.y,ink.height)
+        }
+        let k=b.start_index
+        while k<b.end_index {
+            roof(mut depth,mut c.pixels,stride,points[city.indices[k]],points[city.indices[k+1]],
+                 points[city.indices[k+2]],ink,p,finish.detail)
+            k+=3
+        }
+        if p.c>0.00001 {
+            for j in b.first..b.end {
+                let other=city.corners[j].next
+                if finish.detail {
+                    wall(mut depth,mut c.pixels,stride,p,points[j],points[other],city.corners[j],city.corners[other],ink,finish)
+                } else {
+                    sweep(mut depth,mut c.pixels,stride,p,points[j],points[other],ink,finish.wire)
+                }
+            }
+        }
+        if finish.detail && finish.wire>0.0 {visible.push(Visible {id:i,ink})}
+    }
+    for item in visible {
+        let b=city.blocks[item.id]
+        edges(mut c,p,city.corners,points[b.first..b.end],b,item.ink,finish)
+    }
+    true
+}

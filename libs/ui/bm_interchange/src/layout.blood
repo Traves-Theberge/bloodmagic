@@ -1,0 +1,207 @@
+namespace bm_interchange
+
+/// A path in pixel coordinates keeps a third ordinate for linear
+/// referencing. It holds metres on a route and seconds on a time curve.
+struct Track {
+    points: Vec<f64>
+    depth: f64
+    row: f64
+}
+
+fn offset(p: bm_folio.Point, dx: f64, dy: f64) -> bm_folio.Point {
+    bm_folio.pt(p.x+dx,p.y+dy)
+}
+
+fn at(points: [f64], i: u64, y: f64 = 0.0) -> bm_folio.Point {
+    bm_folio.pt(points[3*i],points[3*i+1]+y)
+}
+
+fn locate(points: [f64], distance: f64, y: f64 = 0.0) -> bm_folio.Point {
+    let i=0u64
+    let j=points.len/3-1
+    while i+1<j {
+        let mid=(i+j)/2
+        if points[mid*3+2]<=distance {i=mid} else {j=mid}
+    }
+    let d=points[i*3+2]
+    at(points,i,y).mix(at(points,j,y),clamp((distance-d)/(points[j*3+2]-d)))
+}
+
+fn project(f: Frame, line: bm_timetable.Line, i: u64, count: u64) -> Track {
+    let b=f.panel
+    let a=line.path
+    let z=level(i,count,f.spacing)
+    let p: Vec<f64> = Vec.with_capacity(a.len())
+    for v in 0u64..(a.len()/3) {
+        let point=f.projection.point(a[v*3],a[v*3+1],z)
+        p.push(point.x)
+        p.push(point.y)
+        p.push(a[v*3+2])
+    }
+    let top=if b.w<760.0 {low(103.0,b.h*0.31)} else {low(b.h*0.24,139.0)}
+    let bottom=if b.w<760.0 {49.0} else {27.0}
+    let row=high(1.0,(b.h-top-bottom)/(if f.solo {1.0} else {count.to_f64()}))
+    if f.pose.flat>0.0 {
+        let y=top+row*(if f.solo {0.5} else {i.to_f64()+0.5})
+        let start=b.pt(f.left+42.0,y)
+        let end=b.pt(b.w-(if b.w<620.0 {28.0} else {57.0}),y)
+        let axis=bm_route_trace.TraceAxis {x0:start.x,y0:start.y,x1:end.x,y1:end.y}
+        let out: Vec<f64> = Vec.filled(p.len(),0.0)
+        if axis.unfold(p,f.pose.flat,mut out) {p=out}
+    }
+    Track {points:p,depth:z,row}
+}
+
+struct Curve {run: u64, points: Vec<f64>}
+
+@derive(Copy, Eq)
+struct Key {
+    projection: bm_map_city.Projection
+    rect: bm_folio.Rect
+    pose: Pose
+    active: u64
+    solo: bool
+    selected: u64
+    unit: f64
+}
+
+struct Drawing {
+    key: Option<Key>
+    tracks: Vec<Track>
+    curves: Vec<Curve>
+    sparse: bool
+    rate: f64
+    shift: f64
+}
+
+fn Drawing.new() -> Drawing {
+    Drawing {key:.None,tracks:[],curves:[],sparse:false,rate:0.0,shift:0.0}
+}
+
+fn Drawing.update(mut a: Drawing, s: bm_timetable.Schedule, c: bm_timetable.Cursor, f: Frame) {
+    let selected=if f.span>0.0 {c.run} else {0u64}
+    let key=Key {projection:f.projection,rect:f.panel.bounds(),pose:f.pose,active:f.active,
+        solo:f.solo,selected,unit:f.panel.scale}
+    a.rate=f.span/(s.latest-s.earliest)
+    a.shift=(c.time-s.earliest)*a.rate
+    if a.key==.Some(key) {return}
+    a.key=.Some(key)
+    a.tracks.clear()
+    a.curves.clear()
+    for i in 0u64..s.lines.len() {
+        a.tracks.push(project(f,s.lines[i],i,s.lines.len()))
+    }
+    a.sparse=false
+    if f.span<=0.0 {return}
+    let line=s.lines[f.active]
+    let base=a.tracks[f.active].points
+    let max_paths=280000u64/(base.len()/3+line.stops.len())
+    let count=line.order.len()
+    let skip=(count+max_paths-1)/max_paths
+    a.sparse=skip>1
+    for i in 0u64..count {
+        let run=line.order[i]
+        if i%skip!=0 && run!=c.run {continue}
+        let calls=s.runs[run].calls
+        let points: Vec<f64> = Vec.filled(base.len()+calls.len(),0.0)
+        let used=bm_route_trace.time_section(base,calls,s.earliest,a.rate,mut points)
+        if used<6 {continue}
+        points.truncate(used)
+        a.curves.push(Curve {run,points})
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Part {Vehicle, Stop, Route, Journey}
+
+/// A map pick remains stable during a drag. The value is a clock second
+/// for journeys and a distance in metres for the other three kinds.
+@derive(Copy, Show)
+pub struct Pick {
+    pub kind: Part
+    pub line: u64
+    pub index: u64
+    pub value: f64
+}
+
+struct Spot {
+    hit: Pick
+    point: bm_folio.Point
+    label: Option<bm_folio.Rect>
+}
+
+/// Own the city image and screen geometry independently. Advancing the
+/// clock only redraws the paths, calls, labels and selectable markers.
+pub struct Map {
+    priv depth: bm_map_city.Relief
+    priv layer: Option<bm_folio.Layer>
+    priv focus: Option<bm_map_city.Projection>
+    priv finish: Option<bm_map_city.Finish>
+    priv viewport: Option<bm_folio.Rect>
+    priv drawing: Drawing
+    priv spots: Vec<Spot>
+    priv frame: Option<Frame>
+}
+
+pub fn Map.new() -> Map {
+    Map {depth:bm_map_city.Relief.new(),layer:.None,focus:.None,finish:.None,viewport:.None,
+        drawing:Drawing.new(),spots:[],frame:.None}
+}
+
+pub fn Map.point(a: Map, line: u64, distance: f64) -> Option<bm_folio.Point> {
+    let .Some(f)=a.frame else {return .None}
+    if line>=a.drawing.tracks.len() || !f.visible(line) {return .None}
+    let shift=if f.active==line {a.drawing.shift} else {0.0}
+    .Some(locate(a.drawing.tracks[line].points,distance,shift))
+}
+
+pub fn Map.probe(a: Map, target: Pick, p: bm_folio.Point) -> Option<f64> {
+    let .Some(f)=a.frame else {return .None}
+    if target.kind==.Journey {
+        for curve in a.drawing.curves {
+            if curve.run==target.index {
+                if bm_route_trace.hit_trace(curve.points,p.x,p.y) is .Some(hit) {return .Some(hit.value)}
+            }
+        }
+    } else if target.line<a.drawing.tracks.len() {
+        let shift=if target.line==f.active {a.drawing.shift} else {0.0}
+        let track=a.drawing.tracks[target.line]
+        if bm_route_trace.hit_trace(track.points,p.x,p.y-shift) is .Some(hit) {return .Some(hit.value)}
+    }
+    .None
+}
+
+pub fn Map.pick(a: Map, p: bm_folio.Point, tolerance: f64 = 11.0) -> Option<Pick> {
+    let .Some(f)=a.frame else {return .None}
+    if !f.panel.bounds().has(p) {return .None}
+    let best: Option<Pick> = .None
+    let bound=tolerance*f.panel.scale
+    for item in a.spots {
+        if item.label is .Some(box) {if box.has(p) {return .Some(item.hit)};continue}
+        let gap=p.distance(item.point)
+        if gap<=bound {best=.Some(item.hit);bound=gap}
+    }
+    if best.is_some() {return best}
+    bound*=0.72
+    for curve in a.drawing.curves {
+        if bm_route_trace.hit_trace(curve.points,p.x,p.y) is .Some(hit) {
+            if hit.pixels<bound {
+                best=.Some(Pick {kind:.Journey,line:f.active,index:curve.run,value:hit.value})
+                bound=hit.pixels
+            }
+        }
+    }
+    if best.is_some() {return best}
+    for i in 0u64..a.drawing.tracks.len() {
+        if !f.visible(i) {continue}
+        let path=a.drawing.tracks[i].points
+        let shift=if f.active==i {a.drawing.shift} else {0.0}
+        if bm_route_trace.hit_trace(path,p.x,p.y-shift) is .Some(hit) {
+            if hit.pixels<bound {
+                best=.Some(Pick {kind:.Route,line:i,index:i,value:hit.value})
+                bound=hit.pixels
+            }
+        }
+    }
+    best
+}

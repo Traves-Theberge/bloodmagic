@@ -964,15 +964,8 @@ let svg = bm_icon_pack.emit_icon_svg(.${glyph.name}, style)`;
     return "Code preview   /   Blood snippet";
   }
 
-  function routeSample(stage){
-    const controller=new AbortController();
-    stage.innerHTML='<div class="no-example" role="status">Opening schedule…</div>';
-    cleanup=()=>controller.abort();
-    import("./trace-sample.js").then(sample=>{
-      if(!controller.signal.aborted)return sample.mount(stage,controller.signal);
-    }).catch(()=>{
-      if(!controller.signal.aborted)stage.textContent="The schedule couldn’t load. Open Interchange or see the API reference.";
-    });
+  function routeSample(stage) {
+    stage.replaceChildren(document.getElementById("sample-route").content.cloneNode(true));
     return "Route trace   /   Blood WASM";
   }
 
