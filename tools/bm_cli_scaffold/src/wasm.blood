@@ -1,0 +1,655 @@
+namespace bm_cli_scaffold
+
+// The portable view and the two small hosts are emitted as editable Blood files.
+priv fn wasm_source(name: str) -> str {
+    let source = r##"namespace BM_APP
+
+pub const STATE_VERSION: u32 = 1u32
+// Use the same zero-based slots as bm_theme.ThemePreset.index().
+pub const THEME_COUNT: u32 = 6u32
+pub const DEFAULT_THEME: u32 = 5u32
+
+priv fn pack_state(theme_id: u32, frame: u32) -> u32 {
+    (STATE_VERSION << 24u32) | ((theme_id & 0xFFu32) << 16u32) | (frame & 0xFFFFu32)
+}
+
+fn initial() -> u32 {
+    pack_state(DEFAULT_THEME, 0u32)
+}
+
+fn advance(state: u32, dt_ms: u32) -> u32 {
+    let theme_id = (state >> 16u32) & 0xFFu32
+    let inc = if dt_ms < 16u32 { 1u32 } else { dt_ms / 16u32 }
+    let frame = ((state & 0xFFFFu32) + inc) & 0xFFFFu32
+    pack_state(theme_id, frame)
+}
+
+fn choose(state: u32, theme_id: u32) -> u32 {
+    let clamped = if theme_id >= THEME_COUNT { DEFAULT_THEME } else { theme_id }
+    pack_state(clamped, state & 0xFFFFu32)
+}
+
+@export("init")
+pub fn init() -> u32 { initial() }
+@export("step")
+pub fn step(state: u32, dt_ms: u32) -> u32 { advance(state,dt_ms) }
+@export("set_theme")
+pub fn set_theme(state: u32, theme: u32) -> u32 { choose(state,theme) }
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn scope_source(name: str) -> str {
+    let source = r##"namespace BM_APP
+
+// Palette slots follow bm_theme.ThemePreset.index().
+@derive(Copy)
+struct Palette { bed: u32, face: u32, rule: u32, text: u32, muted: u32, a: u32, b: u32 }
+fn palette(i: u32) -> Palette {
+    let p: [Palette;6] = [
+        Palette {bed:0x080d15,face:0x0d1520,rule:0x23354b,text:0xe7effb,muted:0x96a8bf,a:0x62b8ff,b:0xa48bff},
+        Palette {bed:0xf7f6f2,face:0xffffff,rule:0xdcdcd7,text:0x18191c,muted:0x565963,a:0x135bc9,b:0xb14528},
+        Palette {bed:0xf4f4f2,face:0xfcfcfb,rule:0xd9d9d4,text:0x111111,muted:0x585858,a:0xd32414,b:0x272829},
+        Palette {bed:0x000000,face:0x090909,rule:0x494949,text:0xffffff,muted:0xd6d6d6,a:0xffdb30,b:0x59eaff},
+        Palette {bed:0x070a12,face:0x101827,rule:0x243451,text:0xeaf1ff,muted:0x99b4d1,a:0x53e3c3,b:0x548ffc},
+        Palette {bed:0x080a0c,face:0x101315,rule:0x262b2e,text:0xedefec,muted:0x9fa9ae,a:0xff723d,b:0x8bc4d5}
+    ]
+    p[i.to_u64()]
+}
+
+pub struct Scope {
+    pub canvas: Surface
+    pub state: u32
+    pub playing: bool
+    pub cursor: f64
+    priv reduced: bool
+    priv dirty: bool
+    priv dragging: bool
+    priv last: f64
+}
+
+pub fn Scope.new(w: u64, h: u64, scale: f64) -> Option<Scope> {
+    let .Some(canvas) = Surface.new(w,h,scale) else { return .None }
+    .Some(Scope { canvas, state:initial(), playing:true, cursor:0.628, reduced:false,
+                  dirty:true, dragging:false, last:-1.0 })
+}
+
+pub fn Scope.resize(mut s: Scope, w: u64, h: u64, scale: f64) -> bool {
+    let .Some(next) = Surface.new(w,h,scale) else { return false }
+    s.canvas=move next
+    s.dragging=false
+    s.dirty=true
+    true
+}
+
+pub fn Scope.key(mut s: Scope, value: str) {
+    if value.len==1 && value.byte(0)>='1' && value.byte(0)<='6' {
+        s.state=choose(s.state,(value.byte(0).to_u32()-49+5)%6)
+    } else if value==" " || value=="Enter" {
+        s.playing=!s.playing
+        s.last= -1.0
+    } else if value=="ArrowLeft" { s.cursor=unit(s.cursor-0.01) }
+    else if value=="ArrowRight" { s.cursor=unit(s.cursor+0.01) }
+    else if value=="Home" { s.cursor=0.0 }
+    else if value=="End" { s.cursor=1.0 }
+    else { return }
+    s.dirty=true
+}
+
+@derive(Copy)
+struct Layout { w: f64,h: f64,pad: f64,cols: u64,top: f64,bottom: f64,wide: bool }
+
+fn layout(c: Surface) -> Layout {
+    let w = c.w.to_f64()/c.scale
+    let h = c.h.to_f64()/c.scale
+    let wide = w>=760.0
+    let cols = if wide {6u64} else {3u64}
+    let pad = if wide {std.f64.min(52.0,w*0.035)} else {14.0}
+    let top = if h<460.0 {52.0} else if wide {116.0} else {96.0}
+    let bottom = h-(if wide {88.0} else {114.0})
+    Layout {w,h,pad,cols,top,bottom,wide}
+}
+
+// Phase order is move, down, up, cancel, leave. The same map drives both hosts.
+pub fn Scope.pointer(mut s: Scope, phase: u32, x: f64, y: f64) {
+    let r = layout(s.canvas)
+    if phase>=3 {s.dragging=false; return}
+    if phase==1 {
+        if x<r.pad || x>=r.w-r.pad { return }
+        if y>=r.bottom+16.0 && y<r.bottom+16.0+40.0*(6/r.cols).to_f64() {
+            let row = ((y-r.bottom-16.0)/40.0).to_u64()
+            let col = ((x-r.pad)/(r.w-2.0*r.pad)*r.cols.to_f64()).to_u64()
+            s.key(std.text.from_scalar((49+row*r.cols+col).to_u32()))
+            return
+        }
+        if x>=r.w-r.pad-96.0 && y<52.0 { s.key(" "); return }
+        s.dragging=y>=r.top && y<=r.bottom
+    }
+    if s.dragging { s.cursor=unit((x-r.pad)/(r.w-2.0*r.pad)); s.dirty=true }
+    if phase==2 {s.dragging=false}
+}
+
+pub fn Scope.frame(mut s: Scope, seconds: f64, reduced: bool) -> bool {
+    if reduced && !s.reduced {s.playing=false; s.dirty=true}
+    s.reduced=reduced
+    if s.last<0.0 || seconds<s.last {s.last=seconds}
+    if s.playing && seconds-s.last>=0.016 {
+        let dt = std.f64.min(seconds-s.last,0.096)
+        let frames = (dt/0.016).to_u32()
+        s.last=seconds-(dt-frames.to_f64()*0.016)
+        s.state=advance(s.state,frames*16)
+        s.dirty=true
+    }
+    if !s.dirty {return false}
+    s.dirty=false
+    let r=layout(s.canvas)
+    draw(mut s.canvas,r,s.state,s.cursor,s.playing)
+    true
+}
+
+fn sample(u: f64, time: f64, trail: f64) -> f64 {
+    let wave = u*19.0-time
+    let envelope = 0.64+0.36*std.f64.sin(u*11.0+time*0.43+trail)
+    0.32*envelope*(std.f64.sin(wave-2.6*trail)+0.27*std.f64.sin(3.0*wave+time+trail))
+}
+
+fn value(v: f64) -> str {
+    let n = (std.f64.abs(v)*1000.0+0.5).to_u64()
+    let sign = if v<0.0 {"-"} else {"+"}
+    "${sign}${n/1000}.${n/100%10}${n/10%10}${n%10}"
+}
+
+fn draw(mut c: Surface, r: Layout, state: u32, cursor: f64, playing: bool) {
+    let active = (state>>16u32)&255u32
+    let p = palette(active)
+    let time = (state&65535u32).to_f64()*0.013
+    let x = r.pad
+    let w = r.w-2.0*x
+    let y = r.top
+    let h = r.bottom-y
+    let thin = 1.0/c.scale
+    c.fill(0.0,0.0,r.w,r.h,p.bed)
+    if w<200.0 || h<60.0 {c.label("RESIZE",8.0,8.0,11.0,p.text);return}
+    c.fill(x,17.0,5.0,21.0,p.a)
+    c.fill(x+9.0,17.0,5.0,21.0,p.a)
+    let title = "BM_APP".replace("_"," ").upper()
+    let cap = std.f64.min(if r.wide {18.0} else {14.0},(w-132.0)/title.len.to_f64())
+    if cap>=9.0 { c.label(title,x+28.0,27.5-cap*0.5,cap,p.text) }
+    else { c.label("SCOPE",x+28.0,21.0,13.0,p.text) }
+    let right = x+w
+    c.fill(right-90.0,10.0,90.0,35.0,p.text)
+    c.label(if playing {"PAUSE"} else {"PLAY"},right-(if playing {71.0} else {66.0}),22.5,11.0,p.bed)
+    if r.top>55.0 {
+        c.fill(x,55.0,w,thin,p.rule)
+        if r.wide {
+            c.label("SIGNAL INSPECTOR",x,78.0,12.0,p.muted)
+            c.label("01   ${value(sample(cursor,time,0.0))}",right-376.0,76.0,15.0,p.a)
+            c.label("02   ${value(sample(cursor,time,1.0))}",right-162.0,76.0,15.0,p.b)
+        } else {
+            c.label("01  ${value(sample(cursor,time,0.0))}",x,71.0,12.0,p.a)
+            c.label("02  ${value(sample(cursor,time,1.0))}",right-118.0,71.0,12.0,p.b)
+        }
+    }
+    c.fill(x,y,w,h,p.face)
+    let rows = if h<210.0 {4u64} else {8u64}
+    let cols = if r.wide {16u64} else {8u64}
+    for i in 0u64..(cols+1) {
+        let xx=x+w*i.to_f64()/cols.to_f64()
+        c.fill(xx,y,thin,h,p.rule)
+        if i<cols {
+            for j in 0u64..5u64 {
+                let tick=if j==0 {7.0} else {3.0}
+                c.fill(xx+w*j.to_f64()/(cols*5).to_f64(),y+h*0.5-tick*0.5,thin,tick,p.muted)
+            }
+        }
+    }
+    for j in 0u64..(rows+1) {
+        c.fill(x,y+h*j.to_f64()/rows.to_f64(),w,thin,p.rule)
+    }
+    // Intermediate traces are samples of the same function as the two probes.
+    let bands = if r.wide {28u64} else {16u64}
+    let steps = std.f64.max(120.0,w*0.42).to_u64()
+    for band in 0u64..(bands+1) {
+        let t = band.to_f64()/bands.to_f64()
+        let ink = if t<0.5 {p.a} else {p.b}
+        let bright = band==0 || band==bands
+        let weight = if bright {2.1} else {1.05}
+        let strength = if bright {1.0} else {0.09+0.23*std.f64.abs(2.0*t-1.0)}
+        let last = y+h*(0.5-sample(0.0,time,t))
+        for j in 1u64..(steps+1) {
+            let u = j.to_f64()/steps.to_f64()
+            let next = y+h*(0.5-sample(u,time,t))
+            c.line(x+u*w-w/steps.to_f64(),last,x+u*w,next,ink,weight,strength)
+            last=next
+        }
+    }
+    let at = x+w*cursor
+    c.fill(at,y,thin,h,p.text)
+    c.fill(at-3.0,y,7.0,5.0,p.text)
+    for i in 0u64..2u64 {
+        let py=y+h*(0.5-sample(cursor,time,i.to_f64()))
+        c.fill(at-5.0,py-5.0,10.0,10.0,p.bed)
+        c.fill(at-3.0,py-3.0,6.0,6.0,if i==0 {p.a} else {p.b})
+    }
+    let names: [str;6] = ["INDUSTRIAL","OBSIDIAN","PAPER","SWISS","CONTRAST","DARK AERO"]
+    let stride = w/r.cols.to_f64()
+    for i in 0u64..6u64 {
+        let chosen = (i+5)%6==active.to_u64()
+        let l = x+stride*(i%r.cols).to_f64()
+        let top = r.bottom+16.0+40.0*(i/r.cols).to_f64()
+        let name = names[i]
+        let size = std.f64.min(11.0,(stride-13.0)/10.0)
+        c.fill(l,top,stride-2.0,37.0,if chosen {p.text} else {p.face})
+        c.label(name,l+(stride-size*name.len.to_f64())*0.5,top+(37.0-size)*0.5,size,if chosen {p.bed} else {p.muted})
+    }
+    if r.wide {
+        c.label("01 - 06   THEME       SPACE   PLAYBACK       ARROWS   PROBE",x,r.h-21.0,9.0,p.muted)
+        let n = state&65535u32
+        c.label("FRAME ${n}",right-106.0,r.h-21.0,9.0,p.muted)
+    }
+}
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn painter_source(name: str) -> str {
+    let source = r##"namespace BM_APP
+
+// A small, dependency-free RGBA painter. All coordinates below are logical pixels.
+pub struct Surface {
+    pub w: u64, pub h: u64, pub scale: f64, pub pixels: Vec<u8>
+}
+
+pub fn Surface.new(w: u64, h: u64, scale: f64) -> Option<Surface> {
+    if w==0 || h==0 || w>8192 || h>8192 || w*h>8000000 || !(scale>0.0 && scale<=8.0) {
+        return .None
+    }
+    .Some(Surface {w,h,scale,pixels: Vec.filled(4*w*h,255u8)})
+}
+
+fn unit(x: f64) -> f64 { std.f64.max(0.0,std.f64.min(1.0,x)) }
+
+fn Surface.fill(mut c: Surface, x: f64, y: f64, w: f64, h: f64, rgb: u32) {
+    let x0 = std.f64.min(c.w.to_f64(),std.f64.max(0.0,x*c.scale+0.5)).to_u64()
+    let x1 = std.f64.min(c.w.to_f64(),std.f64.max(0.0,(x+w)*c.scale+0.5)).to_u64()
+    let y0 = std.f64.min(c.h.to_f64(),std.f64.max(0.0,y*c.scale+0.5)).to_u64()
+    let y1 = std.f64.min(c.h.to_f64(),std.f64.max(0.0,(y+h)*c.scale+0.5)).to_u64()
+    if x1<=x0 || y1<=y0 { return }
+    let rgba = 0xff000000u32 | ((rgb & 255u32)<<16) | (rgb & 0xff00u32) | (rgb>>16)
+    for j in y0..y1 {
+        for i in x0..x1 { std.bytes.store_u32_le_slice(mut c.pixels,4*(j*c.w+i),rgba) }
+    }
+}
+
+// Sample across the shorter axis of a stroke, blending the two edge pixels.
+fn Surface.line(mut c: Surface, x: f64, y: f64, u: f64, v: f64, ink: u32, width: f64, opacity: f64 = 1.0) {
+    let tall = std.f64.abs(y-v)>std.f64.abs(x-u)
+    let dx = (if tall {v-y} else {u-x})*c.scale
+    if dx==0.0 { return }
+    let k = (if tall {u-x} else {v-y})*c.scale/dx
+    let x0 = (if tall {y} else {x})*c.scale
+    let y0 = (if tall {x} else {y})*c.scale
+    let radius = 0.5*width*c.scale*std.f64.sqrt(1.0+k*k)
+    let start = std.f64.max(0.0,std.f64.min(x0,x0+dx)).to_u64()
+    let end = std.f64.min((if tall {c.h} else {c.w}).to_f64(),std.f64.max(0.0,std.f64.max(x0,x0+dx)+0.99)).to_u64()
+    if end<=start { return }
+    for i in start..end {
+        let center = y0 + (i.to_f64()+0.5-x0)*k
+        let low = std.f64.max(0.0,center-radius).to_u64()
+        let high = std.f64.min((if tall {c.w} else {c.h}).to_f64(),std.f64.max(0.0,center+radius+1.0)).to_u64()
+        if low>=high { continue }
+        for j in low..high {
+            let left = std.f64.max(center-radius,j.to_f64())
+            let right = std.f64.min(center+radius,j.to_f64()+1.0)
+            let along = std.f64.min(i.to_f64()+1.0,std.f64.max(x0,x0+dx)) - std.f64.max(i.to_f64(),std.f64.min(x0,x0+dx))
+            let a = (255.0*opacity*unit(right-left)*unit(along+0.28)).to_u32()
+            let at = if tall { i*c.w+j } else { j*c.w+i }
+            for ch in 0u64..3u64 {
+                let m = 4*at+ch
+                let sample = (ink >> (16u32-8u32*ch.to_u32())) & 255u32
+                c.pixels[m] = ((sample*a+c.pixels[m].to_u32()*(255-a)+127)/255).to_u8()
+            }
+        }
+    }
+}
+
+// Each pair gives a vertex on a 6 by 9 grid. A space lifts the pen.
+fn glyph(b: u8) -> str {
+    match b {
+        'A' => "093069 1656", 'B' => "09005061635404 5465685909",
+        'C' => "6150100108195968", 'D' => "09004062674909", 'E' => "60000969 0454",
+        'F' => "600009 0454", 'G' => "61501001081959686535", 'H' => "0009 6069 0464",
+        'I' => "0060 3039 0969", 'J' => "606859190806", 'K' => "0009 6006 2469",
+        'L' => "000969", 'M' => "0900356069", 'N' => "09006960", 'O' => "011050616859190801",
+        'P' => "09005061645505", 'Q' => "011050616759190801 3669", 'R' => "09005061635404 3469",
+        'S' => "60100103145465685909", 'T' => "0060 3039", 'U' => "000819596860",
+        'V' => "003960", 'W' => "0019345960", 'X' => "0069 0960", 'Y' => "003460 3439",
+        'Z' => "00600969", '0' => "011050616859190801 0762", '1' => "023039 0969",
+        '2' => "01105061630969", '3' => "005061635424 5465685909", '4' => "5950 500666",
+        '5' => "6000045465685909", '6' => "60100108195968655404",
+        '7' => "006029", '8' => "011050616354140301 1405081959686554", '9' => "09596861501001041565",
+        '-' => "0464", '.' => "3839", '/' => "0960", '+' => "0464 3137", '_' => "0969",
+        _ => ""
+    }
+}
+
+fn Surface.label(mut c: Surface, value: str, x: f64, y: f64, size: f64, color: u32) {
+    let pitch = size/9.0
+    for i in 0u64..value.len {
+        let path = glyph(value.byte(i))
+        let j = 0u64
+        let left = x + size*i.to_f64()
+        let last_x = 0.0
+        let last_y = 0.0
+        let down = false
+        while j<path.len {
+            if path.byte(j)==' ' { j+=1; down=false; continue }
+            let u = left+(path.byte(j)-48).to_f64()*pitch
+            let v = y+(path.byte(j+1)-48).to_f64()*pitch
+            if down {
+                // Overlap stroke ends by half a pen width at corners.
+                let width = std.f64.max(1.2,size*0.13)
+                let k = 0.42*width/std.f64.max(1.0,std.f64.max(std.f64.abs(u-last_x),std.f64.abs(v-last_y)))
+                let dx = (u-last_x)*k
+                let dy = (v-last_y)*k
+                c.line(last_x-dx,last_y-dy,u+dx,v+dy,color,width)
+            }
+            last_x=u
+            last_y=v
+            j+=2
+            down=true
+        }
+    }
+}
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn surface_source(name: str) -> str {
+    let source = r##"namespace BM_APP
+
+// The browser moves bytes and input events. Scope owns all behavior.
+@export("start")
+pub fn start(files: u64, w: u32, h: u32, scale: f64) -> u64 {
+    if files!=0 { return 0 }
+    let .Some(scope) = Scope.new(w.to_u64(),h.to_u64(),scale) else {return 0}
+    std.hot.box_new(move scope)
+}
+
+@export("resize")
+pub fn resize(id: u64, w: u32, h: u32, scale: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Scope>(id) else {return false}
+    let ok = s.resize(w.to_u64(),h.to_u64(),scale)
+    std.hot.box_put(id,move s)
+    ok
+}
+
+@export("pointer")
+pub fn pointer(id: u64, phase: u32, x: f64, y: f64) {
+    let .Some(s) = std.hot.try_box_take<Scope>(id) else {return}
+    s.pointer(phase,x/s.canvas.scale,y/s.canvas.scale)
+    std.hot.box_put(id,move s)
+}
+
+@export("key")
+pub fn key(id: u64, bytes: [u8], committed: bool) {
+    let .Some(s) = std.hot.try_box_take<Scope>(id) else {return}
+    if !committed { s.key(std.text.from_utf8_lossy(bytes)) }
+    std.hot.box_put(id,move s)
+}
+
+@export("frame")
+pub fn frame(id: u64, time: f64, reduced: bool, mut pixels: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<Scope>(id) else {return false}
+    let ok = pixels.len==s.canvas.pixels.len() && s.frame(time,reduced)
+    if ok { let _ = std.slice.copy_bytes(mut pixels,s.canvas.pixels) }
+    std.hot.box_put(id,move s)
+    ok
+}
+
+@export("stop")
+pub fn stop(id: u64) -> bool {std.hot.try_box_drop<Scope>(id)}
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn wasm_tests(name: str) -> str {
+    let source = r##"namespace BM_APP
+
+test "wasm exports pack version, theme, and frame counter" {
+    let s0 = init()
+    assert (s0 >> 24u32) == STATE_VERSION
+    assert ((s0 >> 16u32) & 0xFFu32) == DEFAULT_THEME
+    let s1 = set_theme(s0, 2u32)
+    assert ((s1 >> 16u32) & 0xFFu32) == 2u32
+    let s2 = step(s1, 16u32)
+    assert (s2 & 0xFFFFu32) == 1u32
+    assert (step(s2, 48u32) & 0xFFFFu32) == 4u32
+    let s3 = set_theme(s2, 99u32)
+    assert ((s3 >> 16u32) & 0xFFu32) == DEFAULT_THEME
+}
+
+test "the generated view owns the clock, cursor, theme and both surfaces" {
+    let .Some(app)=Scope.new(800,420,1.0) else {assert false;return}
+    assert app.frame(0.0,true) && !app.playing
+    assert !app.frame(0.25,true)
+    app.key("3")
+    assert ((app.state>>16)&255)==1
+    app.pointer(1,400.0,200.0)
+    assert std.f64.abs(app.cursor-0.5)<0.001
+    app.pointer(2,500.0,200.0)
+    assert app.cursor>0.6
+    app.key(" ")
+    assert app.frame(0.3,true) && app.playing
+    assert app.frame(0.4,true)
+    assert (app.state&65535)>0
+    assert app.resize(390,844,1.0)
+    app.pointer(1,75.0,768.0)
+    assert ((app.state>>16)&255)==5
+    assert !app.resize(0,440,1.0)
+    let id=start(0,390,844,1.0)
+    assert id!=0
+    let bytes=Vec.filled(390u64*844*4,0u8)
+    assert !frame(id,10.0,true,mut bytes[..2])
+    assert frame(id,10.0,true,mut bytes)
+    let .Some(native) = Scope.new(390,844,1.0) else {assert false;return}
+    assert native.frame(10.0,true)
+    assert native.canvas.pixels==bytes
+    assert !frame(id,10.1,true,mut bytes)
+    assert stop(id) && !stop(id)
+}
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn native_package(name: str) -> str {
+    let source = r##"Package {
+    name: "BM_APP_native"
+    src: "src"
+    entry: "BM_APP_native.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "BM_APP", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn native_source(name: str) -> str {
+    let source = r##"namespace BM_APP_native
+
+// A native window and a deterministic RGBA writer using the same view and input.
+fn windowed(mut s: BM_APP.Scope, smoke: bool) -> u8 needs { ui.WindowHost } {
+    let mode: ui.SurfaceMode = if smoke { .Headless {scale:.Scale1x} } else { .Standard }
+    let window=ui.Window.open(1200.0,700.0,"BM_APP",.Dark,mode)
+    if !window.is_open() { return 2 }
+    let image=ui.ImageId.none()
+    let blank=ui.engine.HostEvent {kind:0,mods:0,a:0,b:0,t_ns:0}
+    let batch=Vec.filled(128u64,blank)
+    let start=ui.WindowHost.now_ns()
+    let ok=true
+    let open=true
+    let wait=0u64
+    while open {
+        let n=window.poll(wait,mut batch)
+        for i in 0u64..n {
+            let e=batch[i]
+            let x=e.a.to_f64()/16.0
+            let y=e.b.to_f64()/16.0
+            match e.kind {
+                ui.engine.EV_QUIT => {open=false}
+                ui.engine.EV_RESIZE => {
+                    if x>=1.0 && y>=1.0 {let _=s.resize(x.to_u64(),y.to_u64(),1.0)}
+                }
+                ui.engine.EV_DOWN => {s.pointer(1,x,y)}
+                ui.engine.EV_UP => {s.pointer(2,x,y)}
+                ui.engine.EV_MOVE => {s.pointer(0,x,y)}
+                ui.engine.EV_BLUR => {s.pointer(3,x,y)}
+                ui.engine.EV_TEXT => {
+                    if e.b>=33 && e.b<=126 {s.key(std.text.from_scalar(e.b.to_u32()))}
+                }
+                ui.engine.EV_COMMIT => {
+                    let text=ui.field_ime_text(window.host_handle(),e)
+                    if text!=" " {s.key(text)}
+                }
+                ui.engine.EV_KEY => {
+                    match e.a {
+                        ui.engine.HOST_KEY_LEFT => {s.key("ArrowLeft")}
+                        ui.engine.HOST_KEY_RIGHT => {s.key("ArrowRight")}
+                        ui.engine.HOST_KEY_SPACE => {s.key(" ")}
+                        ui.engine.HOST_KEY_ENTER => {s.key("Enter")}
+                        ui.engine.HOST_KEY_ESCAPE => {open=false}
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !open {break}
+        wait=if s.playing {12u64} else {80u64}
+        if !s.frame((ui.WindowHost.now_ns()-start).to_f64()*1.0e-9,smoke) {continue}
+        let c=s.canvas
+        image=window.replace_image(image,c.pixels,c.w,c.h)
+        if image.is_none() {ok=false;break}
+        let quad=ui.engine.image_inst(ui.Rect.new(0.0,0.0,c.w.to_f32(),c.h.to_f32()),ui.Rect.zero(),image,0u32,1.0)
+        let flags=if smoke {3u64 | ui.PRESENT_OFFSCREEN} else {3u64}
+        let _=ui.WindowHost.present_frame(window.host_handle(),[],[],[],[],[],[],[quad],[],flags,0u64)
+        if smoke {
+            let pixels=Vec.filled(c.pixels.len(),0u8)
+            let length=window.read_pixels(mut pixels)
+            ok=length==c.pixels.len() && pixels[3]==255u8
+            break
+        }
+    }
+    window.release_image(image)
+    window.close()
+    if ok {0u8} else {3u8}
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(s)=BM_APP.Scope.new(1200,700,1.0) else {return 1}
+    let args=std.os.args()
+    if args.len()==2 && args[0]=="--rgba" {
+        let _=s.frame(0.0,true)
+        try {std.sys.Fs.write_atomic(args[1],s.canvas.pixels)?;return 0}
+        catch {_=>{return 4}}
+    }
+    let smoke=args.len()==1 && args[0]=="--smoke"
+    if !args.is_empty() && !smoke {
+        std.sys.Stdio.eprintln("Expected --smoke or --rgba output.rgba")
+        return 1
+    }
+    provide {ui.WindowHost} {windowed(mut s,smoke)}
+}
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn wasm_index_html(name: str) -> str {
+    let source = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BM_APP · BloodMagic</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html,body,canvas { width:100%; height:100%; margin:0 }
+    body { background:#080a0c; color:#edefec; font:15px system-ui,sans-serif }
+    canvas { display:block; touch-action:none; outline:none }
+    canvas:focus-visible { outline:1px solid #ff723d; outline-offset:-1px }
+    nav { position:fixed; top:0; transform:translateY(-100%); background:#101315; padding:10px }
+    nav:focus-within { transform:none }
+    a,button { color:inherit; padding:10px; background:#171b1e; border:1px solid #677276 }
+    [role=status] { position:fixed; top:40%; left:6% }
+  </style>
+</head>
+<body>
+  <canvas data-blood="BM_APP.wasm" tabindex="0" role="application" aria-label="BM_APP signal inspector"
+    aria-description="Use keys 1 to 6 for themes, Space for playback, and the left and right arrow keys to inspect the traces."></canvas>
+  <nav aria-label="Signal inspector controls">
+    <button data-key=" ">Pause or play</button>
+    <button data-key="1">Industrial</button>
+    <button data-key="2">Obsidian</button>
+    <button data-key="3">Paper</button>
+    <button data-key="4">Swiss</button>
+    <button data-key="5">High contrast</button>
+    <button data-key="6">Dark Aero</button>
+    <a href="https://github.com/voidfab/bloodmagic">BloodMagic</a>
+  </nav>
+  <div role="status">Loading BM_APP…<noscript>Enable the browser loader to run Blood WASM.</noscript></div>
+  <script type="module" src="./blood_surface.js"></script>
+</body>
+</html>
+"##
+    source.replace("BM_APP",name)
+}
+
+priv fn wasm_readme(name: str) -> str {
+    let source = r##"# BM_APP
+
+A two-channel signal inspector built with [BloodMagic](https://github.com/voidfab/bloodmagic).
+The native window and the browser use the same Blood pixels. The generated example
+needs no copy of the BloodMagic source tree or font downloads.
+
+## Build with Blood 0.0.24
+
+Run from the directory containing `workspace.blood`.
+
+```sh
+blood pkg lock
+blood check
+blood test BM_APP
+blood build BM_APP_native.main --release --opt 3 -o ./inspector
+./inspector --smoke
+./inspector --rgba still.rgba
+./inspector
+```
+
+The native window uses Blood's desktop UI package. The smoke test presents an
+offscreen frame. The raw file is 1200 × 700 pixels, top-down, RGBA8.
+
+## Run the same view in a browser
+
+```sh
+blood build BM_APP --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o BM_APP/web/BM_APP.wasm
+python3 -m http.server 8000 --directory BM_APP/web --bind 127.0.0.1
+```
+
+Open [localhost](http://127.0.0.1:8000/). Include `BM_APP/web/BM_APP.wasm` before
+deploying. The Pages workflow publishes the contents of `BM_APP/web`.
+
+## Change the display
+
+- Edit `BM_APP/src/scope.blood` to change the signals, palette, clock or controls.
+- The small vector painter in `BM_APP/src/painter.blood` needs no assets.
+- Both hosts call the same `Scope`. The WASM entry points in `BM_APP/src/surface.blood`
+  expose it to the shared `blood_surface.js` loader. Keep application logic in Blood.
+- Select a palette with 1–6. Press Space to pause and resume. Drag on the plot or
+  use the arrow keys to inspect both channels. The browser starts paused if
+  reduced motion is enabled.
+"##
+    source.replace("BM_APP",name)
+}

@@ -1,6 +1,6 @@
 # bm_cli_scaffold
 
-Generate a Blood 0.0.19 project for the [BloodMagic](https://github.com/voidfab/bloodmagic) component libraries. Choose a fresh output directory for each project. The generator writes `workspace.blood` and `LICENSE` at the destination root as well as the named package.
+Generate a Blood 0.0.24 project for the [BloodMagic](https://github.com/voidfab/bloodmagic) component libraries. Choose a fresh output directory for each project. The generator writes `workspace.blood` and `LICENSE` at the destination root as well as the named package.
 
 ## Build the CLI
 
@@ -30,15 +30,30 @@ cp -R libs "$out/gpui/"
 
 See the [GPUI guide](../../docs/guides/gpui-embedding.md) to build the separate Metal library for the Rust host.
 
-## Browser
+## Native window and browser
 
-The freestanding `--wasm` starter needs no local library copy. It contains a zero-import module, a static browser UI, six palettes, a pause control and a GitHub Pages workflow. It starts paused when the browser requests reduced motion.
+The `--wasm` starter draws the same interactive signal inspector in native Blood and zero-import Blood WASM. It needs no local library copy. Both targets use one painter, six palettes, a movable probe and a playback clock. The browser respects reduced motion.
 
 ```sh
 "$out/bloodmagic" new surface_wasm --wasm --out "$out/browser"
 cd "$out/browser"
-blood build surface_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o surface_wasm/web/surface_wasm.wasm
+blood pkg lock
+blood test surface_wasm
+blood build surface_wasm_native.main --release --opt 3 -o ./inspector
+./inspector --smoke
+./inspector --rgba still.rgba
+blood build surface_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o surface_wasm/web/surface_wasm.wasm
 python3 -m http.server 8000 --directory surface_wasm/web
 ```
 
 Open `http://localhost:8000/`. See [Industrial components](../../docs/guides/industrial-components.md) for the native theme, edge and motion APIs.
+
+Run `./inspector` to open the native window. Use keys 1–6 to change palettes,
+Space for playback and the arrow keys to move the probe. Edit `surface_wasm/src/scope.blood`
+to change both views. The raw still is 1200 × 700 RGBA8. Include the compiled module
+in the generated site's Pages deployment.
+
+The CLI bundles the shared browser loader so it works outside a checkout.
+After changing `src/browser.blood`, rebuild the CLI and run
+`"$out/bloodmagic" --print-loader > docs/shared/blood_surface.js` from the
+BloodMagic root. The scaffold test checks byte-for-byte agreement.

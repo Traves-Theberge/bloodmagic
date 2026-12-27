@@ -11,8 +11,9 @@ async function read(url) {
 }
 
 async function run() {
+  const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const [binary, ...assets] = await Promise.all(
-    [canvas.dataset.blood, ...canvas.dataset.files.trim().split(/\s+/)].map(read)
+    [canvas.dataset.blood, ...paths].map(read)
   );
   const { instance } = await WebAssembly.instantiate(binary, {});
   const api = instance.exports;
@@ -29,7 +30,7 @@ async function run() {
   let id, buffer, length, image, density;
   function resize() {
     const { clientWidth: w, clientHeight: h } = canvas;
-    const scale = Math.min(devicePixelRatio, 2, Math.sqrt(3000000 / (w * h)));
+    const scale = Math.min(devicePixelRatio, 2, Math.sqrt(3000000 / Math.max(1, w * h)));
     const x = Math.max(1, Math.round(w * scale)), y = Math.max(1, Math.round(h * scale));
     const same = buffer && x === canvas.width && y === canvas.height;
     if (same && scale === density) return;
@@ -43,7 +44,7 @@ async function run() {
     buffer = alloc(length);
     image = null;
   }
-  const files = api.files();
+  const files = api.files?.() ?? 0n;
   for (const file of assets) {
     if (!send(file, (p, n) => api.append(files, p, n))) throw new Error("Asset upload failed");
   }
@@ -52,7 +53,7 @@ async function run() {
   if (!id) throw new Error("Invalid application data");
 
   function download() {
-    const n = api.size(id);
+    const n = api.size?.(id);
     if (!n) return;
     const p = alloc(n + 256);
     try {
@@ -69,7 +70,7 @@ async function run() {
   const input = document.querySelector("[data-blood-input]");
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
   function route() {
-    send(encoder.encode(location.search + location.hash), (p, n) => api.route(id, p, n));
+    if (api.route) send(encoder.encode(location.search + location.hash), (p, n) => api.route(id, p, n));
     focus();
   }
   route();
@@ -107,6 +108,9 @@ async function run() {
     input.value = "";
   });
 
+  for (const button of document.querySelectorAll("button[data-key]")) {
+    button.addEventListener("click", () => key(button.dataset.key));
+  }
   const links = document.querySelectorAll("[data-mode]");
   let active;
   function paint(time) {
