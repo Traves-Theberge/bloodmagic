@@ -1,0 +1,981 @@
+// SPDX-License-Identifier: MIT
+namespace bm_oath_proofs
+
+/// Maximum upper bound accepted by `PrimeSieveWitness.sieve`.
+pub const MAX_SIEVE_LIMIT: u64 = 100000u64
+
+/// Default number of deterministic pseudo-random cases used by refinement checkers.
+pub const DEFAULT_REFINEMENT_TRIALS: u64 = 128u64
+
+/// Fail-closed contract error produced when a proof-carrying constructor rejects invalid input.
+@derive(Copy, Eq, Show)
+pub enum OathError {
+    NotSorted { index: u64, prev: i64, next: i64 },
+    EmptyRange { lo: i64, hi: i64 },
+    IndexOutOfBounds { index: u64, len: u64 },
+    SieveLimitExceeded { limit: u64, max_limit: u64 },
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn OathError.label(err: OathError) -> str {
+    match err {
+        .NotSorted { .. } => "not_sorted",
+        .EmptyRange { .. } => "empty_range",
+        .IndexOutOfBounds { .. } => "index_out_of_bounds",
+        .SieveLimitExceeded { .. } => "sieve_limit_exceeded",
+    }
+}
+
+priv fn clone_vec_i64(xs: Vec<i64>) -> Vec<i64> {
+    let n = xs.len()
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(xs[i])
+    }
+    move out
+}
+
+priv fn clone_vec_u64(xs: Vec<u64>) -> Vec<u64> {
+    let n = xs.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(xs[i])
+    }
+    move out
+}
+
+priv fn clone_vec_bool(xs: Vec<bool>) -> Vec<bool> {
+    let n = xs.len()
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(xs[i])
+    }
+    move out
+}
+
+/// Structural element-wise equality for `Vec<i64>`.
+pub fn vec_i64_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `xs` is in non-decreasing order (`xs[i] <= xs[i + 1]`).
+pub fn is_non_decreasing(xs: Vec<i64>) -> bool {
+    let n = xs.len()
+    if n < 2u64 {
+        return true
+    }
+    for i in 0u64..(n - 1u64) {
+        if xs[i] > xs[i + 1u64] {
+            return false
+        }
+    }
+    true
+}
+
+/// Sealed non-empty inclusive integer range `[lo, hi]` proving `lo <= hi`.
+@derive(Copy, Eq, Show)
+pub struct NonEmptyRange {
+    lo: i64,
+    hi: i64,
+}
+
+/// Certifies `[lo, hi]` as non-empty (`lo <= hi`), failing closed if `lo > hi`.
+pub fn NonEmptyRange.new(lo: i64, hi: i64) -> Result<NonEmptyRange, OathError> {
+    if lo > hi {
+        return .Err(.EmptyRange { lo, hi })
+    }
+    .Ok(NonEmptyRange { lo, hi })
+}
+
+/// Constructs a `NonEmptyRange` under the statically/dynamically checked precondition `lo <= hi`.
+pub fn NonEmptyRange.from_ordered(lo: i64, hi: i64) -> NonEmptyRange
+    requires lo <= hi
+    ensures { r => r.lo <= r.hi }
+{
+    NonEmptyRange { lo, hi }
+}
+
+/// Constructs the single-point range `[value, value]`.
+pub fn NonEmptyRange.singleton(value: i64) -> NonEmptyRange
+    ensures { r => r.lo == value && r.hi == value }
+{
+    NonEmptyRange { lo: value, hi: value }
+}
+
+/// Returns the inclusive lower bound.
+pub fn NonEmptyRange.lo(r: NonEmptyRange) -> i64 {
+    r.lo
+}
+
+/// Returns the inclusive upper bound.
+pub fn NonEmptyRange.hi(r: NonEmptyRange) -> i64 {
+    r.hi
+}
+
+/// Returns `true` iff `value` lies within `[r.lo, r.hi]`.
+pub fn NonEmptyRange.contains(r: NonEmptyRange, value: i64) -> bool {
+    value >= r.lo && value <= r.hi
+}
+
+/// Clamps `value` into `[r.lo, r.hi]`.
+pub fn NonEmptyRange.clamp(r: NonEmptyRange, value: i64) -> i64
+    ensures { out => out >= r.lo && out <= r.hi }
+{
+    if value < r.lo {
+        r.lo
+    } else if value > r.hi {
+        r.hi
+    } else {
+        value
+    }
+}
+
+/// Returns the unsigned distance `hi - lo` without signed overflow.
+pub fn NonEmptyRange.span(r: NonEmptyRange) -> u64 {
+    r.hi.to_u64().wrapping_sub(r.lo.to_u64())
+}
+
+/// Returns the overflow-safe floor midpoint within `[r.lo, r.hi]`.
+pub fn NonEmptyRange.midpoint(r: NonEmptyRange) -> i64
+    ensures { out => out >= r.lo && out <= r.hi }
+{
+    let half = r.span() / 2u64
+    r.lo.wrapping_add(half.to_i64())
+}
+
+/// Returns `true` iff `r` and `other` share at least one integer.
+pub fn NonEmptyRange.overlaps(r: NonEmptyRange, other: NonEmptyRange) -> bool {
+    r.lo <= other.hi && other.lo <= r.hi
+}
+
+/// Returns the intersection of `r` and `other`, or `.None` when disjoint.
+pub fn NonEmptyRange.intersect(r: NonEmptyRange, other: NonEmptyRange) -> Option<NonEmptyRange> {
+    let lo = if r.lo > other.lo { r.lo } else { other.lo }
+    let hi = if r.hi < other.hi { r.hi } else { other.hi }
+    if lo <= hi {
+        .Some(NonEmptyRange { lo, hi })
+    } else {
+        .None
+    }
+}
+
+/// Sealed index witness proving `index < len`.
+@derive(Copy, Eq, Show)
+pub struct BoundedIndex {
+    index: u64,
+    len: u64,
+}
+
+/// Certifies `index < len`, failing closed when `index >= len` (including `len == 0`).
+pub fn BoundedIndex.new(index: u64, len: u64) -> Result<BoundedIndex, OathError> {
+    if index >= len {
+        return .Err(.IndexOutOfBounds { index, len })
+    }
+    .Ok(BoundedIndex { index, len })
+}
+
+/// Constructs a `BoundedIndex` under the contract `index < len`.
+pub fn BoundedIndex.from_checked(index: u64, len: u64) -> BoundedIndex
+    requires index < len
+    ensures { b => b.index < b.len }
+{
+    BoundedIndex { index, len }
+}
+
+/// Returns the first valid index (`0`) for a sequence of length `len`, failing closed on `0`.
+pub fn BoundedIndex.first(len: u64) -> Result<BoundedIndex, OathError> {
+    BoundedIndex.new(0u64, len)
+}
+
+/// Returns the last valid index (`len - 1`) for a sequence of length `len`, failing closed on `0`.
+pub fn BoundedIndex.last(len: u64) -> Result<BoundedIndex, OathError> {
+    if len == 0u64 {
+        return .Err(.IndexOutOfBounds { index: 0u64, len: 0u64 })
+    }
+    .Ok(BoundedIndex { index: len - 1u64, len })
+}
+
+/// Returns the proven in-bounds index.
+pub fn BoundedIndex.index(b: BoundedIndex) -> u64 {
+    b.index
+}
+
+/// Returns the sequence length bound witnessed by this index.
+pub fn BoundedIndex.len(b: BoundedIndex) -> u64 {
+    b.len
+}
+
+/// Advances to `index + 1` if it remains strictly less than `len`.
+pub fn BoundedIndex.next(b: BoundedIndex) -> Option<BoundedIndex> {
+    if b.index + 1u64 < b.len {
+        .Some(BoundedIndex { index: b.index + 1u64, len: b.len })
+    } else {
+        .None
+    }
+}
+
+/// Steps back to `index - 1` when `index > 0`.
+pub fn BoundedIndex.prev(b: BoundedIndex) -> Option<BoundedIndex> {
+    if b.index > 0u64 {
+        .Some(BoundedIndex { index: b.index - 1u64, len: b.len })
+    } else {
+        .None
+    }
+}
+
+/// Re-checks the witness invariant `index < len`.
+pub fn BoundedIndex.verify_invariant(b: BoundedIndex) -> bool {
+    b.index < b.len
+}
+
+/// Reference O(n^2) stable insertion sort returning a newly sorted `Vec<i64>`.
+pub fn insertion_sort_i64(xs: Vec<i64>) -> Vec<i64> {
+    let out = clone_vec_i64(xs)
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let key = out[i]
+        let j = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    move out
+}
+
+/// Optimized O(n log n) bottom-up merge sort returning a newly sorted `Vec<i64>`.
+pub fn merge_sort_i64(xs: Vec<i64>) -> Vec<i64> {
+    let n = xs.len()
+    let src = clone_vec_i64(xs)
+    if n < 2u64 {
+        return move src
+    }
+    let dst = clone_vec_i64(xs)
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if mid + width < n { mid + width } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if src[i] <= src[j] {
+                    dst[k] = src[i]
+                    i += 1u64
+                } else {
+                    dst[k] = src[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                dst[k] = src[i]
+                i += 1u64
+                k += 1u64
+            }
+            while j < right {
+                dst[k] = src[j]
+                j += 1u64
+                k += 1u64
+            }
+            left = right
+        }
+        for p in 0u64..n {
+            src[p] = dst[p]
+        }
+        width = width * 2u64
+    }
+    move src
+}
+
+/// Sealed proof-carrying wrapper over `Vec<i64>` certifying non-decreasing order (`xs[i] <= xs[i + 1]`).
+pub struct SortedProof {
+    items: Vec<i64>,
+}
+
+/// Certifies that `xs` is already sorted in non-decreasing order, failing closed at the first inversion.
+pub fn SortedProof.certify(xs: Vec<i64>) -> Result<SortedProof, OathError> {
+    let n = xs.len()
+    if n >= 2u64 {
+        for i in 0u64..(n - 1u64) {
+            if xs[i] > xs[i + 1u64] {
+                return .Err(.NotSorted { index: i, prev: xs[i], next: xs[i + 1u64] })
+            }
+        }
+    }
+    .Ok(SortedProof { items: clone_vec_i64(xs) })
+}
+
+/// Sorts `xs` via insertion sort and seals the certified non-decreasing result.
+pub fn SortedProof.from_sorted_insertion(xs: Vec<i64>) -> SortedProof
+    ensures { p => p.items.len() == xs.len() && is_non_decreasing(p.items) }
+{
+    SortedProof { items: insertion_sort_i64(xs) }
+}
+
+/// Returns the number of elements in the certified sequence.
+pub fn SortedProof.len(s: SortedProof) -> u64 {
+    s.items.len()
+}
+
+/// Returns `true` when the certified sequence has zero elements.
+pub fn SortedProof.is_empty(s: SortedProof) -> bool {
+    s.items.len() == 0u64
+}
+
+/// Reads the element at `index` under the contract `index < s.items.len()`.
+pub fn SortedProof.at(s: SortedProof, index: u64) -> i64
+    requires index < s.items.len()
+{
+    s.items[index]
+}
+
+/// Reads the element at a `BoundedIndex` matching `s.len()`.
+pub fn SortedProof.get_bounded(s: SortedProof, idx: BoundedIndex) -> i64
+    requires idx.len == s.items.len() && idx.index < s.items.len()
+{
+    s.items[idx.index]
+}
+
+/// Checked element read returning `.Err(.IndexOutOfBounds)` when `index >= s.len()`.
+pub fn SortedProof.get_checked(s: SortedProof, index: u64) -> Result<i64, OathError> {
+    let n = s.items.len()
+    if index >= n {
+        return .Err(.IndexOutOfBounds { index, len: n })
+    }
+    .Ok(s.items[index])
+}
+
+/// Returns a cloned `Vec<i64>` snapshot preserving the sealed invariant.
+pub fn SortedProof.as_vec(s: SortedProof) -> Vec<i64> {
+    clone_vec_i64(s.items)
+}
+
+/// Returns the minimum element (index `0`) when non-empty.
+pub fn SortedProof.min(s: SortedProof) -> Option<i64> {
+    if s.items.len() == 0u64 {
+        .None
+    } else {
+        .Some(s.items[0u64])
+    }
+}
+
+/// Returns the maximum element (last index) when non-empty.
+pub fn SortedProof.max(s: SortedProof) -> Option<i64> {
+    let n = s.items.len()
+    if n == 0u64 {
+        .None
+    } else {
+        .Some(s.items[n - 1u64])
+    }
+}
+
+/// Independent O(n) re-check of the non-decreasing ordering invariant.
+pub fn SortedProof.verify_invariant(s: SortedProof) -> bool {
+    is_non_decreasing(s.items)
+}
+
+/// Proof-carrying result of searching a `SortedProof` for a target `i64`.
+@derive(Copy, Eq, Show)
+pub enum SearchWitness {
+    Found { index: u64, value: i64 },
+    Absent { insertion_point: u64 },
+}
+
+/// Independent O(1) verifier for a `SearchWitness` against a certified `SortedProof`.
+pub fn verify_search_witness(sorted: SortedProof, target: i64, witness: SearchWitness) -> bool {
+    let n = sorted.items.len()
+    match witness {
+        .Found { index, value } => {
+            index < n && value == target && sorted.items[index] == target
+        },
+        .Absent { insertion_point } => {
+            if insertion_point > n {
+                return false
+            }
+            if insertion_point > 0u64 && !(sorted.items[insertion_point - 1u64] < target) {
+                return false
+            }
+            if insertion_point < n && !(sorted.items[insertion_point] > target) {
+                return false
+            }
+            true
+        },
+    }
+}
+
+/// Verified O(log n) lower-bound binary search returning a `SearchWitness` certified by `verify_search_witness`.
+pub fn verified_binary_search(sorted: SortedProof, target: i64) -> SearchWitness
+    ensures { w => verify_search_witness(sorted, target, w) }
+{
+    let n = sorted.items.len()
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sorted.items[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && sorted.items[lo] == target {
+        .Found { index: lo, value: sorted.items[lo] }
+    } else {
+        .Absent { insertion_point: lo }
+    }
+}
+
+/// Reference O(n) lower-bound linear search returning the canonical `SearchWitness`.
+pub fn reference_linear_search(sorted: SortedProof, target: i64) -> SearchWitness
+    ensures { w => verify_search_witness(sorted, target, w) }
+{
+    let n = sorted.items.len()
+    for i in 0u64..n {
+        let v = sorted.items[i]
+        if v == target {
+            return .Found { index: i, value: v }
+        }
+        if v > target {
+            return .Absent { insertion_point: i }
+        }
+    }
+    .Absent { insertion_point: n }
+}
+
+/// Explicit primality or composite-divisor certificate for a natural number `n`.
+@derive(Copy, Eq, Show)
+pub enum PrimalityCertificate {
+    UnitOrZero { n: u64 },
+    Prime { n: u64 },
+    Composite { n: u64, divisor: u64 },
+}
+
+priv fn smallest_divisor_trial(n: u64) -> u64 {
+    if n < 2u64 {
+        return 0u64
+    }
+    if n % 2u64 == 0u64 {
+        return 2u64
+    }
+    if n % 3u64 == 0u64 {
+        return 3u64
+    }
+    let d = 5u64
+    while d <= n / d {
+        if n % d == 0u64 {
+            return d
+        }
+        let d2 = d + 2u64
+        if d2 <= n / d2 && n % d2 == 0u64 {
+            return d2
+        }
+        d += 6u64
+    }
+    n
+}
+
+/// Independent deterministic primality certificate verifier via 6k +/- 1 trial division.
+pub fn verify_primality_certificate(n: u64, is_prime: bool) -> bool {
+    let actual = n >= 2u64 && smallest_divisor_trial(n) == n
+    actual == is_prime
+}
+
+/// Produces a `PrimalityCertificate` (including smallest nontrivial divisor for composites).
+pub fn certify_primality(n: u64) -> PrimalityCertificate {
+    if n < 2u64 {
+        return .UnitOrZero { n }
+    }
+    let d = smallest_divisor_trial(n)
+    if d == n {
+        .Prime { n }
+    } else {
+        .Composite { n, divisor: d }
+    }
+}
+
+/// Verifies a `PrimalityCertificate` (O(1) divisibility check for composites; trial division for primes).
+pub fn verify_divisor_certificate(cert: PrimalityCertificate) -> bool {
+    match cert {
+        .UnitOrZero { n } => n < 2u64,
+        .Composite { n, divisor } => {
+            n >= 4u64 && divisor >= 2u64 && divisor < n && n % divisor == 0u64
+        },
+        .Prime { n } => verify_primality_certificate(n, true),
+    }
+}
+
+/// Sealed table produced by the Sieve of Eratosthenes with prime flags, smallest-factor witnesses, and prime list.
+pub struct PrimeTable {
+    limit: u64,
+    is_prime_flags: Vec<bool>,
+    smallest_factor: Vec<u64>,
+    primes: Vec<u64>,
+}
+
+/// Returns the inclusive upper limit covered by this table.
+pub fn PrimeTable.limit(t: PrimeTable) -> u64 {
+    t.limit
+}
+
+/// Returns the exact prime count `pi(limit)`.
+pub fn PrimeTable.count(t: PrimeTable) -> u64 {
+    t.primes.len()
+}
+
+/// Returns `.Some(is_prime)` for `n <= limit`, or `.None` if out of range.
+pub fn PrimeTable.is_prime(t: PrimeTable, n: u64) -> Option<bool> {
+    if n > t.limit {
+        return .None
+    }
+    .Some(t.is_prime_flags[n])
+}
+
+/// Returns `.Some(divisor)` for composite `n <= limit` (`2 <= divisor < n`, `n % divisor == 0`).
+pub fn PrimeTable.witness_divisor(t: PrimeTable, n: u64) -> Option<u64> {
+    if n > t.limit || n < 4u64 || t.is_prime_flags[n] {
+        return .None
+    }
+    .Some(t.smallest_factor[n])
+}
+
+/// Returns the `PrimalityCertificate` for `n <= limit`, or `.None` if out of range.
+pub fn PrimeTable.certificate(t: PrimeTable, n: u64) -> Option<PrimalityCertificate> {
+    if n > t.limit {
+        return .None
+    }
+    if n < 2u64 {
+        return .Some(.UnitOrZero { n })
+    }
+    if t.is_prime_flags[n] {
+        .Some(.Prime { n })
+    } else {
+        .Some(.Composite { n, divisor: t.smallest_factor[n] })
+    }
+}
+
+/// Returns a cloned ascending list of all primes `<= limit`.
+pub fn PrimeTable.primes(t: PrimeTable) -> Vec<u64> {
+    clone_vec_u64(t.primes)
+}
+
+/// Sealed Sieve of Eratosthenes witness bounded by `MAX_SIEVE_LIMIT` (`100_000`).
+pub struct PrimeSieveWitness {
+    table: PrimeTable,
+}
+
+/// Runs the Sieve of Eratosthenes up to `limit` (`<= MAX_SIEVE_LIMIT`), failing closed if exceeded.
+pub fn PrimeSieveWitness.sieve(limit: u64) -> Result<PrimeSieveWitness, OathError> {
+    if limit > MAX_SIEVE_LIMIT {
+        return .Err(.SieveLimitExceeded { limit, max_limit: MAX_SIEVE_LIMIT })
+    }
+    let size = limit + 1u64
+    let flags: Vec<bool> = Vec.with_capacity(size)
+    let spf: Vec<u64> = Vec.with_capacity(size)
+    for i in 0u64..size {
+        flags.push(i >= 2u64)
+        spf.push(if i >= 2u64 { i } else { 0u64 })
+    }
+    let p = 2u64
+    while p <= limit / p {
+        if flags[p] {
+            let mult = p * p
+            while mult <= limit {
+                if flags[mult] {
+                    flags[mult] = false
+                    spf[mult] = p
+                }
+                if mult > limit - p {
+                    break
+                }
+                mult += p
+            }
+        }
+        p += 1u64
+    }
+    let primes: Vec<u64> = []
+    for n in 2u64..size {
+        if flags[n] {
+            primes.push(n)
+        }
+    }
+    let table = PrimeTable {
+        limit,
+        is_prime_flags: move flags,
+        smallest_factor: move spf,
+        primes: move primes,
+    }
+    .Ok(PrimeSieveWitness { table: move table })
+}
+
+/// Returns a cloned `PrimeTable` snapshot from this sieve witness.
+pub fn PrimeSieveWitness.table(w: PrimeSieveWitness) -> PrimeTable {
+    PrimeTable {
+        limit: w.table.limit,
+        is_prime_flags: clone_vec_bool(w.table.is_prime_flags),
+        smallest_factor: clone_vec_u64(w.table.smallest_factor),
+        primes: clone_vec_u64(w.table.primes),
+    }
+}
+
+/// Returns the inclusive sieve upper bound.
+pub fn PrimeSieveWitness.limit(w: PrimeSieveWitness) -> u64 {
+    w.table.limit
+}
+
+/// Returns the exact count of primes `<= limit`.
+pub fn PrimeSieveWitness.prime_count(w: PrimeSieveWitness) -> u64 {
+    w.table.primes.len()
+}
+
+/// Looks up primality for `n <= limit`.
+pub fn PrimeSieveWitness.is_prime(w: PrimeSieveWitness, n: u64) -> Option<bool> {
+    w.table.is_prime(n)
+}
+
+/// Returns the witness divisor for composite `n <= limit`.
+pub fn PrimeSieveWitness.witness_divisor(w: PrimeSieveWitness, n: u64) -> Option<u64> {
+    w.table.witness_divisor(n)
+}
+
+/// Returns the `PrimalityCertificate` for `n <= limit`.
+pub fn PrimeSieveWitness.certificate(w: PrimeSieveWitness, n: u64) -> Option<PrimalityCertificate> {
+    w.table.certificate(n)
+}
+
+/// Independently verifies the sieve's primality verdict and divisor certificate for a single `n`.
+pub fn PrimeSieveWitness.verify_entry(w: PrimeSieveWitness, n: u64) -> bool {
+    match w.table.is_prime(n) {
+        .None => false,
+        .Some(flag) => {
+            if !verify_primality_certificate(n, flag) {
+                return false
+            }
+            match w.table.certificate(n) {
+                .None => false,
+                .Some(cert) => verify_divisor_certificate(cert),
+            }
+        },
+    }
+}
+
+/// Independently verifies every entry `0..=limit` and the ascending prime list against trial division.
+pub fn PrimeSieveWitness.verify_all(w: PrimeSieveWitness) -> bool {
+    let count = 0u64
+    let size = w.table.limit + 1u64
+    for n in 0u64..size {
+        if !w.verify_entry(n) {
+            return false
+        }
+        if w.table.is_prime_flags[n] {
+            if count >= w.table.primes.len() || w.table.primes[count] != n {
+                return false
+            }
+            count += 1u64
+        }
+    }
+    count == w.table.primes.len()
+}
+
+/// First counterexample discovered when a candidate diverges from a reference specification.
+pub enum RefinementCounterexample {
+    ScalarI64 { input: i64, expected: i64, actual: i64 },
+    SortVec { input: Vec<i64>, expected: Vec<i64>, actual: Vec<i64> },
+    Search { items: Vec<i64>, target: i64, expected: SearchWitness, actual: SearchWitness },
+}
+
+/// Deterministic outcome of an algorithm-substitution refinement check.
+pub struct RefinementReport {
+    pub cases_tested: u64,
+    pub seed: u64,
+    pub equivalent: bool,
+    pub failed_case_index: Option<u64>,
+    pub counterexample: Option<RefinementCounterexample>,
+}
+
+/// Returns `true` iff every tested edge and pseudo-random case matched the reference specification.
+pub fn RefinementReport.is_equivalent(r: RefinementReport) -> bool {
+    r.equivalent
+}
+
+priv fn splitmix64_next(state: u64) -> (u64, u64) {
+    let next_state = state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z = next_state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    let out = z ^ (z >> 31u64)
+    (next_state, out)
+}
+
+priv fn edge_i64_cases() -> Vec<i64> {
+    let i64_min = -9223372036854775807i64 - 1i64
+    [
+        0i64,
+        1i64,
+        -1i64,
+        2i64,
+        -2i64,
+        7i64,
+        -7i64,
+        42i64,
+        -42i64,
+        100i64,
+        -100i64,
+        1024i64,
+        -1024i64,
+        32767i64,
+        -32768i64,
+        2147483647i64,
+        -2147483648i64,
+        9223372036854775807i64,
+        -9223372036854775807i64,
+        i64_min,
+    ]
+}
+
+priv fn edge_sort_cases() -> Vec<Vec<i64>> {
+    let i64_min = -9223372036854775807i64 - 1i64
+    let i64_max = 9223372036854775807i64
+    let cases: Vec<Vec<i64>> = []
+    let empty: Vec<i64> = []
+    cases.push(move empty)
+    cases.push([0i64])
+    cases.push([1i64, 2i64])
+    cases.push([2i64, 1i64])
+    cases.push([5i64, 5i64, 5i64, 5i64])
+    cases.push([3i64, 1i64, 2i64, 1i64, 3i64, 0i64, -1i64, -1i64])
+    cases.push([10i64, 9i64, 8i64, 7i64, 6i64, 5i64, 4i64, 3i64, 2i64, 1i64])
+    cases.push([i64_max, 0i64, i64_min, i64_max, i64_min, -1i64, 1i64])
+    cases.push([1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64])
+    cases.push([2i64, 1i64, 4i64, 3i64, 6i64, 5i64, 8i64, 7i64])
+    move cases
+}
+
+/// Checks whether `candidate` refines `reference` over deterministic edge cases plus `random_cases` seeded inputs.
+pub fn check_refinement_i64(
+    reference: fn(i64) -> i64,
+    candidate: fn(i64) -> i64,
+    seed: u64,
+    random_cases: u64,
+) -> RefinementReport {
+    let edges = edge_i64_cases()
+    let tested = 0u64
+    for i in 0u64..edges.len() {
+        let x = edges[i]
+        let expected = reference(x)
+        let actual = candidate(x)
+        if expected != actual {
+            return RefinementReport {
+                cases_tested: tested + 1u64,
+                seed,
+                equivalent: false,
+                failed_case_index: .Some(tested),
+                counterexample: .Some(.ScalarI64 { input: x, expected, actual }),
+            }
+        }
+        tested += 1u64
+    }
+    let state = seed
+    for r in 0u64..random_cases {
+        let step = splitmix64_next(state)
+        state = step.0
+        let raw = step.1
+        let x = if r % 3u64 == 0u64 {
+            (raw % 201u64).to_i64() - 100i64
+        } else if r % 3u64 == 1u64 {
+            (raw % 65537u64).to_i64() - 32768i64
+        } else {
+            raw.to_i64()
+        }
+        let expected = reference(x)
+        let actual = candidate(x)
+        if expected != actual {
+            return RefinementReport {
+                cases_tested: tested + 1u64,
+                seed,
+                equivalent: false,
+                failed_case_index: .Some(tested),
+                counterexample: .Some(.ScalarI64 { input: x, expected, actual }),
+            }
+        }
+        tested += 1u64
+    }
+    RefinementReport {
+        cases_tested: tested,
+        seed,
+        equivalent: true,
+        failed_case_index: .None,
+        counterexample: .None,
+    }
+}
+
+/// Checks whether `candidate` sorting algorithm refines `reference` over edge and seeded random arrays up to `max_len`.
+pub fn check_sort_refinement(
+    reference: fn(Vec<i64>) -> Vec<i64>,
+    candidate: fn(Vec<i64>) -> Vec<i64>,
+    seed: u64,
+    random_cases: u64,
+    max_len: u64,
+) -> RefinementReport {
+    let edges = edge_sort_cases()
+    let tested = 0u64
+    for i in 0u64..edges.len() {
+        let input = clone_vec_i64(edges[i])
+        let expected = reference(clone_vec_i64(input))
+        let actual = candidate(clone_vec_i64(input))
+        if !vec_i64_eq(expected, actual) {
+            return RefinementReport {
+                cases_tested: tested + 1u64,
+                seed,
+                equivalent: false,
+                failed_case_index: .Some(tested),
+                counterexample: .Some(.SortVec {
+                    input: move input,
+                    expected: move expected,
+                    actual: move actual,
+                }),
+            }
+        }
+        tested += 1u64
+    }
+    let state = seed
+    let cap_len = if max_len == 0u64 { 1u64 } else { max_len }
+    for r in 0u64..random_cases {
+        let s_len = splitmix64_next(state)
+        state = s_len.0
+        let n = s_len.1 % (cap_len + 1u64)
+        let input: Vec<i64> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let s_val = splitmix64_next(state)
+            state = s_val.0
+            let v = if r % 2u64 == 0u64 {
+                (s_val.1 % 17u64).to_i64() - 8i64
+            } else {
+                (s_val.1 % 4097u64).to_i64() - 2048i64
+            }
+            input.push(v)
+        }
+        let expected = reference(clone_vec_i64(input))
+        let actual = candidate(clone_vec_i64(input))
+        if !vec_i64_eq(expected, actual) {
+            return RefinementReport {
+                cases_tested: tested + 1u64,
+                seed,
+                equivalent: false,
+                failed_case_index: .Some(tested),
+                counterexample: .Some(.SortVec {
+                    input: move input,
+                    expected: move expected,
+                    actual: move actual,
+                }),
+            }
+        }
+        tested += 1u64
+    }
+    RefinementReport {
+        cases_tested: tested,
+        seed,
+        equivalent: true,
+        failed_case_index: .None,
+        counterexample: .None,
+    }
+}
+
+/// Checks whether a candidate search function refines `reference` and always produces valid `SearchWitness` certificates.
+pub fn check_search_refinement(
+    reference: fn(SortedProof, i64) -> SearchWitness,
+    candidate: fn(SortedProof, i64) -> SearchWitness,
+    seed: u64,
+    random_cases: u64,
+    max_len: u64,
+) -> RefinementReport {
+    let edges = edge_sort_cases()
+    let tested = 0u64
+    for i in 0u64..edges.len() {
+        let sorted = SortedProof.from_sorted_insertion(edges[i])
+        let probe_targets: Vec<i64> = [-5i64, 0i64, 1i64, 2i64, 5i64, 10i64, 99i64]
+        if !sorted.is_empty() {
+            probe_targets.push(sorted.at(0u64))
+            probe_targets.push(sorted.at(sorted.len() - 1u64))
+        }
+        for t in 0u64..probe_targets.len() {
+            let target = probe_targets[t]
+            let expected = reference(sorted, target)
+            let actual = candidate(sorted, target)
+            if expected != actual || !verify_search_witness(sorted, target, actual) {
+                return RefinementReport {
+                    cases_tested: tested + 1u64,
+                    seed,
+                    equivalent: false,
+                    failed_case_index: .Some(tested),
+                    counterexample: .Some(.Search {
+                        items: sorted.as_vec(),
+                        target,
+                        expected,
+                        actual,
+                    }),
+                }
+            }
+            tested += 1u64
+        }
+    }
+    let state = seed
+    let cap_len = if max_len == 0u64 { 1u64 } else { max_len }
+    for r in 0u64..random_cases {
+        let s_len = splitmix64_next(state)
+        state = s_len.0
+        let n = s_len.1 % (cap_len + 1u64)
+        let raw: Vec<i64> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let s_val = splitmix64_next(state)
+            state = s_val.0
+            raw.push((s_val.1 % 33u64).to_i64() - 16i64)
+        }
+        let sorted = SortedProof.from_sorted_insertion(raw)
+        let s_tgt = splitmix64_next(state)
+        state = s_tgt.0
+        let target = if n > 0u64 && r % 2u64 == 0u64 {
+            sorted.at(s_tgt.1 % n)
+        } else {
+            (s_tgt.1 % 41u64).to_i64() - 20i64
+        }
+        let expected = reference(sorted, target)
+        let actual = candidate(sorted, target)
+        if expected != actual || !verify_search_witness(sorted, target, actual) {
+            return RefinementReport {
+                cases_tested: tested + 1u64,
+                seed,
+                equivalent: false,
+                failed_case_index: .Some(tested),
+                counterexample: .Some(.Search {
+                    items: sorted.as_vec(),
+                    target,
+                    expected,
+                    actual,
+                }),
+            }
+        }
+        tested += 1u64
+    }
+    RefinementReport {
+        cases_tested: tested,
+        seed,
+        equivalent: true,
+        failed_case_index: .None,
+        counterexample: .None,
+    }
+}
