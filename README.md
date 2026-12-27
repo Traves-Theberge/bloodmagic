@@ -31,7 +31,7 @@ Select a picture to open it. There's nothing to install.
 | Find a package | [Package catalog](CATALOG.md) |
 | Put a Blood surface in a Rust app | [GPUI guide](docs/guides/gpui-embedding.md) |
 | Ship to the browser | [WebAssembly guide](docs/guides/zero-import-wasm.md) |
-| Work on BloodMagic | [AGENTS.md](AGENTS.md), for people and agents |
+| Work on BloodMagic | [Contributing guide](CONTRIBUTING.md) |
 
 ## Quick start
 
@@ -255,26 +255,7 @@ scripts/    Studio builds and checks
 
 ## Contributing
 
-Several people and agents may be working at once, so use a worktree for each change:
-
-```sh
-git worktree add -b feat/my-change ../bloodmagic-my-change origin/main
-cd ../bloodmagic-my-change
-```
-
-While you work, test the packages you touch. Before you merge, check the whole workspace:
-
-```sh
-blood test bm_forms form_studio      # the packages you changed
-
-blood check
-blood lint
-./scripts/compile_wgsl.sh            # needed once before the full suite
-python3 scripts/test_packages.py --shard 1/12   # through 12/12
-python3 scripts/check_docs.py
-```
-
-When you add a package, list it in `workspace.blood` and `catalog/packages.txt`, then run `python3 scripts/build_catalog.py`. If you change a public API or a story, [regenerate the hosted docs](docs/guides/industrial-components.md#check-the-hosted-docs).
+[CONTRIBUTING.md](CONTRIBUTING.md) covers worktrees, where things live, what `std` already has, and which tests to run. If you change a public API or a story, [regenerate the hosted docs](docs/guides/industrial-components.md#check-the-hosted-docs).
 
 [NOTES.md](NOTES.md) keeps the longer package notes and past benchmark results.
 

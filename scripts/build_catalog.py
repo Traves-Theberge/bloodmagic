@@ -170,7 +170,7 @@ for key, value in (('WALLS', wall_html), ('LAB', lab_html), ('NLAB', str(nlab)),
     gallery = gallery.replace('{{' + key + '}}', value)
 
 outputs = {'README.md': readme, 'CATALOG.md': catalog, 'docs/index.html': gallery}
-for name in ('README.md', 'NOTES.md', 'CATALOG.md', 'AGENTS.md'):
+for name in ('README.md', 'NOTES.md', 'CATALOG.md', 'CONTRIBUTING.md'):
     text = outputs.get(name) or read(name)
     for target in re.findall(r'\]\(([^)\s]+)\)', text):
         if target.startswith(SITE):
