@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MIT
+namespace bm_field_ops
+
+/// Maximum supported image dimension for CPU reference field operators.
+pub const MAX_FIELD_DIM: u32 = 512u32
+/// Sentinel indicating no JFA seed pixel has reached this cell yet.
+pub const NO_SEED: i32 = -1i32
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn to_u8_unit(x: f32) -> u8 {
+    let v = (clamp_f32(x, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32()
+    if v > 255u32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn luma_rgba(rgba: Vec<u8>, idx: u64) -> f32 {
+    (0.2126f32 * rgba[idx].to_f32()
+        + 0.7152f32 * rgba[idx + 1u64].to_f32()
+        + 0.0722f32 * rgba[idx + 2u64].to_f32())
+        / 255.0f32
+}
+
+priv fn jfa_step_once(
+    sx_in: Vec<i32>,
+    sy_in: Vec<i32>,
+    w: u32,
+    h: u32,
+    step: i32,
+) -> (Vec<i32>, Vec<i32>) {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let wu = w.to_u64()
+    let total = wu * h.to_u64()
+    let sx_out: Vec<i32> = Vec.with_capacity(total)
+    let sy_out: Vec<i32> = Vec.with_capacity(total)
+    let y: i32 = 0i32
+    while y < hi {
+        let x: i32 = 0i32
+        while x < wi {
+            let best_sx: i32 = sx_in[y.to_u64() * wu + x.to_u64()]
+            let best_sy: i32 = sy_in[y.to_u64() * wu + x.to_u64()]
+            let best_d2: i64 = if best_sx >= 0i32 {
+                let dx0 = (x - best_sx).to_i64()
+                let dy0 = (y - best_sy).to_i64()
+                dx0 * dx0 + dy0 * dy0
+            } else {
+                9223372036854775807i64
+            }
+            let oy: i32 = -1i32
+            while oy <= 1i32 {
+                let ny: i32 = y + oy * step
+                if ny >= 0i32 && ny < hi {
+                    let ox: i32 = -1i32
+                    while ox <= 1i32 {
+                        let nx: i32 = x + ox * step
+                        if nx >= 0i32 && nx < wi {
+                            let ni = ny.to_u64() * wu + nx.to_u64()
+                            let csx = sx_in[ni]
+                            let csy = sy_in[ni]
+                            if csx >= 0i32 {
+                                let dx = (x - csx).to_i64()
+                                let dy = (y - csy).to_i64()
+                                let d2 = dx * dx + dy * dy
+                                if d2 < best_d2 {
+                                    best_d2 = d2
+                                    best_sx = csx
+                                    best_sy = csy
+                                }
+                            }
+                        }
+                        ox = ox + 1i32
+                    }
+                }
+                oy = oy + 1i32
+            }
+            sx_out.push(best_sx)
+            sy_out.push(best_sy)
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+    (sx_out, sy_out)
+}
+
+/// Computes an unsigned Euclidean distance field via Jump Flood Algorithm (JFA) from a binary mask (`mask[i] != 0`).
+pub fn jump_flood_distance(mask: Vec<u8>, w: u32, h: u32) -> Vec<f32> {
+    if w == 0u32 || h == 0u32 || w > MAX_FIELD_DIM || h > MAX_FIELD_DIM {
+        return Vec.new()
+    }
+    let total = w.to_u64() * h.to_u64()
+    if mask.len() < total {
+        return Vec.new()
+    }
+    let sx: Vec<i32> = Vec.with_capacity(total)
+    let sy: Vec<i32> = Vec.with_capacity(total)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let i = y.to_u64() * w.to_u64() + x.to_u64()
+            if mask[i] != 0u8 {
+                sx.push(x.to_i32())
+                sy.push(y.to_i32())
+            } else {
+                sx.push(NO_SEED)
+                sy.push(NO_SEED)
+            }
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let max_d = if w > h { w } else { h }
+    let step: i32 = 1i32
+    while (step * 2i32) < max_d.to_i32() {
+        step = step * 2i32
+    }
+    while step >= 1i32 {
+        let (nsx, nsy) = jfa_step_once(sx, sy, w, h, step)
+        sx = nsx
+        sy = nsy
+        step = step / 2i32
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    let wu = w.to_u64()
+    let max_dist = std.f64.sqrt((w.to_u64() * w.to_u64() + h.to_u64() * h.to_u64()).to_f64()).to_f32()
+    let yy: u32 = 0u32
+    while yy < h {
+        let xx: u32 = 0u32
+        while xx < w {
+            let i = yy.to_u64() * wu + xx.to_u64()
+            let csx = sx[i]
+            let csy = sy[i]
+            if csx >= 0i32 {
+                let dx = (xx.to_i32() - csx).to_f64()
+                let dy = (yy.to_i32() - csy).to_f64()
+                out.push(std.f64.sqrt(dx * dx + dy * dy).to_f32())
+            } else {
+                out.push(max_dist)
+            }
+            xx = xx + 1u32
+        }
+        yy = yy + 1u32
+    }
+    out
+}
+
+/// Computes a signed distance field (negative inside mask, positive outside) via dual JFA passes.
+pub fn jump_flood_sdf(mask: Vec<u8>, w: u32, h: u32) -> Vec<f32> {
+    let total = w.to_u64() * h.to_u64()
+    if w == 0u32 || h == 0u32 || w > MAX_FIELD_DIM || h > MAX_FIELD_DIM || mask.len() < total {
+        return Vec.new()
+    }
+    let inv: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        inv.push(if mask[i] != 0u8 { 0u8 } else { 1u8 })
+    }
+    let d_out = jump_flood_distance(mask, w, h)
+    let d_in = jump_flood_distance(inv, w, h)
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        if mask[i] != 0u8 {
+            out.push(-d_in[i])
+        } else {
+            out.push(d_out[i])
+        }
+    }
+    out
+}
+
+/// Computes the recommended Jump Flood step sequence (`[max_pow2, ..., 1]`) for WebGPU dispatch planning.
+pub fn plan_jfa_steps(w: u32, h: u32) -> Vec<u32> {
+    let steps: Vec<u32> = Vec.new()
+    if w == 0u32 || h == 0u32 {
+        return steps
+    }
+    let max_d = if w > h { w } else { h }
+    let s: u32 = 1u32
+    while s * 2u32 < max_d {
+        s = s * 2u32
+    }
+    while s >= 1u32 {
+        steps.push(s)
+        s = s / 2u32
+    }
+    steps
+}
+
+/// Converts a heightfield into RGBA8 tangent-space normals (RGB) + local horizon ambient occlusion (A).
+pub fn bake_normal_ao_rgba8(height: Vec<f32>, w: u32, h: u32, strength: f32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64()
+    if w == 0u32 || h == 0u32 || w > MAX_FIELD_DIM || h > MAX_FIELD_DIM || height.len() < total {
+        return Vec.new()
+    }
+    let st = clamp_f32(strength, 0.05f32, 64.0f32).to_f64()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let wu = w.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    let y: i32 = 0i32
+    while y < hi {
+        let ym = (if y > 0i32 { y - 1i32 } else { 0i32 }).to_u64()
+        let yp = (if y + 1i32 < hi { y + 1i32 } else { hi - 1i32 }).to_u64()
+        let yu = y.to_u64()
+        let x: i32 = 0i32
+        while x < wi {
+            let xm = (if x > 0i32 { x - 1i32 } else { 0i32 }).to_u64()
+            let xp = (if x + 1i32 < wi { x + 1i32 } else { wi - 1i32 }).to_u64()
+            let xu = x.to_u64()
+            // Scharr 3x3 gradient for rotationally accurate normals.
+            let tl = height[ym * wu + xm].to_f64()
+            let tc = height[ym * wu + xu].to_f64()
+            let tr = height[ym * wu + xp].to_f64()
+            let ml = height[yu * wu + xm].to_f64()
+            let mc = height[yu * wu + xu].to_f64()
+            let mr = height[yu * wu + xp].to_f64()
+            let bl = height[yp * wu + xm].to_f64()
+            let bc = height[yp * wu + xu].to_f64()
+            let br = height[yp * wu + xp].to_f64()
+            let gx = ((3.0f64 * tr + 10.0f64 * mr + 3.0f64 * br) - (3.0f64 * tl + 10.0f64 * ml + 3.0f64 * bl)) * (st / 32.0f64)
+            let gy = ((3.0f64 * bl + 10.0f64 * bc + 3.0f64 * br) - (3.0f64 * tl + 10.0f64 * tc + 3.0f64 * tr)) * (st / 32.0f64)
+            let nx = -gx
+            let ny = -gy
+            let nz = 1.0f64
+            let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            let avg_n = (tl + tc + tr + ml + mr + bl + bc + br) * 0.125f64
+            let occ = if avg_n > mc { (avg_n - mc) * st * 0.65f64 } else { 0.0f64 }
+            let ao = clamp_f32((1.0f64 - occ).to_f32(), 0.0f32, 1.0f32)
+            out.push(to_u8_unit(((nx / len) * 0.5f64 + 0.5f64).to_f32()))
+            out.push(to_u8_unit(((ny / len) * 0.5f64 + 0.5f64).to_f32()))
+            out.push(to_u8_unit(((nz / len) * 0.5f64 + 0.5f64).to_f32()))
+            out.push(to_u8_unit(ao))
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+    out
+}
+
+/// Applies deterministic thresholded column pixel-sorting along Y (`ascending` sorts bright pixels downward).
+pub fn pixel_sort_columns_rgba8(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    lo_thresh: f32,
+    hi_thresh: f32,
+    ascending: bool,
+) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    if w == 0u32 || h == 0u32 || w > MAX_FIELD_DIM || h > MAX_FIELD_DIM || rgba.len() < total {
+        return Vec.new()
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        out.push(rgba[i])
+    }
+    let lo = clamp_f32(lo_thresh, 0.0f32, 1.0f32)
+    let hi = clamp_f32(hi_thresh, lo, 1.0f32)
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let x: u64 = 0u64
+    while x < wu {
+        let y: u64 = 0u64
+        while y < hu {
+            let l = luma_rgba(out, (y * wu + x) * 4u64)
+            if l < lo || l > hi {
+                y = y + 1u64
+            } else {
+                let start = y
+                let end = y + 1u64
+                while end < hu {
+                    let le = luma_rgba(out, (end * wu + x) * 4u64)
+                    if le >= lo && le <= hi {
+                        end = end + 1u64
+                    } else {
+                        break
+                    }
+                }
+                let span = end - start
+                if span > 1u64 {
+                    // Insertion sort keeps pixel-sort spans stable and allocation-free.
+                    let i: u64 = 1u64
+                    while i < span {
+                        let cur_idx = ((start + i) * wu + x) * 4u64
+                        let cr = out[cur_idx]
+                        let cg = out[cur_idx + 1u64]
+                        let cb = out[cur_idx + 2u64]
+                        let ca = out[cur_idx + 3u64]
+                        let cl = luma_rgba(out, cur_idx)
+                        let j = i
+                        while j > 0u64 {
+                            let prev_idx = ((start + j - 1u64) * wu + x) * 4u64
+                            let pl = luma_rgba(out, prev_idx)
+                            let swap = if ascending { pl > cl } else { pl < cl }
+                            if !swap {
+                                break
+                            }
+                            let dst_idx = ((start + j) * wu + x) * 4u64
+                            out[dst_idx] = out[prev_idx]
+                            out[dst_idx + 1u64] = out[prev_idx + 1u64]
+                            out[dst_idx + 2u64] = out[prev_idx + 2u64]
+                            out[dst_idx + 3u64] = out[prev_idx + 3u64]
+                            j = j - 1u64
+                        }
+                        let ins_idx = ((start + j) * wu + x) * 4u64
+                        out[ins_idx] = cr
+                        out[ins_idx + 1u64] = cg
+                        out[ins_idx + 2u64] = cb
+                        out[ins_idx + 3u64] = ca
+                        i = i + 1u64
+                    }
+                }
+                y = end
+            }
+        }
+        x = x + 1u64
+    }
+    out
+}

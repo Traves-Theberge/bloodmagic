@@ -156,15 +156,39 @@ export async function createHdrStage(canvas, opts = {}) {
     });
   }
 
+  let tempTargets = new Map();
+
+  function destroyTempTargets() {
+    for (const entry of tempTargets.values()) entry.tex.destroy();
+    tempTargets.clear();
+  }
+
   function destroyTargets() {
     sceneTex?.destroy();
     msaaColorTex?.destroy(); msaaColorTex = null; msaaColorView = null;
     msaaDepthTex?.destroy(); msaaDepthTex = null; msaaDepthView = null;
     presentTex?.destroy();
+    destroyTempTargets();
     for (const t of bloomTexs) t.destroy();
     bloomTexs = [];
     bloomViews = [];
     bloomSizes = [];
+  }
+
+  function getTempTarget(label, tw, th, format = sceneFormat) {
+    const key = `${label}:${tw}x${th}:${format}`;
+    let entry = tempTargets.get(key);
+    if (!entry) {
+      const tex = device.createTexture({
+        size: [tw, th],
+        format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        label,
+      });
+      entry = { tex, view: tex.createView(), width: tw, height: th, format };
+      tempTargets.set(key, entry);
+    }
+    return entry;
   }
 
   function resize(w, h) {
@@ -425,9 +449,24 @@ export async function createHdrStage(canvas, opts = {}) {
     p.end();
   }
 
+  function applyPostOverrides(uniformF32, postOverride) {
+    if (!postOverride) return uniformF32;
+    const copy = new Float32Array(uniformF32);
+    if (postOverride.bloomStrength !== undefined) copy[8] = postOverride.bloomStrength;
+    if (postOverride.bloomThreshold !== undefined) copy[9] = postOverride.bloomThreshold;
+    if (postOverride.caStrength !== undefined) copy[10] = postOverride.caStrength;
+    if (postOverride.exposure !== undefined) copy[11] = postOverride.exposure;
+    if (postOverride.grainStrength !== undefined) copy[12] = postOverride.grainStrength;
+    if (postOverride.crtMask !== undefined) copy[13] = postOverride.crtMask;
+    if (postOverride.agxEnabled !== undefined) copy[14] = postOverride.agxEnabled ? 1.0 : 0.0;
+    if (postOverride.agxLook !== undefined) copy[15] = postOverride.agxLook;
+    return copy;
+  }
+
   function renderFrame(uniformF32, recordScenePassFn, optsFrame = {}) {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
-    device.queue.writeBuffer(postUniformBuf, 0, uniformF32.buffer, uniformF32.byteOffset, UNIFORM_BYTES);
+    const uArr = applyPostOverrides(uniformF32, optsFrame.postOverride);
+    device.queue.writeBuffer(postUniformBuf, 0, uArr.buffer, uArr.byteOffset, UNIFORM_BYTES);
     const enc = device.createCommandEncoder();
     recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
     encodePost(enc, ctx.getCurrentTexture().createView(), compCanvasPipe);
@@ -437,9 +476,10 @@ export async function createHdrStage(canvas, opts = {}) {
     device.queue.submit([enc.finish()]);
   }
 
-  async function readbackRgba(uniformF32, recordScenePassFn) {
+  async function readbackRgba(uniformF32, recordScenePassFn, optsFrame = {}) {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
-    device.queue.writeBuffer(postUniformBuf, 0, uniformF32.buffer, uniformF32.byteOffset, UNIFORM_BYTES);
+    const uArr = applyPostOverrides(uniformF32, optsFrame.postOverride);
+    device.queue.writeBuffer(postUniformBuf, 0, uArr.buffer, uArr.byteOffset, UNIFORM_BYTES);
     const enc = device.createCommandEncoder();
     recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
     encodePost(enc, presentView, compReadbackPipe);
@@ -484,6 +524,7 @@ export async function createHdrStage(canvas, opts = {}) {
     createStorageBuffer,
     createVertexBuffer,
     createTexture2D,
+    getTempTarget,
     uploadBloodOpticalTables,
     renderFrame,
     readbackRgba,
