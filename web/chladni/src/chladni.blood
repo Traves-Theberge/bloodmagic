@@ -1,0 +1,751 @@
+namespace chladni
+
+// State, input and pacing. The browser host only passes events in and pixels
+// and sound out. Plate positions are shares of its long side.
+
+/// Modes that are kept, and the size of the basis they come from.
+pub const MODES: u64 = 64u64
+priv const BASIS: u64 = 186u64
+priv const CELLS: u64 = 30u64
+priv const PLACES: u64 = 1000u64
+pub const SAND_MOST: u64 = 40000u64
+/// Mass of a drawn grain in grams: quartz, 0.9 mm across.
+priv const GRAIN: f64 = 0.00096
+
+pub struct Photo {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct Finger { pub x: f64, pub y: f64 }
+
+pub struct Studio {
+    pub w: u64
+    pub h: u64
+    pub density: f64
+    pub board: bm_surface.Board
+    pub lay: Layout
+    pub scene: Scene
+    pub field: Field
+    pub sand: Sand
+    pub drive: Drive
+    pub curve: Curve
+    pub voice: Voice
+    pub solver: Option<Solver>
+    pub modes: Option<Modes>
+    /// Modes drawn onto the grid so far. The plate can be played at MODES.
+    pub sampled: u64
+    pub shape: Shape
+    pub metal: Metal
+    pub thick: f64
+    pub tone: f64
+    pub want: f64
+    pub bow: Finger
+    pub hands: Vec<Finger>
+    /// Where the keyboard would put a finger.
+    pub cursor: Finger
+    pub touring: bool
+    pub sound: bool
+    pub stream: u32
+    pub silent: bool
+    pub photo: Option<Photo>
+    pub grip: Spot
+    pub focus: Option<Spot>
+    pub hover: Option<bm_folio.Point>
+    pub info: bool
+    pub link: str
+    pub dirty: bool
+    pub fresh: bool
+    priv stale: bool
+    priv retrace: bool
+    priv settling: bool
+    priv rest: f64
+    priv swing: f32
+    priv last: f64
+    priv tick: u64
+    priv shown: str
+    priv save: bool
+    priv press: Spot
+    priv grab_x: f64
+    priv grab_y: f64
+    priv moved: bool
+    priv start: f64
+    priv keep: f64
+    priv still: bool
+    priv late: f32
+}
+
+/// files are the display, body and mono fonts.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len != 3u64 { return .None }
+    let .Some(canvas) = bm_folio.Canvas.new(w, h) else { return .None }
+    let .Ok(fonts) = try bm_folio.Type.load(files[0], files[1], files[2]) else { return .None }
+    let none = Spot { id: 0u32, index: 0u64 }
+    let s = Studio {
+        w, h, density,
+        board: bm_surface.Board.new(move canvas, move fonts, density),
+        lay: layout(w, h, density),
+        scene: Scene.new(), field: Field.new(MODES), sand: Sand.new(SAND_MOST), drive: Drive.new(MODES),
+        curve: Curve.new(30.0, 1000.0, PLACES), voice: Voice.new(),
+        solver: .None, modes: .None, sampled: 0u64,
+        shape: .Square, metal: .Brass, thick: 0.001, tone: 200.0, want: 200.0,
+        bow: Finger { x: 0.5, y: 1.0 }, hands: [], cursor: Finger { x: 0.5, y: 0.4 },
+        touring: false, sound: false, stream: 0u32, silent: false, photo: .None,
+        grip: none, focus: .None, hover: .None, info: false, link: "", dirty: true, fresh: true,
+        stale: true, retrace: true, settling: false, rest: 0.0, swing: 0.0f32, last: -1.0, tick: 0u64, shown: "", save: false, press: none,
+        grab_x: 0.0, grab_y: 0.0, moved: false, start: 0.0, keep: 0.0, still: false, late: 0.0f32,
+    }
+    s.sand.count = 26000u64
+    s.scene.cast(.Brass)
+    s.take_plate(.Square)
+    .Some(move s)
+}
+
+/// Put a plate on the stand, spread the sand and start solving.
+pub fn Studio.take_plate(mut s: Studio, shape: Shape) {
+    s.shape = shape
+    s.bow = resting(shape)
+    s.hands.clear()
+    s.touring = false
+    s.keep = 0.0
+    s.start = 0.0
+    s.sand.fit(shape)
+    s.sand.scatter(s.sand.count)
+    s.frame_plate()
+    s.solve()
+}
+
+/// The bow's place when a plate is first put up: a corner or an end, which every
+/// mode moves.
+priv fn resting(shape: Shape) -> Finger {
+    let (x, y) = match shape { .Square => shape.rim(0.93, 1.0), .Triangle => shape.rim(0.94, 0.93), .Round => shape.rim(0.8, 0.9), .Violin => shape.rim(0.66, 1.0) }
+    Finger { x, y }
+}
+
+priv fn Studio.solve(mut s: Studio) {
+    let (_, _, nu) = s.metal.values()
+    s.solver = Solver.new(s.shape, nu, CELLS, BASIS).ok()
+    s.modes = .None
+    s.sampled = 0u64
+    s.field.fit(s.shape)
+    s.scene.sway(s.field, 0.0f32, 0.0f32)
+    s.voice.parts = [0.0f32; 6]
+    s.voice.hiss = 0.0f32
+    s.dirty = true
+    s.still = false
+}
+
+priv fn Studio.frame_plate(mut s: Studio) {
+    let (stage, camera) = view(s.lay, s.shape)
+    s.scene.build(stage.w, stage.h, camera, s.shape, s.thick / s.shape.size(), s.density)
+    s.dirty = true
+    s.fresh = true
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if w < 160u64 || h < 160u64 || !s.board.resize(w, h, density) { return false }
+    s.w = w
+    s.h = h
+    s.density = density
+    s.lay = layout(w, h, density)
+    s.grip = Spot { id: 0u32, index: 0u64 }
+    s.hover = .None
+    s.frame_plate()
+    true
+}
+
+pub fn Studio.ready(s: Studio) -> bool { s.sampled == MODES }
+
+/// Share of the solving that is done.
+pub fn Studio.progress(s: Studio) -> f64 {
+    if s.solver is .Some(v) { 0.85 * v.progress() } else { 0.85 + 0.15 * s.sampled.to_f64() / MODES.to_f64() }
+}
+
+/// Go on solving for one frame.
+priv fn Studio.work(mut s: Studio, all: bool) {
+    if s.solver.is_some() {
+        let held: Option<Solver> = .None
+        std.mem.swap(mut held, mut s.solver)
+        let .Some(v) = move held else { return }
+        for _i in 0u64..if all { BASIS } else { 7u64 } { if v.step() is .Err(_e) { return } }
+        if !v.done() {
+            s.solver = .Some(move v)
+            return
+        }
+        s.modes = (move v).finish(MODES)
+        if !all { return }
+    }
+    if s.modes is .Some(m) {
+        for _i in 0u64..if all { MODES } else { 5u64 } {
+            if s.sampled < MODES {
+                s.field.sample(m, s.sampled)
+                s.sampled += 1u64
+            }
+        }
+    }
+    if s.ready() {
+        s.tune()
+        s.listen()
+        if s.keep > 0.0 { s.want = s.curve.tone(s.keep) } else if s.start > 0.0 { s.want = caught(s.curve, s.start) } else { s.want = opening(s.shape, s.curve, s.drive.hz[3]) }
+        s.keep = 0.0
+        s.tone = s.want
+        s.stale = true
+        s.dirty = true
+    }
+}
+
+/// The resonance to open a plate with, near this many times its first one.
+priv fn opening(shape: Shape, c: Curve, first: f64) -> f64 {
+    let k = match shape { .Square => 12.8, .Round => 13.6, .Triangle => 14.5, .Violin => 19.7 }
+    if c.nearest(k * first) is .Some(i) { c.peaks[i] } else { k * first }
+}
+
+/// Hertz and kilograms for the plate as it is now.
+priv fn Studio.tune(mut s: Studio) {
+    let .Some(m) = s.modes else { return }
+    let a = s.shape.size()
+    let unit = hertz(s.metal, a, s.thick)
+    let (_, rho, _) = s.metal.values()
+    s.drive.mass = rho * s.thick * a * a
+    for k in 0u64..MODES { s.drive.hz[k] = m.omega[k] * unit }
+    s.curve.low = 0.72 * s.drive.hz[3]
+    // The top modes are left as a margin: the plate leans on them near the end.
+    s.curve.high = s.drive.hz[MODES - 12u64]
+    s.retrace = true
+    s.stale = true
+}
+
+/// Mode shapes under the bow and the fingers.
+priv fn Studio.touch(mut s: Studio) {
+    let .Some(m) = s.modes else { return }
+    for k in 0u64..MODES { s.drive.bow[k] = m.at(k, s.bow.x, s.bow.y) }
+    s.drive.fingers.clear()
+    for f in s.hands {
+        let v: Vec<f64> = []
+        for k in 0u64..MODES { v.push(m.at(k, f.x, f.y)) }
+        s.drive.fingers.push(move v)
+    }
+    s.retrace = true
+    s.stale = true
+}
+
+pub fn Studio.area(s: Studio) -> f64 { s.shape.area() }
+
+priv fn Studio.listen(mut s: Studio) {
+    let area = s.area()
+    if s.retrace {
+        s.retrace = false
+        s.touch()
+        s.retrace = false
+        s.curve.trace(mut s.drive, area)
+        if s.settling {
+            // A bow sets off the resonance it finds close by.
+            s.settling = false
+            if s.curve.nearest(s.want) is .Some(i) {
+                if std.f64.abs(s.curve.peaks[i] / s.want - 1.0) < 0.08 { s.want = s.curve.peaks[i] }
+            }
+        }
+        s.dirty = true
+    }
+    if !s.stale { return }
+    s.stale = false
+    let base = s.drive.tone(s.tone, area)
+    let parts: [f32; 6] = [0.0f32; 6]
+    for k in 1u64..PARTIALS {
+        let r = s.drive.tone(s.tone * (k + 1u64).to_f64(), area) / std.f64.max(base, 1.0e-9)
+        parts[k] = (std.f64.min(r, 1.6) / (k + 1u64).to_f64()).to_f32()
+    }
+    parts[0] = 1.0f32
+    let _ = s.drive.tone(s.tone, area)
+    s.field.load(s.drive, s.tone)
+    // Loudness follows the plate, held to a comfortable range.
+    let loud = 0.17f32 * s.field.peak / (s.field.peak + 9.0f32)
+    let sum = 0.0f32
+    for p in parts { sum += p }
+    for k in 0u64..PARTIALS { s.voice.parts[k] = parts[k] * loud / std.f32.max(sum * 0.7f32, 1.0f32) }
+    s.voice.tone = s.tone.to_f32()
+}
+
+/// How far the slowed-down swing bends the reflections.
+priv fn Studio.bend(s: Studio) -> f32 { 1500.0f32 * s.field.peak / (s.field.peak + 7.0f32) }
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool, mut out: [u8]) -> bool {
+    let raw = if s.last < 0.0 { 0.016 } else { seconds - s.last }
+    let dt = std.f64.clamp(raw, 0.001, 0.05)
+    s.last = seconds
+    s.tick += 1u64
+    if reduced { return s.compose(mut out) }
+    s.still = false
+    if s.ready() {
+        s.travel(dt)
+        s.listen()
+        // Two short hops, or one long one once frames run late.
+        s.watch(raw)
+        if s.late > 0.4f32 { s.sand.shake(s.field.level[..], s.field.peak, 2.0f32 * dt.to_f32()) }
+        else { for _i in 0u64..2u64 { s.sand.shake(s.field.level[..], s.field.peak, dt.to_f32()) } }
+        s.voice.hiss = 0.22f32 * s.sand.busy * s.field.peak / (s.field.peak + 20.0f32)
+        s.swing = s.swing + dt.to_f32() * 5.2f32
+        if s.swing > 6.2831853f32 { s.swing = s.swing - 6.2831853f32 }
+        s.scene.sway(s.field, s.swing, s.bend())
+    } else {
+        s.work(false)
+        if s.tick % 4u64 == 0u64 { s.dirty = true }
+    }
+    s.present(mut out)
+    true
+}
+
+/// Keep a running share of frames that missed a 60 Hz refresh.
+priv fn Studio.watch(mut s: Studio, gap: f64) {
+    if gap < 0.25 { s.late = s.late + ((if gap > 0.021 { 1.0f32 } else { 0.0f32 }) - s.late) * 0.02f32 }
+}
+
+/// Reduced motion: no swing and no hopping. A change is answered with the figure
+/// it ends in.
+priv fn Studio.compose(mut s: Studio, mut out: [u8]) -> bool {
+    if !s.ready() { s.work(true) }
+    s.touring = false
+    if s.tone != s.want {
+        s.tone = s.want
+        s.stale = true
+    }
+    if s.stale || s.retrace || !s.still {
+        s.listen()
+        for _i in 0u64..420u64 { s.sand.shake(s.field.level[..], s.field.peak, 0.0167f32) }
+        s.sand.settle()
+        s.voice.hiss = 0.0f32
+        s.scene.sway(s.field, 0.7f32, s.bend() * 0.5f32)
+        s.still = true
+        s.dirty = true
+    }
+    if !s.dirty && !s.fresh && !s.save { return false }
+    s.present(mut out)
+    true
+}
+
+/// Move the tone towards what was asked for, or on through the resonances.
+priv fn Studio.travel(mut s: Studio, dt: f64) {
+    if s.touring && s.tone == s.want {
+        s.rest += dt
+        if s.rest > 2.6 {
+            s.rest = 0.0
+            let next = s.curve.step(s.want, true)
+            s.want = if next > s.want && s.curve.share(next) < 1.0 { next } else if s.curve.peaks.is_empty() { s.want } else { s.curve.peaks[0] }
+        }
+    }
+    if s.tone == s.want { return }
+    let k = 1.0 - std.f64.exp(-(if s.touring { 5.0 } else { 14.0 }) * dt)
+    s.tone = s.tone * std.f64.pow(s.want / s.tone, k)
+    if std.f64.abs(s.tone / s.want - 1.0) < 2.0e-4 { s.tone = s.want }
+    s.stale = true
+}
+
+priv fn Studio.present(mut s: Studio, mut out: [u8]) {
+    let p = s.lay.shot
+    if s.save {
+        s.save = false
+        let clean: Vec<u8> = Vec.filled(p.w * p.h * 4u64, 255u8)
+        s.scene.metal(mut clean[..], p.w, 0u64, 0u64, false)
+        s.scene.grains(s.sand, mut clean[..], p.w, 0u64, 0u64)
+        let picture = image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: move clean }
+        let done = try image.png.encode(picture)
+        if done is .Ok(data) { s.photo = .Some(Photo { name: "chladni-${s.shape.name().lower()}-${(s.tone + 0.5).to_u64()}hz.png", data: data.clone() }) }
+    }
+    // Readings need not change more often than they can be read.
+    let words = s.readings()
+    if (s.tick % 6u64 == 0u64 || s.still) && words != s.shown {
+        s.shown = words
+        s.dirty = true
+    }
+    if s.dirty || s.fresh {
+        s.dirty = false
+        s.fresh = false
+        s.paint()
+        s.scene.stamp(s.board.c.pixels[..], s.w, p.x, p.y, s.board.colors.ground)
+        s.blit(mut out, true)
+    } else { s.blit(mut out, false) }
+    s.scene.metal(mut out, s.w, p.x, p.y, true)
+    s.scene.grains(s.sand, mut out, s.w, p.x, p.y)
+    s.marks(mut out)
+    if s.info { s.cover(mut out, s.lay.drawer) }
+}
+
+// Input.
+
+/// The plate under a point of the output.
+pub fn Studio.under(s: Studio, x: f64, y: f64) -> Finger {
+    let (u, v) = s.scene.camera.under(x - s.lay.shot.x.to_f64(), y - s.lay.shot.y.to_f64())
+    Finger { x: u, y: v }
+}
+
+/// A point of the plate in the output.
+pub fn Studio.over(s: Studio, f: Finger) -> bm_folio.Point {
+    let (x, y) = s.scene.camera.place(f.x, f.y)
+    bm_folio.pt(x + s.lay.shot.x.to_f64(), y + s.lay.shot.y.to_f64())
+}
+
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64) {
+    let at = bm_folio.pt(x, y)
+    let hit = s.board.hit(at)
+    if phase == 0u32 || phase == 4u32 {
+        let old: Option<bm_surface.Target> = if s.hover is .Some(p) { s.board.hit(p) } else { .None }
+        let now: Option<bm_surface.Target> = if phase == 0u32 { hit } else { .None }
+        s.hover = if phase == 0u32 { .Some(at) } else { .None }
+        if spot_of(old) != spot_of(now) { s.dirty = true }
+        if s.grip.id != 0u32 { s.drag(x, y) }
+        return
+    }
+    if phase == 1u32 {
+        let .Some(t) = hit else { return }
+        if s.focus.is_some() {
+            s.focus = .None
+            s.dirty = true
+        }
+        s.press = spot_of(hit)
+        s.grab_x = x
+        s.grab_y = y
+        s.moved = false
+        if t.id == PLATE { s.reach(x, y) }
+        else if t.id == BOW || t.id == FINGER || t.id == TONE || t.id == THICK || t.id == FORCE || t.id == SAND { s.grip = s.press }
+        if s.grip.id != 0u32 && s.grip.id != FINGER && s.grip.id != BOW { s.drag(x, y) }
+        return
+    }
+    if s.grip.id != 0u32 {
+        // A finger that was tapped and not moved is lifted.
+        if s.grip.id == FINGER && s.press.id == FINGER && !s.moved && phase == 2u32 { s.lift(s.grip.index) }
+        s.grip = Spot { id: 0u32, index: 0u64 }
+        s.dirty = true
+    } else if phase == 2u32 && spot_of(hit) == s.press { s.act(s.press) }
+}
+
+/// Press on the stage: a finger on the plate, or the bow beside it.
+priv fn Studio.reach(mut s: Studio, x: f64, y: f64) {
+    let f = s.under(x, y)
+    if !s.shape.inside(f.x, f.y) {
+        s.grip = Spot { id: BOW, index: 0u64 }
+        s.moved = true
+        s.drag(x, y)
+        return
+    }
+    if s.put(f) {
+        s.grip = Spot { id: FINGER, index: s.hands.len() - 1u64 }
+        s.moved = true
+    }
+}
+
+priv fn spot_of(t: Option<bm_surface.Target>) -> Spot {
+    if t is .Some(v) { Spot { id: v.id, index: v.index } } else { Spot { id: 0u32, index: 0u64 } }
+}
+
+/// Put a finger down. The oldest one is lifted when all are in use.
+pub fn Studio.put(mut s: Studio, f: Finger) -> bool {
+    if !s.shape.inside(f.x, f.y) { return false }
+    if s.hands.len() >= FINGERS { s.lift(0u64) }
+    s.hands.push(f)
+    s.sand.press(f.x.to_f32(), f.y.to_f32(), 0.024f32)
+    s.changed()
+    true
+}
+
+pub fn Studio.lift(mut s: Studio, i: u64) {
+    let left: Vec<Finger> = []
+    for k in 0u64..s.hands.len() { if k != i { left.push(s.hands[k]) } }
+    s.hands = move left
+    s.changed()
+}
+
+priv fn Studio.changed(mut s: Studio) {
+    s.settling = true
+    s.retrace = true
+    s.stale = true
+    s.dirty = true
+}
+
+priv fn Studio.drag(mut s: Studio, x: f64, y: f64) {
+    if std.f64.abs(x - s.grab_x) + std.f64.abs(y - s.grab_y) > 5.0 * s.density { s.moved = true }
+    if s.grip.id == BOW {
+        if !s.moved { return }
+        let f = s.under(x, y)
+        let (u, v) = s.shape.rim(f.x, f.y)
+        s.bow = Finger { x: u, y: v }
+        s.changed()
+    } else if s.grip.id == FINGER {
+        if !s.moved || s.grip.index >= s.hands.len() { return }
+        let f = s.under(x, y)
+        if !s.shape.inside(f.x, f.y) { return }
+        s.hands[s.grip.index] = f
+        s.sand.press(f.x.to_f32(), f.y.to_f32(), 0.024f32)
+        s.changed()
+    } else if s.grip.id == TONE {
+        let r = s.lay.graph.bounds()
+        let t = std.f64.clamp((x - r.x) / r.w, 0.0, 1.0)
+        s.touring = false
+        let tone = s.curve.tone(t)
+        // Peaks are narrow, so the tone catches on one within a few pixels.
+        if s.curve.nearest(tone) is .Some(i) {
+            if std.f64.abs(s.curve.share(s.curve.peaks[i]) - t) * r.w < 4.5 * s.density { tone = s.curve.peaks[i] }
+        }
+        s.set_tone(tone)
+    } else {
+        for t in s.board.targets() {
+            if t.id == s.grip.id {
+                let share = t.fraction(bm_folio.pt(x, y))
+                s.slide(t.id, share)
+                break
+            }
+        }
+    }
+}
+
+pub fn Studio.set_tone(mut s: Studio, tone: f64) {
+    s.want = std.f64.clamp(tone, s.curve.low, s.curve.high)
+    s.rest = 0.0
+    s.dirty = true
+}
+
+/// Where a slider stands.
+pub fn Studio.share(s: Studio, id: u32) -> f64 {
+    if id == THICK { (s.thick - 0.0005) / 0.0025 }
+    else if id == FORCE { std.f64.ln(s.drive.force / 0.05) / std.f64.ln(40.0) }
+    else { (s.sand.count.to_f64() - 4000.0) / 36000.0 }
+}
+
+pub fn Studio.slide(mut s: Studio, id: u32, share: f64) {
+    let t = std.f64.clamp(share, 0.0, 1.0)
+    s.dirty = true
+    s.stale = true
+    if id == FORCE {
+        s.drive.force = 0.05 * std.f64.pow(40.0, t)
+        s.retrace = true
+    } else if id == SAND {
+        s.sand.pour((4000.0 + 36000.0 * t).to_u64())
+        s.still = false
+    } else {
+        // The figure stays: every resonance moves by the same factor.
+        let old = s.thick
+        s.thick = 0.0001 * std.f64.floor((0.0005 + 0.0025 * t) * 10000.0 + 0.5)
+        if s.thick == old { return }
+        let k = s.thick / old
+        s.tune()
+        s.want = s.want * k
+        s.tone = s.tone * k
+        s.frame_plate()
+    }
+}
+
+pub fn Studio.set_metal(mut s: Studio, m: Metal) {
+    if m == s.metal { return }
+    // Stay at the same place among the resonances while the new metal is solved.
+    if s.ready() { s.keep = s.curve.share(s.want) }
+    s.metal = m
+    s.scene.cast(m)
+    s.solve()
+}
+
+/// Carry out a button.
+pub fn Studio.act(mut s: Studio, on: Spot) {
+    s.dirty = true
+    if on.id == HOME { s.link = "../" }
+    else if on.id == SHAPE { if on.index < 4u64 { s.take_plate(SHAPES[on.index]) } }
+    else if on.id == INFO { s.open_info(!s.info) }
+    else if on.id == CLOSE { s.open_info(false) }
+    else if on.id == SOUND { s.set_sound(!s.sound) }
+    else if on.id == EXPORT { s.save = true }
+    else if on.id == METAL { if on.index < 3u64 { s.set_metal(METALS[on.index]) } }
+    else if on.id == BACK || on.id == NEXT {
+        s.touring = false
+        s.set_tone(s.curve.step(s.want, on.id == NEXT))
+    }
+    else if on.id == TOUR {
+        s.touring = !s.touring
+        s.rest = 3.0
+    }
+    else if on.id == SCATTER {
+        s.sand.scatter(s.sand.count)
+        s.still = false
+    }
+    else if on.id == LIFT {
+        s.hands.clear()
+        s.changed()
+    }
+    else if on.id == PLATE { s.tap(s.cursor) }
+}
+
+/// Lift the finger at a point, or put one there.
+priv fn Studio.tap(mut s: Studio, f: Finger) {
+    for i in 0u64..s.hands.len() {
+        let dx = s.hands[i].x - f.x
+        let dy = s.hands[i].y - f.y
+        if dx * dx + dy * dy < 0.0009 {
+            s.lift(i)
+            return
+        }
+    }
+    let _ = s.put(f)
+}
+
+pub fn Studio.set_sound(mut s: Studio, on: bool) {
+    s.sound = on && !s.silent
+    if s.sound { s.stream += 1u32 }
+    s.voice.hush()
+    s.dirty = true
+}
+
+priv fn Studio.open_info(mut s: Studio, open: bool) {
+    s.info = open
+    s.focus = if s.focus.is_none() { .None } else { .Some(Spot { id: if open { CLOSE } else { INFO }, index: 0u64 }) }
+    s.dirty = true
+    s.fresh = true
+}
+
+pub fn Studio.key(mut s: Studio, name: str, shift: bool) {
+    s.dirty = true
+    let key = if name.len() == 1u64 { name.lower() } else { name.clone() }
+    if key == "e" { s.save = true }
+    else if key == "s" { s.set_sound(!s.sound) }
+    else if key == "p" { s.act(Spot { id: TOUR, index: 0u64 }) }
+    else if key == "n" { s.act(Spot { id: SCATTER, index: 0u64 }) }
+    else if key == "l" { s.act(Spot { id: LIFT, index: 0u64 }) }
+    else if key == "i" || key == "?" { s.open_info(!s.info) }
+    else if key == "Escape" { if s.info { s.open_info(false) } }
+    else if key == "1" { s.take_plate(.Square) }
+    else if key == "2" { s.take_plate(.Round) }
+    else if key == "3" { s.take_plate(.Triangle) }
+    else if key == "4" { s.take_plate(.Violin) }
+    else if key == "Enter" || key == " " { if s.focus is .Some(f) { s.act(f) } }
+    else { s.nudge(name, if shift { 5.0 } else { 1.0 }) }
+}
+
+/// Arrows move the focused control. Without one, left and right change the tone
+/// and up and down step through the resonances.
+priv fn Studio.nudge(mut s: Studio, name: str, step: f64) {
+    let dx = if name == "ArrowRight" { step } else if name == "ArrowLeft" { -step } else { 0.0 }
+    let dy = if name == "ArrowUp" { step } else if name == "ArrowDown" { -step } else { 0.0 }
+    if dx == 0.0 && dy == 0.0 { return }
+    let id = if s.focus is .Some(f) { f.id } else { 0u32 }
+    if id == PLATE {
+        let f = Finger { x: s.cursor.x + dx * 0.02, y: s.cursor.y - dy * 0.02 }
+        if s.shape.inside(f.x, f.y) { s.cursor = f }
+    } else if id == BOW {
+        // Around the rim, clockwise for right and up.
+        let a = std.f64.atan2(s.bow.y - 0.5, s.bow.x - 0.5) + (dx + dy) * 0.04
+        let (u, v) = s.shape.rim(0.5 + 2.0 * std.f64.cos(a), 0.5 + 2.0 * std.f64.sin(a))
+        s.bow = Finger { x: u, y: v }
+        s.changed()
+    } else if id == THICK { s.slide(THICK, s.share(THICK) + (dx + dy) * 0.04) }
+    else if id == FORCE || id == SAND { s.slide(id, s.share(id) + (dx + dy) * 0.05) }
+    else if dy != 0.0 { s.act(Spot { id: if dy > 0.0 { NEXT } else { BACK }, index: 0u64 }) }
+    else {
+        s.touring = false
+        s.set_tone(s.want * std.f64.exp(dx * 0.004))
+    }
+}
+
+/// Move the keyboard focus. False lets the page take the Tab key.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let order: Vec<Spot> = []
+    if s.info { order.push(Spot { id: CLOSE, index: 0u64 }) }
+    else {
+        // Only what is on the page, in reading order.
+        for id in [HOME, SHAPE, INFO, SOUND, EXPORT, PLATE, BOW, TONE, BACK, NEXT, TOUR, METAL, THICK, FORCE, SAND, SCATTER, LIFT] {
+            for t in s.board.targets() { if t.id == id { order.push(Spot { id, index: t.index }) } }
+        }
+    }
+    let n = order.len()
+    let at = n
+    if s.focus is .Some(f) { for i in 0u64..n { if order[i] == f { at = i } } }
+    let next = if at == n { if back { n - 1u64 } else { 0u64 } } else if back { if at == 0u64 { n } else { at - 1u64 } } else { at + 1u64 }
+    s.dirty = true
+    s.fresh = true
+    s.focus = if next < n { .Some(order[next]) } else { .None }
+    next < n
+}
+
+/// Shared links: ?plate=violin&metal=steel&tone=440&finger=0.3,0.2
+pub fn Studio.route(mut s: Studio, query: str) {
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        let pair = part.split("=")
+        if pair.len() != 2u64 { continue }
+        if pair[0] == "plate" {
+            for shape in SHAPES { if shape.name().lower() == pair[1] { s.take_plate(shape) } }
+        } else if pair[0] == "metal" {
+            for m in METALS { if m.name().lower() == pair[1] { s.set_metal(m) } }
+        } else if pair[0] == "tone" {
+            let v = try std.num.parse_f64(pair[1])
+            if v is .Ok(x) { if std.f64.is_finite(x) && x > 0.0 { s.start = x } }
+        } else if pair[0] == "finger" {
+            let at = pair[1].split(",")
+            if at.len() == 2u64 {
+                let x = try std.num.parse_f64(at[0])
+                let y = try std.num.parse_f64(at[1])
+                if x is .Ok(u) { if y is .Ok(v) { let _ = s.put(Finger { x: u, y: v }) } }
+            }
+        }
+    }
+}
+
+// Words.
+
+pub fn tenths(v: f64) -> str {
+    let n = (v * 10.0 + 0.5).to_u64()
+    "${n / 10u64}.${n % 10u64}"
+}
+
+pub fn hundredths(v: f64) -> str {
+    let n = (v * 100.0 + 0.5).to_u64()
+    "${n / 100u64}.${n / 10u64 % 10u64}${n % 10u64}"
+}
+
+/// The resonance the plate is at, counted from the lowest, or None between two.
+pub fn Studio.at_peak(s: Studio) -> Option<u64> {
+    let .Some(i) = s.curve.nearest(s.tone) else { return .None }
+    if std.f64.abs(s.curve.peaks[i] / s.tone - 1.0) < 0.004 { .Some(i) } else { .None }
+}
+
+pub fn Studio.headline(s: Studio) -> str {
+    if !s.ready() { return "Solving ${(s.progress() * 100.0).to_u64()}%" }
+    if s.at_peak() is .Some(i) { "Resonance ${i + 1u64} of ${s.curve.peaks.len()}" } else { "Between resonances" }
+}
+
+pub fn Studio.grams(s: Studio) -> str { "${(s.sand.count.to_f64() * GRAIN + 0.5).to_u64()} g" }
+
+priv fn Studio.focus_name(s: Studio) -> str {
+    let .Some(f) = s.focus else { return "" }
+    if f.id == HOME { "BloodMagic gallery, button. " }
+    else if f.id == SHAPE { "${SHAPES[f.index].name()} plate, ${f.index + 1u64} of 4. " }
+    else if f.id == INFO { "About, button. " }
+    else if f.id == SOUND { if s.sound { "Sound is on, button. " } else { "Sound is off, button. " } }
+    else if f.id == EXPORT { "Export, button. " }
+    else if f.id == CLOSE { "Close, button. The notes on this plate are open. " }
+    else if f.id == PLATE { "Plate, finger position ${(s.cursor.x * 100.0).to_i64()} across, ${(s.cursor.y * 100.0).to_i64()} down. Enter puts a finger down or lifts it. " }
+    else if f.id == BOW { "Bow. Arrows move it around the rim. " }
+    else if f.id == TONE { "Tone. " }
+    else if f.id == BACK { "Previous resonance, button. " }
+    else if f.id == NEXT { "Next resonance, button. " }
+    else if f.id == TOUR { if s.touring { "Play through, on. " } else { "Play through, off. " } }
+    else if f.id == METAL { "${METALS[f.index].name()}, metal ${f.index + 1u64} of 3. " }
+    else if f.id == THICK { "Thickness ${tenths(s.thick * 1000.0)} millimetres. " }
+    else if f.id == FORCE { "Bow force ${hundredths(s.drive.force)} newtons. " }
+    else if f.id == SAND { "Sand, ${s.grams()}. " }
+    else if f.id == SCATTER { "Scatter sand, button. " }
+    else { "Lift fingers, button. " }
+}
+
+pub fn Studio.caption(s: Studio) -> str {
+    let hands = s.hands.len()
+    let words = if !s.ready() { "Solving the plate." } else { "${s.headline()} at ${(s.want + 0.5).to_u64()} hertz." }
+    "${s.focus_name()}${s.metal.name()} ${s.shape.name().lower()} plate. ${words} ${hands} ${if hands == 1u64 { "finger" } else { "fingers" }} down."
+}
+
+/// What the frame shows, in the precision it is drawn in.
+priv fn Studio.readings(s: Studio) -> str {
+    "${tenths(s.tone)} ${s.headline()} ${(s.field.peak + 0.5f32).to_u64()} ${(s.sand.lined * 20.0f32).to_u64()}"
+}
+
+/// A tone from a link, moved onto a resonance that is within 1% of it.
+priv fn caught(c: Curve, tone: f64) -> f64 {
+    let t = std.f64.clamp(tone, c.low, c.high)
+    if c.nearest(t) is .Some(i) { if std.f64.abs(c.peaks[i] / t - 1.0) < 0.01 { return c.peaks[i] } }
+    t
+}

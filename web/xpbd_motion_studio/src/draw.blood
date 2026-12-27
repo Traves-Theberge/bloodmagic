@@ -1,0 +1,823 @@
+namespace xpbd_motion_studio
+
+// The cloth is drawn as small patches with a depth buffer. Woven cloth is lit at
+// its vertices, and the light runs smoothly between them under the thread
+// texture. Foil is lit at every pixel, because its creases are sharp mirrors.
+// Outlines are then smoothed by blending across each silhouette edge.
+
+pub struct Canvas {
+    pub v: View
+    priv shade: Shade
+    /// The empty stage: the background and the rail.
+    priv plate: Vec<u32>
+    pub out: Vec<u32>
+    priv depth: Vec<f32>
+    /// Eight values per vertex: height, normal x and y, sun, u, v, openness, spare.
+    priv verts: Vec<f32>
+    /// Eight values per vertex for each side of woven cloth: display red, green
+    /// and blue, height, u and v in thread texels, two spare.
+    priv front: Vec<f32>
+    priv back: Vec<f32>
+    pub sx: Vec<f32>
+    pub sy: Vec<f32>
+    priv open: Vec<f32>
+    /// Lamp light that reaches each vertex.
+    priv sun: Vec<f32>
+    priv tmp: Vec<f32>
+    /// Sign of each triangle's area, two per cell.
+    priv face: Vec<i32>
+    priv edge_at: Vec<u32>
+    priv edge_colour: Vec<u32>
+    priv dirty: Box
+    /// Pixels changed by the last drawing.
+    pub area: Box
+}
+
+pub fn Canvas.new(w: u64, h: u64) -> Canvas {
+    let v = View.fit(w, h)
+    let c = Canvas {
+        v: v, shade: Shade.new(v), plate: stage_plate(v), out: Vec.filled(w * h + 4u64, 0u32), depth: Vec.filled(w * h + 4u64, 0.0f32),
+        verts: [], front: [], back: [], sx: [], sy: [], open: [], sun: [], tmp: [], face: [], edge_at: [], edge_colour: [], dirty: Box.none(), area: Box.none(),
+    }
+    let _ = std.slice.copy_from(mut c.out, c.plate)
+    c
+}
+
+priv fn Canvas.size_for(mut c: Canvas, n: u64) {
+    if c.sx.len() == n { return }
+    c.verts = Vec.filled(n * 8u64, 0.0f32)
+    c.front = Vec.filled(n * 8u64, 0.0f32)
+    c.back = Vec.filled(n * 8u64, 0.0f32)
+    c.sx = Vec.filled(n, 0.0f32)
+    c.sy = Vec.filled(n, 0.0f32)
+    c.open = Vec.filled(n, 0.0f32)
+    c.sun = Vec.filled(n, 0.0f32)
+    c.tmp = Vec.filled(n, 0.0f32)
+    c.face = Vec.filled(n * 2u64, 0i32)
+}
+
+pub fn Canvas.draw(mut c: Canvas, s: bm_xpbd.Sheet, look: Look, pegs: [PegMark]) {
+    c.size_for(s.count())
+    let v = c.v
+    c.shade.draw(v, s)
+    let box = c.place(s)
+    for p in pegs {
+        let r = (0.06f32 * v.scale(p.z)).to_i32() + 2i32
+        let x = v.sx(p.x, p.z).to_i32()
+        let y = v.sy(p.y, p.z).to_i32()
+        box = box.join(Box { x0: x - r, y0: y - r, x1: x + r, y1: y + r })
+    }
+    let next = box.clip(v.w, v.h)
+    let area = next.join(c.dirty).clip(v.w, v.h)
+    c.dirty = next
+    c.area = area
+    if !area.empty() {
+        for y in area.y0.to_u64()..area.y1.to_u64() {
+            let d = c.depth.slice_mut(y * v.w + area.x0.to_u64(), y * v.w + area.x1.to_u64())
+            std.slice.fill(mut d, 0.0f32)
+            let _ = std.slice.copy_from(mut c.out.slice_mut(y * v.w + area.x0.to_u64(), y * v.w + area.x1.to_u64()), c.plate[(y * v.w + area.x0.to_u64())..(y * v.w + area.x1.to_u64())])
+        }
+    }
+    if look.cloth != .Foil { c.light(look, s.cols, s.spacing) }
+    c.triangles(s, look)
+    c.outlines(s)
+    for p in pegs { c.peg(p) }
+}
+
+/// Project the vertices and work out the light on each one.
+priv fn Canvas.place(mut c: Canvas, s: bm_xpbd.Sheet) -> Box {
+    let v = c.v
+    let n = s.count()
+    // Openness: a vertex behind the local average surface sits in a fold.
+    let _ = std.slice.copy_from(mut c.open, s.pz)
+    for _ in 0u32..2u32 { grid_blur(mut c.open, mut c.tmp, s.cols, s.rows, 3u64) }
+    let x0 = 1.0e9f32
+    let y0 = 1.0e9f32
+    let x1 = -1.0e9f32
+    let y1 = -1.0e9f32
+    let mw = c.shade.mw
+    let top_x = mw.to_f32() - 2.01f32
+    let top_y = c.shade.mh.to_f32() - 2.01f32
+    for r in 0u64..s.rows {
+        for q in 0u64..s.cols {
+            let i = r * s.cols + q
+            let x = s.px[i]
+            let y = s.py[i]
+            let z = s.pz[i]
+            let k = v.focus / (EYE - z)
+            let sx = v.middle + (x - v.x) * k
+            let sy = v.centre - (y - v.y) * k
+            c.sx[i] = sx
+            c.sy[i] = sy
+            x0 = std.f32.min(x0, sx)
+            y0 = std.f32.min(y0, sy)
+            x1 = std.f32.max(x1, sx)
+            y1 = std.f32.max(y1, sy)
+            // The lamp, less what other folds block.
+            let (mx, my) = cast(v, x, y, z)
+            let ux = std.f32.clamp(mx, 0.0f32, top_x)
+            let uy = std.f32.clamp(my, 0.0f32, top_y)
+            let ix = ux.to_u64()
+            let iy = uy.to_u64()
+            let fx = ux - ix.to_f32()
+            let fy = uy - iy.to_f32()
+            let at = iy * mw + ix
+            let a = ray(c.shade.top[at], z)
+            let b = ray(c.shade.top[at + 1u64], z)
+            let d = ray(c.shade.top[at + mw], z)
+            let e = ray(c.shade.top[at + mw + 1u64], z)
+            let free = (a + (b - a) * fx) * (1.0f32 - fy) + (d + (e - d) * fx) * fy
+            let g0 = c.shade.sun[at] + (c.shade.sun[at + 1u64] - c.shade.sun[at]) * fx
+            let g1 = c.shade.sun[at + mw] + (c.shade.sun[at + mw + 1u64] - c.shade.sun[at + mw]) * fx
+            let sun = (g0 + (g1 - g0) * fy) * free
+            let deep = std.f32.max(c.open[i] - z, 0.0f32)
+            let open = 1.0f32 / (1.0f32 + deep * 40.0f32)
+            // Close to the wall there is less room for light.
+            let near = std.f32.clamp(0.70f32 + z * 1.8f32, 0.0f32, 1.0f32)
+            let j = i * 8u64
+            c.verts[j] = z
+            c.verts[j + 1u64] = s.nx[i]
+            c.verts[j + 2u64] = s.ny[i]
+            c.sun[i] = sun
+            c.verts[j + 4u64] = q.to_f32() * s.spacing
+            c.verts[j + 5u64] = r.to_f32() * s.spacing
+            c.verts[j + 6u64] = open * near
+            c.verts[j + 7u64] = 0.0f32
+        }
+    }
+    if n == 0u64 { return Box.none() }
+    // The map is coarse, so shadow edges are softened along the cloth.
+    for _ in 0u32..2u32 { grid_blur(mut c.sun, mut c.tmp, s.cols, s.rows, 1u64) }
+    for i in 0u64..n { c.verts[i * 8u64 + 3u64] = c.sun[i] }
+    let lo = -4000.0f32
+    let hi = 9000.0f32
+    Box {
+        x0: std.f32.clamp(x0, lo, hi).to_i32() - 2i32, y0: std.f32.clamp(y0, lo, hi).to_i32() - 2i32,
+        x1: std.f32.clamp(x1, lo, hi).to_i32() + 3i32, y1: std.f32.clamp(y1, lo, hi).to_i32() + 3i32,
+    }
+}
+
+/// How much sun passes a map cell to reach height z.
+@inline(always)
+priv fn ray(top: f32, z: f32) -> f32 {
+    1.0f32 - std.f32.clamp((top - z - 0.012f32) * 38.0f32, 0.0f32, 1.0f32)
+}
+
+priv fn grid_blur(mut a: [f32], mut tmp: [f32], w: u64, h: u64, r: u64) {
+    for j in 0u64..h {
+        let at = j * w
+        let sum = a[at] * r.to_f32()
+        for i in 0u64..r { sum += a[at + i] }
+        for i in 0u64..w {
+            sum += a[at + std.num.min(i + r, w - 1u64)]
+            tmp[at + i] = sum / (r * 2u64 + 1u64).to_f32()
+            sum -= a[at + i.saturating_sub(r)]
+        }
+    }
+    let k = std.simd.f32x4.splat(1.0f32 / (r * 2u64 + 1u64).to_f32())
+    let i = 0u64
+    while i + 4u64 <= w {
+        let sum = std.simd.f32x4.load_slice(tmp, i) * std.simd.f32x4.splat(r.to_f32())
+        for j in 0u64..r { sum = sum + std.simd.f32x4.load_slice(tmp, j * w + i) }
+        for j in 0u64..h {
+            sum = sum + std.simd.f32x4.load_slice(tmp, std.num.min(j + r, h - 1u64) * w + i)
+            std.simd.f32x4.store_slice(sum * k, mut a, j * w + i)
+            sum = sum - std.simd.f32x4.load_slice(tmp, j.saturating_sub(r) * w + i)
+        }
+        i += 4u64
+    }
+}
+
+priv fn Canvas.triangles(mut c: Canvas, s: bm_xpbd.Sheet, look: Look) {
+    let w = s.cols
+    let trim = Trim.of(look.cloth, s)
+    let foil = look.cloth == .Foil
+    let weave = look.weave(c.v.scale(RAIL_Z))
+    for r in 0u64..(s.rows - 1u64) {
+        for q in 0u64..(w - 1u64) {
+            let a = r * w + q
+            let edge = r < 2u64 || q < 2u64 || r + 4u64 > s.rows || q + 4u64 > w || trim.near(r.to_f32() * s.spacing, s.spacing)
+            let upper = turn(c.sx, c.sy, a, a + 1u64, a + w)
+            let lower = turn(c.sx, c.sy, a + 1u64, a + w + 1u64, a + w)
+            c.face[a * 2u64] = upper
+            c.face[a * 2u64 + 1u64] = lower
+            // A convex cell is drawn whole. A folded one is drawn as two triangles.
+            let whole = upper == lower && turn(c.sx, c.sy, a, a + 1u64, a + w + 1u64) == upper && turn(c.sx, c.sy, a, a + w + 1u64, a + w) == upper
+            for half in 0u64..(if whole { 1u64 } else { 2u64 }) {
+                let front = if half == 0u64 { upper > 0i32 } else { lower > 0i32 }
+                let n = if whole { 4u64 } else { 3u64 }
+                let p: [u64; 4] = if whole { [a, a + 1u64, a + w + 1u64, a + w] } else if half == 0u64 { [a, a + 1u64, a + w, a + w] } else { [a + 1u64, a + w + 1u64, a + w, a + w] }
+                if foil {
+                    crumpled(mut c.out, mut c.depth, c.v, c.verts, c.sx, c.sy, look, front, p, n)
+                } else if front {
+                    woven(mut c.out, mut c.depth, c.v, c.front, c.sx, c.sy, weave, trim, edge, front, p, n)
+                } else {
+                    woven(mut c.out, mut c.depth, c.v, c.back, c.sx, c.sy, weave, trim, edge, front, p, n)
+                }
+            }
+        }
+    }
+}
+
+/// 1 when three projected vertices run clockwise on the page, else -1.
+@inline(always)
+priv fn turn(sx: [f32], sy: [f32], a: u64, b: u64, c: u64) -> i32 {
+    if (sx[b] - sx[a]) * (sy[c] - sy[a]) - (sx[c] - sx[a]) * (sy[b] - sy[a]) > 0.0f32 { 1i32 } else { -1i32 }
+}
+
+/// Hems and woven bands, which follow the cloth's own coordinates.
+@derive(Copy)
+pub struct Trim {
+    width: f32
+    length: f32
+    cloth: Cloth
+}
+
+pub fn Trim.of(cloth: Cloth, s: bm_xpbd.Sheet) -> Trim {
+    Trim { width: (s.cols - 1u64).to_f32() * s.spacing, length: (s.rows - 1u64).to_f32() * s.spacing, cloth: cloth }
+}
+
+/// A display colour with a dye applied to the light behind it.
+@inline
+priv fn tinted(shown: simd<f32, 4>, dye: simd<f32, 4>) -> simd<f32, 4> {
+    let white = std.simd.f32x4.splat(WHITE)
+    let seen = std.simd.f32x4.min(shown, std.simd.f32x4.splat(WHITE - 1.0f32))
+    // The tone curve is x / (x + k), so its k cancels here.
+    let x = seen / (white - seen) * dye
+    x / (x + std.simd.f32x4.splat(1.0f32)) * white
+}
+
+priv fn Trim.near(t: Trim, v: f32, d: f32) -> bool {
+    if t.cloth != .Linen { return false }
+    let u = t.length - v
+    u > 0.12f32 - d * 2.0f32 && u < 0.36f32 + d * 2.0f32
+}
+
+/// Light kept in red, green and blue at four points of the cloth.
+@inline
+priv fn Trim.dye(t: Trim, u: simd<f32, 4>, v: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let end = std.simd.f32x4.splat(t.length) - v
+    let side = std.simd.f32x4.min(u, std.simd.f32x4.splat(t.width) - u)
+    let d = std.simd.f32x4.min(side, std.simd.f32x4.min(v, end))
+    // A folded hem: a double layer, then a row of stitches.
+    let fold = std.simd.f32x4.splat(if t.cloth == .Silk { 0.009f32 } else { 0.020f32 })
+    let k = std.simd.f32x4.select(d < fold, std.simd.f32x4.splat(0.90f32), one)
+    k = k * (one - std.simd.f32x4.splat(0.32f32) * (one - rise(0.0006f32, 0.0022f32, std.simd.f32x4.abs(d - fold))))
+    if t.cloth != .Linen { return (k, k, k) }
+    let band = rise(0.150f32, 0.152f32, end) * (one - rise(0.205f32, 0.207f32, end))
+    band = band + rise(0.222f32, 0.224f32, end) * (one - rise(0.234f32, 0.236f32, end))
+    band = band + rise(0.251f32, 0.253f32, end) * (one - rise(0.263f32, 0.265f32, end))
+    (k * (one - band * std.simd.f32x4.splat(0.90f32)), k * (one - band * std.simd.f32x4.splat(0.85f32)), k * (one - band * std.simd.f32x4.splat(0.76f32)))
+}
+
+/// `smooth` for four values.
+@inline(always)
+priv fn rise(a: f32, b: f32, x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = std.simd.f32x4.clamp((x - std.simd.f32x4.splat(a)) * std.simd.f32x4.splat(1.0f32 / (b - a)), 0.0f32, 1.0f32)
+    t * t * (std.simd.f32x4.splat(3.0f32) - t - t)
+}
+
+priv const NOISE: [f32; 16] = [
+    0.03f32, 0.53f32, 0.16f32, 0.66f32, 0.78f32, 0.28f32, 0.91f32, 0.41f32,
+    0.22f32, 0.72f32, 0.09f32, 0.59f32, 0.97f32, 0.47f32, 0.84f32, 0.34f32,
+]
+
+/// One side of a patch, stepped down the page a row at a time.
+@derive(Copy)
+priv struct Side {
+    /// The vertex this side runs to, and its height on the page.
+    at: u64
+    y: f32
+    x: f32
+    run: f32
+    a: simd<f32, 4>
+    b: simd<f32, 4>
+    da: simd<f32, 4>
+    db: simd<f32, 4>
+}
+
+/// The side from vertex i to vertex j, with its values at row centre cy.
+@inline
+priv fn Side.along(verts: [f32], sx: [f32], sy: [f32], i: u64, j: u64, next: u64, cy: f32) -> Side {
+    let rise = 1.0f32 / std.f32.max(sy[j] - sy[i], 1.0e-6f32)
+    let k = std.simd.f32x4.splat(rise)
+    let a = std.simd.f32x4.load_slice(verts, i * 8u64)
+    let b = std.simd.f32x4.load_slice(verts, i * 8u64 + 4u64)
+    let da = (std.simd.f32x4.load_slice(verts, j * 8u64) - a) * k
+    let db = (std.simd.f32x4.load_slice(verts, j * 8u64 + 4u64) - b) * k
+    let run = (sx[j] - sx[i]) * rise
+    let t = cy - sy[i]
+    let vt = std.simd.f32x4.splat(t)
+    Side { at: next, y: sy[j], x: sx[i] + run * t, run: run, a: a + da * vt, b: b + db * vt, da: da, db: db }
+}
+
+/// Draw a convex patch of foil with three or four vertices, row by row. Values run along
+/// the two sides and then across, so neighbouring patches meet without seams.
+/// Integer steps stay far below their limits, so they may wrap.
+@overflow(wrap)
+priv fn crumpled(
+    mut out: [u32], mut depth: [f32], v: View, verts: [f32], sx: [f32], sy: [f32],
+    look: Look, front: bool, p: [u64; 4], n: u64,
+) {
+    let top = 0u64
+    let low = sy[p[0u64]]
+    let high = low
+    for i in 1u64..n {
+        let y = sy[p[i]]
+        if y < low {
+            low = y
+            top = i
+        }
+        if y > high { high = y }
+    }
+    let fw = v.w.to_f32()
+    let fh = v.h.to_f32()
+    if high < 0.0f32 || low > fh { return }
+    let ya = std.f32.max(std.f32.ceil(low - 0.5f32), 0.0f32).to_i32()
+    let yb = std.f32.min(std.f32.ceil(high - 0.5f32), fh).to_i32()
+    if ya >= yb { return }
+    // Threads thinner than a pixel fade to their average.
+    let ex = sx[p[1u64]] - sx[p[0u64]]
+    let ey = sy[p[1u64]] - sy[p[0u64]]
+    let gx = sx[p[n - 1u64]] - sx[p[0u64]]
+    let gy = sy[p[n - 1u64]] - sy[p[0u64]]
+    let size = std.f32.sqrt(std.f32.min(ex * ex + ey * ey, gx * gx + gy * gy))
+    let detail = std.f32.clamp(1.55f32 - PITCH * GRAIN * 0.55f32 / std.f32.max(size, 0.1f32), 0.0f32, 1.0f32)
+    let turn = std.simd.f32x4.splat(if front { 1.0f32 } else { -1.0f32 })
+    let ball = if front { 0u32 } else { 65536u32 }
+    let fine = std.simd.f32x4.splat(detail)
+    let bounce = std.simd.f32x4.from_array(look.bounce)
+    let tile: [f32] = look.tile
+    let light: [f32] = look.light
+    let down = if top + 1u64 == n { 0u64 } else { top + 1u64 }
+    let back = if top == 0u64 { n - 1u64 } else { top - 1u64 }
+    // Vertices run clockwise when the face points here, so the next one is on the right.
+    let start = ya.to_f32() + 0.5f32
+    let s = Side.along(verts, sx, sy, p[top], p[down], down, start)
+    let t = Side.along(verts, sx, sy, p[top], p[back], back, start)
+    for y in ya..yb {
+        let cy = y.to_f32() + 0.5f32
+        while cy >= s.y {
+            let k = if s.at + 1u64 == n { 0u64 } else { s.at + 1u64 }
+            if sy[p[k]] < s.y || k == top { break }
+            s = Side.along(verts, sx, sy, p[s.at], p[k], k, cy)
+        }
+        while cy >= t.y {
+            let k = if t.at == 0u64 { n - 1u64 } else { t.at - 1u64 }
+            if sy[p[k]] < t.y || k == top { break }
+            t = Side.along(verts, sx, sy, p[t.at], p[k], k, cy)
+        }
+        let xl = if front { t.x } else { s.x }
+        let xr = if front { s.x } else { t.x }
+        let xa = std.f32.max(std.f32.ceil(xl - 0.5f32), 0.0f32).to_i32()
+        let xb = std.f32.min(std.f32.ceil(xr - 0.5f32), fw).to_i32()
+        let al = if front { t.a } else { s.a }
+        let bl = if front { t.b } else { s.b }
+        let ar = if front { s.a } else { t.a }
+        let br = if front { s.b } else { t.b }
+        s.x = s.x + s.run
+        s.a = s.a + s.da
+        s.b = s.b + s.db
+        t.x = t.x + t.run
+        t.a = t.a + t.da
+        t.b = t.b + t.db
+        if xa >= xb { continue }
+        // A sliver narrower than two pixels takes its middle value, not a steep slope.
+        let wide = xr - xl
+        let across = std.simd.f32x4.splat(if wide > 2.0f32 { 1.0f32 / wide } else { 0.0f32 })
+        let ax = (ar - al) * across
+        let bx = (br - bl) * across
+        let first = xa & -2i32
+        let from = std.simd.f32x4.splat(first.to_f32() + 1.0f32 - xl)
+        let a = al + ax * from
+        let b = bl + bx * from
+        if wide <= 2.0f32 {
+            let mid = std.simd.f32x4.splat(0.5f32)
+            a = (al + ar) * mid
+            b = (bl + br) * mid
+        }
+        let step_a = ax + ax
+        let step_b = bx + bx
+        let dz = std.simd.f32x4.lane(ax, 0u64) * 0.5f32
+        let row = y.to_u64() * v.w
+        let dither = (y & 3i32).to_u64() * 4u64
+        let x = first
+        while x < xb {
+            let z = std.simd.f32x4.lane(a, 0u64)
+            let at = row + x.to_u64()
+            let left = x >= xa && z - dz > depth[at]
+            let right = x + 1i32 < xb && z + dz > depth[at + 1u64]
+            if left || right {
+                let n0 = NOISE[dither | (x & 3i32).to_u64()]
+                let n1 = NOISE[dither | ((x + 1i32) & 3i32).to_u64()]
+                let ha = ax * std.simd.f32x4.splat(0.5f32)
+                let hb = bx * std.simd.f32x4.splat(0.5f32)
+                if left {
+                    depth[at] = z - dz
+                    out[at] = mirror(tile, light, a - ha, b - hb, turn, fine, ball, bounce, n0)
+                }
+                if right {
+                    depth[at + 1u64] = z + dz
+                    out[at + 1u64] = mirror(tile, light, a + ha, b + hb, turn, fine, ball, bounce, n1)
+                }
+            }
+            a = a + step_a
+            b = b + step_b
+            x += 2i32
+        }
+    }
+}
+
+/// One pixel of foil.
+@inline(always)
+priv fn mirror(
+    tile: [f32], light: [f32], a: simd<f32, 4>, b: simd<f32, 4>,
+    turn: simd<f32, 4>, fine: simd<f32, 4>, ball: u32, bounce: simd<f32, 4>, noise: f32,
+) -> u32 {
+    let uv = b * std.simd.f32x4.splat(GRAIN) + std.simd.f32x4.splat(8.0f32)
+    pack(film(lit(tile, light, a, b, uv, turn, fine, ball, bounce, noise + 127.5f32)), noise)
+}
+
+/// Light leaving the cloth: the room, less what folds hide, and the sun.
+@inline(always)
+@overflow(wrap)
+priv fn lit(
+    tile: [f32], light: [f32], a: simd<f32, 4>, b: simd<f32, 4>, uv: simd<f32, 4>,
+    turn: simd<f32, 4>, fine: simd<f32, 4>, ball: u32, bounce: simd<f32, 4>, middle: f32,
+) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let snap = std.simd.f32x4.splat(SNAP)
+    let cell = bits(uv - half + snap) & std.simd.u32x4.splat(511u32)
+    let near = (std.simd.u32x4.lane(cell, 1u64) * 512u32 + std.simd.u32x4.lane(cell, 0u64)).to_u64() * 4u64
+    let lean = std.simd.f32x4.load_slice(tile, near)
+    let way = bits(std.simd.f32x4.clamp((a * turn + lean * fine) * std.simd.f32x4.splat(128.0f32) + std.simd.f32x4.splat(middle - 0.5f32), 0.0f32, 255.0f32) + snap) & std.simd.u32x4.splat(255u32)
+    let k = ((ball + std.simd.u32x4.lane(way, 2u64) * 256u32 + std.simd.u32x4.lane(way, 1u64)) * 8u32).to_u64()
+    let open = std.simd.f32x4.splat(std.simd.f32x4.lane(b, 2u64))
+    // Light deep in a fold has met the cloth before and takes its colour.
+    let all = std.simd.f32x4.load_slice(light, k) * open * (one + bounce * (one - open))
+    all + std.simd.f32x4.load_slice(light, k + 4u64) * std.simd.f32x4.splat(std.simd.f32x4.lane(a, 3u64))
+}
+
+/// The colour of each vertex on both sides, as shown on the page.
+@overflow(wrap)
+priv fn Canvas.light(mut c: Canvas, look: Look, cols: u64, spacing: f32) {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let bounce = std.simd.f32x4.from_array(look.bounce)
+    let light: [f32] = look.light
+    let texel = spacing * look.weave(c.v.scale(RAIL_Z)).per_metre
+    let top = BALL.to_f32() - 1.01f32
+    let half = BALL.to_f32() * 0.5f32
+    for i in 0u64..c.sx.len() {
+        let j = i * 8u64
+        let open = std.simd.f32x4.splat(c.verts[j + 6u64])
+        let shade = open * (one + bounce * (one - open))
+        let direct = std.simd.f32x4.splat(c.verts[j + 3u64])
+        for side in 0u64..2u64 {
+            let turn = if side == 0u64 { half } else { -half }
+            let x = std.f32.clamp(c.verts[j + 1u64] * turn + half - 0.5f32, 0.0f32, top)
+            let y = std.f32.clamp(c.verts[j + 2u64] * turn + half - 0.5f32, 0.0f32, top)
+            let k = ((y.to_u64() + side * BALL) * BALL + x.to_u64()) * 8u64
+            let fx = std.simd.f32x4.splat(x - std.f32.floor(x))
+            let fy = std.simd.f32x4.splat(y - std.f32.floor(y))
+            let seen = film(ball_at(light, k, fx, fy) * shade + ball_at(light, k + 4u64, fx, fy) * direct)
+            let u = (i % cols).to_f32() * texel + 8.0f32
+            let w = (i / cols).to_f32() * texel + 8.0f32
+            if side == 0u64 { keep(mut c.front, j, seen, c.verts[j], u, w) } else { keep(mut c.back, j, seen, c.verts[j], u, w) }
+        }
+    }
+}
+
+@inline(always)
+priv fn keep(mut to: [f32], j: u64, seen: simd<f32, 4>, z: f32, u: f32, v: f32) {
+    std.simd.f32x4.store_slice(seen, mut to, j)
+    to[j + 3u64] = z
+    to[j + 4u64] = u
+    to[j + 5u64] = v
+}
+
+/// Bilinear sample of a table of light, starting at entry k.
+@inline(always)
+priv fn ball_at(table: [f32], k: u64, fx: simd<f32, 4>, fy: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.load_slice(table, k)
+    let b = std.simd.f32x4.load_slice(table, k + 8u64)
+    let c = std.simd.f32x4.load_slice(table, k + BALL * 8u64)
+    let d = std.simd.f32x4.load_slice(table, k + BALL * 8u64 + 8u64)
+    let up = a + (b - a) * fx
+    up + (c + (d - c) * fx - up) * fy
+}
+
+@inline(always)
+priv fn all4(v: simd<f32, 4>, k: u64) -> simd<f32, 4> { std.simd.f32x4.splat(std.simd.f32x4.lane(v, k)) }
+
+/// Draw a convex patch of woven cloth, four pixels at a time.
+@overflow(wrap)
+priv fn woven(
+    mut out: [u32], mut depth: [f32], v: View, verts: [f32], sx: [f32], sy: [f32],
+    weave: Weave, trim: Trim, edge: bool, front: bool, p: [u64; 4], n: u64,
+) {
+    let top = 0u64
+    let low = sy[p[0u64]]
+    let high = low
+    for i in 1u64..n {
+        let y = sy[p[i]]
+        if y < low {
+            low = y
+            top = i
+        }
+        if y > high { high = y }
+    }
+    let fw = v.w.to_f32()
+    let fh = v.h.to_f32()
+    if high < 0.0f32 || low > fh { return }
+    let ya = std.f32.max(std.f32.ceil(low - 0.5f32), 0.0f32).to_i32()
+    let yb = std.f32.min(std.f32.ceil(high - 0.5f32), fh).to_i32()
+    if ya >= yb { return }
+    // Threads thinner than a pixel fade to their average.
+    let ex = sx[p[1u64]] - sx[p[0u64]]
+    let ey = sy[p[1u64]] - sy[p[0u64]]
+    let gx = sx[p[n - 1u64]] - sx[p[0u64]]
+    let gy = sy[p[n - 1u64]] - sy[p[0u64]]
+    let size = std.f32.sqrt(std.f32.min(ex * ex + ey * ey, gx * gx + gy * gy))
+    let detail = std.f32.clamp(1.55f32 - PITCH * weave.per_metre * 0.55f32 / std.f32.max(size, 0.1f32), 0.0f32, 1.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let fine = std.simd.f32x4.splat(detail)
+    let level = std.simd.f32x4.splat(2.0f32 / 255.0f32)
+    let dim = std.simd.f32x4.splat(-1.0f32 / WHITE)
+    let ramp = std.simd.f32x4.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32])
+    let mask = std.simd.u32x4.splat(weave.size.to_u32() - 1u32)
+    let across = std.simd.u32x4.splat(weave.size.to_u32())
+    let snap = std.simd.f32x4.splat(SNAP)
+    let eight = std.simd.f32x4.splat(8.0f32)
+    let metre = std.simd.f32x4.splat(1.0f32 / weave.per_metre)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let byte = std.simd.u32x4.splat(255u32)
+    let solid = std.simd.u32x4.splat(0xff000000u32)
+    let texels: [u32] = weave.texels
+    let down = if top + 1u64 == n { 0u64 } else { top + 1u64 }
+    let back = if top == 0u64 { n - 1u64 } else { top - 1u64 }
+    // Vertices run clockwise when the face points here, so the next one is on the right.
+    let start = ya.to_f32() + 0.5f32
+    let s = Side.along(verts, sx, sy, p[top], p[down], down, start)
+    let t = Side.along(verts, sx, sy, p[top], p[back], back, start)
+    for y in ya..yb {
+        let cy = y.to_f32() + 0.5f32
+        while cy >= s.y {
+            let k = if s.at + 1u64 == n { 0u64 } else { s.at + 1u64 }
+            if sy[p[k]] < s.y || k == top { break }
+            s = Side.along(verts, sx, sy, p[s.at], p[k], k, cy)
+        }
+        while cy >= t.y {
+            let k = if t.at == 0u64 { n - 1u64 } else { t.at - 1u64 }
+            if sy[p[k]] < t.y || k == top { break }
+            t = Side.along(verts, sx, sy, p[t.at], p[k], k, cy)
+        }
+        let xl = if front { t.x } else { s.x }
+        let xr = if front { s.x } else { t.x }
+        let al = if front { t.a } else { s.a }
+        let bl = if front { t.b } else { s.b }
+        let ar = if front { s.a } else { t.a }
+        let br = if front { s.b } else { t.b }
+        s.x = s.x + s.run
+        s.a = s.a + s.da
+        s.b = s.b + s.db
+        t.x = t.x + t.run
+        t.a = t.a + t.da
+        t.b = t.b + t.db
+        let xa = std.f32.max(std.f32.ceil(xl - 0.5f32), 0.0f32).to_i32()
+        let xb = std.f32.min(std.f32.ceil(xr - 0.5f32), fw).to_i32()
+        if xa >= xb { continue }
+        // A sliver narrower than two pixels takes its middle value, not a steep slope.
+        let wide = xr - xl
+        let slope = std.simd.f32x4.splat(if wide > 2.0f32 { 1.0f32 / wide } else { 0.0f32 })
+        let da = (ar - al) * slope
+        let db = (br - bl) * slope
+        let mid = std.simd.f32x4.splat(if wide > 2.0f32 { 0.0f32 } else { 0.5f32 })
+        let a = al + (ar - al) * mid
+        let b = bl + (br - bl) * mid
+        let from = std.simd.f32x4.splat(xl)
+        let lo = std.simd.f32x4.splat(xa.to_f32())
+        let hi = std.simd.f32x4.splat(xb.to_f32())
+        let row = y.to_u64() * v.w
+        let noise = std.simd.f32x4.load_slice(NOISE, (y & 3i32).to_u64() * 4u64)
+        let az = all4(a, 3u64)
+        let dz = all4(da, 3u64)
+        let r0 = all4(a, 0u64)
+        let r1 = all4(da, 0u64)
+        let g0 = all4(a, 1u64)
+        let g1 = all4(da, 1u64)
+        let e0 = all4(a, 2u64)
+        let e1 = all4(da, 2u64)
+        let tu0 = all4(b, 0u64)
+        let tu1 = all4(db, 0u64)
+        let tv0 = all4(b, 1u64)
+        let tv1 = all4(db, 1u64)
+        let x = xa & -4i32
+        while x < xb {
+            let at = row + x.to_u64()
+            let cx = std.simd.f32x4.splat(x.to_f32()) + ramp
+            let d = cx - from
+            let z = az + dz * d
+            let old = std.simd.f32x4.load_slice(depth, at)
+            let on = (cx > lo) & (cx < hi) & (z > old)
+            x += 4i32
+            if !std.simd.boolx4.any(on) { continue }
+            // One texel holds its three neighbours too, so one read is enough.
+            let tu = tu0 + tu1 * d
+            let tv = tv0 + tv1 * d
+            let iu = tu - half + snap
+            let iv = tv - half + snap
+            let fu = tu - (iu - snap)
+            let fv = tv - (iv - snap)
+            let k = (bits(iv) & mask) * across + (bits(iu) & mask)
+            let q = std.simd.u32x4.from_array([
+                texels[std.simd.u32x4.lane(k, 0u64).to_u64()], texels[std.simd.u32x4.lane(k, 1u64).to_u64()],
+                texels[std.simd.u32x4.lane(k, 2u64).to_u64()], texels[std.simd.u32x4.lane(k, 3u64).to_u64()],
+            ])
+            let t0 = std.simd.u32x4.to_f32(q & byte)
+            let t1 = std.simd.u32x4.to_f32((q >> std.simd.u32x4.splat(8u32)) & byte)
+            let t2 = std.simd.u32x4.to_f32((q >> std.simd.u32x4.splat(16u32)) & byte)
+            let t3 = std.simd.u32x4.to_f32(q >> std.simd.u32x4.splat(24u32))
+            let up = t0 + (t1 - t0) * fu
+            let m = ((up + (t2 + (t3 - t2) * fu - up) * fv) * level - one) * fine
+            // A small change in brightness, seen through the tone curve.
+            let r = r0 + r1 * d
+            let g = g0 + g1 * d
+            let e = e0 + e1 * d
+            r = r + r * (one + r * dim) * m
+            g = g + g * (one + g * dim) * m
+            e = e + e * (one + e * dim) * m
+            if edge {
+                let (kr, kg, ke) = trim.dye((tu - eight) * metre, (tv - eight) * metre)
+                r = tinted(r, kr)
+                g = tinted(g, kg)
+                e = tinted(e, ke)
+            }
+            let ink = channel(r, noise) | (channel(g, noise) << std.simd.u32x4.splat(8u32)) | (channel(e, noise) << std.simd.u32x4.splat(16u32)) | solid
+            std.simd.f32x4.store_slice(std.simd.f32x4.select(on, z, old), mut depth, at)
+            std.simd.u32x4.store_slice(std.simd.u32x4.select(on, ink, std.simd.u32x4.load_slice(out, at)), mut out, at)
+        }
+    }
+}
+
+/// Whole display steps, 0 to 255, after adding the dither.
+@inline(always)
+priv fn channel(v: simd<f32, 4>, noise: simd<f32, 4>) -> simd<u32, 4> {
+    let step = std.simd.f32x4.clamp(v + noise - std.simd.f32x4.splat(0.5f32), 0.0f32, 255.0f32)
+    bits(step + std.simd.f32x4.splat(SNAP)) & std.simd.u32x4.splat(255u32)
+}
+
+/// Find silhouette edges and blend across them by coverage.
+priv fn Canvas.outlines(mut c: Canvas, s: bm_xpbd.Sheet) {
+    let w = s.cols
+    c.edge_at.clear()
+    c.edge_colour.clear()
+    for r in 0u64..(s.rows - 1u64) {
+        for q in 0u64..(w - 1u64) {
+            let a = r * w + q
+            let upper = c.face[a * 2u64]
+            let lower = c.face[a * 2u64 + 1u64]
+            // The diagonal, then the edges shared with the cells above and left.
+            if upper != lower { c.edge(a + 1u64, a + w, a, a + w + 1u64, false) }
+            if r == 0u64 {
+                c.edge(a, a + 1u64, a + w, a + w, true)
+            } else if c.face[(a - w) * 2u64 + 1u64] != upper {
+                c.edge(a, a + 1u64, a + w, a + 1u64 - w, false)
+            }
+            if q == 0u64 {
+                c.edge(a, a + w, a + 1u64, a + 1u64, true)
+            } else if c.face[(a - 1u64) * 2u64 + 1u64] != upper {
+                c.edge(a, a + w, a + 1u64, a + w - 1u64, false)
+            }
+            if r + 2u64 == s.rows { c.edge(a + w, a + w + 1u64, a + 1u64, a + 1u64, true) }
+            if q + 2u64 == w { c.edge(a + 1u64, a + w + 1u64, a + w, a + w, true) }
+        }
+    }
+    for i in 0u64..c.edge_at.len() { c.out[c.edge_at[i].to_u64()] = c.edge_colour[i] }
+}
+
+/// Edge i-j with the cloth on the side of vertex k (and of m, unless it is a border).
+priv fn Canvas.edge(mut c: Canvas, i: u64, j: u64, k: u64, m: u64, border: bool) {
+    let x0 = c.sx[i]
+    let y0 = c.sy[i]
+    let x1 = c.sx[j]
+    let y1 = c.sy[j]
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let long = std.f32.max(std.f32.abs(dx), std.f32.abs(dy))
+    if long < 0.05f32 || long > 400.0f32 { return }
+    let ox = c.sx[k]
+    let oy = c.sy[k]
+    let side = dx * (oy - y0) - dy * (ox - x0)
+    let z0 = c.verts[i * 8u64]
+    let z1 = c.verts[j * 8u64]
+    let w = c.v.w.to_i32()
+    let h = c.v.h.to_i32()
+    if std.f32.abs(dy) >= std.f32.abs(dx) {
+        let lo = std.f32.min(y0, y1)
+        let hi = std.f32.max(y0, y1)
+        let a = std.f32.max(std.f32.ceil(lo - 0.5f32), 0.0f32).to_i32()
+        let b = std.f32.min(std.f32.ceil(hi - 0.5f32), h.to_f32()).to_i32()
+        // Is the cloth to the right of the edge?
+        let right = (side < 0.0f32) == (dy > 0.0f32)
+        for y in a..b {
+            let t = (y.to_f32() + 0.5f32 - y0) / dy
+            let xe = x0 + dx * t
+            let px = std.f32.floor(xe)
+            c.smooth_px(px.to_i32(), y, xe - px, right, 1i32, 0i32, z0 + (z1 - z0) * t, w, h)
+        }
+    } else {
+        let lo = std.f32.min(x0, x1)
+        let hi = std.f32.max(x0, x1)
+        let a = std.f32.max(std.f32.ceil(lo - 0.5f32), 0.0f32).to_i32()
+        let b = std.f32.min(std.f32.ceil(hi - 0.5f32), w.to_f32()).to_i32()
+        let below = (side > 0.0f32) == (dx > 0.0f32)
+        for x in a..b {
+            let t = (x.to_f32() + 0.5f32 - x0) / dx
+            let ye = y0 + dy * t
+            let py = std.f32.floor(ye)
+            c.smooth_px(x, py.to_i32(), ye - py, below, 0i32, 1i32, z0 + (z1 - z0) * t, w, h)
+        }
+    }
+}
+
+/// The edge crosses pixel (x, y) at `cut`, 0..1 along (sx, sy). `after` says the cloth lies past it.
+priv fn Canvas.smooth_px(mut c: Canvas, x: i32, y: i32, cut: f32, after: bool, sx: i32, sy: i32, z: f32, w: i32, h: i32) {
+    if x < 1i32 || y < 1i32 || x + 1i32 >= w || y + 1i32 >= h { return }
+    let at = (y * w + x).to_u64()
+    let step = (sy * w + sx).to_u64()
+    let cover = if after { 1.0f32 - cut } else { cut }
+    let inner = if after { at + step } else { at - step }
+    let outer = if after { at - step } else { at + step }
+    let near = 0.03f32
+    if cover >= 0.5f32 {
+        // The pixel shows cloth; let some of what is behind in.
+        if std.f32.abs(c.depth[at] - z) > near || c.depth[outer] > z + 0.002f32 { return }
+        c.edge_at.push(at.to_u32())
+        c.edge_colour.push(blend(c.out[at], c.out[outer], 1.0f32 - cover))
+    } else {
+        // The pixel shows what is behind; let some cloth in.
+        if std.f32.abs(c.depth[inner] - z) > near || c.depth[at] > z + 0.002f32 { return }
+        c.edge_at.push(at.to_u32())
+        c.edge_colour.push(blend(c.out[at], c.out[inner], cover))
+    }
+}
+
+/// One clip on the rail. `open` runs from 0, shut, to 1.
+@derive(Copy)
+pub struct PegMark {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub open: f32
+    pub hot: bool
+}
+
+/// Is there cloth at this point of the canvas?
+pub fn Canvas.covers(c: Canvas, x: f64, y: f64) -> bool {
+    if x < 0.0 || y < 0.0 || x >= c.v.w.to_f64() || y >= c.v.h.to_f64() { return false }
+    c.depth[y.to_u64() * c.v.w + x.to_u64()] > 0.0f32
+}
+
+/// The background colour with the rail across it.
+priv fn stage_plate(v: View) -> Vec<u32> {
+    let ink = Ink.new()
+    let plate = Vec.filled(v.w * v.h, ink.bed)
+    let y = v.sy(RAIL_Y, RAIL_Z)
+    let r = std.f32.max(0.0060f32 * v.scale(RAIL_Z), 1.2f32)
+    for j in (y - r - 2.0f32).to_i32()..((y + r + 3.0f32).to_i32()) {
+        if j < 0i32 || j >= v.h.to_i32() { continue }
+        let t = (j.to_f32() + 0.5f32 - y) / r
+        let cover = std.f32.clamp((1.0f32 - std.f32.abs(t)) * r + 0.5f32, 0.0f32, 1.0f32)
+        if cover <= 0.0f32 { continue }
+        let light = 0.32f32 + 0.68f32 * smooth(0.75f32, 0.0f32, std.f32.abs(t + 0.35f32))
+        let c = blend(ink.bed, blend(ink.bed, ink.soft, light), cover)
+        for i in 0u64..v.w { plate[j.to_u64() * v.w + i] = c }
+    }
+    plate
+}
+
+/// A square clip on the rail. An open one, or the one under the pointer, is orange.
+priv fn Canvas.peg(mut c: Canvas, p: PegMark) {
+    let v = c.v
+    let s = v.scale(p.z)
+    let ink = Ink.new()
+    let cx = v.sx(p.x, p.z)
+    let half = std.f32.max(0.0095f32 * s, 3.0f32)
+    let top = v.sy(RAIL_Y, RAIL_Z) - std.f32.max(0.013f32 * s, 4.0f32)
+    // An open clip is cut short, away from the cloth.
+    let low = v.sy(p.y, p.z) + (0.012f32 - 0.030f32 * p.open) * s
+    let body = if p.hot || p.open > 0.5f32 { ink.signal } else { ink.text }
+    block(mut c.out, v.w, v.h, cx - half, top, cx + half, low, body)
+    // The slot between its jaws.
+    let slot = std.f32.max(0.0016f32 * s, 0.5f32)
+    block(mut c.out, v.w, v.h, cx - slot, low - (low - top) * 0.45f32, cx + slot, low, ink.bed)
+}
+
+/// Room for every outline pixel a crumpled cloth can have at this size.
+pub fn Canvas.reserve(mut c: Canvas) {
+    let n = c.v.w * c.v.h / 2u64
+    c.edge_at.reserve(n)
+    c.edge_colour.reserve(n)
+}

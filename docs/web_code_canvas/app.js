@@ -627,8 +627,7 @@ function minimapScrub(clientY) {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
-  const resp = await fetch("./code_canvas.wasm");
+  const [resp] = await Promise.all([fetch("./code_canvas.wasm"), StudioUI.loadFonts()]);
   const wasmBytes = await resp.arrayBuffer();
   wasmKB = (wasmBytes.byteLength / 1024).toFixed(1);
   const { instance } = await WebAssembly.instantiate(wasmBytes, {});

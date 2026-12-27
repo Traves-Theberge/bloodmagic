@@ -629,18 +629,18 @@ step_studio(dt_ms); run_oklch_audit();`
   {
     id: "fluid_sdf",
     cmdId: 16,
-    name: "Fluid + SDF Studio",
-    primitive: "bm_fluid_fx + bm_sdf3d + bm_layout_grid",
-    wasmSize: "20.3 KB",
-    wasmBytes: "20,813 B",
-    gpuMs: "0.65 ms",
-    wgslLines: "Navier-Stokes + CSG Gyroid + CSS Grid 2D",
+    name: "Floating Ink",
+    primitive: "bm_marbling",
+    wasmSize: "910 KB",
+    wasmBytes: "910 KB",
+    wgslLines: "Paper marbling in a tray",
+    summary: "Paper marbling in a tray",
+    metrics: [["Patterns", "Suminagashi, Ebru, Nonpareil"], ["Export", "A4 at 300 ppi"]],
+    preview: "./covers/fluid_sdf.webp",
     href: "./web_fluid_sdf/",
-    tagline: "Interactive 2D Eulerian Stable Fluids (vorticity/curl/Jacobi), CSG 3D SDF sphere-trace raymarcher (gyroid/soft shadows/AO) & 2D CSS-Grid auto-fit/dense/RTL solver.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.65 ms Metal",
-    code: `// web_fluid_sdf — zero-import fluid + SDF + grid engine
-set_mode(0); fluid_burst(0.5, 0.5);
-step_studio(dt_ms);`
+    tagline: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_marbling`
   },
   {
     id: "vfx_icons",
@@ -693,18 +693,18 @@ step_studio(dt_ms);`
   {
     id: "xpbd_motion",
     cmdId: 20,
-    name: "Physics & Motion Studio",
-    primitive: "bm_xpbd + bm_motion_machine + bm_spatial_audio + bm_reaction_fx",
-    wasmSize: "20.2 KB",
-    wasmBytes: "20,688 B",
-    gpuMs: "0.63 ms",
-    wgslLines: "XPBD Cloth + Motion FSM + Gray-Scott + Binaural 3D",
+    name: "Drape",
+    primitive: "bm_xpbd",
+    wasmSize: "829 KB",
+    wasmBytes: "829 KB",
+    wgslLines: "One hanging cloth, four fabrics",
+    summary: "One hanging cloth, four fabrics",
+    metrics: [["Points", "8,448"], ["Steps", "480 a second"]],
+    preview: "./covers/xpbd_motion.webp",
     href: "./web_xpbd_motion/",
-    tagline: "XPBD cloth & sphere collider, Rive-style motion state machine, Gray-Scott reaction-diffusion brush & window.__bloodmagic automation (15/15).",
-    guarantees: "caps: [] · 0 WASM imports · 28 exports · 0.63 ms Metal",
-    code: `// web_xpbd_motion — zero-import physics + motion + RD
-set_mode(2); gs_brush(0.5, 0.5, 1);
-step_studio(dt_ms);`
+    tagline: "Pull a hanging cloth, open its clips or send a gust through it. Silk, linen, wool and foil each have their own weight, stiffness and sheen.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_xpbd`
   },
   {
     id: "avatar_voxel",
@@ -1274,18 +1274,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "genomics_bio",
     cmdId: 65,
-    name: "Genomics Bio Studio",
-    tag: "BLOSUM62-FM / NJ-PHYLO / ZUKER-RNA / PROTEIN-BIOPHYS",
-    primitive: "bm_seq_align + bm_phylo_tree + bm_rna_fold + bm_protein_chem",
-    wasmSize: "32.0 KB",
-    wasmBytes: "32,747 B",
-    gpuMs: "0.77 ms",
-    wgslLines: "Gotoh SW/NW + FM-Index + NJ/UPGMA Tree + Zuker/McCaskill RNA + Kyte-Doolittle/pI",
+    name: "Fold",
+    primitive: "bm_rna_fold",
+    wasmSize: "963 KB",
+    wasmBytes: "963 KB",
+    wgslLines: "An RNA strand finds its shape",
+    summary: "An RNA strand finds its shape",
+    metrics: [["Energies", "Turner 2004"], ["Checked", "Measured structures"]],
+    preview: "./covers/genomics_bio.webp",
     href: "./web_genomics_bio/",
-    tagline: "Studio #75 Milestone — Bioinformatics & computational genomics: BLOSUM62/DNA Gotoh alignment & FM-Index, NJ/UPGMA phylogenetics, Zuker MFE + McCaskill RNA arcs & protein pI/TM-helix biophysics.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.77 ms Metal",
-    code: `// web_genomics_bio — zero-import Align/FM + Phylo NJ + RNA Zuker + Protein Chem
-set_mode(0); step_studio(0.016);`
+    tagline: "Change a letter, pull the ends or warm the strand, and watch it refold. Each molecule is scored against its measured structure, including one the model gets wrong.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_rna_fold`
   },
   {
     id: "mech_aero",
@@ -1697,18 +1697,18 @@ let stats = window.envelope(t, v, mut bins)`
   {
     id: "sparse_pde",
     cmdId: 80,
-    name: "Sparse PDE Studio",
-    tag: "CSR-RCM-ILU0 / KRYLOV-GMRES / FIEDLER-HEAT / MULTIGRID-FMG",
-    primitive: "bm_sparse_csr + bm_krylov_solve + bm_spectral_graph + bm_multigrid_pde",
-    wasmSize: "31.8 KB",
-    wasmBytes: "32,543 B",
-    gpuMs: "0.94 ms",
-    wgslLines: "15.6x RCM Collapse + IC0-PCG/GMRES-ILU0 (<1e-12) + Fiedler/Cheeger exp(-tL) + 235x O(N) Multigrid FMG",
+    name: "Still Lines",
+    primitive: "bm_sparse_csr + bm_linalg_dense",
+    wasmSize: "989 KB",
+    wasmBytes: "989 KB",
+    wgslLines: "Sand on a bowed plate",
+    summary: "Sand on a bowed plate",
+    metrics: [["Computed", "64 plate modes"], ["Checked", "Published frequencies"]],
+    preview: "./covers/sparse_pde.webp",
     href: "./web_sparse_pde/",
-    tagline: "Zero-alloc sparse linear algebra & elliptic PDE workbench — Reverse Cuthill-McKee bandwidth collapse (15.6x) & exact IC(0)/ILU(0), preconditioned CG/BiCGSTAB/GMRES(m) (6.2x–12.4x speedup to <1e-12), Lanczos Fiedler spectral bisection + Cheeger inequality + Chebyshev heat-kernel diffusion, and 5-level Geometric Multigrid V/W/FMG (rho < 0.08, 235x over RBGS, O(h^2)).",
-    guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.8 KB · 0.94 ms Metal",
-    code: `// web_sparse_pde — zero-import CSR/RCM + Krylov + Spectral Graph + Multigrid PDE
-set_mode(0); step_studio(0.016);`
+    tagline: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_sparse_csr`
   },
   {
     id: "bayes_causal",
@@ -2131,7 +2131,7 @@ function updateStudioLinks() {
 
 function studioPlaceholder(sc) {
   return `
-    ${sc.preview ? `<img class="preview-canvas" loading="lazy" alt="" src="${sc.preview}">` :
+    ${sc.preview ? `<img class="preview-canvas" loading="lazy" fetchpriority="low" decoding="async" alt="" src="${sc.preview}">` :
       `<canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>`}
     <div class="preview-overlay">
       <div class="overlay-top">
@@ -3142,7 +3142,7 @@ function bindEvents() {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
+  const fonts = StudioUI.loadFonts();
   buildSwatches();
   buildShowcaseCards();
   renderArchitectureTable();
@@ -3181,6 +3181,7 @@ async function boot() {
   setStatus(`Blood 0.0.19 &middot; ${SHOWCASES.length} studios`);
   renderInlineFuzzy("");
   schedule();
+  fonts.then(schedule);
 }
 
 boot().catch((err) => {

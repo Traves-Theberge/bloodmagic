@@ -1,0 +1,375 @@
+namespace xpbd_motion_studio
+
+// Materials. Each one has solver settings, a thread or crease texture, and two
+// lookup tables of reflected light by surface direction: one for the room and
+// one for the lamp. The tables are integrated from `room_light` once.
+
+@derive(Copy, Eq)
+pub enum Cloth { Silk, Linen, Wool, Foil }
+
+pub const CLOTHS: [Cloth; 4] = [.Silk, .Linen, .Wool, .Foil]
+
+pub fn Cloth.name(c: Cloth) -> str {
+    match c { .Silk => "Silk", .Linen => "Linen", .Wool => "Wool", .Foil => "Foil" }
+}
+
+/// The name used in links.
+pub fn Cloth.tag(c: Cloth) -> str {
+    match c { .Silk => "silk", .Linen => "linen", .Wool => "wool", .Foil => "foil" }
+}
+
+pub fn Cloth.index(c: Cloth) -> u32 {
+    match c { .Silk => 0u32, .Linen => 1u32, .Wool => 2u32, .Foil => 3u32 }
+}
+
+/// Densities are typical for each kind of cloth. Compliances and drag are set by eye.
+pub fn Cloth.fabric(c: Cloth) -> bm_xpbd.SheetFabric {
+    match c {
+        .Silk => bm_xpbd.SheetFabric { density: 0.08f32, stretch: 1.0e-4f32, shear: 4.0f32, bend: 1.5f32, air: 0.34f32, damping: 0.35f32 }
+        .Linen => bm_xpbd.SheetFabric { density: 0.19f32, stretch: 1.0e-5f32, shear: 0.8f32, bend: 0.9f32, air: 0.32f32, damping: 0.9f32 }
+        .Wool => bm_xpbd.SheetFabric { density: 0.42f32, stretch: 1.0e-4f32, shear: 0.9f32, bend: 0.16f32, air: 0.36f32, damping: 1.6f32 }
+        .Foil => bm_xpbd.SheetFabric { density: 0.05f32, stretch: 1.0e-4f32, shear: 2.4f32, bend: 1.4f32, air: 0.17f32, damping: 3.0f32, crease: 3.0f32 }
+    }
+}
+
+priv struct Finish {
+    colour: [f32; 3]
+    back: [f32; 3]
+    /// Mirror reflectance and its roughness along and across the threads.
+    gloss: [f32; 3]
+    along: f32
+    across: f32
+    /// Light scattered by loose fibres at grazing angles.
+    fuzz: f32
+    /// Share of the lamp's light that passes through.
+    through: f32
+    back_gloss: f32
+}
+
+priv fn Cloth.finish(c: Cloth) -> Finish {
+    match c {
+        .Silk => Finish { colour: [0.012f32, 0.042f32, 0.26f32], back: [0.010f32, 0.040f32, 0.26f32], gloss: [0.10f32, 0.18f32, 0.50f32], along: 0.13f32, across: 0.40f32, fuzz: 0.0f32, through: 0.20f32, back_gloss: 0.22f32 }
+        .Linen => Finish { colour: [0.66f32, 0.565f32, 0.43f32], back: [0.66f32, 0.565f32, 0.43f32], gloss: [0.03f32, 0.03f32, 0.03f32], along: 0.6f32, across: 0.6f32, fuzz: 0.05f32, through: 0.26f32, back_gloss: 1.0f32 }
+        .Wool => Finish { colour: [0.066f32, 0.063f32, 0.060f32], back: [0.058f32, 0.056f32, 0.054f32], gloss: [0.0f32, 0.0f32, 0.0f32], along: 0.9f32, across: 0.9f32, fuzz: 0.075f32, through: 0.0f32, back_gloss: 0.0f32 }
+        .Foil => Finish { colour: [0.02f32, 0.02f32, 0.02f32], back: [0.05f32, 0.05f32, 0.05f32], gloss: [0.90f32, 0.905f32, 0.92f32], along: 0.15f32, across: 0.15f32, fuzz: 0.0f32, through: 0.0f32, back_gloss: 1.0f32 }
+    }
+}
+
+pub const TILE: u64 = 512u64
+/// Texture samples per metre of cloth.
+pub const GRAIN: f32 = 640.0f32
+pub const BALL: u64 = 256u64
+priv const COARSE: u64 = 128u64
+
+pub struct Look {
+    pub cloth: Cloth
+    /// Two faces of BALL x BALL directions, front then back. Each holds the colour
+    /// of the room's light and then of the lamp's.
+    pub light: Vec<f32>
+    /// Thread brightness at two sizes, for woven cloth.
+    priv close: Weave
+    priv far: Weave
+    /// TILE x TILE of (0, normal x, normal y, 0), for foil.
+    pub tile: Vec<f32>
+    /// How much light in a fold takes on the cloth's own colour.
+    pub bounce: [f32; 4]
+}
+
+/// A tile of thread brightness.
+pub struct Weave {
+    /// Texels along each side, a power of two.
+    pub size: u64
+    /// Texels per metre of cloth.
+    pub per_metre: f32
+    /// Each texel holds itself and its neighbours right, below and diagonal, a
+    /// byte each. 127.5 is the average brightness.
+    pub texels: Vec<u32>
+}
+
+@inline
+priv fn level(v: f32) -> u32 { std.f32.clamp(v + 0.5f32, 0.0f32, 255.0f32).to_u32() }
+
+/// Halve a square of values, then pack it. The average becomes 1.
+priv fn Weave.halved(mut tone: Vec<f32>, from: u64, per_metre: f32) -> Weave {
+    let n = from / 2u64
+    let sum = 0.0f32
+    for j in 0u64..n {
+        for i in 0u64..n {
+            let at = (j * from + i) * 2u64
+            let v = (tone[at] + tone[at + 1u64] + tone[at + from] + tone[at + from + 1u64]) * 0.25f32
+            tone[j * n + i] = v
+            sum += v
+        }
+    }
+    let k = 127.5f32 * (n * n).to_f32() / sum
+    let out: Vec<u32> = Vec.with_capacity<u32>(n * n)
+    for j in 0u64..n {
+        let below = (j + 1u64) % n * n
+        for i in 0u64..n {
+            let right = (i + 1u64) % n
+            out.push(level(tone[j * n + i] * k) | (level(tone[j * n + right] * k) << 8u32) | (level(tone[below + i] * k) << 16u32) | (level(tone[below + right] * k) << 24u32))
+        }
+    }
+    Weave { size: n, per_metre: per_metre, texels: out }
+}
+
+/// The weave to use where a metre of cloth covers `scale` pixels.
+pub fn Look.weave(look: Look, scale: f32) -> view Weave from { look } { if scale > GRAIN * 0.36f32 { look.close } else { look.far } }
+
+pub fn Look.new(cloth: Cloth) -> Look {
+    let f = cloth.finish()
+    let look = Look {
+        cloth: cloth,
+        light: Vec.with_capacity<f32>(BALL * BALL * 16u64),
+        close: Weave { size: 0u64, per_metre: 0.0f32, texels: [] },
+        far: Weave { size: 0u64, per_metre: 0.0f32, texels: [] },
+        tile: [],
+        bounce: [f.colour[0u64], f.colour[1u64], f.colour[2u64], 0.0f32],
+    }
+    for side in 0u64..2u64 { light_ball(mut look, f, side == 1u64) }
+    let tone: Vec<f32> = Vec.with_capacity<f32>(TILE * TILE)
+    if cloth == .Foil { look.tile.reserve(TILE * TILE * 4u64) }
+    weave(mut tone, mut look.tile, cloth)
+    if cloth != .Foil {
+        look.close = Weave.halved(mut tone, TILE, GRAIN * 0.5f32)
+        look.far = Weave.halved(mut tone, TILE / 2u64, GRAIN * 0.25f32)
+    }
+    look
+}
+
+priv fn rgb(c: [f32; 3]) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([c[0u64], c[1u64], c[2u64], 0.0f32])
+}
+
+/// Integrate the room and the lamp over every direction the cloth can face.
+priv fn light_ball(mut look: Look, f: Finish, back: bool) {
+    let n = COARSE
+    let room: Vec<f32> = Vec.with_capacity<f32>(n * n * 4u64)
+    let sun: Vec<f32> = Vec.with_capacity<f32>(n * n * 4u64)
+    let albedo = rgb(if back { f.back } else { f.colour })
+    let gloss = rgb(f.gloss) * std.simd.f32x4.splat(if back { f.back_gloss } else { 1.0f32 })
+    let shiny = f.gloss[0u64] > 0.05f32
+    // Woven cloth is lit at its vertices, which shows any grain in the table.
+    let rays = if f.across > 0.3f32 { 48u64 } else { 20u64 }
+    for j in 0u64..n {
+        for i in 0u64..n {
+            let nx = (i.to_f32() + 0.5f32) / n.to_f32() * 2.0f32 - 1.0f32
+            let ny = (j.to_f32() + 0.5f32) / n.to_f32() * 2.0f32 - 1.0f32
+            let r2 = nx * nx + ny * ny
+            if r2 > 0.998f32 {
+                let k = std.f32.sqrt(0.998f32 / r2)
+                nx *= k
+                ny *= k
+                r2 = 0.998f32
+            }
+            let nz = std.f32.sqrt(1.0f32 - r2)
+            // Threads run down the cloth: tangent t is "down" made normal to n.
+            let tl = 1.0f32 / std.f32.sqrt(std.f32.max(1.0f32 - ny * ny, 1.0e-4f32))
+            let tx = -ny * nx * tl
+            let ty = (1.0f32 - ny * ny) * tl
+            let tz = -ny * nz * tl
+            let bx = ny * tz - nz * ty
+            let by = nz * tx - nx * tz
+            let bz = nx * ty - ny * tx
+            // Diffuse light: a cosine lobe over the room.
+            let soft = std.simd.f32x4.splat(0.0f32)
+            for k in 0u64..rays {
+                let q = (k.to_f32() + 0.5f32) / rays.to_f32()
+                let a = k.to_f32() * 2.39996323f32
+                let s = std.f32.sqrt(q)
+                let c = std.f32.sqrt(1.0f32 - q)
+                let (sa, ca) = std.f32.sin_cos(a)
+                soft = soft + room_light(
+                    tx * s * ca + bx * s * sa + nx * c,
+                    ty * s * ca + by * s * sa + ny * c,
+                    tz * s * ca + bz * s * sa + nz * c,
+                )
+            }
+            soft = soft * std.simd.f32x4.splat(1.0f32 / rays.to_f32())
+            let rim = 1.0f32 - nz
+            let edge = rim * rim * rim
+            let out = soft * (albedo + std.simd.f32x4.splat(f.fuzz * edge * 1.6f32))
+            if shiny {
+                let sum = std.simd.f32x4.splat(0.0f32)
+                let total = 0.0f32
+                for k in 0u64..72u64 {
+                    // Sample the anisotropic GGX lobe around the normal.
+                    let q = (k.to_f32() + 0.5f32) / 72.0f32
+                    let (sa, ca) = std.f32.sin_cos(k.to_f32() * 2.39996323f32)
+                    let g = std.f32.sqrt(q / (1.0f32 - q))
+                    let hx = f.along * g * ca
+                    let hy = f.across * g * sa
+                    let l = 1.0f32 / std.f32.sqrt(hx * hx + hy * hy + 1.0f32)
+                    let mx = (tx * hx + bx * hy + nx) * l
+                    let my = (ty * hx + by * hy + ny) * l
+                    let mz = (tz * hx + bz * hy + nz) * l
+                    if mz <= 0.0f32 { continue }
+                    let lx = 2.0f32 * mz * mx
+                    let ly = 2.0f32 * mz * my
+                    let lz = 2.0f32 * mz * mz - 1.0f32
+                    let nl = lx * nx + ly * ny + lz * nz
+                    if nl <= 0.0f32 { continue }
+                    sum = sum + room_light(lx, ly, lz) * std.simd.f32x4.splat(nl)
+                    total += nl
+                }
+                let fresnel = edge * rim * rim
+                let spec = gloss + (std.simd.f32x4.splat(1.0f32) - gloss) * std.simd.f32x4.splat(fresnel * 0.12f32)
+                out = out + sum * std.simd.f32x4.splat(1.0f32 / std.f32.max(total, 1.0e-3f32)) * spec
+            }
+            // The lamp.
+            let nl = LAMP[0u64] * nx + LAMP[1u64] * ny + LAMP[2u64] * nz
+            let direct = std.simd.f32x4.splat(std.f32.max(nl, 0.0f32) * 0.92f32) * albedo
+            let pass = std.simd.f32x4.splat(std.f32.max(-nl, 0.0f32) * f.through + 0.08f32 * f.through)
+            direct = direct + pass * albedo * std.simd.f32x4.splat(1.6f32)
+            if nl > 0.0f32 {
+                direct = direct + std.simd.f32x4.splat(f.fuzz * nl * (0.12f32 + edge * 1.1f32))
+                let hx = LAMP[0u64]
+                let hy = LAMP[1u64]
+                let hz = LAMP[2u64] + 1.0f32
+                let hl = 1.0f32 / std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+                let nh = std.f32.max((nx * hx + ny * hy + nz * hz) * hl, 0.0f32)
+                let th = (tx * hx + ty * hy + tz * hz) * hl
+                let bh = (bx * hx + by * hy + bz * hz) * hl
+                let e = (th * th) / (f.along * f.along) + (bh * bh) / (f.across * f.across) + nh * nh
+                let d = 1.0f32 / (3.14159f32 * f.along * f.across * e * e)
+                let vis = 0.25f32 / std.f32.max(nl * 0.5f32 + nz * 0.5f32, 0.12f32)
+                direct = direct + gloss * std.simd.f32x4.splat(std.f32.min(d * vis, 9.0f32) * nl)
+            }
+            push4(mut room, out)
+            push4(mut sun, direct * rgb(LAMP_COLOUR))
+        }
+    }
+    if f.across > 0.3f32 {
+        for _ in 0u32..2u32 { soften(mut room) }
+    }
+    enlarge(room, sun, mut look.light)
+}
+
+priv fn push4(mut to: Vec<f32>, v: simd<f32, 4>) {
+    for k in 0u64..4u64 { to.push(std.simd.f32x4.lane(v, k)) }
+}
+
+/// Average each entry of a COARSE table with its eight neighbours.
+priv fn soften(mut table: Vec<f32>) {
+    let row = COARSE * 4u64
+    for step in [4u64, row] {
+        let from = table.clone()
+        for i in 0u64..(COARSE * COARSE) {
+            let at = i * 4u64
+            let place = if step == 4u64 { i % COARSE } else { i / COARSE }
+            let a = if place == 0u64 { at } else { at - step }
+            let b = if place + 1u64 == COARSE { at } else { at + step }
+            let mid = std.simd.f32x4.load_slice(from, at)
+            let sum = std.simd.f32x4.load_slice(from, a) + std.simd.f32x4.load_slice(from, b) + mid + mid
+            std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(0.25f32), mut table, at)
+        }
+    }
+}
+
+/// Bilinear COARSE to BALL, for both tables at once.
+priv fn enlarge(room: [f32], sun: [f32], mut to: Vec<f32>) {
+    let scale = COARSE.to_f32() / BALL.to_f32()
+    for j in 0u64..BALL {
+        let y = std.f32.clamp((j.to_f32() + 0.5f32) * scale - 0.5f32, 0.0f32, (COARSE - 1u64).to_f32() - 0.001f32)
+        let y0 = y.to_u64()
+        let v = std.simd.f32x4.splat(y - y0.to_f32())
+        for i in 0u64..BALL {
+            let x = std.f32.clamp((i.to_f32() + 0.5f32) * scale - 0.5f32, 0.0f32, (COARSE - 1u64).to_f32() - 0.001f32)
+            let x0 = x.to_u64()
+            let u = std.simd.f32x4.splat(x - x0.to_f32())
+            let at = (y0 * COARSE + x0) * 4u64
+            for from in [room, sun] {
+                let a = std.simd.f32x4.load_slice(from, at)
+                let b = std.simd.f32x4.load_slice(from, at + 4u64)
+                let c = std.simd.f32x4.load_slice(from, at + COARSE * 4u64)
+                let d = std.simd.f32x4.load_slice(from, at + COARSE * 4u64 + 4u64)
+                let top = a + (b - a) * u
+                push4(mut to, top + (c + (d - c) * u - top) * v)
+            }
+        }
+    }
+}
+
+/// Draw the thread or crease texture. It tiles.
+priv fn weave(mut tone: Vec<f32>, mut out: Vec<f32>, cloth: Cloth) {
+    let n = TILE.to_i32()
+    for j in 0i32..n {
+        for i in 0i32..n {
+            let x = i.to_f32()
+            let y = j.to_f32()
+            let v: [f32; 4] = match cloth {
+                .Silk => silk(i, j, x, y)
+                .Linen => linen(i, j, x, y)
+                .Wool => wool(i, j, x, y)
+                .Foil => foil(x, y)
+            }
+            tone.push(v[0u64])
+            if cloth != .Foil { continue }
+            out.push(0.0f32)
+            out.push(v[1u64])
+            out.push(v[2u64])
+            out.push(0.0f32)
+        }
+    }
+}
+
+priv fn silk(i: i32, j: i32, x: f32, y: f32) -> [f32; 4] {
+    // Long warp floats: fine vertical streaks, almost no relief.
+    let a = noise(x * 0.5f32, y / 64.0f32, 256i32, 11i32) - 0.5f32
+    let b = noise(x / 64.0f32, y * 0.25f32, 128i32, 12i32) - 0.5f32
+    [1.0f32 + a * 0.10f32 + b * 0.06f32, a * 0.012f32, b * 0.012f32, 0.0f32]
+}
+
+priv fn linen(i: i32, j: i32, x: f32, y: f32) -> [f32; 4] {
+    // Plain weave, four samples to a thread, with uneven slubs in both directions.
+    let wi = i / 4i32
+    let wj = j / 4i32
+    let px = (i % 4i32).to_f32() - 1.5f32
+    let py = (j % 4i32).to_f32() - 1.5f32
+    let over = (wi + wj) % 2i32 == 0i32
+    let warp = noise(wi.to_f32() + 0.5f32, y / 32.0f32, 128i32, 21i32) - 0.5f32
+    let weft = noise(x / 32.0f32, wj.to_f32() + 0.5f32, 128i32, 22i32) - 0.5f32
+    let slub = std.f32.max(noise(x / 64.0f32, wj.to_f32() * 0.5f32, 64i32, 23i32) - 0.72f32, 0.0f32) * 1.3f32
+    let across = if over { px } else { py }
+    let round = 1.0f32 - across * across * 0.17f32
+    let tone = if over { warp } else { weft }
+    let m = 0.84f32 + round * 0.20f32 + tone * 0.32f32 + slub
+    let k = 0.06f32
+    [m, if over { px * k } else { 0.0f32 }, if over { 0.0f32 } else { py * k }, 0.0f32]
+}
+
+priv fn wool(i: i32, j: i32, x: f32, y: f32) -> [f32; 4] {
+    // Herringbone: diagonal ribs that turn around every 32 samples.
+    let band = i / 32i32
+    let in_band = i % 32i32
+    let lean = if band % 2i32 == 0i32 { in_band } else { 31i32 - in_band }
+    let phase = ((j + lean) % 8i32).to_f32() / 8.0f32
+    let rib = 0.5f32 + 0.5f32 * std.f32.sin(phase * 6.2831853f32)
+    let fuzz = noise(x * 0.5f32, y * 0.5f32, 256i32, 31i32) - 0.5f32
+    // Loose pale fibres that lie across the ribs.
+    let nap = std.f32.max(noise(x * 0.25f32, y * 0.5f32, 128i32, 33i32) - 0.68f32, 0.0f32) * 2.2f32
+    let cloud = noise(x / 32.0f32, y / 32.0f32, 16i32, 32i32) - 0.5f32
+    let seam = if in_band == 0i32 || in_band == 31i32 { 0.85f32 } else { 1.0f32 }
+    let m = (0.42f32 + 1.16f32 * rib) * seam + fuzz * 0.60f32 + cloud * 0.22f32 + nap
+    let lift = std.f32.cos(phase * 6.2831853f32) * 0.10f32
+    [m, if band % 2i32 == 0i32 { lift } else { -lift }, lift, 0.0f32]
+}
+
+priv fn foil(x: f32, y: f32) -> [f32; 4] {
+    // Creased sheet: slopes that turn sharply along ridges, at three sizes.
+    let e = 0.75f32
+    let h = creased(x, y)
+    let gx = std.f32.clamp((creased(x + e, y) - h) / e, -0.34f32, 0.34f32)
+    let gy = std.f32.clamp((creased(x, y + e) - h) / e, -0.34f32, 0.34f32)
+    [1.0f32, -gx, -gy, 0.0f32]
+}
+
+priv fn creased(x: f32, y: f32) -> f32 {
+    // Offsets keep the ridges from lining up with the threads.
+    let wx = x + 26.0f32 * noise(x / 64.0f32, y / 64.0f32, 8i32, 51i32)
+    let wy = y + 26.0f32 * noise(x / 64.0f32, y / 64.0f32, 8i32, 52i32)
+    let a = std.f32.abs(noise(wx / 51.2f32, wy / 51.2f32, 10i32, 41i32) - 0.5f32)
+    let b = std.f32.abs(noise(wx / 25.6f32, wy / 25.6f32, 20i32, 42i32) - 0.5f32)
+    let c = std.f32.abs(noise(wx / 12.8f32, wy / 12.8f32, 40i32, 43i32) - 0.5f32)
+    a * 9.0f32 + b * 3.4f32 + c * 0.7f32
+}

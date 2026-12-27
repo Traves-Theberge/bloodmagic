@@ -96,8 +96,7 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
-    const resp = await fetch("./effects_studio.wasm");
+    const [resp] = await Promise.all([fetch("./effects_studio.wasm"), StudioUI.loadFonts()]);
     const bytes = await resp.arrayBuffer();
     const mod = await WebAssembly.compile(bytes);
     const imports = WebAssembly.Module.imports(mod);

@@ -917,9 +917,8 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     try {
-      const resp = await fetch("vfx_icons_studio.wasm");
+      const [resp] = await Promise.all([fetch("vfx_icons_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading vfx_icons_studio.wasm`);
       const buf = await resp.arrayBuffer();
       const mod = await WebAssembly.compile(buf);

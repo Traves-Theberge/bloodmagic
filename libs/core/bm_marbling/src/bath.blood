@@ -1,0 +1,362 @@
+namespace bm_marbling
+
+/// Largest distance between an outline and its chords, in millimetres. One dot at
+/// 300 dots per inch is 0.085 mm.
+pub const FLATNESS: f64 = 0.012
+const LONGEST: f64 = 2.4
+const SHORTEST: f64 = 0.045
+
+/// One drop of ink as a closed outline. Drops that came later lie on top.
+pub struct Outline {
+    pub ink: u8
+    pub points: Vec<Spot>
+    pub bounds: Extent
+    /// The area it should enclose: its own ink and all later drops that fell inside it.
+    pub due: f64
+}
+
+/// Length of the edge.
+pub fn Outline.edge(o: Outline) -> f64 {
+    let n = o.points.len()
+    let sum = 0.0
+    if n > 0u64 {
+        let p = o.points[n - 1u64]
+        for i in 0u64..n {
+            let q = o.points[i]
+            sum += q.minus(p).length()
+            p = q
+        }
+    }
+    sum
+}
+
+/// Enclosed area. Positive for the winding that `Bath.drop` makes.
+pub fn Outline.area(o: Outline) -> f64 {
+    let n = o.points.len()
+    if n < 3u64 { return 0.0 }
+    // Relative to one corner, so that large coordinates cancel early.
+    let c = o.points[0]
+    let sum = 0.0
+    for i in 1u64..n - 1u64 {
+        let a = o.points[i].minus(c)
+        let b = o.points[i + 1u64].minus(c)
+        sum += a.x * b.y - a.y * b.x
+    }
+    0.5 * sum
+}
+
+pub fn Outline.holds(o: Outline, p: Spot) -> bool {
+    if !o.bounds.has(p) { return false }
+    let n = o.points.len()
+    let inside = false
+    let a = o.points[n - 1u64]
+    for i in 0u64..n {
+        let b = o.points[i]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) { inside = !inside }
+        a = b
+    }
+    inside
+}
+
+/// A move of the whole bath.
+@derive(Copy)
+pub enum Motion {
+    /// Ink of area `pi * r2` arrives at `c`.
+    Spread { c: Spot, r2: f64 }
+    Pull { stroke: Stroke }
+    /// Follow the current for `dt` seconds.
+    Drift { dt: f64, steps: u64 }
+}
+
+@inline(always)
+priv fn moved(m: Motion, flow: Current, p: Spot) -> Spot {
+    match m {
+        .Spread { c, r2 } => drop_map(p, c, r2)
+        .Pull { stroke } => stroke.carry(p)
+        .Drift { dt, steps } => flow.carry(p, dt, steps)
+    }
+}
+
+/// The tray: outlines from the oldest to the newest.
+pub struct Bath {
+    pub width: f64
+    pub height: f64
+    pub drops: Vec<Outline>
+    priv spare: Vec<Spot>
+    priv was: Vec<Spot>
+    priv now: Vec<Spot>
+    priv then: Vec<Spot>
+    priv turn: u64
+}
+
+pub fn Bath.new(width: f64, height: f64) -> Bath {
+    Bath { width, height, drops: [], spare: [], was: [], now: [], then: [], turn: 0u64 }
+}
+
+/// Independent copy of the ink, for undo.
+pub fn Bath.duplicate(b: Bath) -> Bath {
+    let drops: Vec<Outline> = Vec.with_capacity(b.drops.len())
+    for d in b.drops { drops.push(Outline { ink: d.ink, points: d.points.clone(), bounds: d.bounds, due: d.due }) }
+    Bath { width: b.width, height: b.height, drops: move drops, spare: [], was: [], now: [], then: [], turn: 0u64 }
+}
+
+pub fn Bath.points(b: Bath) -> u64 {
+    let n = 0u64
+    for d in b.drops { n += d.points.len() }
+    n
+}
+
+/// Length of all ink edges in millimetres.
+pub fn Bath.edge(b: Bath) -> f64 {
+    let n = 0.0
+    for d in b.drops { n += d.edge() }
+    n
+}
+
+/// The drop on top at a point, as an index into `drops`.
+pub fn Bath.top(b: Bath, p: Spot) -> Option<u64> {
+    for k in 0u64..b.drops.len() {
+        let i = b.drops.len() - 1u64 - k
+        if b.drops[i].holds(p) { return .Some(i) }
+    }
+    .None
+}
+
+/// Let a drop of radius `r` fall at `c`. Everything afloat makes room. Returns the
+/// changed region.
+pub fn Bath.drop(mut b: Bath, c: Spot, r: f64, ink: u8) -> Extent {
+    if !(r > 0.0) { return Extent.none() }
+    b.owe(c, r * r)
+    b.push_apart(c, r * r)
+    // Points at half the allowed distance leave room for the first pulls. The points
+    // lie slightly outside the circle, so that the polygon has the area of the disk.
+    let n = std.f64.max(16.0, std.f64.ceil(3.141592653589793 / std.f64.sqrt(FLATNESS / r))).to_u64()
+    let turn = 6.283185307179586 / n.to_f64()
+    let out = r * std.f64.sqrt(turn / std.f64.sin(turn))
+    let points: Vec<Spot> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let a = turn * i.to_f64()
+        points.push(Spot { x: c.x + out * std.f64.cos(a), y: c.y + out * std.f64.sin(a) })
+    }
+    let o = Outline { ink, points: move points, bounds: Extent.around(c, c, out), due: 3.141592653589793 * r * r }
+    b.drops.push(move o)
+    b.tray()
+}
+
+/// Feed more ink into the newest drop, as while a brush stays on the water. `r2` is
+/// the added area over pi.
+pub fn Bath.feed(mut b: Bath, c: Spot, r2: f64) -> Extent {
+    if !(r2 > 0.0) { return Extent.none() }
+    b.owe(c, r2)
+    b.push_apart(c, r2)
+    b.tray()
+}
+
+priv fn Bath.tray(b: Bath) -> Extent { Extent { x0: 0.0, y0: 0.0, x1: b.width, y1: b.height } }
+
+priv fn Bath.owe(mut b: Bath, c: Spot, r2: f64) {
+    for i in 0u64..b.drops.len() { if b.drops[i].holds(c) { b.drops[i].due += 3.141592653589793 * r2 } }
+}
+
+/// How far the areas of all drops are from what they should be, as a share of the
+/// total. The moves are exact, so this is the error of drawing curves with chords.
+pub fn Bath.error(b: Bath) -> f64 {
+    let off = 0.0
+    let all = 0.0
+    for d in b.drops {
+        off += std.f64.abs(d.area() - d.due)
+        all += d.due
+    }
+    if all > 0.0 { off / all } else { 0.0 }
+}
+
+priv fn Bath.push_apart(mut b: Bath, c: Spot, r2: f64) {
+    let n = b.drops.len()
+    let none = Current.new(6u64, 6u64, 1.0, 1.0)
+    for i in 0u64..n { let _ = b.trace(i, .Spread { c, r2 }, none) }
+    b.cull()
+}
+
+/// Draw teeth through the bath. Returns the changed region.
+pub fn Bath.pull(mut b: Bath, from: Spot, to: Spot, teeth: Teeth) -> Extent {
+    let far = to.minus(from).length()
+    if !(far > 1.0e-9) { return Extent.none() }
+    let none = Current.new(6u64, 6u64, 1.0, 1.0)
+    let m = Motion.Pull { stroke: Stroke.new(from, to, teeth, pull_steps(from, to, teeth)) }
+    let dir = to.minus(from).times(1.0 / far)
+    let half = teeth.half()
+    // The exact footprint of a slanted row, plus the reach along the travel.
+    let rx = std.f64.abs(dir.y) * half + std.f64.abs(dir.x) * teeth.ahead
+    let ry = std.f64.abs(dir.x) * half + std.f64.abs(dir.y) * teeth.ahead
+    let area = Extent {
+        x0: std.f64.min(from.x, to.x) - rx, x1: std.f64.max(from.x, to.x) + rx,
+        y0: std.f64.min(from.y, to.y) - ry, y1: std.f64.max(from.y, to.y) + ry }
+    for i in 0u64..b.drops.len() { if b.drops[i].bounds.meets(area) { let _ = b.trace(i, m, none) } }
+    area
+}
+
+/// Let the current carry the ink for `dt` seconds.
+pub fn Bath.drift(mut b: Bath, flow: Current, dt: f64) -> Extent {
+    if !(flow.speed > 0.0) || !(dt > 0.0) { return Extent.none() }
+    // At most half a cell per step keeps the midpoint solution stable.
+    let n = std.num.max(1u64, std.f64.ceil(flow.speed * dt / (0.5 * std.f64.min(flow.dx, flow.dy))).to_u64())
+    let area = Extent.none()
+    for i in 0u64..b.drops.len() {
+        if b.trace(i, .Drift { dt, steps: n }, flow) { area = area.join(b.drops[i].bounds) }
+    }
+    if area.empty() { area } else { b.tray() }
+}
+
+/// Forget ink that has been pushed far over the wall.
+priv fn Bath.cull(mut b: Bath) {
+    let far = 60.0
+    let room = Extent { x0: 0.0 - far, y0: 0.0 - far, x1: b.width + far, y1: b.height + far }
+    let i = 0u64
+    while i < b.drops.len() {
+        if b.drops[i].bounds.meets(room) { i += 1u64 } else { try { let _ = b.drops.remove(i)? } catch { _ => return } }
+    }
+}
+
+/// Where the outline passes halfway between `p` and `q`, from its neighbours `o` and
+/// `r`. Tangents weighted by distance keep uneven points from bulging. Sharp corners
+/// stay sharp.
+priv fn between(o: Spot, p: Spot, q: Spot, r: Spot) -> Spot {
+    let e = q.minus(p)
+    let d = e.length()
+    let mid = Spot { x: 0.5 * (p.x + q.x), y: 0.5 * (p.y + q.y) }
+    if d < 1.0e-12 { return mid }
+    let u = e.times(1.0 / d)
+    let t = tangent(p.minus(o), u, d)
+    let s = tangent(r.minus(q), u, d)
+    Spot { x: mid.x + 0.125 * d * (t.x - s.x), y: mid.y + 0.125 * d * (t.y - s.y) }
+}
+
+@inline(always)
+priv fn tangent(side: Spot, u: Spot, d: f64) -> Spot {
+    let l = side.length()
+    if l < 1.0e-12 { return u }
+    let v = side.times(1.0 / l)
+    if v.x * u.x + v.y * u.y < 0.4 { return u }
+    let k = 1.0 / (l + d)
+    let t = Spot { x: (v.x * d + u.x * l) * k, y: (v.y * d + u.y * l) * k }
+    let n = t.length()
+    if n < 1.0e-9 { u } else { t.times(1.0 / n) }
+}
+
+/// True when the chord from `p` to `q` may stray too far from the curve.
+@inline(always)
+priv fn coarse(o: Spot, p: Spot, q: Spot, r: Spot) -> bool {
+    let e = q.minus(p)
+    let l2 = e.x * e.x + e.y * e.y
+    if l2 < SHORTEST * SHORTEST { return false }
+    if l2 > LONGEST * LONGEST { return true }
+    // An arc that turns by a at each end strays by l * a / 8. Compare squares.
+    let a = p.minus(o)
+    let b = r.minus(q)
+    let limit = 64.0 * FLATNESS * FLATNESS
+    let c1 = a.x * e.y - a.y * e.x
+    let c2 = e.x * b.y - e.y * b.x
+    let la = a.x * a.x + a.y * a.y
+    let lb = b.x * b.x + b.y * b.y
+    if c1 * c1 > limit * la || c2 * c2 > limit * lb { return true }
+    // A fold has a small sine and still needs points.
+    (a.x * e.x + a.y * e.y < 0.0 && la > 1.0e-6) || (b.x * e.x + b.y * e.y < 0.0 && lb > 1.0e-6)
+}
+
+/// Move one outline. Where the new edge would show corners, points are added on the old
+/// curve first and moved with the rest. False when nothing moved.
+@overflow(wrap)
+priv fn Bath.trace(mut b: Bath, index: u64, m: Motion, flow: Current) -> bool {
+    let n = b.drops[index].points.len()
+    if n < 3u64 { return false }
+    b.now.clear()
+    let any = false
+    for i in 0u64..n {
+        let p = b.drops[index].points[i]
+        let q = moved(m, flow, p)
+        if q != p { any = true }
+        b.now.push(q)
+    }
+    if !any { return false }
+    // `was` swaps places with the outline and is not needed after this call.
+    std.mem.swap(mut b.was, mut b.drops[index].points)
+    for _ in 0u64..7u64 { if !b.split(m, flow) { break } }
+    b.turn += 1u64
+    if b.turn % 3u64 == 0u64 { b.thin() }
+    let e = Extent.none()
+    for p in b.now { e.grow(p) }
+    b.drops[index].bounds = e
+    std.mem.swap(mut b.drops[index].points, mut b.now)
+    true
+}
+
+/// Add points where the moved outline is too coarse. False when none were needed.
+@overflow(wrap)
+priv fn Bath.split(mut b: Bath, m: Motion, flow: Current) -> bool {
+    let k = b.now.len()
+    let first = k
+    // Most outlines need nothing, so look before copying.
+    let h = b.now[k - 1u64]
+    let p = b.now[0]
+    let q = b.now[1u64]
+    for i in 0u64..k {
+        let j = if i + 1u64 == k { 0u64 } else { i + 1u64 }
+        let l = b.now[if j + 1u64 == k { 0u64 } else { j + 1u64 }]
+        if coarse(h, p, q, l) && (p != b.was[i] || q != b.was[j]) { first = i; break }
+        h = p
+        p = q
+        q = l
+    }
+    if first == k { return false }
+    b.spare.clear()
+    b.then.clear()
+    for i in 0u64..first {
+        b.then.push(b.was[i])
+        b.spare.push(b.now[i])
+    }
+    for i in first..k {
+        let h = if i == 0u64 { k - 1u64 } else { i - 1u64 }
+        let j = if i + 1u64 == k { 0u64 } else { i + 1u64 }
+        let l = if j + 1u64 == k { 0u64 } else { j + 1u64 }
+        let p = b.now[i]
+        let q = b.now[j]
+        b.then.push(b.was[i])
+        b.spare.push(p)
+        if coarse(b.now[h], p, q, b.now[l]) && (p != b.was[i] || q != b.was[j]) {
+            let c = between(b.was[h], b.was[i], b.was[j], b.was[l])
+            b.then.push(c)
+            b.spare.push(moved(m, flow, c))
+        }
+    }
+    std.mem.swap(mut b.was, mut b.then)
+    std.mem.swap(mut b.now, mut b.spare)
+    true
+}
+
+/// Drop points that the edge does not need, never two in a row.
+@overflow(wrap)
+priv fn Bath.thin(mut b: Bath) {
+    let k = b.now.len()
+    if k < 24u64 { return }
+    b.spare.clear()
+    b.spare.push(b.now[0])
+    let kept = true
+    let a = b.now[0]
+    for i in 1u64..k {
+        let p = b.now[i]
+        let q = b.now[if i + 1u64 == k { 0u64 } else { i + 1u64 }]
+        if kept {
+            let e = q.minus(a)
+            let l2 = e.x * e.x + e.y * e.y
+            let c = (p.x - a.x) * e.y - (p.y - a.y) * e.x
+            let near = p.minus(a)
+            let tight = near.x * near.x + near.y * near.y < 4.0e-4 && l2 < 0.01
+            let along = (p.x - a.x) * e.x + (p.y - a.y) * e.y
+            if l2 < 1.0 && (tight || (c * c < 4.0e-6 * l2 && along > 0.0 && along < l2)) { kept = false; continue }
+        }
+        b.spare.push(p)
+        a = p
+        kept = true
+    }
+    std.mem.swap(mut b.now, mut b.spare)
+}

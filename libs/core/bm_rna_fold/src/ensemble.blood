@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT
+namespace bm_rna_fold
+
+/// All structures of one strand at one temperature and force, weighted by their free energy
+/// (McCaskill's recursion). Holds the sums needed to draw structures at random.
+pub struct Ensemble {
+    pub count: u64
+    /// Free energy of the whole ensemble, kcal/mol.
+    pub energy: f64
+    /// Mean number of nucleotides outside every helix, and of helices, along the pulled chain.
+    pub loose: f64
+    pub helices: f64
+    /// Mean end-to-end distance under the force, nm.
+    pub extension_nm: f64
+    codes: Vec<u8>
+    probs: Vec<f64>
+    // Sums over (i,j): paired; at least one helix; one helix from i (stored by j, then i).
+    closed: Vec<f64>
+    many: Vec<f64>
+    branch: Vec<f64>
+    open: Vec<f64>
+    powers: Vec<f64>
+    d_closed: Vec<f64>
+    d_many: Vec<f64>
+    d_branch: Vec<f64>
+    // Rows left in the sum (stage 0) and in the walk back (stage 1); stage 2 is finished.
+    stage: u8
+    row: u64
+    guess: f64
+    chain: f64
+    rod: f64
+}
+
+priv fn weigh(e: Energies, cost: i32) -> f64 {
+    let at = cost+WEIGHT_ZERO
+    if at<0i32 { return e.weight[0] }
+    if at.to_u64()>=WEIGHT_LEN { return 0.0 }
+    e.weight[at.to_u64()]
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let sum = 0.0
+    for i in 0u64..std.num.min(a.len,b.len) { sum+=a[i]*b[i] }
+    sum
+}
+
+priv fn add_scaled(mut out: [f64], a: [f64], by: f64) {
+    for i in 0u64..std.num.min(out.len,a.len) { out[i]+=a[i]*by }
+}
+
+priv fn first_inner(j: u64, k: u64, a: u64) -> u64 {
+    std.num.max(k+4u64,if j+a>MAX_INTERNAL_LOOP+1u64 { j+a-MAX_INTERNAL_LOOP-1u64 } else { 0u64 })
+}
+
+/// Sum over every structure, then the probability of every pair.
+pub fn Energies.ensemble(e: Energies, seq: [u8]) -> Ensemble {
+    let s = e.begin(seq)
+    while !s.work(e,MAX_SEQ_LEN) {}
+    s
+}
+
+/// Start an ensemble that `Ensemble.work` finishes in parts, so that a page can keep drawing.
+pub fn Energies.begin(e: Energies, seq: [u8]) -> Ensemble {
+    let n = if seq.len>MAX_SEQ_LEN { 0u64 } else { seq.len }
+    let codes: Vec<u8> = []
+    for i in 0u64..n { codes.push(seq[i]) }
+    // Each nucleotide carries a constant factor so that long strands stay within f64.
+    let guess = std.f64.min(-0.185+0.00727*(e.temp_c-37.0),0.0)-e.slack
+    let shrink = std.f64.exp(guess/e.kt)
+    let powers = Vec.filled(n+1u64,1.0f64)
+    for i in 1u64..n+1u64 { powers[i]=powers[i-1u64]*shrink }
+    Ensemble { count: n, energy: 0.0, loose: 0.0, helices: 0.0, extension_nm: 0.0, codes: move codes,
+        probs: Vec.filled(n*n,0.0f64), closed: Vec.filled(n*n,0.0f64), many: Vec.filled(n*n,0.0f64),
+        branch: Vec.filled(n*n,0.0f64), open: Vec.filled(n+1u64,1.0f64), powers: move powers,
+        d_closed: [], d_many: [], d_branch: [], stage: 0u8, row: 0u64, guess: guess,
+        chain: shrink*std.f64.exp(e.slack/e.kt), rod: std.f64.exp(e.rod/e.kt) }
+}
+
+/// Do up to `rows` more rows of the sum or of the walk back. Returns true once finished.
+/// `e` must be the energies the ensemble was started with.
+pub fn Ensemble.work(mut s: Ensemble, e: Energies, rows: u64) -> bool {
+    let left = rows
+    let n = s.count
+    while left>0u64 && s.stage<2u8 {
+        if s.stage==0u8 {
+            if s.row<n { fill_row(mut s,e,n-1u64-s.row); s.row+=1u64; left-=1u64; continue }
+            close_chain(mut s,e)
+            s.stage=1u8
+            s.row=0u64
+        }
+        if s.row<n { back_row(mut s,e,s.row); s.row+=1u64; left-=1u64; continue }
+        s.d_closed=[]
+        s.d_many=[]
+        s.d_branch=[]
+        s.extension_nm=s.loose*e.loose_nm+s.helices*e.rod_nm
+        s.stage=2u8
+    }
+    s.stage==2u8
+}
+
+priv fn fill_row(mut s: Ensemble, e: Energies, i: u64) {
+    let n = s.count
+    let seq = s.codes[..]
+    let shrink = s.powers[1]
+    for j in i+4u64..n {
+        let p = pair_index(seq[i],seq[j])
+        if p<6u64 {
+            let sum = weigh(e,hairpin_cost(e,seq,i,j,p))*s.powers[j-i+1u64]
+            for k in i+1u64..std.num.min(i+MAX_INTERNAL_LOOP+2u64,j-4u64) {
+                let a = k-i-1u64
+                for l in first_inner(j,k,a)..j {
+                    let inner = s.closed[k*n+l]
+                    if inner==0.0 { continue }
+                    let cost = step_cost(e,seq,i,j,p,k,l,pair_index(seq[k],seq[l]))
+                    sum+=inner*weigh(e,cost)*s.powers[a+j-l+1u64]
+                }
+            }
+            if j>i+10u64 {
+                let row = (i+1u64)*n
+                let split = dot(s.many[row+i+5u64..row+j-5u64],s.branch[(j-1u64)*n+i+6u64..(j-1u64)*n+j-4u64])
+                sum+=split*weigh(e,multi_close(e,seq,i,j,p))*s.powers[2]
+            }
+            s.closed[i*n+j]=sum
+            s.branch[j*n+i]=sum*weigh(e,branch_cost(e,seq,i,j,p))
+        }
+        s.branch[j*n+i]+=s.branch[(j-1u64)*n+i]*shrink
+        let some = dot(s.powers[0u64..j-i-3u64],s.branch[j*n+i..j*n+j-3u64])
+        if j>i+8u64 { some+=dot(s.many[i*n+i+4u64..i*n+j-4u64],s.branch[j*n+i+5u64..j*n+j-3u64]) }
+        s.many[i*n+j]=some
+    }
+}
+
+// The outer chain, forwards for the total and then backwards. The sums are polynomials in one
+// another, so walking the same steps backwards gives the derivative of the total by each sum,
+// and a pair's probability is sum x derivative / total.
+priv fn close_chain(mut s: Ensemble, e: Energies) {
+    let n = s.count
+    let seq = s.codes[..]
+    for j in 0u64..n {
+        let sum = s.open[j]*s.chain
+        for i in 0u64..if j>3u64 { j-3u64 } else { 0u64 } {
+            let inner = s.closed[i*n+j]
+            if inner==0.0 { continue }
+            sum+=s.open[i]*inner*weigh(e,outer_end(e,seq,i,j,pair_index(seq[i],seq[j])))*s.rod
+        }
+        s.open[j+1u64]=sum
+    }
+    s.energy=n.to_f64()*s.guess-e.kt*std.f64.ln(s.open[n])
+    s.d_closed=Vec.filled(n*n,0.0f64)
+    s.d_many=Vec.filled(n*n,0.0f64)
+    s.d_branch=Vec.filled(n*n,0.0f64)
+    let d_open = Vec.filled(n+1u64,0.0f64)
+    d_open[n]=1.0/s.open[n]
+    let free = 0.0
+    let helices = 0.0
+    for back in 0u64..n {
+        let j = n-1u64-back
+        let d = d_open[j+1u64]
+        d_open[j]+=d*s.chain
+        free+=d*s.chain*s.open[j]
+        for i in 0u64..if j>3u64 { j-3u64 } else { 0u64 } {
+            let inner = s.closed[i*n+j]
+            if inner==0.0 { continue }
+            let w = d*weigh(e,outer_end(e,seq,i,j,pair_index(seq[i],seq[j])))*s.rod
+            d_open[i]+=w*inner
+            s.d_closed[i*n+j]+=w*s.open[i]
+            helices+=w*inner*s.open[i]
+        }
+    }
+    s.loose=free
+    s.helices=helices
+}
+
+priv fn back_row(mut s: Ensemble, e: Energies, i: u64) {
+    let n = s.count
+    let seq = s.codes[..]
+    let shrink = s.powers[1]
+    for back in 0u64..if n>i+4u64 { n-i-4u64 } else { 0u64 } {
+        let j = n-1u64-back
+        let dm = s.d_many[i*n+j]
+        if dm!=0.0 {
+            add_scaled(mut s.d_branch[j*n+i..j*n+j-3u64],s.powers[0u64..j-i-3u64],dm)
+            if j>i+8u64 {
+                add_scaled(mut s.d_branch[j*n+i+5u64..j*n+j-3u64],s.many[i*n+i+4u64..i*n+j-4u64],dm)
+                add_scaled(mut s.d_many[i*n+i+4u64..i*n+j-4u64],s.branch[j*n+i+5u64..j*n+j-3u64],dm)
+            }
+        }
+        let db = s.d_branch[j*n+i]
+        s.d_branch[(j-1u64)*n+i]+=db*shrink
+        let p = pair_index(seq[i],seq[j])
+        if p>5u64 { continue }
+        let dc = s.d_closed[i*n+j]+db*weigh(e,branch_cost(e,seq,i,j,p))
+        s.probs[i*n+j]=dc*s.closed[i*n+j]
+        if dc==0.0 { continue }
+        for k in i+1u64..std.num.min(i+MAX_INTERNAL_LOOP+2u64,j-4u64) {
+            let a = k-i-1u64
+            for l in first_inner(j,k,a)..j {
+                if s.closed[k*n+l]==0.0 { continue }
+                let cost = step_cost(e,seq,i,j,p,k,l,pair_index(seq[k],seq[l]))
+                s.d_closed[k*n+l]+=dc*weigh(e,cost)*s.powers[a+j-l+1u64]
+            }
+        }
+        if j>i+10u64 {
+            let w = dc*weigh(e,multi_close(e,seq,i,j,p))*s.powers[2]
+            let row = (i+1u64)*n
+            let col = (j-1u64)*n
+            add_scaled(mut s.d_many[row+i+5u64..row+j-5u64],s.branch[col+i+6u64..col+j-4u64],w)
+            add_scaled(mut s.d_branch[col+i+6u64..col+j-4u64],s.many[row+i+5u64..row+j-5u64],w)
+        }
+    }
+}
+
+/// Probability that `i` and `j` are paired.
+pub fn Ensemble.prob(s: Ensemble, i: u64, j: u64) -> f64 {
+    if i>=s.count || j>=s.count { return 0.0 }
+    s.probs[std.num.min(i,j)*s.count+std.num.max(i,j)]
+}
+
+/// Probability that `i` is paired with anything.
+pub fn Ensemble.paired(s: Ensemble, i: u64) -> f64 {
+    let sum = 0.0
+    for j in 0u64..s.count { sum+=Ensemble.prob(s,i,j) }
+    std.f64.min(sum,1.0)
+}
+
+/// Mean number of pairs.
+pub fn Ensemble.pairs(s: Ensemble) -> f64 {
+    let sum = 0.0
+    for p in s.probs { sum+=p }
+    sum
+}
+
+priv fn draw(mut state: u64) -> f64 {
+    state^=state<<13u64
+    state^=state>>7u64
+    state^=state<<17u64
+    (state>>11u64).to_f64()/9007199254740992.0
+}
+
+/// Draw one structure with its Boltzmann probability. `state` must not be zero.
+pub fn Ensemble.sample(s: Ensemble, e: Energies, mut state: u64) -> Vec<i32> {
+    let n = s.count
+    let seq = s.codes[..]
+    let partner = Vec.filled(n,LOOSE)
+    if n==0u64 { return partner }
+    let loose = s.chain
+    let rod = s.rod
+    let todo: Vec<(u64,u64,u8)> = []
+    let end = n
+    while end>0u64 {
+        let j = end-1u64
+        let left = draw(mut state)*s.open[end]-s.open[j]*loose
+        end=j
+        if left<0.0 || j<4u64 { continue }
+        for i in 0u64..j-3u64 {
+            let inner = s.closed[i*n+j]
+            if inner==0.0 { continue }
+            left-=s.open[i]*inner*weigh(e,outer_end(e,seq,i,j,pair_index(seq[i],seq[j])))*rod
+            if left<0.0 { todo.push((i,j,0u8)); end=i; break }
+        }
+    }
+    while todo.len()>0u64 {
+        let (i,j,kind) = todo[todo.len()-1u64]
+        todo.truncate(todo.len()-1u64)
+        if kind==1u8 {
+            // One helix from i: trim the loose tail, then close.
+            let m = j
+            let left = draw(mut state)*s.branch[j*n+i]
+            while m>i+4u64 {
+                let tail = s.branch[(m-1u64)*n+i]*s.powers[j-m+1u64]
+                if left>=tail { break }
+                m-=1u64
+            }
+            todo.push((i,m,0u8))
+            continue
+        }
+        if kind==2u8 {
+            let left = draw(mut state)*s.many[i*n+j]
+            for u in i..j-3u64 {
+                left-=s.powers[u-i]*s.branch[j*n+u]
+                if left<0.0 { todo.push((u,j,1u8)); break }
+                if u<i+5u64 { continue }
+                left-=s.many[i*n+u-1u64]*s.branch[j*n+u]
+                if left<0.0 { todo.push((i,u-1u64,2u8)); todo.push((u,j,1u8)); break }
+            }
+            continue
+        }
+        partner[i]=j.to_i32()
+        partner[j]=i.to_i32()
+        let p = pair_index(seq[i],seq[j])
+        let left = draw(mut state)*s.closed[i*n+j]-weigh(e,hairpin_cost(e,seq,i,j,p))*s.powers[j-i+1u64]
+        if left<0.0 { continue }
+        for k in i+1u64..std.num.min(i+MAX_INTERNAL_LOOP+2u64,j-4u64) {
+            let a = k-i-1u64
+            for l in first_inner(j,k,a)..j {
+                let inner = s.closed[k*n+l]
+                if inner==0.0 { continue }
+                left-=inner*weigh(e,step_cost(e,seq,i,j,p,k,l,pair_index(seq[k],seq[l])))*s.powers[a+j-l+1u64]
+                if left<0.0 { todo.push((k,l,0u8)); break }
+            }
+            if left<0.0 { break }
+        }
+        if left<0.0 || j<=i+10u64 { continue }
+        let w = weigh(e,multi_close(e,seq,i,j,p))*s.powers[2]
+        for u in i+6u64..j-4u64 {
+            left-=s.many[(i+1u64)*n+u-1u64]*s.branch[(j-1u64)*n+u]*w
+            if left<0.0 { todo.push((i+1u64,u-1u64,2u8)); todo.push((u,j-1u64,1u8)); break }
+        }
+    }
+    partner
+}

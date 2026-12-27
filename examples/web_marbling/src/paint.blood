@@ -1,0 +1,571 @@
+namespace web_marbling
+
+// The page: shared bar, stage with the tray or the print, dock and inspector.
+
+fn fixed(x: f64, places: u64) -> str {
+    let k = std.f64.pow(10.0, places.to_f64())
+    let n = std.f64.round(std.f64.abs(x) * k).to_u64()
+    let whole = n / k.to_u64()
+    let sign = if x < 0.0 && n > 0u64 { "-" } else { "" }
+    if places == 0u64 { return "$sign$whole" }
+    let part = "${n % k.to_u64()}"
+    while part.len() < places { part = "0$part" }
+    "$sign$whole.$part"
+}
+
+fn grouped(n: u64) -> str {
+    if n < 1000u64 { return "$n" }
+    let part = "${n % 1000u64}"
+    while part.len() < 3u64 { part = "0$part" }
+    "${grouped(n / 1000u64)},$part"
+}
+
+/// Copy rows of RGBA into the canvas, inside its bounds.
+priv fn Studio.blit(mut s: Studio, tray: bool, x: i64, y: i64, w: u64, h: u64) {
+    let cw = s.board.c.width.to_i64()
+    let ch = s.board.c.height.to_i64()
+    let from = std.num.max(0, 0 - x)
+    let to = std.num.min(w.to_i64(), cw - x)
+    if from >= to { return }
+    for r in 0u64..h {
+        let py = y + r.to_i64()
+        if py < 0 || py >= ch { continue }
+        let at = ((py * cw + x + from) * 4).to_u64()
+        let a = (r * w + from.to_u64()) * 4u64
+        let n = (to - from).to_u64() * 4u64
+        let _ = if tray { std.slice.copy_bytes(mut s.board.c.pixels[at..at + n], s.scene.image[a..a + n]) }
+            else { std.slice.copy_bytes(mut s.board.c.pixels[at..at + n], s.sheet[a..a + n]) }
+    }
+}
+
+fn Studio.paint(mut s: Studio) {
+    let l = s.at
+    let d = s.density
+    let k = s.board.colors
+    s.board.renew(if s.over && s.hold == .None { .Some(bm_folio.pt(s.pen.x * d, s.pen.y * d)) } else { .None })
+    let b = s.board.page()
+    let stage = b.box(0.0, l.bar, l.stage_w, l.stage_h)
+    s.board.c.fill(stage, k.ground)
+    let whole = s.board.c.clip(stage)
+    let x = std.f64.round(l.tray.x * d).to_i64()
+    let y = std.f64.round(l.tray.y * d).to_i64()
+    if s.print && s.turn < 1.0 { s.turning(x, y) }
+    else if s.print {
+        let (mx, my, w, h) = s.trim()
+        s.blit(false, x + mx.to_i64(), y + my.to_i64(), w, h)
+        s.board.register(b.box(l.tray.x, l.tray.y, l.tray.w, l.tray.h), SHEET)
+        s.sheet_marks()
+    } else {
+        s.blit(true, x, y, s.scene.w, s.scene.h)
+        s.rings(x, y)
+        s.board.register(b.box(l.tray.x, l.tray.y, l.tray.w, l.tray.h), TRAY)
+        s.tray_marks()
+        s.tool_mark()
+    }
+    s.heading()
+    if s.print && s.turn >= 1.0 { s.magnifier() }
+    let _ = s.board.c.clip(whole)
+    s.dock()
+    if l.side || s.data {
+        let all = s.board.c.clip(b.box(l.panel.x, l.panel.y, l.panel.w, l.panel.h))
+        s.inspector()
+        let _ = s.board.c.clip(all)
+    }
+    if l.strip > 0.0 {
+        s.board.status(b.inset(0.0, l.h - l.strip, l.w, l.strip), if s.print { "A4 SHEET  /  MIRROR IMAGE OF THE BATH" } else { "BATH ${fixed(s.bath.width, 0u64)} X ${fixed(s.bath.height, 0u64)} MM" },
+            if s.print { "Move over the sheet to look closely." } else { "Drops, stylus and comb are exact geometry. Breath is simulated." },
+            if s.job.is_some() { "WRITING PNG" } else if s.playing() { "LAYING PATTERN" } else if s.windy { "WATER MOVING" } else if s.hold == .Tray { "TOOL IN HAND" } else { "STILL" })
+    }
+    s.top()
+    if s.keyed && s.focus.id != 0u32 && s.focus.id != TRAY && s.focus.id != SHEET {
+        let area = bm_folio.rect(0.0, 0.0, 0.0, 0.0)
+        for t in s.board.targets() { if t.id == s.focus.id && t.index == s.focus.index { area = t.area } }
+        if area.w > 0.0 { s.board.focus(area) }
+    }
+    if s.keyed && (s.focus.id == TRAY || s.focus.id == SHEET) {
+        s.board.c.stroke(b.box(l.tray.x - 5.0, l.tray.y - 5.0, l.tray.w + 10.0, l.tray.h + 10.0), k.bright, 1.6 * d)
+    }
+}
+
+priv fn Studio.top(mut s: Studio) {
+    let l = s.at
+    let b = s.board.page().inset(0.0, 0.0, l.w, l.bar)
+    let end = s.board.bar(b, "FLOATING INK", ["Bath", "Print"], .Some(if s.print { 1u64 } else { 0u64 }), TABS, "Export", EXPORT)
+    // The guide button of the page sits beside Export.
+    if !l.side { s.board.button(b, end - 106.0, if l.narrow { 8.0 } else { (l.bar - 32.0) * 0.5 }, 56.0, 32.0, "Data", DATA, if s.data { .Active } else { .Normal }) }
+}
+
+/// Break text into lines of at most `limit` logical pixels.
+fn wrap(board: bm_surface.Board, text: str, px: f64, limit: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let next = if line.is_empty() { word.clone() } else { "$line $word" }
+        if board.width(next, px, .Body) > limit && !line.is_empty() {
+            out.push(line.clone())
+            line = word.clone()
+        } else { line = next }
+    }
+    if !line.is_empty() { out.push(line) }
+    move out
+}
+
+priv fn Studio.heading(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let b = s.board.page()
+    let x = l.left
+    let y = l.bar
+    if l.low {
+        s.board.text(b, x, y + 24.0, s.look.name, 24.0, k.bright, .Display)
+        let _ = s.board.reading(b, x, y + 60.0, "INK EDGE", fixed(s.edge / 1000.0, 1u64), "M", 30.0, k.hot)
+        let _ = s.board.reading(b, x, y + 122.0, "DROPS", "${s.bath.drops.len()}", "", 24.0, k.bright)
+        if !s.print { s.swatches(x + 3.0, y + 184.0, 34.0, 3u64) }
+        return
+    }
+    if l.narrow {
+        s.board.text(b, x, y + 22.0, if s.print { "PRINT  /  A4 AT 300 PPI" } else { "INK EDGE  /  ${fixed(s.edge / 1000.0, 1u64)} M" }, 12.0, if s.print { k.dim } else { k.hot })
+        s.board.text(b, x - 1.0, y + 53.0, s.look.name, 34.0, k.bright, .Display)
+        s.board.text(b, l.w - 16.0, y + 22.0, "${s.bath.drops.len()} DROPS", 12.0, k.dim, .Mono, .End)
+        return
+    }
+    s.board.text(b, x, y + 30.0, if s.print { "PRINT  /  A4 SHEET" } else { "BATH  /  A4 TRAY" }, 12.0, k.dim)
+    s.board.text(b, x - 1.0, y + 62.0, s.look.name, 34.0, k.bright, .Display)
+    let lines = wrap(s.board, s.message(), 14.0, 218.0)
+    for i in 0u64..lines.len() { s.board.text(b, x, y + 102.0 + 20.0 * i.to_f64(), lines[i], 14.0, k.text, .Body) }
+    let foot = y + l.stage_h
+    // The inks sit in the inspector where it has its own column.
+    if !l.side && !s.print { s.swatches(x + 3.0, foot - 218.0, 28.0) }
+    let _ = s.board.reading(b, x, foot - 156.0, "DROPS", "${s.bath.drops.len()}", "", 34.0, k.bright)
+    let _ = s.board.reading(b, x, foot - 86.0, "INK EDGE", fixed(s.edge / 1000.0, 1u64), "M", 46.0, k.hot)
+}
+
+/// Rim, ruler and scale of the tray.
+priv fn Studio.tray_marks(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let b = s.board.page()
+    let t = l.tray
+    s.board.c.stroke(b.box(t.x - 3.0, t.y - 3.0, t.w + 6.0, t.h + 6.0), k.dim, s.density, 0.8)
+    if l.narrow || l.low { return }
+    let n = (s.bath.width / 10.0).to_u64()
+    for i in 0u64..n + 1u64 {
+        let x = t.x + i.to_f64() * 10.0 * l.scale
+        let long = if i % 5u64 == 0u64 { 9.0 } else { 5.0 }
+        s.board.c.fill(b.box(x, t.y + t.h + 6.0, 1.0, long), k.dim)
+        if i % 5u64 == 0u64 { s.board.text(b, x, t.y + t.h + 26.0, if i == 0u64 { "0 MM" } else { "${i * 10u64}" }, 12.0, k.dim, .Mono, .Middle) }
+    }
+}
+
+priv fn Studio.sheet_marks(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let b = s.board.page()
+    if l.narrow || l.low { return }
+    let (mx, my, w, h) = s.trim()
+    let d = s.density
+    let x = l.tray.x + mx.to_f64() / d
+    let y = l.tray.y + (my + h).to_f64() / d + 14.0
+    let wide = w.to_f64() / d
+    s.board.c.fill(b.box(x, y, wide, 1.0), k.dim, 0.7)
+    s.board.c.fill(b.box(x, y - 5.0, 1.0, 11.0), k.dim)
+    s.board.c.fill(b.box(x + wide - 1.0, y - 5.0, 1.0, 11.0), k.dim)
+    let text = "${fixed(s.bath.width - 2.0 * MARGIN, 0u64)} MM"
+    let gap = s.board.width(text, 12.0) + 20.0
+    s.board.c.fill(b.box(x + (wide - gap) * 0.5, y - 8.0, gap, 16.0), k.ground)
+    s.board.text(b, x + wide * 0.5, y, text, 12.0, k.dim, .Mono, .Middle)
+}
+
+/// Rings of light that run out over the water after a drop.
+@overflow(wrap)
+priv fn Studio.rings(mut s: Studio, x: i64, y: i64) {
+    let scale = s.scene.scale.to_f32()
+    let cw = s.board.c.width
+    for q in s.ripples {
+        let age = q.age.to_f32()
+        let cx = q.c.x.to_f32() * scale
+        let cy = q.c.y.to_f32() * scale
+        let r = (6.0f32 + 95.0f32 * age) * scale
+        let half = 7.0f32 * scale
+        let power = 26.0f32 * q.power.to_f32() * (1.0f32 - age / 1.1f32)
+        if power <= 0.5f32 { continue }
+        let y0 = std.f32.max(0.0f32, cy - r - half).to_u64()
+        let y1 = std.num.min(s.scene.h, std.f32.max(0.0f32, cy + r + half).to_u64())
+        for j in y0..y1 {
+            let dy = j.to_f32() - cy
+            let outer = (r + half) * (r + half) - dy * dy
+            if outer <= 0.0f32 { continue }
+            let inner = (r - half) * (r - half) - dy * dy
+            let a = std.f32.sqrt(outer)
+            let c = if r > half && inner > 0.0f32 { std.f32.sqrt(inner) } else { 0.0f32 }
+            for side in 0u64..2u64 {
+                let (lo, hi) = if side == 0u64 { (cx - a, cx - c) } else { (cx + c, cx + a) }
+                let x0 = std.f32.max(0.0f32, lo).to_u64()
+                let x1 = std.num.min(s.scene.w, std.f32.max(0.0f32, hi).to_u64())
+                let row = (y.to_u64() + j) * cw + x.to_u64()
+                for i in x0..x1 {
+                    let dx = i.to_f32() - cx
+                    let u = (std.f32.sqrt(dx * dx + dy * dy) - r) / half
+                    let w = 1.0f32 - u * u
+                    if w <= 0.0f32 { continue }
+                    // Lit on the side that faces the light, dark on the other.
+                    let e = (power * w * w * u * (dx + dy) / (r + 1.0f32)).to_i32()
+                    let at = (row + i) * 4u64
+                    for n in 0u64..3u64 {
+                        let v = s.board.c.pixels[at + n].to_i32() + e
+                        s.board.c.pixels[at + n] = (if v < 0i32 { 0i32 } else if v > 255i32 { 255i32 } else { v }).to_u8()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The tool over the water.
+priv fn Studio.tool_mark(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let b = s.board.page()
+    let busy = s.hold == .Tray
+    let keys = s.keyed && s.focus.id == TRAY
+    let p = if keys { s.view } else { s.pen }
+    if !busy && !keys && (!s.over || !l.tray.has(p) || s.data) { return }
+    let whole = s.board.c.clip(b.box(l.tray.x, l.tray.y, l.tray.w, l.tray.h))
+    let ink = if busy { k.hot } else { k.ground }
+    let e = l.scale
+    match s.tool {
+        0u64 => if !busy { s.ring_at(p, s.size[0] * e, k.ground, 0.75) }
+        1u64 => {
+            s.board.c.disk(b.pt(p.x, p.y), 3.2 * s.density, ink)
+            s.ring_at(p, s.size[1] * e, ink, 0.35)
+        }
+        2u64 => {
+            let along = if s.axis is .Some(a) { a } else if keys { std.f64.abs(s.way.x) >= std.f64.abs(s.way.y) } else { true }
+            let t = s.teeth()
+            let c = if along { bm_folio.pt(p.x, l.tray.y + l.tray.h * 0.5) } else { bm_folio.pt(l.tray.x + l.tray.w * 0.5, p.y) }
+            let half = t.half() * e
+            let bar = if along { b.box(c.x - 0.75, c.y - half, 1.5, 2.0 * half) } else { b.box(c.x - half, c.y - 0.75, 2.0 * half, 1.5) }
+            s.board.c.fill(bar, ink, 0.55)
+            for i in 0u64..t.count {
+                let o = (i.to_f64() - (t.count.to_f64() - 1.0) * 0.5) * t.gap * e
+                s.board.c.disk(if along { b.pt(c.x, c.y + o) } else { b.pt(c.x + o, c.y) }, std.f64.min(2.6, std.f64.max(1.5, t.gap * e * 0.16)) * s.density, ink)
+            }
+        }
+        _ => {
+            for i in 0u64..3u64 {
+                let o = (i.to_f64() + 1.0) * 9.0
+                let n = bm_folio.pt(0.0 - s.way.y, s.way.x)
+                let g = bm_folio.pt(p.x + s.way.x * o, p.y + s.way.y * o)
+                let r = 5.0 + 3.0 * i.to_f64()
+                s.board.c.line(b.pt(g.x - n.x * r, g.y - n.y * r), b.pt(g.x + n.x * r, g.y + n.y * r), ink, 1.6 * s.density)
+            }
+        }
+    }
+    if keys {
+        s.board.c.fill(b.box(p.x - 9.0, p.y - 0.75, 18.0, 1.5), k.ground)
+        s.board.c.fill(b.box(p.x - 0.75, p.y - 9.0, 1.5, 18.0), k.ground)
+    }
+    let _ = s.board.c.clip(whole)
+}
+
+priv fn Studio.ring_at(mut s: Studio, p: bm_folio.Point, r: f64, ink: u32, alpha: f64) {
+    let b = s.board.page()
+    let n = 72u64
+    let a = b.pt(p.x + r, p.y)
+    for i in 1u64..n + 1u64 {
+        let t = 6.283185307179586 * i.to_f64() / n.to_f64()
+        let q = b.pt(p.x + r * std.f64.cos(t), p.y + r * std.f64.sin(t))
+        s.board.c.line(a, q, ink, 1.2 * s.density, alpha)
+        a = q
+    }
+}
+
+/// The sheet lies on the bath, then folds over to the right and shows its inked side.
+/// The fold is why a print is a mirror image.
+@overflow(wrap)
+priv fn Studio.turning(mut s: Studio, x: i64, y: i64) {
+    let (mx, my, w, h) = s.trim()
+    let cw = s.board.c.width.to_i64()
+    let stage = (s.at.stage_w * s.density).to_i64()
+    let lay = std.f64.smoothstep(0.0, 0.24, s.turn)
+    let t = std.f64.smoothstep(0.30, 1.0, s.turn)
+    let fold = t * w.to_f64()
+    let shift = (std.f64.smoothstep(0.0, 1.0, t) * w.to_f64()).to_i64()
+    s.blit(true, x - shift, y, s.scene.w, s.scene.h)
+    let cover = (lay * h.to_f64()).to_u64()
+    let mm = s.scene.scale
+    let back = TONES[s.paper]
+    let left = std.num.max(0, x - shift + mx.to_i64())
+    let base = x - shift + mx.to_i64()
+    for r in 0u64..cover {
+        let py = y + (my + r).to_i64()
+        if py < 0 || py >= s.board.c.height.to_i64() { continue }
+        let end = std.num.min(stage, base + 2 * w.to_i64())
+        let c = left
+        while c < end {
+            let u = (c - base).to_u64()
+            let at = ((py * cw + c) * 4).to_u64()
+            let v = u.to_f64()
+            if v < fold {
+                let f = s.scene.floor[(my + r) * s.scene.w + mx + u]
+                s.board.c.pixels[at] = (f & 255u32).to_u8()
+                s.board.c.pixels[at + 1u64] = ((f >> 8u32) & 255u32).to_u8()
+                s.board.c.pixels[at + 2u64] = ((f >> 16u32) & 255u32).to_u8()
+            } else if v < 2.0 * fold {
+                let k = 2.0 * fold - v
+                let i = std.num.min(w - 1u64, w - 1u64 - std.num.min(w - 1u64, k.to_u64()))
+                let a = (r * w + i) * 4u64
+                let e = (v - fold) / (15.0 * mm)
+                let m = if t >= 0.999 || e >= 1.0 { 256u32 } else { (256.0 * (0.62 + 0.38 * std.f64.sin(1.5707963 * e))).to_u32() }
+                for n in 0u64..3u64 { s.board.c.pixels[at + n] = (s.sheet[a + n].to_u32() * m >> 8u32).to_u8() }
+            } else if u < w {
+                let e = (v - 2.0 * fold) / (9.0 * mm)
+                let m = if fold < 1.0 || e >= 1.0 { 244.0 } else { 178.0 + 66.0 * e }
+                let q = m.to_u32()
+                s.board.c.pixels[at] = (((back >> 16u32) & 255u32) * q >> 8u32).to_u8()
+                s.board.c.pixels[at + 1u64] = (((back >> 8u32) & 255u32) * q >> 8u32).to_u8()
+                s.board.c.pixels[at + 2u64] = ((back & 255u32) * q >> 8u32).to_u8()
+            } else { break }
+            c += 1
+        }
+    }
+    // Keep the column of text clear of the tray as it leaves.
+    let b = s.board.page()
+    if !s.at.narrow { s.board.c.fill(b.box(0.0, s.at.bar, s.at.tray.x - 12.0, s.at.stage_h), s.board.colors.ground) }
+}
+
+/// A square of the sheet drawn again from the outlines at the chosen magnification.
+priv fn Studio.magnifier(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let b = s.board.page()
+    let d = s.density
+    if s.data && l.narrow { return }
+    let t = l.tray
+    let side = if l.narrow { 168.0 } else if l.low { 130.0 } else { 236.0 }
+    let m = MARGIN * l.scale
+    let at = if t.has(s.view) { s.view } else { bm_folio.pt(t.x + t.w * 0.36, t.y + t.h * 0.44) }
+    let p = bm_folio.pt(bm_folio.clamp(at.x, t.x + m, t.x + t.w - m), bm_folio.clamp(at.y, t.y + m, t.y + t.h - m))
+    let sample = side / s.zoom
+    let gap = sample * 0.5 + 26.0
+    let ox = if p.x + gap + side < t.x + t.w + 4.0 { p.x + gap } else { p.x - gap - side }
+    let oy = bm_folio.clamp(p.y - side * 0.5, l.bar + 8.0, l.bar + l.stage_h - side - 8.0)
+    if ox < 0.0 { ox = bm_folio.clamp(p.x - side * 0.5, 8.0, l.w - side - 8.0) }
+    let n = std.f64.round(side * d).to_u64()
+    if s.glass.w != n { s.glass = bm_marbling.Film.new(n, n) }
+    let scale = s.scene.scale * s.zoom
+    // The print is mirrored: its left is the right of the bath.
+    let bx = s.bath.width - (p.x - t.x) / l.scale
+    let by = (p.y - t.y) / l.scale
+    let half = n.to_f64() * 0.5
+    s.glass.draw(s.bath, s.tints, bm_marbling.Lens { scale, x: half - bx * scale, y: half - by * scale }, s.glass.whole())
+    let row: Vec<u8> = Vec.filled(n * 4u64, 255u8)
+    let du = 8.0 / scale
+    let u = std.f64.max(0.0, ((p.x - t.x) / l.scale - MARGIN) * 8.0 + 4096.0 - half * du)
+    let v = std.f64.max(0.0, (by - MARGIN) * 8.0 + 4096.0 - half * du)
+    let px = std.f64.round(ox * d).to_u64()
+    let py = std.f64.round(oy * d).to_u64()
+    for r in 0u64..n {
+        ink_row(s.tex, s.glass.pixels[r * n..(r + 1u64) * n], mut row, TONES[s.paper], u, v + r.to_f64() * du, du)
+        if py + r >= s.board.c.height || px + n > s.board.c.width { break }
+        let to = ((py + r) * s.board.c.width + px) * 4u64
+        let _ = std.slice.copy_bytes(mut s.board.c.pixels[to..to + n * 4u64], row)
+    }
+    let box = b.box(ox, oy, side, side)
+    s.board.c.stroke(box, k.ground, 5.0 * d)
+    s.board.c.stroke(box, k.hot, 1.5 * d)
+    s.board.c.stroke(b.box(p.x - sample * 0.5, p.y - sample * 0.5, sample, sample), k.hot, 1.5 * d)
+    let near = if ox > p.x { (p.x + sample * 0.5, ox) } else { (ox + side, p.x - sample * 0.5) }
+    if near.1 > near.0 { s.board.c.fill(b.box(near.0, p.y - 0.75, near.1 - near.0, 1.5), k.hot) }
+    let tag = "${fixed(s.zoom, 0u64)}X"
+    let w = s.board.width(tag, 12.0) + 14.0
+    s.board.c.fill(b.box(ox, oy, w, 22.0), k.ground)
+    s.board.text(b, ox + 7.0, oy + 11.5, tag, 12.0, k.hot)
+}
+
+/// A small drawing for each tool.
+priv fn Studio.tool_icon(mut s: Studio, i: u64, x: f64, y: f64, ink: u32) {
+    let b = s.board.page()
+    let d = s.density
+    match i {
+        0u64 => {
+            s.ring_at(bm_folio.pt(x, y), 8.5, ink, 1.0)
+            s.board.c.disk(b.pt(x, y), 3.6 * d, ink)
+        }
+        1u64 => {
+            s.board.c.line(b.pt(x + 7.0, y - 9.0), b.pt(x - 5.0, y + 6.0), ink, 1.8 * d)
+            s.board.c.disk(b.pt(x - 5.5, y + 6.8), 2.0 * d, ink)
+        }
+        2u64 => {
+            s.board.c.fill(b.box(x - 10.0, y - 7.0, 20.0, 2.0), ink)
+            for t in 0u64..5u64 { s.board.c.fill(b.box(x - 10.0 + 4.6 * t.to_f64(), y - 7.0, 1.6, 15.0), ink) }
+        }
+        _ => for t in 0u64..3u64 {
+            let r = 5.0 + 4.0 * t.to_f64()
+            s.board.c.fill(b.box(x - 10.0, y - 6.0 + 5.5 * t.to_f64(), 8.0 + r, 1.7), ink)
+        }
+    }
+}
+
+priv fn Studio.tools(mut s: Studio, x: f64, y: f64, w: f64, h: f64) {
+    let k = s.board.colors
+    let b = s.board.page()
+    for i in 0u64..4u64 {
+        let at = x + i.to_f64() * (w + 6.0)
+        let on = s.tool == i
+        s.board.button(b, at, y, w, h, "", TOOL, if on { .Active } else { .Normal }, i)
+        if on { s.board.c.fill(b.box(at, y + h - 2.0, w, 2.0), k.hot) }
+        s.tool_icon(i, at + w * 0.5, y + (if h > 50.0 { 20.0 } else { h * 0.5 }), if on { k.hot } else { k.bright })
+        if h > 50.0 { s.board.text(b, at + w * 0.5, y + h - 14.0, TOOLS[i], 12.0, if on { k.bright } else { k.text }, .Body, .Middle) }
+    }
+}
+
+priv fn Studio.sizer(mut s: Studio, x: f64, y: f64, w: f64) {
+    let v = s.size[s.tool]
+    let b = s.board.page()
+    let text = if s.tool == 3u64 { "${fixed(v, 0u64)} %" } else { "${fixed(v, 1u64)} mm" }
+    s.board.slider(b, x, y, w, SIZES[s.tool], text, s.share(SIZE), SIZE, 0u64, 88.0, 74.0)
+}
+
+priv fn Studio.swatches(mut s: Studio, x: f64, y: f64, size: f64, wide: u64 = 9u64) {
+    let k = s.board.colors
+    let b = s.board.page()
+    for i in 0u64..s.look.inks.len() {
+        let at = x + (i % wide).to_f64() * (size + 6.0)
+        let y = y + (i / wide).to_f64() * (size + 6.0)
+        let area = b.box(at, y, size, size)
+        s.board.register(area, INK, i)
+        let on = s.ink == i
+        s.board.c.fill(area, s.look.inks[i].paint)
+        s.board.c.stroke(area, if s.board.over(area) { k.bright } else { k.edge }, s.density)
+        if i == 0u64 { s.board.c.line(b.pt(at + 5.0, y + size - 5.0), b.pt(at + size - 5.0, y + 5.0), k.dim, 1.4 * s.density) }
+        if on {
+            s.board.c.stroke(b.box(at - 3.0, y - 3.0, size + 6.0, size + 6.0), k.hot, 2.0 * s.density)
+        }
+    }
+}
+
+priv fn Studio.dock(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let b = s.board.page()
+    let y = l.dock_y()
+    s.board.c.fill(b.box(0.0, y, l.dock_w, l.dock), k.panel)
+    s.board.rule(b, y + 0.5, 0.0, l.dock_w)
+    let undo: bm_surface.Tone = if s.past.is_empty() { .Disabled } else { .Normal }
+    if l.narrow {
+        let wide = l.w - 24.0
+        if s.print {
+            let w = (wide - 16.0) / 3.0
+            for i in 0u64..3u64 { s.board.button(b, 12.0 + i.to_f64() * (w + 8.0), y + 12.0, w, 40.0, PAPERS[i], PAPER, if s.paper == i { .Active } else { .Normal }, i) }
+            s.board.slider(b, 14.0, y + 60.0, wide - 4.0, "Magnifier", "${fixed(s.zoom, 0u64)}x", s.share(ZOOM), ZOOM, 0u64, 88.0, 50.0)
+            s.board.button(b, 12.0, y + 102.0, wide, 42.0, "Back to the bath", TABS, .Normal, 0u64)
+            return
+        }
+        let w = (wide - 5.0 * 6.0) / 6.0
+        s.tools(12.0, y + 10.0, w, 42.0)
+        s.board.button(b, 12.0 + 4.0 * (w + 6.0), y + 10.0, w, 42.0, "Undo", UNDO, undo)
+        s.board.button(b, 12.0 + 5.0 * (w + 6.0), y + 10.0, w, 42.0, "Clear", CLEAR)
+        s.sizer(14.0, y + 58.0, wide - 4.0)
+        s.swatches(15.0, y + 101.0, 36.0)
+        s.board.button(b, l.w - 12.0 - 96.0, y + 98.0, 96.0, 42.0, "Lift print", LIFT)
+        return
+    }
+    let h = if l.low { 40.0 } else { 60.0 }
+    let top = y + (l.dock - h) * 0.5
+    let x = l.left - (if l.low { 6.0 } else { 6.0 })
+    if s.print {
+        s.board.text(b, x, y + l.dock * 0.5, "PAPER", 12.0, k.dim)
+        for i in 0u64..3u64 { s.board.button(b, x + 62.0 + i.to_f64() * 86.0, y + l.dock * 0.5 - 20.0, 80.0, 40.0, PAPERS[i], PAPER, if s.paper == i { .Active } else { .Normal }, i) }
+        s.board.slider(b, x + 350.0, y + l.dock * 0.5 - 16.0, std.f64.min(330.0, l.dock_w - x - 350.0 - 190.0), "Magnifier", "${fixed(s.zoom, 0u64)}x", s.share(ZOOM), ZOOM, 0u64, 84.0, 46.0)
+        s.board.button(b, l.dock_w - 20.0 - 140.0, y + l.dock * 0.5 - 20.0, 140.0, 40.0, "Back to the bath", TABS, .Normal, 0u64)
+        return
+    }
+    let w = if l.low { 48.0 } else { 74.0 }
+    s.tools(x, top, w, h)
+    let next = x + 4.0 * (w + 6.0) + 18.0
+    let right = if l.low { 66.0 * 2.0 + 96.0 + 26.0 } else { 78.0 * 2.0 + 112.0 + 34.0 }
+    s.sizer(next, y + l.dock * 0.5 - 16.0, std.f64.min(360.0, l.dock_w - next - right - 12.0))
+    let e = l.dock_w - 20.0
+    let bh = 40.0
+    let by = y + (l.dock - bh) * 0.5
+    let (bw, lw) = if l.low { (60.0f64, 96.0f64) } else { (72.0f64, 112.0f64) }
+    s.board.button(b, e - lw, by, lw, bh, "Lift print", LIFT)
+    s.board.button(b, e - lw - bw - 6.0, by, bw, bh, "Clear", CLEAR)
+    s.board.button(b, e - lw - 2.0 * bw - 12.0, by, bw, bh, "Undo", UNDO, undo)
+}
+
+priv fn Studio.inspector(mut s: Studio) {
+    let l = s.at
+    let k = s.board.colors
+    let p = l.panel
+    let page = s.board.page()
+    let area = page.box(p.x, p.y, p.w, p.h)
+    // Controls under an open sheet are out of reach.
+    s.board.c.fill(area, k.panel)
+    let b = page.inset(p.x, p.y, p.w, p.h)
+    s.board.register(b.bounds(), 99u32)
+    s.board.seam(b, 0.5, 0.0, p.h)
+    let x = 22.0
+    let w = p.w - 44.0
+    let e = p.w - 22.0
+    let tight = p.h < 470.0
+    s.board.text(b, x, 26.0, "PATTERN", 16.0, k.bright, .Display)
+    s.board.text(b, e, 27.0, "TAP TO LAY", 12.0, k.dim, .Mono, .End)
+    let cell = if tight { 34.0 } else { 38.0 }
+    for i in 0u64..3u64 {
+        let y = 44.0 + i.to_f64() * (cell + 4.0)
+        s.board.button(b, x, y, w, cell, "", PALETTE, if s.kind == i { .Active } else { .Normal }, i)
+        s.board.text(b, x + 14.0, y + cell * 0.5, PALETTES[i], 13.0, if s.kind == i { k.hot } else { k.bright }, .Body)
+        let q = palette(i)
+        for j in 1u64..q.inks.len() { s.board.c.fill(b.box(x + w - 14.0 - 16.0 * (q.inks.len() - j).to_f64(), y + cell * 0.5 - 6.0, 13.0, 12.0), q.inks[j].paint) }
+        for j in 1u64..q.inks.len() { s.board.c.stroke(b.box(x + w - 14.0 - 16.0 * (q.inks.len() - j).to_f64(), y + cell * 0.5 - 6.0, 13.0, 12.0), k.edge, s.density) }
+    }
+    let y = 44.0 + 3.0 * (cell + 4.0) + 12.0
+    s.board.rule(b, y)
+    if l.side && !s.print {
+        s.board.text(b, x, y + 24.0, "INK", 16.0, k.bright, .Display)
+        s.board.text(b, e, y + 25.0, s.look.inks[s.ink].name, 13.0, k.text, .Body, .End)
+        s.swatches_in(b, x, y + 44.0, 36.0)
+        y += 98.0
+        s.board.rule(b, y)
+    }
+    if s.print {
+        s.board.text(b, x, y + 24.0, "PRINT", 16.0, k.bright, .Display)
+        s.board.text(b, e, y + 25.0, "PNG", 12.0, k.dim, .Mono, .End)
+        let pw = std.f64.round((s.bath.width - 2.0 * MARGIN) / 25.4 * 300.0)
+        let ph = std.f64.round((s.bath.height - 2.0 * MARGIN) / 25.4 * 300.0)
+        s.board.pair(b, x, y + 52.0, w, "Size", "${fixed(s.bath.width - 2.0 * MARGIN, 0u64)} x ${fixed(s.bath.height - 2.0 * MARGIN, 0u64)} mm")
+        s.board.pair(b, x, y + 76.0, w, "Pixels", "${fixed(pw, 0u64)} x ${fixed(ph, 0u64)}")
+        s.board.pair(b, x, y + 100.0, w, "Resolution", "300 ppi")
+        if s.job is .Some(j) {
+            let done = j.row.to_f64() / j.page.height.to_f64()
+            s.board.c.fill(b.box(x, y + 118.0, w, 2.0), k.edge)
+            s.board.c.fill(b.box(x, y + 118.0, w * done, 2.0), k.hot)
+        }
+        y += 132.0
+    } else {
+        s.board.text(b, x, y + 24.0, "BATH", 16.0, k.bright, .Display)
+        s.board.text(b, e, y + 25.0, if s.playing() || s.windy { "MOVING" } else { "STILL" }, 12.0, if s.playing() || s.windy { k.hot } else { k.dim }, .Mono, .End)
+        s.board.pair(b, x, y + 52.0, w, "Drops afloat", "${s.bath.drops.len()}")
+        s.board.pair(b, x, y + 76.0, w, "Points on the edges", grouped(s.bath.points()))
+        s.board.pair(b, x, y + 100.0, w, "Ink area error", if s.rough || s.playing() { "-" } else { "${fixed(s.error * 100.0, 3u64)} %" })
+        y += 124.0
+    }
+    s.board.rule(b, y)
+    if p.h - y < 128.0 { return }
+    let foot = if l.side { std.f64.max(y, p.h - 172.0) } else { y }
+    if foot > y { s.board.rule(b, foot) }
+    s.board.text(b, x, foot + 24.0, "MODEL", 16.0, k.bright, .Display)
+    s.board.pair(b, x, foot + 52.0, w, "Drops, stylus, comb", "exact geometry")
+    s.board.pair(b, x, foot + 74.0, w, "Breath", "simulated flow")
+    if p.h - foot < 160.0 { return }
+    s.board.text(b, x, foot + 108.0, "Every move keeps the area of each ink.", 12.0, k.dim, .Body)
+    s.board.text(b, x, foot + 126.0, "The error comes from drawing curves as", 12.0, k.dim, .Body)
+    s.board.text(b, x, foot + 144.0, "short lines, at most 0.012 mm off.", 12.0, k.dim, .Body)
+}
+
+priv fn Studio.swatches_in(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, size: f64) {
+    let p = b.pt(x, y)
+    s.swatches(p.x / s.density, p.y / s.density, size)
+}
