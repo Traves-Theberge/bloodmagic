@@ -229,11 +229,15 @@ priv fn grade(v: View, y: f32) -> f32 {
     (1.0f32 - 0.30f32 * t * t * (3.0f32 - 2.0f32 * t)) * (1.0f32 - 0.30f32 * u * u)
 }
 
+/// Where a picture lies in a larger RGBA buffer, in pixels.
+@derive(Copy)
+pub struct Place { pub x: u64, pub y: u64, pub w: u64, pub h: u64, pub pitch: u64 }
+
 /// Print rows of the picture as RGBA. The output may be larger than the
-/// working image. Every step-th output row from first is written. The lowest
-/// caption rows have their highlights held back so white text reads over them,
-/// with a ramp that starts at the horizon.
-pub fn Film.print(mut f: Film, sky: Sky, mut out: [u8], w: u64, h: u64, first: u64, step: u64, caption: f32) {
+/// working image. Every step-th row of the place from first is written.
+pub fn Film.print(mut f: Film, sky: Sky, mut out: [u8], place: Place, first: u64, step: u64) {
+    let w = place.w
+    let h = place.h
     let v = f.view
     let same = w == v.w && h == v.h
     let sx = v.w.to_f32() / w.to_f32()
@@ -243,9 +247,6 @@ pub fn Film.print(mut f: Film, sky: Sky, mut out: [u8], w: u64, h: u64, first: u
     let a = std.mem.take(mut f.row_a)
     let b = std.mem.take(mut f.row_b)
     let held = v.h
-    let line = std.f32.max(v.horizon.to_f32() / sy, 0.0f32)
-    let far = std.f32.max(h.to_f32() - line, caption * 1.5f32)
-    let tint = haze_tint(sky)
     let y = first
     while y < h {
         let py = std.f32.max((y.to_f32() + 0.5f32) * sy - 0.5f32, 0.0f32)
@@ -260,9 +261,7 @@ pub fn Film.print(mut f: Film, sky: Sky, mut out: [u8], w: u64, h: u64, first: u
             }
             stretch(a, b, py - j.to_f32(), sx, w, v.w, mut wide)
         }
-        let base = (h - y).to_f32()
-        let shade = if caption > 0.0f32 { std.f32.smoothstep(far, 0.75f32 * caption, base) } else { 0.0f32 }
-        develop(f, wide, f.gain * grade(v, py), shade, tint, y, w, mut out)
+        develop(f, wide, f.gain * grade(v, py), y, w, (y + place.y) * place.pitch + place.x, mut out)
         y += step
     }
     f.wide = move wide
@@ -286,17 +285,6 @@ priv fn stretch(a: [f32], b: [f32], fy: f32, step: f32, w: u64, from: u64, mut o
     }
 }
 
-/// Colour of the skylight as display values with a grey level of one. A low
-/// sun adds its red, which keeps a held-back sunset rose instead of grey.
-priv fn haze_tint(sky: Sky) -> [f32; 3] {
-    let c = [0.0f32; 3]
-    for i in 0u64..3u64 { c[i] = std.f32.sqrt(std.f32.max(std.simd.f32x4.lane(sky.fill, i), 1.0e-9f32)) * BALANCE[i] }
-    let low = std.simd.f32x4.lane(sky.beam, 0u64) / std.f32.max(std.simd.f32x4.lane(sky.beam, 1u64), 1.0e-6f32)
-    c[0] = c[0] * std.f32.clamp(0.75f32 + 0.25f32 * low, 1.0f32, 1.7f32)
-    let grey = c[0] * 0.24f32 + c[1] * 0.69f32 + c[2] * 0.07f32
-    [c[0] / grey, c[1] / grey, c[2] / grey]
-}
-
 /// Display value of scaled linear light, after Hejl and Burgess-Dawson.
 /// The curve includes the transfer to sRGB.
 @inline(always)
@@ -306,22 +294,14 @@ priv fn curve4(x: simd<f32, 4>) -> simd<f32, 4> {
 }
 
 @overflow(wrap)
-priv fn develop(f: Film, light: [f32], gain: f32, shade: f32, tint: [f32; 3], y: u64, w: u64, mut out: [u8]) {
+priv fn develop(f: Film, light: [f32], gain: f32, y: u64, w: u64, start: u64, mut out: [u8]) {
     let noise: [f32] = f.noise
     let across: [f32] = f.across
     let edge = f.view.w.to_f32() / w.to_f32()
     let k = all4(gain)
     let full = all4(255.0f32)
-    // Under the caption the finished picture is held back, not the exposure,
-    // so highlights fade evenly. Dimmed yellow turns to ochre, so the colour
-    // moves towards that of the skylight at the same time.
-    let hold = all4(1.45f32 * shade)
-    let own = all4(1.0f32 - 0.5f32 * shade)
-    let tr = all4(tint[0] * 0.5f32 * shade)
-    let tg = all4(tint[1] * 0.5f32 * shade)
-    let tb = all4(tint[2] * 0.5f32 * shade)
     let bits = [0u8; 16]
-    let at = y * w * 4u64
+    let at = start * 4u64
     let line = (y & 63u64) * 64u64
     let x = 0u64
     while x < w {
@@ -338,13 +318,6 @@ priv fn develop(f: Film, light: [f32], gain: f32, shade: f32, tint: [f32; 3], y:
         let red = curve4(r * e * all4(BALANCE[0]) + bleach)
         let green = curve4(g * e * all4(BALANCE[1]) + bleach)
         let blue = curve4(b * e * all4(BALANCE[2]) + bleach)
-        if shade > 0.0f32 {
-            let grey = red * all4(0.24f32) + green * all4(0.69f32) + blue * all4(0.07f32)
-            let level = all4(1.0f32) / (all4(1.0f32) + hold * grey)
-            red = (red * own + grey * tr) * level
-            green = (green * own + grey * tg) * level
-            blue = (blue * own + grey * tb) * level
-        }
         let ri = byte4(red * full + d, mut bits)
         let gi = byte4(green * full + d, mut bits)
         let bi = byte4(blue * full + d, mut bits)
