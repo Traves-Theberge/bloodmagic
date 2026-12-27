@@ -1,0 +1,167 @@
+namespace bm_cloud_section
+
+/// Horizontal angle in degrees counterclockwise from source X. The
+/// position and full width are fractions of the observed perpendicular
+/// span, independent of camera, point size and vertical units.
+@derive(Copy,Eq,Show)
+pub struct Cut {
+    pub angle:f64=0.0
+    pub position:f64=0.5
+    pub width:f64=0.03
+}
+
+pub fn Cut.valid(c:Cut) -> bool {
+    c.angle>=0.0 && c.angle<=180.0 && c.position>=0.0 && c.position<=1.0 &&
+        c.width>=0.0001 && c.width<=1.0
+}
+
+/// Closed interval in the source grid. A missing span has no returns.
+@derive(Copy,Eq,Show)
+pub struct Span {pub low:f64,pub high:f64}
+
+pub fn Span.size(s:Span) -> f64 {s.high-s.low}
+pub fn Span.center(s:Span) -> f64 {s.low+0.5*s.size()}
+
+fn start(a:f64) -> Span {Span {low:a,high:a}}
+fn Span.add(mut r:Span,value:f64) {
+    if value<r.low {r.low=value}
+    if value>r.high {r.high=value}
+}
+
+@derive(Copy,Show)
+pub struct Extent {
+    pub station:Span
+    pub height:Span
+}
+
+/// A point relative to the active plane. Positive offsets are to the
+/// left of the forward axis. Index addresses the retained points.
+@derive(Copy,Show)
+pub struct Return {
+    pub index:u64
+    pub station:f64
+    pub offset:f64
+    pub height:f64
+}
+
+/// A survey holds its source points, a projected station/offset pair for
+/// each return and a reusable list of indices in source order. Sliding
+/// the cut keeps the projection. Neither edit changes the survey data.
+pub struct Survey {
+    pub cloud:bm_point_cloud.Geometry
+    priv current:Cut
+    priv line:bm_geo.Alignment
+    priv coords:Vec<bm_geo.XY>
+    priv extent:Option<Extent> = .None
+    priv along:Span
+    priv across:Span
+    priv middle:f64=0.0
+    priv half:f64=0.0
+    priv limit:f64=0.0
+    priv hits:Vec<u32>
+}
+
+@derive(Copy,Eq,Show)
+pub enum Issue {Cut,Empty,Extent}
+
+fn axis(b:bm_point_cloud.Bounds,degrees:f64) -> Option<bm_geo.Alignment> {
+    let here=bm_geo.XY {x:b.west+b.width()*0.5,y:b.south+b.height()*0.5}
+    let a=degrees*(3.141592653589793/180.0)
+    let end=bm_geo.XY {x:here.x+std.f64.cos(a)*1000.0,y:here.y+std.f64.sin(a)*1000.0}
+    bm_geo.Alignment.between(here,end)
+}
+
+pub fn Survey.new(move cloud:bm_point_cloud.Geometry,cut:Cut=Cut {}) -> Survey fails {Issue} {
+    if !cut.valid() {fail Issue.Cut}
+    let n=cloud.points.len()
+    if n==0 {fail Issue.Empty}
+    if n>bm_point_cloud.LIMIT {fail Issue.Extent}
+    let .Some(line)=axis(cloud.bounds,cut.angle) else {fail Issue.Extent}
+    let s=Survey {cloud:move cloud,current:cut,line,coords:Vec.with_capacity(n),
+        along:start(0.0),across:start(0.0),hits:Vec.with_capacity(n)}
+    s.project(line)
+    s.select_band()
+    move s
+}
+
+fn Survey.project(mut s:Survey,line:bm_geo.Alignment) {
+    s.line=line
+    s.coords.clear()
+    for p in s.cloud.points {
+        let q=line.station(bm_geo.XY {x:p.x,y:p.y})
+        if s.coords.is_empty() {s.along=start(q.x);s.across=start(q.y)}
+        else {s.along.add(q.x);s.across.add(q.y)}
+        s.coords.push(q)
+    }
+}
+
+fn Survey.select_band(mut s:Survey) {
+    let middle=s.across.low+s.current.position*s.across.size()
+    let half=0.5*s.current.width*std.f64.max(1e-7,s.across.size())
+    // Rounding a midpoint must never discard either extreme at full width.
+    let bound=std.f64.max(half,std.f64.max(std.f64.abs(s.across.low),std.f64.abs(s.across.high)))
+    let limit=half+8.881784197001252e-16*bound
+    s.middle=middle
+    s.half=half
+    s.limit=limit
+    s.hits.clear()
+    let horizontal=start(0.0)
+    let vertical=start(0.0)
+    for i in 0u64..s.coords.len() {
+        let q=s.coords[i]
+        if std.f64.abs(q.y-middle)>limit {continue}
+        let z=s.cloud.points[i].z
+        if s.hits.is_empty() {horizontal=start(q.x);vertical=start(z)}
+        else {horizontal.add(q.x);vertical.add(z)}
+        s.hits.push(i.to_u32())
+    }
+    s.extent=if s.hits.is_empty() {.None} else {.Some(Extent {station:horizontal,height:vertical})}
+}
+
+pub fn Survey.cut(s:Survey) -> Cut {s.current}
+pub fn Survey.alignment(s:Survey) -> bm_geo.Alignment {s.line}
+pub fn Survey.stations(s:Survey) -> Span {s.along}
+pub fn Survey.offsets(s:Survey) -> Span {s.across}
+pub fn Survey.center(s:Survey) -> f64 {s.middle}
+pub fn Survey.half_width(s:Survey) -> f64 {s.half}
+pub fn Survey.extent(s:Survey) -> Option<Extent> {s.extent}
+pub fn Survey.len(s:Survey) -> u64 {s.hits.len()}
+pub fn Survey.count(s:Survey) -> u64 {s.coords.len()}
+
+pub fn Survey.update(mut s:Survey,cut:Cut) -> bool {
+    if !cut.valid() {return false}
+    if cut==s.current {return true}
+    if cut.angle!=s.current.angle {
+        let .Some(line)=axis(s.cloud.bounds,cut.angle) else {return false}
+        s.project(line)
+    }
+    s.current=cut
+    s.select_band()
+    true
+}
+
+/// Locate any retained return, including points outside this cut.
+pub fn Survey.locate(s:Survey,index:u64) -> Option<Return> {
+    if index>=s.count() {return .None}
+    let q=s.coords[index]
+    .Some(Return {index,station:q.x,offset:q.y-s.middle,height:s.cloud.points[index].z})
+}
+
+pub fn Survey.includes(s:Survey,index:u64) -> bool {
+    index<s.count() && std.f64.abs(s.coords[index].y-s.middle)<=s.limit
+}
+
+pub fn Survey.at(s:Survey,row:u64) -> Option<Return> {
+    if row>=s.hits.len() {return .None}
+    s.locate(s.hits[row].to_u64())
+}
+
+/// Move the plane through a point in the overview. Points picked in the
+/// cross section can be read with at() without changing the plane.
+pub fn Survey.focus(mut s:Survey,index:u64) -> bool {
+    if index>=s.count() {return false}
+    let c=s.current
+    let span=s.across.size()
+    c.position=if span>0.0 {(s.coords[index].y-s.across.low)/span} else {0.5}
+    s.update(c)
+}

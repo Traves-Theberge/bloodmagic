@@ -1,0 +1,186 @@
+namespace bm_workspace
+
+fn Sections.begin_edit(mut a:Sections) -> bool {
+    if (try a.history.begin(a.book.project)) is .Err(e) {a.say(e.message(),true);return false}
+    true
+}
+
+fn Sections.finish_edit(mut a:Sections) -> bool {
+    if !a.sync() {
+        let _=try a.history.cancel(mut a.book.project)
+        a.say("Could not place the section.",true)
+        return false
+    }
+    let result=try a.history.finish(mut a.book.project)
+    if result is .Err(e) {let _=a.sync();a.say(e.message(),true);a.cache_key=.None;return false}
+    else if result is .Ok(true) {a.changed=true}
+    a.dirty=true
+    true
+}
+
+fn Sections.undo(mut a:Sections,forward:bool) {
+    if (try a.history.travel(mut a.book.project,forward)) is .Ok(true) {
+        a.selected=0
+        a.cache_key=.None
+        a.changed=match try a.history.changed(a.book.project) {.Ok(v)=>v,.Err(_)=>true}
+        a.probe=.None
+        a.prior=.None
+        let _=a.sync()
+        a.say(if forward {"Redone"} else {"Undone"})
+    }
+}
+
+fn Sections.layer_change(mut a:Sections,change:bm_layer_tree.Change) {
+    if change==.None {return}
+    if change==.Document {a.cache_key=.None}
+    let rows=a.book.project.datasets[0].layers
+    if bm_project.layer_index(rows,a.tree.selected) is .Some(i) {
+        let label=rows[i].name
+        let state=if rows[i].visible {"${rows[i].opacity}%"} else {"Hidden"}
+        a.message="${label}, ${state}"
+    }
+    a.dirty=true
+}
+
+fn Sections.page_by(mut a:Sections,down:bool,n:u64=1) {
+    let count=a.list_len()
+    if count<=a.count {a.offset=0;return}
+    if down {
+        a.offset+=n
+        if a.offset>count-a.count {a.offset=count-a.count}
+    } else {a.offset=if a.offset<n {0u64} else {a.offset-n}}
+    a.dirty=true
+}
+
+fn Sections.open_map(mut a:Sections) {
+    if a.compact {a.page=.Map;a.focus=.None;a.key_tree=false}
+    a.dirty=true
+}
+
+fn Sections.sync(mut a:Sections) -> bool {
+    let cut=plane(a.pose())
+    a.book.survey.update(cut)
+}
+
+fn Sections.choose(mut a:Sections,what:u64) {
+    if what>4 {return}
+    let pages=[Page.Map,.Sections,.Layers,.Views,.Notes]
+    a.page=pages[what]
+    if !a.compact && what<2 {a.page=.Views}
+    a.offset=0
+    a.count=1
+    a.key_tree=false
+    a.focus=.None
+    a.message=["Scan","Cutting plane","Layers","Saved views","Field notes"][what].clone()
+    a.dirty=true
+}
+
+fn Sections.zoom(mut a:Sections,ratio:f64,point:Option<bm_folio.Point> = .None) {
+    let .Some(lens)=a.lens else {return}
+    let .Some(bounds)=a.area else {return}
+    let p=a.pose()
+    let z=cap(p.zoom*ratio,0.08,80.0)
+    let q=if point is .Some(here) {here} else {bounds.at(0.5,0.5)}
+    let k=1.0-z/p.zoom
+    p.dx=cap(p.dx+k*(q.x-lens.center.x)/bounds.w,-180.0,180.0)
+    p.dy=cap(p.dy+k*(q.y-lens.center.y)/bounds.h,-180.0,180.0)
+    p.zoom=z
+    a.book.project.datasets[0].pose=p
+    a.dirty=true
+}
+
+fn Sections.orient(mut a:Sections,id:u32) {
+    let p=a.pose()
+    let face=p.face ?? false
+    let flat=p.tilt>=1.57079 && !face
+    let restore=(flat && id==PLAN) || (face && id==FACE)
+    let base=a.prior ?? bm_project.Kind.Cloud.start()
+    if !face && !flat {a.prior=.Some(p)}
+    p.dx=0.0;p.dy=0.0;p.zoom=1.0
+    p.face=.None
+    if restore || id==RESET {
+        let src=if restore {base} else {bm_project.Kind.Cloud.start()}
+        p.yaw=src.yaw;p.tilt=src.tilt
+        p.dx=src.dx;p.dy=src.dy;p.zoom=src.zoom
+        a.prior=.None
+    } else if id==PLAN {
+        p.tilt=ABOVE;p.yaw=0.0
+    } else {
+        p.face=.Some(true)
+    }
+    a.book.project.datasets[0].pose=p
+    a.open_map()
+}
+
+fn Sections.advance_color(mut a:Sections) {
+    let p=a.pose()
+    let c=a.book.survey.cloud
+    for i in 0u64..3 {
+        p.mode=(p.mode+1)%3
+        if supports(c,p) {break}
+    }
+    a.book.project.datasets[0].pose=p
+    a.message=if p.mode==2 {"Recorded RGB"} else if p.mode==1 {"Intensity"} else {"Height"}
+}
+
+fn Sections.label_units(mut a:Sections) {
+    if a.book.local.is_empty() {return}
+    let current=unit_name(a.book.project.datasets[0])
+    let u=if current=="units" {"m"} else if current=="m" {"ft"} else if current=="ft" {"US ft"} else {"units"}
+    a.book.project.datasets[0].units=.Some(u.clone())
+    a.say("Source label ${u}. Coordinates unchanged.")
+}
+
+fn Sections.announce_cut(mut a:Sections) {
+    let c=plane(a.pose())
+    let angle=display_angle(c.angle)
+    let pos=percent(c.position)
+    let w=percent(c.width)
+    let count=display_count(a.book.survey.len())
+    a.message="Plane ${angle}, position ${pos}, width ${w}. ${count} returns."
+}
+
+fn Sections.move_to(mut a:Sections,id:u32,index:u64) {
+    if index>2147483647 {return}
+    if id==RECALL {
+        let .Some(pin)=a.book.project.datasets[0].recall(index.to_u32()) else {return}
+        a.selected=pin
+        a.cache_key=.None
+        a.prior=.None
+        a.probe=.None
+        let _=a.sync()
+        a.announce_cut()
+    } else {
+        a.selected=index.to_u32()
+    }
+    if a.selected!=0 {
+        let d=a.book.project.datasets[0]
+        let .Some(j)=d.note_index(a.selected) else {a.selected=0;return}
+        let n=d.notes[j]
+        let p=d.pose
+        if id!=RECALL {p.cut=n.cut;p.angle=n.angle;p.thickness=n.thickness}
+        let text=n.title.clone()
+        let .Some(x)=n.at[0] else {return}
+        let .Some(y)=n.at[1] else {return}
+        let .Some(z)=n.at[2] else {return}
+        for i in 0u64..a.book.survey.count() {
+            let q=a.book.survey.cloud.points[i]
+            if q.x==x && q.y==y && q.z==z {a.probe=.Some(i);break}
+        }
+        a.book.project.datasets[0].pose=p
+        a.say(text)
+    }
+    a.open_map()
+}
+
+fn Sections.set_cut(mut a:Sections,id:u32,value:f64) {
+    let p=a.pose()
+    if !std.f64.is_finite(value) {return}
+    if id==CUT {p.cut=.Some(cap(value,0.0,1.0))}
+    if id==ANGLE {p.angle=.Some(cap(value,0.0,180.0))}
+    if id==WIDTH {p.thickness=.Some(cap(value,0.0001,1.0))}
+    a.book.project.datasets[0].pose=p
+    a.probe=.None
+    a.selected=0
+    a.dirty=true
+}

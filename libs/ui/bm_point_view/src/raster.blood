@@ -43,6 +43,27 @@ pub fn Raster.empty() -> Raster {
 /// Reproject in place. Resizing the pixel count is the only operation that
 /// needs new storage. A rejected viewport leaves the previous view intact.
 pub fn Raster.update(mut s:Raster,p:bm_folio.Panel,cloud:bm_point_cloud.Cloud,pose:Pose,style:Style) -> bool {
+    s.reproject(p,cloud,project(p,pose,cloud.bounds),style)
+}
+
+/// Use a shared lens for the cloud, its cutting plane and point picking.
+pub fn Raster.reproject(mut s:Raster,p:bm_folio.Panel,cloud:bm_point_cloud.Cloud,lens:Projection,style:Style) -> bool {
+    if !s.prepare(p,lens,style) {return false}
+    s.splat(cloud.points,p.scale,vertex)
+    true
+}
+
+/// Static geometry has no pulse metadata. Reject source filters and
+/// angle coloring so a missing acquisition field cannot look like zero.
+pub fn Raster.geometry(mut s:Raster,p:bm_folio.Panel,cloud:bm_point_cloud.Geometry,lens:Projection,style:Style) -> bool {
+    if style.strip is .Some(_) || style.mode==.Angle {return false}
+    if !s.prepare(p,lens,style) {return false}
+    s.splat(cloud.points,p.scale,spatial)
+    true
+}
+
+fn Raster.prepare(mut s:Raster,p:bm_folio.Panel,lens:Projection,style:Style) -> bool {
+    if !(lens.scale>0.0 && std.f64.is_finite(lens.scale)) {return false}
     let area=p.bounds()
     if !(area.w>=1.0 && area.h>=1.0 && area.x>=0.0 && area.y>=0.0 && area.x+area.w<=8193.0 &&
         area.y+area.h<=8193.0 && area.w*area.h<=12000000.0 && p.scale>0.0) {return false}
@@ -50,7 +71,6 @@ pub fn Raster.update(mut s:Raster,p:bm_folio.Panel,cloud:bm_point_cloud.Cloud,po
     let y=(area.y+0.5).to_u64()
     let w=(area.x+area.w+0.5).to_u64()-x
     let h=(area.y+area.h+0.5).to_u64()-y
-    let lens=project(p,pose,cloud.bounds)
     let count=w*h
     if s.hits.len()!=count {
         s.hits=Vec.filled(count,0u32)
@@ -67,11 +87,28 @@ pub fn Raster.update(mut s:Raster,p:bm_folio.Panel,cloud:bm_point_cloud.Cloud,po
     s.width=w
     s.height=h
     s.style=style
-    s.splat(cloud,p.scale)
     true
 }
 
-fn Raster.splat(mut s:Raster,cloud:bm_point_cloud.Cloud,scale:f64) {
+@derive(Copy)
+struct Vertex {
+    x:f64,y:f64,z:f64,source:u16,angle:f64,
+    class_id:u8,intensity:u16,rgb:Option<[u16;3]>
+}
+
+@inline(always)
+fn vertex(p:bm_point_cloud.Point) -> Vertex {
+    Vertex {x:p.x,y:p.y,z:p.z,source:p.source,angle:p.angle,
+        class_id:p.class_id,intensity:p.intensity,rgb:p.rgb}
+}
+
+@inline(always)
+fn spatial(p:bm_point_cloud.Sample) -> Vertex {
+    Vertex {x:p.x,y:p.y,z:p.z,source:0,angle:0.0,
+        class_id:p.class_id,intensity:p.intensity,rgb:p.rgb}
+}
+
+fn Raster.splat<T:std.Copy>(mut s:Raster,points:[T],scale:f64,convert:T -> Vertex) {
     let x=s.left
     let y=s.top
     let style=s.style
@@ -85,12 +122,12 @@ fn Raster.splat(mut s:Raster,cloud:bm_point_cloud.Cloud,scale:f64) {
     let interior_y=h.to_f64()+1.0-size.to_f64()
     let left=x.to_f64()+r-0.5
     let top=y.to_f64()+r-0.5
-    let count=cloud.points.len()
+    let count=points.len()
     let step=if style.budget==0 || count<=style.budget {1u64} else {1+(count-1)/style.budget}
     let draws=if count==0 {0u64} else {1+(count-1)/step}
     for j in 0u64..draws {
         let i=j*step
-        let point=cloud.points[i]
+        let point=convert(points[i])
         if style.class_id is .Some(id) && point.class_id!=id {continue}
         if !style.context && style.strip is .Some(id) && point.source!=id {continue}
         let q=lens.place(point.x,point.y,point.z)
@@ -146,7 +183,7 @@ fn category(class_id:u8) -> u32 {
 }
 
 @inline
-fn ink(p:bm_point_cloud.Point,style:Style,b:bm_point_cloud.Bounds,top:f64,bits:u8,shade:f64) -> u32 {
+fn ink(p:Vertex,style:Style,b:bm_point_cloud.Bounds,top:f64,bits:u8,shade:f64) -> u32 {
     let z=bm_folio.clamp((p.z-b.low)/std.f64.max(1.0e-12,b.depth()))
     let power=bm_folio.clamp(p.intensity.to_f64()/top)
     let v=shade
@@ -186,22 +223,46 @@ fn Raster.slot(s:Raster,x:u64,y:u64) -> u64 {
 
 /// Shade only occupied pixels. Gaps retain their underlying color and can
 /// never be selected unless there is a real return within the pick radius.
-pub fn Raster.paint(s:Raster,mut c:bm_folio.Canvas,cloud:bm_point_cloud.Cloud) {
+pub fn Raster.paint(s:Raster,mut c:bm_folio.Canvas,cloud:bm_point_cloud.Cloud,opacity:f64=1.0) {
+    s.shade_pixels(mut c,cloud.points,cloud.bounds,cloud.p99,cloud.color_bits,opacity,vertex)
+}
+
+/// Paint with the same geometry used by Raster.geometry.
+pub fn Raster.paint_geometry(s:Raster,mut c:bm_folio.Canvas,cloud:bm_point_cloud.Geometry,opacity:f64=1.0) {
+    s.shade_pixels(mut c,cloud.points,cloud.bounds,cloud.p99,cloud.color_bits,opacity,spatial)
+}
+
+fn Raster.shade_pixels<T:std.Copy>(s:Raster,mut c:bm_folio.Canvas,points:[T],bounds:bm_point_cloud.Bounds,
+    p99:u16,bits:u8,opacity:f64,convert:T -> Vertex) {
+    if !(opacity>0.0) {return}
     if s.left+s.width>c.width || s.top+s.height>c.height {return}
     let coarse=s.style.coarse
     let stride=if coarse {2u64} else {1u64}
     let w=if coarse {(s.width+1)/2} else {s.width}
     let h=if coarse {(s.height+1)/2} else {s.height}
-    let top=std.f64.max(1.0,cloud.p99.to_f64())
+    let top=std.f64.max(1.0,p99.to_f64())
     for y in 0u64..h {
         for x in 0u64..w {
             let i=y*w+x
             let hit=s.hits[i]
-            if hit==0 || hit.to_u64()>cloud.points.len() {continue}
+            if hit==0 || hit.to_u64()>points.len() {continue}
             let factor=if s.style.shade && x>=2 && y>=2 && x+2<w && y+2<h {
                 if coarse {shade(i,s.depth,w,1)} else {0.34*shade(i,s.depth,w,1)+0.66*shade(i,s.depth,w,2)}
             } else {1.0}
-            let color=ink(cloud.points[hit.to_u64()-1],s.style,cloud.bounds,top,cloud.color_bits,factor)
+            let color=ink(convert(points[hit.to_u64()-1]),s.style,bounds,top,bits,factor)
+            if opacity<1.0 {
+                let col=(s.left+x*stride).to_i64()
+                let row=(s.top+y*stride).to_i64()
+                c.pixel(col,row,color,opacity)
+                if coarse {
+                    if x*2+1<s.width {c.pixel(col+1,row,color,opacity)}
+                    if y*2+1<s.height {
+                        c.pixel(col,row+1,color,opacity)
+                        if x*2+1<s.width {c.pixel(col+1,row+1,color,opacity)}
+                    }
+                }
+                continue
+            }
             let j=((y*stride+s.top)*c.width+x*stride+s.left)*4
             put(mut c.pixels,j,color)
             if coarse {

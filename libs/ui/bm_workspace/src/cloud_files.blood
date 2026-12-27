@@ -1,0 +1,110 @@
+namespace bm_workspace
+
+// Leave room for the manifest and ZIP directory when packaging a scan.
+pub const CLOUD_BYTES:u64=92274688
+pub const CLOUD_PACKAGE_BYTES:u64=100663296
+
+/// A single-cloud project. The scan and source bytes live outside the
+/// history of bookmarks, layer edits, annotations and cutting planes.
+pub struct CloudBook {
+    pub project:bm_project.Project
+    pub survey:bm_cloud_section.Survey
+    priv local:Vec<u8>
+}
+
+@derive(Copy,Show)
+pub struct ScanError {pub issue:bm_point_cloud.Issue}
+
+fn read_points(bytes:[u8],pose:bm_project.Pose) -> bm_cloud_section.Survey fails {ScanError} {
+    let data=try {bm_point_cloud.geometry(bytes)?} catch {e=>{fail ScanError {issue:e}}}
+    if data.bounds.width()+data.bounds.height()<=1e-6 {fail ScanError {issue:.Extent}}
+    try {bm_cloud_section.Survey.new(move data,plane(pose))?} catch {_=>{fail ScanError {issue:.Extent}}}
+}
+
+pub fn CloudBook.example(bytes:[u8]) -> CloudBook fails {bm_project.Issue,ScanError} {
+    let project=bm_project.Project.new("Tunnel sections",[cloud_example()?])?
+    let survey=read_points(bytes,project.datasets[0].pose)?
+    CloudBook {project:move project,survey:move survey,local:[]}
+}
+
+fn local_scan(name:str,ext:str,bytes:[u8]) -> bm_project.Project fails {bm_project.Issue} {
+    if bytes.len()>CLOUD_BYTES {fail bm_project.Issue.Size}
+    if !bm_project.Kind.Cloud.accepts(ext) {fail bm_project.Issue.Reference}
+    let .Some(file)=bm_project.identify(ext,bytes) else {fail bm_project.Issue.Identity}
+    let d=bm_project.Dataset.new(1,.Cloud,name,bm_project.Source.local(move file))?
+    bm_project.Project.new(name,[move d])?
+}
+
+fn new_scan(move project:bm_project.Project,bytes:[u8]) -> CloudBook fails {bm_project.Issue,ScanError} {
+    let d=project.datasets[0]
+    let survey=read_points(bytes,d.pose)?
+    if !cloud_matches(survey,d) {fail bm_project.Issue.Note}
+    let local:Vec<u8>=if d.r#ref.builtin is .Some(_) {[]} else {bytes.to_vec()}
+    CloudBook {project:move project,survey:move survey,local:move local}
+}
+
+pub fn CloudBook.open_scan(name:str,ext:str,bytes:[u8]) -> CloudBook fails {bm_project.Issue,ScanError} {
+    let project=local_scan(name,ext,bytes)?
+    new_scan(move project,bytes)?
+}
+
+/// Reuse the return buffer for an identical source. A different source
+/// is decoded and validated before replacing the last usable document.
+enum CloudChange {
+    Same {project:bm_project.Project,attachment:Option<Vec<u8>>}
+    New {book:CloudBook}
+}
+
+fn CloudChange.history(change:CloudChange) -> bm_project.History fails {bm_project.Issue} {
+    match change {
+        .Same {project,attachment}=>bm_project.History.new(project)?,
+        .New {book}=>bm_project.History.new(book.project)?
+    }
+}
+
+fn CloudBook.prepare(b:CloudBook,src:[u8],demo:[u8]) -> CloudChange fails {bm_project.Issue,ScanError} {
+    if src.len()>CLOUD_PACKAGE_BYTES {fail bm_project.Issue.Size}
+    let opened=bm_project.open(src)?
+    if opened.project.datasets.len()!=1 || opened.project.datasets[0].kind!="cloud" {fail bm_project.Issue.Dataset}
+    let d=opened.project.datasets[0]
+    if d.r#ref.builtin==.Some("bedretto") {
+        if !b.local.is_empty() {
+            let book=new_scan(move opened.project,demo)?
+            return .New {book:move book}
+        }
+    } else {
+        let .Some(main)=d.reference() else {fail bm_project.Issue.Reference}
+        if main.bytes>CLOUD_BYTES {fail bm_project.Issue.Size}
+        if !main.matches(b.local) {
+            let .Some(part)=opened.lookup(bm_project.Key {id:d.id}) else {fail bm_project.Issue.Missing}
+            let book=new_scan(move opened.project,src[part.start..part.end])?
+            return .New {book:move book}
+        }
+    }
+    if !cloud_matches(b.survey,d) {fail bm_project.Issue.Note}
+    .Same {project:move opened.project,attachment:.None}
+}
+
+fn CloudBook.install(mut b:CloudBook,move next:CloudChange) {
+    match move next {
+        .New {book}=>{b=move book},
+        .Same {project,attachment}=>{
+            if attachment is .Some(bytes) {b.local=move bytes}
+            let _=b.survey.update(plane(project.datasets[0].pose))
+            b.project=move project
+        }
+    }
+}
+
+pub fn CloudBook.restore(mut b:CloudBook,src:[u8],demo:[u8]) fails {bm_project.Issue,ScanError} {
+    let next=b.prepare(src,demo)?
+    b.install(move next)
+}
+
+pub fn CloudBook.portable(b:CloudBook) -> Vec<u8> fails {bm_project.Issue} {
+    let review=bm_project.Review.begin(b.project)?
+    if !b.local.is_empty() {
+        review.attach(bm_project.Key {id:b.project.datasets[0].id},b.local)?
+    }
+    review.finish()?
+}

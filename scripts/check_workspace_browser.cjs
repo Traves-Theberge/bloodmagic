@@ -38,7 +38,7 @@ async function component(p){
   const source=readFileSync(join(__dirname,"../docs/guides/workspace.md"),"utf8");
   const examples=source.split("```html\n").slice(1).map(s=>s.split("\n```")[0]);
   const rendered=await p.locator(".guide-content pre").allTextContents();
-  for(const [name,first,next] of [["layer","CAM-201","CAM-202"],["trail","Monitor Ridge","Toutle"]]){
+  for(const [name,first,next] of [["layer","CAM-201","CAM-202"],["trail","Monitor Ridge","Toutle"],["cloud","9,403 returns","32.5%"]]){
     const sample=examples.find(s=>s.includes("./web_"+name+"_inspector/"));
     assert.ok(sample&&rendered.some(t=>t.trim()===sample));
     // Only the page containing the documented iframe is synthetic.
@@ -58,14 +58,31 @@ async function component(p){
 }
 
 async function surveyEmbeds(p){
-  for(const name of ["bm_section_view","bm_route_profile","bm_workspace"]){
+  const trails=["bm_section_view","bm_route_profile","bm_workspace"];
+  const clouds=["bm_cloud_section","bm_point_cloud","bm_point_view","bm_laz"];
+  for(const name of [...trails,...clouds]){
+    const cloud=clouds.includes(name);
+    const path=cloud?/web_cloud_inspector/:/web_trail_inspector/;
     await p.goto(new URL("storybook/?story="+name,root).href);
     const sample=p.locator("#mini-stage .workspace-preview iframe");
     await sample.contentFrame().locator("body[data-ready] canvas[data-blood]").waitFor();
-    assert.match(await sample.getAttribute("src"),/web_trail_inspector/);
+    assert.match(await sample.getAttribute("src"),path);
     assert.equal(await p.locator("#tab-preview").textContent(),"Design preview");
     await p.click("#tab-studio");
-    if(name==="bm_section_view"){
+    if(name==="bm_cloud_section"){
+      const frame=p.frameLocator("#studio-iframe");
+      await frame.locator("body[data-ready] canvas").focus();
+      const live=frame.locator("[data-blood-live]");
+      await p.keyboard.press("i");
+      await live.filter({hasText:"327263 of 327263 returns"}).waitFor({state:"attached"});
+      assert.match(await live.textContent(),/Pooya Hamdi/);
+      await p.keyboard.press("Escape");
+      await p.keyboard.press("]");
+      await live.filter({hasText:"50.5%"}).waitFor({state:"attached"});
+      await p.keyboard.press("b");
+      assert.ok(await frame.locator("[data-blood-input]").evaluate(e=>e===document.activeElement));
+      await p.keyboard.press("Escape");
+    }else if(name==="bm_section_view"){
       const frame=p.frameLocator("#studio-iframe");
       await frame.locator("body[data-ready] canvas").focus();
       await p.keyboard.press("n");
@@ -73,10 +90,10 @@ async function surveyEmbeds(p){
       await p.keyboard.press("Escape");
     }else{
       await p.locator("#shared-studio").waitFor();
-      assert.match(await p.locator("#shared-studio").getAttribute("href"),/web_trail_inspector/);
+      assert.match(await p.locator("#shared-studio").getAttribute("href"),path);
     }
   }
-  console.log("Trail Survey design previews, live inspector and shared studio links passed");
+  console.log("Trail Survey and Cloud Section previews, live inspectors and shared studio links passed");
 }
 
 async function viewTest(p){

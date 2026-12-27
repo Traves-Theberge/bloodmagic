@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +39,32 @@ class Page(HTMLParser):
                 self.links.append(attrs[key])
 
 
+def guide_anchor(page, link, fragment):
+    # The guide reader assigns ids after it has rendered the selected Markdown.
+    name = parse_qs(link.query).get("read", [""])[0]
+    if not re.fullmatch(r"[a-z0-9_-]+", name) or f"./{name}.md" not in page.links:
+        return False
+    source = DOCS / "guides" / f"{name}.md"
+    if not source.is_file():
+        return False
+    ids = page.ids.copy()
+    code = False
+    for line in source.read_text(encoding="utf-8").splitlines():
+        if line.startswith("```"):
+            code = not code
+        if code or not line.startswith(("## ", "### ")):
+            continue
+        title = line.split(" ", 1)[1].replace("`", "").strip().lower()
+        slug = re.sub(r"[^a-z0-9]+", "-", title).rstrip("-") or "section"
+        anchor, suffix = slug, 2
+        while anchor in ids:
+            anchor, suffix = f"{slug}-{suffix}", suffix + 1
+        if fragment == anchor:
+            return True
+        ids.add(anchor)
+    return False
+
+
 def internal_links(path, urls, pages):
     for url in urls:
         link = urlsplit(url)
@@ -53,6 +79,8 @@ def internal_links(path, urls, pages):
         if DOCS not in target.parents or not target.is_file():
             yield f"{path.relative_to(ROOT)} has a missing Pages asset: {url}"
         elif link.fragment and target in pages and unquote(link.fragment) not in pages[target].ids:
+            if target == DOCS / "guides/index.html" and guide_anchor(pages[target], link, unquote(link.fragment)):
+                continue
             yield f"{path.relative_to(ROOT)} has a missing anchor: {url}"
 
 

@@ -2,6 +2,9 @@
 // numbers are the hosts' zero-based mode selectors, also used in their URLs.
 const StudioAvailability = (() => {
   const shared = {
+    bm_point_cloud: ["web_cloud_inspector", 0, "point clouds"],
+    bm_point_view: ["web_cloud_inspector", 0, "point renderer"],
+    bm_laz: ["web_cloud_inspector", 0, "LAZ reader"],
     bm_route_profile: ["web_trail_inspector", 0, "elevation profile"],
     bm_workspace: ["web_trail_inspector", 0, "survey"],
     bm_layer_tree: ["web_layer_inspector", 0, "Layers"],

@@ -1,6 +1,6 @@
 # Project Workspace
 
-[Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Trail Survey](../web_trail_inspector/) · [Inspect a tunnel](../web_project_studio/?dataset=bedretto) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
+[Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Trail Survey](../web_trail_inspector/) · [Cloud Section](../web_cloud_inspector/?bookmark=3) · [Inspect a tunnel](../web_project_studio/?dataset=bedretto) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
 
 ## Leave a note on a floor
 
@@ -71,6 +71,39 @@ For your own data, use **Add**, **Local file** and one of the following inputs.
 The map uses a locally scaled Mercator plane. Horizontal stationing integrates short steps on the WGS 84 ellipsoid along each coordinate segment. Height does not contribute to that distance. The profile preserves all route vertices and adds terrain samples up to a total of 200,000. With partial coverage the tilted trace breaks at missing heights. Switch to **Plan** to see the full line. A route without heights has a distance axis only.
 
 Use a regional extract up to 300 km across, 16 MiB, 256 sections, 150,000 vertices and 5,000 km total. Keep individual legs under 100 km and latitude within approximately ±85.05°. A track may cross the antimeridian. A single elevation grid must stay on one side.
+
+## Cloud Section
+
+[Open the tunnel survey](../web_cloud_inspector/) or [look along the cutting plane](../web_cloud_inspector/?bookmark=4). The desktop and web inspectors use the same Blood view. Both start with [Pooya Hamdi’s Bedretto survey](#inspect-a-tunnel). Select **Crown detail** for a one percent band containing 9,403 returns.
+
+1. Drag to orbit, Shift-drag to pan and scroll to zoom. **P** switches to plan. **F** looks along the normal to the cutting plane. Press it again to return. **C** cycles the available colors and **R** resets the camera.
+2. Drag **Position**, **Angle** or **Width**. The bracket keys move the plane. Focus a slider with Tab for arrow, Shift-arrow, Home and End controls. Blue and orange identify opposite sides of the midplane. A break in the chart omits empty space while preserving the same scale on both sides.
+3. Pick a point in the overview to move the band to it. Pick a point in the plot to keep the plane fixed. Press **N** to pin its XYZ and the cut, or **B** to name the view. **L** opens Layers. **Z** and **Y** undo and redo.
+4. Press **I** or choose **Open → Scan details**. Compare the source count with the displayed returns, check the sampling step and read the horizontal and vertical EPSG codes when declared. On a local scan, changing the unit label leaves coordinates unchanged.
+5. Press **E** for a section CSV, project ZIP, snapshot PNG or JSON manifest. The CSV uses the original source grid. A ZIP carries the original local file. A manifest requires that same file to be open. The built-in example travels by reference.
+
+Open or drop one LAS, LAZ, LAS.gz or LAZ.gz file up to 88 MiB. The decoder selects at most one million records in source order with a fixed step and excludes withheld samples. GPS time is optional. Use the [field recorder](../web_signals_studio/recorder/) for timed flight strips. A single-cloud project can be up to 96 MiB. Keep projects with multiple datasets in [Project Workspace](../web_project_studio/).
+
+Place this iframe beside `docs/index.html` to show Crown detail. The optional `bookmark` addresses a saved example view from 1 through 5. Override its `view` with `orbit`, `plan` or `face`. The `angle` runs from 0 to 180 degrees counterclockwise from source X. The `cut` position runs from 0 to 1 and `width` from 0.0001 to 1. Both are fractions of the observed span perpendicular to the plane.
+
+```html
+<iframe title="Bedretto tunnel section"
+  src="./web_cloud_inspector/?bookmark=3&amp;view=face"
+  width="100%" height="740" style="display:block;border:0"></iframe>
+```
+
+Build the shared native host from the repository root. The local example uses the bundled airborne survey as a separate input.
+
+```sh
+blood build project_workspace.main --release --opt 3 -o ./project_workspace
+./project_workspace --cloud
+./project_workspace --cloud --query '?bookmark=3&view=face' --csv crown.csv
+./project_workspace --cloud --scan docs/web_signals_studio/data/rim-passes.laz --zip rim.zip
+./project_workspace --cloud --project rim.zip --png rim.png
+./project_workspace --cloud --memory --alternate --frames frames.csv > footprint.csv
+```
+
+The last command alternates the two scans. Omit `--alternate` to exercise reuse of identical source bytes. The [benchmark guide](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_benchmark/README.md) covers native and WASM timings, memory checkpoints and the separately measured cost of drawing a frame.
 
 ## Inspect a tunnel
 
@@ -236,11 +269,27 @@ fn open_survey(move files:Vec<Vec<u8>>) -> Option<bm_workspace.Trails> {
 }
 ```
 
+## Section a cloud in Blood
+
+Read the display attributes from compressed bytes once. The section holds the point buffer and an index into it. Call `s.update(cut)` to sweep the plane without decoding the scan again. Use `s.at(i)` for a return in the band, `s.locate(i)` for a source sample in the displayed cloud and `s.cloud.points[i].record(s.cloud.stride)` for its zero-based position in the original file, including withheld records.
+
+```blood
+fn crown(bytes:[u8]) -> Option<bm_cloud_section.Survey> {
+    let .Ok(data) = try bm_point_cloud.geometry(bytes) else {return .None}
+    let cut = bm_cloud_section.Cut {position:0.32,angle:105.0,width:0.01}
+    let .Ok(s) = try bm_cloud_section.Survey.new(move data,cut) else {return .None}
+    .Some(move s)
+}
+```
+
+Use [bm_laz.Batches](../api/bm_laz.html) when you need raw LAS records one chunk at a time. Keep the byte slice intact and consume each batch before advancing. Choose [bm_point_cloud.read](../api/bm_point_cloud.html) to retain acquisition strips, return flags and GPS time. [bm_section_view](../api/bm_section_view.html) draws the projected plane and fits the linked plot.
+
 ## Verify locally
 
 ```sh
 blood test bm_project bm_stored_zip bm_map_workspace --timeout 180
 blood test bm_route_profile bm_section_view bm_workspace project_workspace_wasm --timeout 180
+blood test bm_laz bm_point_cloud bm_point_view bm_cloud_section field_recorder_wasm --timeout 180
 sh scripts/build_map_wasm.sh atlas_workspace
 node --test scripts/check_workspace.mjs scripts/check_routes.mjs
 python3 -m http.server 8000 --directory docs

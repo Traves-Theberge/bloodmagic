@@ -21,6 +21,8 @@ blood build bm_benchmark --release --opt 3 --target wasm32-unknown-unknown --emi
 ./bm_measure --layers --memory > layers-memory.csv
 ./bm_measure --trails > trails.csv
 ./bm_measure --trails --memory > trails-memory.csv
+./bm_measure --sections > sections.csv
+./bm_measure --sections --memory > sections-memory.csv
 ```
 
 To select individual cases, append their names to the group command, as in `./bm_measure --project open_project pack_project`. Every timing row has the workload name, zero-based sample, elapsed nanoseconds and one final result check for the case. Compute median and p95 separately per workload using nearest rank. Record compiler and engine versions, CPU, power state and whether other work was running. Use multiple rounds on the same machine, alternating which target runs first.
@@ -66,6 +68,14 @@ To select individual cases, append their names to the group command, as in `./bm
 | 36 | measure_window | Read a GeoTIFF window and sample 435 Monitor Ridge stations | 12 | 61 |
 | 37 | drag_translucent | Draw moving terrain with the survey default of 93% opacity | 12 | 121 |
 | 38 | full_translucent | Draw the settled view with 93% opacity | 12 | 61 |
+| 39 | open_tunnel | Decode the Bedretto LAZ and replace the previous section | 3 | 17 |
+| 40 | slide_plane | Translate the band and select returns | 12 | 121 |
+| 41 | rotate_plane | Reproject the survey onto a rotating axis and select returns | 12 | 121 |
+| 42 | draw_section | Fit and draw 9,403 returns from Crown detail | 12 | 121 |
+| 43 | drag_tunnel | Orbit at a 120,000 point budget, overlay the cut and redraw the chart | 12 | 121 |
+| 44 | full_tunnel | Redraw all 327,263 returns, cut and chart | 12 | 61 |
+| 45 | pick_section_32 | Locate the closest return at 32 positions in the chart | 12 | 61 |
+| 46 | sweep_tunnel | Restore the cloud, translate the band and redraw the overlay and chart | 12 | 121 |
 
 Cases 0–5 keep one survey, a point renderer and a device recorder live. Opening another cloud briefly holds two. **Use the isolated survey group (6–8) to estimate memory during single-survey interaction.** The sample is [655,613 real returns at Mount St. Helens](../../docs/web_signals_studio/data/README.md). The [device take](../../docs/guides/signals.md) is a simulated loopback.
 
@@ -77,6 +87,8 @@ Cases 23–27 run the [layer inspector](../../docs/guides/workspace.md#embed-a-l
 
 Cases 28–38 use [Trail Survey](../../docs/guides/workspace.md#trail-survey) with the Forest Service sections and USGS terrain around Mount St. Helens. Case 30 starts with a full grid already decoded. Case 36 starts with GeoTIFF bytes and a selected section. Both check the same Monitor Ridge station at 3,000 m against a height of 2,401.765 m rounded to the nearest millimetre. Relief and paths draw in a 760 × 760 panel. Controls, file I/O and screen presentation are outside these timers. Use `project_workspace --trails --memory` for a separate desktop replay with the complete interface and file replacement.
 
+Cases 39–46 use the [Bedretto tunnel](../../docs/web_project_studio/data/README.md) in [Cloud Section](../../docs/guides/workspace.md#cloud-section). Start with the compressed file in memory. The reader samples one LASzip chunk at a time into spatial records with double-precision XYZ. Loading a replacement keeps the prior survey available until validation succeeds. The 1440 × 886 canvas includes a 1440 × 568 cloud and a 1400 × 268 plot. Camera cases measure the section renderer. The complete app also handles controls, text, host transfer and file import.
+
 ## Browser protocol
 
 Start each group in a fresh instance. Read the following assets as binary, in order, using the same files as the studio.
@@ -87,9 +99,9 @@ Start each group in a fresh instance. Read the following assets as binary, in or
 4. `docs/web_signals_studio/data/bench.bin`
 5. `docs/web_signals_studio/data/rim-passes.laz`
 
-The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading. For 19–22 the only inputs are `trails.geojson`, `terrain.tif` and `bedretto.laz` in that order under `docs/web_project_studio/data/`. For 23–27 supply the three fonts followed by `docs/web_project_studio/data/cascade.blueprint.json.gz`. For 28–38 supply `trails.geojson` followed by `terrain.tif` from `docs/web_project_studio/data/`.
+The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading. For 19–22 the only inputs are `trails.geojson`, `terrain.tif` and `bedretto.laz` in that order under `docs/web_project_studio/data/`. For 23–27 supply the three fonts followed by `docs/web_project_studio/data/cascade.blueprint.json.gz`. For 28–38 supply `trails.geojson` followed by `terrain.tif` from `docs/web_project_studio/data/`. For 39–46 supply only `docs/web_project_studio/data/bedretto.laz`.
 
-For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. From `project_first()` to `project_end()` exclusive use `project`. From `layers_first()` to `layers_end()` exclusive use `layers`. From `trails_first()` to `trails_end()` exclusive use `trails`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
+For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. From `project_first()` to `project_end()` exclusive use `project`. From `layers_first()` to `layers_end()` exclusive use `layers`. From `trails_first()` to `trails_end()` exclusive use `trails`. From `sections_first()` to `sections_end()` exclusive use `sections`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
 
 For each index, call `run(handle, index, j)` for `j` from zero up to `warmup(index)` exclusive. Restart `j` at zero and time each of `samples(index)` calls using the browser's monotonic clock. Store the raw durations and the unsigned 32-bit `result(handle, index)` after the final call. Finish the group with `stop(handle)`. Results for views are CRC32 of the final RGBA buffer. Picking returns an ID sum. Decode and open return counts plus a data probe. The CSV check covers every timestamp, value and sequence number. Project checks cover the serialized manifest for open and undo, byte equality plus a CRC32 for the repacked ZIP, and an opacity sum for the layer stack. Reject a zero project result. The drawing loader combines segment and placement counts. The picking batch sums placement indices plus one. These are lightweight comparisons. Run the independent decoder and view tests for correctness.
 
@@ -99,7 +111,7 @@ The Pages inspector additionally imports `env.blood_present_rgba`. This is a syn
 
 ## Memory
 
-A memory run uses 12 cycles in one process or instance. Create a new input set and handle, run each case with the cycle index as the step, then release the handle. For 9–27, immediately repeat each case with step `cycle + 1` before moving on. These second calls expose buffer reuse and the cost of replacing a dataset. The native driver labels these rows with `_next` or `replace`. Compare stage boundaries and check for growth after the first few cycles. Keep memory profiling separate from timing.
+A memory run uses 12 cycles in one process or instance. Create a new input set and handle, run each case with the cycle index as the step, then release the handle. For 9–46, immediately repeat each case with step `cycle + 1` before moving on. These second calls expose buffer reuse and the cost of replacing a dataset. The native driver labels these rows with `_next` or `replace`. Compare stage boundaries and check for growth after the first few cycles. Keep memory profiling separate from timing.
 
 - The exported `allocs()`, `bytes()` and `copies()` and the corresponding `std.perf` counters are cumulative per-thread traffic. Take a difference around each call. A buffer may be freed or reused during the call.
 - WASM linear memory size measures capacity. A browser may keep the buffer after objects have been released. Record browser renderer RSS separately when the host exposes it.
@@ -114,9 +126,24 @@ blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --ing
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --project --memory
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --layers --memory
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --trails --memory
+blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --sections --memory
 blood test bm_route_profile bm_section_view bm_geotiff bm_benchmark bm_measure --timeout 180
 blood test bm_blueprint bm_blueprint_view bm_workspace project_workspace_wasm bm_layer_tree --timeout 180
 blood test bm_project bm_map_workspace bm_stored_zip bm_benchmark bm_measure --timeout 180
 blood test bm_field_data bm_field_signals field_signals_wasm bm_benchmark bm_measure --timeout 180
 blood test bm_laz bm_point_cloud bm_point_view bm_field_recorder field_recorder_wasm bm_folio --timeout 180
 ```
+
+### Complete cloud inspector
+
+Run the headless desktop window on the same computer as the browser. Each run opens the scan, changes the camera and cut, resizes between 1440 × 886, 1920 × 1080 and 390 × 844, then loads a local scan, packages it and reopens the ZIP. The command records 97 checkpoints across 12 cycles of each phase.
+
+```sh
+blood build project_workspace.main --release --opt 3 -o ./project_workspace
+./project_workspace --cloud --memory --frames same-frames.csv > same-memory.csv
+./project_workspace --cloud --memory --alternate --frames swap-frames.csv > swap-memory.csv
+```
+
+The first run opens identical bytes under a local name, preserving a portable attachment. The second alternates those bytes with the [Mount St. Helens flight strips](../../docs/web_signals_studio/data/README.md) to exercise real replacement. Use `--wait` for a sampler that acknowledges each checkpoint on standard input. The process high-water mark includes the macOS host. The RGBA column describes one backing buffer.
+
+The optional frame CSV covers synchronous Blood drawing and image submission for changed frames. The corresponding browser interval is the `present` call including its RGBA copy. Record `memory.buffer.byteLength` after each call and sample the page process separately. Both intervals exclude input handling, file reads, idle time and display refresh. Report them separately from the isolated renderer and from end-to-end interaction latency.

@@ -1584,12 +1584,33 @@ let marker = bm_route_trace.at_time(calls, 28.0)
 let dwell = bm_route_trace.at_distance(calls, 42.0)`
   },
   {
+    id: "cloud_inspector",
+    cmdId: 90,
+    name: "Cloud Section",
+    primitive: "bm_cloud_section",
+    wasmSize: "1.93 MB",
+    wasmBytes: "1,926,920 B",
+    summary: "LiDAR · Cutting plane · Cross sections",
+    metrics: [["Returns", "327,263"], ["Views", "05"]],
+    wgslLines: "Native Blood · Blood WASM",
+    href: "./web_cloud_inspector/",
+    preview: "./web_cloud_inspector/cover.png",
+    tagline: "Cut through the Bedretto tunnel, inspect a return in two views or measure a section of your own LAS or LAZ scan.",
+    guarantees: "Source XYZ · Field notes · CSV · PNG · Portable ZIP",
+    code: `fn crown(bytes:[u8]) -> Option<bm_cloud_section.Survey> {
+    let .Ok(data) = try bm_point_cloud.geometry(bytes) else {return .None}
+    let cut = bm_cloud_section.Cut {position:0.32,angle:105.0,width:0.01}
+    let .Ok(s) = try bm_cloud_section.Survey.new(move data,cut) else {return .None}
+    .Some(move s)
+}`
+  },
+  {
     id: "trail_inspector",
     cmdId: 89,
     name: "Trail Survey",
     primitive: "bm_section_view",
-    wasmSize: "1.63 MB",
-    wasmBytes: "1,627,661 B",
+    wasmSize: "1.93 MB",
+    wasmBytes: "1,926,920 B",
     summary: "Terrain · Elevation · Field notes",
     metrics: [["Sections", "09"], ["Stations", "8,907"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1609,8 +1630,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 88,
     name: "Layer Inspector",
     primitive: "bm_blueprint_view",
-    wasmSize: "1.63 MB",
-    wasmBytes: "1,627,661 B",
+    wasmSize: "1.93 MB",
+    wasmBytes: "1,926,920 B",
     summary: "Layer tree · Plan · Wireframe",
     metrics: [["Placements", "256"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1770,7 +1791,7 @@ vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "field_studies", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "trail_inspector", "layer_inspector", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "field_studies", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "cloud_inspector", "trail_inspector", "layer_inspector", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 
