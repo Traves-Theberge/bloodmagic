@@ -920,9 +920,9 @@ step(); toggle_false_color();`
     wasmSize: "17.7 KB",
     wasmBytes: "18,122 B",
     gpuMs: "0.83 ms",
-    wgslLines: "ABI v5 Swapchain + AI Tree Diff/MCP + Dock v2 + Flamegraph",
+    wgslLines: "ABI v6 Swapchain + AI Tree Diff/MCP + Dock v2 + Flamegraph",
     href: "./web_gpui_agent/",
-    tagline: "Step the ABI v5 swapchain, diff semantic widget trees, tear off panes and inspect CPU/GPU flamegraphs.",
+    tagline: "Step the ABI v6 swapchain, diff semantic widget trees, tear off panes and inspect CPU/GPU flamegraphs.",
     guarantees: "caps: [] · 0 WASM imports · 27 exports · 0.83 ms Metal",
     code: `// web_gpui_agent — zero-import bridge + inspector + dock + flamegraph
 set_mode("bridge"); step();`

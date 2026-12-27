@@ -93,7 +93,7 @@
     { slug: "web_effects_studio", title: "Effects Studio", pkg: "bm_effects", desc: "Interactive service/layer/bundle middleware playground." },
     { slug: "web_fluid_sdf", title: "Fluid + SDF Studio", pkg: "bm_fluid_fx", desc: "2D Navier-Stokes Stable Fluids, CSG 3D SDF raymarcher & 2D CSS-Grid auto-fit/dense/RTL solver." },
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
-    { slug: "web_gpui_agent", title: "GPUI Agent Studio", pkg: "bm_gpui_bridge", desc: "Step the ABI v5 swapchain, diff semantic trees, tear off panes and inspect CPU/GPU flamegraphs." },
+    { slug: "web_gpui_agent", title: "GPUI Agent Studio", pkg: "bm_gpui_bridge", desc: "Step the ABI v6 swapchain, diff semantic trees, tear off panes and inspect CPU/GPU flamegraphs." },
     { slug: "web_fluid_sheet", title: "Fluid & Sheet Studio", pkg: "bm_fluid_3d", desc: "PostIndustrial 3D smoke plume, procedural PBR tiles, reactive formula DAG & Thompson NFA regex." },
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
     { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
