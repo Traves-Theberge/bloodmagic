@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2283,6 +2283,117 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 23 GPU load failed:", e); }
+
+  // Study 24 (id=23): Vortex Wave Mesh — 3D Gerstner polar spiral-wave surface
+  // with whisper-thin geodesic filaments & back-to-front sorted optical-bokeh beads.
+  try {
+    const code = await fetchWgsl("./study_24_vortex_wave_mesh.wgsl");
+    const premultBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+    };
+    const wirePipe = stage.createPipeline(code, {
+      vsEntry: "vs_wire",
+      fsEntry: "fs_wire",
+      label: "s24-wire",
+      blend: premultBlend,
+    });
+    const dotPipe = stage.createPipeline(code, {
+      vsEntry: "vs_dot",
+      fsEntry: "fs_dot",
+      label: "s24-dots",
+      blend: premultBlend,
+    });
+
+    // Deterministic quasi-hexagonal concentric polar lattice (zero radial spokes, zero Moire).
+    let rngState = 0x24a7b913;
+    const rnd = () => {
+      rngState = (rngState + 0x6d2b79f5) | 0;
+      let z = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const beadList = [];
+    const nRings = 38;
+    const rMin = 0.028;
+    const rMax = 1.14;
+    const drArc = 0.032;
+    beadList.push([0.008, 0.0, 0.0, rnd()]);
+    for (let j = 0; j < nRings; j++) {
+      const rn = j / (nRings - 1);
+      const r0 = rMin + (rMax - rMin) * rn;
+      const nDots = Math.max(8, Math.round((Math.PI * 2 * r0) / drArc));
+      const stagger = (j & 1) ? 0.5 : 0.0;
+      for (let i = 0; i < nDots; i++) {
+        const theta0 = ((i + stagger) / nDots) * Math.PI * 2;
+        beadList.push([r0, theta0, rn, rnd()]);
+      }
+    }
+    // Sort back-to-front by canonical Z (+Z far -> -Z near) for exact translucent bokeh overlap.
+    beadList.sort((a, b) => (b[0] * Math.sin(b[1])) - (a[0] * Math.sin(a[1])));
+    const beadData = new Float32Array(beadList.length * 4);
+    for (let i = 0; i < beadList.length; i++) {
+      const b = beadList[i];
+      beadData[i * 4 + 0] = b[0];
+      beadData[i * 4 + 1] = b[1];
+      beadData[i * 4 + 2] = b[2];
+      beadData[i * 4 + 3] = b[3];
+    }
+    const beadBuf = stage.createStorageBuffer(beadData.byteLength, beadData);
+    const beadCount = beadList.length;
+    const wireCount = 14 * 96 + 10 * 36;
+
+    let cached = null;
+    let wireBG = null;
+    let dotBG = null;
+    registry.set(23, {
+      gpu: [720, 720],
+      gpuHi: [1024, 1024],
+      evalSize: [480, 480],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0020,
+        selectiveBloom: true,
+        bloomThreshold: 0.92,
+        bloomStrength: 0.24,
+        caStrength: 0.00028,
+        exposure: 1.0,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          wireBG = dev.createBindGroup({
+            layout: wirePipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          dotBG = dev.createBindGroup({
+            layout: dotPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: { buffer: beadBuf } },
+            ],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: sceneView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0.0002, g: 0.0002, b: 0.0003, a: 0.0 },
+          }],
+        });
+        p.setPipeline(wirePipe);
+        p.setBindGroup(0, wireBG);
+        p.draw(6, wireCount);
+        p.setPipeline(dotPipe);
+        p.setBindGroup(0, dotBG);
+        p.draw(6, beadCount);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 24 GPU load failed:", e); }
 
   return registry;
 }
