@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24 || id === 25 || id === 26 || id === 27) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24 || id === 25 || id === 26 || id === 27 || id === 28) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2831,6 +2831,36 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 28 GPU load failed:", e); }
+
+  // Study 29 (id=28): Liquid Ruby Splash (bounded raymarched refractive glass-ruby ribbon & mirror pool)
+  try {
+    const code = await fetchWgsl("./study_29_liquid_ruby_splash.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label: "s29-ruby-splash" });
+    let cached = null, bg = null;
+    registry.set(28, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0018,
+        selectiveBloom: true,
+        bloomThreshold: 0.95,
+        bloomStrength: 0.26,
+        caStrength: 0.00024,
+        exposure: 1.00,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00022, g: 0.00014, b: 0.00024, a: 0.0 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 29 GPU load failed:", e); }
 
   return registry;
 }
