@@ -847,22 +847,230 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 11 GPU load failed:", e); }
 
-  // Study 12 (id=11): Crimson Void Eye
+  // Study 12 (id=11): Abyssal Reliquary Oculus (multi-pass gothic eclipse eye, torn membranes, 3D fluted ribs, gossamer webs, crags & embers)
   try {
     const code = await fetchWgsl("./study_12_crimson_void_eye.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s12-eye" });
-    let cached = null, bg = null;
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_void_bg", stdlib: true, label: "s12-bg" });
+    const occludeBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+    };
+    const memPipe = stage.createPipeline(code, { vsEntry: "vs_membrane", fsEntry: "fs_membrane", stdlib: true, blend: occludeBlend, label: "s12-mem" });
+    const ribPipe = stage.createPipeline(code, { vsEntry: "vs_rib", fsEntry: "fs_rib", stdlib: true, blend: occludeBlend, label: "s12-rib" });
+    const silkPipe = stage.createPipeline(code, { vsEntry: "vs_silk", fsEntry: "fs_silk", stdlib: true, blend: occludeBlend, label: "s12-silk" });
+    const pupilPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_eye_pupil", stdlib: true, blend: occludeBlend, label: "s12-pupil" });
+    const coronaPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_eye_corona", stdlib: true, additive: true, label: "s12-corona" });
+    const cragPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_fg_crags", stdlib: true, blend: occludeBlend, label: "s12-crags" });
+    const emberPipe = stage.createPipeline(code, { vsEntry: "vs_ember", fsEntry: "fs_ember", stdlib: true, additive: true, label: "s12-ember" });
+
+    // Deterministic seeded PRNG for cathedral buttress ribs, torn sails & taut silk webbing.
+    let rs = 0x51a7c913;
+    const rng = () => {
+      rs = (rs + 0x6d2b79f5) | 0;
+      let z = Math.imul(rs ^ (rs >>> 15), 1 | rs);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const qBez = (a, b, c, t) => {
+      const iv = 1 - t;
+      return [iv * iv * a[0] + 2 * iv * t * b[0] + t * t * c[0], iv * iv * a[1] + 2 * iv * t * b[1] + t * t * c[1]];
+    };
+    const pushSeg = (arr, p0, p1, w0, w1, t0, t1, depth, kind, seed, arm) => {
+      arr.push(p0[0], p0[1], p1[0], p1[1], w0, w1, t0, t1, depth, kind, seed, arm);
+    };
+    const pushCurve = (arr, a, b, c, wStart, wEnd, depth, kind, seed, arm, n, taperPow = 0.72) => {
+      let prev = a;
+      for (let k = 1; k <= n; k++) {
+        const t0 = (k - 1) / n, t1 = k / n;
+        const curr = qBez(a, b, c, t1);
+        const w0 = wStart + (wEnd - wStart) * Math.pow(t0, taperPow);
+        const w1 = wStart + (wEnd - wStart) * Math.pow(t1, taperPow);
+        pushSeg(arr, prev, curr, w0, w1, t0, t1, depth, kind, seed, arm);
+        prev = curr;
+      }
+    };
+
+    // 10 monumental asymmetric cathedral X-buttress arms in eye-centered aspect-corrected dp coords.
+    const armTips = [
+      [-0.45, -0.45], [-0.21, -0.49], [0.44, -0.47], [0.50, -0.15], [0.48, 0.09],
+      [0.45, 0.44], [0.16, 0.68], [-0.11, 0.68], [-0.45, 0.41], [-0.49, 0.05],
+    ];
+    const arms = armTips.map((tip, i) => {
+      const len = Math.hypot(tip[0], tip[1]);
+      const d = [tip[0] / len, tip[1] / len];
+      const p = [-d[1], d[0]];
+      const major = i === 0 || i === 2 || i === 5 || i === 8 || i === 6 || i === 7;
+      const r0 = major ? 0.088 : 0.098;
+      const rootOff = (rng() - 0.5) * 0.024;
+      const bow = (rng() - 0.5) * 0.085 + Math.sin(i * 1.7) * 0.028;
+      const a = [d[0] * r0 + p[0] * rootOff, d[1] * r0 + p[1] * rootOff];
+      const b = [d[0] * (len * 0.44) + p[0] * bow, d[1] * (len * 0.44) + p[1] * bow];
+      return { a, b, c: tip, d, p, len, major, idx: i };
+    });
+
+    const mems = [];
+    const ribs = [];
+    const silks = [];
+
+    // 1. Concave sculpted dark-obsidian torn chitin sail membranes tightly hugging the X-arms.
+    for (let i = 0; i < arms.length; i++) {
+      const A = arms[i], B = arms[(i + 1) % arms.length];
+      const nR = 6, nT = 5;
+      const reachA = 0.44 + rng() * 0.30;
+      const reachB = 0.44 + rng() * 0.30;
+      const depth = 0.38 + (i % 3) * 0.16;
+      const seed = rng();
+      const tens = 0.58 + rng() * 0.34;
+      for (let ir = 0; ir < nR; ir++) {
+        const u0 = ir / nR, u1 = (ir + 1) / nR;
+        const a0 = qBez(A.a, A.b, A.c, u0 * reachA), a1 = qBez(A.a, A.b, A.c, u1 * reachA);
+        const b0 = qBez(B.a, B.b, B.c, u0 * reachB), b1 = qBez(B.a, B.b, B.c, u1 * reachB);
+        for (let it = 0; it < nT; it++) {
+          const v0 = it / nT, v1 = (it + 1) / nT;
+          const p00 = [a0[0] + (b0[0] - a0[0]) * v0, a0[1] + (b0[1] - a0[1]) * v0];
+          const p10 = [a1[0] + (b1[0] - a1[0]) * v0, a1[1] + (b1[1] - a1[1]) * v0];
+          const p01 = [a0[0] + (b0[0] - a0[0]) * v1, a0[1] + (b0[1] - a0[1]) * v1];
+          const p11 = [a1[0] + (b1[0] - a1[0]) * v1, a1[1] + (b1[1] - a1[1]) * v1];
+          mems.push(p00[0], p00[1], p10[0], p10[1], p01[0], p01[1], p11[0], p11[1], u0, u1, v0, v1, depth, seed, i, tens);
+        }
+      }
+    }
+
+    // 2. Heavy monumental X-frame obsidian cathedral buttresses, braided side-tendons, thorns & arches.
+    for (let i = 0; i < arms.length; i++) {
+      const A = arms[i], B = arms[(i + 1) % arms.length];
+      const baseW = A.major ? 0.032 : 0.015;
+      pushCurve(ribs, A.a, A.b, A.c, baseW, 0.0022, 0.96, 0.0, rng(), i, 16, 0.50);
+
+      // Thick braided muscle-tendon bundles clinging tightly along every hero diagonal spire.
+      if (A.major) {
+        for (let s = -1; s <= 1; s += 2) {
+          const oa = [A.a[0] + A.p[0] * (0.017 * s), A.a[1] + A.p[1] * (0.017 * s)];
+          const ob = [A.b[0] + A.p[0] * (0.026 * s * (0.5 + rng() * 0.7)), A.b[1] + A.p[1] * (0.026 * s * (0.5 + rng() * 0.7))];
+          const oc = [A.c[0] + A.p[0] * (0.007 * s), A.c[1] + A.p[1] * (0.007 * s)];
+          pushCurve(ribs, oa, ob, oc, baseW * 0.46, 0.0012, 0.82, 0.35, rng(), i, 13, 0.58);
+        }
+        // Extra gnarled counter-braid strand wrapping across the shoulder.
+        const wa = [A.a[0] - A.p[0] * 0.012, A.a[1] - A.p[1] * 0.012];
+        const wb = [A.b[0] + A.p[0] * 0.022, A.b[1] + A.p[1] * 0.022];
+        const wc = [A.c[0] - A.p[0] * 0.004, A.c[1] - A.p[1] * 0.004];
+        pushCurve(ribs, wa, wb, wc, baseW * 0.30, 0.0010, 0.99, 0.25, rng(), i, 12, 0.62);
+      }
+
+      // Secondary splintered jagged bone-spurs branching sharply off each arm.
+      const nSpurs = A.major ? 4 : 2;
+      for (let k = 0; k < nSpurs; k++) {
+        const ts = 0.20 + k * 0.17 + rng() * 0.07;
+        const start = qBez(A.a, A.b, A.c, ts);
+        const side = (k % 2 === 0 ? 1 : -1);
+        const ang = Math.atan2(A.d[1], A.d[0]) + side * (0.28 + rng() * 0.46);
+        const sl = 0.08 + rng() * 0.18;
+        const end = [start[0] + Math.cos(ang) * sl, start[1] + Math.sin(ang) * sl];
+        const ctrl = [(start[0] + end[0]) * 0.5 - Math.sin(ang) * side * 0.022, (start[1] + end[1]) * 0.5 + Math.cos(ang) * side * 0.022];
+        pushCurve(ribs, start, ctrl, end, baseW * (0.34 - k * 0.05), 0.0008, 0.74, 0.8, rng(), i, 7, 0.64);
+      }
+
+      // Deeply concave nested gothic catenary arch vaults around the eye (concentrated near center!).
+      const archTiers = [[0.20, 0.23, 0.011, 0.90], [0.42, 0.45, 0.0075, 0.76]];
+      for (let tier = 0; tier < archTiers.length; tier++) {
+        const [ta, tb, tw, td] = archTiers[tier];
+        const pA = qBez(A.a, A.b, A.c, ta * (0.9 + rng() * 0.2));
+        const pB = qBez(B.a, B.b, B.c, tb * (0.9 + rng() * 0.2));
+        const pull = tier === 0 ? 0.54 : 0.38;
+        const mid = [(pA[0] + pB[0]) * 0.5 * pull, (pA[1] + pB[1]) * 0.5 * pull];
+        pushCurve(ribs, pA, mid, pB, tw, tw, td, 0.6, rng(), i, 10, 1.0);
+        const baseIdx = ribs.length - 10 * 12;
+        for (let seg = 0; seg < 10; seg++) {
+          const u0 = Math.abs((seg / 10) * 2 - 1), u1 = Math.abs(((seg + 1) / 10) * 2 - 1);
+          ribs[baseIdx + seg * 12 + 4] = tw * (0.36 + 0.84 * u0 * u0);
+          ribs[baseIdx + seg * 12 + 5] = tw * (0.36 + 0.84 * u1 * u1);
+        }
+      }
+    }
+
+    // 3. Selective torn gossamer silk clusters hugging the concave arch bays (leaves dark sky voids!).
+    for (let i = 0; i < arms.length; i++) {
+      const A = arms[i], B = arms[(i + 1) % arms.length];
+      const nWeb = 9;
+      for (let w = 0; w < nWeb; w++) {
+        const ta = 0.09 + rng() * 0.46;
+        const tb = Math.max(0.08, Math.min(0.58, ta + (rng() - 0.5) * 0.24));
+        const pA = qBez(A.a, A.b, A.c, ta);
+        const pB = qBez(B.a, B.b, B.c, tb);
+        const sag = 0.34 + rng() * 0.38;
+        const ctrl = [(pA[0] + pB[0]) * 0.5 * sag, (pA[1] + pB[1]) * 0.5 * sag];
+        const sw = 0.00068 + rng() * 0.0009;
+        pushCurve(silks, pA, ctrl, pB, sw, sw * 0.85, 0.42 + rng() * 0.44, 0.5, rng(), i, 6, 1.0);
+      }
+      // Fine crimson vortex lashes curving straight out from the eye chamber lip.
+      for (let l = 0; l < 10; l++) {
+        const ang = (i / arms.length + l / (arms.length * 10)) * Math.PI * 2 + (rng() - 0.5) * 0.08;
+        const rIn = 0.052 + rng() * 0.010;
+        const rOut = 0.115 + rng() * 0.105;
+        const spin = (rng() - 0.5) * 0.24;
+        const p0 = [Math.cos(ang) * rIn, Math.sin(ang) * rIn];
+        const p1 = [Math.cos(ang + spin) * ((rIn + rOut) * 0.5), Math.sin(ang + spin) * ((rIn + rOut) * 0.5)];
+        const p2 = [Math.cos(ang + spin * 1.4) * rOut, Math.sin(ang + spin * 1.4) * rOut];
+        pushCurve(silks, p0, p1, p2, 0.00095, 0.00038, 0.58 + rng() * 0.30, 2.0, rng(), i, 5, 0.72);
+      }
+      // Sparse trailing frayed cobweb strands sagging toward the crimson mist.
+      if (i >= 5 && i <= 8) {
+        for (let d = 0; d < 6; d++) {
+          const td = 0.18 + rng() * 0.44;
+          const top = qBez(A.a, A.b, A.c, td);
+          const drop = 0.08 + rng() * 0.20;
+          const bot = [top[0] + (rng() - 0.5) * 0.032, top[1] + drop];
+          const mid = [(top[0] + bot[0]) * 0.5 + (rng() - 0.5) * 0.022, (top[1] + bot[1]) * 0.5];
+          pushCurve(silks, top, mid, bot, 0.0008, 0.00028, 0.52 + rng() * 0.28, 0.8, rng(), i, 5, 0.8);
+        }
+      }
+    }
+
+    const memCount = mems.length / 16;
+    const ribCount = ribs.length / 12;
+    const silkCount = silks.length / 12;
+    const memBuf = stage.createStorageBuffer(mems.length * 4, new Float32Array(mems));
+    const ribBuf = stage.createStorageBuffer(ribs.length * 4, new Float32Array(ribs));
+    const silkBuf = stage.createStorageBuffer(silks.length * 4, new Float32Array(silks));
+
+    let cached = null, bgBG = null, memBG = null, ribBG = null, silkBG = null, pupilBG = null, coronaBG = null, cragBG = null, emberBG = null;
     registry.set(11, {
       gpu: [512, 762],
       gpuHi: [768, 1144],
       evalSize: [360, 536],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.72,
+        bloomStrength: 0.36,
+        caStrength: 0.0005,
+        exposure: 1.0,
+        agxLook: 0,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          memBG = dev.createBindGroup({ layout: memPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: memBuf } }] });
+          ribBG = dev.createBindGroup({ layout: ribPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 2, resource: { buffer: ribBuf } }] });
+          silkBG = dev.createBindGroup({ layout: silkPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 2, resource: { buffer: silkBuf } }] });
+          pupilBG = dev.createBindGroup({ layout: pupilPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          coronaBG = dev.createBindGroup({ layout: coronaPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          cragBG = dev.createBindGroup({ layout: cragPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.004, g: 0.002, b: 0.006, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0006, b: 0.0011, a: 0.0 } }] });
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        p.setPipeline(memPipe); p.setBindGroup(0, memBG); p.draw(6, memCount);
+        p.setPipeline(ribPipe); p.setBindGroup(0, ribBG); p.draw(6, ribCount);
+        p.setPipeline(silkPipe); p.setBindGroup(0, silkBG); p.draw(6, silkCount);
+        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 150);
+        p.setPipeline(pupilPipe); p.setBindGroup(0, pupilBG); p.draw(3);
+        p.setPipeline(coronaPipe); p.setBindGroup(0, coronaBG); p.draw(3);
+        p.setPipeline(cragPipe); p.setBindGroup(0, cragBG); p.draw(3);
+        p.end();
       },
     });
   } catch (e) { console.warn("Study 12 GPU load failed:", e); }
