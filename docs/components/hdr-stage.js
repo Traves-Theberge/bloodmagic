@@ -300,6 +300,255 @@ function resolveMicroDetailPreset(preset) {
   return [key, spec];
 }
 
+const CURL_PARTICLE_PRESETS = Object.freeze({
+  ether_wisp: { id: 0, trailSegments: 10, curlFrequency: 1.25, curlStrength: 2.4, damping: 0.06, attractorStrength: 0.85, minLife: 2.5, maxLife: 6.0 },
+  ember_rise: { id: 1, trailSegments: 8, curlFrequency: 1.85, curlStrength: 3.1, damping: 0.09, attractorStrength: 0.45, minLife: 1.6, maxLife: 4.2 },
+  ash_drift: { id: 2, trailSegments: 6, curlFrequency: 0.75, curlStrength: 1.1, damping: 0.14, attractorStrength: 0.2, minLife: 4.5, maxLife: 9.5 },
+  silk_stream: { id: 3, trailSegments: 16, curlFrequency: 0.95, curlStrength: 1.8, damping: 0.04, attractorStrength: 1.6, minLife: 3.5, maxLife: 7.5 },
+  spark_burst: { id: 4, trailSegments: 8, curlFrequency: 2.8, curlStrength: 4.5, damping: 0.18, attractorStrength: -0.35, minLife: 0.6, maxLife: 1.8 },
+});
+
+const CURL_PARTICLES_COMMON_WGSL = `
+struct CurlParticleParams {
+  count: u32,
+  preset: u32,
+  trail_segments: u32,
+  seed: u32,
+  dt: f32,
+  time: f32,
+  curl_frequency: f32,
+  curl_strength: f32,
+  damping: f32,
+  attractor_strength: f32,
+  min_life: f32,
+  max_life: f32,
+};
+
+struct BmCurlParticle {
+  pos_age: vec4<f32>,
+  vel_max_life: vec4<f32>,
+};
+
+const CP_TAU: f32 = 6.28318530718;
+const CP_MAX_SPEED: f32 = 12.0;
+const CP_MAX_RADIUS: f32 = 8.0;
+
+fn cp_hash_u32(x_in: u32) -> u32 {
+  var x = x_in;
+  x = ((x >> 16u) ^ x) * 0x45d9f3bu;
+  x = ((x >> 16u) ^ x) * 0x45d9f3bu;
+  x = (x >> 16u) ^ x;
+  return x;
+}
+
+fn cp_rand01(seed: u32, stream: u32) -> f32 {
+  let h = cp_hash_u32(seed ^ (stream * 0x9e3779b9u));
+  return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn cp_hash31_i(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+  let h = cp_hash_u32(
+    bitcast<u32>(x) * 374761393u
+      + bitcast<u32>(y) * 668265263u
+      + bitcast<u32>(z) * 2147483647u
+      + seed * 2246822519u
+  );
+  return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
+}
+
+fn cp_vnoise3(p: vec3<f32>, seed: u32) -> f32 {
+  let fl = floor(p);
+  let i = vec3<i32>(i32(fl.x), i32(fl.y), i32(fl.z));
+  let f = p - fl;
+  let u = f * f * (3.0 - 2.0 * f);
+  let n000 = cp_hash31_i(i.x,     i.y,     i.z,     seed);
+  let n100 = cp_hash31_i(i.x + 1, i.y,     i.z,     seed);
+  let n010 = cp_hash31_i(i.x,     i.y + 1, i.z,     seed);
+  let n110 = cp_hash31_i(i.x + 1, i.y + 1, i.z,     seed);
+  let n001 = cp_hash31_i(i.x,     i.y,     i.z + 1, seed);
+  let n101 = cp_hash31_i(i.x + 1, i.y,     i.z + 1, seed);
+  let n011 = cp_hash31_i(i.x,     i.y + 1, i.z + 1, seed);
+  let n111 = cp_hash31_i(i.x + 1, i.y + 1, i.z + 1, seed);
+  let nx00 = mix(n000, n100, u.x);
+  let nx10 = mix(n010, n110, u.x);
+  let nx01 = mix(n001, n101, u.x);
+  let nx11 = mix(n011, n111, u.x);
+  return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn cp_curl3(p: vec3<f32>, seed: u32) -> vec3<f32> {
+  let e = 0.05;
+  let inv2e = 10.0;
+  let off_y = vec3<f32>(31.4159, 17.3205, 41.4213);
+  let off_z = vec3<f32>(-19.17, 53.71, 11.23);
+  let sy = seed + 101u;
+  let sz = seed + 211u;
+  let dFz_dy = (cp_vnoise3(p + off_z + vec3<f32>(0.0, e, 0.0), sz) - cp_vnoise3(p + off_z - vec3<f32>(0.0, e, 0.0), sz)) * inv2e;
+  let dFy_dz = (cp_vnoise3(p + off_y + vec3<f32>(0.0, 0.0, e), sy) - cp_vnoise3(p + off_y - vec3<f32>(0.0, 0.0, e), sy)) * inv2e;
+  let dFx_dz = (cp_vnoise3(p + vec3<f32>(0.0, 0.0, e), seed) - cp_vnoise3(p - vec3<f32>(0.0, 0.0, e), seed)) * inv2e;
+  let dFz_dx = (cp_vnoise3(p + off_z + vec3<f32>(e, 0.0, 0.0), sz) - cp_vnoise3(p + off_z - vec3<f32>(e, 0.0, 0.0), sz)) * inv2e;
+  let dFy_dx = (cp_vnoise3(p + off_y + vec3<f32>(e, 0.0, 0.0), sy) - cp_vnoise3(p + off_y - vec3<f32>(e, 0.0, 0.0), sy)) * inv2e;
+  let dFx_dy = (cp_vnoise3(p + vec3<f32>(0.0, e, 0.0), seed) - cp_vnoise3(p - vec3<f32>(0.0, e, 0.0), seed)) * inv2e;
+  return vec3<f32>(dFz_dy - dFy_dz, dFx_dz - dFz_dx, dFy_dx - dFx_dy);
+}
+
+fn cp_params_valid(p: CurlParticleParams) -> bool {
+  if (p.count < 1024u || p.count > 262144u || (p.count & (p.count - 1u)) != 0u) { return false; }
+  if (p.trail_segments < 1u || p.trail_segments > 16u || p.preset > 4u) { return false; }
+  if (!(p.dt > 0.0 && p.dt <= 0.1)) { return false; }
+  if (!(p.curl_frequency >= 0.0 && p.curl_frequency <= 16.0)) { return false; }
+  if (!(p.curl_strength >= 0.0 && p.curl_strength <= 32.0)) { return false; }
+  if (!(p.damping >= 0.0 && p.damping <= 1.0)) { return false; }
+  if (!(abs(p.attractor_strength) <= 32.0)) { return false; }
+  if (!(p.min_life >= 0.05 && p.max_life >= p.min_life && p.max_life <= 60.0)) { return false; }
+  return true;
+}
+
+fn cp_spawn(gid: u32, cycle: u32, p: CurlParticleParams, stagger_age: bool) -> BmCurlParticle {
+  let s = p.seed ^ (gid * 747796405u) ^ (cycle * 2891336453u + 131u);
+  let r1 = cp_rand01(s, 1u);
+  let r2 = cp_rand01(s, 2u);
+  let r3 = cp_rand01(s, 3u);
+  let r4 = cp_rand01(s, 4u);
+  let r5 = cp_rand01(s, 5u);
+  let theta = r1 * CP_TAU;
+  let cs = cos(theta);
+  let sn = sin(theta);
+  let cos_phi = r2 * 2.0 - 1.0;
+  let sin_phi = sqrt(max(1.0 - cos_phi * cos_phi, 0.0));
+  let dir = vec3<f32>(sin_phi * cs, cos_phi, sin_phi * sn);
+  var pos = vec3<f32>(0.0);
+  var vel = vec3<f32>(0.0);
+  if (p.preset == 0u) {
+    let rad = mix(0.35, 1.45, pow(max(r3, 1e-4), 0.33333334));
+    pos = dir * rad;
+    vel = vec3<f32>(-sn, 0.15 * cos_phi, cs) * (0.22 + 0.18 * r4);
+  } else if (p.preset == 1u) {
+    let rad = sqrt(max(r3, 1e-4)) * 1.15;
+    pos = vec3<f32>(cs * rad, -1.2 + 0.5 * r2, sn * rad);
+    vel = vec3<f32>(dir.x * 0.25, 0.55 + 0.70 * r4, dir.z * 0.25);
+  } else if (p.preset == 2u) {
+    let rad = sqrt(max(r3, 1e-4)) * 1.85;
+    pos = vec3<f32>(cs * rad, 0.5 + 1.1 * r2, sn * rad);
+    vel = vec3<f32>(0.18 * cs, -0.18 + 0.12 * r4, 0.18 * sn);
+  } else if (p.preset == 3u) {
+    let minor = 0.22 * sqrt(max(r3, 1e-4));
+    let major = 0.95 + minor * cos_phi;
+    pos = vec3<f32>(cs * major, minor * sin_phi, sn * major);
+    vel = vec3<f32>(-sn, 0.08 * sin_phi, cs) * (0.75 + 0.35 * r4);
+  } else {
+    let rad = 0.04 + 0.16 * pow(max(r3, 1e-4), 0.33333334);
+    pos = dir * rad;
+    vel = dir * (1.4 + 1.8 * r4);
+  }
+  let max_life = mix(p.min_life, p.max_life, r5);
+  let age = select(0.0, r4 * max_life * 0.92, stagger_age);
+  return BmCurlParticle(vec4<f32>(pos, age), vec4<f32>(vel, max_life));
+}
+`;
+
+const CURL_PARTICLES_INIT_WGSL = `${CURL_PARTICLES_COMMON_WGSL}
+@group(0) @binding(0) var<uniform> u_p: CurlParticleParams;
+@group(0) @binding(1) var<storage, read_write> u_particles_out: array<BmCurlParticle>;
+@group(0) @binding(2) var<storage, read_write> u_trails_out: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_curl_init(@builtin(global_invocation_id) gid3: vec3<u32>) {
+  let gid = gid3.x;
+  if (!cp_params_valid(u_p) || gid >= u_p.count) { return; }
+  let pt = cp_spawn(gid, 0u, u_p, true);
+  u_particles_out[gid] = pt;
+  let age_frac = clamp(pt.pos_age.w / max(pt.vel_max_life.w, 1e-4), 0.0, 1.0);
+  let base = gid * u_p.trail_segments;
+  for (var s = 0u; s < u_p.trail_segments; s = s + 1u) {
+    u_trails_out[base + s] = vec4<f32>(pt.pos_age.xyz, age_frac);
+  }
+}
+`;
+
+const CURL_PARTICLES_STEP_WGSL = `${CURL_PARTICLES_COMMON_WGSL}
+@group(0) @binding(0) var<uniform> u_p: CurlParticleParams;
+@group(0) @binding(1) var<storage, read> u_particles_in: array<BmCurlParticle>;
+@group(0) @binding(2) var<storage, read_write> u_particles_out: array<BmCurlParticle>;
+@group(0) @binding(3) var<storage, read_write> u_trails: array<vec4<f32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_curl_step(@builtin(global_invocation_id) gid3: vec3<u32>) {
+  let gid = gid3.x;
+  if (!cp_params_valid(u_p) || gid >= u_p.count) { return; }
+  let cur = u_particles_in[gid];
+  var pos = cur.pos_age.xyz;
+  let age = cur.pos_age.w + u_p.dt;
+  var vel = cur.vel_max_life.xyz;
+  let max_life = max(cur.vel_max_life.w, 0.05);
+  let bad = !(dot(pos, pos) >= 0.0) || !(dot(vel, vel) >= 0.0) || !(age >= 0.0) || !(max_life >= 0.05);
+  let base = gid * u_p.trail_segments;
+
+  if (bad || age >= max_life) {
+    let cycle = cp_hash_u32(u_p.seed ^ (gid * 2654435761u) ^ bitcast<u32>(u_p.time)) + 1u;
+    let rp = cp_spawn(gid, cycle, u_p, false);
+    u_particles_out[gid] = rp;
+    for (var s = 0u; s < u_p.trail_segments; s = s + 1u) {
+      u_trails[base + s] = vec4<f32>(rp.pos_age.xyz, 0.0);
+    }
+    return;
+  }
+
+  let q = pos * u_p.curl_frequency + vec3<f32>(0.0, -u_p.time * 0.22, u_p.time * 0.14);
+  let curl_acc = cp_curl3(q, u_p.seed) * u_p.curl_strength;
+  let r2 = dot(pos, pos);
+  let inv_r = inverseSqrt(max(r2, 0.04));
+  let to_center = -pos * inv_r;
+  let swirl = cross(vec3<f32>(0.0, 1.0, 0.0), pos) * inv_r;
+  var force = vec3<f32>(0.0);
+  if (u_p.preset == 0u) {
+    force = to_center * u_p.attractor_strength + swirl * (u_p.attractor_strength * 0.65);
+  } else if (u_p.preset == 1u) {
+    force = vec3<f32>(0.0, 1.35, 0.0) + to_center * (u_p.attractor_strength * 0.35) + swirl * (u_p.attractor_strength * 0.4);
+  } else if (u_p.preset == 2u) {
+    force = vec3<f32>(0.18 * sin(u_p.time * 0.5), -0.35, 0.12 * cos(u_p.time * 0.4)) + to_center * (u_p.attractor_strength * 0.2);
+  } else if (u_p.preset == 3u) {
+    force = to_center * (u_p.attractor_strength * 0.8) + swirl * (u_p.attractor_strength * 1.35 + 0.4);
+  } else {
+    force = vec3<f32>(0.0, -1.6, 0.0) + to_center * (u_p.attractor_strength * 0.15);
+  }
+
+  let damp = select(exp(-u_p.damping * u_p.dt * 6.0), 0.0, u_p.damping >= 1.0);
+  vel = (vel + (curl_acc + force) * u_p.dt) * damp;
+  let v2 = dot(vel, vel);
+  if (v2 > CP_MAX_SPEED * CP_MAX_SPEED) {
+    vel = vel * (CP_MAX_SPEED * inverseSqrt(v2));
+  }
+  pos = pos + vel * u_p.dt;
+  let p2 = dot(pos, pos);
+  if (p2 > CP_MAX_RADIUS * CP_MAX_RADIUS) {
+    pos = pos * (CP_MAX_RADIUS * inverseSqrt(p2));
+    vel = vel * 0.5;
+  }
+
+  u_particles_out[gid] = BmCurlParticle(vec4<f32>(pos, age), vec4<f32>(vel, max_life));
+  var s = u_p.trail_segments - 1u;
+  while (s > 0u) {
+    u_trails[base + s] = u_trails[base + s - 1u];
+    s = s - 1u;
+  }
+  u_trails[base] = vec4<f32>(pos, clamp(age / max_life, 0.0, 1.0));
+}
+`;
+
+function resolveCurlParticlePreset(preset) {
+  if (typeof preset === "number" && Number.isInteger(preset) && preset >= 0 && preset <= 4) {
+    const entry = Object.entries(CURL_PARTICLE_PRESETS).find(([, v]) => v.id === preset);
+    return [entry[0], entry[1]];
+  }
+  const key = String(preset ?? "ether_wisp")
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+  const spec = CURL_PARTICLE_PRESETS[key];
+  if (!spec) throw new RangeError(`Unknown curl-particle preset: ${preset}`);
+  return [key, spec];
+}
+
 const BLUR_PYRAMID_WGSL = `
 struct BlurParams { dir_step: vec4<f32>, };
 @group(0) @binding(0) var u_samp: sampler;
@@ -582,6 +831,8 @@ export async function createHdrStage(canvas, opts = {}) {
   let blurPyramidPipe = null;
   let microDetailBasePipe = null;
   let microDetailFinalPipe = null;
+  let curlParticlesInitPipe = null;
+  let curlParticlesStepPipe = null;
   const ringSlabs = [];
   let ringSlabIdx = 0;
   let ringOffset = 0;
@@ -1429,6 +1680,177 @@ export async function createHdrStage(canvas, opts = {}) {
     };
   }
 
+  function createCurlParticleSystem(cfg = {}) {
+    const [presetName, spec] = resolveCurlParticlePreset(cfg.preset ?? "ether_wisp");
+    const count = cfg.count === undefined ? 65536 : Number(cfg.count);
+    if (!Number.isInteger(count) || count < 1024 || count > 262144 || (count & (count - 1)) !== 0) {
+      throw new RangeError(`curl-particle count must be a power of two in 1024..=262144 (got ${cfg.count})`);
+    }
+    const trailSegments = cfg.trailSegments === undefined ? spec.trailSegments : Number(cfg.trailSegments);
+    if (!Number.isInteger(trailSegments) || trailSegments < 1 || trailSegments > 16) {
+      throw new RangeError(`curl-particle trailSegments must be an integer in 1..=16 (got ${cfg.trailSegments})`);
+    }
+    let seed = (cfg.seed === undefined ? 1 : Number(cfg.seed)) >>> 0;
+    const defaultDt = cfg.dt === undefined ? 0.016 : Number(cfg.dt);
+    if (!Number.isFinite(defaultDt) || defaultDt <= 0 || defaultDt > 0.1) {
+      throw new RangeError(`curl-particle dt must be in (0, 0.1] (got ${cfg.dt})`);
+    }
+    const curlFrequency = cfg.curlFrequency === undefined ? spec.curlFrequency : Number(cfg.curlFrequency);
+    if (!Number.isFinite(curlFrequency) || curlFrequency < 0 || curlFrequency > 16) {
+      throw new RangeError(`curl-particle curlFrequency must be in 0..=16 (got ${cfg.curlFrequency})`);
+    }
+    const curlStrength = cfg.curlStrength === undefined ? spec.curlStrength : Number(cfg.curlStrength);
+    if (!Number.isFinite(curlStrength) || curlStrength < 0 || curlStrength > 32) {
+      throw new RangeError(`curl-particle curlStrength must be in 0..=32 (got ${cfg.curlStrength})`);
+    }
+    const damping = cfg.damping === undefined ? spec.damping : Number(cfg.damping);
+    if (!Number.isFinite(damping) || damping < 0 || damping > 1) {
+      throw new RangeError(`curl-particle damping must be in 0..=1 (got ${cfg.damping})`);
+    }
+    const attractorStrength = cfg.attractorStrength === undefined ? spec.attractorStrength : Number(cfg.attractorStrength);
+    if (!Number.isFinite(attractorStrength) || attractorStrength < -32 || attractorStrength > 32) {
+      throw new RangeError(`curl-particle attractorStrength must be in -32..=32 (got ${cfg.attractorStrength})`);
+    }
+    const minLife = cfg.minLife === undefined ? spec.minLife : Number(cfg.minLife);
+    const maxLife = cfg.maxLife === undefined ? spec.maxLife : Number(cfg.maxLife);
+    if (!Number.isFinite(minLife) || !Number.isFinite(maxLife) || minLife < 0.05 || maxLife < minLife || maxLife > 60) {
+      throw new RangeError(`curl-particle life bounds must satisfy 0.05 <= minLife <= maxLife <= 60 (got ${cfg.minLife}, ${cfg.maxLife})`);
+    }
+
+    if (!curlParticlesInitPipe) {
+      curlParticlesInitPipe = createComputePipeline(CURL_PARTICLES_INIT_WGSL, "cs_curl_init");
+      curlParticlesStepPipe = createComputePipeline(CURL_PARTICLES_STEP_WGSL, "cs_curl_step");
+    }
+
+    const particleStrideBytes = 32;
+    const trailStrideBytes = 16;
+    const paramBytes = new ArrayBuffer(48);
+    const paramView = new DataView(paramBytes);
+    const paramBuf = device.createBuffer({
+      size: 48,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      label: "bm-curl-particles-params",
+    });
+    const particles = [
+      createStorageBuffer(count * particleStrideBytes),
+      createStorageBuffer(count * particleStrideBytes),
+    ];
+    const trailBuf = createStorageBuffer(count * trailSegments * trailStrideBytes);
+    const initBG = device.createBindGroup({
+      layout: curlParticlesInitPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: paramBuf } },
+        { binding: 1, resource: { buffer: particles[0] } },
+        { binding: 2, resource: { buffer: trailBuf } },
+      ],
+    });
+    const stepBGs = [0, 1].map((idx) => device.createBindGroup({
+      layout: curlParticlesStepPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: paramBuf } },
+        { binding: 1, resource: { buffer: particles[idx] } },
+        { binding: 2, resource: { buffer: particles[1 - idx] } },
+        { binding: 3, resource: { buffer: trailBuf } },
+      ],
+    }));
+
+    const groups = Math.ceil(count / 64);
+    let readIdx = 0;
+    let simTime = 0;
+    let destroyed = false;
+
+    function writeParams(dt, time) {
+      paramView.setUint32(0, count, true);
+      paramView.setUint32(4, spec.id, true);
+      paramView.setUint32(8, trailSegments, true);
+      paramView.setUint32(12, seed, true);
+      paramView.setFloat32(16, dt, true);
+      paramView.setFloat32(20, time, true);
+      paramView.setFloat32(24, curlFrequency, true);
+      paramView.setFloat32(28, curlStrength, true);
+      paramView.setFloat32(32, damping, true);
+      paramView.setFloat32(36, attractorStrength, true);
+      paramView.setFloat32(40, minLife, true);
+      paramView.setFloat32(44, maxLife, true);
+      device.queue.writeBuffer(paramBuf, 0, paramBytes);
+    }
+
+    function reset(newSeed = seed, encoder = null) {
+      if (destroyed) return;
+      seed = Number(newSeed) >>> 0;
+      readIdx = 0;
+      simTime = 0;
+      writeParams(defaultDt, simTime);
+      const enc = encoder || device.createCommandEncoder({ label: "bm-curl-particles-init" });
+      const pass = enc.beginComputePass();
+      pass.setPipeline(curlParticlesInitPipe);
+      pass.setBindGroup(0, initBG);
+      pass.dispatchWorkgroups(groups, 1, 1);
+      pass.end();
+      if (!encoder) device.queue.submit([enc.finish()]);
+    }
+
+    function step(dt = defaultDt, time = undefined, encoder = null) {
+      if (destroyed) return;
+      const stepDt = Number(dt);
+      if (!Number.isFinite(stepDt) || stepDt <= 0 || stepDt > 0.1) {
+        throw new RangeError(`curl-particle dt must be in (0, 0.1] (got ${dt})`);
+      }
+      if (time !== undefined) {
+        const t = Number(time);
+        if (!Number.isFinite(t)) throw new RangeError(`curl-particle time must be finite (got ${time})`);
+        simTime = t;
+      } else {
+        simTime += stepDt;
+      }
+      writeParams(stepDt, simTime);
+      const enc = encoder || device.createCommandEncoder({ label: "bm-curl-particles-step" });
+      const pass = enc.beginComputePass();
+      pass.setPipeline(curlParticlesStepPipe);
+      pass.setBindGroup(0, stepBGs[readIdx]);
+      pass.dispatchWorkgroups(groups, 1, 1);
+      pass.end();
+      if (!encoder) device.queue.submit([enc.finish()]);
+      readIdx = 1 - readIdx;
+    }
+
+    function getBindings() {
+      return {
+        preset: presetName,
+        presetId: spec.id,
+        count,
+        trailSegments,
+        seed,
+        time: simTime,
+        particleBuffer: particles[readIdx],
+        prevParticleBuffer: particles[1 - readIdx],
+        trailBuffer: trailBuf,
+        paramsBuffer: paramBuf,
+        strideBytes: particleStrideBytes,
+        trailStrideBytes,
+      };
+    }
+
+    reset(seed);
+
+    return {
+      preset: presetName,
+      count,
+      trailSegments,
+      step,
+      reset,
+      getBindings,
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        particles[0].destroy();
+        particles[1].destroy();
+        trailBuf.destroy();
+        paramBuf.destroy();
+      },
+    };
+  }
+
   function encodePost(enc, targetView, compPipe, uFlags = 0, glareWeight = 0) {
     const useMaskMrt = (uFlags & 2) !== 0;
     const useRecvMaskTex = (uFlags & 4) !== 0 && (uFlags & 1) === 0;
@@ -1606,6 +2028,7 @@ export async function createHdrStage(canvas, opts = {}) {
     getTempTarget,
     uploadBloodOpticalTables,
     bakeMicroDetailAtlas,
+    createCurlParticleSystem,
     renderFrame,
     readbackRgba,
     destroy() {

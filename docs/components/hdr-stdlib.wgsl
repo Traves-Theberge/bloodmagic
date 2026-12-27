@@ -639,3 +639,34 @@ fn bm_perturb_normal_micro(
   let z = sqrt(max(1.0 - min(dot(xy, xy), 0.9999), 1e-4));
   return bm_safe_norm(t * xy.x + b * xy.y + n * z);
 }
+
+// GPU compute curl-flow particle & ribbon trail helpers (parity with MSL_CURL_PARTICLES_LIB).
+struct BmCurlParticle {
+  pos_age: vec4<f32>,
+  vel_max_life: vec4<f32>,
+}
+
+fn bm_curl_ribbon_alpha(seg_frac: f32, age_frac: f32) -> f32 {
+  let s = clamp(seg_frac, 0.0, 1.0);
+  let a = clamp(age_frac, 0.0, 1.0);
+  let fade_in = smoothstep(0.0, 0.12, a);
+  let fade_out = 1.0 - smoothstep(0.65, 1.0, a);
+  let tail = (1.0 - s) * (1.0 - s);
+  return clamp(fade_in * fade_out * tail, 0.0, 1.0);
+}
+
+fn bm_curl_particle_color(preset: u32, age_frac: f32, speed: f32) -> vec3<f32> {
+  let a = clamp(age_frac, 0.0, 1.0);
+  let sp = clamp(speed * 0.25, 0.0, 2.0);
+  let hot = 0.55 + 0.75 * sp;
+  if (preset == 0u) {
+    return mix(vec3<f32>(0.45, 0.78, 1.45), vec3<f32>(0.18, 0.12, 0.65), a) * hot;
+  } else if (preset == 1u) {
+    return mix(vec3<f32>(2.20, 0.95, 0.22), vec3<f32>(0.85, 0.08, 0.02), a) * hot;
+  } else if (preset == 2u) {
+    return mix(vec3<f32>(0.62, 0.58, 0.55), vec3<f32>(0.16, 0.15, 0.15), a) * (0.45 + 0.55 * sp);
+  } else if (preset == 3u) {
+    return mix(vec3<f32>(1.15, 0.68, 0.92), vec3<f32>(0.32, 0.62, 1.10), a) * hot;
+  }
+  return mix(vec3<f32>(2.60, 2.05, 0.95), vec3<f32>(1.45, 0.24, 0.06), a) * (0.75 + 0.85 * sp);
+}
