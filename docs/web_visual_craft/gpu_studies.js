@@ -4776,6 +4776,127 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 43 GPU load failed:", e); }
 
+  // Study 44 (id=43): Crimson Frosted Door — 8-pass depth-dependent frosted-glass PSF pyramid + non-MSAA MRT r8unorm bloom mask + AgX Punchy arterial crimson.
+  try {
+    const s44Code = await fetchWgsl("./study_44_crimson_frosted_door.wgsl");
+    const s44OccPipe = stage.createPipeline(s44Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_occluder",
+      stdlib: true,
+      label: "s44-occ",
+    });
+    const s44BlurPipe = stage.createPipeline(s44Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_blur",
+      stdlib: true,
+      label: "s44-blur",
+    });
+    const s44DoorPipe = stage.createMsaaPipeline(s44Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_composite_door",
+      stdlib: true,
+      label: "s44-door",
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+    });
+    const s44BlurBufs = Array.from({ length: 6 }, () =>
+      dev.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    );
+    let s44Key = "", s44OccBG = null, s44BlurBGs = [], s44DoorBG = null, s44CachedU = null;
+    registry.set(43, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [358, 636],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0022,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.72,
+        bloomStrength: 0.18,
+        anamorphicGlare: 0.0,
+        caStrength: 0.00025,
+        exposure: 1.02,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const w1 = Math.max(16, Math.ceil(w / 2)), h1 = Math.max(16, Math.ceil(h / 2));
+        const w2 = Math.max(16, Math.ceil(w / 4)), h2 = Math.max(16, Math.ceil(h / 4));
+        const w3 = Math.max(16, Math.ceil(w / 8)), h3 = Math.max(16, Math.ceil(h / 8));
+        const occT = stage.getTempTarget("s44-occ", w, h);
+        const b1h = stage.getTempTarget("s44-b1h", w1, h1);
+        const b1T = stage.getTempTarget("s44-b1", w1, h1);
+        const b2h = stage.getTempTarget("s44-b2h", w2, h2);
+        const b2T = stage.getTempTarget("s44-b2", w2, h2);
+        const b3h = stage.getTempTarget("s44-b3h", w3, h3);
+        const b3T = stage.getTempTarget("s44-b3", w3, h3);
+        const maskView = stage.getBloomMaskView();
+        const key = `${w}x${h}`;
+        if (s44Key !== key || s44CachedU !== uBuf) {
+          s44Key = key;
+          s44CachedU = uBuf;
+          const blurDefs = [
+            [1 / w, 0, 1.35, 0],
+            [0, 1 / h1, 1.35, 0],
+            [1 / w1, 0, 1.60, 0],
+            [0, 1 / h2, 1.60, 0],
+            [1 / w2, 0, 1.85, 0],
+            [0, 1 / h3, 1.85, 0],
+          ];
+          const blurSrcs = [occT.view, b1h.view, b1T.view, b2h.view, b2T.view, b3h.view];
+          for (let i = 0; i < 6; i++) {
+            dev.queue.writeBuffer(s44BlurBufs[i], 0, new Float32Array(blurDefs[i]));
+          }
+          s44OccBG = dev.createBindGroup({
+            layout: s44OccPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          s44BlurBGs = blurSrcs.map((srcV, i) =>
+            dev.createBindGroup({
+              layout: s44BlurPipe.getBindGroupLayout(0),
+              entries: [
+                { binding: 1, resource: stage.sampler },
+                { binding: 6, resource: srcV },
+                { binding: 7, resource: { buffer: s44BlurBufs[i] } },
+              ],
+            })
+          );
+          s44DoorBG = dev.createBindGroup({
+            layout: s44DoorPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: occT.view },
+              { binding: 3, resource: b1T.view },
+              { binding: 4, resource: b2T.view },
+              { binding: 5, resource: b3T.view },
+            ],
+          });
+        }
+        const passOcc = enc.beginRenderPass({
+          colorAttachments: [{ view: occT.view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 1, b: 0, a: 1 } }],
+        });
+        passOcc.setPipeline(s44OccPipe); passOcc.setBindGroup(0, s44OccBG); passOcc.draw(3); passOcc.end();
+
+        const blurDsts = [b1h.view, b1T.view, b2h.view, b2T.view, b3h.view, b3T.view];
+        for (let i = 0; i < 6; i++) {
+          const bp = enc.beginRenderPass({
+            colorAttachments: [{ view: blurDsts[i], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 1, b: 0, a: 1 } }],
+          });
+          bp.setPipeline(s44BlurPipe); bp.setBindGroup(0, s44BlurBGs[i]); bp.draw(3); bp.end();
+        }
+
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0005, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(s44DoorPipe); p.setBindGroup(0, s44DoorBG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 44 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
