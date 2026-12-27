@@ -856,30 +856,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     rect(334, 64, 5, 5, text);
     rect(216, 146, 170, 6, border);
     rect(216, 146, 118, 6, ok);
-  } else if (id === "data_query") {
-    pane(6, 8, 192, 78, "BM25F HITS");
-    const scores = [0.92, 0.74, 0.51];
-    for (let i=0; i<3; i++) {
-      const y = 40+i*14;
-      rect(14, y, 174, 8, bg);
-      rect(14, y, Math.round(174*scores[i]*(.9+.08*Math.sin(t+i))), 8, i===0 ? accent : (i===1 ? accent2 : ok));
-    }
-    pane(6, 94, 192, 72, "BTREE MVCC");
-    rect(78, 116, 48, 12, surface, accent);
-    path([[102,128],[46,144]], muted);
-    path([[102,128],[102,144]], muted);
-    path([[102,128],[158,144]], muted);
-    for (const [x,ink] of [[24,accent2],[80,ok],[136,accent2]]) rect(x, 144, 44, 12, ink);
-    pane(206, 8, 188, 158, "SQL / JSON");
-    for (let r=0; r<4; r++) {
-      const y = 42+r*22;
-      panel(214, y, 82, 16, bg, r===0 ? accent : border);
-      panel(302, y, 82, 16, bg, r===2 ? ok : border);
-      label(r===0 ? "JOIN" : (r===1 ? "GROUP" : (r===2 ? "ORDER" : "LIMIT")), 224, y+8, r===0 ? accent : text, 9);
-      label(r===0 ? "$.svc" : (r===1 ? "map()" : (r===2 ? "REDACT" : "DIFF")), 312, y+8, r===2 ? ok : text, 9);
-    }
-    rect(214, 138, 170, 14, bg, accent2);
-    label("3-VAL NULL  ·  CRC32C", 224, 145, accent2, 9);
   } else if (id === "vault_cas") {
     pane(6, 8, 198, 158, "MERKLE PROOF");
     rect(82, 42, 46, 14, bg, ok);
@@ -1029,67 +1005,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       label(lbl, 330, y+12, ink, 9);
     }
     label("RETRY BUDGET · 4 LB", 224, 154, muted, 9);
-  } else if (id === "compiler_graph") {
-    pane(6, 8, 198, 76, "PEG / AST");
-    panel(80, 26, 52, 16, bg, accent);
-    label("EXPR", 92, 34, accent, 8);
-    path([[96,42],[50,56]], accent2, 1.5);
-    path([[116,42],[160,56]], ok, 1.5);
-    panel(24, 56, 52, 16, bg, accent2);
-    panel(134, 56, 52, 16, bg, ok);
-    label("MEMO", 38, 64, accent2, 8);
-    label("EVAL", 148, 64, ok, 8);
-    pane(6, 92, 198, 74, "CRON / SCHEMA");
-    for (let i=0; i<16; i++) rect(16+i*11, 118, 8, 18, (i===2||i===5||i===9||i===13) ? accent : (i>10 ? ok : muted));
-    label("RFC 6901 · $REF GUARD", 16, 154, muted, 9);
-    pane(212, 8, 182, 158, "GRAPH ALGOS");
-    for (const [[x1,y1],[x2,y2],ink] of [[[238,52],[298,42],accent],[[298,42],[358,72],accent],[[238,52],[288,112],ok],[[288,112],[358,72],accent2],[[298,42],[288,112],muted]]) {
-      path([[x1,y1],[x2,y2]], ink, 1.6);
-    }
-    for (const [x,y,ink] of [[238,52,accent],[298,42,accent],[358,72,ok],[288,112,accent2]]) {
-      rect(x-7, y-7, 14, 14, ink);
-    }
-    label("SCC · MST · MAX-FLOW", 224, 154, muted, 9);
-  } else if (id === "rf_bus") {
-    pane(6, 8, 198, 76, "RF WELCH PSD");
-    const pts = [];
-    for (let i=0; i<=24; i++) {
-      const x = 16 + i*7.4;
-      const pk = Math.exp(-Math.pow((i-12)/2.2, 2)) * 34 + Math.exp(-Math.pow((i-19)/1.8, 2)) * 22;
-      pts.push([x, 70 - pk - 4*Math.sin(i*1.3)]);
-    }
-    path(pts, accent, 1.8);
-    label("NCO DDC · -98 dB LPF", 16, 74, muted, 9);
-    pane(6, 92, 198, 74, "RS(255,223) / BLE");
-    for (const [i,[w,ink]] of [[152,ok],[118,accent2],[168,"#ff4d4d"]].entries()) rect(16, 118+i*11, w, 6, ink);
-    label("t=16 FIX · FRAMING ONLY", 16, 154, muted, 9);
-    pane(212, 8, 182, 158, "CAN-FD / ISO-TP");
-    for (const [i,[lbl,val,ink]] of [["RPM","3420",accent],["NM","245.5",accent2],["BUS","32.4%",ok]].entries()) {
-      panel(222, 34+i*36, 162, 28, bg, ink);
-      label(lbl + " " + val, 232, 48+i*36, ink, 9);
-    }
-    label("64B BRS · DBC · SF/FF/CF", 224, 154, muted, 9);
-  } else if (id === "vision_doc") {
-    pane(6, 8, 198, 76, "CANNY / OTSU / FAST");
-    panel(18, 28, 36, 30, bg, accent);
-    panel(68, 30, 32, 26, bg, ok);
-    panel(114, 28, 34, 30, bg, accent2);
-    for (const [cx,cy] of [[18,28],[54,58],[68,30],[100,56],[114,28],[148,58]]) rect(cx-2, cy-2, 4, 4, accent);
-    label("4 BLOBS · 19 CORNERS", 16, 74, muted, 9);
-    pane(6, 92, 198, 74, "QR V3 / %PDF-1.4");
-    for (let r=0; r<5; r++) for (let c=0; c<5; c++) if (((r*7+c*3)%2===0) || (r<2&&c<2)) rect(18+c*7, 114+r*7, 5, 5, "#f3f2eb");
-    for (let i=0; i<12; i++) rect(66+i*10, 116, (i%3===0?4:2), 28, "#f3f2eb");
-    label("RS/BCH · 9 XREF OK", 16, 154, muted, 9);
-    pane(212, 8, 182, 158, "OKLCH / HDR CURVES");
-    const c1 = [], c2 = [];
-    for (let i=0; i<=16; i++) {
-      const x = 224 + i*9.5, u = i/16;
-      c1.push([x, 134 - (u/(u+0.35))*92]);
-      c2.push([x, 134 - Math.tanh(u*2.2)*92]);
-    }
-    path(c1, accent, 1.8);
-    path(c2, accent2, 1.5);
-    label("ACES · AgX · WCAG AAA", 224, 154, muted, 9);
   } else if (id === "sci_compute") {
     pane(6, 8, 198, 76, "STATS / LINALG");
     const bell = [];
@@ -1124,34 +1039,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       rect(x1, 36+i*24, w, 12, ink);
     }
     label("VERIFIED · AES67 · RTP", 224, 154, muted, 9);
-  } else if (id === "cad_nurbs") {
-    grid();
-    const project = (u,v) => {
-      const z = 56*(u*u-v*v) + 9*Math.cos(t+u*2.4)*Math.cos(v*1.8);
-      return [132+73*u-46*v, 88+24*u+24*v-.78*z];
-    };
-    for (let i=0; i<=12; i++) {
-      const u = i/6-1, rows = [], cols = [];
-      for (let j=0; j<=24; j++) {
-        const v = j/12-1;
-        rows.push(project(u,v));
-        cols.push(project(v,u));
-      }
-      path(rows, i===6 ? accent : muted);
-      path(cols, i===6 ? accent : accent2);
-    }
-    for (let i=0; i<=3; i++) for (let j=0; j<=3; j++) {
-      const [x,y] = project(i*2/3-1,j*2/3-1);
-      rect(x-2,y-2,4,4,text);
-    }
-    pane(267, 10, 126, 154, "CONSTRAINTS");
-    path([[286,112],[286,66],[350,66],[374,112],[286,112]],text,1.4);
-    path([[286,103],[295,103],[295,112]],ok);
-    for (const x of [286,374]) rect(x,120,1,24,muted);
-    path([[286,132],[374,132]],muted);
-    rect(311,124,38,16,surface);
-    label("88.0",317,132,accent);
-    for (const [x,y] of [[286,112],[286,66],[350,66],[374,112]]) rect(x-2,y-2,5,5,accent);
   } else if (id === "motion_comp") {
     grid();
     node(5, 17, "KEY", accent, .2);
@@ -1205,28 +1092,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     }
     path([[324,101],[324+52*Math.cos(theta),101+52*Math.sin(theta)]],accent,2);
     rect(321,98,6,6,text);
-  } else if (id === "audio_pro") {
-    pane(8, 8, 278, 158, "STEREO INPUT");
-    const x = 18 + 256 * ((.32+t*.13)%1);
-    for (let ch=0; ch<2; ch++) {
-      const y = 68 + 57*ch;
-      rect(18, y, 256, 1, border);
-      for (let i=0; i<128; i++) {
-        const envelope = .5+.31*Math.sin(i*.15+ch)+.19*Math.sin(i*.49);
-        const peak = 2+23*envelope*Math.abs(Math.cos(i*27.26+ch*.67));
-        rect(18+2*i, y-peak, 1, peak*2, 18+2*i<x ? accent : muted);
-      }
-    }
-    rect(x, 39, 1, 121, text);
-    pane(296, 8, 96, 158, "LUFS");
-    for (let i=0; i<14; i++) {
-      const level = Math.round(9+2*Math.sin(1.7*t+i*.23));
-      for (let k=0; k<2; k++) {
-        rect(310+k*36, 143-i*7.5, 31, 5, i<level+k ? (i<9 ? ok : accent) : border);
-      }
-    }
-    label("L", 322, 156, muted, 10);
-    label("R", 358, 156, muted, 10);
   } else if (id === "sigint_feed") {
     const bars = [text, "#d6b856", "#58aec3", "#5e997b", "#98639c", "#b35244", "#455f9d"];
     panel(8, 8, 239, 158, surface, accent);
