@@ -4700,6 +4700,81 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 42 GPU load failed:", e); }
+  // Study 43 (id=42): Amber Eclipse Strider (CD-43: half-res smokeTarget + r8unorm bloomMaskMrt + AgX Punchy)
+  try {
+    const code = await fetchWgsl("./study_43_amber_eclipse_strider.wgsl");
+    const smokePipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_smoke", stdlib: true, label: "s43-smoke" });
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s43-eclipse-strider-mrt",
+    });
+    let smoke = null, cachedU = null, cachedSmokeV = null, smokeBG = null, mainBG = null;
+    registry.set(42, {
+      gpu: [480, 840],
+      gpuHi: [720, 1260],
+      evalSize: [360, 630],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.006,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.88,
+        bloomStrength: 0.25,
+        anamorphicGlare: 0.03,
+        caStrength: 0.0004,
+        exposure: 1.02,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const sw = Math.max(16, Math.round(rw * 0.5));
+        const sh = Math.max(16, Math.round(rh * 0.5));
+        if (!smoke || smoke.width !== sw || smoke.height !== sh) {
+          smoke?.destroy();
+          smoke = stage.createSmokeTarget(0.5);
+          cachedSmokeV = null;
+        }
+        const maskView = stage.getBloomMaskView();
+        const smokeOut = smoke.writeView;
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          smokeBG = dev.createBindGroup({
+            layout: smokePipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          cachedSmokeV = null;
+        }
+        if (cachedSmokeV !== smokeOut) {
+          cachedSmokeV = smokeOut;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: smokeOut },
+            ],
+          });
+        }
+        const p0 = enc.beginRenderPass({
+          colorAttachments: [{ view: smokeOut, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0008, g: 0.0042, b: 0.0045, a: 1 } }],
+        });
+        p0.setPipeline(smokePipe); p0.setBindGroup(0, smokeBG); p0.draw(3); p0.end();
+
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0008, g: 0.0042, b: 0.0045, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p1.setPipeline(mainPipe); p1.setBindGroup(0, mainBG); p1.draw(3); p1.end();
+      },
+    });
+  } catch (e) { console.warn("Study 43 GPU load failed:", e); }
 
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
