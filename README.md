@@ -670,7 +670,7 @@ In `libs/maps`.
 | [`bm_map_time`](libs/maps/bm_map_time/) | Survey history and terrain change |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Station series, LiDAR and radar geometry |
 | [`bm_field_data`](libs/maps/bm_field_data/) | Radar volumes and station observations |
-| [`bm_laz`](libs/maps/bm_laz/) | Compressed LAZ point clouds |
+| [`bm_laz`](libs/maps/bm_laz/) | Stream LASzip records and decode COPC nodes |
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | LAS and LAZ sampling, selection and export |
 | [`bm_cloud_section`](libs/maps/bm_cloud_section/) | Cross sections through point clouds |
 | [`bm_route_profile`](libs/maps/bm_route_profile/) | GPX and GeoJSON routes with elevation |
@@ -719,7 +719,7 @@ In `libs/magic`.
 </details>
 
 <details>
-<summary><b>Integration and tools</b> · 12 packages · host bridges, generators and checks</summary>
+<summary><b>Integration and tools</b> · 13 packages · host bridges, generators and checks</summary>
 
 In `libs/ffi` and `tools`.
 
@@ -743,6 +743,7 @@ In `libs/ffi` and `tools`.
 | [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Compile WGSL to Metal, SPIR-V and HLSL |
 | [`bm_benchmark`](tools/bm_benchmark/) | Shared workloads for native and WASM comparisons |
 | [`bm_measure`](tools/bm_measure/) | Native timing runner for those workloads |
+| [`bm_wasm_limit`](tools/bm_wasm_limit/) | Set a memory limit on standalone Blood WebAssembly workers |
 | [`bm_study_data`](tools/bm_study_data/) | Compile public datasets into small archives |
 
 </details>
@@ -791,7 +792,7 @@ tools/      Project generator, shader compiler, docs generators and checks
 scripts/    Studio builds and browser checks
 ```
 
-`workspace.blood` lists 566 packages. Eight of them are shared WebAssembly entry points: [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
+`workspace.blood` lists 568 packages. Nine of them are WebAssembly entry points including the [map decoder](web/map_laz/), [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
 
 ## Contributing
 
