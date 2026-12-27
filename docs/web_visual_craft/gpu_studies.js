@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -1802,6 +1802,266 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 20 GPU load failed:", e); }
+
+  // Study 21 (id=20): Eldritch Eye Seal (2-pass 4x MSAA depth-sculpted 3D serpentine tentacles & horns
+  // weaving around an antique-gold astrolabe seal with original carved geometric sigils + optical refractive eye)
+  try {
+    const code = await fetchWgsl("./study_21_eldritch_eye_seal.wgsl");
+    const bgPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_bg", stdlib: true, depthCompare: "always", depthWrite: false, label: "s21-bg" });
+    const tubePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_tube", fsEntry: "fs_tube", stdlib: true, depthCompare: "less", depthWrite: true, label: "s21-tube" });
+    const midPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_mid_seal_eye", stdlib: true, depthCompare: "always", depthWrite: false, label: "s21-mid" });
+    const shadowPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_tube",
+      fsEntry: "fs_tube_shadow",
+      stdlib: true,
+      depthCompare: "always",
+      depthWrite: false,
+      blend: {
+        color: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s21-shadow",
+    });
+    const sporePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_spore", fsEntry: "fs_spore", stdlib: true, depthCompare: "always", depthWrite: false, additive: true, label: "s21-spore" });
+
+    // Deterministic mulberry32 PRNG for reproducible occult botanical/serpentine sculptures.
+    let rngState = 0x51a7210d;
+    const rnd = () => {
+      rngState = (rngState + 0x6d2b79f5) | 0;
+      let z = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const backTubes = [];
+    const frontTubes = [];
+    const pushSeg = (arr, x0, y0, z0, r0, x1, y1, z1, r1, u0, u1, kind, seed) => {
+      arr.push(x0, y0, z0, r0, x1, y1, z1, r1, u0, u1, kind, seed);
+    };
+    const evalCubic = (p0, p1, p2, p3, u) => {
+      const iv = 1 - u;
+      return [
+        iv * iv * iv * p0[0] + 3 * iv * iv * u * p1[0] + 3 * iv * u * u * p2[0] + u * u * u * p3[0],
+        iv * iv * iv * p0[1] + 3 * iv * iv * u * p1[1] + 3 * iv * u * u * p2[1] + u * u * u * p3[1],
+        iv * iv * iv * p0[2] + 3 * iv * iv * u * p1[2] + 3 * iv * u * u * p2[2] + u * u * u * p3[2],
+      ];
+    };
+    const addCurve = (arr, p0, p1, p2, p3, rStart, rEnd, segs, kind, seed, wigAmp = 0.008) => {
+      let prev = p0;
+      for (let i = 1; i <= segs; i++) {
+        const u0 = (i - 1) / segs;
+        const u1 = i / segs;
+        const cur = evalCubic(p0, p1, p2, p3, u1);
+        const env = Math.sin(u1 * Math.PI);
+        const wig = (Math.sin(u1 * 9.0 + seed * 17.3) * 0.65 + Math.sin(u1 * 18.0 + seed * 9.1) * 0.35) * wigAmp * env;
+        const nx = cur[0] + wig;
+        const ny = cur[1] + wig * 0.4;
+        const nz = cur[2];
+        const r0 = rStart * Math.pow(1 - u0, 1.15) + rEnd * u0;
+        const r1 = rStart * Math.pow(1 - u1, 1.15) + rEnd * u1;
+        pushSeg(arr, prev[0], prev[1], prev[2], r0, nx, ny, nz, r1, u0, u1, kind, seed);
+        prev = [nx, ny, nz];
+      }
+    };
+
+    const cy = 0.112;
+    // BACK HORNS (heavy sculptural inward-curling ram/serpent horns framing the crown like a gothic arch!)
+    const backHorns = [
+      // Left sweeping main crown horn curving boldly inward over the upper rim
+      [[-0.14, cy + 0.16, 0.72], [-0.30, cy + 0.28, 0.68], [-0.34, cy + 0.45, 0.62], [-0.15, cy + 0.51, 0.58], 0.036, 0.004, 34, 1.0, 0.008],
+      // Right sweeping main crown horn curving boldly inward over the upper rim
+      [[0.14, cy + 0.16, 0.72], [0.30, cy + 0.27, 0.68], [0.35, cy + 0.44, 0.62], [0.16, cy + 0.51, 0.56], 0.035, 0.004, 34, 1.0, 0.008],
+      // Outer curled ram-spur horns hugging closer to the upper-left & upper-right ring shoulders
+      [[-0.19, cy + 0.12, 0.78], [-0.39, cy + 0.19, 0.76], [-0.43, cy + 0.35, 0.74], [-0.29, cy + 0.42, 0.72], 0.022, 0.003, 28, 1.0, 0.006],
+      [[0.19, cy + 0.12, 0.78], [0.39, cy + 0.19, 0.76], [0.44, cy + 0.35, 0.74], [0.30, cy + 0.42, 0.72], 0.022, 0.003, 28, 1.0, 0.006],
+      // Tight central crest thorns cradling the top apex
+      [[-0.08, cy + 0.20, 0.80], [-0.14, cy + 0.32, 0.78], [-0.07, cy + 0.40, 0.76], [-0.03, cy + 0.44, 0.75], 0.020, 0.003, 22, 1.0, 0.004],
+      [[0.08, cy + 0.20, 0.80], [0.14, cy + 0.32, 0.78], [0.07, cy + 0.40, 0.76], [0.03, cy + 0.44, 0.75], 0.020, 0.003, 22, 1.0, 0.004],
+    ];
+    for (const [p0, p1, p2, p3, r0, r1, segs, k, w] of backHorns) {
+      addCurve(backTubes, p0, p1, p2, p3, r0, r1, segs, k, rnd(), w);
+    }
+
+    // BACK FLANKING & TIGHTLY COILED UNDER-EYE SERPENTINE MASS (organic spirals breaking the ring!)
+    const backCoils = [
+      // Tightly curled lateral octopus/serpent coils looping OUTSIDE the left rim
+      [[-0.17, cy + 0.05, 0.72], [-0.36, cy + 0.12, 0.68], [-0.47, cy - 0.02, 0.64], [-0.40, cy - 0.13, 0.60], 0.028, 0.004, 30, 0.0, 0.011],
+      [[-0.19, cy - 0.03, 0.74], [-0.42, cy - 0.05, 0.70], [-0.48, cy - 0.24, 0.64], [-0.32, cy - 0.29, 0.60], 0.030, 0.004, 30, 0.0, 0.012],
+      [[-0.15, cy - 0.09, 0.78], [-0.34, cy - 0.18, 0.74], [-0.43, cy - 0.38, 0.68], [-0.26, cy - 0.38, 0.62], 0.024, 0.003, 28, 0.0, 0.010],
+      // Left curling lower whip returning inward like a spiral tail
+      [[-0.29, cy - 0.23, 0.70], [-0.46, cy - 0.28, 0.66], [-0.44, cy - 0.42, 0.62], [-0.31, cy - 0.34, 0.58], 0.017, 0.0025, 24, 0.0, 0.006],
+      // Right lateral tightly curled coils looping OUTSIDE the right rim
+      [[0.17, cy + 0.06, 0.72], [0.37, cy + 0.13, 0.68], [0.48, cy - 0.03, 0.64], [0.41, cy - 0.14, 0.60], 0.028, 0.004, 30, 0.0, 0.011],
+      [[0.19, cy - 0.02, 0.74], [0.43, cy - 0.06, 0.70], [0.49, cy - 0.25, 0.64], [0.33, cy - 0.30, 0.60], 0.030, 0.004, 30, 0.0, 0.012],
+      [[0.15, cy - 0.09, 0.78], [0.35, cy - 0.18, 0.74], [0.44, cy - 0.37, 0.68], [0.27, cy - 0.37, 0.62], 0.024, 0.003, 28, 0.0, 0.010],
+      [[0.29, cy - 0.22, 0.70], [0.47, cy - 0.27, 0.66], [0.45, cy - 0.42, 0.62], [0.32, cy - 0.34, 0.58], 0.017, 0.0025, 24, 0.0, 0.006],
+      // Deep coiled under-eye shadow bed giving dense sculptural volume behind front weaves
+      [[-0.14, cy - 0.09, 0.84], [-0.28, cy - 0.18, 0.80], [-0.14, cy - 0.34, 0.76], [-0.27, cy - 0.40, 0.74], 0.028, 0.004, 26, 0.0, 0.009],
+      [[-0.06, cy - 0.10, 0.86], [-0.18, cy - 0.22, 0.82], [0.02, cy - 0.36, 0.78], [-0.12, cy - 0.44, 0.76], 0.027, 0.004, 26, 0.0, 0.008],
+      [[0.04, cy - 0.10, 0.86], [0.16, cy - 0.22, 0.82], [-0.02, cy - 0.36, 0.78], [0.11, cy - 0.44, 0.76], 0.027, 0.004, 26, 0.0, 0.008],
+      [[0.14, cy - 0.09, 0.84], [0.28, cy - 0.18, 0.80], [0.14, cy - 0.34, 0.76], [0.27, cy - 0.40, 0.74], 0.028, 0.004, 26, 0.0, 0.009],
+      // Upper-side curling tendril hooks breaking the top-left & top-right ring edges
+      [[-0.20, cy + 0.11, 0.76], [-0.39, cy + 0.22, 0.72], [-0.46, cy + 0.09, 0.68], [-0.38, cy + 0.02, 0.66], 0.017, 0.0025, 24, 0.0, 0.007],
+      [[0.20, cy + 0.11, 0.76], [0.39, cy + 0.21, 0.72], [0.46, cy + 0.08, 0.68], [0.38, cy + 0.01, 0.66], 0.017, 0.0025, 24, 0.0, 0.007],
+      // Small inner curved crown tendrils framing brow shoulders
+      [[-0.17, cy + 0.14, 0.82], [-0.26, cy + 0.26, 0.80], [-0.23, cy + 0.36, 0.78], [-0.15, cy + 0.34, 0.76], 0.013, 0.002, 18, 0.0, 0.004],
+      [[0.17, cy + 0.14, 0.82], [0.26, cy + 0.26, 0.80], [0.23, cy + 0.36, 0.78], [0.15, cy + 0.34, 0.76], 0.013, 0.002, 18, 0.0, 0.004],
+    ];
+    for (const [p0, p1, p2, p3, r0, r1, segs, k, w] of backCoils) {
+      addCurve(backTubes, p0, p1, p2, p3, r0, r1, segs, k, rnd(), w);
+    }
+
+    // FRONT SINUOUS INTERWOVEN COILS (dramatic S-curves & curling spirals crossing over the gold bezel!)
+    const frontCoils = [
+      // Left sweeping S-coil cradling the cheek and hooking inward under the seal
+      [[-0.18, cy - 0.07, 0.36], [-0.34, cy - 0.14, 0.28], [-0.36, cy - 0.32, 0.22], [-0.20, cy - 0.38, 0.24], 0.024, 0.0035, 30, 0.0, 0.010],
+      // Left inner twisted braid weaving right under center-left eye
+      [[-0.10, cy - 0.09, 0.28], [-0.23, cy - 0.22, 0.18], [-0.08, cy - 0.34, 0.16], [-0.17, cy - 0.43, 0.22], 0.026, 0.0035, 30, 0.0, 0.009],
+      // Central knotted serpent tail diving smoothly through the lower sigil arc
+      [[-0.02, cy - 0.10, 0.24], [-0.09, cy - 0.23, 0.14], [0.06, cy - 0.36, 0.12], [-0.03, cy - 0.46, 0.20], 0.026, 0.003, 32, 0.0, 0.008],
+      // Right inner twisted braid crossing opposite the center coil
+      [[0.07, cy - 0.10, 0.26], [0.21, cy - 0.20, 0.16], [0.06, cy - 0.35, 0.18], [0.16, cy - 0.44, 0.22], 0.026, 0.0035, 30, 0.0, 0.009],
+      // Right sweeping S-coil hooking back toward lower center
+      [[0.17, cy - 0.08, 0.34], [0.33, cy - 0.15, 0.26], [0.35, cy - 0.31, 0.22], [0.20, cy - 0.38, 0.24], 0.024, 0.0035, 30, 0.0, 0.010],
+      // Delicate lateral side whips hooking sharply OVER the left & right ring edges
+      [[-0.21, cy - 0.01, 0.38], [-0.38, cy - 0.06, 0.22], [-0.43, cy - 0.19, 0.20], [-0.32, cy - 0.24, 0.26], 0.015, 0.002, 24, 0.0, 0.006],
+      [[0.21, cy - 0.01, 0.38], [0.38, cy - 0.05, 0.22], [0.43, cy - 0.18, 0.20], [0.32, cy - 0.23, 0.26], 0.015, 0.002, 24, 0.0, 0.006],
+      // Secondary tight curly tendrils tucked beneath the lower cheek folds
+      [[-0.14, cy - 0.11, 0.32], [-0.26, cy - 0.25, 0.24], [-0.22, cy - 0.36, 0.28], [-0.14, cy - 0.32, 0.30], 0.014, 0.002, 22, 0.0, 0.005],
+      [[0.14, cy - 0.11, 0.32], [0.26, cy - 0.25, 0.24], [0.22, cy - 0.36, 0.28], [0.14, cy - 0.32, 0.30], 0.014, 0.002, 22, 0.0, 0.005],
+      // Fine delicate foreground brow thorns overlapping the inner upper seal rim
+      [[-0.11, cy + 0.21, 0.42], [-0.20, cy + 0.31, 0.30], [-0.20, cy + 0.40, 0.26], [-0.14, cy + 0.43, 0.30], 0.013, 0.002, 20, 1.0, 0.004],
+      [[0.11, cy + 0.21, 0.42], [0.20, cy + 0.31, 0.30], [0.20, cy + 0.40, 0.26], [0.14, cy + 0.43, 0.30], 0.013, 0.002, 20, 1.0, 0.004],
+    ];
+    for (const [p0, p1, p2, p3, r0, r1, segs, k, w] of frontCoils) {
+      addCurve(frontTubes, p0, p1, p2, p3, r0, r1, segs, k, rnd(), w);
+    }
+
+    const backCount = backTubes.length / 12;
+    const frontCount = frontTubes.length / 12;
+    const backBuf = stage.createStorageBuffer(backTubes.length * 4, new Float32Array(backTubes));
+    const frontBuf = stage.createStorageBuffer(frontTubes.length * 4, new Float32Array(frontTubes));
+
+    let backTex = null, backView = null;
+    let backMsaaTex = null, backMsaaView = null;
+    let backDepthTex = null, backDepthView = null;
+    let bw = 0, bh = 0;
+    let cached = null;
+    let bgBG = null, backTubeBG = null, midBG = null, frontTubeBG = null, shadowBG = null, sporeBG = null;
+
+    registry.set(20, {
+      gpu: [512, 768],
+      gpuHi: [768, 1152],
+      evalSize: [384, 576],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0032,
+        selectiveBloom: true,
+        bloomThreshold: 0.88,
+        bloomStrength: 0.28,
+        caStrength: 0.00034,
+        exposure: 1.02,
+        agxLook: 1,
+      },
+      record(enc, _sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        if (!backTex || bw !== rw || bh !== rh) {
+          backTex?.destroy();
+          backMsaaTex?.destroy();
+          backDepthTex?.destroy();
+          bw = rw;
+          bh = rh;
+          backTex = dev.createTexture({
+            size: [bw, bh],
+            format: stage.sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            label: "s21-back-hdr",
+          });
+          backView = backTex.createView();
+          backMsaaTex = dev.createTexture({
+            size: [bw, bh],
+            sampleCount: 4,
+            format: stage.sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            label: "s21-back-msaa",
+          });
+          backMsaaView = backMsaaTex.createView();
+          backDepthTex = dev.createTexture({
+            size: [bw, bh],
+            sampleCount: 4,
+            format: "depth24plus",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            label: "s21-back-depth",
+          });
+          backDepthView = backDepthTex.createView();
+          midBG = null;
+        }
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          backTubeBG = dev.createBindGroup({ layout: tubePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: backBuf } }] });
+          shadowBG = dev.createBindGroup({ layout: shadowPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: frontBuf } }] });
+          frontTubeBG = dev.createBindGroup({ layout: tubePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: frontBuf } }] });
+          sporeBG = dev.createBindGroup({ layout: sporePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          midBG = null;
+        }
+        if (!midBG) {
+          midBG = dev.createBindGroup({
+            layout: midPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: backView },
+            ],
+          });
+        }
+
+        // Pass 1: Obsidian void + vertical occult streaks + back depth-sorted horns & tentacles (4x MSAA).
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [{
+            view: backMsaaView,
+            resolveTarget: backView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0002, g: 0.0003, b: 0.0002, a: 0.0 },
+          }],
+          depthStencilAttachment: {
+            view: backDepthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p1.setPipeline(bgPipe); p1.setBindGroup(0, bgBG); p1.draw(3);
+        p1.setPipeline(tubePipe); p1.setBindGroup(0, backTubeBG); p1.draw(6, backCount);
+        p1.end();
+
+        // Pass 2: Composite astrolabe seal + armored brow + optical eye, soft contact shadows, front overlapping tentacles & dust spores.
+        const ma = stage.getMsaaAttachments();
+        const p2 = enc.beginRenderPass({
+          colorAttachments: [{
+            view: ma.colorView,
+            resolveTarget: ma.resolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0002, g: 0.0003, b: 0.0002, a: 0.0 },
+          }],
+          depthStencilAttachment: {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p2.setPipeline(midPipe); p2.setBindGroup(0, midBG); p2.draw(3);
+        p2.setPipeline(shadowPipe); p2.setBindGroup(0, shadowBG); p2.draw(6, frontCount);
+        p2.setPipeline(tubePipe); p2.setBindGroup(0, frontTubeBG); p2.draw(6, frontCount);
+        p2.setPipeline(sporePipe); p2.setBindGroup(0, sporeBG); p2.draw(6, 220);
+        p2.end();
+      },
+    });
+  } catch (e) { console.warn("Study 21 GPU load failed:", e); }
 
   return registry;
 }
