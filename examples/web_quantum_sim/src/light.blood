@@ -1,0 +1,451 @@
+namespace web_quantum_sim
+
+// Additive light in linear colour. Fine strands go into a full-size buffer. A
+// quarter-size copy is blurred for bloom, joined by the backdrop, and enlarged
+// again while the frame is tone mapped. Planar f32 keeps every pass four wide.
+
+const PAD: u64 = 8u64
+const TILE: u64 = 64u64
+
+struct Planes { r: Vec<f32>, g: Vec<f32>, b: Vec<f32> }
+
+fn Planes.new(n: u64) -> Planes {
+    Planes { r: Vec.filled(n, 0.0f32), g: Vec.filled(n, 0.0f32), b: Vec.filled(n, 0.0f32) }
+}
+
+@derive(Copy)
+struct Ink { r: f32, g: f32, b: f32 }
+
+fn Ink.times(a: Ink, k: f64) -> Ink {
+    let f = k.to_f32()
+    Ink { r: a.r * f, g: a.g * f, b: a.b * f }
+}
+
+/// Buffer sizes. `q` is output pixels per light pixel, 1 or 2.
+@derive(Copy)
+struct Dims { q: u64, out_w: u64, out_h: u64, w: u64, h: u64, sw: u64, sh: u64, ww: u64, wh: u64 }
+
+fn Dims.stride(d: Dims) -> u64 { d.sw + 2u64 * PAD + 4u64 }
+fn Dims.wide_stride(d: Dims) -> u64 { d.ww + 2u64 * PAD + 4u64 }
+
+struct Light {
+    d: Dims
+    w: u64
+    h: u64
+    hdr: Planes
+    small: Planes
+    wide: Planes
+    back: Planes
+    tmp: Vec<f32>
+    noise: Vec<f32>
+    even: Planes
+    odd: Planes
+    blend: Planes
+    line: Vec<u8>
+}
+
+fn Light.new(out_w: u64, out_h: u64, q: u64) -> Light {
+    let w = ((out_w + q - 1u64) / q + 7u64) / 4u64 * 4u64
+    let h = (out_h + q - 1u64) / q + 1u64
+    let sw = w / 4u64 + 2u64
+    let sh = h / 4u64 + 2u64
+    let d = Dims { q, out_w, out_h, w, h, sw, sh, ww: sw / 4u64 + 2u64, wh: sh / 4u64 + 2u64 }
+    let small = d.stride() * sh
+    let noise: Vec<f32> = Vec.with_capacity(TILE * TILE)
+    for y in 0u64..TILE {
+        for x in 0u64..TILE {
+            let v = std.f64.fract(0.06711056 * x.to_f64() + 0.00583715 * y.to_f64())
+            noise.push((std.f64.fract(52.9829189 * v) * 0.98 - 0.49).to_f32())
+        }
+    }
+    Light {
+        d, w, h, hdr: Planes.new(w * h), small: Planes.new(small), wide: Planes.new(d.wide_stride() * d.wh),
+        back: Planes.new(small), tmp: Vec.filled(small, 0.0f32), noise: move noise,
+        even: Planes.new(w + 8u64), odd: Planes.new(w + 8u64), blend: Planes.new(w + 8u64), line: Vec.filled((w * q + 16u64) * 4u64, 255u8),
+    }
+}
+
+@overflow(wrap)
+fn wipe(mut p: [f32]) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let i = 0u64
+    while i + 4u64 <= p.len { std.simd.f32x4.store_slice(zero, mut p, i); i += 4u64 }
+}
+
+fn Light.begin(mut l: Light) {
+    wipe(mut l.hdr.r)
+    wipe(mut l.hdr.g)
+    wipe(mut l.hdr.b)
+}
+
+/// One continuous strand sampled every `step` columns. The tent profile is
+/// measured across the strand, so steep parts keep the same width and light.
+@overflow(wrap)
+@inline(never)
+fn Light.strand(mut l: Light, ys: [f32], gain: [f32], step: u64, half: f32, ink: Ink) {
+    let w = l.w
+    let bottom = l.h.to_i64() - 1
+    let inv = 1.0f32 / step.to_f32()
+    for s in 0u64..ys.len - 1u64 {
+        let y0 = ys[s]
+        let y1 = ys[s + 1u64]
+        let g0 = gain[s]
+        let g1 = gain[s + 1u64]
+        if g0 + g1 < 0.004f32 { continue }
+        let k = (y1 - y0) * inv
+        let reach = half * std.f32.sqrt(1.0f32 + k * k)
+        let fall = 1.0f32 / reach
+        let gk = (g1 - g0) * inv
+        let x = s * step
+        for i in 0u64..step {
+            if x + i >= w { return }
+            let t = i.to_f32() + 0.5f32
+            let y = y0 + k * t - 0.5f32
+            let g = g0 + gk * t
+            let lo = std.num.max((y - reach + 1.0f32).to_i64(), 0)
+            let hi = std.num.min((y + reach).to_i64(), bottom)
+            let j = lo
+            while j <= hi {
+                let d = std.f32.abs(j.to_f32() - y) * fall
+                if d < 1.0f32 {
+                    let v = (1.0f32 - d) * g
+                    let at = j.to_u64() * w + x + i
+                    l.hdr.r[at] += v * ink.r
+                    l.hdr.g[at] += v * ink.g
+                    l.hdr.b[at] += v * ink.b
+                }
+                j += 1
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn Light.add(mut l: Light, x: u64, y: u64, v: f32, ink: Ink) {
+    let at = y * l.w + x
+    l.hdr.r[at] += v * ink.r
+    l.hdr.g[at] += v * ink.g
+    l.hdr.b[at] += v * ink.b
+}
+
+/// Ellipse outline. `half` is the half width of the line in light pixels.
+@overflow(wrap)
+fn Light.ring(mut l: Light, cx: f64, cy: f64, rx: f64, ry: f64, half: f64, ink: Ink) {
+    let x0 = bm_folio.clamp(cx - rx - half - 1.0, 0.0, l.w.to_f64()).to_u64()
+    let x1 = bm_folio.clamp(cx + rx + half + 2.0, 0.0, l.w.to_f64()).to_u64()
+    let y0 = bm_folio.clamp(cy - ry - half - 1.0, 0.0, l.h.to_f64()).to_u64()
+    let y1 = bm_folio.clamp(cy + ry + half + 2.0, 0.0, l.h.to_f64()).to_u64()
+    for y in y0..y1 {
+        let v = (y.to_f64() + 0.5 - cy) / ry
+        for x in x0..x1 {
+            let u = (x.to_f64() + 0.5 - cx) / rx
+            let r = std.f64.sqrt(u * u + v * v)
+            if r < 0.02 { continue }
+            // Distance over the gradient of the implicit ellipse.
+            let gx = u / (rx * r)
+            let gy = v / (ry * r)
+            let d = std.f64.abs(r - 1.0) / std.f64.sqrt(gx * gx + gy * gy)
+            if d < half { l.add(x, y, (1.0 - d / half).to_f32(), ink) }
+        }
+    }
+}
+
+@overflow(wrap)
+fn Light.segment(mut l: Light, ax: f64, ay: f64, bx: f64, by: f64, half: f64, ink: Ink) {
+    let x0 = bm_folio.clamp(std.f64.min(ax, bx) - half - 1.0, 0.0, l.w.to_f64()).to_u64()
+    let x1 = bm_folio.clamp(std.f64.max(ax, bx) + half + 2.0, 0.0, l.w.to_f64()).to_u64()
+    let y0 = bm_folio.clamp(std.f64.min(ay, by) - half - 1.0, 0.0, l.h.to_f64()).to_u64()
+    let y1 = bm_folio.clamp(std.f64.max(ay, by) + half + 2.0, 0.0, l.h.to_f64()).to_u64()
+    let dx = bx - ax
+    let dy = by - ay
+    let inv = 1.0 / std.f64.max(dx * dx + dy * dy, 0.000001)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = x.to_f64() + 0.5 - ax
+            let py = y.to_f64() + 0.5 - ay
+            let t = bm_folio.clamp((px * dx + py * dy) * inv)
+            let ex = px - t * dx
+            let ey = py - t * dy
+            let d = std.f64.sqrt(ex * ex + ey * ey)
+            if d < half { l.add(x, y, (1.0 - d / half).to_f32(), ink) }
+        }
+    }
+}
+
+@overflow(wrap)
+fn Light.glow(mut l: Light, cx: f64, cy: f64, r: f64, ink: Ink) {
+    let x0 = bm_folio.clamp(cx - r, 0.0, l.w.to_f64()).to_u64()
+    let x1 = bm_folio.clamp(cx + r + 1.0, 0.0, l.w.to_f64()).to_u64()
+    let y0 = bm_folio.clamp(cy - r, 0.0, l.h.to_f64()).to_u64()
+    let y1 = bm_folio.clamp(cy + r + 1.0, 0.0, l.h.to_f64()).to_u64()
+    for y in y0..y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        for x in x0..x1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d = 1.0 - (dx * dx + dy * dy) / (r * r)
+            if d > 0.0 { l.add(x, y, (d * d * d).to_f32(), ink) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn shrink(src: [f32], w: u64, h: u64, mut dst: [f32], stride: u64, sw: u64, sh: u64, scale: f32, off: u64) {
+    let k = std.simd.f32x4.splat(scale / 16.0f32)
+    for j in 0u64..sh {
+        let row = j * stride + PAD
+        let base = j * 4u64
+        for i in 0u64..sw {
+            // Samples sit on cell corners, so enlarging needs no half-cell shift.
+            let x = std.num.min(if i == 0u64 { 0u64 } else { i * 4u64 - 2u64 }, w - 4u64) + off
+            let sum = std.simd.f32x4.splat(0.0f32)
+            for t in 0u64..4u64 {
+                let y = if base + t < 2u64 { 0u64 } else { std.num.min(base + t - 2u64, h - 1u64) }
+                sum = sum + std.simd.f32x4.load_slice(src, y * (w + 2u64 * off + if off > 0u64 { 4u64 } else { 0u64 }) + x)
+            }
+            dst[row + i] = std.simd.f32x4.reduce_add(sum * k)
+        }
+    }
+}
+
+priv const K0: f32 = 0.2042f32
+priv const K1: f32 = 0.1802f32
+priv const K2: f32 = 0.1238f32
+priv const K3: f32 = 0.0663f32
+priv const K4: f32 = 0.0276f32
+
+@overflow(wrap)
+priv fn blur(mut p: [f32], mut tmp: [f32], stride: u64, w: u64, h: u64) {
+    let k0 = std.simd.f32x4.splat(K0)
+    let k1 = std.simd.f32x4.splat(K1)
+    let k2 = std.simd.f32x4.splat(K2)
+    let k3 = std.simd.f32x4.splat(K3)
+    let k4 = std.simd.f32x4.splat(K4)
+    for y in 0u64..h {
+        let at = y * stride + PAD
+        for i in 0u64..PAD {
+            p[at - 1u64 - i] = p[at]
+            p[at + w + i] = p[at + w - 1u64]
+        }
+        let x = 0u64
+        while x < w {
+            let c = at + x
+            let v = std.simd.f32x4.load_slice(p, c) * k0
+                + (std.simd.f32x4.load_slice(p, c - 1u64) + std.simd.f32x4.load_slice(p, c + 1u64)) * k1
+                + (std.simd.f32x4.load_slice(p, c - 2u64) + std.simd.f32x4.load_slice(p, c + 2u64)) * k2
+                + (std.simd.f32x4.load_slice(p, c - 3u64) + std.simd.f32x4.load_slice(p, c + 3u64)) * k3
+                + (std.simd.f32x4.load_slice(p, c - 4u64) + std.simd.f32x4.load_slice(p, c + 4u64)) * k4
+            std.simd.f32x4.store_slice(v, mut tmp, c)
+            x += 4u64
+        }
+    }
+    let last = h - 1u64
+    for y in 0u64..h {
+        let c = y * stride + PAD
+        let u1 = std.num.min(y, 1u64) * stride
+        let u2 = std.num.min(y, 2u64) * stride
+        let u3 = std.num.min(y, 3u64) * stride
+        let u4 = std.num.min(y, 4u64) * stride
+        let left = last - y
+        let d1 = std.num.min(left, 1u64) * stride
+        let d2 = std.num.min(left, 2u64) * stride
+        let d3 = std.num.min(left, 3u64) * stride
+        let d4 = std.num.min(left, 4u64) * stride
+        let x = 0u64
+        while x < w {
+            let a = c + x
+            let v = std.simd.f32x4.load_slice(tmp, a) * k0
+                + (std.simd.f32x4.load_slice(tmp, a - u1) + std.simd.f32x4.load_slice(tmp, a + d1)) * k1
+                + (std.simd.f32x4.load_slice(tmp, a - u2) + std.simd.f32x4.load_slice(tmp, a + d2)) * k2
+                + (std.simd.f32x4.load_slice(tmp, a - u3) + std.simd.f32x4.load_slice(tmp, a + d3)) * k3
+                + (std.simd.f32x4.load_slice(tmp, a - u4) + std.simd.f32x4.load_slice(tmp, a + d4)) * k4
+            std.simd.f32x4.store_slice(v, mut p, a)
+            x += 4u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn join(mut small: [f32], stride: u64, sw: u64, sh: u64, wide: [f32], ws: u64, back: [f32], near: f32, far: f32) {
+    for y in 0u64..sh {
+        let j = y / 4u64
+        let fy = ((y % 4u64).to_f32() + 0.5f32) * 0.25f32
+        for x in 0u64..sw {
+            let i = x / 4u64
+            let fx = ((x % 4u64).to_f32() + 0.5f32) * 0.25f32
+            let k = j * ws + PAD + i
+            let a = wide[k] + (wide[k + 1u64] - wide[k]) * fx
+            let b = wide[k + ws] + (wide[k + ws + 1u64] - wide[k + ws]) * fx
+            let at = y * stride + PAD + x
+            small[at] = small[at] * near + (a + (b - a) * fy) * far + back[at]
+        }
+    }
+}
+
+priv fn spread(d: Dims, src: [f32], mut small: [f32], mut wide: [f32], mut tmp: [f32], back: [f32]) {
+    let st = d.stride()
+    let ws = d.wide_stride()
+    shrink(src, d.w, d.h, mut small, st, d.sw, d.sh, 1.0f32, 0u64)
+    blur(mut small, mut tmp, st, d.sw, d.sh)
+    shrink(small, d.sw, d.sh, mut wide, ws, d.ww, d.wh, 1.0f32, PAD)
+    blur(mut wide, mut tmp, ws, d.ww, d.wh)
+    blur(mut wide, mut tmp, ws, d.ww, d.wh)
+    join(mut small, st, d.sw, d.sh, wide, ws, back, 0.30f32, 0.62f32)
+}
+
+/// Tone map one light row into display values from 0 to 255. The filmic curve
+/// `x(6.2x+0.5) / (x(6.2x+1.7)+0.06)` already includes the display gamma.
+@overflow(wrap)
+@inline(always)
+priv fn tone(hdr: [f32], above: [f32], below: [f32], f: f32, mut out: [f32]) {
+    let k62 = std.simd.f32x4.splat(6.2f32)
+    let k05 = std.simd.f32x4.splat(0.5f32)
+    let k12 = std.simd.f32x4.splat(1.2f32)
+    let k006 = std.simd.f32x4.splat(0.06f32)
+    let full = std.simd.f32x4.splat(255.0f32)
+    let ramp = std.simd.f32x4.from_array([0.125f32, 0.375f32, 0.625f32, 0.875f32])
+    let n = std.num.min(std.num.min(above.len, below.len) - 1u64, std.num.min(hdr.len, out.len) / 4u64)
+    let left = above[0] + (below[0] - above[0]) * f
+    for i in 0u64..n {
+        let right = above[i + 1u64] + (below[i + 1u64] - above[i + 1u64]) * f
+        let x = std.simd.f32x4.load_slice(hdr, i * 4u64)
+            + std.simd.f32x4.splat(left) + std.simd.f32x4.splat(right - left) * ramp
+        let y = x * (x * k62 + k05)
+        let v = y / (y + x * k12 + k006) * full
+        std.simd.f32x4.store_slice(v, mut out, i * 4u64)
+        left = right
+    }
+}
+
+@overflow(wrap)
+priv fn tone_row(d: Dims, hdr: Planes, small: Planes, y: u64, mut out: Planes) {
+    let f = ((y % 4u64).to_f32() + 0.5f32) * 0.25f32
+    let sa = y / 4u64 * d.stride() + PAD
+    let sb = sa + d.stride()
+    let n = d.w / 4u64 + 1u64
+    let at = y * d.w
+    let end = at + d.w
+    tone(hdr.r[at..end], small.r[sa..sa + n], small.r[sb..sb + n], f, mut out.r[0u64..d.w])
+    tone(hdr.g[at..end], small.g[sa..sa + n], small.g[sb..sb + n], f, mut out.g[0u64..d.w])
+    tone(hdr.b[at..end], small.b[sa..sa + n], small.b[sb..sb + n], f, mut out.b[0u64..d.w])
+}
+
+/// Round values from 0 to 65535 to integers. Adding 2^23 leaves the integer in the
+/// low bits of the float, which is much cheaper than a saturating cast per lane.
+@inline(always)
+priv fn whole(v: simd<f32, 4>) -> simd<i32, 4> {
+    let bits = [0u8; 16]
+    std.simd.f32x4.store(v + std.simd.f32x4.splat(8388608.0f32), mut bits, 0u64)
+    std.simd.i32x4.load(bits, 0u64) - std.simd.i32x4.splat(1258291200)
+}
+
+@inline(always)
+priv fn pack(r: simd<f32, 4>, g: simd<f32, 4>, b: simd<f32, 4>) -> simd<i32, 4> {
+    whole(r) + whole(g) * std.simd.i32x4.splat(256) + whole(b) * std.simd.i32x4.splat(65536) + std.simd.i32x4.splat(-16777216)
+}
+
+@overflow(wrap)
+priv fn pack_row(p: Planes, noise: [f32], y: u64, w: u64, mut line: [u8]) {
+    let n = y % TILE * TILE
+    let x = 0u64
+    while x < w {
+        let e = std.simd.f32x4.load_slice(noise, n + x % TILE)
+        let v = pack(std.simd.f32x4.load_slice(p.r, x) + e, std.simd.f32x4.load_slice(p.g, x) + e,
+                     std.simd.f32x4.load_slice(p.b, x) + e)
+        std.simd.i32x4.store(v, mut line, x * 4u64)
+        x += 4u64
+    }
+}
+
+@overflow(wrap)
+priv fn blend_rows(a: [f32], b: [f32], f: f32, mut out: [f32]) {
+    let k = std.simd.f32x4.splat(f)
+    let n = std.num.min(std.num.min(a.len, b.len), out.len) / 4u64
+    for i in 0u64..n {
+        let v = std.simd.f32x4.load_slice(a, i * 4u64)
+        std.simd.f32x4.store_slice(v + (std.simd.f32x4.load_slice(b, i * 4u64) - v) * k, mut out, i * 4u64)
+    }
+}
+
+/// Write one light row twice as wide. Each light pixel becomes two output pixels.
+@overflow(wrap)
+priv fn grow_row(p: Planes, noise: [f32], y: u64, w: u64, mut line: [u8]) {
+    let n = y % TILE * TILE
+    let near = std.simd.f32x4.splat(0.75f32)
+    let far = std.simd.f32x4.splat(0.25f32)
+    let x = 0u64
+    while x + 4u64 < w {
+        let r0 = std.simd.f32x4.load_slice(p.r, x)
+        let g0 = std.simd.f32x4.load_slice(p.g, x)
+        let b0 = std.simd.f32x4.load_slice(p.b, x)
+        let r1 = std.simd.f32x4.load_slice(p.r, x + 1u64)
+        let g1 = std.simd.f32x4.load_slice(p.g, x + 1u64)
+        let b1 = std.simd.f32x4.load_slice(p.b, x + 1u64)
+        let e = std.simd.f32x4.load_slice(noise, n + x % TILE)
+        // The dither range is symmetric, so its negative serves the second pixel.
+        let u = std.simd.i32x4.to_array(pack(r0 * near + r1 * far + e, g0 * near + g1 * far + e, b0 * near + b1 * far + e))
+        let v = std.simd.i32x4.to_array(pack(r0 * far + r1 * near - e, g0 * far + g1 * near - e, b0 * far + b1 * near - e))
+        let at = x * 8u64
+        std.simd.i32x4.store(std.simd.i32x4.from_array([u[0], v[0], u[1], v[1]]), mut line, at)
+        std.simd.i32x4.store(std.simd.i32x4.from_array([u[2], v[2], u[3], v[3]]), mut line, at + 16u64)
+        x += 4u64
+    }
+}
+
+/// Blur, combine and write the finished frame as opaque RGBA8.
+fn Light.finish(mut l: Light, mut pixels: [u8]) {
+    let d = l.d
+    spread(d, l.hdr.r, mut l.small.r, mut l.wide.r, mut l.tmp, l.back.r)
+    spread(d, l.hdr.g, mut l.small.g, mut l.wide.g, mut l.tmp, l.back.g)
+    spread(d, l.hdr.b, mut l.small.b, mut l.wide.b, mut l.tmp, l.back.b)
+    let bytes = d.out_w * 4u64
+    if d.q == 1u64 {
+        for y in 0u64..d.out_h {
+            tone_row(d, l.hdr, l.small, y, mut l.even)
+            pack_row(l.even, l.noise, y, d.w, mut l.line)
+            let _ = std.slice.copy_bytes(mut pixels[y * bytes..(y + 1u64) * bytes], l.line[0u64..bytes])
+        }
+        return
+    }
+    tone_row(d, l.hdr, l.small, 0u64, mut l.even)
+    let ready = 0u64
+    for y in 0u64..d.out_h {
+        // The first half pixel has no row above it and reuses row zero.
+        let j = if y == 0u64 { 0u64 } else { (y - 1u64) / 2u64 }
+        let f = if y == 0u64 { 0.0f32 } else if y % 2u64 == 1u64 { 0.25f32 } else { 0.75f32 }
+        let next = std.num.min(j + 1u64, d.h - 1u64)
+        while ready < next {
+            ready += 1u64
+            if ready % 2u64 == 0u64 { tone_row(d, l.hdr, l.small, ready, mut l.even) }
+            else { tone_row(d, l.hdr, l.small, ready, mut l.odd) }
+        }
+        let g = if j % 2u64 == 0u64 { f } else { 1.0f32 - f }
+        blend_rows(l.even.r, l.odd.r, g, mut l.blend.r)
+        blend_rows(l.even.g, l.odd.g, g, mut l.blend.g)
+        blend_rows(l.even.b, l.odd.b, g, mut l.blend.b)
+        grow_row(l.blend, l.noise, y, d.w, mut l.line)
+        let _ = std.slice.copy_bytes(mut pixels[y * bytes..(y + 1u64) * bytes], l.line[0u64..bytes])
+    }
+}
+
+priv fn mix(p: f32, m: f32, q: f32, a: f64, b: f64) -> f32 {
+    bm_folio.ramp(bm_folio.ramp(p.to_f64(), m.to_f64(), a), q.to_f64(), b).to_f32()
+}
+
+/// Fill the quarter-size backdrop: a vertical blend with one soft pool of light.
+fn Light.backdrop(mut l: Light, top: Ink, middle: Ink, bottom: Ink, centre: (f64, f64), pool: Ink) {
+    let st = l.d.stride()
+    for y in 0u64..l.d.sh {
+        let v = bm_folio.clamp(y.to_f64() * 4.0 / l.h.to_f64())
+        let a = std.f64.smoothstep(0.0, 0.55, v)
+        let b = std.f64.smoothstep(0.55, 1.0, v)
+        for x in 0u64..l.d.sw {
+            let dx = (x.to_f64() * 4.0 / l.w.to_f64() - centre.0) * 1.5
+            let dy = (v - centre.1) * 1.9
+            let g = std.f64.exp(-2.2 * (dx * dx + dy * dy)).to_f32()
+            let i = y * st + PAD + x
+            l.back.r[i] = mix(top.r, middle.r, bottom.r, a, b) + g * pool.r
+            l.back.g[i] = mix(top.g, middle.g, bottom.g, a, b) + g * pool.g
+            l.back.b[i] = mix(top.b, middle.b, bottom.b, a, b) + g * pool.b
+        }
+    }
+}

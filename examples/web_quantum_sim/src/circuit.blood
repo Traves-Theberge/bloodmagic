@@ -1,0 +1,154 @@
+namespace web_quantum_sim
+
+const QUBITS: u64 = 3u64
+const COLS: u64 = 7u64
+
+/// What sits on one wire in one column. A link is a controlled-NOT and always
+/// has one control and one target in the same column.
+@derive(Copy, Eq, Show)
+enum Gate { None, H, X, Z, S, T, Control, Target }
+
+const TRAY: [Gate; 6] = [.H, .X, .Z, .S, .T, .Control]
+
+fn Gate.letter(g: Gate) -> str {
+    match g { .H => "H", .X => "X", .Z => "Z", .S => "S", .T => "T", _ => "" }
+}
+
+fn Gate.nick(g: Gate) -> str {
+    match g { .H => "split", .X => "flip", .Z => "half", .S => "quarter", .T => "eighth", .Control => "link", _ => "" }
+}
+
+fn Gate.meaning(g: Gate) -> str {
+    match g {
+        .H => "H splits a thread in two, or brings two back together."
+        .X => "X swaps 0 and 1."
+        .Z => "Z turns the colour of 1 by half a circle."
+        .S => "S turns the colour of 1 by a quarter circle."
+        .T => "T turns the colour of 1 by an eighth of a circle."
+        .Control | .Target => "Link flips the second qubit when the first is 1."
+        .None => ""
+    }
+}
+
+@derive(Copy, Eq)
+struct Cell { wire: u64, col: u64 }
+
+/// Three wires, seven columns. `Copy` keeps undo and drag previews cheap.
+@derive(Copy)
+struct Circuit { cells: [[Gate; 7]; 3] }
+
+fn Circuit.empty() -> Circuit { Circuit { cells: [[Gate.None; 7]; 3] } }
+
+/// A Bell pair on A and B, with C split on its own beside it.
+fn Circuit.opening() -> Circuit {
+    let c = Circuit.empty()
+    c.cells[0][0] = .H
+    c.cells[0][1] = .Control
+    c.cells[1][1] = .Target
+    c.cells[2][2] = .H
+    c.cells[2][3] = .S
+    c
+}
+
+fn Circuit.bell() -> Circuit {
+    let c = Circuit.empty()
+    c.cells[0][0] = .H
+    c.cells[0][1] = .Control
+    c.cells[1][1] = .Target
+    c
+}
+
+fn Circuit.at(c: Circuit, p: Cell) -> Gate { c.cells[p.wire][p.col] }
+
+fn Circuit.partner(c: Circuit, p: Cell) -> Option<u64> {
+    let want: Gate = match c.at(p) { .Control => .Target, .Target => .Control, _ => return .None }
+    for w in 0u64..QUBITS { if c.cells[w][p.col] == want { return .Some(w) } }
+    .None
+}
+
+/// Remove a gate. A link leaves with both of its ends.
+fn Circuit.clear(mut c: Circuit, p: Cell) {
+    if c.partner(p) is .Some(w) { c.cells[w][p.col] = .None }
+    c.cells[p.wire][p.col] = .None
+}
+
+/// Put a gate down, replacing what was there. A new link reaches to the next
+/// wire, or back from the last one.
+fn Circuit.place(mut c: Circuit, p: Cell, g: Gate) {
+    c.clear(p)
+    if g == .Control || g == .Target {
+        let other = if p.wire + 1u64 < QUBITS { p.wire + 1u64 } else { p.wire - 1u64 }
+        c.join(p, g, other)
+    } else { c.cells[p.wire][p.col] = g }
+}
+
+priv fn Circuit.join(mut c: Circuit, p: Cell, g: Gate, other: u64) {
+    // One link per column keeps the drawing readable on three wires.
+    for w in 0u64..QUBITS {
+        let k = c.cells[w][p.col]
+        if k == .Control || k == .Target { c.cells[w][p.col] = .None }
+    }
+    c.cells[p.wire][p.col] = g
+    c.cells[other][p.col] = if (g == .Control) { .Target } else { .Control }
+}
+
+/// Move one gate. Within its column, one end of a link moves alone, and
+/// dropping it on the other end swaps them. Across columns both ends move.
+fn Circuit.shift(mut c: Circuit, from: Cell, to: Cell) {
+    let g = c.at(from)
+    if g == .None || from == to { return }
+    let mate = c.partner(from)
+    c.clear(from)
+    let .Some(w) = mate else {
+        c.clear(to)
+        c.cells[to.wire][to.col] = g
+        return
+    }
+    c.clear(to)
+    c.join(to, g, if w == to.wire { from.wire } else { w })
+}
+
+/// Gates in column order as simulator operations. A column's gates act on
+/// different qubits, so their order inside the column does not matter.
+fn Circuit.column(c: Circuit, col: u64) -> Vec<bm_qubit_sim.GateOp> {
+    let ops: Vec<bm_qubit_sim.GateOp> = Vec.with_capacity(3u64)
+    for q in 0u64..QUBITS {
+        match c.cells[q][col] {
+            .H => ops.push(.H { q }),
+            .X => ops.push(.X { q }),
+            .Z => ops.push(.Z { q }),
+            .S => ops.push(.S { q }),
+            .T => ops.push(.T { q }),
+            .Control => if c.partner(Cell { wire: q, col }) is .Some(t) { ops.push(.Cnot { ctrl: q, tgt: t }) },
+            _ => {}
+        }
+    }
+    move ops
+}
+
+fn Circuit.busy(c: Circuit, col: u64) -> bool {
+    c.cells[0][col] != .None || c.cells[1][col] != .None || c.cells[2][col] != .None
+}
+
+/// One past the last occupied column.
+fn Circuit.end(c: Circuit) -> u64 {
+    let n = COLS
+    while n > 0u64 && !c.busy(n - 1u64) { n -= 1u64 }
+    n
+}
+
+/// State after `head` columns. The fraction runs the current column part way.
+fn Circuit.state(c: Circuit, head: f64) -> bm_qubit_sim.StateVector {
+    let state = match bm_qubit_sim.StateVector.new(QUBITS) {
+        .Ok(s) => s, .Err(_) => bm_qubit_sim.StateVector { n_qubits: 0u64, amps: [] }
+    }
+    for col in 0u64..COLS {
+        let t = bm_folio.clamp(head - col.to_f64())
+        if t <= 0.0 { break }
+        for op in c.column(col) {
+            // Cells only name qubits 0 to 2, so the simulator cannot refuse them.
+            let _ = if t >= 1.0 { state.apply_gate(op) } else { state.apply_partial(op, t) }
+        }
+    }
+    move state
+}
