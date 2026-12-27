@@ -1,0 +1,1640 @@
+// SPDX-License-Identifier: MIT
+namespace bm_code_video
+
+/// Minimum supported video frame width in pixels.
+pub const MIN_WIDTH: u32 = 64u32
+/// Maximum supported video frame width in pixels (4K UHD).
+pub const MAX_WIDTH: u32 = 3840u32
+/// Minimum supported video frame height in pixels.
+pub const MIN_HEIGHT: u32 = 64u32
+/// Maximum supported video frame height in pixels (4K UHD).
+pub const MAX_HEIGHT: u32 = 2160u32
+/// Minimum supported video frame rate in frames per second.
+pub const MIN_FPS: u32 = 1u32
+/// Maximum supported video frame rate in frames per second.
+pub const MAX_FPS: u32 = 120u32
+/// Minimum TV overscan safe-area margin percentage (5% broadcast standard).
+pub const MIN_SAFE_MARGIN_PCT: u32 = 5u32
+/// Maximum TV overscan safe-area margin percentage.
+pub const MAX_SAFE_MARGIN_PCT: u32 = 25u32
+/// Minimum WCAG 2.1 AA contrast ratio for normal broadcast text.
+pub const WCAG_MIN_CONTRAST: f64 = 4.5f64
+/// Maximum number of shots allowed in a single project.
+pub const MAX_SHOTS: u64 = 256u64
+/// Maximum number of audio cues allowed in a single project.
+pub const MAX_AUDIO_CUES: u64 = 512u64
+/// Maximum number of bars allowed in a `BarChartReveal` shot.
+pub const MAX_BARS: u64 = 16u64
+/// Maximum supported project duration in milliseconds (10 minutes).
+pub const MAX_DURATION_MS: u64 = 600_000u64
+/// Minimum audio sample rate in Hz.
+pub const MIN_SAMPLE_RATE_HZ: u32 = 8000u32
+/// Maximum audio sample rate in Hz.
+pub const MAX_SAMPLE_RATE_HZ: u32 = 96000u32
+/// Maximum synthesized mono audio samples per render call.
+pub const MAX_AUDIO_SAMPLES: u64 = 4_800_000u64
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TAU_F64: f64 = 6.28318530717958647692f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+priv const HEX_LOWER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+/// Fail-closed error categories returned by `bm_code_video` operations.
+@derive(Copy, Eq, Show)
+pub enum VideoError {
+    InvalidSpec,
+    EmptyProject,
+    FrameOutOfRange,
+    InvalidSampleRate,
+    InvalidShot,
+    InvalidAudioCue,
+    PreflightFailed,
+    CapacityExceeded,
+    EncodingError,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn VideoError.as_str(err: VideoError) -> str {
+    match err {
+        .InvalidSpec => "invalid_spec",
+        .EmptyProject => "empty_project",
+        .FrameOutOfRange => "frame_out_of_range",
+        .InvalidSampleRate => "invalid_sample_rate",
+        .InvalidShot => "invalid_shot",
+        .InvalidAudioCue => "invalid_audio_cue",
+        .PreflightFailed => "preflight_failed",
+        .CapacityExceeded => "capacity_exceeded",
+        .EncodingError => "encoding_error",
+    }
+}
+
+/// 8-bit sRGB color triplet.
+@derive(Copy, Eq, Show)
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Constructs an `Rgb8` color from channel values.
+pub fn Rgb8.new(r: u8, g: u8, b: u8) -> Rgb8 {
+    Rgb8 { r: r, g: g, b: b }
+}
+
+/// Opaque black `(0, 0, 0)`.
+pub fn Rgb8.black() -> Rgb8 {
+    Rgb8 { r: 0u8, g: 0u8, b: 0u8 }
+}
+
+/// Opaque white `(255, 255, 255)`.
+pub fn Rgb8.white() -> Rgb8 {
+    Rgb8 { r: 255u8, g: 255u8, b: 255u8 }
+}
+
+/// Linearly interpolates between `a` and `b` at factor `t` clamped to `[0, 1]`.
+pub fn Rgb8.lerp(a: Rgb8, b: Rgb8, t: f64) -> Rgb8 {
+    let u = clamp01(t)
+    let inv = 1.0f64 - u
+    Rgb8 {
+        r: clamp_u8_f64(a.r.to_f64() * inv + b.r.to_f64() * u),
+        g: clamp_u8_f64(a.g.to_f64() * inv + b.g.to_f64() * u),
+        b: clamp_u8_f64(a.b.to_f64() * inv + b.b.to_f64() * u),
+    }
+}
+
+/// Computes the WCAG 2.1 relative luminance of `c` in `[0.0, 1.0]`.
+pub fn Rgb8.luminance(c: Rgb8) -> f64 {
+    let r = srgb_channel_to_linear(c.r)
+    let g = srgb_channel_to_linear(c.g)
+    let b = srgb_channel_to_linear(c.b)
+    0.2126f64 * r + 0.7152f64 * g + 0.0722f64 * b
+}
+
+/// Computes the WCAG 2.1 contrast ratio between `a` and `b` in `[1.0, 21.0]`.
+pub fn wcag_contrast_ratio(a: Rgb8, b: Rgb8) -> f64 {
+    let la = Rgb8.luminance(a)
+    let lb = Rgb8.luminance(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la <= lb { la } else { lb }
+    (hi + 0.05f64) / (lo + 0.05f64)
+}
+
+/// Formats `c` as lowercase `#rrggbb`.
+pub fn Rgb8.to_hex(c: Rgb8) -> str {
+    let out = std.bytes.Bytes.new()
+    push_rgb_hex(mut out, c)
+    bytes_to_str_fallback(out, "#000000")
+}
+
+/// Output video canvas dimensions, frame rate, and broadcast safe-area margin.
+@derive(Copy, Eq, Show)
+pub struct VideoSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub safe_margin_pct: u32,
+}
+
+/// Standard 1920x1080 @ 60 fps HD preset with 5% TV safe area.
+pub fn VideoSpec.hd1080p60() -> VideoSpec {
+    VideoSpec { width: 1920u32, height: 1080u32, fps: 60u32, safe_margin_pct: 5u32 }
+}
+
+/// Standard 1280x720 @ 60 fps HD preset with 5% TV safe area.
+pub fn VideoSpec.hd720p60() -> VideoSpec {
+    VideoSpec { width: 1280u32, height: 720u32, fps: 60u32, safe_margin_pct: 5u32 }
+}
+
+/// Fast 320x180 @ 30 fps preview preset with 5% TV safe area.
+pub fn VideoSpec.preview_320x180_30() -> VideoSpec {
+    VideoSpec { width: 320u32, height: 180u32, fps: 30u32, safe_margin_pct: 5u32 }
+}
+
+/// Broadcast 3840x2160 @ 30 fps 4K UHD preset with 5% TV safe area.
+pub fn VideoSpec.tv_4k_30() -> VideoSpec {
+    VideoSpec { width: 3840u32, height: 2160u32, fps: 30u32, safe_margin_pct: 5u32 }
+}
+
+/// Constructs a validated custom `VideoSpec`.
+pub fn VideoSpec.custom(width: u32, height: u32, fps: u32, safe_margin_pct: u32) -> Result<VideoSpec, VideoError> {
+    let spec = VideoSpec {
+        width: width,
+        height: height,
+        fps: fps,
+        safe_margin_pct: safe_margin_pct,
+    }
+    let _ = VideoSpec.validate(spec)?
+    .Ok(spec)
+}
+
+/// Validates dimensions, frame rate, and safe-area margin bounds for `spec`.
+pub fn VideoSpec.validate(spec: VideoSpec) -> Result<bool, VideoError> {
+    if spec.width < MIN_WIDTH || spec.width > MAX_WIDTH {
+        return .Err(.InvalidSpec)
+    }
+    if spec.height < MIN_HEIGHT || spec.height > MAX_HEIGHT {
+        return .Err(.InvalidSpec)
+    }
+    if (spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32 {
+        return .Err(.InvalidSpec)
+    }
+    if spec.fps < MIN_FPS || spec.fps > MAX_FPS {
+        return .Err(.InvalidSpec)
+    }
+    if spec.safe_margin_pct > MAX_SAFE_MARGIN_PCT {
+        return .Err(.InvalidSpec)
+    }
+    .Ok(true)
+}
+
+/// Animation easing curve selector.
+@derive(Copy, Eq, Show)
+pub enum EaseKind {
+    Linear,
+    EaseOutCubic,
+    EaseInOutCubic,
+    SpringOvershoot,
+    Step,
+}
+
+/// Returns a stable lowercase identifier for `kind`.
+pub fn EaseKind.as_str(kind: EaseKind) -> str {
+    match kind {
+        .Linear => "linear",
+        .EaseOutCubic => "ease_out_cubic",
+        .EaseInOutCubic => "ease_in_out_cubic",
+        .SpringOvershoot => "spring_overshoot",
+        .Step => "step",
+    }
+}
+
+/// Evaluates easing curve `kind` for normalized progress `t` clamped to `[0, 1]`.
+pub fn eval_ease(kind: EaseKind, t: f64) -> f64 {
+    let u = clamp01(t)
+    match kind {
+        .Linear => u,
+        .EaseOutCubic => {
+            let inv = 1.0f64 - u
+            1.0f64 - inv * inv * inv
+        },
+        .EaseInOutCubic => {
+            if u < 0.5f64 {
+                4.0f64 * u * u * u
+            } else {
+                let f = -2.0f64 * u + 2.0f64
+                1.0f64 - (f * f * f) * 0.5f64
+            }
+        },
+        .SpringOvershoot => {
+            if u <= 0.0f64 {
+                return 0.0f64
+            }
+            if u >= 1.0f64 {
+                return 1.0f64
+            }
+            let decay = std.f64.exp(-6.0f64 * u)
+            let osc = std.f64.cos(3.0f64 * PI_F64 * u)
+            let raw = 1.0f64 - decay * osc
+            let end_val = 1.0f64 - std.f64.exp(-6.0f64) * std.f64.cos(3.0f64 * PI_F64)
+            raw / end_val
+        },
+        .Step => {
+            if u < 0.5f64 { 0.0f64 } else { 1.0f64 }
+        },
+    }
+}
+
+/// Declarative broadcast shot templates.
+pub enum ShotTemplate {
+    TitleCard { title: str, subtitle: str, accent_rgb: Rgb8, bg_rgb: Rgb8 },
+    LowerThird { headline: str, caption: str, bar_rgb: Rgb8, bg_rgb: Rgb8 },
+    SplitMetric { left_label: str, left_value: str, right_label: str, right_value: str, accent_rgb: Rgb8, bg_rgb: Rgb8 },
+    BarChartReveal { title: str, bars: Vec<f32>, accent_rgb: Rgb8, bg_rgb: Rgb8 },
+    TransitionWipe { from_rgb: Rgb8, to_rgb: Rgb8, accent_rgb: Rgb8 },
+}
+
+/// Returns the canonical template kind name for `tmpl`.
+pub fn ShotTemplate.kind_name(tmpl: ShotTemplate) -> str {
+    match tmpl {
+        .TitleCard { .. } => "title_card",
+        .LowerThird { .. } => "lower_third",
+        .SplitMetric { .. } => "split_metric",
+        .BarChartReveal { .. } => "bar_chart_reveal",
+        .TransitionWipe { .. } => "transition_wipe",
+    }
+}
+
+/// Scheduled shot within a `VideoProject` timeline.
+pub struct Shot {
+    pub id: str,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub ease: EaseKind,
+    pub text_rgb: Rgb8,
+    pub safe_margin_override_pct: Option<u32>,
+    pub template: ShotTemplate,
+}
+
+/// Creates a `Shot` with default high-contrast foreground text (`#f5f7fa`).
+pub fn Shot.new(id: str, duration_ms: u64, ease: EaseKind, move template: ShotTemplate) -> Shot {
+    Shot {
+        id: id.clone(),
+        start_ms: 0u64,
+        duration_ms: duration_ms,
+        ease: ease,
+        text_rgb: Rgb8.new(245u8, 247u8, 250u8),
+        safe_margin_override_pct: .None,
+        template: template,
+    }
+}
+
+/// Returns `shot` with an explicit foreground text color.
+pub fn Shot.with_text_rgb(move shot: Shot, text_rgb: Rgb8) -> Shot {
+    shot.text_rgb = text_rgb
+    shot
+}
+
+/// Returns `shot` with an explicit per-shot safe-area margin percentage override.
+pub fn Shot.with_safe_margin_pct(move shot: Shot, pct: u32) -> Shot {
+    shot.safe_margin_override_pct = .Some(pct)
+    shot
+}
+
+/// Declarative procedural audio cue scheduled on the video millisecond timeline.
+@derive(Copy, Show)
+pub enum AudioCueSpec {
+    Bed { root_hz: f32, gain: f32 },
+    Hit { at_ms: u64, pitch_hz: f32, gain: f32 },
+    Chime { at_ms: u64, pitch_hz: f32, gain: f32 },
+    Riser { hit_ms: u64, lead_ms: u64, gain: f32 },
+}
+
+/// Top-level declarative video project holding canvas spec, shots, and audio cues.
+pub struct VideoProject {
+    pub title: str,
+    pub spec: VideoSpec,
+    pub shots: Vec<Shot>,
+    pub audio_cues: Vec<AudioCueSpec>,
+    pub total_ms: u64,
+}
+
+/// Creates an empty `VideoProject` with `title` and `spec`.
+pub fn VideoProject.new(title: str, spec: VideoSpec) -> VideoProject {
+    VideoProject {
+        title: title.clone(),
+        spec: spec,
+        shots: [],
+        audio_cues: [],
+        total_ms: 0u64,
+    }
+}
+
+/// Appends `shot` sequentially at the current end of `proj` and updates `total_ms`.
+pub fn VideoProject.add_shot(mut proj: VideoProject, move shot: Shot) {
+    shot.start_ms = proj.total_ms
+    let end_ms = shot.start_ms + shot.duration_ms
+    proj.shots.push(move shot)
+    if end_ms > proj.total_ms {
+        proj.total_ms = end_ms
+    }
+}
+
+/// Inserts `shot` at an explicit `start_ms` timestamp (allowing preflight overlap detection).
+pub fn VideoProject.add_shot_at(mut proj: VideoProject, start_ms: u64, move shot: Shot) {
+    shot.start_ms = start_ms
+    let end_ms = start_ms + shot.duration_ms
+    proj.shots.push(move shot)
+    if end_ms > proj.total_ms {
+        proj.total_ms = end_ms
+    }
+}
+
+/// Appends an `AudioCueSpec` to `proj`.
+pub fn VideoProject.add_audio_cue(mut proj: VideoProject, cue: AudioCueSpec) {
+    proj.audio_cues.push(cue)
+}
+
+/// Returns deterministic total duration in milliseconds.
+pub fn VideoProject.total_duration_ms(proj: VideoProject) -> u64 {
+    proj.total_ms
+}
+
+/// Returns deterministic total frame count for `proj` (`ceil(total_ms * fps / 1000)`).
+pub fn VideoProject.total_frames(proj: VideoProject) -> u64 {
+    if proj.total_ms == 0u64 || proj.spec.fps == 0u32 {
+        return 0u64
+    }
+    let num = proj.total_ms * proj.spec.fps.to_u64()
+    (num + 999u64) / 1000u64
+}
+
+/// Categories of deterministic CPU preflight findings.
+@derive(Copy, Eq, Show)
+pub enum FindingKind {
+    InvalidSpec,
+    EmptyProject,
+    ZeroDurationShot,
+    OverlappingShots,
+    LowContrast,
+    UnsafeTitleArea,
+    InvalidBarValue,
+    AudioCueOutOfRange,
+    InvalidAudioParam,
+}
+
+/// Returns a stable snake_case identifier for `kind`.
+pub fn FindingKind.as_str(kind: FindingKind) -> str {
+    match kind {
+        .InvalidSpec => "invalid_spec",
+        .EmptyProject => "empty_project",
+        .ZeroDurationShot => "zero_duration_shot",
+        .OverlappingShots => "overlapping_shots",
+        .LowContrast => "low_contrast",
+        .UnsafeTitleArea => "unsafe_title_area",
+        .InvalidBarValue => "invalid_bar_value",
+        .AudioCueOutOfRange => "audio_cue_out_of_range",
+        .InvalidAudioParam => "invalid_audio_param",
+    }
+}
+
+/// Single deterministic preflight diagnostic finding.
+pub struct PreflightFinding {
+    pub kind: FindingKind,
+    pub shot_index: i64,
+    pub message: str,
+}
+
+/// Complete CPU preflight verification report for a `VideoProject`.
+pub struct PreflightReport {
+    pub ok: bool,
+    pub finding_count: u64,
+    pub findings: Vec<PreflightFinding>,
+}
+
+/// Returns true when `report` contains at least one finding matching `kind`.
+pub fn PreflightReport.has_kind(report: PreflightReport, kind: FindingKind) -> bool {
+    for i in 0u64..report.findings.len() {
+        if report.findings[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Serializes `report` to canonical JSON.
+pub fn PreflightReport.to_json(report: PreflightReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if report.ok { "true" } else { "false" })
+    out.push_str(",\"finding_count\":")
+    out.push_u64(report.finding_count)
+    out.push_str(",\"findings\":[")
+    for i in 0u64..report.findings.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let f = report.findings[i]
+        out.push_str("{\"kind\":\"")
+        out.push_str(FindingKind.as_str(f.kind))
+        out.push_str("\",\"shot_index\":")
+        push_i64_ascii_bytes(mut out, f.shot_index)
+        out.push_str(",\"message\":\"")
+        push_json_escaped(mut out, f.message)
+        out.push_str("\"}")
+    }
+    out.push_str("]}")
+    bytes_to_str_fallback(out, "{}")
+}
+
+/// Runs deterministic CPU preflight checks over `proj` before rendering a single pixel.
+pub fn preflight_project(proj: VideoProject) -> PreflightReport {
+    let findings: Vec<PreflightFinding> = []
+
+    match VideoSpec.validate(proj.spec) {
+        .Ok(_) => {},
+        .Err(_) => {
+            findings.push(PreflightFinding {
+                kind: .InvalidSpec,
+                shot_index: -1i64,
+                message: "video spec dimensions, fps, or safe margin out of bounds",
+            })
+        },
+    }
+
+    if proj.shots.len() == 0u64 {
+        findings.push(PreflightFinding {
+            kind: .EmptyProject,
+            shot_index: -1i64,
+            message: "project must contain at least one shot",
+        })
+    }
+    if proj.shots.len() > MAX_SHOTS || proj.total_ms > MAX_DURATION_MS {
+        findings.push(PreflightFinding {
+            kind: .InvalidSpec,
+            shot_index: -1i64,
+            message: "project exceeds shot count or duration limit",
+        })
+    }
+
+    let base_scale = base_glyph_scale(proj.spec.height)
+
+    for i in 0u64..proj.shots.len() {
+        let shot = proj.shots[i]
+        let idx = i.to_i64()
+        if shot.duration_ms == 0u64 {
+            findings.push(PreflightFinding {
+                kind: .ZeroDurationShot,
+                shot_index: idx,
+                message: "shot duration_ms must be greater than zero",
+            })
+        }
+
+        let margin_pct = match shot.safe_margin_override_pct {
+            .Some(p) => p,
+            .None => proj.spec.safe_margin_pct,
+        }
+        if margin_pct < MIN_SAFE_MARGIN_PCT || margin_pct > MAX_SAFE_MARGIN_PCT {
+            findings.push(PreflightFinding {
+                kind: .UnsafeTitleArea,
+                shot_index: idx,
+                message: "safe margin must be within 5%..25% TV overscan bounds",
+            })
+        }
+
+        let safe_w = safe_area_width(proj.spec.width, margin_pct)
+        match shot.template {
+            .TitleCard { title, subtitle, accent_rgb: _, bg_rgb } => {
+                if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                    findings.push(PreflightFinding {
+                        kind: .LowContrast,
+                        shot_index: idx,
+                        message: "title card text contrast ratio is below WCAG AA 4.5:1",
+                    })
+                }
+                if text_pixel_width(title, base_scale) > safe_w || text_pixel_width(subtitle, base_scale) > safe_w {
+                    findings.push(PreflightFinding {
+                        kind: .UnsafeTitleArea,
+                        shot_index: idx,
+                        message: "title card text overflows 5% TV safe area",
+                    })
+                }
+            },
+            .LowerThird { headline, caption, bar_rgb: _, bg_rgb } => {
+                if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                    findings.push(PreflightFinding {
+                        kind: .LowContrast,
+                        shot_index: idx,
+                        message: "lower third text contrast ratio is below WCAG AA 4.5:1",
+                    })
+                }
+                let inner_w = if safe_w > (base_scale * 12u32) { safe_w - base_scale * 12u32 } else { 0u32 }
+                if text_pixel_width(headline, base_scale) > inner_w || text_pixel_width(caption, base_scale) > inner_w {
+                    findings.push(PreflightFinding {
+                        kind: .UnsafeTitleArea,
+                        shot_index: idx,
+                        message: "lower third text overflows safe area panel",
+                    })
+                }
+            },
+            .SplitMetric { left_label, left_value, right_label, right_value, accent_rgb: _, bg_rgb } => {
+                if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                    findings.push(PreflightFinding {
+                        kind: .LowContrast,
+                        shot_index: idx,
+                        message: "split metric text contrast ratio is below WCAG AA 4.5:1",
+                    })
+                }
+                let col_w = safe_w / 2u32
+                if text_pixel_width(left_label, base_scale) > col_w
+                    || text_pixel_width(left_value, base_scale) > col_w
+                    || text_pixel_width(right_label, base_scale) > col_w
+                    || text_pixel_width(right_value, base_scale) > col_w
+                {
+                    findings.push(PreflightFinding {
+                        kind: .UnsafeTitleArea,
+                        shot_index: idx,
+                        message: "split metric column text overflows 5% safe area",
+                    })
+                }
+            },
+            .BarChartReveal { title, bars, accent_rgb: _, bg_rgb } => {
+                if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                    findings.push(PreflightFinding {
+                        kind: .LowContrast,
+                        shot_index: idx,
+                        message: "bar chart title contrast ratio is below WCAG AA 4.5:1",
+                    })
+                }
+                if text_pixel_width(title, base_scale) > safe_w {
+                    findings.push(PreflightFinding {
+                        kind: .UnsafeTitleArea,
+                        shot_index: idx,
+                        message: "bar chart title overflows 5% TV safe area",
+                    })
+                }
+                if bars.len() == 0u64 || bars.len() > MAX_BARS {
+                    findings.push(PreflightFinding {
+                        kind: .InvalidBarValue,
+                        shot_index: idx,
+                        message: "bar chart must contain between 1 and 16 bars",
+                    })
+                } else {
+                    let bad_bar = false
+                    for bi in 0u64..bars.len() {
+                        let v = bars[bi].to_f64()
+                        if !std.f64.is_finite(v) || v < 0.0f64 {
+                            bad_bar = true
+                        }
+                    }
+                    if bad_bar {
+                        findings.push(PreflightFinding {
+                            kind: .InvalidBarValue,
+                            shot_index: idx,
+                            message: "bar chart contains negative or non-finite value",
+                        })
+                    }
+                }
+            },
+            .TransitionWipe { .. } => {},
+        }
+    }
+
+    // Check pairwise shot interval overlap.
+    let n_shots = proj.shots.len()
+    for i in 0u64..n_shots {
+        let a = proj.shots[i]
+        if a.duration_ms == 0u64 {
+            continue
+        }
+        let a_end = a.start_ms + a.duration_ms
+        for j in (i + 1u64)..n_shots {
+            let b = proj.shots[j]
+            if b.duration_ms == 0u64 {
+                continue
+            }
+            let b_end = b.start_ms + b.duration_ms
+            if a.start_ms < b_end && b.start_ms < a_end {
+                findings.push(PreflightFinding {
+                    kind: .OverlappingShots,
+                    shot_index: j.to_i64(),
+                    message: "shot interval overlaps an earlier shot",
+                })
+            }
+        }
+    }
+
+    // Validate audio cues against total project timeline and acoustic bounds.
+    if proj.audio_cues.len() > MAX_AUDIO_CUES {
+        findings.push(PreflightFinding {
+            kind: .InvalidAudioParam,
+            shot_index: -1i64,
+            message: "audio cue count exceeds maximum capacity",
+        })
+    }
+    for ci in 0u64..proj.audio_cues.len() {
+        let cue = proj.audio_cues[ci]
+        match cue {
+            .Bed { root_hz, gain } => {
+                if !valid_freq(root_hz) || !valid_gain(gain) {
+                    findings.push(PreflightFinding {
+                        kind: .InvalidAudioParam,
+                        shot_index: -1i64,
+                        message: "bed cue frequency or gain out of valid range",
+                    })
+                }
+            },
+            .Hit { at_ms, pitch_hz, gain } => {
+                if !valid_freq(pitch_hz) || !valid_gain(gain) {
+                    findings.push(PreflightFinding {
+                        kind: .InvalidAudioParam,
+                        shot_index: -1i64,
+                        message: "hit cue pitch or gain out of valid range",
+                    })
+                }
+                if at_ms > proj.total_ms {
+                    findings.push(PreflightFinding {
+                        kind: .AudioCueOutOfRange,
+                        shot_index: -1i64,
+                        message: "hit cue timestamp exceeds total project duration",
+                    })
+                }
+            },
+            .Chime { at_ms, pitch_hz, gain } => {
+                if !valid_freq(pitch_hz) || !valid_gain(gain) {
+                    findings.push(PreflightFinding {
+                        kind: .InvalidAudioParam,
+                        shot_index: -1i64,
+                        message: "chime cue pitch or gain out of valid range",
+                    })
+                }
+                if at_ms > proj.total_ms {
+                    findings.push(PreflightFinding {
+                        kind: .AudioCueOutOfRange,
+                        shot_index: -1i64,
+                        message: "chime cue timestamp exceeds total project duration",
+                    })
+                }
+            },
+            .Riser { hit_ms, lead_ms, gain } => {
+                if !valid_gain(gain) {
+                    findings.push(PreflightFinding {
+                        kind: .InvalidAudioParam,
+                        shot_index: -1i64,
+                        message: "riser cue gain out of valid range",
+                    })
+                }
+                if lead_ms == 0u64 || lead_ms > hit_ms || hit_ms > proj.total_ms {
+                    findings.push(PreflightFinding {
+                        kind: .AudioCueOutOfRange,
+                        shot_index: -1i64,
+                        message: "riser cue lead_ms or hit_ms outside project timeline",
+                    })
+                }
+            },
+        }
+    }
+
+    let count = findings.len()
+    PreflightReport {
+        ok: count == 0u64,
+        finding_count: count,
+        findings: findings,
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a digest over `data`.
+pub fn frame_fnv1a_hash(data: Vec<u8>) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    h
+}
+
+/// Deterministically rasterizes frame `frame_idx` of `proj` into binary PPM (`P6`) bytes.
+pub fn render_frame_ppm(proj: VideoProject, frame_idx: u64) -> Result<Vec<u8>, VideoError> {
+    let _ = VideoSpec.validate(proj.spec)?
+    let total = VideoProject.total_frames(proj)
+    if total == 0u64 || proj.shots.len() == 0u64 {
+        return .Err(.EmptyProject)
+    }
+    if frame_idx >= total {
+        return .Err(.FrameOutOfRange)
+    }
+
+    let w = proj.spec.width
+    let h = proj.spec.height
+    let pixel_count = w.to_u64() * h.to_u64()
+    let rgb: Vec<u8> = []
+    for _ in 0u64..(pixel_count * 3u64) {
+        rgb.push(0u8)
+    }
+
+    let t_ms = (frame_idx * 1000u64) / proj.spec.fps.to_u64()
+    let active_idx = find_active_shot(proj, t_ms)
+    let base_scale = base_glyph_scale(h)
+
+    match active_idx {
+        .None => {
+            fill_bg_gradient(mut rgb, w, h, Rgb8.new(12u8, 16u8, 24u8), Rgb8.new(18u8, 24u8, 36u8))
+        },
+        .Some(si) => {
+            let shot = proj.shots[si]
+            let margin_pct = match shot.safe_margin_override_pct {
+                .Some(p) => p,
+                .None => proj.spec.safe_margin_pct,
+            }
+            let mx = (w * margin_pct) / 100u32
+            let my = (h * margin_pct) / 100u32
+            let sw = w - mx * 2u32
+            let sh = h - my * 2u32
+            let raw_t = if shot.duration_ms > 0u64 {
+                (t_ms - shot.start_ms).to_f64() / shot.duration_ms.to_f64()
+            } else {
+                0.0f64
+            }
+            let p = eval_ease(shot.ease, raw_t)
+            let p_clamped = clamp01(p)
+
+            match shot.template {
+                .TitleCard { title, subtitle, accent_rgb, bg_rgb } => {
+                    let bg_bottom = Rgb8.lerp(bg_rgb, Rgb8.black(), 0.25f64)
+                    fill_bg_gradient(mut rgb, w, h, bg_rgb, bg_bottom)
+                    draw_safe_corners(mut rgb, w, h, mx, my, accent_rgb, 0.28f64)
+
+                    // Centered matte panel with anti-aliased rounded corners.
+                    let card_w = (sw.to_f64() * 0.86f64)
+                    let card_h = (sh.to_f64() * 0.52f64)
+                    let card_x = (w.to_f64() - card_w) * 0.5f64
+                    let slide_y = (1.0f64 - p_clamped) * (sh.to_f64() * 0.08f64)
+                    let card_y = (h.to_f64() - card_h) * 0.5f64 + slide_y
+                    let card_bg = Rgb8.lerp(bg_rgb, Rgb8.white(), 0.06f64)
+                    fill_rounded_rect_aa(mut rgb, w, h, card_x, card_y, card_w, card_h, base_scale.to_f64() * 6.0f64, card_bg, 0.88f64)
+
+                    // Animated accent rule across card width.
+                    let rule_w = card_w * (0.15f64 + 0.85f64 * p_clamped)
+                    let rule_h = (base_scale * 2u32).to_f64()
+                    let rule_x = (w.to_f64() - rule_w) * 0.5f64
+                    let rule_y = card_y + card_h * 0.52f64
+                    fill_rounded_rect_aa(mut rgb, w, h, rule_x, rule_y, rule_w, rule_h, rule_h * 0.5f64, accent_rgb, 0.95f64)
+
+                    // Title and subtitle typography.
+                    let title_scale = if text_pixel_width(title, base_scale * 2u32) <= sw { base_scale * 2u32 } else { base_scale }
+                    let tw = text_pixel_width(title, title_scale)
+                    let tx = (w - tw) / 2u32
+                    let ty = clamp_u32_f64(rule_y - (7u32 * title_scale).to_f64() - (base_scale * 5u32).to_f64(), my, h - my)
+                    let title_alpha = clamp01(0.20f64 + p_clamped * 0.80f64)
+                    draw_text_5x7(mut rgb, w, h, tx.to_i32(), ty.to_i32(), title, title_scale, shot.text_rgb, title_alpha)
+
+                    let sub_w = text_pixel_width(subtitle, base_scale)
+                    let sub_x = (w - sub_w) / 2u32
+                    let sub_y = clamp_u32_f64(rule_y + rule_h + (base_scale * 5u32).to_f64(), my, h - my)
+                    let sub_alpha = clamp01((p_clamped - 0.15f64) / 0.85f64)
+                    draw_text_5x7(mut rgb, w, h, sub_x.to_i32(), sub_y.to_i32(), subtitle, base_scale, shot.text_rgb, sub_alpha)
+                },
+                .LowerThird { headline, caption, bar_rgb, bg_rgb } => {
+                    let backdrop = Rgb8.lerp(bg_rgb, Rgb8.new(28u8, 36u8, 52u8), 0.35f64)
+                    fill_bg_gradient(mut rgb, w, h, backdrop, bg_rgb)
+                    draw_safe_corners(mut rgb, w, h, mx, my, bar_rgb, 0.25f64)
+
+                    let band_h = (base_scale * 30u32).to_f64()
+                    let band_w = (sw.to_f64() * 0.78f64) * (0.20f64 + 0.80f64 * p_clamped)
+                    let band_x = mx.to_f64()
+                    let band_y = (h - my).to_f64() - band_h
+                    fill_rounded_rect_aa(mut rgb, w, h, band_x, band_y, band_w, band_h, base_scale.to_f64() * 4.0f64, bg_rgb, 0.94f64)
+
+                    let bar_w = (base_scale * 4u32).to_f64()
+                    fill_rounded_rect_aa(mut rgb, w, h, band_x, band_y, bar_w, band_h * p_clamped, base_scale.to_f64() * 2.0f64, bar_rgb, 1.0f64)
+
+                    let text_x = (mx + base_scale * 8u32).to_i32()
+                    let head_y = clamp_u32_f64(band_y + (base_scale * 5u32).to_f64(), my, h - my).to_i32()
+                    let cap_y = clamp_u32_f64(band_y + (base_scale * 17u32).to_f64(), my, h - my).to_i32()
+                    draw_text_5x7(mut rgb, w, h, text_x, head_y, headline, base_scale, shot.text_rgb, clamp01(0.25f64 + p_clamped * 0.75f64))
+                    draw_text_5x7(mut rgb, w, h, text_x, cap_y, caption, base_scale, shot.text_rgb, clamp01((p_clamped - 0.20f64) / 0.80f64))
+                },
+                .SplitMetric { left_label, left_value, right_label, right_value, accent_rgb, bg_rgb } => {
+                    fill_bg_gradient(mut rgb, w, h, bg_rgb, Rgb8.lerp(bg_rgb, Rgb8.black(), 0.20f64))
+                    draw_safe_corners(mut rgb, w, h, mx, my, accent_rgb, 0.25f64)
+
+                    let gap = (base_scale * 8u32).to_f64()
+                    let panel_w = (sw.to_f64() - gap) * 0.5f64
+                    let panel_h = sh.to_f64() * 0.68f64
+                    let panel_y = (h.to_f64() - panel_h) * 0.5f64
+                    let left_x = mx.to_f64()
+                    let right_x = left_x + panel_w + gap
+                    let panel_bg = Rgb8.lerp(bg_rgb, Rgb8.white(), 0.07f64)
+                    let rad = base_scale.to_f64() * 5.0f64
+
+                    let p_left = p_clamped
+                    let p_right = clamp01((p_clamped - 0.12f64) / 0.88f64)
+
+                    fill_rounded_rect_aa(mut rgb, w, h, left_x, panel_y, panel_w, panel_h, rad, panel_bg, 0.90f64)
+                    fill_rounded_rect_aa(mut rgb, w, h, left_x, panel_y, panel_w * p_left, (base_scale * 3u32).to_f64(), base_scale.to_f64(), accent_rgb, 0.95f64)
+
+                    fill_rounded_rect_aa(mut rgb, w, h, right_x, panel_y, panel_w, panel_h, rad, panel_bg, 0.90f64)
+                    fill_rounded_rect_aa(mut rgb, w, h, right_x, panel_y, panel_w * p_right, (base_scale * 3u32).to_f64(), base_scale.to_f64(), accent_rgb, 0.95f64)
+
+                    let label_y = clamp_u32_f64(panel_y + panel_h * 0.28f64, my, h - my).to_i32()
+                    let val_y = clamp_u32_f64(panel_y + panel_h * 0.56f64, my, h - my).to_i32()
+                    let lx = (left_x + (base_scale * 6u32).to_f64()).to_i32()
+                    let rx = (right_x + (base_scale * 6u32).to_f64()).to_i32()
+
+                    draw_text_5x7(mut rgb, w, h, lx, label_y, left_label, base_scale, shot.text_rgb, p_left)
+                    draw_text_5x7(mut rgb, w, h, lx, val_y, left_value, base_scale, accent_rgb, p_left)
+                    draw_text_5x7(mut rgb, w, h, rx, label_y, right_label, base_scale, shot.text_rgb, p_right)
+                    draw_text_5x7(mut rgb, w, h, rx, val_y, right_value, base_scale, accent_rgb, p_right)
+                },
+                .BarChartReveal { title, bars, accent_rgb, bg_rgb } => {
+                    fill_bg_gradient(mut rgb, w, h, bg_rgb, Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64))
+                    draw_safe_corners(mut rgb, w, h, mx, my, accent_rgb, 0.25f64)
+
+                    draw_text_5x7(mut rgb, w, h, mx.to_i32(), my.to_i32(), title, base_scale, shot.text_rgb, 1.0f64)
+
+                    let chart_top = my.to_f64() + (base_scale * 14u32).to_f64()
+                    let chart_bottom = (h - my).to_f64() - (base_scale * 6u32).to_f64()
+                    let chart_h = if chart_bottom > chart_top { chart_bottom - chart_top } else { 1.0f64 }
+                    // Baseline rule.
+                    fill_rounded_rect_aa(mut rgb, w, h, mx.to_f64(), chart_bottom, sw.to_f64(), (base_scale * 2u32).to_f64(), 1.0f64, shot.text_rgb, 0.55f64)
+
+                    let nb = bars.len()
+                    if nb > 0u64 {
+                        let max_v = 0.0001f64
+                        for bi in 0u64..nb {
+                            let bv = bars[bi].to_f64()
+                            if std.f64.is_finite(bv) && bv > max_v {
+                                max_v = bv
+                            }
+                        }
+                        let slot_w = sw.to_f64() / nb.to_f64()
+                        let bar_w = slot_w * 0.64f64
+                        let bar_pad = (slot_w - bar_w) * 0.5f64
+                        for bi in 0u64..nb {
+                            let stagger = (bi.to_f64() / nb.to_f64()) * 0.35f64
+                            let local_p = clamp01((p_clamped - stagger) / (1.0f64 - stagger))
+                            let bv = bars[bi].to_f64()
+                            let norm = if std.f64.is_finite(bv) && bv > 0.0f64 { bv / max_v } else { 0.0f64 }
+                            let bh = chart_h * norm * local_p
+                            if bh >= 1.0f64 {
+                                let bx = mx.to_f64() + bi.to_f64() * slot_w + bar_pad
+                                let by = chart_bottom - bh
+                                let tint = Rgb8.lerp(accent_rgb, shot.text_rgb, (bi.to_f64() / (nb.to_f64() + 1.0f64)) * 0.25f64)
+                                fill_rounded_rect_aa(mut rgb, w, h, bx, by, bar_w, bh, base_scale.to_f64() * 2.0f64, tint, 0.96f64)
+                            }
+                        }
+                    }
+                },
+                .TransitionWipe { from_rgb, to_rgb, accent_rgb } => {
+                    let slant = w.to_f64() * 0.14f64
+                    let edge_base = -slant + (w.to_f64() + slant * 2.0f64) * p_clamped
+                    let band = (base_scale * 5u32).to_f64()
+                    for y in 0u32..h {
+                        let yf = y.to_f64() / h.to_f64()
+                        let edge = edge_base - slant * yf
+                        for x in 0u32..w {
+                            let d = x.to_f64() - edge
+                            let c = if d < -band {
+                                to_rgb
+                            } else if d > band {
+                                from_rgb
+                            } else {
+                                let blend = clamp01((d + band) / (2.0f64 * band))
+                                let base_c = Rgb8.lerp(to_rgb, from_rgb, blend)
+                                let glow = 1.0f64 - std.f64.abs(d) / band
+                                Rgb8.lerp(base_c, accent_rgb, glow * 0.85f64)
+                            }
+                            let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 3u64
+                            rgb[off] = c.r
+                            rgb[off + 1u64] = c.g
+                            rgb[off + 2u64] = c.b
+                        }
+                    }
+                },
+            }
+
+            // Global timeline progress bar along bottom safe edge.
+            let global_p = if proj.total_ms > 0u64 {
+                clamp01(t_ms.to_f64() / proj.total_ms.to_f64())
+            } else {
+                0.0f64
+            }
+            let pb_y = (h - my).to_f64() + (base_scale * 2u32).to_f64()
+            if pb_y + base_scale.to_f64() < h.to_f64() {
+                fill_rounded_rect_aa(mut rgb, w, h, mx.to_f64(), pb_y, sw.to_f64() * global_p, base_scale.to_f64(), 0.5f64, shot.text_rgb, 0.50f64)
+            }
+        },
+    }
+
+    let out: Vec<u8> = []
+    out.push(80u8)
+    out.push(54u8)
+    out.push(10u8)
+    push_u32_ascii(mut out, w)
+    out.push(32u8)
+    push_u32_ascii(mut out, h)
+    out.push(10u8)
+    out.push(50u8)
+    out.push(53u8)
+    out.push(53u8)
+    out.push(10u8)
+    for i in 0u64..rgb.len() {
+        out.push(rgb[i])
+    }
+    .Ok(out)
+}
+
+/// Synthesizes the complete project audio soundtrack as a 16-bit mono RIFF/WAVE file.
+pub fn render_audio_wav_pcm16(proj: VideoProject, sample_rate_hz: u32) -> Result<Vec<u8>, VideoError> {
+    if sample_rate_hz < MIN_SAMPLE_RATE_HZ || sample_rate_hz > MAX_SAMPLE_RATE_HZ {
+        return .Err(.InvalidSampleRate)
+    }
+    if proj.total_ms == 0u64 {
+        return .Err(.EmptyProject)
+    }
+    let n_samples = (proj.total_ms * sample_rate_hz.to_u64()) / 1000u64
+    let samples = if n_samples == 0u64 { 1u64 } else { n_samples }
+    if samples > MAX_AUDIO_SAMPLES {
+        return .Err(.CapacityExceeded)
+    }
+
+    let total_sec = proj.total_ms.to_f64() / 1000.0f64
+    let sr_f = sample_rate_hz.to_f64()
+    let data_bytes = (samples * 2u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+
+    let out: Vec<u8> = []
+    // "RIFF"
+    out.push(82u8)
+    out.push(73u8)
+    out.push(70u8)
+    out.push(70u8)
+    push_u32_le(mut out, riff_size)
+    // "WAVE"
+    out.push(87u8)
+    out.push(65u8)
+    out.push(86u8)
+    out.push(69u8)
+    // "fmt "
+    out.push(102u8)
+    out.push(109u8)
+    out.push(116u8)
+    out.push(32u8)
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, sample_rate_hz)
+    push_u32_le(mut out, sample_rate_hz * 2u32)
+    push_u16_le(mut out, 2u16)
+    push_u16_le(mut out, 16u16)
+    // "data"
+    out.push(100u8)
+    out.push(97u8)
+    out.push(116u8)
+    out.push(97u8)
+    push_u32_le(mut out, data_bytes)
+
+    let fade_sec = 0.025f64
+    for i in 0u64..samples {
+        let t = i.to_f64() / sr_f
+        let mix = 0.0f64
+        for ci in 0u64..proj.audio_cues.len() {
+            let cue = proj.audio_cues[ci]
+            match cue {
+                .Bed { root_hz, gain } => {
+                    let f = root_hz.to_f64()
+                    let g = gain.to_f64()
+                    if valid_freq(root_hz) && valid_gain(gain) {
+                        let env_in = clamp01(t / fade_sec)
+                        let env_out = clamp01((total_sec - t) / fade_sec)
+                        let env = if env_in < env_out { env_in } else { env_out }
+                        let pad = 0.60f64 * std.f64.sin(TAU_F64 * f * t)
+                            + 0.25f64 * std.f64.sin(TAU_F64 * (f * 1.5f64) * t)
+                            + 0.15f64 * std.f64.sin(TAU_F64 * (f * 2.0f64) * t)
+                        mix = mix + pad * g * env
+                    }
+                },
+                .Hit { at_ms, pitch_hz, gain } => {
+                    let start = at_ms.to_f64() / 1000.0f64
+                    let dt = t - start
+                    if dt >= 0.0f64 && dt < 0.35f64 && valid_freq(pitch_hz) && valid_gain(gain) {
+                        let f = pitch_hz.to_f64()
+                        let env = std.f64.exp(-14.0f64 * dt)
+                        let phase = TAU_F64 * f * (0.40f64 * dt + 0.60f64 * (1.0f64 - std.f64.exp(-18.0f64 * dt)) / 18.0f64)
+                        mix = mix + std.f64.sin(phase) * env * gain.to_f64()
+                    }
+                },
+                .Chime { at_ms, pitch_hz, gain } => {
+                    let start = at_ms.to_f64() / 1000.0f64
+                    let dt = t - start
+                    if dt >= 0.0f64 && dt < 0.90f64 && valid_freq(pitch_hz) && valid_gain(gain) {
+                        let f = pitch_hz.to_f64()
+                        let env = std.f64.exp(-5.5f64 * dt)
+                        let tone = 0.72f64 * std.f64.sin(TAU_F64 * f * dt)
+                            + 0.28f64 * std.f64.sin(TAU_F64 * (f * 2.756f64) * dt)
+                        mix = mix + tone * env * gain.to_f64()
+                    }
+                },
+                .Riser { hit_ms, lead_ms, gain } => {
+                    if lead_ms > 0u64 && lead_ms <= hit_ms && valid_gain(gain) {
+                        let start = (hit_ms - lead_ms).to_f64() / 1000.0f64
+                        let dur = lead_ms.to_f64() / 1000.0f64
+                        let dt = t - start
+                        if dt >= 0.0f64 && dt <= dur {
+                            let u = dt / dur
+                            let f0 = 140.0f64
+                            let f1 = 880.0f64
+                            let phase = TAU_F64 * (f0 * dt + 0.5f64 * (f1 - f0) * dt * u)
+                            mix = mix + std.f64.sin(phase) * (u * u) * gain.to_f64()
+                        }
+                    }
+                },
+            }
+        }
+        // Smooth saturation keeps samples bounded inside [-32767, 32767].
+        let sat = mix / (1.0f64 + std.f64.abs(mix))
+        let q = clamp_i32_f64(sat * 32767.0f64, -32767i32, 32767i32)
+        push_i16_le(mut out, q)
+    }
+
+    .Ok(out)
+}
+
+/// Transpiles a declarative `VideoProject` into a clean, runnable Bloodshot `.blood` film script.
+pub fn emit_bloodshot_source(proj: VideoProject) -> Result<str, VideoError> {
+    let _ = VideoSpec.validate(proj.spec)?
+    if proj.shots.len() == 0u64 || proj.total_ms == 0u64 {
+        return .Err(.EmptyProject)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("// Generated by bm_code_video — deterministic Bloodshot film script\n")
+    out.push_str("namespace bloodshot.")
+    push_sanitized_ident(mut out, proj.title)
+    out.push_str("\n\n")
+    out.push_str("pub const WIDTH: u32 = ")
+    out.push_u64(proj.spec.width.to_u64())
+    out.push_str("u32\n")
+    out.push_str("pub const HEIGHT: u32 = ")
+    out.push_u64(proj.spec.height.to_u64())
+    out.push_str("u32\n")
+    out.push_str("pub const FPS: u32 = ")
+    out.push_u64(proj.spec.fps.to_u64())
+    out.push_str("u32\n")
+    out.push_str("pub const TOTAL_MS: u64 = ")
+    out.push_u64(proj.total_ms)
+    out.push_str("u64\n")
+    out.push_str("pub const TOTAL_FRAMES: u64 = ")
+    out.push_u64(VideoProject.total_frames(proj))
+    out.push_str("u64\n\n")
+    out.push_str("pub struct FilmPainter {\n    pub title: str,\n}\n\n")
+    out.push_str("impl bloodshot.Painter for FilmPainter {\n")
+    out.push_str("    pub fn paint(self, mut frame: bloodshot.Frame, t_ms: u64) {\n")
+    for i in 0u64..proj.shots.len() {
+        let shot = proj.shots[i]
+        let end_ms = shot.start_ms + shot.duration_ms
+        out.push_str("        if t_ms >= ")
+        out.push_u64(shot.start_ms)
+        out.push_str("u64 && t_ms < ")
+        out.push_u64(end_ms)
+        out.push_str("u64 {\n")
+        out.push_str("            // shot: ")
+        push_json_escaped(mut out, shot.id)
+        out.push_str(" (")
+        out.push_str(ShotTemplate.kind_name(shot.template))
+        out.push_str(", ease=")
+        out.push_str(EaseKind.as_str(shot.ease))
+        out.push_str(")\n")
+        match shot.template {
+            .TitleCard { title, subtitle, accent_rgb, bg_rgb } => {
+                out.push_str("            frame.clear_hex(\"")
+                push_rgb_hex(mut out, bg_rgb)
+                out.push_str("\")\n")
+                out.push_str("            frame.title_card(\"")
+                push_json_escaped(mut out, title)
+                out.push_str("\", \"")
+                push_json_escaped(mut out, subtitle)
+                out.push_str("\", \"")
+                push_rgb_hex(mut out, accent_rgb)
+                out.push_str("\")\n")
+            },
+            .LowerThird { headline, caption, bar_rgb, bg_rgb } => {
+                out.push_str("            frame.clear_hex(\"")
+                push_rgb_hex(mut out, bg_rgb)
+                out.push_str("\")\n")
+                out.push_str("            frame.lower_third(\"")
+                push_json_escaped(mut out, headline)
+                out.push_str("\", \"")
+                push_json_escaped(mut out, caption)
+                out.push_str("\", \"")
+                push_rgb_hex(mut out, bar_rgb)
+                out.push_str("\")\n")
+            },
+            .SplitMetric { left_label, left_value, right_label, right_value, accent_rgb, bg_rgb } => {
+                out.push_str("            frame.clear_hex(\"")
+                push_rgb_hex(mut out, bg_rgb)
+                out.push_str("\")\n")
+                out.push_str("            frame.split_metric(\"")
+                push_json_escaped(mut out, left_label)
+                out.push_str("\", \"")
+                push_json_escaped(mut out, left_value)
+                out.push_str("\", \"")
+                push_json_escaped(mut out, right_label)
+                out.push_str("\", \"")
+                push_json_escaped(mut out, right_value)
+                out.push_str("\", \"")
+                push_rgb_hex(mut out, accent_rgb)
+                out.push_str("\")\n")
+            },
+            .BarChartReveal { title, bars, accent_rgb, bg_rgb } => {
+                out.push_str("            frame.clear_hex(\"")
+                push_rgb_hex(mut out, bg_rgb)
+                out.push_str("\")\n")
+                out.push_str("            frame.bar_chart(\"")
+                push_json_escaped(mut out, title)
+                out.push_str("\", ")
+                out.push_u64(bars.len())
+                out.push_str("u64, \"")
+                push_rgb_hex(mut out, accent_rgb)
+                out.push_str("\")\n")
+            },
+            .TransitionWipe { from_rgb, to_rgb, accent_rgb } => {
+                out.push_str("            frame.wipe_hex(\"")
+                push_rgb_hex(mut out, from_rgb)
+                out.push_str("\", \"")
+                push_rgb_hex(mut out, to_rgb)
+                out.push_str("\", \"")
+                push_rgb_hex(mut out, accent_rgb)
+                out.push_str("\")\n")
+            },
+        }
+        out.push_str("        }\n")
+    }
+    out.push_str("    }\n}\n\n")
+    out.push_str("pub fn main() -> i32 {\n")
+    out.push_str("    let painter = FilmPainter { title: \"")
+    push_json_escaped(mut out, proj.title)
+    out.push_str("\" }\n")
+    out.push_str("    bloodshot.render_film(painter, WIDTH, HEIGHT, FPS, TOTAL_FRAMES)\n")
+    out.push_str("    0i32\n}\n")
+    bytes_to_str_result(out)
+}
+
+/// Emits a deterministic canonical JSON manifest for FFmpeg / live pipe muxing.
+pub fn emit_ffmpeg_manifest_json(proj: VideoProject) -> str {
+    let report = preflight_project(proj)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"title\":\"")
+    push_json_escaped(mut out, proj.title)
+    out.push_str("\",\"width\":")
+    out.push_u64(proj.spec.width.to_u64())
+    out.push_str(",\"height\":")
+    out.push_u64(proj.spec.height.to_u64())
+    out.push_str(",\"fps\":")
+    out.push_u64(proj.spec.fps.to_u64())
+    out.push_str(",\"safe_margin_pct\":")
+    out.push_u64(proj.spec.safe_margin_pct.to_u64())
+    out.push_str(",\"total_ms\":")
+    out.push_u64(proj.total_ms)
+    out.push_str(",\"audio_duration_ms\":")
+    out.push_u64(proj.total_ms)
+    out.push_str(",\"total_frames\":")
+    out.push_u64(VideoProject.total_frames(proj))
+    out.push_str(",\"audio_cue_count\":")
+    out.push_u64(proj.audio_cues.len())
+    out.push_str(",\"preflight_ok\":")
+    out.push_str(if report.ok { "true" } else { "false" })
+    out.push_str(",\"shots\":[")
+    for i in 0u64..proj.shots.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let s = proj.shots[i]
+        out.push_str("{\"index\":")
+        out.push_u64(i)
+        out.push_str(",\"id\":\"")
+        push_json_escaped(mut out, s.id)
+        out.push_str("\",\"kind\":\"")
+        out.push_str(ShotTemplate.kind_name(s.template))
+        out.push_str("\",\"ease\":\"")
+        out.push_str(EaseKind.as_str(s.ease))
+        out.push_str("\",\"start_ms\":")
+        out.push_u64(s.start_ms)
+        out.push_str(",\"end_ms\":")
+        out.push_u64(s.start_ms + s.duration_ms)
+        out.push_str(",\"duration_ms\":")
+        out.push_u64(s.duration_ms)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    bytes_to_str_fallback(out, "{}")
+}
+
+// ---------------------------------------------------------------------------
+// Internal Math, Geometry, Typography & Encoding Helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp01(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        return 0.0f64
+    }
+    if v >= 1.0f64 {
+        return 1.0f64
+    }
+    v
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        return 0u8
+    }
+    if v >= 255.0f64 {
+        return 255u8
+    }
+    std.f64.round(v).to_u8()
+}
+
+priv fn clamp_u32_f64(v: f64, lo: u32, hi: u32) -> u32 {
+    if !std.f64.is_finite(v) {
+        return lo
+    }
+    let lof = lo.to_f64()
+    let hif = hi.to_f64()
+    if v <= lof {
+        return lo
+    }
+    if v >= hif {
+        return hi
+    }
+    std.f64.round(v).to_u32()
+}
+
+priv fn clamp_i32_f64(v: f64, lo: i32, hi: i32) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let lof = lo.to_f64()
+    let hif = hi.to_f64()
+    if v <= lof {
+        return lo
+    }
+    if v >= hif {
+        return hi
+    }
+    std.f64.round(v).to_i32()
+}
+
+priv fn srgb_channel_to_linear(c: u8) -> f64 {
+    let cs = c.to_f64() / 255.0f64
+    if cs <= 0.03928f64 {
+        cs / 12.92f64
+    } else {
+        std.f64.pow((cs + 0.055f64) / 1.055f64, 2.4f64)
+    }
+}
+
+priv fn valid_freq(hz: f32) -> bool {
+    let v = hz.to_f64()
+    std.f64.is_finite(v) && v >= 20.0f64 && v <= 20000.0f64
+}
+
+priv fn valid_gain(gain: f32) -> bool {
+    let v = gain.to_f64()
+    std.f64.is_finite(v) && v > 0.0f64 && v <= 1.0f64
+}
+
+priv fn base_glyph_scale(height: u32) -> u32 {
+    let s = height / 180u32
+    if s == 0u32 { 1u32 } else { s }
+}
+
+priv fn safe_area_width(width: u32, margin_pct: u32) -> u32 {
+    let m = (width * margin_pct) / 100u32
+    if m * 2u32 >= width { 0u32 } else { width - m * 2u32 }
+}
+
+priv fn text_pixel_width(text: str, scale: u32) -> u32 {
+    let n = text.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    ((n * 6u64 - 1u64) * scale.to_u64()).to_u32()
+}
+
+priv fn find_active_shot(proj: VideoProject, t_ms: u64) -> Option<u64> {
+    for i in 0u64..proj.shots.len() {
+        let s = proj.shots[i]
+        if s.duration_ms > 0u64 && t_ms >= s.start_ms && t_ms < s.start_ms + s.duration_ms {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn blend_pixel_rgb(mut rgb: Vec<u8>, w: u32, h: u32, x: i32, y: i32, c: Rgb8, alpha: f64) {
+    if x < 0i32 || y < 0i32 || x >= w.to_i32() || y >= h.to_i32() {
+        return
+    }
+    let a = clamp01(alpha)
+    if a <= 0.0f64 {
+        return
+    }
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 3u64
+    let inv = 1.0f64 - a
+    rgb[off] = clamp_u8_f64(rgb[off].to_f64() * inv + c.r.to_f64() * a)
+    rgb[off + 1u64] = clamp_u8_f64(rgb[off + 1u64].to_f64() * inv + c.g.to_f64() * a)
+    rgb[off + 2u64] = clamp_u8_f64(rgb[off + 2u64].to_f64() * inv + c.b.to_f64() * a)
+}
+
+priv fn fill_bg_gradient(mut rgb: Vec<u8>, w: u32, h: u32, top: Rgb8, bottom: Rgb8) {
+    let denom = if h > 1u32 { (h - 1u32).to_f64() } else { 1.0f64 }
+    for y in 0u32..h {
+        let c = Rgb8.lerp(top, bottom, y.to_f64() / denom)
+        let row = y.to_u64() * w.to_u64() * 3u64
+        for x in 0u32..w {
+            let off = row + x.to_u64() * 3u64
+            rgb[off] = c.r
+            rgb[off + 1u64] = c.g
+            rgb[off + 2u64] = c.b
+        }
+    }
+}
+
+priv fn fill_rounded_rect_aa(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+    radius: f64,
+    color: Rgb8,
+    alpha: f64,
+) {
+    if rw <= 0.0f64 || rh <= 0.0f64 || alpha <= 0.0f64 {
+        return
+    }
+    let max_r = if rw < rh { rw * 0.5f64 } else { rh * 0.5f64 }
+    let r = if radius < 0.0f64 { 0.0f64 } else if radius > max_r { max_r } else { radius }
+    let x0 = clamp_i32_f64(std.f64.floor(rx - 1.0f64), 0i32, w.to_i32())
+    let x1 = clamp_i32_f64(std.f64.ceil(rx + rw + 1.0f64), 0i32, w.to_i32())
+    let y0 = clamp_i32_f64(std.f64.floor(ry - 1.0f64), 0i32, h.to_i32())
+    let y1 = clamp_i32_f64(std.f64.ceil(ry + rh + 1.0f64), 0i32, h.to_i32())
+    let cx = rx + rw * 0.5f64
+    let cy = ry + rh * 0.5f64
+    let hx = rw * 0.5f64 - r
+    let hy = rh * 0.5f64 - r
+
+    for yi in y0..y1 {
+        let py = yi.to_f64() + 0.5f64
+        let qy = std.f64.abs(py - cy) - hy
+        let oy = if qy > 0.0f64 { qy } else { 0.0f64 }
+        for xi in x0..x1 {
+            let px = xi.to_f64() + 0.5f64
+            let qx = std.f64.abs(px - cx) - hx
+            let ox = if qx > 0.0f64 { qx } else { 0.0f64 }
+            let inside = if qx > qy { qx } else { qy }
+            let neg_in = if inside < 0.0f64 { inside } else { 0.0f64 }
+            let sd = std.f64.sqrt(ox * ox + oy * oy) + neg_in - r
+            let cov = clamp01(0.5f64 - sd)
+            if cov > 0.0f64 {
+                blend_pixel_rgb(mut rgb, w, h, xi, yi, color, alpha * cov)
+            }
+        }
+    }
+}
+
+priv fn draw_safe_corners(mut rgb: Vec<u8>, w: u32, h: u32, mx: u32, my: u32, color: Rgb8, alpha: f64) {
+    let tick = base_glyph_scale(h) * 6u32
+    let thick = base_glyph_scale(h).to_f64()
+    let left = mx.to_f64()
+    let top = my.to_f64()
+    let right = (w - mx).to_f64()
+    let bottom = (h - my).to_f64()
+    let tf = tick.to_f64()
+    // Top-left & bottom-right subtle broadcast framing ticks.
+    fill_rounded_rect_aa(mut rgb, w, h, left, top, tf, thick, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, left, top, thick, tf, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, right - tf, bottom - thick, tf, thick, 0.0f64, color, alpha)
+    fill_rounded_rect_aa(mut rgb, w, h, right - thick, bottom - tf, thick, tf, 0.0f64, color, alpha)
+}
+
+priv fn draw_text_5x7(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    text: str,
+    scale: u32,
+    color: Rgb8,
+    alpha: f64,
+) {
+    let a = clamp01(alpha)
+    if a <= 0.0f64 || scale == 0u32 {
+        return
+    }
+    let s = scale.to_i32()
+    let cursor = x
+    for i in 0u64..text.len() {
+        let bits = glyph_bits_5x7(text.byte(i))
+        for row in 0u32..7u32 {
+            let shift_row = (6u32 - row).to_u64() * 5u64
+            let row_mask = (bits >> shift_row) & 31u64
+            if row_mask != 0u64 {
+                for col in 0u32..5u32 {
+                    let bit = (row_mask >> (4u32 - col).to_u64()) & 1u64
+                    if bit != 0u64 {
+                        let px = cursor + col.to_i32() * s
+                        let py = y + row.to_i32() * s
+                        for sy in 0i32..s {
+                            for sx in 0i32..s {
+                                blend_pixel_rgb(mut rgb, w, h, px + sx, py + sy, color, a)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cursor = cursor + 6i32 * s
+    }
+}
+
+priv fn pack5x7(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64) -> u64 {
+    (r0 << 30u64) | (r1 << 25u64) | (r2 << 20u64) | (r3 << 15u64) | (r4 << 10u64) | (r5 << 5u64) | r6
+}
+
+priv fn glyph_bits_5x7(raw: u8) -> u64 {
+    let ch = if raw >= 97u8 && raw <= 122u8 { raw - 32u8 } else { raw }
+    match ch {
+        32u8 => 0u64, // ' '
+        33u8 => pack5x7(4u64, 4u64, 4u64, 4u64, 4u64, 0u64, 4u64), // '!'
+        37u8 => pack5x7(25u64, 25u64, 2u64, 4u64, 8u64, 19u64, 19u64), // '%'
+        43u8 => pack5x7(0u64, 4u64, 4u64, 31u64, 4u64, 4u64, 0u64), // '+'
+        44u8 => pack5x7(0u64, 0u64, 0u64, 0u64, 4u64, 4u64, 8u64), // ','
+        45u8 => pack5x7(0u64, 0u64, 0u64, 31u64, 0u64, 0u64, 0u64), // '-'
+        46u8 => pack5x7(0u64, 0u64, 0u64, 0u64, 0u64, 6u64, 6u64), // '.'
+        47u8 => pack5x7(1u64, 2u64, 2u64, 4u64, 8u64, 8u64, 16u64), // '/'
+        48u8 => pack5x7(14u64, 17u64, 19u64, 21u64, 25u64, 17u64, 14u64), // '0'
+        49u8 => pack5x7(4u64, 12u64, 4u64, 4u64, 4u64, 4u64, 14u64), // '1'
+        50u8 => pack5x7(14u64, 17u64, 1u64, 6u64, 8u64, 16u64, 31u64), // '2'
+        51u8 => pack5x7(14u64, 17u64, 1u64, 6u64, 1u64, 17u64, 14u64), // '3'
+        52u8 => pack5x7(2u64, 6u64, 10u64, 18u64, 31u64, 2u64, 2u64), // '4'
+        53u8 => pack5x7(31u64, 16u64, 30u64, 1u64, 1u64, 17u64, 14u64), // '5'
+        54u8 => pack5x7(6u64, 8u64, 16u64, 30u64, 17u64, 17u64, 14u64), // '6'
+        55u8 => pack5x7(31u64, 1u64, 2u64, 4u64, 8u64, 8u64, 8u64), // '7'
+        56u8 => pack5x7(14u64, 17u64, 17u64, 14u64, 17u64, 17u64, 14u64), // '8'
+        57u8 => pack5x7(14u64, 17u64, 17u64, 15u64, 1u64, 2u64, 12u64), // '9'
+        58u8 => pack5x7(0u64, 6u64, 6u64, 0u64, 6u64, 6u64, 0u64), // ':'
+        65u8 => pack5x7(14u64, 17u64, 17u64, 31u64, 17u64, 17u64, 17u64), // 'A'
+        66u8 => pack5x7(30u64, 17u64, 17u64, 30u64, 17u64, 17u64, 30u64), // 'B'
+        67u8 => pack5x7(14u64, 17u64, 16u64, 16u64, 16u64, 17u64, 14u64), // 'C'
+        68u8 => pack5x7(30u64, 17u64, 17u64, 17u64, 17u64, 17u64, 30u64), // 'D'
+        69u8 => pack5x7(31u64, 16u64, 16u64, 30u64, 16u64, 16u64, 31u64), // 'E'
+        70u8 => pack5x7(31u64, 16u64, 16u64, 30u64, 16u64, 16u64, 16u64), // 'F'
+        71u8 => pack5x7(14u64, 17u64, 16u64, 23u64, 17u64, 17u64, 15u64), // 'G'
+        72u8 => pack5x7(17u64, 17u64, 17u64, 31u64, 17u64, 17u64, 17u64), // 'H'
+        73u8 => pack5x7(14u64, 4u64, 4u64, 4u64, 4u64, 4u64, 14u64), // 'I'
+        74u8 => pack5x7(7u64, 2u64, 2u64, 2u64, 18u64, 18u64, 12u64), // 'J'
+        75u8 => pack5x7(17u64, 18u64, 20u64, 24u64, 20u64, 18u64, 17u64), // 'K'
+        76u8 => pack5x7(16u64, 16u64, 16u64, 16u64, 16u64, 16u64, 31u64), // 'L'
+        77u8 => pack5x7(17u64, 27u64, 21u64, 21u64, 17u64, 17u64, 17u64), // 'M'
+        78u8 => pack5x7(17u64, 25u64, 21u64, 19u64, 17u64, 17u64, 17u64), // 'N'
+        79u8 => pack5x7(14u64, 17u64, 17u64, 17u64, 17u64, 17u64, 14u64), // 'O'
+        80u8 => pack5x7(30u64, 17u64, 17u64, 30u64, 16u64, 16u64, 16u64), // 'P'
+        81u8 => pack5x7(14u64, 17u64, 17u64, 17u64, 21u64, 18u64, 13u64), // 'Q'
+        82u8 => pack5x7(30u64, 17u64, 17u64, 30u64, 20u64, 18u64, 17u64), // 'R'
+        83u8 => pack5x7(15u64, 16u64, 16u64, 14u64, 1u64, 1u64, 30u64), // 'S'
+        84u8 => pack5x7(31u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64), // 'T'
+        85u8 => pack5x7(17u64, 17u64, 17u64, 17u64, 17u64, 17u64, 14u64), // 'U'
+        86u8 => pack5x7(17u64, 17u64, 17u64, 17u64, 17u64, 10u64, 4u64), // 'V'
+        87u8 => pack5x7(17u64, 17u64, 17u64, 21u64, 21u64, 27u64, 17u64), // 'W'
+        88u8 => pack5x7(17u64, 17u64, 10u64, 4u64, 10u64, 17u64, 17u64), // 'X'
+        89u8 => pack5x7(17u64, 17u64, 10u64, 4u64, 4u64, 4u64, 4u64), // 'Y'
+        90u8 => pack5x7(31u64, 1u64, 2u64, 4u64, 8u64, 16u64, 31u64), // 'Z'
+        95u8 => pack5x7(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 31u64), // '_'
+        _ => pack5x7(14u64, 17u64, 1u64, 6u64, 4u64, 0u64, 4u64), // '?'
+    }
+}
+
+priv fn push_u32_ascii(mut out: Vec<u8>, v: u32) {
+    if v == 0u32 {
+        out.push(48u8)
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = v
+    while n > 0u32 {
+        digits.push((48u32 + (n % 10u32)).to_u8())
+        n = n / 10u32
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(digits[i])
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn push_i16_le(mut out: Vec<u8>, v: i32) {
+    let u = if v < 0i32 { (65536i32 + v).to_u32() } else { v.to_u32() }
+    out.push((u & 255u32).to_u8())
+    out.push(((u >> 8u32) & 255u32).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_i64_ascii_bytes(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_rgb_hex(mut out: std.bytes.Bytes, c: Rgb8) {
+    out.push_byte(35u8)
+    out.push_byte(HEX_LOWER[(c.r >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(c.r & 15u8).to_u64()])
+    out.push_byte(HEX_LOWER[(c.g >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(c.g & 15u8).to_u64()])
+    out.push_byte(HEX_LOWER[(c.b >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(c.b & 15u8).to_u64()])
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b >= 32u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_sanitized_ident(mut out: std.bytes.Bytes, s: str) {
+    let wrote = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        if is_upper {
+            out.push_byte(b + 32u8)
+            wrote += 1u64
+        } else if is_lower {
+            out.push_byte(b)
+            wrote += 1u64
+        } else if is_digit {
+            if wrote == 0u64 {
+                out.push_byte(102u8)
+            }
+            out.push_byte(b)
+            wrote += 1u64
+        } else if wrote > 0u64 {
+            out.push_byte(95u8)
+            wrote += 1u64
+        }
+    }
+    if wrote == 0u64 {
+        out.push_str("film")
+    }
+}
+
+priv fn bytes_to_str_fallback(out: std.bytes.Bytes, fallback: str) -> str {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fallback
+    }
+}
+
+priv fn bytes_to_str_result(out: std.bytes.Bytes) -> Result<str, VideoError> {
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.EncodingError)
+    }
+}
