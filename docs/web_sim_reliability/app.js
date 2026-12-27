@@ -66,10 +66,22 @@
   let basePtr = 0, snapPtr = 0;
   let wasmBytes = 0, importCount = 0, exportCount = 0;
   let W = 960, H = 600, dpr = 1, lastTs = 0, reducedMotion = false;
+  let smoothFps = 60.0, trialAccum = 0, fpsDomAccum = 0, lastDomKey = "";
+  const TRIAL_PERIOD = 1.45;
+
+  const anim = {
+    init: false,
+    desQlen: new Float32Array(48),
+    desUtil: new Float32Array(48),
+    desHist: new Float32Array(16),
+    pnPi: new Float32Array(12),
+    pnSsa: new Float32Array(48),
+  };
 
   const offCanvas = document.createElement("canvas");
   offCanvas.width = IMG_W; offCanvas.height = IMG_H;
   const offCtx = offCanvas.getContext("2d");
+  const offImg = offCtx ? offCtx.createImageData(IMG_W, IMG_H) : null;
 
   const gU32 = () => new Uint32Array(memory.buffer, basePtr, 64);
   const gF32 = () => new Float32Array(memory.buffer, basePtr, 64);
@@ -126,17 +138,44 @@
     };
   }
 
-  function syncDom() {
+  function syncAnim(snapNow, dt) {
+    if (!memory) return;
+    const qlen = new Float32Array(memory.buffer, basePtr + OFF.DES_QLEN, 48);
+    const utilT = new Float32Array(memory.buffer, basePtr + OFF.DES_UTIL_T, 48);
+    const hist = new Float32Array(memory.buffer, basePtr + OFF.DES_HIST, 16);
+    const pi = new Float32Array(memory.buffer, basePtr + OFF.PN_PI, 12);
+    const ssa = new Float32Array(memory.buffer, basePtr + OFF.PN_SSA_HIST, 48);
+    const instant = snapNow || reducedMotion || !anim.init;
+    const k = instant ? 1 : (1 - Math.exp(-Math.min(0.1, Math.max(0.008, dt || 0.016)) * 12));
+    const lerpArr = (dst, src) => {
+      for (let i = 0; i < dst.length; i++) dst[i] = instant ? src[i] : dst[i] + (src[i] - dst[i]) * k;
+    };
+    lerpArr(anim.desQlen, qlen);
+    lerpArr(anim.desUtil, utilT);
+    lerpArr(anim.desHist, hist);
+    lerpArr(anim.pnPi, pi);
+    lerpArr(anim.pnSsa, ssa);
+    anim.init = true;
+  }
+
+  function syncDom(force) {
     const u = gU32(), f = gF32();
     const st = wasm.get_stage();
+    const domKey = `${st}:${u[G.FRAME]}:${u[G.RUN]}:${wasm.get_hash()}`;
+    if (!force && domKey === lastDomKey) {
+      setText("k3-v", `${u[G.SLAB_KIB]} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+      return;
+    }
+    lastDomKey = domKey;
     const srv = u[G.DES_SERVERS];
-    const slab = u[G.SLAB_KIB], fps = f[G.RENDER_FPS];
+    const slab = u[G.SLAB_KIB];
 
     setText("b-hash", hex32(wasm.get_hash()));
     setText("b-slab", `${slab} KiB · ${u[G.HEAP_ALLOCS]} allocs`);
     setText("ctl-sub", "stage=" + STAGES[st]);
     for (let i = 0; i < 4; i++) {
       toggleCls("stage-" + i, "active", i === st);
+      toggleCls("grp-" + i, "active", i === st);
       const t = $("stage-" + i); if (t) t.setAttribute("aria-selected", String(i === st));
     }
     for (let c = 1; c <= 4; c++) toggleCls("btn-srv-" + c, "active", c === srv);
@@ -173,22 +212,22 @@
       if (st === 0) {
         const util = wasm.get_des_util();
         cls = util > 0.92 ? "warn-banner" : "ok-banner";
-        setText("banner-text", `DES KERNEL — M/M/${srv} (λ=${f[G.DES_LAMBDA].toFixed(2)}, μ=${f[G.DES_MU].toFixed(2)}) · ρ=${(util * 100).toFixed(1)}% · L=${wasm.get_des_l().toFixed(2)} · W=${wasm.get_des_w().toFixed(2)} · Little Err=${(wasm.get_des_little_err() * 100).toFixed(2)}% · FEL peak=${wasm.get_des_fel_max()}`);
+        setText("banner-text", `DES KERNEL · M/M/${srv} (λ ${f[G.DES_LAMBDA].toFixed(2)}, μ ${f[G.DES_MU].toFixed(2)}) · ρ ${(util * 100).toFixed(1)}% · L ${wasm.get_des_l().toFixed(2)} · W ${wasm.get_des_w().toFixed(2)} · Little Err ${(wasm.get_des_little_err() * 100).toFixed(2)}% · FEL ${wasm.get_des_fel_max()}`);
         setText("banner-right", `LITTLE ERR ${(wasm.get_des_little_err() * 100).toFixed(2)}%`);
       } else if (st === 1) {
         const bn = wasm.get_mva_bottleneck();
         cls = bn === 2 ? "info-banner" : "ok-banner";
-        setText("banner-text", `QUEUEING NET — MVA N=${u[G.QN_POP]} Z=${f[G.QN_THINK].toFixed(2)} · X(N)=${wasm.get_mva_throughput().toFixed(3)} (max ${f[G.QN_ASYMP_X].toFixed(2)}) · R(N)=${wasm.get_mva_response().toFixed(2)} · Bottleneck=${STATIONS[bn]} · Erlang-B=${wasm.get_erlang_b().toFixed(3)} · Erlang-C=${wasm.get_erlang_c().toFixed(3)} · SLA c=${wasm.get_sla_servers()}`);
+        setText("banner-text", `QUEUEING NET · MVA N=${u[G.QN_POP]} Z=${f[G.QN_THINK].toFixed(2)} · X ${wasm.get_mva_throughput().toFixed(3)} (max ${f[G.QN_ASYMP_X].toFixed(2)}) · R ${wasm.get_mva_response().toFixed(2)} · Erl-B ${wasm.get_erlang_b().toFixed(3)} / C ${wasm.get_erlang_c().toFixed(3)} · SLA c=${wasm.get_sla_servers()}`);
         setText("banner-right", `BN: ${STATIONS[bn]}`);
       } else if (st === 2) {
         cls = u[G.PN_P_INV_OK] ? "ok-banner" : "fault-banner";
-        setText("banner-text", `GSPN / CTMC — ${wasm.get_gspn_states()} tangible states · 0 deadlocks · P-Invariants=${u[G.PN_P_INV_OK] ? "PRESERVED" : "BROKEN"} · E[Queue]=${wasm.get_gspn_mean_tokens().toFixed(2)} · Tput=${wasm.get_gspn_throughput().toFixed(3)} · ||πQ||₁=${wasm.get_gspn_residual().toExponential(1)}`);
+        setText("banner-text", `GSPN / CTMC · ${wasm.get_gspn_states()} states · 0 deadlocks · P-Inv ${u[G.PN_P_INV_OK] ? "OK" : "ERR"} · E[Q] ${wasm.get_gspn_mean_tokens().toFixed(2)} · X ${wasm.get_gspn_throughput().toFixed(3)} · ||πQ||₁ = ${wasm.get_gspn_residual().toExponential(1)}`);
         setText("banner-right", `${wasm.get_gspn_states()} CTMC STATES`);
       } else {
         const avail = wasm.get_ft_markov_avail();
         cls = avail >= 0.95 ? "ok-banner" : (avail >= 0.85 ? "warn-banner" : "fault-banner");
         const crit = u[G.FT_CRIT_EVENT];
-        setText("banner-text", `FAULT TREE & RELIABILITY — Exact P(Top)=${(wasm.get_ft_top_prob() * 100).toFixed(2)}% · ${wasm.get_ft_mcs_count()} MCS (min ${u[G.FT_MIN_CUT]}) · Top Birnbaum=${EVENTS[crit]} (${f[G.FT_MAX_BIRNBAUM].toFixed(3)}) · Weibull MTTF=${wasm.get_ft_weibull_mttf().toFixed(1)} (R²=${f[G.FT_WEIBULL_R2].toFixed(3)}) · 2-of-3 Avail=${(avail * 100).toFixed(2)}%`);
+        setText("banner-text", `FAULT TREE · P(Top) ${(wasm.get_ft_top_prob() * 100).toFixed(2)}% · ${wasm.get_ft_mcs_count()} MCS · Crit ${EVENTS[crit]} (${f[G.FT_MAX_BIRNBAUM].toFixed(3)}) · MTTF ${wasm.get_ft_weibull_mttf().toFixed(1)} (R² ${f[G.FT_WEIBULL_R2].toFixed(3)})`);
         setText("banner-right", `AVAIL ${(avail * 100).toFixed(2)}%`);
       }
       banner.className = "status-banner " + cls;
@@ -212,7 +251,18 @@
       setText("k2-k", "Weibull & Markov A"); setText("k2-v", `MTTF=${wasm.get_ft_weibull_mttf().toFixed(1)} · A=${(wasm.get_ft_markov_avail() * 100).toFixed(2)}%`);
     }
     setText("k3-k", "Static Slab & FPS");
-    setText("k3-v", `${slab} KiB (0 alloc) · ${fps.toFixed(1)} FPS`);
+    setText("k3-v", `${slab} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+  }
+
+  function fitText(str, maxW) {
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + "…").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + "…" : "";
   }
 
   function box(x, y, w, h, title, right) {
@@ -220,19 +270,23 @@
     ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = C.raised; ctx.fillRect(x + 1, y + 1, w - 2, 19);
-    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
-    ctx.fillText(title, x + 8, y + 14);
+    let rightW = 0;
     if (right) {
-      ctx.fillStyle = C.signal; ctx.font = MONO; ctx.textAlign = "right";
+      ctx.font = MONO;
+      rightW = ctx.measureText(right).width + 12;
+      ctx.fillStyle = C.signal; ctx.textAlign = "right";
       ctx.fillText(right, x + w - 8, y + 14);
       ctx.textAlign = "left";
     }
+    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
+    ctx.fillText(fitText(title, Math.max(40, w - 16 - rightW)), x + 8, y + 14);
   }
 
   function blitFb(offBytes, x, y, w, h) {
+    if (!offImg) return;
     const view = new Uint8ClampedArray(memory.buffer, basePtr + offBytes, IMG_W * IMG_H * 4);
-    const img = new ImageData(new Uint8ClampedArray(view), IMG_W, IMG_H);
-    offCtx.putImageData(img, 0, 0);
+    offImg.data.set(view);
+    offCtx.putImageData(offImg, 0, 0);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offCanvas, x, y, w, h);
@@ -243,9 +297,9 @@
 
   function drawDesStage(x, y, w, h) {
     const u = gU32(), f = gF32();
-    const qlen = new Float32Array(memory.buffer, basePtr + OFF.DES_QLEN, 48);
-    const utilT = new Float32Array(memory.buffer, basePtr + OFF.DES_UTIL_T, 48);
-    const hist = new Float32Array(memory.buffer, basePtr + OFF.DES_HIST, 16);
+    const qlen = anim.desQlen;
+    const utilT = anim.desUtil;
+    const hist = anim.desHist;
     const fel = new Float32Array(memory.buffer, basePtr + OFF.DES_FEL, 16);
     const gap = 8, topH = Math.floor(h * 0.56), botH = h - topH - gap;
     const lw = Math.floor((w - gap) * 0.58), rw = w - lw - gap;
@@ -413,10 +467,10 @@
 
   function drawPnStage(x, y, w, h) {
     const u = gU32();
-    const pi = new Float32Array(memory.buffer, basePtr + OFF.PN_PI, 12);
+    const pi = anim.pnPi;
     const ePl = new Float32Array(memory.buffer, basePtr + OFF.PN_PLACES, 6);
     const tok = new Uint32Array(memory.buffer, basePtr + OFF.PN_CUR_TOK, 6);
-    const ssa = new Float32Array(memory.buffer, basePtr + OFF.PN_SSA_HIST, 48);
+    const ssa = anim.pnSsa;
     const gap = 8, topH = Math.floor(h * 0.56), botH = h - topH - gap;
     const lw = Math.floor((w - gap) * 0.55), rw = w - lw - gap;
 
@@ -460,7 +514,8 @@
         ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "center";
         ctx.fillText(String(tok[i]), px, py + 4);
         ctx.fillStyle = C.muted; ctx.font = MONO;
-        ctx.fillText(`${PLACES[i]} (${ePl[i].toFixed(1)})`, px, py + 30);
+        const lblY = (i === 0 || i === 1) ? py - 22 : py + 29;
+        ctx.fillText(`${PLACES[i]} (${ePl[i].toFixed(1)})`, px, lblY);
       }
     }
     ctx.textAlign = "left";
@@ -468,7 +523,7 @@
     ctx.fillText(`P-Inv: P0+P1+P3=${tok[0] + tok[1] + tok[3]} (=5) · P2+P3+P5=${tok[2] + tok[3] + tok[5]} (=1)`, gx + 4, y + topH - 5);
 
     const rx = x + lw + gap;
-    box(rx, y, rw, topH, `CTMC STEADY-STATE π (12 TANGIBLE STATES)`, `||πQ||₁=${wasm.get_gspn_residual().toExponential(1)}`);
+    box(rx, y, rw, topH, `CTMC STEADY-STATE π (12 TANGIBLE STATES)`, `||πQ||₁ = ${wasm.get_gspn_residual().toExponential(1)}`);
     const cx = rx + 12, cy = y + 26, cw = rw - 24, ch = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(cx, cy, cw, ch);
     ctx.strokeStyle = C.rule; ctx.strokeRect(cx + 0.5, cy + 0.5, cw - 1, ch - 1);
@@ -643,15 +698,20 @@
   function resize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(640, Math.floor(r.width));
-    H = Math.max(400, Math.floor(r.height));
+    W = Math.max(520, Math.floor(r.width));
+    H = Math.max(360, Math.floor(r.height));
     stage.width = Math.floor(W * dpr);
     stage.height = Math.floor(H * dpr);
     renderStage();
   }
 
-  function refresh() { syncDom(); renderStage(); }
+  function refresh(snapNow) {
+    syncAnim(Boolean(snapNow), 0.016);
+    syncDom(true);
+    renderStage();
+  }
 
   function mcpCall(req) {
     const id = req && req.id !== undefined ? req.id : 1;
@@ -693,11 +753,12 @@
     });
     $("btn-motion").addEventListener("click", () => { setMotion(!reducedMotion); refresh(); });
     $("btn-run").addEventListener("click", () => { wasm.set_run(gU32()[G.RUN] ? 0 : 1); refresh(); });
-    $("btn-step").addEventListener("click", () => { wasm.step_once(0.04); wasm.set_run(0); refresh(); });
+    $("btn-step").addEventListener("click", () => { trialAccum = 0; wasm.step_once(0.04); wasm.set_run(0); refresh(false); });
     $("btn-reset").addEventListener("click", () => {
+      trialAccum = 0;
       wasm.reset();
       if (reducedMotion) wasm.set_run(0);
-      refresh();
+      refresh(true);
     });
 
     const bindRange = (id, pid, st) => {
@@ -726,10 +787,25 @@
 
   function tick(ts) {
     if (wasm && lastTs) {
-      const dt = Math.min(0.05, Math.max(0.008, (ts - lastTs) / 1000));
-      wasm.step(dt);
-      if (gU32()[G.RUN]) refresh();
-      else setText("b-hash", hex32(wasm.get_hash()));
+      const dt = Math.min(0.1, Math.max(0.004, (ts - lastTs) / 1000));
+      const instFps = Math.min(144, Math.max(1, 1 / dt));
+      smoothFps = smoothFps * 0.9 + instFps * 0.1;
+      const running = !reducedMotion && gU32()[G.RUN] !== 0;
+      if (running) {
+        trialAccum += dt;
+        if (trialAccum >= TRIAL_PERIOD) {
+          trialAccum = trialAccum % TRIAL_PERIOD;
+          wasm.step(dt);
+          syncDom(false);
+        }
+      }
+      fpsDomAccum += dt;
+      if (fpsDomAccum >= 0.45) {
+        fpsDomAccum = 0;
+        syncDom(false);
+      }
+      syncAnim(false, dt);
+      renderStage();
     }
     lastTs = ts;
     requestAnimationFrame(tick);
@@ -782,8 +858,11 @@
 
       wireUi();
       window.addEventListener("resize", resize);
+      if (typeof ResizeObserver !== "undefined" && stage && stage.parentElement) {
+        new ResizeObserver(() => resize()).observe(stage.parentElement);
+      }
       resize();
-      refresh();
+      refresh(true);
       setText("mcp-out", JSON.stringify(buildState(), null, 2));
       requestAnimationFrame(tick);
     } catch (err) {

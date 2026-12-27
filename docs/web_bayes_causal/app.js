@@ -62,10 +62,13 @@
   let basePtr = 0, snapPtr = 0;
   let wasmBytes = 0, importCount = 0, exportCount = 0;
   let W = 960, H = 600, dpr = 1, lastTs = 0, reducedMotion = false;
+  let smoothFps = 60.0, trialAccum = 0, fpsDomAccum = 0, lastDomKey = "", phaseTime = 0;
+  const TRIAL_PERIOD = 1.45;
 
   const offCanvas = document.createElement("canvas");
   offCanvas.width = IMG_W; offCanvas.height = IMG_H;
   const offCtx = offCanvas.getContext("2d");
+  const offImg = offCtx ? offCtx.createImageData(IMG_W, IMG_H) : null;
 
   const gU32 = () => new Uint32Array(memory.buffer, basePtr, 64);
   const gF32 = () => new Float32Array(memory.buffer, basePtr, 64);
@@ -126,16 +129,23 @@
     };
   }
 
-  function syncDom() {
+  function syncDom(force) {
     const u = gU32(), f = gF32();
     const mode = u[G.MODE], tgt = u[G.HMC_TARGET], dag = u[G.DAG_GRAPH], cond = u[G.DAG_COND];
-    const slab = u[G.SLAB_KIB], fps = f[G.RENDER_FPS];
+    const domKey = `${mode}:${u[G.FRAME]}:${u[G.RUN]}:${u[G.HASH]}:${tgt}:${dag}:${cond}`;
+    if (!force && domKey === lastDomKey) {
+      setText("k3-v", `${u[G.SLAB_KIB]} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+      return;
+    }
+    lastDomKey = domKey;
+    const slab = u[G.SLAB_KIB];
 
     setText("b-hash", hex32(u[G.HASH]));
     setText("b-slab", `${slab} KiB · ${u[G.HEAP_ALLOCS]} allocs`);
     setText("ctl-sub", "mode=" + MODES[mode]);
     for (let i = 0; i < 4; i++) {
       toggleCls("mode-" + i, "active", i === mode);
+      toggleCls("grp-" + i, "active", i === mode);
       const t = $("mode-" + i); if (t) t.setAttribute("aria-selected", String(i === mode));
     }
     for (let i = 0; i < 2; i++) toggleCls("btn-hmc-" + i, "active", i === tgt);
@@ -168,21 +178,21 @@
       let cls = "ok-banner";
       if (mode === 0) {
         cls = f[G.KF_RTS_GAIN] > 2.0 ? "ok-banner" : "info-banner";
-        setText("banner-text", `UKF / SIR-PF / RTS — Polar σ=${f[G.KF_NOISE].toFixed(2)} · EKF RMSE=${f[G.KF_EKF_RMSE].toFixed(3)} · UKF RMSE=${f[G.KF_UKF_RMSE].toFixed(3)} · RTS Gain=${f[G.KF_RTS_GAIN].toFixed(2)}× · Kitagawa SIR-PF ESS=${f[G.KF_PF_ESS].toFixed(1)}/48 (${u[G.KF_PF_RESAMPLES]} resamples)`);
-        setText("banner-right", `RTS ${f[G.KF_RTS_GAIN].toFixed(2)}× MSE DROP`);
+        setText("banner-text", `UKF / SIR-PF / RTS · σ ${f[G.KF_NOISE].toFixed(2)} · EKF ${f[G.KF_EKF_RMSE].toFixed(3)} · UKF ${f[G.KF_UKF_RMSE].toFixed(3)} · RTS ${f[G.KF_RTS_GAIN].toFixed(2)}× · SIR-PF ESS ${f[G.KF_PF_ESS].toFixed(1)}/48 (${u[G.KF_PF_RESAMPLES]} resamp)`);
+        setText("banner-right", `RTS ${f[G.KF_RTS_GAIN].toFixed(2)}× DROP`);
       } else if (mode === 1) {
         cls = f[G.CP_CONF_COV] >= 0.90 ? "ok-banner" : "warn-banner";
-        setText("banner-text", `BOCPD / PELT — Hazard=${f[G.CP_HAZARD].toFixed(3)} · BOCPD Peak t=${u[G.CP_BOCPD_PEAK]} · Exact PELT=${u[G.CP_PELT_COUNT]} cuts (${u[G.CP_PELT_PRUNED]} pruned) · Holt-Winters Conformal Cov=${(f[G.CP_CONF_COV] * 100).toFixed(1)}% (q=±${f[G.CP_CONF_WIDTH].toFixed(2)})`);
-        setText("banner-right", `COV ${(f[G.CP_CONF_COV] * 100).toFixed(1)}% ≥ 90%`);
+        setText("banner-text", `BOCPD / PELT · h ${f[G.CP_HAZARD].toFixed(3)} · Peak t=${u[G.CP_BOCPD_PEAK]} · PELT ${u[G.CP_PELT_COUNT]} cuts (${u[G.CP_PELT_PRUNED]} pruned) · Conformal ${(f[G.CP_CONF_COV] * 100).toFixed(1)}% (±${f[G.CP_CONF_WIDTH].toFixed(2)})`);
+        setText("banner-right", `COV ${(f[G.CP_CONF_COV] * 100).toFixed(1)}%`);
       } else if (mode === 2) {
         cls = u[G.HMC_DIV] === 0 && f[G.HMC_RHAT] < 1.15 ? "ok-banner" : (u[G.HMC_DIV] > 5 ? "fault-banner" : "warn-banner");
-        setText("banner-text", `HMC / NUTS — ${TARGETS[tgt]} · ε=${f[G.HMC_EPS].toFixed(2)} · |ΔH|=${f[G.HMC_DH_MEAN].toFixed(3)} · Accept=${(f[G.HMC_ACCEPT] * 100).toFixed(1)}% · ESS/grad=${f[G.HMC_ESS_GRAD].toFixed(3)} (${f[G.HMC_GAIN].toFixed(1)}× vs RWMH) · Split-R̂=${f[G.HMC_RHAT].toFixed(3)}`);
-        setText("banner-right", `R̂=${f[G.HMC_RHAT].toFixed(3)} · DIV=${u[G.HMC_DIV]}`);
+        setText("banner-text", `HMC / NUTS · ${TARGETS[tgt]} · ε ${f[G.HMC_EPS].toFixed(2)} · |ΔH| = ${f[G.HMC_DH_MEAN].toFixed(3)} · Acc ${(f[G.HMC_ACCEPT] * 100).toFixed(0)}% · ESS/g ${f[G.HMC_ESS_GRAD].toFixed(3)} (${f[G.HMC_GAIN].toFixed(1)}×) · R̂ ${f[G.HMC_RHAT].toFixed(3)}`);
+        setText("banner-right", `R̂ ${f[G.HMC_RHAT].toFixed(3)} · DIV ${u[G.HMC_DIV]}`);
       } else {
         cls = u[G.DAG_PARADOX] ? "warn-banner" : (u[G.DAG_BD_VALID] ? "ok-banner" : "info-banner");
         const sepStr = u[G.DAG_DSEP] ? "D-SEPARATED" : "D-CONNECTED";
-        setText("banner-text", `PEARL CAUSAL DAG — ${GRAPHS[dag]} (${formatCondSet(dag, cond)}) · Bayes-Ball: ${sepStr} · True=${f[G.DAG_TRUE_ATE].toFixed(2)} · Naive=${f[G.DAG_NAIVE_ATE].toFixed(2)} · Backdoor=${f[G.DAG_BD_ATE].toFixed(2)} · IPW=${f[G.DAG_IPW_ATE].toFixed(2)} · AIPW=${f[G.DAG_AIPW_ATE].toFixed(2)}`);
-        setText("banner-right", u[G.DAG_PARADOX] ? "SIMPSON REVERSAL!" : sepStr);
+        setText("banner-text", `PEARL DAG · ${GRAPHS[dag]} (${formatCondSet(dag, cond)}) · ${sepStr} · True ${f[G.DAG_TRUE_ATE].toFixed(2)} · Naive ${f[G.DAG_NAIVE_ATE].toFixed(2)} · BD ${f[G.DAG_BD_ATE].toFixed(2)} · IPW ${f[G.DAG_IPW_ATE].toFixed(2)} · AIPW ${f[G.DAG_AIPW_ATE].toFixed(2)}`);
+        setText("banner-right", u[G.DAG_PARADOX] ? "SIMPSON FLIP" : sepStr);
       }
       banner.className = "status-banner " + cls;
     }
@@ -205,7 +215,18 @@
       setText("k2-k", "Backdoor/IPW/AIPW"); setText("k2-v", `${f[G.DAG_BD_ATE].toFixed(2)} / ${f[G.DAG_IPW_ATE].toFixed(2)} / ${f[G.DAG_AIPW_ATE].toFixed(2)}`);
     }
     setText("k3-k", "Static Slab & FPS");
-    setText("k3-v", `${slab} KiB (0 alloc) · ${fps.toFixed(1)} FPS`);
+    setText("k3-v", `${slab} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+  }
+
+  function fitText(str, maxW) {
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + "…").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + "…" : "";
   }
 
   function box(x, y, w, h, title, right) {
@@ -213,19 +234,23 @@
     ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = C.raised; ctx.fillRect(x + 1, y + 1, w - 2, 19);
-    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
-    ctx.fillText(title, x + 8, y + 14);
+    let rightW = 0;
     if (right) {
-      ctx.fillStyle = C.signal; ctx.font = MONO; ctx.textAlign = "right";
+      ctx.font = MONO;
+      rightW = ctx.measureText(right).width + 12;
+      ctx.fillStyle = C.signal; ctx.textAlign = "right";
       ctx.fillText(right, x + w - 8, y + 14);
       ctx.textAlign = "left";
     }
+    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
+    ctx.fillText(fitText(title, Math.max(40, w - 16 - rightW)), x + 8, y + 14);
   }
 
   function blitFb(offBytes, x, y, w, h) {
+    if (!offImg) return;
     const view = new Uint8ClampedArray(memory.buffer, basePtr + offBytes, IMG_W * IMG_H * 4);
-    const img = new ImageData(new Uint8ClampedArray(view), IMG_W, IMG_H);
-    offCtx.putImageData(img, 0, 0);
+    offImg.data.set(view);
+    offCtx.putImageData(offImg, 0, 0);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offCanvas, x, y, w, h);
@@ -248,12 +273,25 @@
     const gx = x + 12, gy = y + 26, gw = lw - 24, gh = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(gx, gy, gw, gh);
     ctx.strokeStyle = C.rule; ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, gh - 1);
-    const mx = (vx) => gx + ((vx + 4.0) / 8.0) * gw;
-    const my = (vy) => gy + ((3.0 - vy) / 6.0) * gh;
-    // Radar range rings around (0,0)
+    let minX = -2.2, maxX = 2.2, minY = -1.6, maxY = 2.6;
+    for (const arr of [tr, ekf, ukf, rts]) {
+      for (let i = 0; i < 24; i++) {
+        const vx = arr[i * 2], vy = arr[i * 2 + 1];
+        if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
+        if (vy < minY) minY = vy; if (vy > maxY) maxY = vy;
+      }
+    }
+    const padX = Math.max(0.5, (maxX - minX) * 0.12);
+    const padY = Math.max(0.5, (maxY - minY) * 0.14);
+    minX -= padX; maxX += padX; minY -= padY; maxY += padY;
+    const spanX = Math.max(1e-3, maxX - minX), spanY = Math.max(1e-3, maxY - minY);
+    const mx = (vx) => gx + ((vx - minX) / spanX) * gw;
+    const my = (vy) => gy + ((maxY - vy) / spanY) * gh;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(gx + 1, gy + 1, gw - 2, gh - 2); ctx.clip();
     ctx.strokeStyle = "#1c2226"; ctx.lineWidth = 1;
-    [1.0, 2.0, 3.0].forEach((rad) => {
-      ctx.beginPath(); ctx.ellipse(mx(0), my(0), (rad / 8.0) * gw, (rad / 6.0) * gh, 0, 0, Math.PI * 2); ctx.stroke();
+    [1.0, 2.0, 3.0, 4.0].forEach((rad) => {
+      ctx.beginPath(); ctx.ellipse(mx(0), my(0), (rad / spanX) * gw, (rad / spanY) * gh, 0, 0, Math.PI * 2); ctx.stroke();
     });
     ctx.fillStyle = C.signal; ctx.beginPath(); ctx.arc(mx(0), my(0), 4, 0, Math.PI * 2); ctx.fill();
     const drawPoly = (arr, col, lw0, dash) => {
@@ -269,6 +307,11 @@
     drawPoly(ekf, C.fault, 1.8, null);
     drawPoly(ukf, C.ok, 2.2, null);
     drawPoly(rts, C.warn, 1.8, null);
+    if (!reducedMotion) {
+      const idx = Math.floor((phaseTime * 5) % 24);
+      ctx.fillStyle = C.ok; ctx.beginPath(); ctx.arc(mx(ukf[idx * 2]), my(ukf[idx * 2 + 1]), 3.5, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
     ctx.font = MONO;
     ctx.fillStyle = C.info; ctx.fillText("┄ True", gx + 4, y + topH - 6);
     ctx.fillStyle = C.fault; ctx.fillText("■ EKF", gx + 62, y + topH - 6);
@@ -364,7 +407,7 @@
     ctx.fillStyle = C.signal; ctx.fillText(`┄ PELT (${nCuts} cuts)`, gx + 216, y + topH - 6);
 
     const rx = x + lw + gap;
-    box(rx, y, rw, topH, `ADAMS-MACKAY BOCPD RUN-LENGTH POSTERIOR (h=${f[G.CP_HAZARD].toFixed(3)})`, `PEAK t=${u[G.CP_BOCPD_PEAK]}`);
+    box(rx, y, rw, topH, `ADAMS-MACKAY BOCPD RUN-LENGTH (h=${f[G.CP_HAZARD].toFixed(3)})`, `PEAK t=${u[G.CP_BOCPD_PEAK]}`);
     blitFb(OFF.FB_L, rx + 8, y + 26, rw - 16, topH - 34);
 
     const by = y + topH + gap;
@@ -508,7 +551,7 @@
     ctx.fillText(`Backdoor Criterion: ${u[G.DAG_BD_VALID] ? "VALID ADJUSTMENT SET ✓" : "BLOCKED / INVALID — ADJUST Z"}`, gx + 4, y + topH - 5);
 
     const rx = x + lw + gap;
-    box(rx, y, rw, topH, `SIMPSON'S PARADOX // NAIVE vs BACKDOOR / IPW / AIPW (γ=${f[G.DAG_CONF].toFixed(2)})`, u[G.DAG_PARADOX] ? "SIGN FLIP!" : `TRUE=${f[G.DAG_TRUE_ATE].toFixed(2)}`);
+    box(rx, y, rw, topH, `SIMPSON'S PARADOX · NAIVE vs BD / IPW / AIPW`, u[G.DAG_PARADOX] ? "SIGN FLIP!" : `TRUE ${f[G.DAG_TRUE_ATE].toFixed(2)}`);
     const bx = rx + 12, by0 = y + 30, bw0 = rw - 24;
     const zeroX = bx + 110 + (bw0 - 170) * 0.5;
     const scale = (bw0 - 170) / 8.0;
@@ -541,14 +584,15 @@
 
     const by = y + topH + gap;
     box(x, by, lw, botH, "CAUSAL IDENTIFICATION & ESTIMATOR SUMMARY", `N=160 · 4 STRATA`);
+    const maxLineW = lw - 20;
     ctx.font = MONO; ctx.fillStyle = C.ink;
-    ctx.fillText(`Graph: ${GRAPHS[dag]} · Query: X ⊥ Y | ${formatCondSet(dag, zMask)} -> ${u[G.DAG_DSEP] ? "D-SEPARATED" : "D-CONNECTED"}`, x + 10, by + 40);
+    ctx.fillText(fitText(`Graph: ${GRAPHS[dag]} · Query: X ⊥ Y | ${formatCondSet(dag, zMask)} → ${u[G.DAG_DSEP] ? "D-SEPARATED" : "D-CONNECTED"}`, maxLineW), x + 10, by + 40);
     ctx.fillStyle = u[G.DAG_PARADOX] ? C.fault : C.ok;
-    ctx.fillText(`Naive Observational Diff: ${(f[G.DAG_NAIVE_ATE] >= 0 ? "+" : "") + f[G.DAG_NAIVE_ATE].toFixed(3)} ${u[G.DAG_PARADOX] ? "(SIMPSON SIGN REVERSAL!)" : ""}`, x + 10, by + 62);
+    ctx.fillText(fitText(`Naive Obs Diff: ${(f[G.DAG_NAIVE_ATE] >= 0 ? "+" : "") + f[G.DAG_NAIVE_ATE].toFixed(3)} ${u[G.DAG_PARADOX] ? "(SIMPSON SIGN REVERSAL!)" : ""}`, maxLineW), x + 10, by + 62);
     ctx.fillStyle = C.ok;
-    ctx.fillText(`Backdoor=${f[G.DAG_BD_ATE].toFixed(3)} · IPW=${f[G.DAG_IPW_ATE].toFixed(3)} · AIPW=${f[G.DAG_AIPW_ATE].toFixed(3)} (True=${f[G.DAG_TRUE_ATE].toFixed(3)})`, x + 10, by + 84);
+    ctx.fillText(fitText(`Backdoor ${f[G.DAG_BD_ATE].toFixed(3)} · IPW ${f[G.DAG_IPW_ATE].toFixed(3)} · AIPW ${f[G.DAG_AIPW_ATE].toFixed(3)} (True ${f[G.DAG_TRUE_ATE].toFixed(3)})`, maxLineW), x + 10, by + 84);
     ctx.fillStyle = C.muted;
-    ctx.fillText("Tip: Toggle Conditioning Set Z buttons to test Chain / Fork / Collider / M-Bias.", x + 10, by + 106);
+    ctx.fillText(fitText("Tip: Toggle Conditioning Set Z to test Chain / Fork / Collider / M-Bias.", maxLineW), x + 10, by + 106);
 
     box(rx, by, rw, botH, "48×32 SLAB FBs (STRATA SCATTER / ATE BARS)", "LINEAR MEM");
     const fw = Math.floor((rw - 24) / 2);
@@ -593,15 +637,16 @@
   function resize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(640, Math.floor(r.width));
-    H = Math.max(400, Math.floor(r.height));
+    W = Math.max(520, Math.floor(r.width));
+    H = Math.max(360, Math.floor(r.height));
     stage.width = Math.floor(W * dpr);
     stage.height = Math.floor(H * dpr);
     renderStage();
   }
 
-  function refresh() { syncDom(); renderStage(); }
+  function refresh() { syncDom(true); renderStage(); }
 
   function mcpCall(req) {
     const id = req && req.id !== undefined ? req.id : 1;
@@ -697,10 +742,25 @@
 
   function tick(ts) {
     if (wasm && lastTs) {
-      const dt = Math.min(0.05, Math.max(0.008, (ts - lastTs) / 1000));
-      wasm.step_studio(dt);
-      if (gU32()[G.RUN]) refresh();
-      else setText("b-hash", hex32(wasm.get_hash()));
+      const dt = Math.min(0.1, Math.max(0.004, (ts - lastTs) / 1000));
+      const instFps = Math.min(144, Math.max(1, 1 / dt));
+      smoothFps = smoothFps * 0.9 + instFps * 0.1;
+      const running = !reducedMotion && gU32()[G.RUN] !== 0;
+      if (running) {
+        phaseTime += dt;
+        trialAccum += dt;
+        if (trialAccum >= TRIAL_PERIOD) {
+          trialAccum = trialAccum % TRIAL_PERIOD;
+          wasm.step_studio(dt);
+          syncDom(false);
+        }
+      }
+      fpsDomAccum += dt;
+      if (fpsDomAccum >= 0.45) {
+        fpsDomAccum = 0;
+        syncDom(false);
+      }
+      renderStage();
     }
     lastTs = ts;
     requestAnimationFrame(tick);
@@ -760,6 +820,9 @@
 
       wireUi();
       window.addEventListener("resize", resize);
+      if (typeof ResizeObserver !== "undefined" && stage && stage.parentElement) {
+        new ResizeObserver(() => resize()).observe(stage.parentElement);
+      }
       resize();
       refresh();
       setText("mcp-out", JSON.stringify(buildState(), null, 2));

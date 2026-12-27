@@ -60,10 +60,23 @@
   let basePtr = 0, snapPtr = 0;
   let wasmBytes = 0, importCount = 0, exportCount = 0;
   let W = 960, H = 600, dpr = 1, lastTs = 0, reducedMotion = false;
+  let smoothFps = 60.0, trialAccum = 0, fpsDomAccum = 0, lastDomKey = "";
+  const TRIAL_PERIOD = 1.45;
+
+  const anim = {
+    init: false,
+    ldpcPost: new Float32Array(24),
+    ldpcChan: new Float32Array(24),
+    polarZ: new Float32Array(32),
+    polarPm: new Float32Array(8),
+    turboApp: new Float32Array(32),
+    ltRip: new Float32Array(32),
+  };
 
   const offCanvas = document.createElement("canvas");
   offCanvas.width = IMG_W; offCanvas.height = IMG_H;
   const offCtx = offCanvas.getContext("2d");
+  const offImg = offCtx ? offCtx.createImageData(IMG_W, IMG_H) : null;
 
   const gU32 = () => new Uint32Array(memory.buffer, basePtr, 64);
   const gF32 = () => new Float32Array(memory.buffer, basePtr, 64);
@@ -115,19 +128,48 @@
     };
   }
 
-  function syncDom() {
+  function syncAnim(snapNow, dt) {
+    if (!memory) return;
+    const postL = new Float32Array(memory.buffer, basePtr + OFF.LDPC_POST_LLR, 24);
+    const chanL = new Float32Array(memory.buffer, basePtr + OFF.LDPC_CHAN_LLR, 24);
+    const zArr = new Float32Array(memory.buffer, basePtr + OFF.POLAR_Z, 32);
+    const pms = new Float32Array(memory.buffer, basePtr + OFF.POLAR_PM, 8);
+    const appL = new Float32Array(memory.buffer, basePtr + OFF.TURBO_APP_LLR, 32);
+    const rip = new Float32Array(memory.buffer, basePtr + OFF.LT_RIPPLE, 32);
+    const instant = snapNow || reducedMotion || !anim.init;
+    const k = instant ? 1 : (1 - Math.exp(-Math.min(0.1, Math.max(0.008, dt || 0.016)) * 14));
+    const lerpArr = (dst, src) => {
+      for (let i = 0; i < dst.length; i++) dst[i] = instant ? src[i] : dst[i] + (src[i] - dst[i]) * k;
+    };
+    lerpArr(anim.ldpcPost, postL);
+    lerpArr(anim.ldpcChan, chanL);
+    lerpArr(anim.polarZ, zArr);
+    lerpArr(anim.polarPm, pms);
+    lerpArr(anim.turboApp, appL);
+    lerpArr(anim.ltRip, rip);
+    anim.init = true;
+  }
+
+  function syncDom(force) {
     const u = gU32(), f = gF32();
     const st = wasm.get_stage();
+    const domKey = `${st}:${u[G.FRAME]}:${u[G.RUN]}:${wasm.get_hash()}`;
+    if (!force && domKey === lastDomKey) {
+      setText("k3-v", `${u[G.SLAB_KIB]} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+      return;
+    }
+    lastDomKey = domKey;
     const lAlg = u[G.LDPC_ALGO] % 4;
     const pList = u[G.POLAR_LIST];
     const tAlg = u[G.TURBO_ALGO] % 2;
-    const slab = u[G.SLAB_KIB], fps = f[G.RENDER_FPS];
+    const slab = u[G.SLAB_KIB];
 
     setText("b-hash", hex32(wasm.get_hash()));
     setText("b-slab", `${slab} KiB · ${u[G.HEAP_ALLOCS]} allocs`);
     setText("ctl-sub", "stage=" + STAGES[st]);
     for (let i = 0; i < 4; i++) {
       toggleCls("stage-" + i, "active", i === st);
+      toggleCls("grp-" + i, "active", i === st);
       const t = $("stage-" + i); if (t) t.setAttribute("aria-selected", String(i === st));
     }
     for (let a = 0; a < 4; a++) toggleCls("btn-ldpc-" + a, "active", a === lAlg);
@@ -164,22 +206,22 @@
       if (st === 0) {
         const syn = wasm.get_ldpc_syndrome();
         cls = syn === 0 ? "ok-banner" : (syn <= 3 ? "warn-banner" : "fault-banner");
-        setText("banner-text", `LDPC BP (${LDPC_ALGOS[lAlg]}) — Eb/N0=${f[G.LDPC_EBN0].toFixed(1)} dB · Syndrome ${wasm.get_ldpc_init_syndrome()}→${syn}/12 in ${wasm.get_ldpc_iters()} iters · BER=${wasm.get_ldpc_ber().toFixed(3)} (raw ${f[G.LDPC_RAW_BER].toFixed(3)}) · Mean |LLR|=${wasm.get_ldpc_mean_llr().toFixed(2)}`);
+        setText("banner-text", `LDPC BP (${LDPC_ALGOS[lAlg]}) · Eb/N0 ${f[G.LDPC_EBN0].toFixed(1)} dB · Synd ${wasm.get_ldpc_init_syndrome()}→${syn}/12 (${wasm.get_ldpc_iters()} it) · BER ${wasm.get_ldpc_ber().toFixed(3)} (raw ${f[G.LDPC_RAW_BER].toFixed(3)}) · |LLR| = ${wasm.get_ldpc_mean_llr().toFixed(2)}`);
         setText("banner-right", syn === 0 ? "CONVERGED · SYND 0" : `SYNDROME ${syn}/12`);
       } else if (st === 1) {
         const crc = u[G.POLAR_CRC_OK];
         cls = crc ? "ok-banner" : (wasm.get_polar_scl_errors() <= 2 ? "warn-banner" : "fault-banner");
-        setText("banner-text", `POLAR CA-SCL (N=32, L=${pList}) — Es/N0=${f[G.POLAR_EBN0].toFixed(1)} dB · Polarized=${(wasm.get_polar_polarized_frac() * 100).toFixed(1)}% (${wasm.get_polar_good_count()} good / ${wasm.get_polar_bad_count()} bad) · SC PM=${wasm.get_polar_sc_pm().toFixed(2)} (${wasm.get_polar_sc_errors()} err) vs SCL PM=${wasm.get_polar_scl_pm().toFixed(2)} (${wasm.get_polar_scl_errors()} err)`);
+        setText("banner-text", `POLAR CA-SCL (N=32, L=${pList}) · Es/N0 ${f[G.POLAR_EBN0].toFixed(1)} dB · Pol ${(wasm.get_polar_polarized_frac() * 100).toFixed(0)}% (${wasm.get_polar_good_count()}G/${wasm.get_polar_bad_count()}B) · SC PM ${wasm.get_polar_sc_pm().toFixed(2)} (${wasm.get_polar_sc_errors()}e) vs SCL ${wasm.get_polar_scl_pm().toFixed(2)} (${wasm.get_polar_scl_errors()}e)`);
         setText("banner-right", crc ? "CRC-8 PASS ✓" : "CRC-8 MISS");
       } else if (st === 2) {
         const gap = wasm.get_turbo_tunnel_gap();
         cls = wasm.get_turbo_ber() === 0 ? "ok-banner" : (gap > 0 ? "info-banner" : "warn-banner");
-        setText("banner-text", `TURBO EXIT / BCJR (${TURBO_ALGOS[tAlg]}) — Eb/N0=${f[G.TURBO_EBN0].toFixed(1)} dB · I_A=${wasm.get_turbo_ia().toFixed(3)} → I_E=${wasm.get_turbo_ie().toFixed(3)} · Tunnel Gap=${gap >= 0 ? "+" : ""}${gap.toFixed(3)} · BER=${wasm.get_turbo_ber().toFixed(3)} (raw ${f[G.TURBO_RAW_BER].toFixed(3)}) in ${wasm.get_turbo_iters()} iters`);
+        setText("banner-text", `TURBO EXIT / BCJR (${TURBO_ALGOS[tAlg]}) · Eb/N0 ${f[G.TURBO_EBN0].toFixed(1)} dB · I_A ${wasm.get_turbo_ia().toFixed(3)} → I_E ${wasm.get_turbo_ie().toFixed(3)} · Gap ${gap >= 0 ? "+" : ""}${gap.toFixed(3)} · BER ${wasm.get_turbo_ber().toFixed(3)} (${wasm.get_turbo_iters()} it)`);
         setText("banner-right", gap > 0 ? "TUNNEL OPEN" : "TUNNEL PINCHED");
       } else {
         const rec = wasm.get_lt_inact_recovered();
         cls = rec === 24 ? "ok-banner" : (rec >= 18 ? "warn-banner" : "fault-banner");
-        setText("banner-text", `FOUNTAIN LT / RAPTOR-LITE (K=24, S=${u[G.LT_PRECODE]}) — ${u[G.LT_DROPLETS]} droplets (+${(wasm.get_lt_overhead() * 100).toFixed(1)}% ovh) · Peeled=${wasm.get_lt_peeled_recovered()}/24 → Inactivation=${rec}/24 (+${wasm.get_lt_inactivated()} GE) · Peak Ripple=${wasm.get_lt_max_ripple()} · E[deg]=${wasm.get_lt_exp_degree().toFixed(2)}`);
+        setText("banner-text", `FOUNTAIN LT / RAPTOR (K=24, S=${u[G.LT_PRECODE]}) · ${u[G.LT_DROPLETS]} rx (+${(wasm.get_lt_overhead() * 100).toFixed(0)}%) · BP ${wasm.get_lt_peeled_recovered()}/24 → GE ${rec}/24 (+${wasm.get_lt_inactivated()}) · Ripple ${wasm.get_lt_max_ripple()} · E[d] = ${wasm.get_lt_exp_degree().toFixed(2)}`);
         setText("banner-right", rec === 24 ? "24/24 RECOVERED ✓" : `${rec}/24 RANK`);
       }
       banner.className = "status-banner " + cls;
@@ -200,10 +242,21 @@
     } else {
       setText("k0-k", "Peeled vs Inact"); setText("k0-v", `${wasm.get_lt_peeled_recovered()}/24 → ${wasm.get_lt_inact_recovered()}/24 (+${wasm.get_lt_inactivated()})`);
       setText("k1-k", "Overhead & Droplets"); setText("k1-v", `+${(wasm.get_lt_overhead() * 100).toFixed(1)}% · ${u[G.LT_DROPLETS]} rx`);
-      setText("k2-k", "Ripple & E[Degree]"); setText("k2-v", `peak ${wasm.get_lt_max_ripple()} · E[d]=${wasm.get_lt_exp_degree().toFixed(2)}`);
+      setText("k2-k", "Ripple & E[Degree]"); setText("k2-v", `peak ${wasm.get_lt_max_ripple()} · E[d] = ${wasm.get_lt_exp_degree().toFixed(2)}`);
     }
     setText("k3-k", "Static Slab & FPS");
-    setText("k3-v", `${slab} KiB (0 alloc) · ${fps.toFixed(1)} FPS`);
+    setText("k3-v", `${slab} KiB (0 alloc) · ${smoothFps.toFixed(1)} FPS`);
+  }
+
+  function fitText(str, maxW) {
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + "…").width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + "…" : "";
   }
 
   function box(x, y, w, h, title, right) {
@@ -211,19 +264,23 @@
     ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     ctx.fillStyle = C.raised; ctx.fillRect(x + 1, y + 1, w - 2, 19);
-    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
-    ctx.fillText(title, x + 8, y + 14);
+    let rightW = 0;
     if (right) {
-      ctx.fillStyle = C.signal; ctx.font = MONO; ctx.textAlign = "right";
+      ctx.font = MONO;
+      rightW = ctx.measureText(right).width + 12;
+      ctx.fillStyle = C.signal; ctx.textAlign = "right";
       ctx.fillText(right, x + w - 8, y + 14);
       ctx.textAlign = "left";
     }
+    ctx.fillStyle = C.ink; ctx.font = MONO_B; ctx.textAlign = "left";
+    ctx.fillText(fitText(title, Math.max(40, w - 16 - rightW)), x + 8, y + 14);
   }
 
   function blitFb(offBytes, x, y, w, h) {
+    if (!offImg) return;
     const view = new Uint8ClampedArray(memory.buffer, basePtr + offBytes, IMG_W * IMG_H * 4);
-    const img = new ImageData(new Uint8ClampedArray(view), IMG_W, IMG_H);
-    offCtx.putImageData(img, 0, 0);
+    offImg.data.set(view);
+    offCtx.putImageData(offImg, 0, 0);
     ctx.save();
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offCanvas, x, y, w, h);
@@ -236,13 +293,13 @@
     const u = gU32(), f = gF32();
     const syndT = new Float32Array(memory.buffer, basePtr + OFF.LDPC_SYND_T, 16);
     const llrT = new Float32Array(memory.buffer, basePtr + OFF.LDPC_LLR_T, 16);
-    const postL = new Float32Array(memory.buffer, basePtr + OFF.LDPC_POST_LLR, 24);
-    const chanL = new Float32Array(memory.buffer, basePtr + OFF.LDPC_CHAN_LLR, 24);
+    const postL = anim.ldpcPost;
+    const chanL = anim.ldpcChan;
     const chkSat = new Uint32Array(memory.buffer, basePtr + OFF.LDPC_CHK_SAT, 12);
     const gap = 8, topH = Math.floor(h * 0.56), botH = h - topH - gap;
     const lw = Math.floor((w - gap) * 0.58), rw = w - lw - gap;
 
-    box(x, y, lw, topH, `QC-LDPC(24,12) VARIABLE NODE POSTERIOR vs CHANNEL LLRs`, `${LDPC_ALGOS[u[G.LDPC_ALGO] % 4]} · Eb/N0=${f[G.LDPC_EBN0].toFixed(1)}dB`);
+    box(x, y, lw, topH, `QC-LDPC(24,12) VARIABLE NODE POSTERIOR vs CHANNEL LLRs`, `${LDPC_ALGOS[u[G.LDPC_ALGO] % 4]} · Eb/N0 ${f[G.LDPC_EBN0].toFixed(1)}dB`);
     const gx = x + 36, gy = y + 26, gw = lw - 48, gh = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(gx, gy, gw, gh);
     ctx.strokeStyle = C.rule; ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, gh - 1);
@@ -254,10 +311,8 @@
       const cv = Math.max(-24, Math.min(24, chanL[v]));
       const ph = (lv / 26) * (gh * 0.52);
       const ch = (cv / 26) * (gh * 0.52);
-      // Channel LLR ghost bar
       ctx.fillStyle = "rgba(156, 203, 219, 0.28)";
       ctx.fillRect(gx + v * bw + 2, ch >= 0 ? midY - ch : midY, Math.max(4, bw - 4), Math.abs(ch));
-      // Posterior LLR solid bar
       ctx.fillStyle = lv >= 0 ? C.ok : C.fault;
       ctx.fillRect(gx + v * bw + 4, ph >= 0 ? midY - ph : midY, Math.max(3, bw - 8), Math.abs(ph));
     }
@@ -267,6 +322,7 @@
     ctx.fillStyle = C.info; ctx.fillText("■ Channel LLR (AWGN)", gx + 230, y + topH - 6);
 
     const rx = x + lw + gap;
+    const iters = wasm.get_ldpc_iters();
     box(rx, y, rw, topH, "SYNDROME & MEAN |LLR| CONVERGENCE", `SYND ${wasm.get_ldpc_init_syndrome()}→${wasm.get_ldpc_syndrome()}`);
     const sx = rx + 30, sy = y + 26, sw = rw - 42, sh = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(sx, sy, sw, sh);
@@ -274,18 +330,24 @@
     const mx = (i) => sx + (i / 15) * sw;
     const myS = (v) => sy + sh - (Math.min(12, v) / 12) * (sh - 10) - 5;
     const myL = (v) => sy + sh - (Math.min(28, v) / 28) * (sh - 10) - 5;
-    ctx.strokeStyle = C.signal; ctx.lineWidth = 2.2; ctx.beginPath();
-    for (let i = 0; i < 16; i++) { if (i === 0) ctx.moveTo(mx(i), myS(syndT[i])); else ctx.lineTo(mx(i), myS(syndT[i])); }
-    ctx.stroke();
+    ctx.strokeStyle = "rgba(48,53,57,0.65)"; ctx.lineWidth = 1;
+    [3, 6, 9].forEach((g) => { ctx.beginPath(); ctx.moveTo(sx, myS(g)); ctx.lineTo(sx + sw, myS(g)); ctx.stroke(); });
     ctx.strokeStyle = C.info; ctx.lineWidth = 1.8; ctx.beginPath();
     for (let i = 0; i < 16; i++) { if (i === 0) ctx.moveTo(mx(i), myL(llrT[i])); else ctx.lineTo(mx(i), myL(llrT[i])); }
     ctx.stroke();
+    ctx.strokeStyle = C.signal; ctx.lineWidth = 2.2; ctx.beginPath();
+    for (let i = 0; i < 16; i++) { if (i === 0) ctx.moveTo(mx(i), myS(syndT[i])); else ctx.lineTo(mx(i), myS(syndT[i])); }
+    ctx.stroke();
+    const convIdx = Math.min(15, iters);
+    ctx.fillStyle = C.signal;
+    ctx.beginPath(); ctx.arc(mx(0), myS(syndT[0]), 3, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(mx(convIdx), myS(syndT[convIdx]), 3.5, 0, Math.PI * 2); ctx.fill();
     ctx.font = MONO; ctx.fillStyle = C.muted; ctx.fillText("12", rx + 10, sy + 10); ctx.fillText("0", rx + 14, sy + sh);
     ctx.fillStyle = C.signal; ctx.fillText("■ Syndrome Wt", sx + 4, y + topH - 6);
     ctx.fillStyle = C.info; ctx.fillText("■ Mean |LLR|", sx + 108, y + topH - 6);
 
     const by = y + topH + gap;
-    box(x, by, lw, botH, "TANNER GRAPH PARITY CHECK NODES (M=12, GIRTH 6, 0 FOUR-CYCLES)", `${wasm.get_ldpc_syndrome() === 0 ? "ALL SATISFIED ✓" : wasm.get_ldpc_syndrome() + " UNSAT"}`);
+    box(x, by, lw, botH, "TANNER GRAPH PARITY CHECK NODES (M=12, GIRTH 6)", `${wasm.get_ldpc_syndrome() === 0 ? "ALL SATISFIED ✓" : wasm.get_ldpc_syndrome() + " UNSAT"}`);
     const cw = Math.floor((lw - 28) / 12);
     for (let c = 0; c < 12; c++) {
       const cx = x + 14 + c * cw, cy = by + 34;
@@ -303,7 +365,7 @@
     }
     ctx.textAlign = "left";
     ctx.font = MONO; ctx.fillStyle = C.sec;
-    ctx.fillText(`Base 3×6 QC (Z=4, 60 edges) · Raw BER=${f[G.LDPC_RAW_BER].toFixed(3)} → Decoded BER=${wasm.get_ldpc_ber().toFixed(3)} · Mean |LLR|=${wasm.get_ldpc_mean_llr().toFixed(2)}`, x + 14, by + botH - 14);
+    ctx.fillText(`Base 3×6 QC (Z=4, 60 edges) · Raw BER ${f[G.LDPC_RAW_BER].toFixed(3)} → Decoded ${wasm.get_ldpc_ber().toFixed(3)} · Mean |LLR| = ${wasm.get_ldpc_mean_llr().toFixed(2)}`, x + 14, by + botH - 14);
 
     box(rx, by, rw, botH, "48×32 SLAB FBs (LLR BARS / SYNDROME)", "LINEAR MEM");
     const fw = Math.floor((rw - 24) / 2);
@@ -313,15 +375,15 @@
 
   function drawPolarStage(x, y, w, h) {
     const u = gU32(), f = gF32();
-    const zArr = new Float32Array(memory.buffer, basePtr + OFF.POLAR_Z, 32);
+    const zArr = anim.polarZ;
     const infoM = new Uint32Array(memory.buffer, basePtr + OFF.POLAR_INFO_MASK, 32);
-    const pms = new Float32Array(memory.buffer, basePtr + OFF.POLAR_PM, 8);
+    const pms = anim.polarPm;
     const hist = new Float32Array(memory.buffer, basePtr + OFF.POLAR_HIST, 10);
     const listSz = u[G.POLAR_LIST];
     const gap = 8, topH = Math.floor(h * 0.56), botH = h - topH - gap;
     const lw = Math.floor((w - gap) * 0.58), rw = w - lw - gap;
 
-    box(x, y, lw, topH, `ARIKAN BHATTACHARYYA POLARIZATION Z_i (N=32 · Es/N0=${f[G.POLAR_EBN0].toFixed(1)}dB)`, `POLARIZED ${(wasm.get_polar_polarized_frac() * 100).toFixed(0)}%`);
+    box(x, y, lw, topH, `ARIKAN BHATTACHARYYA POLARIZATION Z_i (N=32 · Es/N0 ${f[G.POLAR_EBN0].toFixed(1)}dB)`, `POLARIZED ${(wasm.get_polar_polarized_frac() * 100).toFixed(0)}%`);
     const gx = x + 32, gy = y + 26, gw = lw - 44, gh = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(gx, gy, gw, gh);
     ctx.strokeStyle = C.rule; ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, gh - 1);
@@ -346,18 +408,18 @@
     for (let p = 0; p < listSz; p++) maxPm = Math.max(maxPm, pms[p] * 1.15);
     const pbw = pw / Math.max(4, listSz);
     for (let p = 0; p < listSz; p++) {
-      const bh = Math.max(4, (pms[p] / maxPm) * (ph - 18));
+      const bh = Math.max(4, (Math.max(0, pms[p]) / maxPm) * (ph - 18));
       ctx.fillStyle = p === 0 ? C.ok : C.info;
       ctx.fillRect(px + p * pbw + 6, py + ph - 4 - bh, Math.max(8, pbw - 12), bh);
       ctx.fillStyle = C.ink; ctx.font = MONO; ctx.textAlign = "center";
       ctx.fillText(`P${p}`, px + p * pbw + pbw * 0.5, y + topH - 6);
       ctx.fillStyle = C.sec;
-      ctx.fillText(pms[p].toFixed(1), px + p * pbw + pbw * 0.5, py + ph - 8 - bh);
+      ctx.fillText(Math.max(0, pms[p]).toFixed(1), px + p * pbw + pbw * 0.5, py + ph - 8 - bh);
     }
     ctx.textAlign = "left";
 
     const by = y + topH + gap;
-    box(x, by, lw, botH, "10-BIN POLARIZATION HISTOGRAM & SC vs CA-SCL COMPARISON", `SC ${wasm.get_polar_sc_errors()} vs SCL ${wasm.get_polar_scl_errors()} ERR`);
+    box(x, by, lw, botH, "10-BIN POLARIZATION HISTOGRAM & SC vs CA-SCL", `SC ${wasm.get_polar_sc_errors()} vs SCL ${wasm.get_polar_scl_errors()} ERR`);
     const hx = x + 14, hy = by + 26, hw = lw - 28, hh = botH - 54;
     ctx.fillStyle = C.bed; ctx.fillRect(hx, hy, hw, hh);
     ctx.strokeStyle = C.rule; ctx.strokeRect(hx + 0.5, hy + 0.5, hw - 1, hh - 1);
@@ -370,7 +432,7 @@
       ctx.fillRect(hx + b0 * hbw + 4, hy + hh - 2 - bh, Math.max(6, hbw - 8), bh);
     }
     ctx.font = MONO; ctx.fillStyle = C.sec;
-    ctx.fillText(`SC (L=1): PM=${wasm.get_polar_sc_pm().toFixed(2)}, err=${wasm.get_polar_sc_errors()}   |   CA-SCL (L=${listSz}): PM=${wasm.get_polar_scl_pm().toFixed(2)}, err=${wasm.get_polar_scl_errors()}, CRC-8=${u[G.POLAR_CRC_OK] ? "PASS" : "FAIL"}`, hx + 2, by + botH - 8);
+    ctx.fillText(`SC (L=1): PM ${wasm.get_polar_sc_pm().toFixed(2)}, err ${wasm.get_polar_sc_errors()}  |  CA-SCL (L=${listSz}): PM ${wasm.get_polar_scl_pm().toFixed(2)}, err ${wasm.get_polar_scl_errors()}, CRC-8 ${u[G.POLAR_CRC_OK] ? "PASS" : "FAIL"}`, hx + 2, by + botH - 8);
 
     box(rx, by, rw, botH, "48×32 SLAB FBs (Z_i SPECTRUM / PATH PMs)", "LINEAR MEM");
     const fw = Math.floor((rw - 24) / 2);
@@ -384,39 +446,42 @@
     const exY = new Float32Array(memory.buffer, basePtr + OFF.TURBO_EXIT_Y, 16);
     const trA = new Float32Array(memory.buffer, basePtr + OFF.TURBO_TRAJ_IA, 16);
     const trE = new Float32Array(memory.buffer, basePtr + OFF.TURBO_TRAJ_IE, 16);
-    const appL = new Float32Array(memory.buffer, basePtr + OFF.TURBO_APP_LLR, 32);
+    const appL = anim.turboApp;
     const gap = 8, topH = Math.floor(h * 0.58), botH = h - topH - gap;
     const lw = Math.floor((w - gap) * 0.55), rw = w - lw - gap;
 
-    box(x, y, lw, topH, `TURBO EXIT CHART — BCJR T₁(I_A) vs T₂⁻¹(I_E) & STAIRCASE`, `GAP=${wasm.get_turbo_tunnel_gap().toFixed(3)}`);
+    box(x, y, lw, topH, `TURBO EXIT CHART — BCJR T₁(I_A) vs T₂⁻¹(I_E)`, `GAP ${wasm.get_turbo_tunnel_gap().toFixed(3)}`);
     const ex = x + 36, ey = y + 26, ew = lw - 48, eh = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(ex, ey, ew, eh);
     ctx.strokeStyle = C.rule; ctx.strokeRect(ex + 0.5, ey + 0.5, ew - 1, eh - 1);
     const px = (v) => ex + Math.max(0, Math.min(1, v)) * ew;
     const py = (v) => ey + eh - Math.max(0, Math.min(1, v)) * eh;
-    // Diagonal reference
     ctx.save(); ctx.strokeStyle = C.rule; ctx.setLineDash([4, 4]);
     ctx.beginPath(); ctx.moveTo(px(0), py(0)); ctx.lineTo(px(1), py(1)); ctx.stroke(); ctx.restore();
-    // Curve T1(I_A)
     ctx.strokeStyle = C.signal; ctx.lineWidth = 2.2; ctx.beginPath();
     for (let i = 0; i < 16; i++) { if (i === 0) ctx.moveTo(px(exX[i]), py(exY[i])); else ctx.lineTo(px(exX[i]), py(exY[i])); }
     ctx.stroke();
-    // Mirror Curve T2^-1(I_A)
     ctx.strokeStyle = C.info; ctx.lineWidth = 2.0; ctx.beginPath();
     for (let i = 0; i < 16; i++) { if (i === 0) ctx.moveTo(px(exY[i]), py(exX[i])); else ctx.lineTo(px(exY[i]), py(exX[i])); }
     ctx.stroke();
-    // Live staircase trajectory
-    const nHalf = Math.min(12, wasm.get_turbo_iters() * 2);
-    ctx.strokeStyle = C.ok; ctx.lineWidth = 1.8; ctx.beginPath();
-    ctx.moveTo(px(0), py(0));
+
+    const nHalf = Math.min(12, Math.max(2, wasm.get_turbo_iters() * 2));
+    const pts = [[0, 0]];
     for (let k = 0; k < nHalf; k++) {
-      if ((k & 1) === 0) {
-        ctx.lineTo(px(trA[k]), py(trE[k]));
-      } else {
-        ctx.lineTo(px(trE[k]), py(trA[k]));
-      }
+      if ((k & 1) === 0) pts.push([trA[k], trE[k]]);
+      else pts.push([trE[k], trA[k]]);
+    }
+    ctx.strokeStyle = C.ok; ctx.lineWidth = 1.9; ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const [vx, vy] = pts[i];
+      if (i === 0) ctx.moveTo(px(vx), py(vy));
+      else ctx.lineTo(px(vx), py(vy));
     }
     ctx.stroke();
+    ctx.fillStyle = C.ok;
+    for (let i = 1; i < pts.length; i++) {
+      ctx.beginPath(); ctx.arc(px(pts[i][0]), py(pts[i][1]), 2.5, 0, Math.PI * 2); ctx.fill();
+    }
     ctx.font = MONO; ctx.fillStyle = C.muted;
     ctx.fillText("1.0", x + 8, ey + 10); ctx.fillText("0.0", x + 8, ey + eh);
     ctx.fillStyle = C.signal; ctx.fillText("■ T₁(I_A)", ex + 4, y + topH - 6);
@@ -424,7 +489,7 @@
     ctx.fillStyle = C.ok; ctx.fillText(`■ Trajectory (${wasm.get_turbo_iters()} it)`, ex + 158, y + topH - 6);
 
     const rx = x + lw + gap;
-    box(rx, y, rw, topH, `K=32 POSTERIOR APP |LLR| SPECTRUM`, `BER=${wasm.get_turbo_ber().toFixed(3)}`);
+    box(rx, y, rw, topH, `K=32 POSTERIOR APP |LLR| SPECTRUM`, `BER ${wasm.get_turbo_ber().toFixed(3)}`);
     const ax = rx + 12, ay = y + 26, aw = rw - 24, ah = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(ax, ay, aw, ah);
     ctx.strokeStyle = C.rule; ctx.strokeRect(ax + 0.5, ay + 0.5, aw - 1, ah - 1);
@@ -436,25 +501,33 @@
       ctx.fillRect(ax + i * abw + 1, ay + ah - 2 - bh, Math.max(3, abw - 2), bh);
     }
     ctx.font = MONO; ctx.fillStyle = C.sec;
-    ctx.fillText(`4-State RSC (7,5)₈ · QPP π(i)=(5i+8i²) mod 32 · Mean |L|=${f[G.TURBO_MEAN_LLR].toFixed(1)}`, ax + 2, y + topH - 6);
+    ctx.fillText(`4-State RSC (7,5)₈ · QPP π(i)=(5i+8i²) mod 32 · Mean |L| = ${f[G.TURBO_MEAN_LLR].toFixed(1)}`, ax + 2, y + topH - 6);
 
     const by = y + topH + gap;
-    box(x, by, lw, botH, `HALF-ITERATION MUTUAL INFORMATION TRACE (${TURBO_ALGOS[u[G.TURBO_ALGO] % 2]})`, `I_E=${wasm.get_turbo_ie().toFixed(3)}`);
+    box(x, by, lw, botH, `HALF-ITERATION MI TRACE (${TURBO_ALGOS[u[G.TURBO_ALGO] % 2]})`, `I_E ${wasm.get_turbo_ie().toFixed(3)}`);
     const tx = x + 32, ty = by + 26, tw = lw - 44, th = botH - 44;
     ctx.fillStyle = C.bed; ctx.fillRect(tx, ty, tw, th);
     ctx.strokeStyle = C.rule; ctx.strokeRect(tx + 0.5, ty + 0.5, tw - 1, th - 1);
+    ctx.strokeStyle = "rgba(48,53,57,0.65)"; ctx.lineWidth = 1;
+    [0.25, 0.5, 0.75].forEach((g) => {
+      const gy0 = ty + th - g * (th - 8) - 4;
+      ctx.beginPath(); ctx.moveTo(tx, gy0); ctx.lineTo(tx + tw, gy0); ctx.stroke();
+    });
     const drawTr = (arr, col) => {
       ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath();
-      for (let i = 0; i < 12; i++) {
-        const cx = tx + (i / 11) * tw, cy = ty + th - Math.max(0, Math.min(1, arr[i])) * (th - 8) - 4;
+      for (let i = 0; i < nHalf; i++) {
+        const cx = tx + (i / Math.max(1, nHalf - 1)) * tw;
+        const cy = ty + th - Math.max(0, Math.min(1, arr[i])) * (th - 8) - 4;
         if (i === 0) ctx.moveTo(cx, cy); else ctx.lineTo(cx, cy);
       }
       ctx.stroke();
     };
     drawTr(trA, C.warn);
     drawTr(trE, C.ok);
-    ctx.font = MONO; ctx.fillStyle = C.warn; ctx.fillText(`■ I_A (${wasm.get_turbo_ia().toFixed(3)})`, tx + 4, by + botH - 5);
-    ctx.fillStyle = C.ok; ctx.fillText(`■ I_E (${wasm.get_turbo_ie().toFixed(3)}) · Raw BER=${f[G.TURBO_RAW_BER].toFixed(3)}`, tx + 104, by + botH - 5);
+    ctx.font = MONO; ctx.fillStyle = C.muted;
+    ctx.fillText("1.0", x + 6, ty + 10); ctx.fillText("0.0", x + 6, ty + th - 2);
+    ctx.fillStyle = C.warn; ctx.fillText(`■ I_A (${wasm.get_turbo_ia().toFixed(3)})`, tx + 4, by + botH - 5);
+    ctx.fillStyle = C.ok; ctx.fillText(`■ I_E (${wasm.get_turbo_ie().toFixed(3)}) · Raw BER ${f[G.TURBO_RAW_BER].toFixed(3)}`, tx + 104, by + botH - 5);
 
     box(rx, by, rw, botH, "48×32 SLAB FBs (EXIT CHART / APP LLRs)", "LINEAR MEM");
     const fw = Math.floor((rw - 24) / 2);
@@ -464,21 +537,22 @@
 
   function drawLtStage(x, y, w, h) {
     const u = gU32();
-    const rip = new Float32Array(memory.buffer, basePtr + OFF.LT_RIPPLE, 32);
+    const rip = anim.ltRip;
     const pmf = new Float32Array(memory.buffer, basePtr + OFF.LT_PMF, 16);
     const symSt = new Uint32Array(memory.buffer, basePtr + OFF.LT_SYM_STATE, 24);
     const gap = 8, topH = Math.floor(h * 0.56), botH = h - topH - gap;
     const lw = Math.floor((w - gap) * 0.56), rw = w - lw - gap;
 
-    box(x, y, lw, topH, `BP PEELING RIPPLE TRAJECTORY (${u[G.LT_DROPLETS]} DROPLETS · S=${u[G.LT_PRECODE]} PRECODE)`, `PEAK RIPPLE=${wasm.get_lt_max_ripple()}`);
+    box(x, y, lw, topH, `BP PEELING RIPPLE (${u[G.LT_DROPLETS]} DROPLETS · S=${u[G.LT_PRECODE]} PRECODE)`, `PEAK RIPPLE ${wasm.get_lt_max_ripple()}`);
     const gx = x + 32, gy = y + 26, gw = lw - 44, gh = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(gx, gy, gw, gh);
     ctx.strokeStyle = C.rule; ctx.strokeRect(gx + 0.5, gy + 0.5, gw - 1, gh - 1);
     const maxR = Math.max(6, wasm.get_lt_max_ripple() + 1);
     const rbw = gw / 32;
     for (let i = 0; i < 32; i++) {
-      const bh = (rip[i] / maxR) * (gh - 8);
-      ctx.fillStyle = rip[i] > 0 ? C.signal : C.raised;
+      const rv = Math.max(0, rip[i]);
+      const bh = (rv / maxR) * (gh - 8);
+      ctx.fillStyle = rv > 0.05 ? C.signal : C.raised;
       ctx.fillRect(gx + i * rbw + 2, gy + gh - 2 - bh, Math.max(4, rbw - 4), Math.max(2, bh));
     }
     ctx.font = MONO; ctx.fillStyle = C.muted;
@@ -486,7 +560,7 @@
     ctx.fillStyle = C.signal; ctx.fillText(`■ Active Ripple Size per Peeling Step · Overhead +${(wasm.get_lt_overhead() * 100).toFixed(1)}%`, gx + 4, y + topH - 6);
 
     const rx = x + lw + gap;
-    box(rx, y, rw, topH, `ROBUST SOLITON DEGREE PMF (E[d]=${wasm.get_lt_exp_degree().toFixed(2)})`, `c=${gF32()[G.LT_SOLITON_C].toFixed(2)}`);
+    box(rx, y, rw, topH, `ROBUST SOLITON DEGREE PMF (E[d] = ${wasm.get_lt_exp_degree().toFixed(2)})`, `c = ${gF32()[G.LT_SOLITON_C].toFixed(2)}`);
     const px = rx + 14, py = y + 26, pw = rw - 28, ph = topH - 46;
     ctx.fillStyle = C.bed; ctx.fillRect(px, py, pw, ph);
     ctx.strokeStyle = C.rule; ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
@@ -505,7 +579,7 @@
     ctx.textAlign = "left";
 
     const by = y + topH + gap;
-    box(x, by, lw, botH, `K=24 SOURCE SYMBOL RECOVERY: PEELED (${wasm.get_lt_peeled_recovered()}) vs INACTIVATION GE (+${wasm.get_lt_inactivated()})`, `${wasm.get_lt_inact_recovered()}/24 RECOVERED`);
+    box(x, by, lw, botH, `K=24 SYMBOL RECOVERY · BP (${wasm.get_lt_peeled_recovered()}) vs GE (+${wasm.get_lt_inactivated()})`, `${wasm.get_lt_inact_recovered()}/24 RECOVERED`);
     const cols = 12, cw = Math.floor((lw - 28) / cols), ch = 28;
     for (let s = 0; s < 24; s++) {
       const cx = x + 14 + (s % cols) * cw;
@@ -571,15 +645,20 @@
   function resize() {
     if (!stage) return;
     const r = stage.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    W = Math.max(640, Math.floor(r.width));
-    H = Math.max(400, Math.floor(r.height));
+    W = Math.max(520, Math.floor(r.width));
+    H = Math.max(360, Math.floor(r.height));
     stage.width = Math.floor(W * dpr);
     stage.height = Math.floor(H * dpr);
     renderStage();
   }
 
-  function refresh() { syncDom(); renderStage(); }
+  function refresh(snapNow) {
+    syncAnim(Boolean(snapNow), 0.016);
+    syncDom(true);
+    renderStage();
+  }
 
   function mcpCall(req) {
     const id = req && req.id !== undefined ? req.id : 1;
@@ -623,11 +702,12 @@
     });
     $("btn-motion").addEventListener("click", () => { setMotion(!reducedMotion); refresh(); });
     $("btn-run").addEventListener("click", () => { wasm.set_run(gU32()[G.RUN] ? 0 : 1); refresh(); });
-    $("btn-step").addEventListener("click", () => { wasm.step_once(0.04); wasm.set_run(0); refresh(); });
+    $("btn-step").addEventListener("click", () => { trialAccum = 0; wasm.step_once(0.04); wasm.set_run(0); refresh(false); });
     $("btn-reset").addEventListener("click", () => {
+      trialAccum = 0;
       wasm.reset();
       if (reducedMotion) wasm.set_run(0);
-      refresh();
+      refresh(true);
     });
 
     const bindRange = (id, pid, st) => {
@@ -654,10 +734,25 @@
 
   function tick(ts) {
     if (wasm && lastTs) {
-      const dt = Math.min(0.05, Math.max(0.008, (ts - lastTs) / 1000));
-      wasm.step(dt);
-      if (gU32()[G.RUN]) refresh();
-      else setText("b-hash", hex32(wasm.get_hash()));
+      const dt = Math.min(0.1, Math.max(0.004, (ts - lastTs) / 1000));
+      const instFps = Math.min(144, Math.max(1, 1 / dt));
+      smoothFps = smoothFps * 0.9 + instFps * 0.1;
+      const running = !reducedMotion && gU32()[G.RUN] !== 0;
+      if (running) {
+        trialAccum += dt;
+        if (trialAccum >= TRIAL_PERIOD) {
+          trialAccum = trialAccum % TRIAL_PERIOD;
+          wasm.step(dt);
+          syncDom(false);
+        }
+      }
+      fpsDomAccum += dt;
+      if (fpsDomAccum >= 0.45) {
+        fpsDomAccum = 0;
+        syncDom(false);
+      }
+      syncAnim(false, dt);
+      renderStage();
     }
     lastTs = ts;
     requestAnimationFrame(tick);
@@ -710,8 +805,11 @@
 
       wireUi();
       window.addEventListener("resize", resize);
+      if (typeof ResizeObserver !== "undefined" && stage && stage.parentElement) {
+        new ResizeObserver(() => resize()).observe(stage.parentElement);
+      }
       resize();
-      refresh();
+      refresh(true);
       setText("mcp-out", JSON.stringify(buildState(), null, 2));
       requestAnimationFrame(tick);
     } catch (err) {
