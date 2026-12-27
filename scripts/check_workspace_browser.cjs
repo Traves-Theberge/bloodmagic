@@ -10,18 +10,25 @@ const fixture=gunzipSync(readFileSync(join(__dirname,"../docs/web_signals_studio
 
 async function component(p){
   await p.goto(new URL("storybook/?story=bm_map_workspace",root).href);
-  const tree=p.locator(".workspace-preview bm-layer-tree");
-  await tree.locator(".eye").first().waitFor();
-  const ids=()=>tree.evaluate(el=>el.plan.map(row=>row.id));
-  const start=await ids();
-  await tree.locator(".eye").first().click();
-  assert.ok(await tree.evaluate(el=>el.plan.every(row=>!row.alpha)));
-  await tree.locator(".eye").first().click();
-  await tree.locator(".pick").nth(1).focus();
-  await p.keyboard.press("Alt+ArrowDown");assert.equal((await ids())[2],start[1]);
-  await p.keyboard.press("Alt+ArrowUp");assert.deepEqual(await ids(),start);
-  await range(p,"#floor-gap","12");
-  assert.equal(await p.textContent('output[for="floor-gap"]'),"12.00");
+  const sampleFrame=p.frameLocator(".workspace-preview iframe");
+  const viewer=sampleFrame.locator("body[data-ready] canvas[data-blood]");
+  await viewer.waitFor();
+  await viewer.focus();
+  const live=sampleFrame.locator("[data-blood-live]");
+  const read=async()=>{await frame(p);return await live.textContent()};
+  let value="";
+  for(let i=0;i<8&&!value.includes("Arrow keys");i++){
+    await p.keyboard.press("Tab");value=await read();
+  }
+  assert.match(value,/Process hall, 100 percent/);
+  await p.keyboard.press("Space");assert.match(await read(),/Process hall, Hidden/);
+  await p.keyboard.press("Space");assert.match(await read(),/Process hall, 100%/);
+  await p.keyboard.press("Shift+ArrowUp");
+  await p.keyboard.press("ArrowDown");assert.match(await read(),/Operations/);
+  await p.keyboard.press("z");assert.match(await read(),/Undone/);
+  await p.keyboard.press("ArrowDown");assert.match(await read(),/Process hall/);
+  await p.keyboard.press("-");assert.match(await read(),/Process hall, 95%/);
+  await p.keyboard.press("]");assert.match(await read(),/Mount/);
   await p.setViewportSize({width:375,height:844});
   await frame(p);assert.ok(await p.evaluate(()=>document.body.scrollWidth<=375));
   await p.setViewportSize({width:1450,height:910});
@@ -32,15 +39,20 @@ async function component(p){
   const sample=source.split("```html\n")[1].split("\n```")[0];
   assert.ok((await p.locator(".guide-content pre").allTextContents()).some(t=>t.trim()===sample));
   // Serve the local guide example from the docs root with its published
-  // imports. Only this intercepted navigation is synthetic.
+  // frame. Only this intercepted navigation is synthetic.
   const pageURL=new URL("workspace-example.html",root).href;
   await p.route(pageURL,route=>route.fulfill({contentType:"text/html",body:'<!doctype html><meta charset="utf-8">'+sample}),{times:1});
   await p.goto(pageURL);
-  await p.waitForSelector("#stack .eye");
-  assert.equal(await p.textContent("#order"),"Returns 40% · Relief 80%");
-  await p.click('#stack [data-layer="2"] .eye');
-  assert.equal(await p.textContent("#order"),"Relief 80%");
-  console.log("Storybook, keyboard moves, narrow layout and the published layer tree example passed");
+  const embed=p.frameLocator("iframe");
+  const canvas=embed.locator("body[data-ready] canvas[data-blood]");
+  await canvas.waitFor();
+  const status=embed.locator("[data-blood-live]");
+  assert.match(await status.textContent(),/CAM-201/);
+  await canvas.focus();
+  await p.keyboard.press("]");
+  await status.filter({hasText:"CAM-202"}).waitFor({state:"attached"});
+  assert.match(await status.textContent(),/CAM-202/);
+  console.log("Storybook, keyboard moves, narrow layout and published inspector iframe passed");
 }
 
 async function viewTest(p){

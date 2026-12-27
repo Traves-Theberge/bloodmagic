@@ -16,7 +16,9 @@ async function run() {
     [...[canvas.dataset.blood, ...paths].map(read),
       ...(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []).map(path => read(path).catch(() => new Uint8Array()))]
   );
-  const { instance } = await WebAssembly.instantiate(binary, {});
+  const { instance } = await WebAssembly.instantiate(binary, {
+    env: { blood_present_rgba: present }
+  });
   const api = instance.exports;
   api.__wasm_call_ctors?.();
   const context = canvas.getContext("2d", { alpha: false });
@@ -29,6 +31,16 @@ async function run() {
   }
 
   let id, buffer, length, image, density;
+  // A module can lend its own pixels during present(). Only the synchronous
+  // upload may use them. Other modules write into the host's transfer buffer.
+  function present(p, n) {
+    if ((n >>> 0) !== canvas.width * canvas.height * 4) throw new Error("Frame size mismatch");
+    if (image?.data.buffer !== api.memory.buffer || image.data.byteOffset !== (p >>> 0)) {
+      image = new ImageData(new Uint8ClampedArray(api.memory.buffer, p >>> 0, n), canvas.width, canvas.height);
+    }
+    context.putImageData(image, 0, 0);
+    if (api.present) image = null;
+  }
   function resize() {
     const { clientWidth: w, clientHeight: h } = canvas;
     const scale = Math.min(devicePixelRatio, 2, Math.sqrt(3000000 / Math.max(1, w * h)));
@@ -38,11 +50,14 @@ async function run() {
     if (id && !api.resize(id, x, y, scale)) throw new Error("Resize failed");
     density = scale;
     if (same) return;
-    if (buffer) api.blood_free(buffer, length);
     canvas.width = x;
     canvas.height = y;
-    length = x * y * 4;
-    buffer = alloc(length);
+    const size = api.present ? 4096 : x * y * 4;
+    if (length !== size) {
+      if (buffer) api.blood_free(buffer, length);
+      length = size;
+      buffer = alloc(length);
+    }
     image = null;
   }
   const files = api.files?.() ?? 0n;
@@ -391,14 +406,12 @@ async function run() {
   function paint(time) {
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
     if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
-    const changed = api.frame(id, time / 1000, reduced.matches, buffer, length, clock, Date.now());
+    const changed = api.present
+      ? api.present(id, time / 1000, reduced.matches, clock, Date.now())
+      : api.frame(id, time / 1000, reduced.matches, buffer, length, clock, Date.now());
     if (device) { sound(); fill(clock); }
     if (changed) {
-      // A growing WASM memory detaches the previous pixel view.
-      if (image?.data.buffer !== api.memory.buffer) {
-        image = new ImageData(new Uint8ClampedArray(api.memory.buffer, buffer, length), canvas.width, canvas.height);
-      }
-      context.putImageData(image, 0, 0);
+      if (!api.present) present(buffer, length);
       if (!status.hidden) {
         status.hidden = true;
         document.body.dataset.ready = "";

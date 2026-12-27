@@ -105,39 +105,40 @@ Run the [native and WASM benchmarks](https://github.com/voidfab/bloodmagic/blob/
 
 ## Embed a layer tree
 
-Place the following in a page beside `docs/index.html` and serve it over HTTP. The reusable element renders a stack with two visible children. The first child starts at 40 percent effective opacity.
+[Inspect Cascade 17](../web_layer_inspector/) or [open the lift lobby in plan](../web_layer_inspector/?tag=PTZ-203&view=plan). The six-storey demonstration building and its equipment are illustrative. The floor selector, inspector and drawing run in Blood on desktop and in WebAssembly.
+
+Place this example beside `docs/index.html` and serve it over HTTP. To use the public version on another site, set the iframe source to `https://voidfab.github.io/bloodmagic/web_layer_inspector/` with the same optional parameters.
 
 ```html
-<bm-layer-tree id="stack" aria-label="Map layers"></bm-layer-tree>
-<output id="order"></output>
-<script type="module">
-  import "./components/project/layer-tree.js";
-  import {workspaceKernel} from "./components/project/kernel.js";
-
-  const response = await fetch("./web_map_studio/atlas_workspace.wasm");
-  const {instance} = await WebAssembly.instantiate(await response.arrayBuffer());
-  const kernel = workspaceKernel(instance.exports);
-  const tree = document.getElementById("stack");
-
-  const rows = [
-    {id:1, parent:0, role:"folder", name:"Survey", visible:true, opacity:80},
-    {id:2, parent:1, role:"cloud", name:"Returns", visible:true, opacity:50},
-    {id:3, parent:1, role:"terrain", name:"Relief", visible:true, opacity:100}
-  ];
-  function render() {
-    document.getElementById("order").textContent = tree.plan
-      .filter(layer => layer.role !== "folder" && layer.alpha)
-      .map(layer => layer.name + " " + Math.round(100 * layer.alpha) + "%")
-      .join(" · ") || "No visible layers";
-  }
-  tree.setLayers(kernel, rows, {selected:2});
-  tree.addEventListener("layerchange", render);
-  render();
-  window.addEventListener("pagehide", () => kernel.close(), {once:true});
-</script>
+<iframe title="Cascade 17 layers and equipment"
+  src="./web_layer_inspector/?tag=CAM-201&amp;view=plan"
+  width="100%" height="630" style="display:block;border:0"></iframe>
 ```
 
-Listen for `layerselect` to read `event.detail.id`. A `layerchange` supplies the ID, change kind and a copy of the new rows in `event.detail.layers`. Use `tree.move(-1)` to raise the selection. Call `setLayers` with updated rows to change labels or opacity from an inspector. Each instance has its own WASM arena. Call `kernel.close()` when unmounting.
+- Select a floor or a mark. **Plan** isolates the current floor. **Orbit** returns to the previous view. **Show all** brings the other levels back. Distances and note coordinates always use the actual building, regardless of floor spread.
+- To start on a particular storey, use `?level=3&isolate=1`. Floor numbers start at 1. A recognized device tag selects its own floor. Camera sectors illustrate view direction and angle, with no visibility or occlusion analysis.
+- In Layers, use Up and Down to move the selection, Left and Right to fold and expand, Space to toggle visibility, and Shift with Up or Down to move a row. Plus and minus adjust opacity. A folded folder still draws its contents.
+- In the drawing, drag to orbit, Shift-drag to pan and scroll to zoom. Use the bracket keys to step through placements. P toggles plan, I isolates, L switches panels in narrow views and R resets. Z and Y undo and redo document edits.
+
+The iframe replaces the old `<bm-layer-tree>` embed. It has no element methods or events. For a custom tree, use [bm_layer_tree](../api/bm_layer_tree.html) with [bm_project](../api/bm_project.html). `Tree.prepare` and `Tree.draw` consume the same resolved rows as [bm_blueprint_view](../api/bm_blueprint_view.html). Route pointer targets through `Tree.activate`, `Tree.opacity` and `Tree.drag`. `Change.View` updates navigation and `Change.Document` changes the stack.
+
+[Read a drawing](../api/bm_blueprint.html) with `bm_blueprint.load(bytes)`. It consumes a version 1 vector export or its gzip representation. The model uses registration and elevation to lift the drawing into metres. It includes doors, cameras, tags and zones. Keep the exported drawing if you need its original sheet images or editor camera presets.
+
+```sh
+blood build project_workspace.main --release --opt 3 -o ./project_workspace
+./project_workspace --query '?level=3&isolate=1'
+./project_workspace --query '?tag=PTZ-203&view=plan' --png plan.png
+./project_workspace --smoke
+./project_workspace --memory > desktop-memory.csv
+blood build project_workspace_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_layer_inspector/layers.wasm
+blood test bm_blueprint bm_blueprint_view bm_layer_tree bm_workspace project_workspace_wasm --timeout 180
+```
+
+The browser build links a single `env.blood_present_rgba` callback. It lends the completed Blood frame to the [shared loader](../shared/blood_surface.js) for a synchronous upload. For an independent host that supplies its own output buffer, build `project_workspace_wasm` with the same flags. That module uses `frame` and has no browser imports.
+
+Use `bm_measure --layers` and `bm_measure --layers --memory` for the [matching benchmark workloads](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_benchmark/README.md). The frame measurements include the controls and drawing. Browser presentation and window management are separate costs.
+
+The desktop `--memory` replay also exercises the window host and image upload on a 1× offscreen surface. It runs twelve edit sequences, then twelve round trips from 1440 × 886 to 1920 × 1080, 390 × 844 and back. Each CSV row includes the RGBA byte count and the highest process RSS recorded so far, when available. Add `--wait` for external sampling. The program pauses after each row until it receives one byte on standard input.
 
 ## Resolve a stack in Blood
 

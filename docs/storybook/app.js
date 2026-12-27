@@ -101,6 +101,7 @@
     { slug: "web_history_studio", title: "Survey History", pkg: "bm_map_time", desc: "Compare two flights, play a season of satellite views or trace the construction of a six-level station." },
     { slug: "web_field_studies", title: "Field Studies", pkg: "bm_field_studies", desc: "Inspect a building network, a seismic section, Atlantic drifters or a package graph. Print the four drawings in Folio." },
     { slug: "web_interchange_studio", title: "Interchange", pkg: "bm_route_trace", desc: "Follow a train through Midtown, separate routes from buildings and inspect a time chart. Open local schedules." },
+    { slug: "web_layer_inspector", title: "Layer Inspector", pkg: "bm_blueprint_view", desc: "Orbit a six-storey wireframe, isolate a floor and inspect doors, sensors and cameras." },
     { slug: "web_project_studio", title: "Project Workspace", pkg: "bm_map_workspace", desc: "Arrange layers, annotate a measured point and save a review of plans, terrain profiles, point clouds and recordings." },
     { slug: "web_signals_studio", title: "Field Signals", pkg: "bm_map_signals", desc: "Follow a river gauge, slice weather radar or inspect timed LiDAR and device recordings." },
     { slug: "web_umbra_studio", title: "Umbra Studio", pkg: "bm_light_controls", desc: "Scrub the Cassini recording, inspect frequency peaks, open local audio or play the light field." },

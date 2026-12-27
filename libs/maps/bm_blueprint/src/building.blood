@@ -1,0 +1,171 @@
+namespace bm_blueprint
+
+/// Extents in registered metres. Display separation never changes these bounds.
+@derive(Copy)
+pub struct Bounds {
+    pub x0:f64 = 1e30
+    pub y0:f64 = 1e30
+    pub x1:f64 = -1e30
+    pub y1:f64 = -1e30
+}
+
+fn Bounds.extend(mut b:Bounds,p:bm_map_plans.Point) {
+    if p.x<b.x0 {b.x0=p.x}
+    if p.y<b.y0 {b.y0=p.y}
+    if p.x>b.x1 {b.x1=p.x}
+    if p.y>b.y1 {b.y1=p.y}
+}
+
+@derive(Copy, Eq, Show)
+pub enum Weight { Detail, Overhead, Frame, Deck }
+
+@derive(Copy)
+pub struct Span {
+    pub edge:bm_map_plans.Edge
+    pub weight:Weight
+    pub stroke:u32
+}
+
+pub struct Deck {pub points:Vec<bm_map_plans.Point>}
+
+pub struct Caption {
+    pub text:str
+    pub at:bm_map_plans.Point
+    pub small:bool
+}
+
+pub struct Storey {
+    pub name:str
+    pub level:bm_map_plans.Level
+    pub visible:bool
+    pub calibrated:bool
+    pub spans:Vec<Span>
+    pub decks:Vec<Deck>
+    pub labels:Vec<Caption>
+}
+
+/// Physical anchor and heading derived from the sheet registration.
+/// The original fixture retains its tag, zone, lens or door settings.
+pub struct Placement {
+    pub storey:u32
+    pub mount:bm_map_plans.Mount
+    pub group:Discipline
+    pub item:Fixture
+}
+
+pub struct Building {
+    pub title:str
+    pub levels:Vec<Storey>
+    pub placements:Vec<Placement>
+    pub bounds:Bounds
+    pub site:Option<Control>
+    pub context:Vec<Run>
+    pub active:u32
+    pub count:u64
+}
+
+@derive(Copy, Eq, Hash)
+struct Post {x:u64,y:u64}
+
+fn bits(x:f64) -> u64 {if x==0.0 {0u64} else {x.to_bits()}}
+
+fn profile(s:Stroke,k:str) -> bm_map_plans.Profile {
+    if k=="frame" {return .Frame}
+    if k=="post" {return .Post}
+    if k=="brace" {
+        let a=if s.start is .Some(v) {v} else {0.0}
+        let b=if s.end is .Some(v) {v} else {1.0}
+        return .Member {start:a,end:b}
+    }
+    let k0=if k=="beam" {1.0} else {0.0}
+    .Member {start:k0,end:k0}
+}
+
+fn wire(mut storey:Storey,mut posts:Set<Post>,s:Stroke,reg:bm_map_plans.Registration,
+        role:str,index:u32,mut bounds:Bounds) {
+    let pen=profile(s,role)
+    let weight=if s.detail==.Some(true) {Weight.Detail} else if s.overhead==.Some(true) {Weight.Overhead}
+        else if role=="deck" {Weight.Deck} else {Weight.Frame}
+    let ring=role=="deck" && s.points.len()>3 &&
+        bm_map_plans.span(s.points[0].point(),s.points[s.points.len()-1].point())<1e-8
+    let outline:Vec<bm_map_plans.Point> = []
+    let a=reg.local(s.points[0].point())
+    for i in 0u64..s.points.len() {
+        let b=reg.local(s.points[i].point())
+        bounds.extend(b)
+        if ring {outline.push(b)}
+        if role=="guide" || (i==0 && role!="post") {continue}
+        if role=="post" {a=b}
+        if storey.level.lift(a,b,pen) is .Some(set) {
+            for j in 0u64..set.count.to_u64() {
+                let edge=set.edges[j]
+                if j>=2 && !posts.insert(Post {x:bits(edge.a.x),y:bits(edge.a.y)}) {continue}
+                storey.spans.push(Span {edge,weight,stroke:index})
+            }
+        }
+        a=b
+    }
+    if ring {storey.decks.push(Deck {points:move outline})}
+}
+
+fn assemble(mut b:Building,mut f:Floor) fails {Issue} {
+    let reg=f.reg.registration()
+    let level=bm_map_plans.Level {elevation:f.z,height:f.height}
+    let storey=Storey {name:f.name.clone(),level,visible:f.visible,calibrated:f.calibrated,spans:[],decks:[],labels:[]}
+    let by_name:Map<str,u64> = Map.new()
+    for i in 0u64..f.layers.len() {by_name.insert(f.layers[i].name.clone(),i)}
+    let posts:Set<Post> = Set.new()
+    for i in 0u64..f.strokes.len() {
+        let s=f.strokes[i]
+        if s.layer is .Some(key) && by_name.get_cloned(key) is .Some(j) {
+            if !f.layers[j].visible {continue}
+            if f.layers[j].role!="source" {
+                wire(mut storey,mut posts,s,reg,f.layers[j].role,i.to_u32(),mut b.bounds)
+                continue
+            }
+        }
+        wire(mut storey,mut posts,s,reg,s.role,i.to_u32(),mut b.bounds)
+    }
+    for l in f.labels {
+        let at=reg.local(bm_map_plans.Point {x:l.x,y:l.y})
+        storey.labels.push(Caption {text:l.text.clone(),at,small:l.small==.Some(true)})
+    }
+    let items=std.mem.replace(mut f.fixtures,.None)
+    if items is .Some(list) {
+        for item in list {
+            let .Some(group)=discipline(item.kind) else {fail Issue.Placement}
+            let .Some(mount)=bm_map_plans.Mount.new(reg,item.point.point(),
+                item.turn*0.017453292519943295,f.z,item.mount) else {fail Issue.Placement}
+            b.bounds.extend(bm_map_plans.Point {x:mount.anchor.x,y:mount.anchor.y})
+            b.placements.push(Placement {storey:b.levels.len().to_u32(),mount,group,item:item.clone()})
+        }
+    }
+    b.count+=storey.spans.len()
+    b.levels.push(move storey)
+}
+
+/// Consume a checked source one sheet at a time. Adjacent frame segments
+/// share uprights. Hidden layers and nonprinting guides add no wire edges.
+fn build(move doc:Document) -> Building fails {Issue} {
+    let context=std.mem.replace(mut doc.context,.None)
+    let paths:Vec<Run> = []
+    if context is .Some(runs) {paths=move runs}
+    let b=Building {title:doc.title.clone(),levels:[],placements:[],bounds:Bounds {},
+        site:doc.site.clone(),context:move paths,active:doc.active,count:0}
+    while !doc.levels.is_empty() {
+        let .Ok(sheet)=try doc.levels.remove(0) else {fail Issue.Sheet}
+        assemble(mut b,mut sheet)?
+    }
+    if b.bounds.x0>b.bounds.x1 {b.bounds=Bounds {x0: -10.0,y0: -15.0,x1:10.0,y1:15.0}}
+    move b
+}
+
+pub fn assemble_document(move doc:Document) -> Building fails {Issue} {
+    doc.verify()?
+    build(move doc)?
+}
+
+pub fn load(bytes:[u8]) -> Building fails {Issue} {
+    let doc=read(bytes)?
+    build(move doc)?
+}

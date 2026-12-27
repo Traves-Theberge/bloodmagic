@@ -2,6 +2,10 @@
 
 The [trail project](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=trails) and [tunnel project](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=bedretto) open the same two datasets. Each has its own origin, units and view. No transformation connects the two sites. The source data retains the terms below, separate from the software license.
 
+## Cascade 17
+
+`cascade.blueprint.json.gz` is a complete vector export of the repository's six-level [Blueprint Studio](../../web_blueprint_studio/) demonstration, saved in the version 1 format and compressed with `gzip -n -9`. Its 23,479 paths and 256 placements are illustrative. The site tie places the example on survey terrain. It does not describe a real building or installed equipment. Decompress the file to open the original drawing in Blueprint Studio.
+
 ## Bedretto, Switzerland
 
 `bedretto.laz` is adapted from Pooya Hamdi (2026), [High-Resolution Terrestrial Laser Scanning Point Clouds and Surface Meshes from the Bedretto Tunnel](https://doi.org/10.3929/ethz-c-000801363), [ETH Zürich Research Collection](https://www.research-collection.ethz.ch/items/65adf5ab-b96b-4d46-afa1-6bf96417e568), licensed under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/). Retain attribution and indicate changes when sharing derivatives.

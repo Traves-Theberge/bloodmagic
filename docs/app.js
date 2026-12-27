@@ -1584,6 +1584,28 @@ let marker = bm_route_trace.at_time(calls, 28.0)
 let dwell = bm_route_trace.at_distance(calls, 42.0)`
   },
   {
+    id: "layer_inspector",
+    cmdId: 88,
+    name: "Layer Inspector",
+    primitive: "bm_blueprint_view",
+    wasmSize: "1.05 MB",
+    wasmBytes: "1,051,297 B",
+    summary: "Layer tree · Plan · Wireframe",
+    metrics: [["Placements", "256"], ["Storeys", "06"]],
+    wgslLines: "Native Blood · Blood WASM",
+    href: "./web_layer_inspector/",
+    preview: "./web_layer_inspector/cover.png",
+    tagline: "Separate the six floors of Cascade 17, isolate a storey and inspect a door, camera or sensor at its registered position.",
+    guarantees: "One canvas upload import · Local drawing · Offline after load",
+    code: `fn view(bytes:[u8]) -> Option<bm_blueprint_view.Frame> {
+    let .Ok(b) = try bm_blueprint.load(bytes)
+        else {return .None}
+    let pose = bm_project.Kind.Site.start()
+    let area = bm_folio.rect(0.0,0.0,1280.0,800.0)
+    bm_blueprint_view.frame(b,pose,area)
+}`
+  },
+  {
     id: "project_studio",
     cmdId: 86,
     name: "Project Workspace",
@@ -1727,7 +1749,7 @@ vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "field_studies", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "field_studies", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "layer_inspector", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 

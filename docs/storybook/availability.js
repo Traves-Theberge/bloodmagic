@@ -2,6 +2,7 @@
 // numbers are the hosts' zero-based mode selectors, also used in their URLs.
 const StudioAvailability = (() => {
   const shared = {
+    bm_layer_tree: ["web_layer_inspector", 0, "Layers"],
     bm_riser: ["web_field_studies", 0, "Riser"],
     bm_swarm: ["web_field_studies", 1, "Swarm"],
     bm_drift: ["web_field_studies", 2, "Drift"],

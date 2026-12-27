@@ -1,0 +1,202 @@
+namespace bm_layer_tree
+
+/// Target numbers are relative to Tree.base. The index carries a stable
+/// row ID, so a drag can reorder a whole folder without losing selection.
+pub const SELECT:u32 = 0
+pub const TOGGLE:u32 = 1
+pub const FOLD:u32 = 2
+pub const RAISE:u32 = 3
+pub const LOWER:u32 = 4
+pub const OPACITY:u32 = 5
+pub const PREVIOUS:u32 = 6
+pub const NEXT:u32 = 7
+pub const SCROLL:u32 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Change { None, View, Document }
+
+/// Keep the data in the document and navigation in this control. Selection,
+/// scrolling and folded branches never alter exported visibility.
+pub struct Tree {
+    pub base:u32
+    pub selected:u32
+    pub branch:u32 = 0
+    pub first:u64 = 0
+    pub capacity:u64 = 1
+    pub area:bm_folio.Rect
+    priv folds:Set<u32>
+    priv order:[u64;512]
+    priv count:u64
+    priv pending:bool
+}
+
+pub fn Tree.new(selected:u32=0,base:u32=200) -> Tree {
+    Tree {base,selected,area:bm_folio.rect(0.0,0.0,0.0,0.0),folds:Set.new(),order:[0u64;512],count:0,pending:true}
+}
+
+pub fn Tree.owns(t:Tree,target:u32) -> bool {target>=t.base && target-t.base<=SCROLL}
+pub fn Tree.folded(t:Tree,id:u32) -> bool {t.folds.contains(id)}
+pub fn Tree.len(t:Tree) -> u64 {t.count}
+
+pub fn Tree.row(t:Tree,index:u64) -> Option<u64> {
+    if index>=t.count {return .None}
+    .Some(t.order[index])
+}
+
+fn Tree.clamp(mut t:Tree) {
+    if t.count<=t.capacity {t.first=0}
+    else if t.first>t.count-t.capacity {t.first=t.count-t.capacity}
+}
+
+fn Tree.follow(mut t:Tree,rows:[bm_project.Row]) {
+    for i in 0u64..t.count {
+        if rows[t.order[i]].id!=t.selected {continue}
+        if i<t.first {t.first=i}
+        if i-t.first>=t.capacity {t.first=i+1-t.capacity}
+        break
+    }
+    t.pending=false
+    t.clamp()
+}
+
+/// Refresh the visible row indices after replacing or reordering layers.
+/// The plan also drives the plot and its picking rules.
+pub fn Tree.prepare(mut t:Tree,rows:[bm_project.Row],plan:[bm_map_workspace.LayerState],capacity:u64) -> bool {
+    t.count=0
+    if rows.len()!=plan.len() || rows.len()>512 || capacity==0 {return false}
+    let start=0u64
+    let end=rows.len()
+    if t.branch!=0 {
+        let .Some(from)=bm_project.layer_index(rows,t.branch) else {return false}
+        let .Some(to)=bm_map_workspace.subtree_end(plan,from) else {return false}
+        start=from
+        end=to
+    }
+    let hidden=512u32
+    let selected=false
+    for i in start..end {
+        let level=plan[i].depth
+        if level>hidden {continue}
+        t.order[t.count]=i
+        t.count+=1
+        if rows[i].id==t.selected {selected=true}
+        hidden=if rows[i].role=="folder" && t.folded(rows[i].id) {level} else {512u32}
+    }
+    if !selected {t.selected=if rows.is_empty() {0u32} else {rows[start].id}}
+    if t.capacity!=capacity {t.pending=true}
+    t.capacity=capacity
+    if t.pending {t.follow(rows)} else {t.clamp()}
+    true
+}
+
+pub fn Tree.reveal(mut t:Tree,rows:[bm_project.Row],id:u32) -> bool {
+    let .Some(i)=bm_project.layer_index(rows,id) else {return false}
+    let parent=rows[i].parent
+    for _ in 0u32..16 {
+        if parent==0 {break}
+        let .Some(j)=bm_project.layer_index(rows,parent) else {return false}
+        let _=t.folds.remove(parent)
+        parent=rows[j].parent
+    }
+    if parent!=0 {return false}
+    t.selected=id
+    t.pending=true
+    true
+}
+
+pub fn Tree.scroll(mut t:Tree,down:bool,count:u64=1) -> bool {
+    let old=t.first
+    let n=if count>512 {512u64} else {count}
+    if down {t.first+=n}
+    else if t.first>n {t.first-=n}
+    else {t.first=0}
+    t.clamp()
+    t.first!=old
+}
+
+fn Tree.fold(mut t:Tree,rows:[bm_project.Row],id:u32) -> Change {
+    let .Some(i)=bm_project.layer_index(rows,id) else {return .None}
+    if rows[i].role!="folder" {return .None}
+    if !t.folds.remove(id) {let _=t.folds.insert(id)}
+    t.selected=id
+    t.pending=true
+    .View
+}
+
+pub fn Tree.opacity(mut t:Tree,mut rows:Vec<bm_project.Row>,value:f64) -> Change {
+    if !std.f64.is_finite(value) {return .None}
+    let .Some(i)=bm_project.layer_index(rows,t.selected) else {return .None}
+    let v=std.f64.round(bm_folio.clamp(value)*100.0).to_u32()
+    if v==rows[i].opacity {return .None}
+    rows[i].opacity=v
+    .Document
+}
+
+pub fn Tree.drag(mut t:Tree,mut rows:Vec<bm_project.Row>,target:u32,after:bool) -> Change {
+    if t.selected==t.branch || !bm_project.drop_layer(mut rows,t.selected,target,after) {return .None}
+    t.pending=true
+    .Document
+}
+
+pub fn Tree.activate(mut t:Tree,mut rows:Vec<bm_project.Row>,target:u32,id:u32=0) -> Change {
+    if !t.owns(target) {return .None}
+    let action=target-t.base
+    if action==PREVIOUS || action==NEXT {
+        if t.scroll(action==NEXT,t.capacity) {return .View}
+        return .None
+    }
+    if action==LOWER || action==RAISE {
+        if t.selected==t.branch || !bm_project.move_layer(mut rows,t.selected,action==LOWER) {return .None}
+        t.pending=true
+        return .Document
+    }
+    if action==FOLD {return t.fold(rows,id)}
+    let .Some(i)=bm_project.layer_index(rows,id) else {return .None}
+    if action==TOGGLE {
+        rows[i].visible=!rows[i].visible
+        t.selected=id
+        return .Document
+    }
+    if action==SELECT && id!=t.selected {
+        t.selected=id
+        return .View
+    }
+    .None
+}
+
+pub fn Tree.key(mut t:Tree,mut rows:Vec<bm_project.Row>,key:str,shift:bool=false) -> Change {
+    let .Some(i)=bm_project.layer_index(rows,t.selected) else {return .None}
+    if key==" " || key=="Enter" {return t.activate(mut rows,t.base+TOGGLE,t.selected)}
+    if key=="+" || key=="=" || key=="-" {
+        let v=rows[i].opacity.to_f64()/100.0
+        let delta=if shift {0.01} else {0.05}
+        return t.opacity(mut rows,if key=="-" {v-delta} else {v+delta})
+    }
+    if key=="ArrowLeft" || key=="ArrowRight" {
+        let right=key=="ArrowRight"
+        if rows[i].role=="folder" && t.folded(t.selected)==right {return t.fold(rows,t.selected)}
+        if !right && rows[i].parent!=0 && rows[i].id!=t.branch {t.selected=rows[i].parent}
+        else if right && i+1<rows.len() && rows[i+1].parent==t.selected {t.selected=rows[i+1].id}
+        else {return .None}
+        t.pending=true
+        return .View
+    }
+    if key!="ArrowDown" && key!="ArrowUp" && key!="Home" && key!="End" {return .None}
+    if shift && (key=="ArrowDown" || key=="ArrowUp") {
+        let offset=if key=="ArrowDown" {LOWER} else {RAISE}
+        return t.activate(mut rows,t.base+offset)
+    }
+    for j in 0u64..t.count {
+        if t.order[j]!=i {continue}
+        let pos=j
+        if key=="Home" {pos=0}
+        else if key=="End" {pos=t.count-1}
+        else if key=="ArrowDown" && j+1<t.count {pos=j+1}
+        else if key=="ArrowUp" && j>0 {pos=j-1}
+        if pos==j || t.order[pos]>=rows.len() {return .None}
+        t.selected=rows[t.order[pos]].id
+        t.pending=true
+        return .View
+    }
+    .None
+}
