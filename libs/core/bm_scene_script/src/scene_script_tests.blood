@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT
+namespace bm_scene_script
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn vec3_approx(a: Vec3, b: Vec3, tol: f64) -> bool {
+    approx(a.x, b.x, tol) && approx(a.y, b.y, tol) && approx(a.z, b.z, tol)
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nn {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sample_script() -> str {
+    "# Engineering test bench scene\ncamera pos 0 2.5 7 target 0 0.5 0 fov 45\nlight dir 0.6 1.0 0.5 color 1 0.98 0.95\nbox base_plate pos 0 -0.25 0 size 4 0.5 4 color 0.5 0.55 0.6 # floor\nsphere core_orb pos -0.8 0.7 0.2 radius 0.7 color 0.9 0.3 0.2\ncylinder pillar pos 1.1 0.75 -0.3 radius 0.4 height 1.5 color 0.2 0.75 0.5\n"
+}
+
+test "1. Parse declarative scene script and canonical round-trip serialization" {
+    let doc = match parse_scene_script(sample_script()) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert doc.has_camera
+    assert doc.has_light
+    assert doc.command_count == 5u64
+    assert doc.nodes.len() == 3u64
+    assert vec3_approx(doc.camera.pos, Vec3.new(0.0f64, 2.5f64, 7.0f64), 1.0e-6f64)
+    assert approx(doc.camera.fov_deg, 45.0f64, 1.0e-6f64)
+    assert doc.nodes[0u64].name == "base_plate"
+    assert doc.nodes[1u64].name == "core_orb"
+    assert doc.nodes[2u64].name == "pillar"
+
+    let serialized = match serialize_scene_script(doc) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let reparsed = match parse_scene_script(serialized) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let serialized2 = match serialize_scene_script(reparsed) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert serialized == serialized2
+    assert reparsed.nodes.len() == 3u64
+    assert approx(reparsed.camera.fov_deg, 45.0f64, 1.0e-6f64)
+}
+
+test "2. Parser rejects duplicate names, invalid FOV, NaN/Inf, negative sizes, and command overflow" {
+    let dup = "box a pos 0 0 0 size 1 1 1 color 1 0 0\nsphere a pos 2 0 0 radius 0.5 color 0 1 0\n"
+    assert match parse_scene_script(dup) {
+        .Err(.DuplicateName) => true,
+        _ => false,
+    }
+
+    let low_fov = "camera pos 0 0 5 target 0 0 0 fov 4.9\n"
+    assert match parse_scene_script(low_fov) {
+        .Err(.InvalidFov) => true,
+        _ => false,
+    }
+
+    let high_fov = "camera pos 0 0 5 target 0 0 0 fov 151\n"
+    assert match parse_scene_script(high_fov) {
+        .Err(.InvalidFov) => true,
+        _ => false,
+    }
+
+    let nan_src = "sphere bad pos NaN 0 0 radius 1 color 1 1 1\n"
+    assert match parse_scene_script(nan_src) {
+        .Err(.NonFiniteNumber) => true,
+        _ => false,
+    }
+
+    let inf_src = "box infbox pos 0 0 0 size 1 inf 1 color 1 1 1\n"
+    assert match parse_scene_script(inf_src) {
+        .Err(.NonFiniteNumber) => true,
+        _ => false,
+    }
+
+    let neg_rad = "cylinder c1 pos 0 0 0 radius -0.5 height 1 color 0.5 0.5 0.5\n"
+    assert match parse_scene_script(neg_rad) {
+        .Err(.InvalidDimension) => true,
+        _ => false,
+    }
+
+    let bad_col = "sphere c2 pos 0 0 0 radius 1 color 1.2 0 0\n"
+    assert match parse_scene_script(bad_col) {
+        .Err(.InvalidColor) => true,
+        _ => false,
+    }
+
+    let many = std.bytes.Bytes.new()
+    for i in 0u64..513u64 {
+        many.push_str("sphere s")
+        many.push_u64(i)
+        many.push_str(" pos 0 0 0 radius 0.1 color 1 1 1\n")
+    }
+    let many_str = try { many.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert match parse_scene_script(many_str) {
+        .Err(.TooManyCommands) => true,
+        _ => false,
+    }
+}
+
+test "3. Scene audit computes exact world AABB, triangle count, overlaps, off-frustum, and JSON summary" {
+    let script = "camera pos 0 0 6 target 0 0 0 fov 60\nbox b1 pos 0 0 0 size 2 2 2 color 0.8 0.2 0.2\nsphere s1 pos 0.8 0 0 radius 0.5 color 0.2 0.8 0.2\ncylinder behind pos 0 0 12 radius 0.5 height 2 color 0.2 0.2 0.8\n"
+    let doc = match parse_scene_script(script) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let audit = audit_scene(doc)
+    assert audit.node_count == 3u64
+    assert audit.triangle_count == BOX_TRIANGLES + SPHERE_TRIANGLES + CYLINDER_TRIANGLES
+    // b1: [-1..1, -1..1, -1..1]; s1: [0.3..1.3, -0.5..0.5, -0.5..0.5]; behind: [-0.5..0.5, -1..1, 11.5..12.5]
+    assert vec3_approx(audit.min_pt, Vec3.new(-1.0f64, -1.0f64, -1.0f64), 1.0e-6f64)
+    assert vec3_approx(audit.max_pt, Vec3.new(1.3f64, 1.0f64, 12.5f64), 1.0e-6f64)
+    assert audit.off_frustum_count == 1u64
+    assert audit.overlap_pairs.len() == 1u64
+    assert audit.overlap_pairs[0u64].a == "b1"
+    assert audit.overlap_pairs[0u64].b == "s1"
+    assert audit.framing_fill_ratio > 0.05f64 && audit.framing_fill_ratio <= 1.0f64
+
+    let json = match audit_to_json(audit) {
+        .Ok(j) => j,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert str_contains(json, "\"node_count\":3")
+    assert str_contains(json, "\"triangle_count\":396")
+    assert str_contains(json, "\"off_frustum_count\":1")
+    assert str_contains(json, "\"overlap_count\":1")
+    assert str_contains(json, "[\"b1\",\"s1\"]")
+    assert str_contains(json, "\"framing_fill_ratio\":")
+}
+
+test "4. Headless PPM P6 renderer determinism, header/length validity, and shadow vs lit shading" {
+    // Overhead light casts a hard shadow from floating sphere onto the floor box beneath it.
+    let script = "camera pos 0 5 7 target 0 0 0 fov 45\nlight dir 0 1 0 color 1 1 1\nbox floor pos 0 -0.5 0 size 6 1 6 color 0.8 0.8 0.8\nsphere blocker pos 0 1.4 0 radius 0.9 color 0.9 0.2 0.2\ncylinder post pos 2 0.5 0 radius 0.35 height 1.0 color 0.2 0.6 0.9\n"
+    let doc = match parse_scene_script(script) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    assert match render_scene_ppm(doc, 8u64, 32u64) {
+        .Err(.InvalidDimension) => true,
+        _ => false,
+    }
+    assert match render_scene_ppm(doc, 32u64, 300u64) {
+        .Err(.InvalidDimension) => true,
+        _ => false,
+    }
+
+    let w = 48u64
+    let h = 32u64
+    let ppm1 = match render_scene_ppm(doc, w, h) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let ppm2 = match render_scene_ppm(doc, w, h) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    // Strict determinism: byte-for-byte identical across runs.
+    assert ppm1.len() == ppm2.len()
+    for i in 0u64..ppm1.len() {
+        assert ppm1[i] == ppm2[i]
+    }
+
+    // Valid P6 header "P6\n48 32\n255\n" (13 bytes) + 48 * 32 * 3 RGB bytes.
+    let expected_hdr = "P6\n48 32\n255\n"
+    assert ppm1.len() == expected_hdr.len() + w * h * 3u64
+    for i in 0u64..expected_hdr.len() {
+        assert ppm1[i] == expected_hdr.byte(i)
+    }
+
+    // Compare shadowed floor pixel at (0,0,0) directly beneath blocker vs sunlit floor pixel to the left.
+    let hdr_len = expected_hdr.len()
+    let shadow_py = 16u64
+    let shadow_px = 24u64
+    let lit_py = 16u64
+    let lit_px = 10u64
+    let s_off = hdr_len + (shadow_py * w + shadow_px) * 3u64
+    let l_off = hdr_len + (lit_py * w + lit_px) * 3u64
+    let shadow_lum = ppm1[s_off].to_u64() + ppm1[s_off + 1u64].to_u64() + ppm1[s_off + 2u64].to_u64()
+    let lit_lum = ppm1[l_off].to_u64() + ppm1[l_off + 1u64].to_u64() + ppm1[l_off + 2u64].to_u64()
+    assert lit_lum > shadow_lum + 200u64
+}
+
+test "5. Orthographic SVG exporter produces valid blueprint drawings across all 4 OrthoView modes" {
+    let doc = match parse_scene_script(sample_script()) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    assert match export_orthographic_svg(doc, .Front, 32u64, 256u64) {
+        .Err(.InvalidDimension) => true,
+        _ => false,
+    }
+
+    let views: [OrthoView; 4] = [.Front, .Top, .Side, .Isometric]
+    let labels: [str; 4] = ["VIEW: FRONT", "VIEW: TOP", "VIEW: SIDE", "VIEW: ISOMETRIC"]
+    for i in 0u64..4u64 {
+        let svg = match export_orthographic_svg(doc, views[i], 320u64, 240u64) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert str_contains(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"240\"")
+        assert str_contains(svg, labels[i])
+        assert str_contains(svg, "base_plate")
+        assert str_contains(svg, "core_orb")
+        assert str_contains(svg, "pillar")
+        assert str_contains(svg, "</svg>")
+    }
+
+    // Isometric view should emit polygon faces for boxes and ellipses for cylinders.
+    let iso_svg = match export_orthographic_svg(doc, .Isometric, 320u64, 240u64) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert str_contains(iso_svg, "<polygon points=")
+    assert str_contains(iso_svg, "<ellipse cx=")
+}
