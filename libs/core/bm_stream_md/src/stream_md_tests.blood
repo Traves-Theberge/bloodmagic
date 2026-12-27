@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MIT
+namespace bm_stream_md
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nn {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_in_byte_chunks(doc: str, chunk_size: u64) -> Vec<MdBlock> {
+    let parser = StreamMdParser.new()
+    let patched: Vec<MdBlock> = []
+    let n = doc.len()
+    let i = 0u64
+    while i < n {
+        let end = if i + chunk_size <= n { i + chunk_size } else { n }
+        let slice: Vec<u8> = Vec.with_capacity(end - i)
+        for k in i..end {
+            slice.push(doc.byte(k))
+        }
+        let patches = push_bytes(mut parser, slice)
+        apply_patches(mut patched, patches)
+        i = end
+    }
+    let final_patches = finish(mut parser)
+    apply_patches(mut patched, final_patches)
+    assert parser.is_finished()
+    assert parser.last_error() == .None
+    let committed = parser.blocks()
+    assert blocks_eq(committed, patched)
+    move committed
+}
+
+priv fn parse_in_str_chunks(doc: str, chunk_size: u64) -> Vec<MdBlock> {
+    let parser = StreamMdParser.new()
+    let patched: Vec<MdBlock> = []
+    let n = doc.len()
+    let i = 0u64
+    while i < n {
+        let end = if i + chunk_size <= n { i + chunk_size } else { n }
+        let out = std.bytes.Bytes.with_capacity(end - i)
+        for k in i..end {
+            out.push_byte(doc.byte(k))
+        }
+        let chunk = try { out.to_str()? } catch { std.Malformed { .. } => { assert false; return [] } }
+        let patches = push_chunk(mut parser, chunk)
+        apply_patches(mut patched, patches)
+        i = end
+    }
+    let final_patches = finish(mut parser)
+    apply_patches(mut patched, final_patches)
+    assert blocks_eq(parser.blocks(), patched)
+    parser.blocks()
+}
+
+test "1. Strict chunk-size invariance across full doc, 1-byte, 3-byte, and 5-byte chunks" {
+    let doc = "# Stream Title [1]\n\nFirst paragraph line with footnote [^alpha].\nSecond line of paragraph.\n\n```blood\nfn add(a: i64, b: i64) -> i64 { a + b }\n```\n\n> [!WARNING] Check Bounds\n> Enforce strict limits [2].\n> Fail closed on overflow.\n\n$$$$\nE = mc^2\n$$$$\n\n- bullet one\n- bullet two\n1. ordered one\n2. ordered two\n\n| Name | Value |\n| --- | :---: |\n| alpha | 10 |\n| beta | 20 |\n\n---\n\nTail paragraph.\n"
+
+    let full = parse_in_str_chunks(doc, doc.len())
+    let by1 = parse_in_str_chunks(doc, 1u64)
+    let by3 = parse_in_str_chunks(doc, 3u64)
+    let by5 = parse_in_str_chunks(doc, 5u64)
+
+    assert full.len() == 12u64
+    assert blocks_eq(full, by1)
+    assert blocks_eq(full, by3)
+    assert blocks_eq(full, by5)
+    assert render_blocks_html(full) == render_blocks_html(by1)
+    assert render_blocks_html(full) == render_blocks_html(by5)
+    assert render_blocks_json(full) == render_blocks_json(by3)
+}
+
+test "2. Multi-byte UTF-8 and CRLF split across 1-byte and 2-byte chunks remain strictly invariant" {
+    let doc = "# Café — λ\r\n\r\nHello 🚀 world [7]!\r\n"
+    let full = parse_in_byte_chunks(doc, doc.len())
+    let by1 = parse_in_byte_chunks(doc, 1u64)
+    let by2 = parse_in_byte_chunks(doc, 2u64)
+    let by3 = parse_in_byte_chunks(doc, 3u64)
+
+    assert full.len() == 2u64
+    assert blocks_eq(full, by1)
+    assert blocks_eq(full, by2)
+    assert blocks_eq(full, by3)
+    assert match full[0u64] {
+        .Heading { level, text } => level == 1u8 && text == "Café — λ",
+        _ => false,
+    }
+    assert match full[1u64] {
+        .Paragraph { text } => text == "Hello 🚀 world [7]!",
+        _ => false,
+    }
+}
+
+test "3. Unclosed code fence auto-closes on finish() with CloseBlock patch" {
+    let parser = StreamMdParser.new()
+    let patched: Vec<MdBlock> = []
+    let p1 = push_chunk(mut parser, "```rust\nlet x = 42;\n")
+    apply_patches(mut patched, p1)
+
+    let mid = parser.blocks()
+    assert mid.len() == 1u64
+    assert match mid[0u64] {
+        .CodeFence { lang, body, closed } => lang == "rust" && body == "let x = 42;" && !closed,
+        _ => false,
+    }
+
+    let p2 = push_chunk(mut parser, "println!(\"hi\");")
+    apply_patches(mut patched, p2)
+
+    let fin = finish(mut parser)
+    let saw_close = false
+    for i in 0u64..fin.len() {
+        match fin[i] {
+            .CloseBlock { index } => {
+                if index == 0u64 {
+                    saw_close = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_close
+    apply_patches(mut patched, fin)
+
+    let done = parser.blocks()
+    assert blocks_eq(done, patched)
+    assert match done[0u64] {
+        .CodeFence { lang, body, closed } => lang == "rust"
+            && body == "let x = 42;\nprintln!(\"hi\");"
+            && closed,
+        _ => false,
+    }
+}
+
+test "4. Unclosed math block auto-closes on finish() and single-line math block closes immediately" {
+    let parser = StreamMdParser.new()
+    let patched: Vec<MdBlock> = []
+    let p1 = push_chunk(mut parser, "$$$$ a^2 + b^2 = c^2 $$$$\n\n$$$$\n\\int_0^1 x dx")
+    apply_patches(mut patched, p1)
+
+    let mid = parser.blocks()
+    assert mid.len() == 2u64
+    assert match mid[0u64] {
+        .MathBlock { tex, closed } => tex == "a^2 + b^2 = c^2" && closed,
+        _ => false,
+    }
+    assert match mid[1u64] {
+        .MathBlock { tex: _, closed } => !closed,
+        _ => false,
+    }
+
+    let fin = finish(mut parser)
+    apply_patches(mut patched, fin)
+    let done = parser.blocks()
+    assert blocks_eq(done, patched)
+    assert match done[1u64] {
+        .MathBlock { tex, closed } => tex == "\\int_0^1 x dx" && closed,
+        _ => false,
+    }
+}
+
+test "5. Callout variants ([!NOTE], [!TIP], [!WARNING], [!IMPORTANT], [!CAUTION]) and plain blockquotes" {
+    let doc = "> [!NOTE]\n> Plain note body.\n\n> [!TIP] Fast Path\n> Keep patches tiny.\n\n> [!WARNING]\n> Watch bounds.\n\n> [!IMPORTANT]\n> Deterministic output.\n\n> [!CAUTION]\n> Escape HTML.\n\n> Plain quote line.\n"
+    let blocks = parse_in_str_chunks(doc, 4u64)
+    assert blocks.len() == 6u64
+    assert match blocks[0u64] {
+        .Callout { kind, title, body } => kind == .Note && title == "Note" && body == "Plain note body.",
+        _ => false,
+    }
+    assert match blocks[1u64] {
+        .Callout { kind, title, body } => kind == .Tip && title == "Fast Path" && body == "Keep patches tiny.",
+        _ => false,
+    }
+    assert match blocks[2u64] {
+        .Callout { kind, title, body } => kind == .Warning && title == "Warning" && body == "Watch bounds.",
+        _ => false,
+    }
+    assert match blocks[3u64] {
+        .Callout { kind, title, body } => kind == .Important && title == "Important" && body == "Deterministic output.",
+        _ => false,
+    }
+    assert match blocks[4u64] {
+        .Callout { kind, title, body } => kind == .Caution && title == "Caution" && body == "Escape HTML.",
+        _ => false,
+    }
+    assert match blocks[5u64] {
+        .BlockQuote { text } => text == "Plain quote line.",
+        _ => false,
+    }
+}
+
+test "6. GFM tables, lists, headings, and thematic breaks" {
+    let doc = "## Section Two ##\n\n| Col A | Col B | Col C |\n| :--- | :---: | ---: |\n| r1a | r1\\|b | r1c |\n| r2a | r2b |\n\n* item a\n+ item b\n- item c\n\n1. first\n2) second\n\n* * *\n"
+    let blocks = parse_in_str_chunks(doc, 3u64)
+    assert blocks.len() == 8u64
+    assert match blocks[0u64] {
+        .Heading { level, text } => level == 2u8 && text == "Section Two",
+        _ => false,
+    }
+    assert match blocks[1u64] {
+        .Table { headers, rows } => headers.len() == 3u64
+            && headers[0u64] == "Col A"
+            && headers[2u64] == "Col C"
+            && rows.len() == 2u64
+            && rows[0u64][1u64] == "r1|b"
+            && rows[1u64][2u64] == "",
+        _ => false,
+    }
+    assert match blocks[2u64] { .ListItem { ordered, text } => !ordered && text == "item a", _ => false }
+    assert match blocks[3u64] { .ListItem { ordered, text } => !ordered && text == "item b", _ => false }
+    assert match blocks[4u64] { .ListItem { ordered, text } => !ordered && text == "item c", _ => false }
+    assert match blocks[5u64] { .ListItem { ordered, text } => ordered && text == "first", _ => false }
+    assert match blocks[6u64] { .ListItem { ordered, text } => ordered && text == "second", _ => false }
+    assert match blocks[7u64] { .ThematicBreak => true, _ => false }
+
+    let html = render_blocks_html(blocks)
+    assert str_contains(html, "<h2>Section Two</h2>")
+    assert str_contains(html, "<table><thead><tr><th>Col A</th><th>Col B</th><th>Col C</th></tr></thead>")
+    assert str_contains(html, "<ul><li>item a</li><li>item b</li><li>item c</li></ul>")
+    assert str_contains(html, "<ol><li>first</li><li>second</li></ol>")
+    assert str_contains(html, "<hr />")
+}
+
+test "7. Inline citation extraction ignores inline code, links, and escaped brackets" {
+    let text = "Claim [1] and footnote [^ref-2], ignore `[3]` and \\[4] and [5](https://example.com), keep [12]."
+    let cites = extract_citations(text)
+    assert cites.len() == 3u64
+    assert cites[0u64].kind == .Numeric && cites[0u64].id == "1"
+    assert cites[1u64].kind == .Footnote && cites[1u64].id == "ref-2"
+    assert cites[2u64].kind == .Numeric && cites[2u64].id == "12"
+
+    let parser = StreamMdParser.new()
+    let _ = push_chunk(mut parser, "# Intro [1]\n\nBody [^fn_a].\n\n```\n[99]\n```\n")
+    let _ = finish(mut parser)
+    let doc_cites = parser.citations()
+    assert doc_cites.len() == 2u64
+    assert doc_cites[0u64].id == "1"
+    assert doc_cites[1u64].id == "fn_a"
+}
+
+test "8. Strict XSS and HTML escaping across every block type and attribute" {
+    let doc = "# <script>alert(1)</script>\n\n<img src=x onerror=\"alert('xss')\"> & 'quotes'\n\n```\" onload=\"evil()\n<svg/onload=alert(1)>\n```\n\n> [!WARNING] <b>Bad</b>\n> <a href=\"javascript:alert(1)\">click</a>\n\n$$$$\n<script>x</script>\n$$$$\n\n| <th>H</th> | V |\n| --- | --- |\n| <script> | 'a&b' |\n"
+    let blocks = parse_in_str_chunks(doc, 7u64)
+    let html = render_blocks_html(blocks)
+
+    assert !str_contains(html, "<script>")
+    assert !str_contains(html, "<img ")
+    assert !str_contains(html, "<svg/")
+    assert !str_contains(html, "<a href=")
+    assert !str_contains(html, "onload=\"evil()")
+    assert str_contains(html, "&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert str_contains(html, "&quot;alert(&#39;xss&#39;)&quot;")
+    assert str_contains(html, "&amp; &#39;quotes&#39;")
+    assert str_contains(html, "class=\"language-&quot;\"")
+    assert str_contains(html, "&lt;svg/onload=alert(1)&gt;")
+
+    let json = render_blocks_json(blocks)
+    assert str_contains(json, "\"type\":\"heading\"")
+    assert str_contains(json, "\"type\":\"code_fence\"")
+    assert str_contains(json, "\"type\":\"callout\"")
+    assert str_contains(json, "\"type\":\"math_block\"")
+    assert str_contains(json, "\"type\":\"table\"")
+}
+
+test "9. Incremental MdPatch updates only touch trailing active block without re-emitting history" {
+    let parser = StreamMdParser.new()
+    let patched: Vec<MdBlock> = []
+
+    let p1 = push_chunk(mut parser, "# First\n\n")
+    apply_patches(mut patched, p1)
+
+    let p2 = push_chunk(mut parser, "Hel")
+    assert p2.len() == 1u64
+    assert match p2[0u64] { .AppendBlock { index, block: _ } => index == 1u64, _ => false }
+    apply_patches(mut patched, p2)
+
+    let p3 = push_chunk(mut parser, "lo world")
+    assert p3.len() == 1u64
+    assert match p3[0u64] { .UpdateBlock { index, block: _ } => index == 1u64, _ => false }
+    apply_patches(mut patched, p3)
+
+    let p4 = finish(mut parser)
+    apply_patches(mut patched, p4)
+    assert blocks_eq(parser.blocks(), patched)
+    assert patched.len() == 2u64
+    assert match patched[1u64] { .Paragraph { text } => text == "Hello world", _ => false }
+}
+
+test "10. Bounded max_bytes and max_blocks fail closed without corrupting committed blocks" {
+    let byte_limited = StreamMdParser.with_limits(StreamMdLimits {
+        max_blocks: 16u64,
+        max_bytes: 10u64,
+    })
+    assert byte_limited.try_push_chunk("hello\n").is_ok()
+    assert byte_limited.bytes_consumed() == 6u64
+    assert match byte_limited.try_push_chunk("12345") {
+        .Err(.MaxBytesExceeded) => true,
+        _ => false,
+    }
+    assert byte_limited.last_error() == .Some(.MaxBytesExceeded)
+    assert byte_limited.bytes_consumed() == 6u64
+    assert byte_limited.block_count() == 1u64
+    // Subsequent calls remain failed closed.
+    assert match byte_limited.try_finish() {
+        .Err(.MaxBytesExceeded) => true,
+        _ => false,
+    }
+
+    let block_limited = StreamMdParser.with_limits(StreamMdLimits {
+        max_blocks: 2u64,
+        max_bytes: 1024u64,
+    })
+    assert block_limited.try_push_chunk("# One\n\n# Two\n\n").is_ok()
+    assert block_limited.block_count() == 2u64
+    assert match block_limited.try_push_chunk("# Three\n") {
+        .Err(.MaxBlocksExceeded) => true,
+        _ => false,
+    }
+    assert block_limited.last_error() == .Some(.MaxBlocksExceeded)
+    assert block_limited.block_count() == 2u64
+    assert StreamMdError.label(.MaxBlocksExceeded) == "max_blocks_exceeded"
+    assert StreamMdError.label(.MaxBytesExceeded) == "max_bytes_exceeded"
+    assert StreamMdError.label(.AlreadyFinished) == "already_finished"
+
+    // Pushing after finish() fails closed with AlreadyFinished.
+    let done_parser = StreamMdParser.new()
+    assert done_parser.try_push_chunk("ok\n").is_ok()
+    assert done_parser.try_finish().is_ok()
+    assert match done_parser.try_push_chunk("late") {
+        .Err(.AlreadyFinished) => true,
+        _ => false,
+    }
+}

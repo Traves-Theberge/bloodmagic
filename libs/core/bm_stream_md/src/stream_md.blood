@@ -1,0 +1,2188 @@
+// SPDX-License-Identifier: MIT
+namespace bm_stream_md
+
+/// Default maximum number of parsed blocks allowed in a `StreamMdParser`.
+pub const DEFAULT_MAX_BLOCKS: u64 = 4096u64
+/// Default maximum cumulative input byte count allowed in a `StreamMdParser`.
+pub const DEFAULT_MAX_BYTES: u64 = 1048576u64
+
+priv const B_BS: u8 = 8u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_FF: u8 = 12u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_BANG: u8 = 33u8
+priv const B_DQUOTE: u8 = 34u8
+priv const B_HASH: u8 = 35u8
+priv const B_DOLLAR: u8 = 36u8
+priv const B_AMP: u8 = 38u8
+priv const B_SQUOTE: u8 = 39u8
+priv const B_LPAREN: u8 = 40u8
+priv const B_RPAREN: u8 = 41u8
+priv const B_STAR: u8 = 42u8
+priv const B_PLUS: u8 = 43u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_COLON: u8 = 58u8
+priv const B_LT: u8 = 60u8
+priv const B_GT: u8 = 62u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_LBRACKET: u8 = 91u8
+priv const B_BACKSLASH: u8 = 92u8
+priv const B_RBRACKET: u8 = 93u8
+priv const B_CARET: u8 = 94u8
+priv const B_UNDER: u8 = 95u8
+priv const B_BACKTICK: u8 = 96u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+priv const B_PIPE: u8 = 124u8
+priv const B_TILDE: u8 = 126u8
+
+/// Fail-closed error produced when `StreamMdParser` bounds or lifecycle constraints are violated.
+@derive(Copy, Eq, Show)
+pub enum StreamMdError {
+    MaxBytesExceeded,
+    MaxBlocksExceeded,
+    AlreadyFinished,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn StreamMdError.label(err: StreamMdError) -> str {
+    match err {
+        .MaxBytesExceeded => "max_bytes_exceeded",
+        .MaxBlocksExceeded => "max_blocks_exceeded",
+        .AlreadyFinished => "already_finished",
+    }
+}
+
+/// Bounded resource limits enforced fail-closed by `StreamMdParser`.
+@derive(Copy, Eq, Show)
+pub struct StreamMdLimits {
+    pub max_blocks: u64,
+    pub max_bytes: u64,
+}
+
+/// Returns the default `StreamMdLimits`.
+pub fn StreamMdLimits.default() -> StreamMdLimits {
+    StreamMdLimits {
+        max_blocks: DEFAULT_MAX_BLOCKS,
+        max_bytes: DEFAULT_MAX_BYTES,
+    }
+}
+
+/// Callout admonition kind (`> [!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!IMPORTANT]`, `[!CAUTION]`).
+@derive(Copy, Eq, Show)
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Warning,
+    Important,
+    Caution,
+}
+
+/// Returns the lowercase CSS/JSON slug for `kind`.
+pub fn CalloutKind.slug(kind: CalloutKind) -> str {
+    match kind {
+        .Note => "note",
+        .Tip => "tip",
+        .Warning => "warning",
+        .Important => "important",
+        .Caution => "caution",
+    }
+}
+
+/// Returns the default human-readable title for `kind`.
+pub fn CalloutKind.default_title(kind: CalloutKind) -> str {
+    match kind {
+        .Note => "Note",
+        .Tip => "Tip",
+        .Warning => "Warning",
+        .Important => "Important",
+        .Caution => "Caution",
+    }
+}
+
+/// Classification of an extracted inline citation marker.
+@derive(Copy, Eq, Show)
+pub enum CitationKind {
+    Numeric,
+    Footnote,
+}
+
+/// An inline citation (`[1]` or `[^id]`) extracted from Markdown text.
+pub struct Citation {
+    pub kind: CitationKind,
+    pub id: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Structural equality for `Citation`.
+pub fn Citation.eq(a: Citation, b: Citation) -> bool {
+    a.kind == b.kind && a.id == b.id && a.start == b.start && a.end == b.end
+}
+
+/// A parsed block node produced by `StreamMdParser`.
+pub enum MdBlock {
+    Heading { level: u8, text: str },
+    Paragraph { text: str },
+    CodeFence { lang: str, body: str, closed: bool },
+    Callout { kind: CalloutKind, title: str, body: str },
+    BlockQuote { text: str },
+    MathBlock { tex: str, closed: bool },
+    ListItem { ordered: bool, text: str },
+    Table { headers: Vec<str>, rows: Vec<Vec<str>> },
+    ThematicBreak,
+}
+
+/// Incremental UI patch emitted by `push_chunk`, `push_bytes`, and `finish`.
+pub enum MdPatch {
+    AppendBlock { index: u64, block: MdBlock },
+    UpdateBlock { index: u64, block: MdBlock },
+    CloseBlock { index: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum ParserState {
+    Idle,
+    InParagraph,
+    InCodeFence,
+    InMathBlock,
+    InCallout,
+    InBlockQuote,
+    InTableCandidate,
+    InTable,
+}
+
+/// Pure-Blood incremental streaming Markdown and rich-block parser.
+pub struct StreamMdParser {
+    limits: StreamMdLimits,
+    bytes_consumed: u64,
+    finished: bool,
+    error: Option<StreamMdError>,
+    blocks: Vec<MdBlock>,
+    state: ParserState,
+    active_idx: u64,
+    fence_char: u8,
+    fence_len: u64,
+    body_has_lines: bool,
+    candidate_headers: Vec<str>,
+    utf8_pending: Vec<u8>,
+    pending_cr: bool,
+    line_buf: Vec<u8>,
+    has_speculative: bool,
+    live_preview_dirty: bool,
+}
+
+// ============================================================================
+// Low-level byte, UTF-8, and string helpers
+// ============================================================================
+
+priv fn bytes_to_str_safe(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn vec_bytes_to_str(buf: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    for i in 0u64..buf.len() {
+        out.push_byte(buf[i])
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn str_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start <= n { start } else { n }
+    let hi = if end <= n { end } else { n }
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn str_concat(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    bytes_to_str_safe(out)
+}
+
+priv fn str_join_line(existing: str, has_lines: bool, line: str) -> str {
+    if !has_lines {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 1u64 + line.len())
+    out.push_str(existing)
+    out.push_byte(B_LF)
+    out.push_str(line)
+    bytes_to_str_safe(out)
+}
+
+priv fn is_inline_ws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= B_ZERO && b <= B_NINE
+}
+
+priv fn is_cite_ident_byte(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z)
+        || (b >= B_LOWER_A && b <= B_LOWER_Z)
+        || is_ascii_digit(b)
+        || b == B_UNDER
+        || b == B_MINUS
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= B_LOWER_A && b <= B_LOWER_Z { b - 32u8 } else { b }
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_upper_byte(a.byte(i)) != ascii_upper_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_inline_ws(s: str) -> str {
+    let n = s.len()
+    let lo = 0u64
+    while lo < n && is_inline_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && is_inline_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    str_slice(s, lo, hi)
+}
+
+priv fn is_blank_line(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !is_inline_ws(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn leading_spaces_max3(s: str) -> u64 {
+    let n = s.len()
+    let i = 0u64
+    while i < n && i < 3u64 && s.byte(i) == B_SPACE {
+        i += 1u64
+    }
+    i
+}
+
+priv fn u64_to_str(v: u64) -> str {
+    if v == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        let d = (x % 10u64).to_u8()
+        digits.push(B_ZERO + d)
+        x = x / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { B_ZERO + v } else { B_LOWER_A + (v - 10u8) }
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+priv fn clone_rows(src: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(src.len())
+    for i in 0u64..src.len() {
+        out.push(clone_str_vec(src[i]))
+    }
+    move out
+}
+
+priv fn str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rows_eq(a: Vec<Vec<str>>, b: Vec<Vec<str>>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !str_vec_eq(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Deep clones an `MdBlock`.
+pub fn MdBlock.duplicate(b: MdBlock) -> MdBlock {
+    match b {
+        .Heading { level, text } => .Heading { level: level, text: text.clone() },
+        .Paragraph { text } => .Paragraph { text: text.clone() },
+        .CodeFence { lang, body, closed } => .CodeFence {
+            lang: lang.clone(),
+            body: body.clone(),
+            closed: closed,
+        },
+        .Callout { kind, title, body } => .Callout {
+            kind: kind,
+            title: title.clone(),
+            body: body.clone(),
+        },
+        .BlockQuote { text } => .BlockQuote { text: text.clone() },
+        .MathBlock { tex, closed } => .MathBlock { tex: tex.clone(), closed: closed },
+        .ListItem { ordered, text } => .ListItem { ordered: ordered, text: text.clone() },
+        .Table { headers, rows } => .Table {
+            headers: clone_str_vec(headers),
+            rows: clone_rows(rows),
+        },
+        .ThematicBreak => .ThematicBreak,
+    }
+}
+
+/// Structural equality for `MdBlock`.
+pub fn MdBlock.eq(a: MdBlock, b: MdBlock) -> bool {
+    match a {
+        .Heading { level: la, text: ta } => match b {
+            .Heading { level: lb, text: tb } => la == lb && ta == tb,
+            _ => false,
+        },
+        .Paragraph { text: ta } => match b {
+            .Paragraph { text: tb } => ta == tb,
+            _ => false,
+        },
+        .CodeFence { lang: la, body: ba, closed: ca } => match b {
+            .CodeFence { lang: lb, body: bb, closed: cb } => la == lb && ba == bb && ca == cb,
+            _ => false,
+        },
+        .Callout { kind: ka, title: ta, body: ba } => match b {
+            .Callout { kind: kb, title: tb, body: bb } => ka == kb && ta == tb && ba == bb,
+            _ => false,
+        },
+        .BlockQuote { text: ta } => match b {
+            .BlockQuote { text: tb } => ta == tb,
+            _ => false,
+        },
+        .MathBlock { tex: ta, closed: ca } => match b {
+            .MathBlock { tex: tb, closed: cb } => ta == tb && ca == cb,
+            _ => false,
+        },
+        .ListItem { ordered: oa, text: ta } => match b {
+            .ListItem { ordered: ob, text: tb } => oa == ob && ta == tb,
+            _ => false,
+        },
+        .Table { headers: ha, rows: ra } => match b {
+            .Table { headers: hb, rows: rb } => str_vec_eq(ha, hb) && rows_eq(ra, rb),
+            _ => false,
+        },
+        .ThematicBreak => match b {
+            .ThematicBreak => true,
+            _ => false,
+        },
+    }
+}
+
+/// Structural equality for two block lists.
+pub fn blocks_eq(a: Vec<MdBlock>, b: Vec<MdBlock>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !MdBlock.eq(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Applies a single `MdPatch` to a materialized block list.
+pub fn apply_patch(mut blocks: Vec<MdBlock>, patch: MdPatch) {
+    match patch {
+        .AppendBlock { index, block } => {
+            if index == blocks.len() {
+                blocks.push(MdBlock.duplicate(block))
+            } else if index < blocks.len() {
+                blocks[index] = MdBlock.duplicate(block)
+            }
+        },
+        .UpdateBlock { index, block } => {
+            if index < blocks.len() {
+                blocks[index] = MdBlock.duplicate(block)
+            } else if index == blocks.len() {
+                blocks.push(MdBlock.duplicate(block))
+            }
+        },
+        .CloseBlock { index } => {
+            if index < blocks.len() {
+                let closed_block: MdBlock = match blocks[index] {
+                    .CodeFence { lang, body, closed: _ } => .CodeFence {
+                        lang: lang.clone(),
+                        body: body.clone(),
+                        closed: true,
+                    },
+                    .MathBlock { tex, closed: _ } => .MathBlock {
+                        tex: tex.clone(),
+                        closed: true,
+                    },
+                    _ => MdBlock.duplicate(blocks[index]),
+                }
+                blocks[index] = move closed_block
+            }
+        },
+    }
+}
+
+/// Applies a sequence of `MdPatch` updates in order.
+pub fn apply_patches(mut blocks: Vec<MdBlock>, patches: Vec<MdPatch>) {
+    for i in 0u64..patches.len() {
+        apply_patch(mut blocks, patches[i])
+    }
+}
+
+// ============================================================================
+// Block line classifiers
+// ============================================================================
+
+priv struct HeadingHit {
+    level: u8,
+    text: str,
+}
+
+priv fn parse_heading(line: str) -> Option<HeadingHit> {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n || line.byte(i) != B_HASH {
+        return .None
+    }
+    let start = i
+    while i < n && line.byte(i) == B_HASH {
+        i += 1u64
+    }
+    let level = i - start
+    if level == 0u64 || level > 6u64 {
+        return .None
+    }
+    if i < n && !is_inline_ws(line.byte(i)) {
+        return .None
+    }
+    let rest = trim_inline_ws(str_slice(line, i, n))
+    // Strip optional CommonMark closing `#` sequence preceded by whitespace.
+    let rn = rest.len()
+    let end = rn
+    while end > 0u64 && rest.byte(end - 1u64) == B_HASH {
+        end -= 1u64
+    }
+    if end < rn {
+        if end == 0u64 {
+            rest = ""
+        } else if is_inline_ws(rest.byte(end - 1u64)) {
+            rest = trim_inline_ws(str_slice(rest, 0u64, end))
+        }
+    }
+    .Some(HeadingHit { level: level.to_u8(), text: rest })
+}
+
+priv fn is_thematic_break(line: str) -> bool {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n {
+        return false
+    }
+    let ch = line.byte(i)
+    if ch != B_MINUS && ch != B_STAR && ch != B_UNDER {
+        return false
+    }
+    let count = 0u64
+    for j in i..n {
+        let b = line.byte(j)
+        if b == ch {
+            count += 1u64
+        } else if !is_inline_ws(b) {
+            return false
+        }
+    }
+    count >= 3u64
+}
+
+priv struct FenceOpen {
+    ch: u8,
+    len: u64,
+    lang: str,
+}
+
+priv fn parse_fence_open(line: str) -> Option<FenceOpen> {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n {
+        return .None
+    }
+    let ch = line.byte(i)
+    if ch != B_BACKTICK && ch != B_TILDE {
+        return .None
+    }
+    let start = i
+    while i < n && line.byte(i) == ch {
+        i += 1u64
+    }
+    let flen = i - start
+    if flen < 3u64 {
+        return .None
+    }
+    let info = trim_inline_ws(str_slice(line, i, n))
+    if ch == B_BACKTICK {
+        for j in 0u64..info.len() {
+            if info.byte(j) == B_BACKTICK {
+                return .None
+            }
+        }
+    }
+    // Extract first whitespace-delimited language token from info string.
+    let end = 0u64
+    while end < info.len() && !is_inline_ws(info.byte(end)) {
+        end += 1u64
+    }
+    .Some(FenceOpen { ch: ch, len: flen, lang: str_slice(info, 0u64, end) })
+}
+
+priv fn is_fence_close(line: str, fence_char: u8, fence_len: u64) -> bool {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n || line.byte(i) != fence_char {
+        return false
+    }
+    let start = i
+    while i < n && line.byte(i) == fence_char {
+        i += 1u64
+    }
+    if i - start < fence_len {
+        return false
+    }
+    while i < n {
+        if !is_inline_ws(line.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_potential_fence_close_prefix(line: str, fence_char: u8) -> bool {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n || line.byte(i) != fence_char {
+        return false
+    }
+    while i < n && line.byte(i) == fence_char {
+        i += 1u64
+    }
+    while i < n {
+        if !is_inline_ws(line.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv struct MathOpen {
+    tex: str,
+    single_line: bool,
+}
+
+priv fn parse_math_open(line: str) -> Option<MathOpen> {
+    let t = trim_inline_ws(line)
+    let n = t.len()
+    if n < 2u64 || t.byte(0u64) != B_DOLLAR || t.byte(1u64) != B_DOLLAR {
+        return .None
+    }
+    if n == 2u64 {
+        return .Some(MathOpen { tex: "", single_line: false })
+    }
+    if n >= 4u64 && t.byte(n - 2u64) == B_DOLLAR && t.byte(n - 1u64) == B_DOLLAR {
+        let inner = trim_inline_ws(str_slice(t, 2u64, n - 2u64))
+        return .Some(MathOpen { tex: inner, single_line: true })
+    }
+    let rest = trim_inline_ws(str_slice(t, 2u64, n))
+    .Some(MathOpen { tex: rest, single_line: false })
+}
+
+priv fn is_math_close_only(line: str) -> bool {
+    let t = trim_inline_ws(line)
+    t.len() == 2u64 && t.byte(0u64) == B_DOLLAR && t.byte(1u64) == B_DOLLAR
+}
+
+priv fn math_close_suffix(line: str) -> Option<str> {
+    let t = trim_inline_ws(line)
+    let n = t.len()
+    if n >= 2u64 && t.byte(n - 2u64) == B_DOLLAR && t.byte(n - 1u64) == B_DOLLAR {
+        return .Some(trim_inline_ws(str_slice(t, 0u64, n - 2u64)))
+    }
+    .None
+}
+
+priv fn is_potential_math_close_prefix(line: str) -> bool {
+    let t = trim_inline_ws(line)
+    let n = t.len()
+    if n == 1u64 && t.byte(0u64) == B_DOLLAR {
+        return true
+    }
+    n == 2u64 && t.byte(0u64) == B_DOLLAR && t.byte(1u64) == B_DOLLAR
+}
+
+priv fn strip_quote_prefix(line: str) -> Option<str> {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n || line.byte(i) != B_GT {
+        return .None
+    }
+    i += 1u64
+    if i < n && line.byte(i) == B_SPACE {
+        i += 1u64
+    }
+    .Some(str_slice(line, i, n))
+}
+
+priv struct CalloutOpen {
+    kind: CalloutKind,
+    title: str,
+}
+
+priv fn parse_callout_header(inner: str) -> Option<CalloutOpen> {
+    let t = trim_inline_ws(inner)
+    let n = t.len()
+    if n < 5u64 || t.byte(0u64) != B_LBRACKET || t.byte(1u64) != B_BANG {
+        return .None
+    }
+    let close = 2u64
+    while close < n && t.byte(close) != B_RBRACKET {
+        close += 1u64
+    }
+    if close >= n {
+        return .None
+    }
+    let tag = str_slice(t, 2u64, close)
+    let kind_opt: Option<CalloutKind> = if str_eq_ascii_ci(tag, "NOTE") {
+        .Some(.Note)
+    } else if str_eq_ascii_ci(tag, "TIP") {
+        .Some(.Tip)
+    } else if str_eq_ascii_ci(tag, "WARNING") {
+        .Some(.Warning)
+    } else if str_eq_ascii_ci(tag, "IMPORTANT") {
+        .Some(.Important)
+    } else if str_eq_ascii_ci(tag, "CAUTION") {
+        .Some(.Caution)
+    } else {
+        .None
+    }
+    match kind_opt {
+        .None => .None,
+        .Some(kind) => {
+            let custom = trim_inline_ws(str_slice(t, close + 1u64, n))
+            let title = if custom.len() > 0u64 { custom } else { CalloutKind.default_title(kind) }
+            .Some(CalloutOpen { kind: kind, title: title })
+        },
+    }
+}
+
+priv struct ListHit {
+    ordered: bool,
+    text: str,
+}
+
+priv fn parse_list_item(line: str) -> Option<ListHit> {
+    let n = line.len()
+    let i = leading_spaces_max3(line)
+    if i >= n {
+        return .None
+    }
+    let b = line.byte(i)
+    if b == B_MINUS || b == B_STAR || b == B_PLUS {
+        if i + 1u64 < n && is_inline_ws(line.byte(i + 1u64)) {
+            return .Some(ListHit {
+                ordered: false,
+                text: trim_inline_ws(str_slice(line, i + 2u64, n)),
+            })
+        }
+        return .None
+    }
+    if is_ascii_digit(b) {
+        let start = i
+        while i < n && is_ascii_digit(line.byte(i)) && i - start < 9u64 {
+            i += 1u64
+        }
+        if i < n && (line.byte(i) == B_DOT || line.byte(i) == B_RPAREN) {
+            if i + 1u64 < n && is_inline_ws(line.byte(i + 1u64)) {
+                return .Some(ListHit {
+                    ordered: true,
+                    text: trim_inline_ws(str_slice(line, i + 2u64, n)),
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn line_has_pipe(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == B_PIPE {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_table_cells(line: str) -> Vec<str> {
+    let t = trim_inline_ws(line)
+    let n = t.len()
+    let lo = 0u64
+    let hi = n
+    if lo < hi && t.byte(lo) == B_PIPE {
+        lo += 1u64
+    }
+    if hi > lo && t.byte(hi - 1u64) == B_PIPE {
+        // Check trailing pipe is not escaped (`\|`).
+        let backslashes = 0u64
+        let k = hi - 1u64
+        while k > lo && t.byte(k - 1u64) == B_BACKSLASH {
+            backslashes += 1u64
+            k -= 1u64
+        }
+        if backslashes % 2u64 == 0u64 {
+            hi -= 1u64
+        }
+    }
+    let cells: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = lo
+    while i < hi {
+        let b = t.byte(i)
+        if b == B_BACKSLASH && i + 1u64 < hi && t.byte(i + 1u64) == B_PIPE {
+            cur.push_byte(B_PIPE)
+            i += 2u64
+        } else if b == B_PIPE {
+            cells.push(trim_inline_ws(bytes_to_str_safe(cur)))
+            cur = std.bytes.Bytes.new()
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+    }
+    cells.push(trim_inline_ws(bytes_to_str_safe(cur)))
+    move cells
+}
+
+priv fn parse_table_header_candidate(line: str) -> Option<Vec<str>> {
+    if !line_has_pipe(line) {
+        return .None
+    }
+    let t = trim_inline_ws(line)
+    let cells = split_table_cells(t)
+    let has_outer_pipes = t.len() >= 2u64 && t.byte(0u64) == B_PIPE && t.byte(t.len() - 1u64) == B_PIPE
+    if cells.len() >= 2u64 || (has_outer_pipes && cells.len() == 1u64 && cells[0u64].len() > 0u64) {
+        return .Some(move cells)
+    }
+    .None
+}
+
+priv fn is_table_sep_cell(cell: str) -> bool {
+    let n = cell.len()
+    if n == 0u64 {
+        return false
+    }
+    let lo = if cell.byte(0u64) == B_COLON { 1u64 } else { 0u64 }
+    let hi = if n > lo && cell.byte(n - 1u64) == B_COLON { n - 1u64 } else { n }
+    if hi <= lo {
+        return false
+    }
+    for i in lo..hi {
+        if cell.byte(i) != B_MINUS {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_table_separator(line: str, expected_cols: u64) -> bool {
+    if !line_has_pipe(line) {
+        return false
+    }
+    let cells = split_table_cells(line)
+    if cells.len() != expected_cols || cells.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..cells.len() {
+        if !is_table_sep_cell(cells[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_table_row(line: str, col_count: u64) -> Vec<str> {
+    let raw = split_table_cells(line)
+    let out: Vec<str> = Vec.with_capacity(col_count)
+    for i in 0u64..col_count {
+        if i < raw.len() {
+            out.push(raw[i].clone())
+        } else {
+            out.push("")
+        }
+    }
+    move out
+}
+
+priv fn is_paragraph_interrupter(line: str) -> bool {
+    if is_blank_line(line) {
+        return true
+    }
+    if parse_heading(line).is_some() {
+        return true
+    }
+    if is_thematic_break(line) {
+        return true
+    }
+    if parse_fence_open(line).is_some() {
+        return true
+    }
+    if parse_math_open(line).is_some() {
+        return true
+    }
+    if strip_quote_prefix(line).is_some() {
+        return true
+    }
+    if parse_list_item(line).is_some() {
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// Inline citation extraction (`[1]`, `[^id]`)
+// ============================================================================
+
+/// Extracts inline numeric (`[1]`) and footnote (`[^id]`) citations from `text`,
+/// ignoring inline code spans and backslash-escaped brackets.
+pub fn extract_citations(text: str) -> Vec<Citation> {
+    let out: Vec<Citation> = []
+    let n = text.len()
+    let i = 0u64
+    let in_code_ticks = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if in_code_ticks > 0u64 {
+            if b == B_BACKTICK {
+                let run = 0u64
+                while i + run < n && text.byte(i + run) == B_BACKTICK {
+                    run += 1u64
+                }
+                if run == in_code_ticks {
+                    in_code_ticks = 0u64
+                }
+                i += run
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if b == B_BACKSLASH && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == B_BACKTICK {
+            let run = 0u64
+            while i + run < n && text.byte(i + run) == B_BACKTICK {
+                run += 1u64
+            }
+            // Only enter inline code if a matching closing backtick run exists.
+            let found_close = false
+            let k = i + run
+            while k < n {
+                if text.byte(k) == B_BACKTICK {
+                    let crun = 0u64
+                    while k + crun < n && text.byte(k + crun) == B_BACKTICK {
+                        crun += 1u64
+                    }
+                    if crun == run {
+                        found_close = true
+                        break
+                    }
+                    k += crun
+                } else {
+                    k += 1u64
+                }
+            }
+            if found_close {
+                in_code_ticks = run
+            }
+            i += run
+            continue
+        }
+        if b == B_LBRACKET {
+            if i + 2u64 < n && text.byte(i + 1u64) == B_CARET {
+                let j = i + 2u64
+                while j < n && is_cite_ident_byte(text.byte(j)) {
+                    j += 1u64
+                }
+                if j > i + 2u64 && j < n && text.byte(j) == B_RBRACKET {
+                    let next_is_link = j + 1u64 < n && text.byte(j + 1u64) == B_LPAREN
+                    let is_def = i == 0u64 && j + 1u64 < n && text.byte(j + 1u64) == B_COLON
+                    if !next_is_link && !is_def {
+                        out.push(Citation {
+                            kind: .Footnote,
+                            id: str_slice(text, i + 2u64, j),
+                            start: i,
+                            end: j + 1u64,
+                        })
+                        i = j + 1u64
+                        continue
+                    }
+                }
+            } else if i + 1u64 < n && is_ascii_digit(text.byte(i + 1u64)) {
+                let j = i + 1u64
+                while j < n && is_ascii_digit(text.byte(j)) {
+                    j += 1u64
+                }
+                if j > i + 1u64 && j < n && text.byte(j) == B_RBRACKET {
+                    let next_is_link = j + 1u64 < n && text.byte(j + 1u64) == B_LPAREN
+                    let prev_is_ref = i > 0u64 && text.byte(i - 1u64) == B_RBRACKET
+                    if !next_is_link && !prev_is_ref {
+                        out.push(Citation {
+                            kind: .Numeric,
+                            id: str_slice(text, i + 1u64, j),
+                            start: i,
+                            end: j + 1u64,
+                        })
+                        i = j + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+// ============================================================================
+// Core incremental state machine
+// ============================================================================
+
+/// Creates a `StreamMdParser` with default resource limits.
+pub fn StreamMdParser.new() -> StreamMdParser {
+    StreamMdParser.with_limits(StreamMdLimits.default())
+}
+
+/// Creates a `StreamMdParser` with explicit bounded `limits`.
+pub fn StreamMdParser.with_limits(limits: StreamMdLimits) -> StreamMdParser {
+    StreamMdParser {
+        limits: limits,
+        bytes_consumed: 0u64,
+        finished: false,
+        error: .None,
+        blocks: [],
+        state: .Idle,
+        active_idx: 0u64,
+        fence_char: 0u8,
+        fence_len: 0u64,
+        body_has_lines: false,
+        candidate_headers: [],
+        utf8_pending: [],
+        pending_cr: false,
+        line_buf: [],
+        has_speculative: false,
+        live_preview_dirty: false,
+    }
+}
+
+/// Returns a deep clone of the currently committed blocks.
+pub fn StreamMdParser.blocks(parser: StreamMdParser) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = Vec.with_capacity(parser.blocks.len())
+    for i in 0u64..parser.blocks.len() {
+        out.push(MdBlock.duplicate(parser.blocks[i]))
+    }
+    move out
+}
+
+/// Returns the number of committed blocks.
+pub fn StreamMdParser.block_count(parser: StreamMdParser) -> u64 {
+    parser.blocks.len()
+}
+
+/// Returns total input bytes accepted so far.
+pub fn StreamMdParser.bytes_consumed(parser: StreamMdParser) -> u64 {
+    parser.bytes_consumed
+}
+
+/// Returns true once `finish()` has completed.
+pub fn StreamMdParser.is_finished(parser: StreamMdParser) -> bool {
+    parser.finished
+}
+
+/// Returns the fail-closed error if the parser rejected an input, or `.None`.
+pub fn StreamMdParser.last_error(parser: StreamMdParser) -> Option<StreamMdError> {
+    parser.error
+}
+
+/// Extracts all inline citations across committed text blocks in document order.
+pub fn StreamMdParser.citations(parser: StreamMdParser) -> Vec<Citation> {
+    let out: Vec<Citation> = []
+    for i in 0u64..parser.blocks.len() {
+        match parser.blocks[i] {
+            .Heading { level: _, text } => append_citations(mut out, extract_citations(text)),
+            .Paragraph { text } => append_citations(mut out, extract_citations(text)),
+            .Callout { kind: _, title, body } => {
+                append_citations(mut out, extract_citations(title))
+                append_citations(mut out, extract_citations(body))
+            },
+            .BlockQuote { text } => append_citations(mut out, extract_citations(text)),
+            .ListItem { ordered: _, text } => append_citations(mut out, extract_citations(text)),
+            .Table { headers, rows } => {
+                for c in 0u64..headers.len() {
+                    append_citations(mut out, extract_citations(headers[c]))
+                }
+                for r in 0u64..rows.len() {
+                    for c in 0u64..rows[r].len() {
+                        append_citations(mut out, extract_citations(rows[r][c]))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    move out
+}
+
+priv fn append_citations(mut dst: Vec<Citation>, src: Vec<Citation>) {
+    for i in 0u64..src.len() {
+        dst.push(Citation {
+            kind: src[i].kind,
+            id: src[i].id.clone(),
+            start: src[i].start,
+            end: src[i].end,
+        })
+    }
+}
+
+priv fn emit_new_block(
+    mut parser: StreamMdParser,
+    block: MdBlock,
+    mut patches: Vec<MdPatch>,
+) -> Result<u64, StreamMdError> {
+    if parser.blocks.len() >= parser.limits.max_blocks {
+        parser.error = .Some(.MaxBlocksExceeded)
+        return .Err(.MaxBlocksExceeded)
+    }
+    let idx = parser.blocks.len()
+    parser.blocks.push(MdBlock.duplicate(block))
+    if parser.has_speculative {
+        parser.has_speculative = false
+        patches.push(.UpdateBlock { index: idx, block: MdBlock.duplicate(block) })
+    } else {
+        patches.push(.AppendBlock { index: idx, block: MdBlock.duplicate(block) })
+    }
+    .Ok(idx)
+}
+
+priv fn close_active_block(mut parser: StreamMdParser, mut patches: Vec<MdPatch>) {
+    if parser.state == .Idle {
+        return
+    }
+    let idx = parser.active_idx
+    if idx < parser.blocks.len() {
+        if parser.live_preview_dirty {
+            parser.live_preview_dirty = false
+            patches.push(.UpdateBlock { index: idx, block: MdBlock.duplicate(parser.blocks[idx]) })
+        }
+        let closed_block: Option<MdBlock> = match parser.blocks[idx] {
+            .CodeFence { lang, body, closed: _ } => .Some(.CodeFence {
+                lang: lang.clone(),
+                body: body.clone(),
+                closed: true,
+            }),
+            .MathBlock { tex, closed: _ } => .Some(.MathBlock {
+                tex: tex.clone(),
+                closed: true,
+            }),
+            _ => .None,
+        }
+        match closed_block {
+            .Some(cb) => {
+                parser.blocks[idx] = move cb
+            },
+            .None => {},
+        }
+        patches.push(.CloseBlock { index: idx })
+    }
+    parser.state = .Idle
+    parser.body_has_lines = false
+    parser.candidate_headers = []
+}
+
+priv fn start_block_from_line(
+    mut parser: StreamMdParser,
+    line: str,
+    mut patches: Vec<MdPatch>,
+) -> Result<(), StreamMdError> {
+    if is_blank_line(line) {
+        return .Ok(())
+    }
+    match parse_fence_open(line) {
+        .Some(f) => {
+            let idx = emit_new_block(
+                mut parser,
+                .CodeFence { lang: f.lang, body: "", closed: false },
+                mut patches,
+            )?
+            parser.state = .InCodeFence
+            parser.active_idx = idx
+            parser.fence_char = f.ch
+            parser.fence_len = f.len
+            parser.body_has_lines = false
+            return .Ok(())
+        },
+        .None => {},
+    }
+    match parse_math_open(line) {
+        .Some(m) => {
+            if m.single_line {
+                let idx = emit_new_block(
+                    mut parser,
+                    .MathBlock { tex: m.tex, closed: true },
+                    mut patches,
+                )?
+                patches.push(.CloseBlock { index: idx })
+                return .Ok(())
+            }
+            let has_tex = m.tex.len() > 0u64
+            let idx = emit_new_block(
+                mut parser,
+                .MathBlock { tex: m.tex, closed: false },
+                mut patches,
+            )?
+            parser.state = .InMathBlock
+            parser.active_idx = idx
+            parser.body_has_lines = has_tex
+            return .Ok(())
+        },
+        .None => {},
+    }
+    match parse_heading(line) {
+        .Some(h) => {
+            let idx = emit_new_block(
+                mut parser,
+                .Heading { level: h.level, text: h.text },
+                mut patches,
+            )?
+            patches.push(.CloseBlock { index: idx })
+            return .Ok(())
+        },
+        .None => {},
+    }
+    if is_thematic_break(line) {
+        let idx = emit_new_block(mut parser, .ThematicBreak, mut patches)?
+        patches.push(.CloseBlock { index: idx })
+        return .Ok(())
+    }
+    match strip_quote_prefix(line) {
+        .Some(inner) => {
+            match parse_callout_header(inner) {
+                .Some(c) => {
+                    let idx = emit_new_block(
+                        mut parser,
+                        .Callout { kind: c.kind, title: c.title, body: "" },
+                        mut patches,
+                    )?
+                    parser.state = .InCallout
+                    parser.active_idx = idx
+                    parser.body_has_lines = false
+                    return .Ok(())
+                },
+                .None => {
+                    let idx = emit_new_block(
+                        mut parser,
+                        .BlockQuote { text: inner },
+                        mut patches,
+                    )?
+                    parser.state = .InBlockQuote
+                    parser.active_idx = idx
+                    parser.body_has_lines = true
+                    return .Ok(())
+                },
+            }
+        },
+        .None => {},
+    }
+    match parse_list_item(line) {
+        .Some(li) => {
+            let idx = emit_new_block(
+                mut parser,
+                .ListItem { ordered: li.ordered, text: li.text },
+                mut patches,
+            )?
+            patches.push(.CloseBlock { index: idx })
+            return .Ok(())
+        },
+        .None => {},
+    }
+    match parse_table_header_candidate(line) {
+        .Some(headers) => {
+            let idx = emit_new_block(
+                mut parser,
+                .Paragraph { text: trim_inline_ws(line) },
+                mut patches,
+            )?
+            parser.state = .InTableCandidate
+            parser.active_idx = idx
+            parser.candidate_headers = move headers
+            parser.body_has_lines = true
+            return .Ok(())
+        },
+        .None => {},
+    }
+    let idx = emit_new_block(
+        mut parser,
+        .Paragraph { text: trim_inline_ws(line) },
+        mut patches,
+    )?
+    parser.state = .InParagraph
+    parser.active_idx = idx
+    parser.body_has_lines = true
+    .Ok(())
+}
+
+priv fn commit_line(
+    mut parser: StreamMdParser,
+    line: str,
+    mut patches: Vec<MdPatch>,
+) -> Result<(), StreamMdError> {
+    match parser.state {
+        .Idle => start_block_from_line(mut parser, line, mut patches),
+        .InCodeFence => {
+            if is_fence_close(line, parser.fence_char, parser.fence_len) {
+                close_active_block(mut parser, mut patches)
+                return .Ok(())
+            }
+            let idx = parser.active_idx
+            let updated: MdBlock = match parser.blocks[idx] {
+                .CodeFence { lang, body, closed } => .CodeFence {
+                    lang: lang.clone(),
+                    body: str_join_line(body, parser.body_has_lines, line),
+                    closed: closed,
+                },
+                _ => MdBlock.duplicate(parser.blocks[idx]),
+            }
+            parser.blocks[idx] = MdBlock.duplicate(updated)
+            parser.body_has_lines = true
+            parser.live_preview_dirty = false
+            patches.push(.UpdateBlock { index: idx, block: move updated })
+            .Ok(())
+        },
+        .InMathBlock => {
+            if is_math_close_only(line) {
+                close_active_block(mut parser, mut patches)
+                return .Ok(())
+            }
+            match math_close_suffix(line) {
+                .Some(prefix) => {
+                    if prefix.len() > 0u64 {
+                        let idx = parser.active_idx
+                        let updated: MdBlock = match parser.blocks[idx] {
+                            .MathBlock { tex, closed } => .MathBlock {
+                                tex: str_join_line(tex, parser.body_has_lines, prefix),
+                                closed: closed,
+                            },
+                            _ => MdBlock.duplicate(parser.blocks[idx]),
+                        }
+                        parser.blocks[idx] = MdBlock.duplicate(updated)
+                        parser.body_has_lines = true
+                        parser.live_preview_dirty = false
+                        patches.push(.UpdateBlock { index: idx, block: move updated })
+                    }
+                    close_active_block(mut parser, mut patches)
+                    return .Ok(())
+                },
+                .None => {},
+            }
+            let idx = parser.active_idx
+            let updated: MdBlock = match parser.blocks[idx] {
+                .MathBlock { tex, closed } => .MathBlock {
+                    tex: str_join_line(tex, parser.body_has_lines, line),
+                    closed: closed,
+                },
+                _ => MdBlock.duplicate(parser.blocks[idx]),
+            }
+            parser.blocks[idx] = MdBlock.duplicate(updated)
+            parser.body_has_lines = true
+            parser.live_preview_dirty = false
+            patches.push(.UpdateBlock { index: idx, block: move updated })
+            .Ok(())
+        },
+        .InCallout => {
+            match strip_quote_prefix(line) {
+                .Some(inner) => {
+                    if parse_callout_header(inner).is_some() {
+                        close_active_block(mut parser, mut patches)
+                        return start_block_from_line(mut parser, line, mut patches)
+                    }
+                    let idx = parser.active_idx
+                    let updated: MdBlock = match parser.blocks[idx] {
+                        .Callout { kind, title, body } => .Callout {
+                            kind: kind,
+                            title: title.clone(),
+                            body: str_join_line(body, parser.body_has_lines, inner),
+                        },
+                        _ => MdBlock.duplicate(parser.blocks[idx]),
+                    }
+                    parser.blocks[idx] = MdBlock.duplicate(updated)
+                    parser.body_has_lines = true
+                    parser.live_preview_dirty = false
+                    patches.push(.UpdateBlock { index: idx, block: move updated })
+                    .Ok(())
+                },
+                .None => {
+                    close_active_block(mut parser, mut patches)
+                    start_block_from_line(mut parser, line, mut patches)
+                },
+            }
+        },
+        .InBlockQuote => {
+            match strip_quote_prefix(line) {
+                .Some(inner) => {
+                    if parse_callout_header(inner).is_some() {
+                        close_active_block(mut parser, mut patches)
+                        return start_block_from_line(mut parser, line, mut patches)
+                    }
+                    let idx = parser.active_idx
+                    let updated: MdBlock = match parser.blocks[idx] {
+                        .BlockQuote { text } => .BlockQuote {
+                            text: str_join_line(text, parser.body_has_lines, inner),
+                        },
+                        _ => MdBlock.duplicate(parser.blocks[idx]),
+                    }
+                    parser.blocks[idx] = MdBlock.duplicate(updated)
+                    parser.body_has_lines = true
+                    parser.live_preview_dirty = false
+                    patches.push(.UpdateBlock { index: idx, block: move updated })
+                    .Ok(())
+                },
+                .None => {
+                    close_active_block(mut parser, mut patches)
+                    start_block_from_line(mut parser, line, mut patches)
+                },
+            }
+        },
+        .InTableCandidate => {
+            if is_table_separator(line, parser.candidate_headers.len()) {
+                let idx = parser.active_idx
+                let headers = clone_str_vec(parser.candidate_headers)
+                let empty_rows: Vec<Vec<str>> = []
+                let table = MdBlock.Table { headers: move headers, rows: move empty_rows }
+                parser.blocks[idx] = MdBlock.duplicate(table)
+                parser.state = .InTable
+                parser.candidate_headers = []
+                parser.live_preview_dirty = false
+                patches.push(.UpdateBlock { index: idx, block: move table })
+                return .Ok(())
+            }
+            if is_paragraph_interrupter(line) {
+                close_active_block(mut parser, mut patches)
+                return start_block_from_line(mut parser, line, mut patches)
+            }
+            // Continues as a plain paragraph.
+            let idx = parser.active_idx
+            let updated: MdBlock = match parser.blocks[idx] {
+                .Paragraph { text } => .Paragraph {
+                    text: str_join_line(text, parser.body_has_lines, trim_inline_ws(line)),
+                },
+                _ => MdBlock.duplicate(parser.blocks[idx]),
+            }
+            parser.blocks[idx] = MdBlock.duplicate(updated)
+            parser.state = .InParagraph
+            parser.candidate_headers = []
+            parser.body_has_lines = true
+            parser.live_preview_dirty = false
+            patches.push(.UpdateBlock { index: idx, block: move updated })
+            .Ok(())
+        },
+        .InTable => {
+            if !is_blank_line(line) && line_has_pipe(line) && !is_paragraph_interrupter(line) {
+                let idx = parser.active_idx
+                let updated: MdBlock = match parser.blocks[idx] {
+                    .Table { headers, rows } => {
+                        let next_rows = clone_rows(rows)
+                        next_rows.push(normalize_table_row(line, headers.len()))
+                        .Table { headers: clone_str_vec(headers), rows: move next_rows }
+                    },
+                    _ => MdBlock.duplicate(parser.blocks[idx]),
+                }
+                parser.blocks[idx] = MdBlock.duplicate(updated)
+                parser.live_preview_dirty = false
+                patches.push(.UpdateBlock { index: idx, block: move updated })
+                return .Ok(())
+            }
+            close_active_block(mut parser, mut patches)
+            start_block_from_line(mut parser, line, mut patches)
+        },
+        .InParagraph => {
+            if is_paragraph_interrupter(line) {
+                close_active_block(mut parser, mut patches)
+                return start_block_from_line(mut parser, line, mut patches)
+            }
+            let idx = parser.active_idx
+            let updated: MdBlock = match parser.blocks[idx] {
+                .Paragraph { text } => .Paragraph {
+                    text: str_join_line(text, parser.body_has_lines, trim_inline_ws(line)),
+                },
+                _ => MdBlock.duplicate(parser.blocks[idx]),
+            }
+            parser.blocks[idx] = MdBlock.duplicate(updated)
+            parser.body_has_lines = true
+            parser.live_preview_dirty = false
+            patches.push(.UpdateBlock { index: idx, block: move updated })
+            .Ok(())
+        },
+    }
+}
+
+priv fn preview_block_for_idle_line(line: str) -> MdBlock {
+    match parse_fence_open(line) {
+        .Some(f) => return .CodeFence { lang: f.lang, body: "", closed: false },
+        .None => {},
+    }
+    match parse_math_open(line) {
+        .Some(m) => return .MathBlock { tex: m.tex, closed: m.single_line },
+        .None => {},
+    }
+    match parse_heading(line) {
+        .Some(h) => return .Heading { level: h.level, text: h.text },
+        .None => {},
+    }
+    if is_thematic_break(line) {
+        return .ThematicBreak
+    }
+    match strip_quote_prefix(line) {
+        .Some(inner) => match parse_callout_header(inner) {
+            .Some(c) => return .Callout { kind: c.kind, title: c.title, body: "" },
+            .None => return .BlockQuote { text: inner },
+        },
+        .None => {},
+    }
+    match parse_list_item(line) {
+        .Some(li) => return .ListItem { ordered: li.ordered, text: li.text },
+        .None => {},
+    }
+    .Paragraph { text: trim_inline_ws(line) }
+}
+
+priv fn emit_live_preview(mut parser: StreamMdParser, mut patches: Vec<MdPatch>) {
+    if parser.line_buf.len() == 0u64 {
+        return
+    }
+    let line = vec_bytes_to_str(parser.line_buf)
+    match parser.state {
+        .Idle => {
+            if is_blank_line(line) {
+                return
+            }
+            if parser.blocks.len() >= parser.limits.max_blocks {
+                return
+            }
+            let preview = preview_block_for_idle_line(line)
+            let idx = parser.blocks.len()
+            if parser.has_speculative {
+                patches.push(.UpdateBlock { index: idx, block: move preview })
+            } else {
+                parser.has_speculative = true
+                patches.push(.AppendBlock { index: idx, block: move preview })
+            }
+        },
+        .InCodeFence => {
+            if is_potential_fence_close_prefix(line, parser.fence_char) {
+                return
+            }
+            let idx = parser.active_idx
+            let preview: MdBlock = match parser.blocks[idx] {
+                .CodeFence { lang, body, closed } => .CodeFence {
+                    lang: lang.clone(),
+                    body: str_join_line(body, parser.body_has_lines, line),
+                    closed: closed,
+                },
+                _ => return,
+            }
+            parser.live_preview_dirty = true
+            patches.push(.UpdateBlock { index: idx, block: move preview })
+        },
+        .InMathBlock => {
+            if is_potential_math_close_prefix(line) {
+                return
+            }
+            let idx = parser.active_idx
+            let preview: MdBlock = match parser.blocks[idx] {
+                .MathBlock { tex, closed } => .MathBlock {
+                    tex: str_join_line(tex, parser.body_has_lines, line),
+                    closed: closed,
+                },
+                _ => return,
+            }
+            parser.live_preview_dirty = true
+            patches.push(.UpdateBlock { index: idx, block: move preview })
+        },
+        .InCallout => {
+            match strip_quote_prefix(line) {
+                .Some(inner) => {
+                    if parse_callout_header(inner).is_some() {
+                        return
+                    }
+                    let idx = parser.active_idx
+                    let preview: MdBlock = match parser.blocks[idx] {
+                        .Callout { kind, title, body } => .Callout {
+                            kind: kind,
+                            title: title.clone(),
+                            body: str_join_line(body, parser.body_has_lines, inner),
+                        },
+                        _ => return,
+                    }
+                    parser.live_preview_dirty = true
+                    patches.push(.UpdateBlock { index: idx, block: move preview })
+                },
+                .None => {},
+            }
+        },
+        .InBlockQuote => {
+            match strip_quote_prefix(line) {
+                .Some(inner) => {
+                    if parse_callout_header(inner).is_some() {
+                        return
+                    }
+                    let idx = parser.active_idx
+                    let preview: MdBlock = match parser.blocks[idx] {
+                        .BlockQuote { text } => .BlockQuote {
+                            text: str_join_line(text, parser.body_has_lines, inner),
+                        },
+                        _ => return,
+                    }
+                    parser.live_preview_dirty = true
+                    patches.push(.UpdateBlock { index: idx, block: move preview })
+                },
+                .None => {},
+            }
+        },
+        .InParagraph => {
+            if is_paragraph_interrupter(line) {
+                return
+            }
+            let idx = parser.active_idx
+            let preview: MdBlock = match parser.blocks[idx] {
+                .Paragraph { text } => .Paragraph {
+                    text: str_join_line(text, parser.body_has_lines, trim_inline_ws(line)),
+                },
+                _ => return,
+            }
+            parser.live_preview_dirty = true
+            patches.push(.UpdateBlock { index: idx, block: move preview })
+        },
+        .InTableCandidate => {},
+        .InTable => {},
+    }
+}
+
+// ============================================================================
+// UTF-8 framing and CR/LF line normalization (strict chunk-invariance layer)
+// ============================================================================
+
+priv fn push_replacement_char(mut parser: StreamMdParser, mut patches: Vec<MdPatch>) -> Result<(), StreamMdError> {
+    feed_normalized_byte(mut parser, 0xefu8, mut patches)?
+    feed_normalized_byte(mut parser, 0xbfu8, mut patches)?
+    feed_normalized_byte(mut parser, 0xbdu8, mut patches)
+}
+
+priv fn flush_line_buf(mut parser: StreamMdParser, mut patches: Vec<MdPatch>) -> Result<(), StreamMdError> {
+    let line = vec_bytes_to_str(parser.line_buf)
+    parser.line_buf = []
+    commit_line(mut parser, line, mut patches)
+}
+
+priv fn feed_normalized_byte(
+    mut parser: StreamMdParser,
+    b: u8,
+    mut patches: Vec<MdPatch>,
+) -> Result<(), StreamMdError> {
+    if parser.pending_cr {
+        parser.pending_cr = false
+        if b == B_LF {
+            return flush_line_buf(mut parser, mut patches)
+        }
+        flush_line_buf(mut parser, mut patches)?
+    }
+    if b == B_CR {
+        parser.pending_cr = true
+        return .Ok(())
+    }
+    if b == B_LF {
+        return flush_line_buf(mut parser, mut patches)
+    }
+    parser.line_buf.push(b)
+    .Ok(())
+}
+
+priv fn utf8_expected_len(lead: u8) -> u64 {
+    if lead >= 0xc2u8 && lead <= 0xdfu8 {
+        2u64
+    } else if lead >= 0xe0u8 && lead <= 0xefu8 {
+        3u64
+    } else if lead >= 0xf0u8 && lead <= 0xf4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+priv fn utf8_valid_second(lead: u8, second: u8) -> bool {
+    if second < 0x80u8 || second > 0xbfu8 {
+        return false
+    }
+    if lead == 0xe0u8 && second < 0xa0u8 {
+        return false
+    }
+    if lead == 0xedu8 && second >= 0xa0u8 {
+        return false
+    }
+    if lead == 0xf0u8 && second < 0x90u8 {
+        return false
+    }
+    if lead == 0xf4u8 && second >= 0x90u8 {
+        return false
+    }
+    true
+}
+
+priv fn feed_raw_byte(
+    mut parser: StreamMdParser,
+    b: u8,
+    mut patches: Vec<MdPatch>,
+) -> Result<(), StreamMdError> {
+    if b < 0x80u8 {
+        if parser.utf8_pending.len() > 0u64 {
+            parser.utf8_pending = []
+            push_replacement_char(mut parser, mut patches)?
+        }
+        return feed_normalized_byte(mut parser, b, mut patches)
+    }
+    if b >= 0x80u8 && b <= 0xbfu8 {
+        if parser.utf8_pending.len() == 0u64 {
+            return push_replacement_char(mut parser, mut patches)
+        }
+        let lead = parser.utf8_pending[0u64]
+        if parser.utf8_pending.len() == 1u64 && !utf8_valid_second(lead, b) {
+            parser.utf8_pending = []
+            return push_replacement_char(mut parser, mut patches)
+        }
+        parser.utf8_pending.push(b)
+        let expected = utf8_expected_len(lead)
+        if parser.utf8_pending.len() == expected {
+            let seq: Vec<u8> = Vec.with_capacity(expected)
+            for i in 0u64..expected {
+                seq.push(parser.utf8_pending[i])
+            }
+            parser.utf8_pending = []
+            for i in 0u64..seq.len() {
+                feed_normalized_byte(mut parser, seq[i], mut patches)?
+            }
+        }
+        return .Ok(())
+    }
+    if parser.utf8_pending.len() > 0u64 {
+        parser.utf8_pending = []
+        push_replacement_char(mut parser, mut patches)?
+    }
+    let expected = utf8_expected_len(b)
+    if expected == 0u64 {
+        return push_replacement_char(mut parser, mut patches)
+    }
+    parser.utf8_pending.push(b)
+    .Ok(())
+}
+
+priv fn check_can_push(mut parser: StreamMdParser, chunk_len: u64) -> Result<(), StreamMdError> {
+    match parser.error {
+        .Some(e) => return .Err(e),
+        .None => {},
+    }
+    if parser.finished {
+        parser.error = .Some(.AlreadyFinished)
+        return .Err(.AlreadyFinished)
+    }
+    if chunk_len > parser.limits.max_bytes
+        || parser.bytes_consumed > parser.limits.max_bytes - chunk_len
+    {
+        parser.error = .Some(.MaxBytesExceeded)
+        return .Err(.MaxBytesExceeded)
+    }
+    .Ok(())
+}
+
+/// Feeds an arbitrary raw UTF-8 byte slice (even 1–3 bytes split mid-codepoint) with fail-closed bounds checking.
+pub fn StreamMdParser.try_push_bytes(
+    mut parser: StreamMdParser,
+    chunk: Vec<u8>,
+) -> Result<Vec<MdPatch>, StreamMdError> {
+    let n = chunk.len()
+    check_can_push(mut parser, n)?
+    parser.bytes_consumed += n
+    let patches: Vec<MdPatch> = []
+    for i in 0u64..n {
+        feed_raw_byte(mut parser, chunk[i], mut patches)?
+    }
+    emit_live_preview(mut parser, mut patches)
+    .Ok(move patches)
+}
+
+/// Feeds an arbitrary UTF-8 string chunk with fail-closed bounds checking.
+pub fn StreamMdParser.try_push_chunk(
+    mut parser: StreamMdParser,
+    chunk: str,
+) -> Result<Vec<MdPatch>, StreamMdError> {
+    let n = chunk.len()
+    check_can_push(mut parser, n)?
+    parser.bytes_consumed += n
+    let patches: Vec<MdPatch> = []
+    for i in 0u64..n {
+        feed_raw_byte(mut parser, chunk.byte(i), mut patches)?
+    }
+    emit_live_preview(mut parser, mut patches)
+    .Ok(move patches)
+}
+
+/// Finalizes the stream, flushing any trailing partial line and auto-closing open fences/math blocks.
+pub fn StreamMdParser.try_finish(mut parser: StreamMdParser) -> Result<Vec<MdPatch>, StreamMdError> {
+    match parser.error {
+        .Some(e) => return .Err(e),
+        .None => {},
+    }
+    let patches: Vec<MdPatch> = []
+    if parser.finished {
+        return .Ok(move patches)
+    }
+    if parser.utf8_pending.len() > 0u64 {
+        parser.utf8_pending = []
+        push_replacement_char(mut parser, mut patches)?
+    }
+    if parser.pending_cr {
+        parser.pending_cr = false
+        flush_line_buf(mut parser, mut patches)?
+    } else if parser.line_buf.len() > 0u64 {
+        flush_line_buf(mut parser, mut patches)?
+    }
+    close_active_block(mut parser, mut patches)
+    parser.finished = true
+    .Ok(move patches)
+}
+
+/// Incremental streaming chunk push returning deterministic `MdPatch` updates (empty on fail-closed error).
+pub fn StreamMdParser.push_chunk(mut parser: StreamMdParser, chunk: str) -> Vec<MdPatch> {
+    match parser.try_push_chunk(chunk) {
+        .Ok(p) => move p,
+        .Err(_) => [],
+    }
+}
+
+/// Incremental streaming raw-byte push returning deterministic `MdPatch` updates (empty on fail-closed error).
+pub fn StreamMdParser.push_bytes(mut parser: StreamMdParser, chunk: Vec<u8>) -> Vec<MdPatch> {
+    match parser.try_push_bytes(chunk) {
+        .Ok(p) => move p,
+        .Err(_) => [],
+    }
+}
+
+/// Finalizes the parser, auto-closing any unclosed code fences or math blocks.
+pub fn StreamMdParser.finish(mut parser: StreamMdParser) -> Vec<MdPatch> {
+    match parser.try_finish() {
+        .Ok(p) => move p,
+        .Err(_) => [],
+    }
+}
+
+/// Top-level convenience wrapper matching `push_chunk(mut parser, chunk: str) -> Vec<MdPatch>`.
+pub fn push_chunk(mut parser: StreamMdParser, chunk: str) -> Vec<MdPatch> {
+    parser.push_chunk(chunk)
+}
+
+/// Top-level convenience wrapper matching `push_bytes(mut parser, chunk: Vec<u8>) -> Vec<MdPatch>`.
+pub fn push_bytes(mut parser: StreamMdParser, chunk: Vec<u8>) -> Vec<MdPatch> {
+    parser.push_bytes(chunk)
+}
+
+/// Top-level convenience wrapper matching `finish(mut parser) -> Vec<MdPatch>`.
+pub fn finish(mut parser: StreamMdParser) -> Vec<MdPatch> {
+    parser.finish()
+}
+
+// ============================================================================
+// Deterministic HTML and JSON renderers (full escaping, zero raw HTML)
+// ============================================================================
+
+/// Escapes `<`, `>`, `&`, `"`, and `'` for safe HTML text and attribute rendering.
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_AMP {
+            out.push_str("&amp;")
+        } else if b == B_LT {
+            out.push_str("&lt;")
+        } else if b == B_GT {
+            out.push_str("&gt;")
+        } else if b == B_DQUOTE {
+            out.push_str("&quot;")
+        } else if b == B_SQUOTE {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn push_escaped_html(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_AMP {
+            out.push_str("&amp;")
+        } else if b == B_LT {
+            out.push_str("&lt;")
+        } else if b == B_GT {
+            out.push_str("&gt;")
+        } else if b == B_DQUOTE {
+            out.push_str("&quot;")
+        } else if b == B_SQUOTE {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_inline_html(mut out: std.bytes.Bytes, text: str) {
+    let cites = extract_citations(text)
+    if cites.len() == 0u64 {
+        push_escaped_html(mut out, text)
+        return
+    }
+    let pos = 0u64
+    for i in 0u64..cites.len() {
+        let c = cites[i]
+        if c.start > pos {
+            push_escaped_html(mut out, str_slice(text, pos, c.start))
+        }
+        out.push_str("<sup class=\"citation\" data-cite=\"")
+        push_escaped_html(mut out, c.id)
+        out.push_str("\">[")
+        if c.kind == .Footnote {
+            out.push_byte(B_CARET)
+        }
+        push_escaped_html(mut out, c.id)
+        out.push_str("]</sup>")
+        pos = c.end
+    }
+    if pos < text.len() {
+        push_escaped_html(mut out, str_slice(text, pos, text.len()))
+    }
+}
+
+priv fn push_block_html(mut out: std.bytes.Bytes, block: MdBlock) {
+    match block {
+        .Heading { level, text } => {
+            let clamped = if level < 1u8 { 1u8 } else if level > 6u8 { 6u8 } else { level }
+            let tag = u64_to_str(clamped.to_u64())
+            out.push_str("<h")
+            out.push_str(tag)
+            out.push_str(">")
+            push_inline_html(mut out, text)
+            out.push_str("</h")
+            out.push_str(tag)
+            out.push_str(">")
+        },
+        .Paragraph { text } => {
+            out.push_str("<p>")
+            push_inline_html(mut out, text)
+            out.push_str("</p>")
+        },
+        .CodeFence { lang, body, closed } => {
+            out.push_str("<pre><code")
+            if lang.len() > 0u64 {
+                out.push_str(" class=\"language-")
+                push_escaped_html(mut out, lang)
+                out.push_str("\"")
+            }
+            out.push_str(" data-closed=\"")
+            out.push_str(if closed { "true" } else { "false" })
+            out.push_str("\">")
+            push_escaped_html(mut out, body)
+            out.push_str("</code></pre>")
+        },
+        .Callout { kind, title, body } => {
+            let slug = CalloutKind.slug(kind)
+            out.push_str("<aside class=\"callout callout-")
+            out.push_str(slug)
+            out.push_str("\" data-callout=\"")
+            out.push_str(slug)
+            out.push_str("\"><p class=\"callout-title\">")
+            push_inline_html(mut out, title)
+            out.push_str("</p><div class=\"callout-body\">")
+            push_inline_html(mut out, body)
+            out.push_str("</div></aside>")
+        },
+        .BlockQuote { text } => {
+            out.push_str("<blockquote><p>")
+            push_inline_html(mut out, text)
+            out.push_str("</p></blockquote>")
+        },
+        .MathBlock { tex, closed } => {
+            out.push_str("<div class=\"math-block\" data-closed=\"")
+            out.push_str(if closed { "true" } else { "false" })
+            out.push_str("\">")
+            push_escaped_html(mut out, tex)
+            out.push_str("</div>")
+        },
+        .ListItem { ordered, text } => {
+            out.push_str("<li data-ordered=\"")
+            out.push_str(if ordered { "true" } else { "false" })
+            out.push_str("\">")
+            push_inline_html(mut out, text)
+            out.push_str("</li>")
+        },
+        .Table { headers, rows } => {
+            out.push_str("<table><thead><tr>")
+            for c in 0u64..headers.len() {
+                out.push_str("<th>")
+                push_inline_html(mut out, headers[c])
+                out.push_str("</th>")
+            }
+            out.push_str("</tr></thead><tbody>")
+            for r in 0u64..rows.len() {
+                out.push_str("<tr>")
+                for c in 0u64..rows[r].len() {
+                    out.push_str("<td>")
+                    push_inline_html(mut out, rows[r][c])
+                    out.push_str("</td>")
+                }
+                out.push_str("</tr>")
+            }
+            out.push_str("</tbody></table>")
+        },
+        .ThematicBreak => {
+            out.push_str("<hr />")
+        },
+    }
+}
+
+/// Renders a single `MdBlock` to deterministic, fully escaped HTML.
+pub fn render_block_html(block: MdBlock) -> str {
+    let out = std.bytes.Bytes.new()
+    push_block_html(mut out, block)
+    bytes_to_str_safe(out)
+}
+
+/// Renders a slice of `MdBlock`s to deterministic, fully escaped HTML, grouping consecutive list items.
+pub fn render_blocks_html(blocks: Vec<MdBlock>) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = blocks.len()
+    let i = 0u64
+    while i < n {
+        match blocks[i] {
+            .ListItem { ordered, text: _ } => {
+                let is_ordered = ordered
+                out.push_str(if is_ordered { "<ol>" } else { "<ul>" })
+                while i < n {
+                    let cont = match blocks[i] {
+                        .ListItem { ordered: o2, text: t2 } => {
+                            if o2 == is_ordered {
+                                out.push_str("<li>")
+                                push_inline_html(mut out, t2)
+                                out.push_str("</li>")
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        _ => false,
+                    }
+                    if cont {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                out.push_str(if is_ordered { "</ol>" } else { "</ul>" })
+            },
+            _ => {
+                push_block_html(mut out, MdBlock.duplicate(blocks[i]))
+                i += 1u64
+            },
+        }
+    }
+    bytes_to_str_safe(out)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_DQUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_DQUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble(b >> 4u8))
+            out.push_byte(hex_nibble(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_DQUOTE)
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(B_RBRACKET)
+}
+
+/// Renders a block list to deterministic, strictly escaped JSON.
+pub fn render_blocks_json(blocks: Vec<MdBlock>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(B_LBRACKET)
+    for i in 0u64..blocks.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        match blocks[i] {
+            .Heading { level, text } => {
+                out.push_str("{\"type\":\"heading\",\"level\":")
+                out.push_str(u64_to_str(level.to_u64()))
+                out.push_str(",\"text\":")
+                push_json_str(mut out, text)
+                out.push_str("}")
+            },
+            .Paragraph { text } => {
+                out.push_str("{\"type\":\"paragraph\",\"text\":")
+                push_json_str(mut out, text)
+                out.push_str("}")
+            },
+            .CodeFence { lang, body, closed } => {
+                out.push_str("{\"type\":\"code_fence\",\"lang\":")
+                push_json_str(mut out, lang)
+                out.push_str(",\"body\":")
+                push_json_str(mut out, body)
+                out.push_str(",\"closed\":")
+                out.push_str(if closed { "true" } else { "false" })
+                out.push_str("}")
+            },
+            .Callout { kind, title, body } => {
+                out.push_str("{\"type\":\"callout\",\"kind\":")
+                push_json_str(mut out, CalloutKind.slug(kind))
+                out.push_str(",\"title\":")
+                push_json_str(mut out, title)
+                out.push_str(",\"body\":")
+                push_json_str(mut out, body)
+                out.push_str("}")
+            },
+            .BlockQuote { text } => {
+                out.push_str("{\"type\":\"blockquote\",\"text\":")
+                push_json_str(mut out, text)
+                out.push_str("}")
+            },
+            .MathBlock { tex, closed } => {
+                out.push_str("{\"type\":\"math_block\",\"tex\":")
+                push_json_str(mut out, tex)
+                out.push_str(",\"closed\":")
+                out.push_str(if closed { "true" } else { "false" })
+                out.push_str("}")
+            },
+            .ListItem { ordered, text } => {
+                out.push_str("{\"type\":\"list_item\",\"ordered\":")
+                out.push_str(if ordered { "true" } else { "false" })
+                out.push_str(",\"text\":")
+                push_json_str(mut out, text)
+                out.push_str("}")
+            },
+            .Table { headers, rows } => {
+                out.push_str("{\"type\":\"table\",\"headers\":")
+                push_json_str_array(mut out, headers)
+                out.push_str(",\"rows\":[")
+                for r in 0u64..rows.len() {
+                    if r > 0u64 {
+                        out.push_str(",")
+                    }
+                    push_json_str_array(mut out, rows[r])
+                }
+                out.push_str("]}")
+            },
+            .ThematicBreak => {
+                out.push_str("{\"type\":\"thematic_break\"}")
+            },
+        }
+    }
+    out.push_byte(B_RBRACKET)
+    bytes_to_str_safe(out)
+}
