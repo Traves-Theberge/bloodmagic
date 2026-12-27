@@ -4,25 +4,25 @@
 
 ## Leave a note on a floor
 
-1. Open **Cascade 17** and select **Vertical services** under Bookmarks. Drag to orbit, Shift-drag to pan and scroll to zoom. Change **Floor spread** to separate the storeys.
-2. Expand **Structure** and **Storeys**. Select a floor, choose **Add annotation**, then pick a point on the floor. You can also select a device and choose **Annotate here**.
-3. Give the note a label and choose **Add note**. Change the spread. The pin follows the floor and keeps the same model coordinates.
-4. Choose **Save view**. Change the camera, hide a folder and recall the bookmark. The view restores the pose, layer order, opacity, visibility and selected note. Editing a note updates its text for every view. Removing a note leaves the views in place.
-5. Choose **Export** and **Review package** for an editable project with a CSV and a PNG for the current view and each bookmark of the active dataset. Open the ZIP directly with **Open**.
+1. Select **Cascade 17**, press **V** and recall **Vertical services**. Drag to orbit, Shift-drag to pan and scroll to zoom. Adjust **Floor separation** to see the storeys.
+2. Pick a device. Its tag and level appear in the inspector. To pin a different location on that floor, pick a clear point inside the drawing.
+3. Press **N**, name the note and save it. Change the floor separation. The marker follows the floor and keeps its original model coordinates.
+4. Press **B** to save the view. Change the camera, hide a layer and recall the view. It restores the pose, layer order, opacity, visibility and selected note. Editing a note changes its text in every view.
+5. Press **E**, choose **Portable project**, check **Include review images** and export the ZIP. It includes the current view and one image per bookmark of the active dataset. Use **Open** or **O** to return to the project.
 
-The six-storey station and its utility network are fictional. Its terrain and returns are USGS 3DEP observations at Mount St. Helens. The orthophoto comes from NAIP. The [blueprint guide](./blueprints.md) covers the site registration and the source surveys.
+The station and its 256 placements are fictional. Choose **Aerial registration** or **Survey returns** to compare the six storeys with real terrain, NAIP imagery and USGS 3DEP data at Mount St. Helens. Those layers belong to the bundled site only. The example uses a local metre grid, a 2,242 m NAVD88 zero and an explicit NAD83(2011) assumption at epoch 2010.0 for the survey registration. [bm_site_survey](../api/bm_site_survey.html) takes the control point, bearing, vertical reference and projection policy separately. Check these against your own survey before combining sources. See the [blueprint guide](./blueprints.md) for the source surveys.
 
 ## Bring a dataset
 
-Use **New** to start a project, **Add** to include a dataset and **Open** to restore an existing workspace. Every dataset has its own view, layer stack, notes and bookmarks. Switching datasets preserves each coordinate frame and clock.
+Press **A** to add a dataset to the project. Press **Shift+A** or check **Start a new project with this dataset** to begin a separate document. Choose a sample or **Local dataset**. Use **1** through **9** or **Page Up** and **Page Down** to switch. Each dataset keeps its own coordinate frame, clock, view, layers, notes and bookmarks.
 
-- **Blueprint** accepts calibrated `.blueprint.json` projects up to 128 MiB. Pick **Export** and **Open in Workspace** in [Blueprint Studio](../web_blueprint_studio/) to transfer a vector copy. Sheet images stay in the drawing tab. The viewer uses local metres. Exploding the floors changes only their display positions.
-- **Survey** accepts timed LAS or LAZ, including gzip wrappers. Select a flight strip and move the timeline, then select a return. A note keeps the source XYZ, strip ID and elapsed seconds. The bundled USGS survey is dated 5 August 2018. Local GPS week seconds and adjusted GPS seconds keep their source convention.
-- **Point cloud** opens LAS and LAZ without GPS channels or with one constant GPS time as static surveys. For a timed file, select **Inspect as a static point cloud**. Use **Manage dataset** to label local XYZ in metres or feet. Labels do not rescale coordinates. The plotted section assumes Cartesian XYZ with the same units on all axes.
-- **Route** accepts GPX and line GeoJSON. Pair it with an elevation GeoTIFF to compare the path with terrain.
-- **Recording** accepts Recorder NDJSON or JSONL, optionally gzip compressed. Use a stable copy of a finished recording. The [device recorder](../web_signals_studio/recorder/?view=bench) can open a selected take in a workspace. Review the location and camera options before transfer. Scan XY is in sensor metres. The third axis is elapsed seconds. A timestamp alone has no assumed sensor position. Loopback is a simulated device example.
+- **Blueprint** accepts calibrated `.blueprint.json` files. In [Blueprint Studio](../web_blueprint_studio/) choose **Export** and **Open in Workspace** for a vector copy. The sheets stay in the drawing tab. The workspace uses local metres.
+- **Survey** accepts timed LAS and LAZ, including gzip wrappers. Choose a strip, move the playhead and pick a return. A note keeps the source XYZ, strip ID and elapsed seconds. The bundled flight was captured on 5 August 2018. GPS week seconds and adjusted GPS seconds keep their source convention.
+- **Point cloud** opens LAS and LAZ with missing or constant GPS time as static surveys. Choose **Static cross section** to inspect a timed file this way. In **Sources** (**I**), use **Add cross-section view** to give a local flight an independent cut, layers and notes while sharing the original bytes in memory. **Unit label** changes how you read the axes. Coordinates keep their original values.
+- **Route** accepts GPX and line GeoJSON. Open the track first, then choose **Sources** and **Attach elevation grid** to add a GeoTIFF.
+- **Recording** accepts Recorder NDJSON or JSONL, optionally gzip compressed. Open a finished recording or send a take from the [device recorder](../web_signals_studio/recorder/?view=bench). Review the location and camera options before transfer. Scan XY is in sensor metres and the third axis is elapsed seconds. A time-only note has no assumed sensor position. Loopback uses simulated data.
 
-The [Field Signals guide](./signals.md) covers row formats, sampling and clocks. The survey reader samples large files and displays up to a million points. The cloud inspector reports the input and displayed counts. Selection and section exports refer to the displayed sample. A source can be at most 2 GiB. LAZ is limited to 96 MiB and 25 million input points. Gzip input is limited to 96 MiB and expands to at most 160 MiB for surveys. Recordings have a 32 MiB limit before and after decompression.
+The [Field Signals guide](./signals.md) covers row formats, sampling and clocks. Point readers sample at most one million returns. Picks and CSV exports refer to the displayed sample. Keep compressed surveys within 96 MiB, recordings within 32 MiB before and after decompression and projects within the [workspace limits](#choose-what-travels).
 
 ## Trail Survey
 
@@ -58,15 +58,15 @@ Use `./project_workspace --trails --memory` for the desktop replay, including re
 
 ## Follow a trail
 
-Open [Mount St. Helens](../web_project_studio/?dataset=trails). The workspace loads nine Forest Service sections with 3,162 vertices and a USGS elevation grid. **Monitor Ridge** starts with the cursor 3 km along the line. Drag across the lower plot or use **Distance**. The orange trace follows the same station in the map. Select another line in the scene or choose **Route** in the inspector. Consecutive sections with the same trail name stay independent.
+Open [Mount St. Helens](../web_project_studio/?dataset=trails). The workspace loads nine Forest Service sections with 3,162 vertices and a USGS elevation grid. **Monitor Ridge** starts with the cursor 3 km along the line. Drag across the lower plot or use **Distance**. The map follows the same station. Choose **Trail** to switch sections. Consecutive sections with the same trail name stay independent.
 
-Choose **Annotate**, then select the route or plot to pin the distance, longitude, latitude and height reference. Choose **Export** and **Selected route · CSV** to keep the sampled profile. A blank height indicates a missing measurement. Ground estimates derived from terrain can differ from a bridge, tunnel or actual tread. Check conditions and access with the land manager.
+Select a station on the route or plot and press **N** to pin the distance, longitude, latitude and height reference. Choose **Export** and **Trail measurements** to keep the sampled profile. A blank height indicates a missing measurement. Ground estimates derived from terrain can differ from a bridge, tunnel or actual tread. Check conditions and access with the land manager.
 
-For your own data, use **Add**, **Local file** and one of the following inputs.
+For your own data, choose **Add**, then **Local dataset**.
 
 - **GeoJSON** accepts WGS 84 LineString and MultiLineString geometries in longitude, latitude order. The optional third coordinate is in metres. Points and polygons are ignored.
 - **GPX** accepts track segments and routes. Each track segment with at least two positions stays separate. Waypoints, times and extensions do not contribute to the profile.
-- **Elevation GeoTIFF** is optional. Choose it in the same dialog as the route. A grid replaces track heights in the displayed profile and leaves the source file intact. Use a single elevation band up to 16 megapixels with a supported reference such as EPSG 4326, 3857 or WGS 84 UTM. Declared metres, international feet and US survey feet convert to metres. An unspecified unit defaults to metres. The sampler honours the source height scale, offset and masked cells. No vertical datum transformation is applied.
+- **Elevation GeoTIFF** is optional. Open the route, press **I** and choose **Attach elevation grid**. A grid replaces track heights in the displayed profile and leaves the source file intact. Use a single elevation band up to 16 megapixels with a supported reference such as EPSG 4326, 3857 or WGS 84 UTM. Declared metres, international feet and US survey feet convert to metres. An unspecified unit defaults to metres. The sampler honours the source height scale, offset and masked cells. No vertical datum transformation is applied.
 
 The map uses a locally scaled Mercator plane. Horizontal stationing integrates short steps on the WGS 84 ellipsoid along each coordinate segment. Height does not contribute to that distance. The profile preserves all route vertices and adds terrain samples up to a total of 200,000. With partial coverage the tilted trace breaks at missing heights. Switch to **Plan** to see the full line. A route without heights has a distance axis only.
 
@@ -109,41 +109,71 @@ The last command alternates the two scans. Omit `--alternate` to exercise reuse 
 
 Open [Bedretto](../web_project_studio/?dataset=bedretto) for a terrestrial laser scan of a Swiss tunnel. The dataset contains all 327,263 returns in the 10 cm subsample. **Parallel passages** shows two cuts in one plane. The slashes in the plot mark omitted empty space. The axes on each side use the same scale.
 
-1. Choose **Junction** or **Crown detail**. Slide **Section** to translate the band. **Cut angle** rotates its horizontal axis counterclockwise from source X. **Band width** sets its thickness as a percentage of the observed perpendicular span.
-2. Choose **Face cut** under Orientation for a head-on view that tracks the band. The bookmark with the same name dims the surrounding cloud. Blue, cream and orange mark signed offsets across the band. Orbit to leave that view.
-3. Select a point in either view. Choosing a point in the 3D overview moves the section to that return. Choosing one in the plot preserves the cut. **Annotate here** stores its original XYZ, angle, width and band position.
-4. Choose **Export** and **Section points · CSV**. Each row includes the displayed index, sample stride, original XYZ, angle, station and signed offset from the centre plane. Station X′ starts at the projection of the cloud bounding-box centre. Z is the original source height. The local Swiss coordinates do not describe depth below ground or align with the Washington terrain.
+1. Choose **Junction** or **Crown detail**. Slide **Position** to translate the band. **Angle** rotates its horizontal axis counterclockwise from source X. **Width** sets its thickness as a percentage of the observed perpendicular span.
+2. Choose **Face** or press **F** for a head-on view that tracks the band. The bookmark with the same name dims the surrounding cloud. Blue, cream and orange mark signed offsets across the band. Orbit to leave that view.
+3. Select a point in either view. Choosing a point in the 3D overview moves the section to that return. Choosing one in the plot preserves the cut. Press **N** to store its original XYZ, angle, width and band position.
+4. Choose **Export** and **Section returns**. Each row includes the displayed index, sample stride, original XYZ, angle, station and signed offset from the centre plane. Station X′ starts at the projection of the cloud bounding-box centre. Z is the original source height. The local Swiss coordinates do not describe depth below ground or align with the Washington terrain.
 
 The sample adapts [Pooya Hamdi's 2026 Bedretto dataset](https://doi.org/10.3929/ethz-c-000801363) from E57 to LAZ under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The original RGB is uniform. Intensity and class are absent. See the [sample sources and conversion steps](../web_project_studio/data/README.md) for credits, geographic bounds and the rebuild command.
 
 ## Arrange layers
 
-The first row draws on top. Drag a row over the upper or lower half of a sibling to place it before or after that sibling. With a row focused, press Alt and Up or Down. Moving a folder moves the entire branch. Hiding a folder preserves each child's visibility. Collapsing it changes only the list. A disabled eye indicates that the source lacks the corresponding data.
+Press **L**. Use Up and Down to select a row, Left and Right to fold or expand a group and Space to toggle visibility. Plus and minus change opacity. Drag a row or use Shift with Up and Down to reorder siblings. A folder moves with its children. Hiding it preserves the children's settings. Folding it only changes the list.
 
-Undo and redo affect the current session. A continuous drag counts as one edit. Adding or removing a dataset starts a fresh history. Bookmarks and annotations travel with the project. The undo history stays in the tab.
+Use **Z** for undo and **Y** for redo. A continuous drag counts as one edit. Changes to the dataset list start a new history. Notes and bookmarks travel with the document. Undo history stays in the session.
 
 ## Choose what travels
 
+Press **E** for file exports. Review each source choice before exporting or saving in the browser. The two sets of choices are independent. Built-in examples travel by reference.
+
 | Action | Result |
 | --- | --- |
-| Save | A revision in this browser's IndexedDB on the current origin. Choose each local source to retain. |
-| References only | A JSON manifest with layer settings, notes, bookmarks and source fingerprints. |
-| Workspace | A ZIP with the manifest, all notes as CSV, a file list and any originals you select. |
-| Review package | A workspace ZIP plus numbered views of the active dataset at 1600, 2400 or 3840 pixels wide. |
-| Current view | A single 16:10 PNG with optional annotation labels. |
-| Annotations | CSV for every dataset. Read the frame column before using the coordinates. |
-| Selected route | CSV of all stations on the current line, including gaps. |
-| Section points | CSV of the displayed points inside the current band. |
+| Library (S) | A revision in this browser's IndexedDB on the current origin, with the originals you select. |
+| Project manifest | A JSON file with layer settings, notes, bookmarks and fingerprints. It contains no original files. |
+| Portable project | A ZIP with the manifest, all notes as CSV, a file list and the originals you select. |
+| Include review images | Add numbered views of the active dataset to the ZIP. |
+| Current view | A PNG of the active dataset. Choose 1600, 2400 or 3840 pixels wide and optional labels. |
+| Project overview | A contact sheet with one tile per dataset. Missing files appear as empty tiles. |
+| Field notes | CSV for every dataset. Check the frame column before using the coordinates. |
+| Trail measurements | CSV of the selected line's stations, including height gaps. |
+| Section returns | CSV of the displayed points inside the current band. |
 
-Use **Manage dataset** to record a local source credit for views and exports. A route and its elevation file have separate checkboxes and fingerprints. Keep either file, both files or just references. Relink the track and terrain in order if both are missing.
+Press **I** to review files, edit a source **Credit** or use **Save file** to keep a copy of a transfer. New local sources start as references. The project checks the byte length and ordered SHA-256 digests of 8 MiB blocks on **Relink**. Renaming a file is fine. Recompressing changes the bytes. A route and its grid have independent fingerprints and checkboxes. If both are missing, relink the track, then the terrain. **Use linked file** reuses a matching original from another dataset.
 
-Local sources start as references. Their identity is the byte length and ordered SHA-256 digests of 8 MiB blocks. **Relink original** checks all blocks, so renaming a file is fine. Recompressing it changes the bytes. Use **Manage dataset** and **Download source** to keep a transferred copy. **Release file** detaches it from this tab. Save again with that original unchecked to remove a retained copy from browser storage.
+**Release file** detaches the original from this dataset in the current session. To remove a retained copy from browser storage, update the save with that original unchecked and confirm the change. Other linked views and saved copies can still have the bytes. A second tab cannot overwrite or delete a newer revision. Reopen it or save a copy. Existing version 1 browser saves use the same database. Export a ZIP before clearing site data or changing devices. Use file exports on desktop or if browser storage is unavailable.
 
-A second tab cannot overwrite a newer revision. Reopen the latest save or save a copy. Browser storage can be cleared, so export a ZIP before changing devices. If storage is unavailable, use file exports. Local data stays in the browser. Public examples load from this site.
+Local inputs stay on the device. Public examples load from this site. Check notes, coordinates, source credits and camera stills before sharing. A PNG can reveal a location even if the original is omitted. A blueprint file you include may contain sheet images. Workspace files are unencrypted.
 
-Review the names, notes, coordinates and images before sharing. A PNG may reveal a location, a measurement or a camera still even when the original file is omitted. A blueprint file you explicitly include can contain source sheets. Workspace files are unencrypted.
+Version 1 supports 24 datasets, 48 bookmarks and 500 notes per dataset, with a 4 MiB manifest. This editor accepts files and produces ZIPs up to 160 MiB each, including rendered views. Omit large originals or images if the archive exceeds the limit. Shared originals are repeated in the ZIP for each checked entry. Keep the ZIP in its original stored format. The [project library](../api/bm_project.html) checks paths, sizes and checksums and supports up to 384 MiB of retained originals and 512 MiB of ZIP data when used independently.
 
-Version 1 supports 24 datasets, 48 bookmarks and 500 notes per dataset, with a 4 MiB manifest. Each embedded or retained original can use up to 160 MiB, with 384 MiB total. ZIP output is limited to 512 MiB. Keep larger sources as references. Reopen the original ZIP without repacking. The reader accepts the studio's stored entries and checks their paths, sizes and checksums.
+## Embed a project
+
+Place this iframe beside `docs/index.html` or use the absolute [public URL](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=campus&bookmark=4). The browser and desktop hosts use [bm_workspace](../api/bm_workspace.html). The iframe runs the editor in Blood WASM and has no element methods or events.
+
+```html
+<iframe title="Cascade 17 project and survey"
+  src="./web_project_studio/?dataset=campus&amp;bookmark=4"
+  width="100%" height="840" style="display:block;border:0"></iframe>
+```
+
+Use `dataset=campus`, `rim`, `bench`, `trails` or `bedretto` to choose a bundled dataset. A bookmark ID starts at 1. Add `panel=sources`, `layers`, `notes` or `views` for a specific panel. Sample links cannot open local files or browser saves.
+
+## Open a project on desktop
+
+Build from the repository root. The third command makes a contact sheet. The next two produce a section CSV and a portable project with two views of a single flight. The last opens the project again.
+
+```sh
+blood build project_workspace.main --release --opt 3 -o ./project_workspace
+./project_workspace --workspace
+./project_workspace --workspace --overview field.png
+./project_workspace --workspace --query '?dataset=bedretto&bookmark=3' --field crown.csv
+./project_workspace --workspace --add docs/web_signals_studio/data/rim-passes.laz --pair --zip flight.zip --include
+./project_workspace --workspace --project flight.zip
+```
+
+Without `--project`, the first `--add` or `--section` starts a fresh document. Use `--terrain` after a track to add an elevation grid. Choose `--csv` for all notes, `--field` for the active trail or cut, `--view` for the active dataset or `--png` for the whole editor. ZIPs include originals only with `--include`. Add `--images` to render the saved views.
+
+Run `./project_workspace --workspace --memory --frames frames.csv > footprint.csv` to measure edits, resizes and repeated dataset switches. Add `--alternate` to replay opening the same in-memory ZIP. See the [benchmark guide](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_benchmark/README.md) for native and WASM measurements of project data, file retention and drawing.
 
 ## Read and save projects in Blood
 
@@ -185,7 +215,7 @@ Place this example beside `docs/index.html` and serve it over HTTP. To use the p
 - In Layers, use Up and Down to move the selection, Left and Right to fold and expand, Space to toggle visibility, and Shift with Up or Down to move a row. Plus and minus adjust opacity. A folded folder still draws its contents.
 - In the drawing, drag to orbit, Shift-drag to pan and scroll to zoom. Use the bracket keys to step through placements. P toggles plan, I isolates, L switches panels in narrow views and R resets. Z and Y undo and redo document edits.
 
-The iframe replaces the old `<bm-layer-tree>` embed. It has no element methods or events. For a custom tree, use [bm_layer_tree](../api/bm_layer_tree.html) with [bm_project](../api/bm_project.html). `Tree.prepare` and `Tree.draw` consume the same resolved rows as [bm_blueprint_view](../api/bm_blueprint_view.html). Route pointer targets through `Tree.activate`, `Tree.opacity` and `Tree.drag`. `Change.View` updates navigation and `Change.Document` changes the stack.
+The iframe replaces the retired `<bm-layer-tree>` embed. It has no element methods or events. For a custom tree, use [bm_layer_tree](../api/bm_layer_tree.html) with [bm_project](../api/bm_project.html). `Tree.prepare` and `Tree.draw` consume the same resolved rows as [bm_blueprint_view](../api/bm_blueprint_view.html). Route pointer targets through `Tree.activate`, `Tree.opacity` and `Tree.drag`. `Change.View` updates navigation and `Change.Document` changes the stack.
 
 [Read a drawing](../api/bm_blueprint.html) with `bm_blueprint.load(bytes)`. It consumes a version 1 vector export or its gzip representation. The model uses registration and elevation to lift the drawing into metres. It includes doors, cameras, tags and zones. Keep the exported drawing if you need its original sheet images or editor camera presets.
 
@@ -290,9 +320,9 @@ Use [bm_laz.Batches](../api/bm_laz.html) when you need raw LAS records one chunk
 blood test bm_project bm_stored_zip bm_map_workspace --timeout 180
 blood test bm_route_profile bm_section_view bm_workspace project_workspace_wasm --timeout 180
 blood test bm_laz bm_point_cloud bm_point_view bm_cloud_section field_recorder_wasm --timeout 180
-sh scripts/build_map_wasm.sh atlas_workspace
-node --test scripts/check_workspace.mjs scripts/check_routes.mjs
+blood test bm_site_survey bm_blueprint bm_blueprint_view bm_layer_tree --timeout 180
+blood build project_workspace_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_layer_inspector/layers.wasm
 python3 -m http.server 8000 --directory docs
 ```
 
-With Playwright Core available, run `node scripts/check_workspace_browser.cjs http://127.0.0.1:8000/` in another terminal. The browser test covers the layer controls, note anchors, relinking, stale saves, exports and transfers from both studios. Run `node scripts/check_sections_browser.cjs http://127.0.0.1:8000/` to verify both public field samples, a local GPX, paired source relinking and software rendering.
+With Playwright Core available, run `node scripts/check_workspace_browser.cjs http://127.0.0.1:8000/` in another terminal. The browser test covers the layer controls, note anchors, relinking, stale saves, exports and transfers from both studios. Run `node scripts/check_sections_browser.cjs http://127.0.0.1:8000/` to verify both public field samples, a local GPX, paired source relinking and CSV measurements. Set ATLAS_WEBKIT=1 and ATLAS_WEBKIT_BIN to the WebKit launcher for a second engine.

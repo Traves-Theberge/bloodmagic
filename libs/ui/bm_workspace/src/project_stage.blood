@@ -1,0 +1,182 @@
+namespace bm_workspace
+
+// Including resolved opacity and row order in the key makes layer changes
+// independent of hover, play position and controls that never affect geometry.
+@derive(Copy, Eq)
+struct SceneKey {
+    area:bm_folio.Rect
+    scale:f64
+    id:u32
+    yaw:f64,tilt:f64,zoom:f64,dx:f64,dy:f64,gap:f64
+    strip:u32,line:u32,mode:u32
+    face:bool
+    plane:bm_cloud_section.Cut
+    count:u64
+    ids:[u32;64]
+    alpha:[u64;64]
+}
+
+fn stage_key(d:bm_project.Dataset,panel:bm_folio.Panel,plan:[bm_map_workspace.LayerState]) -> SceneKey {
+    let p=d.pose
+    let face=p.face ?? false
+    let ids=[0u32;64]
+    let alpha=[0u64;64]
+    for i in 0u64..plan.len() {
+        ids[i]=d.layers[i].id
+        alpha[i]=plan[i].effective.to_bits()
+    }
+    SceneKey {area:panel.bounds(),scale:panel.scale,id:d.id,yaw:p.yaw,tilt:p.tilt,zoom:p.zoom,dx:p.dx,dy:p.dy,gap:p.gap,strip:p.strip,
+        line:p.route ?? 0u32,mode:p.mode,face,plane:if face {plane(p)} else {bm_cloud_section.Cut {}},count:plan.len(),ids,alpha}
+}
+
+/// Drawing caches and pick transforms for one project aperture. Reset the
+/// stage after changing files. No scene or original bytes are owned here.
+pub struct ProjectStage {
+    pub placement:Option<u64> = .None
+    pub probe:Option<u64> = .None
+    pub selected:u32 = 0
+    pub floor:Option<u32> = .None
+    pub anchor:Option<bm_map_plans.Vertex> = .None
+    pub fast:bool = false
+    priv single:bool = false
+    priv camera:Option<image.Image> = .None
+    priv still:Option<u64> = .None
+    priv resolution:u32=0
+    priv raster:bm_point_view.Raster
+    priv cache:bm_folio.Layer
+    priv key:Option<SceneKey> = .None
+    priv site:Option<bm_blueprint_view.Frame> = .None
+    priv map:Option<bm_section_view.Camera> = .None
+    priv chart:Option<bm_section_view.CrossSection> = .None
+    priv profile:Option<bm_section_view.Profile> = .None
+    priv projection:Option<bm_point_view.Projection> = .None
+    priv area:bm_folio.Rect
+}
+
+pub fn ProjectStage.new() -> ProjectStage {
+    ProjectStage {cache:bm_folio.Layer.empty(),raster:bm_point_view.Raster.empty(),area:bm_folio.rect(0.0,0.0,0.0,0.0)}
+}
+
+fn ProjectStage.present(mut v:ProjectStage,mut board:bm_surface.Board,p:bm_folio.Panel,b:ProjectBook,
+        plan:[bm_map_workspace.LayerState],ground:[bm_site_survey.Ground]) {
+    v.paint(mut board,p,b.current(),b.source,plan,ground)
+}
+
+fn ProjectStage.paint(mut v:ProjectStage,mut board:bm_surface.Board,p:bm_folio.Panel,doc:bm_project.Dataset,
+        src:ActiveSource,plan:[bm_map_workspace.LayerState],ground:[bm_site_survey.Ground]) {
+    if plan.len()!=doc.layers.len() || plan.len()>64 {return}
+    v.area=p.bounds()
+    v.site=.None
+    v.map=.None
+    v.chart=.None
+    v.profile=.None
+    v.projection=.None
+    let old=board.c.clip(p.bounds())
+    defer {let _=board.c.clip(old)}
+    board.c.fill(p.bounds(),0x080b0du32)
+    if !src.ready() {return}
+    board.register(p.bounds(),ORBIT)
+    if !src.drawings.is_empty() {
+        let context=if doc.r#ref.builtin==.Some("campus") {ground} else {ground[0u64..0u64]}
+        v.drawing(mut board,p,doc,src.drawings[0],plan,context)
+        return
+    }
+    if !src.logs.is_empty() {v.recording(mut board,p,doc,src.logs[0],plan);return}
+    let key=stage_key(doc,p,plan)
+    let cached= !v.fast && v.key==.Some(key) && board.c.restore(v.cache)
+    if !cached {v.key=.None}
+    let paths=bm_section_view.Paths {active:location(doc.pose),width:p.scale,hot:board.colors.hot,cold:board.colors.cool,
+        network:weight(doc.layers,plan,"network"),path:weight(doc.layers,plan,"path"),progress:weight(doc.layers,plan,"progress")}
+    if !src.routes.is_empty() {
+        v.map=trail_orbit(doc.pose,1.0).fit(src.routes[0].area,p.bounds())
+    } else if !src.sections.is_empty() {
+        v.projection=bm_section_view.cut_lens(src.sections[0],p,trail_orbit(doc.pose,1.0),key.face)
+    } else if !src.flights.is_empty() {
+        let q=doc.pose
+        if !cached {
+            let mode=if q.mode==1 {bm_point_view.Color.Intensity} else if q.mode==2 {bm_point_view.Color.Angle} else {bm_point_view.Color.Elevation}
+            let pose=bm_point_view.Pose {yaw:q.yaw,tilt:q.tilt,zoom:q.zoom,dx:q.dx,dy:q.dy}
+            let style=bm_point_view.Style {strip:.Some(q.strip.to_u16()),mode,
+                active:weight(doc.layers,plan,"strip")>0.0 || weight(doc.layers,plan,"sweep")>0.0,
+                context:weight(doc.layers,plan,"context")>0.0,coarse:v.fast,budget:if v.fast {145000u64} else {0u64}}
+            if !v.raster.flight(p,src.flights[0],pose,style) {return}
+        }
+        v.projection=.Some(v.raster.lens)
+    }
+    let overlay=false
+    let i=doc.layers.len()
+    while i>0 {
+        i-=1
+        let role=doc.layers[i].role
+        let alpha=plan[i].effective
+        if alpha<=0.0 || role=="folder" || role=="profile" {continue}
+        if !overlay && (role=="limits" || role=="slice" || role=="progress" || role=="sweep" || role=="notes") {
+            if !cached && !v.fast && !v.single {board.c.capture_into(p.bounds(),mut v.cache);v.key=.Some(key)}
+            overlay=true
+        }
+        if cached && !overlay {continue}
+        if v.map is .Some(cam) && !src.routes.is_empty() {
+            route_layer(mut board,p,doc,src.routes[0],cam,paths,role,alpha,v.fast,v.selected)
+        } else if v.projection is .Some(lens) {
+            if role=="notes" {return_pins(mut board,doc,p,lens,v.selected,alpha)}
+            else if !src.sections.is_empty() {v.cloud_layer(mut board,p,doc,src.sections[0],lens,role,alpha)}
+            else if !src.flights.is_empty() {v.flight_layer(mut board,p,doc,src.flights[0],role,alpha)}
+        }
+    }
+    if !overlay && !cached && !v.fast && !v.single {board.c.capture_into(p.bounds(),mut v.cache);v.key=.Some(key)}
+    if v.map is .Some(cam) {distance_scale(mut board,p,cam)}
+    if v.projection is .Some(lens) {
+        let unit=if src.flights.is_empty() {unit_name(doc)} else {"m"}
+        cloud_bar(mut board,p,lens,unit)
+        if v.probe is .Some(index) && !src.sections.is_empty() && index<src.sections[0].count() {
+            sight(mut board,lens.sample(src.sections[0].cloud.points[index]),p.scale)
+        }
+        if v.probe is .Some(index) && !src.flights.is_empty() && index<src.flights[0].points.len() {
+            let q=src.flights[0].basis.expand(src.flights[0].points[index])
+            let target=lens.place(q.x,q.y,q.z)
+            sight(mut board,bm_folio.pt(target.x,target.y),p.scale)
+        }
+    }
+}
+
+pub fn ProjectStage.draw(mut v:ProjectStage,mut board:bm_surface.Board,p:bm_folio.Panel,b:ProjectBook,ground:[bm_site_survey.Ground]=[]) -> bool {
+    let .Some(plan)=bm_project.plan(b.current().layers) else {return false}
+    v.present(mut board,p,b,plan,ground)
+    b.source.ready()
+}
+
+fn route_layer(mut board:bm_surface.Board,p:bm_folio.Panel,d:bm_project.Dataset,s:bm_section_view.Scene,
+        cam:bm_section_view.Camera,paths:bm_section_view.Paths,role:str,alpha:f64,moving:bool,selected:u32) {
+    if role=="grid" {map_grid(mut board,p,alpha)}
+    else if role=="terrain" {
+        if s.relief is .Some(g) {let _=g.draw(mut board.c,s.area.plane,cam,moving,alpha)}
+    } else if role=="notes" {map_marks(mut board,s,d,cam,paths,alpha,selected)}
+    else if role=="progress" || role=="path" || role=="network" {
+        let mask=paths
+        if role!="network" {mask.network=0.0}
+        if role!="path" {mask.path=0.0}
+        if role!="progress" {mask.progress=0.0}
+        mask.draw(mut board.c,cam,s.routes,s.area)
+    }
+}
+
+fn ProjectStage.cloud_layer(mut v:ProjectStage,mut board:bm_surface.Board,p:bm_folio.Panel,d:bm_project.Dataset,
+        s:bm_cloud_section.Survey,lens:bm_point_view.Projection,role:str,alpha:f64) {
+    if role=="grid" {lens.grid(mut board.c,s.cloud.bounds,p.scale,alpha)}
+    if role=="points" {
+        let style=bm_point_view.Style {mode:cloud_color(d.pose.mode),size:2.0,
+            coarse:v.fast,budget:if v.fast {145000u64} else {0u64}}
+        if v.raster.geometry(p,s.cloud,lens,style) {v.raster.paint_geometry(mut board.c,s.cloud,alpha)}
+    }
+    if role=="limits" {bm_section_view.cut_plane(mut board.c,s,lens,p.bounds(),alpha,p.scale)}
+    if role=="slice" {bm_section_view.cut_points(mut board.c,s,lens,p.bounds(),alpha*0.78,1.08*p.scale)}
+}
+
+fn ProjectStage.flight_layer(v:ProjectStage,mut board:bm_surface.Board,p:bm_folio.Panel,d:bm_project.Dataset,
+        c:bm_point_cloud.Flight,role:str,alpha:f64) {
+    if role=="grid" {v.raster.lens.grid(mut board.c,c.bounds,p.scale,alpha)}
+    if role=="strip" || role=="context" {v.raster.paint_flight(mut board.c,c,alpha,.Some(role=="strip"))}
+    if role=="sweep" && c.strip(d.pose.strip.to_u16()) is .Some(i) {
+        v.raster.sweep(mut board.c,c,i,d.pose.time,0.38,p.scale,alpha)
+    }
+}

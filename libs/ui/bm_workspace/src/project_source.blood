@@ -1,0 +1,146 @@
+namespace bm_workspace
+
+/// At most one decoded dataset. The input bytes and project live separately.
+/// Empty slots cost no allocations. A pending external reference has no scene.
+pub struct ActiveSource {
+    pub drawings:Vec<bm_blueprint.Building>
+    pub flights:Vec<bm_point_cloud.Flight>
+    pub logs:Vec<bm_recording.Recording>
+    pub routes:Vec<bm_section_view.Scene>
+    pub sections:Vec<bm_cloud_section.Survey>
+}
+
+fn ActiveSource.empty() -> ActiveSource {
+    ActiveSource {drawings:[],flights:[],logs:[],routes:[],sections:[]}
+}
+
+pub fn ActiveSource.ready(s:ActiveSource) -> bool {
+    !s.drawings.is_empty() || !s.flights.is_empty() || !s.logs.is_empty() ||
+        !s.routes.is_empty() || !s.sections.is_empty()
+}
+
+// Some terrestrial scanners write a timed point format with one constant
+// value in the GPS column. Do not invent a timeline for those scans.
+fn changing_time(data:bm_point_cloud.Flight) -> bool {
+    if data.strips.is_empty() {return false}
+    let first=data.strips[0].origin
+    for s in data.strips {if s.duration>0.0 || s.origin!=first {return true}}
+    false
+}
+
+fn ActiveSource.read(k:bm_project.Kind,ext:str,bytes:[u8],grid:[u8],pose:bm_project.Pose,auto:bool=false)
+        -> ActiveSource fails {bm_project.Issue} {
+    let s=ActiveSource.empty()
+    if bytes.is_empty() {fail bm_project.Issue.Missing}
+    match k {
+        .Site=>{
+            let .Ok(building)=try bm_blueprint.load(bytes) else {fail bm_project.Issue.Dataset}
+            for level in building.levels {if !level.calibrated {fail bm_project.Issue.Dataset}}
+            s.drawings.push(move building)
+        },
+        .Survey=>{
+            let data=try {bm_point_cloud.flight(bytes)?} catch {
+                bm_point_cloud.Issue.Untimed=>{
+                    if auto {return ActiveSource.read(.Cloud,ext,bytes,[],bm_project.Kind.Cloud.start())?}
+                    fail bm_project.Issue.Dataset
+                },
+                _=>{fail bm_project.Issue.Dataset}
+            }
+            if data.strips.is_empty() {fail bm_project.Issue.Dataset}
+            if auto && !changing_time(data) {
+                return ActiveSource.read(.Cloud,ext,bytes,[],bm_project.Kind.Cloud.start())?
+            }
+            s.flights.push(move data)
+        },
+        .Log=>{
+            let .Ok(log)=try bm_recording.read(bytes) else {fail bm_project.Issue.Dataset}
+            s.logs.push(move log)
+        },
+        .Route=>{
+            let format=if ext=="gpx" {bm_route_profile.Format.GPX} else {bm_route_profile.Format.GeoJSON}
+            let .Ok(scene)=try load_lines(bytes,format,grid,false) else {fail bm_project.Issue.Dataset}
+            s.routes.push(move scene)
+        },
+        .Cloud=>{
+            let .Ok(survey)=try read_points(bytes,pose) else {fail bm_project.Issue.Dataset}
+            s.sections.push(move survey)
+        }
+    }
+    move s
+}
+
+fn flight_has(c:bm_point_cloud.Flight,strip:u32,time:f64) -> bool {
+    let .Some(i)=c.strip(strip.to_u16()) else {return false}
+    time>=0.0 && time<=c.strips[i].duration+0.00001
+}
+
+fn log_span(r:bm_recording.Recording) -> f64 {(r.last-r.first).to_f64()/1000.0}
+
+fn log_has(r:bm_recording.Recording,p:bm_project.Pose) -> bool {
+    p.time<=log_span(r)+0.00001 && (p.channel==0 || p.channel.to_u64()<r.channels.len())
+}
+
+fn ActiveSource.check(s:ActiveSource,d:bm_project.Dataset) fails {bm_project.Issue} {
+    if !s.drawings.is_empty() {
+        let n=0u64
+        for row in d.layers {if row.role=="floor" {n+=1}}
+        if n!=s.drawings[0].levels.len() {fail bm_project.Issue.Dataset}
+    } else if !s.sections.is_empty() {
+        if !cloud_matches(s.sections[0],d) {fail bm_project.Issue.Note}
+    } else if !s.routes.is_empty() {
+        if !route_matches(s.routes[0],d) {fail bm_project.Issue.Note}
+    } else if !s.flights.is_empty() {
+        let c=s.flights[0]
+        if !flight_has(c,d.pose.strip,d.pose.time) {fail bm_project.Issue.Pose}
+        for b in d.bookmarks {if !flight_has(c,b.pose.strip,b.pose.time) {fail bm_project.Issue.Pose}}
+        for n in d.notes {if !flight_has(c,n.strip,n.time) {fail bm_project.Issue.Note}}
+    } else if !s.logs.is_empty() {
+        let r=s.logs[0]
+        if !log_has(r,d.pose) {fail bm_project.Issue.Pose}
+        for b in d.bookmarks {if !log_has(r,b.pose) {fail bm_project.Issue.Pose}}
+        for n in d.notes {if n.time>log_span(r)+0.00001 {fail bm_project.Issue.Note}}
+    }
+}
+
+fn ActiveSource.restore(d:bm_project.Dataset,bytes:[u8],grid:[u8]) -> ActiveSource fails {bm_project.Issue} {
+    if bytes.is_empty() || ((d.r#ref.surface is .Some(_) || d.r#ref.builtin==.Some("trails")) && grid.is_empty()) {
+        return ActiveSource.empty()
+    }
+    let .Some(k)=bm_project.kind(d.kind) else {fail bm_project.Issue.Dataset}
+    let ext=if d.r#ref.ext is .Some(v) {v.clone()} else {""}
+    let s=ActiveSource.read(k,ext,bytes,grid,d.pose)?
+    s.check(d)?
+    move s
+}
+
+fn ActiveSource.dataset(s:ActiveSource,id:u32,k:bm_project.Kind,move source:bm_project.Source)
+        -> bm_project.Dataset fails {bm_project.Issue} {
+    // Do not put the local filename, filesystem path or user name into a manifest.
+    let label="Local ${k.label()} ${id}"
+    let names=if s.drawings.is_empty() {[]} else {site_layers(s.drawings[0])?}
+    let d=bm_project.Dataset.new(id,k,label,move source,names)?
+    if !s.drawings.is_empty() {
+        d.pose=initial_pose()
+        for i in 0u64..d.layers.len() {
+            let level=d.layers[i].level
+            if level>=0 {d.layers[i].visible=s.drawings[0].levels[level.to_u64()].visible}
+        }
+    } else if !s.routes.is_empty() {
+        d.pose.distance=.Some(s.routes[0].routes.lines[0].length()*0.55)
+        d.pose.yaw=0.0
+        d.pose.tilt=ABOVE
+    } else if !s.flights.is_empty() {
+        let c=s.flights[0]
+        let .Some(i)=c.longest() else {fail bm_project.Issue.Dataset}
+        d.pose.strip=c.strips[i].source.to_u32()
+        d.pose.time=c.strips[i].duration*0.47
+    } else if !s.logs.is_empty() {
+        let r=s.logs[0]
+        d.pose.time=log_span(r)
+        if !r.frames.is_empty() && r.scans.is_empty() && r.channels.is_empty() && r.fixes.is_empty() {
+            for i in 0u64..d.layers.len() {if d.layers[i].role=="photo" {d.layers[i].visible=true}}
+        }
+    }
+    s.check(d)?
+    move d
+}

@@ -1,0 +1,134 @@
+namespace bm_workspace
+
+fn fixtures() -> ProjectAssets needs {std.sys.Fs} fails {std.sys.IoError} {
+    ProjectAssets {
+        drawing:std.sys.Fs.read("docs/web_project_studio/data/cascade.blueprint.json.gz")?,
+        flight:std.sys.Fs.read("docs/web_signals_studio/data/rim-passes.laz")?,
+        log:std.sys.Fs.read("docs/web_signals_studio/data/bench.bin")?,
+        route:std.sys.Fs.read("docs/web_project_studio/data/trails.geojson")?,
+        terrain:std.sys.Fs.read("docs/web_project_studio/data/terrain.tif")?,
+        scan:std.sys.Fs.read("docs/web_project_studio/data/bedretto.laz")?
+    }
+}
+
+test "Field review has one active geometry across five project sources" {
+    provide {std.sys.Host} {
+        let a=fixtures()?
+        let b=ProjectBook.example(a)?
+        assert b.source.drawings[0].levels.len()==6 && b.current().notes.len()==3
+        assert b.project.datasets.len()==5 && b.retained()==0
+        b.select(a,1)?
+        assert b.source.drawings.is_empty() && b.source.flights[0].total==655613
+        b.select(a,2)?
+        assert b.source.flights.is_empty() && !b.source.logs[0].scans.is_empty()
+        b.select(a,3)?
+        assert b.source.logs.is_empty() && b.source.routes[0].relief is .Some(_)
+        b.select(a,4)?
+        assert b.source.routes.is_empty() && b.source.sections[0].count()==327263
+        let data=b.portable()?
+        let reopened=ProjectBook.open(a,data)?
+        assert reopened.index()==4 && reopened.source.sections[0].count()==327263
+        assert reopened.project.serialize()?==b.project.serialize()?
+        assert (try b.select(a,5)) is .Err(.Focus)
+        assert (try b.add("test.las","LASF")) is .Err(.Dataset)
+        assert b.current().kind=="cloud" && b.source.ready() && b.project.datasets.len()==5
+        assert (try b.include(bm_project.Key {id:1},true)) is .Err(.Missing)
+        let empty=ProjectBook.open(ProjectAssets.empty(),data)?
+        assert !empty.source.ready() && empty.index()==4
+        empty.select(a,4)?
+        assert empty.source.ready()
+    }
+}
+
+test "A single flight can supply two views with independent portable originals" {
+    provide {std.sys.Host} {
+        let a=fixtures()?
+        let b=ProjectBook.example(a)?
+        b.add("private-location.laz",a.flight)?
+        let first=bm_project.Key {id:b.project.focus}
+        assert b.current().kind=="survey" && b.retained()==a.flight.len()
+        b.alternate()?
+        let second=bm_project.Key {id:b.project.focus}
+        assert second!=first && b.current().kind=="cloud"
+        assert b.source.sections[0].count()==655613 && b.distinct()==1
+        assert b.retained()==a.flight.len() && b.selected_bytes()==0
+        let manifest=b.project.serialize()?
+        assert !manifest.contains("private-location")
+        b.include(first,true)?
+        assert b.selected_bytes()==a.flight.len()
+        let zip=b.portable()?
+        let c=ProjectBook.open(a,zip)?
+        assert !c.source.ready() && c.selected_bytes()==0 && c.index()==6
+        assert c.original(second).is_empty() && c.candidate(second)==.Some(first)
+        assert (try c.relink(a,second,a.scan)) is .Err(.Identity)
+        assert c.retained()==a.flight.len() && !c.source.ready()
+        c.share(a,second)?
+        assert c.source.sections[0].count()==655613 && c.distinct()==1
+        c.include(second,true)?
+        c.include(first,true)?
+        assert c.selected_bytes()==2*a.flight.len()
+        c.remove(a)?
+        assert c.current().kind=="site" && c.retained()==a.flight.len() && c.selected_bytes()==a.flight.len()
+        c.select(a,5)?
+        c.remove(a)?
+        assert c.distinct()==0 && c.selected_bytes()==0
+        c.add("private.ndjson.gz",a.log)?
+        assert c.project.focus==first.id && !c.included(first)
+    }
+}
+
+test "Project sources relink a local track and grid in either order" {
+    provide {std.sys.Host} {
+        let a=fixtures()?
+        let b=ProjectBook.example(a)?
+        b.add("test.geojson",a.route)?
+        let k=bm_project.Key {id:b.project.focus}
+        let t=bm_project.Key {id:k.id,terrain:true}
+        assert b.source.routes[0].relief is .None
+        let before=b.project.serialize()?
+        assert (try b.terrain("tif","invalid")) is .Err(.Dataset)
+        assert before==b.project.serialize()? && b.distinct()==1
+        b.terrain("tif",a.terrain)?
+        assert b.source.routes[0].relief is .Some(_) && b.distinct()==2
+        let json=b.project.serialize()?
+        for grid_first in [true,false] {
+            let c=ProjectBook.open(a,json)?
+            assert !c.source.ready() && c.distinct()==0 && !c.reuses(b)
+            if grid_first {c.relink(a,t,a.terrain)?} else {c.relink(a,k,a.route)?}
+            assert !c.source.ready() && c.distinct()==1 && !c.reuses(b)
+            if grid_first {c.relink(a,k,a.route)?} else {c.relink(a,t,a.terrain)?}
+            assert c.source.routes[0].relief is .Some(_) && c.selected_bytes()==0
+            assert c.project.serialize()?==json
+        }
+    }
+}
+
+test "A relink that fails saved-position validation releases the proposed bytes" {
+    provide {std.sys.Host} {
+        let a=fixtures()?
+        let b=ProjectBook.example(a)?
+        b.add("test.geojson",a.route)?
+        let i=b.index()
+        b.project.datasets[i].pose.distance=.Some(4900000.0)
+        let c=ProjectBook.open(a,b.project.serialize()?)?
+        let key=bm_project.Key {id:c.project.focus}
+        assert (try c.relink(a,key,a.route)) is .Err(.Note)
+        assert !c.source.ready() && c.distinct()==0 && c.original(key).is_empty()
+    }
+}
+
+test "A constant GPS column opens as a static section with no synthetic playback" {
+    provide {std.sys.Host} {
+        let gzip=std.sys.Fs.read("docs/web_map_studio/data/rim.las.gz")?
+        let data=std.compress.gzip.decompress(gzip,4194304)?
+        // The bundled LAS 1.4 format 6 fixture has a 30-byte record.
+        assert data.len()==1344+111554*30 && data[104]==6
+        for i in 0u64..111554 {
+            for j in 22u64..30 {data[1344+i*30+j]=0}
+        }
+        let b=ProjectBook.local("static.las",data)?
+        assert b.current().kind=="cloud" && b.source.sections.len()==1
+        assert (try b.alternate()) is .Err(bm_project.Issue.Dataset)
+        assert b.project.datasets.len()==1 && b.source.flights.is_empty()
+    }
+}

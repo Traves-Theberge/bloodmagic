@@ -1,0 +1,122 @@
+namespace bm_workspace
+
+fn local_data(id:u32,name:str,data:[u8],static_view:bool)
+        -> (bm_project.Dataset,ActiveSource) fails {bm_project.Issue} {
+    if data.is_empty() || data.len()>bm_project.EMBED_LIMIT {fail bm_project.Issue.Size}
+    let .Some((kind,ext))=bm_project.detect(name) else {fail bm_project.Issue.Reference}
+    let k=if kind==.Survey && static_view {bm_project.Kind.Cloud} else {kind}
+    let s=ActiveSource.read(k,ext,data,[],k.start(),true)?
+    if !s.sections.is_empty() {k=.Cloud}
+    let .Some(f)=bm_project.identify(ext,data) else {fail bm_project.Issue.Identity}
+    let d=s.dataset(id,k,bm_project.Source.local(move f))?
+    (move d,move s)
+}
+
+/// Start a clean document from a single user-supplied file.
+pub fn ProjectBook.local(name:str,data:[u8],static_view:bool=false) -> ProjectBook fails {bm_project.Issue} {
+    let (d,s)=local_data(1,name,data,static_view)?
+    let p=bm_project.Project.new("Field project",[move d])?
+    let files=bm_project.Attachments.new()
+    files.link(p,bm_project.Key {id:1},data)?
+    ProjectBook {project:move p,source:move s,files:move files,include:[],index:0}
+}
+
+/// Add a local document. Use static_view for an explicit spatial view of a
+/// timed flight. Untimed LAS and LAZ automatically open as point clouds.
+pub fn ProjectBook.add(mut b:ProjectBook,name:str,data:[u8],static_view:bool=false) fails {bm_project.Issue} {
+    let id=b.project.next_dataset()?
+    let (d,s)=local_data(id,name,data,static_view)?
+    b.append(move d)?
+    if (try b.files.link(b.project,bm_project.Key {id},data)) is .Err(e) {
+        let _=try b.project.datasets.pop()
+        fail e
+    }
+    b.activate(move s)
+}
+
+/// Add a separate view of a linked LAS or LAZ. Keep one retained copy and
+/// independent layers, annotations, bookmarks and original file choices.
+pub fn ProjectBook.alternate(mut b:ProjectBook) fails {bm_project.Issue} {
+    let id=b.project.next_dataset()?
+    let parent=bm_project.Key {id:b.project.focus}
+    let .Some(file)=b.project.source(parent) else {fail bm_project.Issue.Reference}
+    let k=if b.current().kind=="survey" {bm_project.Kind.Cloud} else {bm_project.Kind.Survey}
+    if !k.accepts(file.ext) {fail bm_project.Issue.Dataset}
+    let s=ActiveSource.read(k,file.ext,b.original(parent),[],k.start())?
+    if k==.Survey && !changing_time(s.flights[0]) {fail bm_project.Issue.Dataset}
+    let d=s.dataset(id,k,bm_project.Source.local(move file))?
+    b.append(move d)?
+    if (try b.files.share(b.project,parent,bm_project.Key {id})) is .Err(e) {
+        let _=try b.project.datasets.pop()
+        fail e
+    }
+    b.activate(move s)
+}
+
+fn ProjectBook.restore_link(mut b:ProjectBook,a:ProjectAssets,key:bm_project.Key) fails {bm_project.Issue} {
+    if key.id!=b.project.focus {return}
+    let s=try {b.load(a,b.index)?} catch {e=>{
+        let _=b.files.detach(key)
+        fail e
+    }}
+    b.source=move s
+}
+
+/// Reconnect a missing original. Both the fingerprint and the saved addresses
+/// are checked. Link a missing trail and its elevation raster in either order.
+pub fn ProjectBook.relink(mut b:ProjectBook,a:ProjectAssets,key:bm_project.Key,bytes:[u8]) fails {bm_project.Issue} {
+    if key.id!=b.project.focus || !b.original(key).is_empty() {fail bm_project.Issue.Reference}
+    b.files.link(b.project,key,bytes)?
+    b.restore_link(a,key)?
+}
+
+/// Find a matching attached original without granting the second view access.
+/// The caller still has to explicitly confirm share() before it becomes linked.
+pub fn ProjectBook.candidate(b:ProjectBook,key:bm_project.Key) -> Option<bm_project.Key> {
+    if !b.original(key).is_empty() {return .None}
+    return b.files.candidate(b.project,key)
+}
+
+pub fn ProjectBook.share(mut b:ProjectBook,a:ProjectAssets,key:bm_project.Key) fails {bm_project.Issue} {
+    if key.id!=b.project.focus {fail bm_project.Issue.Focus}
+    let .Some(other)=b.candidate(key) else {fail bm_project.Issue.Missing}
+    b.files.share(b.project,other,key)?
+    b.restore_link(a,key)?
+}
+
+/// Add a previously absent surface to a local route. Existing elevations and
+/// notes must still be correct. Replacing an original uses a new dataset.
+pub fn ProjectBook.terrain(mut b:ProjectBook,ext:str,data:[u8]) fails {bm_project.Issue} {
+    if ext!="tif" && ext!="tiff" {fail bm_project.Issue.Reference}
+    if data.is_empty() || data.len()>GRID_BYTES {fail bm_project.Issue.Size}
+    let d=b.current()
+    if d.kind!="route" || d.r#ref.surface is .Some(_) || d.r#ref.builtin is .Some(_) {fail bm_project.Issue.Reference}
+    let key=bm_project.Key {id:d.id,terrain:true}
+    let bytes=b.original(bm_project.Key {id:d.id})
+    if bytes.is_empty() {fail bm_project.Issue.Missing}
+    let s=ActiveSource.restore(d,bytes,data)?
+    let .Some(f)=bm_project.identify(ext,data) else {fail bm_project.Issue.Identity}
+    b.project.datasets[b.index].r#ref.surface=.Some(move f)
+    if (try b.project.serialize()) is .Err(e) {
+        b.project.datasets[b.index].r#ref.surface=.None
+        fail e
+    }
+    if (try b.files.link(b.project,key,data)) is .Err(e) {
+        b.project.datasets[b.index].r#ref.surface=.None
+        fail e
+    }
+    b.source=move s
+}
+/// Drop the active dataset's file links and decoded scene. A sibling with a
+/// separately verified link keeps the shared bytes until its last release.
+pub fn ProjectBook.release(mut b:ProjectBook) -> bool {
+    if b.current().r#ref.builtin is .Some(_) {return false}
+    let main=key_for(b.current())
+    let grid=key_for(b.current(),true)
+    let first=b.files.detach(main)
+    let second=b.files.detach(grid)
+    if !first && !second {return false}
+    b.source=ActiveSource.empty()
+    b.prune()
+    true
+}

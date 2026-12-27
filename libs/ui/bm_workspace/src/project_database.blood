@@ -1,0 +1,146 @@
+namespace bm_workspace
+
+fn Library.metadata(mut s:Library,id:str,text:str) -> bool {
+    if s.action==.List {
+        if s.rows.len()>=4096 {return false}
+        let .Ok(r)=try Edition.read(text) else {s.invalid=true;return true}
+        if r.key!=id {s.invalid=true;return true}
+        s.rows.push(move r)
+        return true
+    }
+    if s.checked {return false}
+    if s.action==.Copy {
+        s.checked=text=="null" && s.next is .Some(n) && n.key==id
+    } else if s.expected() is .Some(target) && (try Edition.read(text)) is .Ok(r) {
+        s.checked=id==r.key && target.key==id && target.revision==r.revision
+        if s.checked && s.action==.Read {s.next=.Some(move r)}
+    }
+    s.conflict= !s.checked
+    s.checked
+}
+
+fn Library.manifest(mut s:Library,data:[u8]) -> bool {
+    if !s.pending.is_empty() || data.len()>bm_project.MANIFEST_LIMIT {return false}
+    let .Some(row)=s.next else {return false}
+    let .Ok(text)=try std.text.from_utf8_slice(data) else {return false}
+    let .Ok(p)=try bm_project.parse(text) else {return false}
+    if p.title!=row.title || p.datasets.len()!=row.datasets {return false}
+    let .Some(index)=p.active() else {return false}
+    let sum=0u64
+    for key in row.retained {
+        let .Some(file)=p.source(key) else {return false}
+        if file.bytes>bm_project.RETAIN_LIMIT-sum {return false}
+        sum+=file.bytes
+    }
+    if row.bytes!=sum {return false}
+    s.pending.push(ProjectBook {project:move p,source:ActiveSource.empty(),files:bm_project.Attachments.new(),include:[],index})
+    true
+}
+
+fn ProjectBook.accept(mut b:ProjectBook,move input:bm_project.AttachmentInput) fails {bm_project.Issue} {
+    b.files.accept(b.project,move input)?
+}
+
+fn Library.chunk(mut s:Library,label:str,offset:u64,data:[u8]) -> bool {
+    if s.pending.is_empty() || data.len()>bm_project.BLOCK_SIZE || label.len()>96 {return false}
+    let .Ok(item)=try std.json.decode<std.json.Value>(label) else {return false}
+    let .Ok(key)=try decode_key(item) else {return false}
+    let .Some(row)=s.next else {return false}
+    if !has_key(row.retained,key) || has_key(s.done,key) {return false}
+    if s.input is .None {
+        if offset!=0 {return false}
+        let .Ok(value)=try s.pending[0].files.input(s.pending[0].project,key) else {return false}
+        s.input=.Some(move value)
+    }
+    let .Some(input)=std.mem.replace(mut s.input,.None) else {return false}
+    if (try input.append(key,offset,data)) is .Err(_) {return false}
+    if input.complete() {
+        if (try s.pending[0].accept(move input)) is .Err(_) {return false}
+        s.done.push(key)
+    } else {s.input=.Some(move input)}
+    true
+}
+
+fn Library.record(mut s:Library,kind:u32,label:str,offset:u64,data:[u8]) -> bool {
+    if !s.issued || !s.busy() {return false}
+    if kind==0 {
+        if data.len()>32768 {return false}
+        let .Ok(text)=try std.text.from_utf8_slice(data) else {return false}
+        return s.metadata(label,text)
+    }
+    if !s.checked || s.action!=.Read {return false}
+    if kind==1 {return s.manifest(data)}
+    kind==2 && s.chunk(label,offset,data)
+}
+
+fn Library.restore(mut s:Library,a:ProjectAssets,old:ProjectBook) -> ProjectBook fails {bm_project.Issue} {
+    let .Some(r)=s.next else {fail bm_project.Issue.Missing}
+    if s.input is .Some(_) || s.done.len()!=r.retained.len() {fail bm_project.Issue.Missing}
+    let .Ok(b)=try s.pending.pop() else {fail bm_project.Issue.Missing}
+    b.prepare(a,old)?
+    move b
+}
+
+/// The transaction is complete before switching projects. A read failure,
+/// storage eviction or changed revision leaves the active book intact.
+fn Workspace.database_done(mut a:Workspace,result:u32) {
+    let op=a.library.action
+    if op==.Idle {return}
+    if result!=0 || !a.library.issued || (op!=.List && !a.library.checked) {
+        let message=if a.library.conflict {"Newer revision or missing item. Reopen or save a copy."}
+            else if result==2 {"Browser storage full. Export a project file."}
+            else if result==3 {"Stored data failed verification. Your project is unchanged."}
+            else {"Storage unavailable. Export a project file."}
+        a.library.clear()
+        a.dismiss()
+        a.say(message,true)
+        return
+    }
+    if op==.List {
+        a.library.rows.sort_by(|x,y| {
+            if x.modified>y.modified {Ordering.Less} else if x.modified<y.modified {Ordering.Greater} else {Ordering.Equal}
+        })
+        let n=a.library.rows.len()
+        let bad=a.library.invalid
+        a.library.clear()
+        a.menu=.Library
+        a.focus=.None
+        a.page=0
+        a.say(if bad {"Some unreadable entries were skipped."} else {"Projects in this browser    /    ${n}"},bad)
+        return
+    }
+    if op==.Delete {
+        if a.library.expected() is .Some(row) && a.library.current is .Some(current) && row.key==current.key {
+            a.library.current=.None
+            a.changed=true
+        }
+        a.library.clear()
+        a.dismiss()
+        a.say("Removed the browser copy. The open project is unchanged.")
+        return
+    }
+    let row=std.mem.replace(mut a.library.next,.None)
+    if op==.Read {
+        a.library.next=row.clone()
+        let incoming=try {a.library.restore(a.assets,a.book)?} catch {_=>{
+            a.library.clear()
+            a.dismiss()
+            a.say("Could not verify this project and its original files.",true)
+            return
+        }}
+        a.library.clear()
+        if !a.install(move incoming) {return}
+    } else {
+        a.library.clear()
+        a.dismiss()
+        let _=try a.history.mark_saved(a.book.project)
+        a.changed=false
+    }
+    a.external=true
+    a.library.current=row
+    a.library.keep=[]
+    if a.library.current is .Some(e) {
+        let verb=if op==.Read {"Opened"} else {"Saved"}
+        a.say("${verb} in this browser    /    Revision ${e.revision}    /    ${e.retained.len()} originals")
+    }
+}

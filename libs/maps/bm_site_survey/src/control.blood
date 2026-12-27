@@ -1,0 +1,99 @@
+namespace bm_site_survey
+
+@derive(Copy, Eq, Show)
+pub enum Issue {Control, Projection, Limit, Raster, Registration, Elevation, Photo, Cloud, Outside}
+
+/// Local Z is an offset above the project's physical zero. Horizontal
+/// projections use the survey epoch. No geoid conversion is inferred.
+@derive(Copy)
+pub struct Control {
+    pub grid:bm_geo.SiteGrid
+    pub ellipsoid:f64
+    pub zero:f64
+    pub epoch:Option<f64> = .None
+    pub assume_2011:bool=false
+}
+
+pub fn Control.new(mark:bm_blueprint.Control,zero:f64,epoch:Option<f64> = .None,
+        assume_2011:bool=false) -> Control fails {Issue} {
+    if !std.f64.is_finite(zero) {fail Issue.Control}
+    if epoch is .Some(t) && !(t>=1.0 && t<10000.0) {fail Issue.Control}
+    let p=bm_geo.Geodetic {point:bm_geo.LonLat {lon:mark.lon,lat:mark.lat},height_m:mark.height ?? 0.0}
+    let tie=bm_geo.SitePoint {x:mark.x,y:mark.y,z:0.0}
+    let .Some(grid)=bm_geo.SiteGrid.new(p,tie,mark.bearing) else {fail Issue.Control}
+    Control {grid,ellipsoid:p.height_m,zero,epoch,assume_2011}
+}
+
+/// EPSG:269xx alone does not identify a realization. Explicit opt-in and
+/// an epoch are required for NAD83(2011) on surveyed WGS 84 control.
+@derive(Copy)
+pub enum Projection {
+    World {crs:bm_geo.Crs}
+    NorthAmerica {zone:bm_geo.UtmZone,epoch:f64}
+}
+
+pub fn Control.projection(c:Control,epsg:u32) -> Projection fails {Issue} {
+    if bm_geo.Crs.from_epsg(epsg) is .Some(crs) {return .World {crs}}
+    let code=epsg
+    if c.assume_2011 && code>=26901 && code<=26919 {code=6329+code-26900}
+    let .Some(epoch)=c.epoch else {fail Issue.Projection}
+    let .Some(zone)=bm_geo.UtmZone.from_nad83_epsg(code) else {fail Issue.Projection}
+    .NorthAmerica {zone,epoch}
+}
+
+fn convert(q:bm_geo.LonLat,epoch:f64,inverse:bool) -> Option<bm_geo.LonLat> {
+    let from_frame=if inverse {bm_geo.ReferenceFrame.Nad83_2011} else {bm_geo.ReferenceFrame.Wgs84G2139}
+    let to_frame=if inverse {bm_geo.ReferenceFrame.Wgs84G2139} else {bm_geo.ReferenceFrame.Nad83_2011}
+    let p=bm_geo.FramePoint {frame:from_frame,epoch,position:bm_geo.Geodetic {point:q,height_m:0.0}}
+    let .Some(mapped)=p.transform(to_frame) else {return .None}
+    .Some(mapped.position.point)
+}
+
+pub fn Projection.project(p:Projection,q:bm_geo.LonLat) -> Option<bm_geo.XY> {
+    match p {
+        .World {crs}=>crs.project(q),
+        .NorthAmerica {zone,epoch}=>{
+            let .Some(pt)=convert(q,epoch,false) else {return .None}
+            zone.project_grs80(pt)
+        }
+    }
+}
+
+pub fn Projection.geographic(p:Projection,xy:bm_geo.XY) -> Option<bm_geo.LonLat> {
+    match p {
+        .World {crs}=>crs.unproject(xy),
+        .NorthAmerica {zone,epoch}=>{
+            let .Some(pt)=zone.unproject_grs80(xy) else {return .None}
+            convert(pt,epoch,true)
+        }
+    }
+}
+
+/// A site-local surface, with the node at (0,0) in the southwest.
+@derive(Copy)
+pub struct Extent {
+    pub x:f64,pub y:f64,pub cell:f64,pub w:u64,pub h:u64
+}
+
+pub fn Extent.around(b:bm_blueprint.Bounds) -> Extent fails {Issue} {
+    let span=std.f64.max(20.0,std.f64.max(b.x1-b.x0,b.y1-b.y0))
+    let cell=std.f64.max(0.125,std.f64.ceil(span*2.6)/160.0)
+    if !(b.x0<=b.x1 && b.y0<=b.y1 && cell<=60.0) {fail Issue.Limit}
+    let x=(b.x0+b.x1)*0.5-80.0*cell
+    let y=(b.y0+b.y1)*0.5-64.0*cell
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {fail Issue.Limit}
+    Extent {x,y,cell,w:161,h:129}
+}
+
+pub fn Extent.at(e:Extent,i:u64,z:f64=0.0) -> bm_geo.SitePoint {
+    bm_geo.SitePoint {x:e.x+(i%e.w).to_f64()*e.cell,y:e.y+(i/e.w).to_f64()*e.cell,z}
+}
+
+pub fn Extent.contains(e:Extent,x:f64,y:f64) -> bool {
+    e.w>=2 && e.h>=2 && x>=e.x && y>=e.y && x<=e.x+(e.w-1).to_f64()*e.cell && y<=e.y+(e.h-1).to_f64()*e.cell
+}
+
+fn Extent.valid(e:Extent) -> bool {
+    e.w>=2 && e.h>=2 && e.w<=1025 && e.h<=1025 && e.cell>0.0 && e.cell<=60.0 &&
+        std.f64.is_finite(e.x) && std.f64.is_finite(e.y)
+}

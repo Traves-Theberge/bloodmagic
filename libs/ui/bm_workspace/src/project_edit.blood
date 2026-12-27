@@ -1,0 +1,189 @@
+namespace bm_workspace
+
+fn Workspace.begin(mut a:Workspace) -> bool {
+    if (try a.history.begin(a.book.project)) is .Err(e) {a.say(e.message(),true);return false}
+    true
+}
+
+fn Workspace.finish(mut a:Workspace,cancel:bool=false) -> bool {
+    a.dirty=true
+    a.stage.fast=false
+    if cancel || !a.sync() {
+        let _=try a.history.cancel(mut a.book.project)
+        let _=a.sync()
+        return false
+    }
+    let result=try a.history.finish(mut a.book.project)
+    if result is .Err(e) {let _=a.sync();a.say(e.message(),true);return false}
+    if result is .Ok(true) {a.changed=true}
+    true
+}
+
+fn Workspace.pause(mut a:Workspace) {
+    if !a.playing {return}
+    a.playing=false
+    a.last_time= -1.0
+    let _=a.finish()
+}
+
+fn Workspace.undo(mut a:Workspace,forward:bool=false) {
+    a.pause()
+    if (try a.history.travel(mut a.book.project,forward)) is .Ok(true) {
+        a.changed=match try a.history.changed(a.book.project) {.Ok(v)=>v,.Err(_)=>true}
+        a.mark=0
+        a.prior=.None
+        a.stage.selected=0
+        a.stage.probe=.None
+        a.stage.key=.None
+        let _=a.sync()
+        a.say(if forward {"Redone"} else {"Undone"})
+    }
+}
+
+fn Workspace.layer_change(mut a:Workspace,change:bm_layer_tree.Change) {
+    if change==.None {return}
+    if change==.Document {a.mark=0;a.stage.key=.None}
+    let rows=a.book.current().layers
+    if bm_project.layer_index(rows,a.tree.selected) is .Some(i) {
+        let row=rows[i]
+        let state=if row.visible {"${row.opacity}%"} else {"Hidden"}
+        a.message="${row.name}, ${state}"
+    }
+    a.dirty=true
+}
+
+fn Workspace.set_pose(mut a:Workspace,p:bm_project.Pose) {
+    a.book.project.datasets[a.book.index].pose=p
+    a.mark=0
+    a.dirty=true
+}
+
+fn Workspace.axis(a:Workspace) -> f64 {
+    let p=a.book.current().pose
+    if !a.book.source.routes.is_empty() {
+        let length=a.book.source.routes[0].routes.lines[location(p).line].length()
+        if length>0.0 {return cap((p.distance ?? 0.0)/length)}
+    }
+    let duration=a.book.duration()
+    if duration>0.0 {return cap(p.time/duration)}
+    if !a.book.source.sections.is_empty() {return p.cut ?? 0.0}
+    cap(p.gap/15.0)
+}
+
+fn Workspace.set_fraction(mut a:Workspace,id:u32,value:f64) {
+    let u=cap(value)
+    let p=a.book.current().pose
+    if id==SPREAD {p.gap=std.f64.round(u*150.0)/10.0}
+    else if id==CUT {p.cut=.Some(std.f64.round(u*1000.0)/1000.0)}
+    else if id==ANGLE {p.angle=.Some(std.f64.round(u*1800.0)/10.0)}
+    else if id==WIDTH {p.thickness=.Some(cap(0.0001+u*u*0.9999,0.0001,1.0))}
+    else if !a.book.source.routes.is_empty() {
+        p.distance=.Some(a.book.source.routes[0].routes.lines[location(p).line].length()*u)
+    } else {p.time=u*a.book.duration()}
+    a.stage.probe=.None
+    a.stage.selected=0
+    a.set_pose(p)
+}
+
+fn Workspace.toggle(mut a:Workspace) {
+    if a.playing {a.pause();return}
+    if a.book.duration()<=0.0 && a.book.source.routes.is_empty() {return}
+    if !a.begin() {return}
+    if a.axis()>=1.0 {a.set_fraction(SEEK,0.0)}
+    a.playing=true
+    a.last_time= -1.0
+    a.dirty=true
+}
+
+fn Workspace.advance(mut a:Workspace,seconds:f64) {
+    if !a.playing || !std.f64.is_finite(seconds) {return}
+    let current=a.last_time
+    a.last_time=seconds
+    if current<0.0 || seconds<=current {return}
+    let duration=if !a.book.source.routes.is_empty() {28.0} else {std.f64.max(0.001,a.book.duration())}
+    let u=cap(a.axis()+cap(seconds-current,0.0,0.25)/duration)
+    a.set_fraction(SEEK,u)
+    if u>=1.0 {a.pause()}
+}
+
+fn Workspace.zoom(mut a:Workspace,factor:f64,point:Option<bm_folio.Point> = .None) {
+    let area=a.stage.area
+    if area.w<=0.0 || area.h<=0.0 {return}
+    let p=a.book.current().pose
+    let timed= !a.book.source.flights.is_empty() || !a.book.source.logs.is_empty()
+    let z=if timed {cap(p.zoom*factor,0.2,24.0)} else {cap(p.zoom*factor,0.08,80.0)}
+    let q=point ?? area.at(0.5,0.5)
+    let mid=if a.stage.projection is .Some(lens) {lens.center} else {area.at(0.5+p.dx,0.5+p.dy)}
+    let k=1.0-z/p.zoom
+    p.dx=cap(p.dx+k*(q.x-mid.x)/area.w,-10.0,10.0)
+    p.dy=cap(p.dy+k*(q.y-mid.y)/area.h,-10.0,10.0)
+    p.zoom=z
+    a.set_pose(p)
+}
+
+fn Workspace.orient(mut a:Workspace,id:u32) {
+    let .Some(k)=bm_project.kind(a.book.current().kind) else {return}
+    let p=a.book.current().pose
+    let face=p.face ?? false
+    let plan=p.tilt>=1.57079 && !face
+    let restore=(plan && id==PLAN) || (face && id==FACE)
+    let base=if k==.Site {initial_pose()} else {k.start()}
+    if !face && !plan {a.prior=.Some(p)}
+    p.face=.None
+    p.dx=0.0;p.dy=0.0;p.zoom=1.0
+    if id==RESET || restore {
+        let src=if restore {a.prior ?? base} else {base}
+        p.dx=src.dx;p.dy=src.dy;p.zoom=src.zoom
+        p.yaw=src.yaw;p.tilt=src.tilt
+        if id==RESET {
+            p.gap=src.gap
+            a.stage.floor=.None
+            a.stage.probe=.None
+            a.stage.placement=.None
+        }
+        a.prior=.None
+    } else if id==PLAN {p.yaw=0.0;p.tilt=ABOVE}
+    else if k==.Cloud {p.face=.Some(true)}
+    a.set_pose(p)
+}
+
+fn next_index(index:u64,count:u64,back:bool) -> u64 {
+    if count==0 {return 0}
+    if back {(index+count-1)%count} else {(index+1)%count}
+}
+
+fn Workspace.step(mut a:Workspace,back:bool) {
+    let p=a.book.current().pose
+    let s=a.book.source
+    if !s.drawings.is_empty() {
+        let building=s.drawings[0]
+        let j=if a.stage.floor is .Some(i) {next_index(i.to_u64(),building.levels.len(),back)}
+            else if back {building.levels.len()-1} else {0u64}
+        a.stage.floor=.Some(j.to_u32())
+        a.stage.placement=.None
+        a.say(building.levels[j].name)
+        return
+    }
+    if !s.logs.is_empty() {
+        let n=s.logs[0].channels.len()
+        if n==0 {a.say("No telemetry channels");return}
+        p.channel=next_index(p.channel.to_u64(),n,back).to_u32()
+    } else if !s.sections.is_empty() {
+        let angle=(p.angle ?? 0.0)+(if back {-15.0} else {15.0})
+        p.angle=.Some(if angle<0.0 {180.0} else if angle>180.0 {0.0} else {angle})
+    } else if !s.flights.is_empty() {
+        let c=s.flights[0]
+        let i=c.strip(p.strip.to_u16()) ?? 0u64
+        let j=next_index(i,c.strips.len(),back)
+        p.strip=c.strips[j].source.to_u32()
+        p.time=c.strips[j].duration*a.axis()
+    } else if !s.routes.is_empty() {
+        let lines=s.routes[0].routes.lines
+        let i=next_index(location(p).line,lines.len(),back)
+        p.route=.Some(i.to_u32())
+        p.distance=.Some(lines[i].length()*0.5)
+    }
+    a.stage.probe=.None
+    a.stage.selected=0
+    a.set_pose(p)
+}

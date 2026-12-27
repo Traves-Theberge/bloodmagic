@@ -4,7 +4,7 @@
 
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
-433 libraries for UI, graphics, audio, maps and science.<br>
+434 libraries for UI, graphics, audio, maps and science.<br>
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
 [**Playground**](https://voidfab.github.io/bloodmagic/) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
@@ -94,7 +94,7 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 
 ## Package catalog
 
-433 libraries and 9 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
+434 libraries and 9 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
 
 <details>
 <summary><b>Core logic</b> · 208 packages · app plumbing, protocols, storage, maths and simulation</summary>
@@ -481,7 +481,7 @@ In `libs/ui`.
 | [`bm_strata`](libs/ui/bm_strata/) | Geometry for interactive terrain plates |
 | [`bm_section_view`](libs/ui/bm_section_view/) | Terrain, path and point-cloud sections |
 | [`bm_point_view`](libs/ui/bm_point_view/) | Point-cloud drawing and picking |
-| [`bm_workspace`](libs/ui/bm_workspace/) | Building plans, trails and point clouds in one workspace |
+| [`bm_workspace`](libs/ui/bm_workspace/) | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
 | [`bm_field_studies`](libs/ui/bm_field_studies/) | Shared views for the Field Studies app |
 | [`bm_field_recorder`](libs/ui/bm_field_recorder/) | Survey playback and recorder controls |
 | [`bm_field_signals`](libs/ui/bm_field_signals/) | Radar, terrain, gauge and interval views |
@@ -653,7 +653,7 @@ In `libs/instruments`.
 </details>
 
 <details>
-<summary><b>Maps</b> · 22 packages · coordinates, terrain, surveys, transit and point clouds</summary>
+<summary><b>Maps</b> · 23 packages · coordinates, terrain, surveys, transit and point clouds</summary>
 
 In `libs/maps`.
 
@@ -681,6 +681,7 @@ In `libs/maps`.
 | [`bm_project`](libs/maps/bm_project/) | Portable field projects and review archives |
 | [`bm_map_workspace`](libs/maps/bm_map_workspace/) | Ordered layers, visibility and picking |
 | [`bm_map_galaxy`](libs/maps/bm_map_galaxy/) | 100,000-star galaxy |
+| [`bm_site_survey`](libs/maps/bm_site_survey/) | Ties terrain heights, an orthophoto and laser returns to a registered plan |
 
 </details>
 
@@ -790,7 +791,7 @@ tools/      Project generator, shader compiler, docs generators and checks
 scripts/    Studio builds and browser checks
 ```
 
-`workspace.blood` lists 565 packages. Eight of them are shared WebAssembly entry points: [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
+`workspace.blood` lists 566 packages. Eight of them are shared WebAssembly entry points: [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
 
 ## Contributing
 

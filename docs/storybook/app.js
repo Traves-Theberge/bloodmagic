@@ -104,7 +104,7 @@
     { slug: "web_cloud_inspector", title: "Cloud Section", pkg: "bm_cloud_section", desc: "Sweep through the Bedretto tunnel or open a LAS or LAZ survey and pick a return in cross section." },
     { slug: "web_trail_inspector", title: "Trail Survey", pkg: "bm_section_view", desc: "Follow nine Mount St. Helens trails in relief or measure your own tracks against a GeoTIFF." },
     { slug: "web_layer_inspector", title: "Layer Inspector", pkg: "bm_blueprint_view", desc: "Orbit a six-storey wireframe, isolate a floor and inspect doors, sensors and cameras." },
-    { slug: "web_project_studio", title: "Project Workspace", pkg: "bm_map_workspace", desc: "Arrange layers, annotate a measured point and save a review of plans, terrain profiles, point clouds and recordings." },
+    { slug: "web_project_studio", title: "Project Workspace", pkg: "bm_map_workspace", desc: "Inspect a registered building, flight, recording, trail and tunnel. Add local files and export a portable review." },
     { slug: "web_signals_studio", title: "Field Signals", pkg: "bm_map_signals", desc: "Follow a river gauge, slice weather radar or inspect timed LiDAR and device recordings." },
     { slug: "web_umbra_studio", title: "Umbra Studio", pkg: "bm_light_controls", desc: "Scrub the Cassini recording, inspect frequency peaks, open local audio or play the light field." },
     { slug: "web_schematic_studio", title: "Schematic Studio", pkg: "bm_schematic", desc: "Measure moving parts, cut a local OBJ or STL, print an assembly drawing and follow Cassini’s final orbits." },

@@ -1,0 +1,156 @@
+namespace bm_workspace
+
+/// A project, its explicit file links and one decoded source. Selective
+/// export choices are local to a session. Opening a file never enables them.
+pub struct ProjectBook {
+    pub project:bm_project.Project
+    pub source:ActiveSource
+    priv files:bm_project.Attachments
+    priv include:Vec<bm_project.Key>
+    priv index:u64
+}
+
+pub fn ProjectBook.index(b:ProjectBook) -> u64 {b.index}
+
+pub fn ProjectBook.current(b:ProjectBook) -> view bm_project.Dataset from {b} {
+    b.project.datasets[b.index]
+}
+
+pub fn ProjectBook.retained(b:ProjectBook) -> u64 {b.files.retained()}
+pub fn ProjectBook.distinct(b:ProjectBook) -> u64 {b.files.distinct()}
+
+pub fn ProjectBook.original(b:ProjectBook,key:bm_project.Key) -> [u8] from {b} {
+    b.files.bytes(b.project,key)
+}
+
+fn ProjectBook.load(b:ProjectBook,a:ProjectAssets,index:u64) -> ActiveSource fails {bm_project.Issue} {
+    if index>=b.project.datasets.len() {fail bm_project.Issue.Focus}
+    let d=b.project.datasets[index]
+    if d.r#ref.builtin is .Some(k) {
+        return ActiveSource.restore(d,a.sample(k,false),a.sample(k,true))?
+    }
+    ActiveSource.restore(d,b.original(bm_project.Key {id:d.id}),b.original(bm_project.Key {id:d.id,terrain:true}))?
+}
+
+/// Validate the new view before discarding the previous geometry. Missing
+/// local files leave a readable manifest with an empty source and can be
+/// relinked later. Corrupt sources leave the old selection intact.
+pub fn ProjectBook.select(mut b:ProjectBook,a:ProjectAssets,index:u64) fails {bm_project.Issue} {
+    if index==b.index && b.source.ready() {return}
+    let s=b.load(a,index)?
+    b.source=move s
+    b.index=index
+    b.project.focus=b.project.datasets[index].id
+}
+
+fn ProjectBook.unpack(bytes:[u8]) -> ProjectBook fails {bm_project.Issue} {
+    let (p,files)=bm_project.Attachments.open(bytes)?
+    let .Some(index)=p.active() else {fail bm_project.Issue.Focus}
+    ProjectBook {project:move p,source:ActiveSource.empty(),files:move files,include:[],index}
+}
+
+pub fn ProjectBook.open(a:ProjectAssets,bytes:[u8]) -> ProjectBook fails {bm_project.Issue} {
+    let b=ProjectBook.unpack(bytes)?
+    b.select(a,b.index)?
+    move b
+}
+
+/// One document across five coordinate and time domains. The diagram and
+/// logger are examples. Both surveys and the measured trail use field data.
+pub fn ProjectBook.example(a:ProjectAssets) -> ProjectBook fails {bm_project.Issue} {
+    let .Ok(scene)=try bm_blueprint.load(a.drawing) else {fail bm_project.Issue.Dataset}
+    let site=site_example(1,scene)?
+    let p=bm_project.Project.new("Field review",[move site,flight_example(2)?,log_example(3)?,trail_example(4)?,cloud_example(5)?])?
+    let s=ActiveSource.empty()
+    s.drawings.push(move scene)
+    ProjectBook {project:move p,source:move s,files:bm_project.Attachments.new(),include:[],index:0}
+}
+
+pub fn ProjectBook.included(b:ProjectBook,key:bm_project.Key) -> bool {
+    for k in b.include {if k==key {return true}}
+    false
+}
+
+pub fn ProjectBook.selected_bytes(b:ProjectBook) -> u64 {
+    let total=0u64
+    for k in b.include {total+=b.original(k).len()}
+    total
+}
+
+pub fn ProjectBook.exclude_all(mut b:ProjectBook) {b.include.clear()}
+
+pub fn ProjectBook.include(mut b:ProjectBook,key:bm_project.Key,value:bool) fails {bm_project.Issue} {
+    for i in 0u64..b.include.len() {
+        if b.include[i]==key {
+            if !value {let _=try b.include.remove(i)}
+            return
+        }
+    }
+    if !value {return}
+    let size=b.original(key).len()
+    if size==0 {fail bm_project.Issue.Missing}
+    if size>bm_project.EMBED_LIMIT || size+b.selected_bytes()>bm_project.RETAIN_LIMIT {fail bm_project.Issue.Size}
+    b.include.push(key)
+}
+
+pub fn ProjectBook.review(b:ProjectBook) -> bm_project.Review fails {bm_project.Issue} {
+    b.files.review(b.project,b.include)?
+}
+
+pub fn ProjectBook.portable(b:ProjectBook) -> Vec<u8> fails {bm_project.Issue} {
+    let zip=b.review()?
+    bm_project.Review.finish(move zip)?
+}
+
+fn ProjectBook.prune(mut b:ProjectBook) {
+    b.files.prune(b.project)
+    let i=b.include.len()
+    while i>0 {
+        i-=1
+        if b.original(b.include[i]).is_empty() {let _=try b.include.remove(i)}
+    }
+}
+
+/// Remove an entire dataset. Never retain an export choice for a later
+/// dataset that happens to reuse its numeric ID.
+pub fn ProjectBook.remove(mut b:ProjectBook,a:ProjectAssets) fails {bm_project.Issue} {
+    if b.project.datasets.len()<2 {fail bm_project.Issue.Limit}
+    let next=if b.index==0 {1u64} else {0u64}
+    let s=b.load(a,next)?
+    let .Ok(_)=try b.project.datasets.remove(b.index) else {fail bm_project.Issue.Focus}
+    b.source=move s
+    b.index=0
+    b.project.focus=b.project.datasets[0].id
+    b.prune()
+}
+
+fn ProjectBook.append(mut b:ProjectBook,move d:bm_project.Dataset) fails {bm_project.Issue} {
+    b.project.datasets.push(move d)
+    if (try b.project.serialize()) is .Err(e) {
+        let _=try b.project.datasets.pop()
+        fail e
+    }
+}
+
+fn ProjectBook.activate(mut b:ProjectBook,move s:ActiveSource) {
+    b.index=b.project.datasets.len()-1
+    b.project.focus=b.project.datasets[b.index].id
+    b.source=move s
+}
+
+pub fn ProjectBook.add_example(mut b:ProjectBook,a:ProjectAssets,k:bm_project.Kind) fails {bm_project.Issue} {
+    let id=b.project.next_dataset()?
+    let d=a.example(k,id)?
+    let .Some(name)=d.r#ref.builtin else {fail bm_project.Issue.Reference}
+    let s=ActiveSource.restore(d,a.sample(name,false),a.sample(name,true))?
+    if !s.ready() {fail bm_project.Issue.Missing}
+    b.append(move d)?
+    b.activate(move s)
+}
+fn ProjectBook.sample(a:ProjectAssets,k:bm_project.Kind) -> ProjectBook fails {bm_project.Issue} {
+    let d=a.example(k,1)?
+    let p=bm_project.Project.new("Field project",[move d])?
+    let b=ProjectBook {project:move p,source:ActiveSource.empty(),files:bm_project.Attachments.new(),include:[],index:0}
+    b.select(a,0)?
+    move b
+}

@@ -4,15 +4,36 @@ namespace bm_cli_scaffold
 // bloodmagic --print-loader > docs/shared/blood_surface.js
 priv fn browser_loader() -> str {
     r##"// Generic Blood surface ABI. The module owns its state, input mapping and RGBA pixels.
-const canvas = document.querySelector("canvas[data-blood]");
-const status = document.querySelector("[role=status]");
+const canvas = globalThis.document?.querySelector("canvas[data-blood]");
+const status = globalThis.document?.querySelector("[role=status]");
 const encoder = new TextEncoder();
-const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
 async function read(url) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url} (${response.status})`);
   return new Uint8Array(await response.arrayBuffer());
+}
+
+// A module may send a file over a one-shot, same-origin MessagePort.
+// File contents and the associated view never enter navigation history.
+export function handoff(spec, file, fail) {
+  const url = new URL(spec.url, location.href);
+  if (url.origin !== location.origin) return fail();
+  const child = window.open(url.href, "_blank");
+  if (!child) return fail();
+  const cancel = () => { clearTimeout(timer); removeEventListener("message", deliver); removeEventListener("pagehide", cancel); };
+  function deliver(e) {
+    if (e.source !== child || e.origin !== url.origin || e.data !== spec.protocol || e.ports.length !== 1) return;
+    try {
+      if (child.location.pathname !== url.pathname) return fail();
+      e.ports[0].postMessage({ ...spec.body, file });
+    } catch { fail(); }
+    finally { e.ports[0].close(); cancel(); }
+  }
+  const timer = setTimeout(() => { cancel(); fail(); }, 60000);
+  addEventListener("message", deliver);
+  addEventListener("pagehide", cancel);
 }
 
 async function run() {
@@ -75,27 +96,6 @@ async function run() {
     api.start(files, canvas.width, canvas.height, density, p, n));
   if (!id) throw new Error("Invalid application data");
 
-  // A module may send a file over a one-shot, same-origin MessagePort.
-  // File contents and the associated view never enter navigation history.
-  function handoff(spec, file) {
-    const url = new URL(spec.url, location.href);
-    const fail = () => report(0, {});
-    if (url.origin !== location.origin) return fail();
-    const child = window.open(url.href, "_blank");
-    if (!child) return fail();
-    const cancel = () => { clearTimeout(timer); removeEventListener("message", deliver); removeEventListener("pagehide", cancel); };
-    function deliver(e) {
-      if (e.source !== child || e.origin !== url.origin || e.data !== spec.protocol || e.ports.length !== 1) return;
-      try {
-        if (child.location.pathname !== url.pathname) return fail();
-        e.ports[0].postMessage({ ...spec.body, file });
-      } catch { fail(); }
-      finally { e.ports[0].close(); cancel(); }
-    }
-    const timer = setTimeout(() => { cancel(); fail(); }, 60000);
-    addEventListener("message", deliver);
-    addEventListener("pagehide", cancel);
-  }
   function download() {
     const n = api.size?.(id);
     if (!n) return;
@@ -107,7 +107,7 @@ async function run() {
       if (!size) throw new Error("File transfer failed");
       const link = document.createElement("a");
       link.download = new TextDecoder().decode(bytes(p, size));
-      if (spec) return handoff(spec, new File([bytes(p + 256, n)], link.download, { lastModified: 0 }));
+      if (spec) return handoff(spec, new File([bytes(p + 256, n)], link.download, { lastModified: 0 }), () => report(0, {}));
       link.href = URL.createObjectURL(new Blob([bytes(p + 256, n)]));
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 30000);
@@ -313,8 +313,9 @@ async function run() {
     }
   }
   let ticket = 0, selected;
-  async function upload(file, limit, generation = api.file_id?.(id)) {
-    if (!file || generation !== api.file_id?.(id)) return;
+  const uploadLimit = () => api.upload_limit?.(id) ?? api.file_limit();
+  async function upload(file, limit, generation = api.file_id?.(id), meta) {
+    if (!file || !limit || generation !== api.file_id?.(id)) return;
     const current = ++ticket, name = encoder.encode(file.name);
     let data = new Uint8Array(), error = file.size > limit ? 1 : 0;
     if (!error) {
@@ -322,7 +323,9 @@ async function run() {
       catch { error = 2; }
     }
     if (ticket !== current || generation !== api.file_id?.(id)) return;
-    const accepted = send(name, (p, n) => send(data, (q, m) => api.upload(id, p, n, q, m, error)));
+    const accepted = send(name, (p, n) => send(data, (q, m) => meta
+      ? send(meta, (r, k) => api.deliver(id, p, n, q, m, r, k, error))
+      : api.upload(id, p, n, q, m, error)));
     syncRequest();
     const rate = !accepted && !error && data.length && api.decode_rate?.(id);
     if (rate) {
@@ -348,9 +351,13 @@ async function run() {
     upload(picker.files[0], limit, generation);
     picker.value = "";
   });
+  picker?.addEventListener("cancel", () => {
+    if (selected === api.file_id?.(id)) api.cancel_file?.(id);
+    selected = undefined;
+  });
   if (picker && api.file_limit) {
     addEventListener("dragover", e => e.preventDefault());
-    addEventListener("drop", e => { e.preventDefault(); upload(e.dataTransfer.files[0], api.file_limit()); });
+    addEventListener("drop", e => { e.preventDefault(); upload(e.dataTransfer.files[0], uploadLimit()); });
   }
   const input = document.querySelector("[data-blood-input]");
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
@@ -361,6 +368,35 @@ async function run() {
   }
   route();
   addEventListener("hashchange", route);
+
+  // Match a module-requested, one-use reply port to this window's opener.
+  const count = api.inbox?.(id, buffer, 256);
+  if (count) {
+    const protocol = new TextDecoder().decode(bytes(buffer, count));
+    const generation = api.file_id(id), sender = window.opener;
+    const { port1, port2 } = new MessageChannel();
+    const cancel = () => { clearTimeout(timer); port1.close(); removeEventListener("pagehide", cancel); };
+    const fail = () => {
+      cancel();
+      if (generation === api.file_id(id)) api.deliver(id, 0, 0, 0, 0, 0, 0, 2);
+    };
+    const timer = setTimeout(fail, 60000);
+    addEventListener("pagehide", cancel);
+    port1.onmessageerror = fail;
+    port1.onmessage = ({ data }) => {
+      cancel();
+      if (!(data?.file instanceof File)) return fail();
+      const { file, ...rest } = data;
+      let meta;
+      try { meta = encoder.encode(JSON.stringify(rest)); } catch { return fail(); }
+      if (meta.length > 16384 || encoder.encode(file.name).length > 4096) return fail();
+      upload(file, uploadLimit(), generation, meta);
+    };
+    history.replaceState(null, "", location.pathname);
+    window.opener = null;
+    try { sender.postMessage(protocol, location.origin, [port2]); }
+    catch { port2.close(); fail(); }
+  }
   new ResizeObserver(resize).observe(canvas);
   ["pointermove", "pointerdown", "pointerup", "pointercancel", "pointerleave"].forEach((event, phase) => {
     canvas.addEventListener(event, e => {
@@ -408,6 +444,90 @@ async function run() {
   }
   const links = document.querySelectorAll("[data-mode]");
   let active;
+  // Optional browser I/O. Each request is one atomic transaction over a
+  // JSON index and a text record with binary blocks. The module owns the
+  // schema, checks every row and supplies each block only when requested.
+  function storage() {
+    if (!api.store_pending?.(id)) return;
+    let db, tx, ended = false, failure = 1;
+    const finish = code => {
+      if (ended) return;
+      ended = true;
+      removeEventListener("pagehide", cancel);
+      db?.close();
+      api.store_done(id, code);
+    };
+    function cancel() { try { tx?.abort(); } finally { finish(1); } }
+    function row(kind, key, offset, body) {
+      if (ended || body.length > 8388608 || !send(encoder.encode(key), (p, n) =>
+          send(body, (q, m) => api.store_record(id, kind, p, n, offset, q, m)))) throw Error();
+    }
+    function read(req, fn) {
+      req.onsuccess = () => {
+        if (ended) return;
+        try { fn(req.result); } catch { failure = 3; tx.abort(); }
+      };
+    }
+    try {
+      const p = alloc(32768);
+      let spec;
+      try {
+        const n = send(encoder.encode(crypto.randomUUID()), (q, m) => api.store_request(id, q, m, Date.now(), p, 32768));
+        spec = JSON.parse(new TextDecoder().decode(bytes(p, n)));
+      } finally { api.blood_free(p, 32768); }
+      const { key, tables, action } = spec;
+      const req = indexedDB.open(spec.db, 1);
+      addEventListener("pagehide", cancel);
+      req.onupgradeneeded = () => { for (const name of tables) req.result.createObjectStore(name); };
+      req.onerror = req.onblocked = () => finish(1);
+      req.onsuccess = () => {
+        db = req.result;
+        if (ended) return db.close();
+        try {
+          const write = action === "put" || action === "delete";
+          tx = db.transaction(tables, write ? "readwrite" : "readonly");
+          tx.onabort = () => finish(tx.error?.name === "QuotaExceededError" ? 2 : failure);
+          tx.oncomplete = () => finish(0);
+          const index = tx.objectStore(tables[0]), data = tx.objectStore(tables[1]);
+          const header = (k, v) => row(0, k, 0, encoder.encode(JSON.stringify(v ?? null)));
+          if (action === "list") return read(index.openCursor(), c => {
+            if (c) { header(c.key, c.value); c.continue(); }
+          });
+          const range = IDBKeyRange.bound([key], [key, []]);
+          read(index.get(key), prev => {
+            header(key, prev);
+            if (!write) return read(data.get(key), value => {
+              if (typeof value !== "string") throw Error();
+              row(1, key, 0, encoder.encode(value));
+              read(data.openCursor(range), c => {
+                if (!c) return;
+                const [, label, offset] = c.key;
+                if (c.key.length !== 3 || offset !== (offset >>> 0) || !(c.value instanceof ArrayBuffer)) throw Error();
+                row(2, JSON.stringify(label), offset, new Uint8Array(c.value));
+                c.continue();
+              });
+            });
+            data.delete(range);
+            if (action === "delete") { index.delete(key); data.delete(key); return; }
+            index.put(spec.row, key);
+            function writePart(i) {
+              if (i === spec.parts.length) return;
+              const [suffix, len] = spec.parts[i], ptr = alloc(len);
+              try {
+                if (!api.store_part(id, i, ptr, len)) throw Error();
+                const part = bytes(ptr, len);
+                const put = suffix.length
+                  ? data.put(part.slice().buffer, [key, ...suffix])
+                  : data.put(new TextDecoder().decode(part), key);
+                read(put, () => writePart(i + 1));
+              } finally { api.blood_free(ptr, len); }
+            }
+            writePart(0);
+          });
+        } catch { cancel(); }
+      };
+    } catch { finish(1); }
+  }
   function paint(time) {
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
     if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
@@ -422,6 +542,7 @@ async function run() {
         document.body.dataset.ready = "";
       }
       download();
+      storage();
       if (live && api.announce) {
         const n = api.announce(id, buffer, Math.min(length, 1024));
         if (n) {
@@ -456,6 +577,6 @@ async function run() {
   });
 }
 
-run().catch(error => { status.textContent = `Unable to open Blood surface. ${error.message}`; });
+if (canvas) run().catch(error => { status.textContent = `Unable to open Blood surface. ${error.message}`; });
 "##
 }

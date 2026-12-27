@@ -1,0 +1,184 @@
+namespace bm_project
+
+// A retained payload is immutable. Each attachment key still has an
+// independent lifetime and export choice, even for identical source bytes.
+struct Payload {
+    file:FileRef
+    bytes:Vec<u8>
+    keys:Vec<Key>
+}
+
+/// Verified original files for an open project. Keep this outside History.
+/// A lookup rechecks the current manifest, so an ID reused by a new dataset
+/// cannot serve bytes belonging to its predecessor.
+pub struct Attachments {
+    priv bodies:Vec<Payload>
+    priv used:u64
+}
+
+pub fn Attachments.new() -> Attachments {Attachments {bodies:[],used:0}}
+
+pub fn Attachments.retained(a:Attachments) -> u64 {a.used}
+pub fn Attachments.distinct(a:Attachments) -> u64 {a.bodies.len()}
+
+fn FileRef.identical(f:FileRef,size:u64,parts:[str]) -> bool {
+    if f.bytes!=size || f.sha256.len()!=parts.len() {return false}
+    for i in 0u64..parts.len() {if f.sha256[i]!=parts[i] {return false}}
+    true
+}
+
+fn FileRef.describes(f:FileRef,p:Project,key:Key) -> bool {
+    for d in p.datasets {
+        if d.id!=key.id {continue}
+        let r=d.r#ref
+        if r.builtin is .Some(_) {return false}
+        if key.terrain {
+            let .Some(t)=r.surface else {return false}
+            return f.identical(t.bytes,t.sha256)
+        }
+        let .Some(n)=r.bytes else {return false}
+        let .Some(parts)=r.sha256 else {return false}
+        return f.identical(n,parts)
+    }
+    false
+}
+
+fn Attachments.slot(a:Attachments,key:Key) -> Option<u64> {
+    for i in 0u64..a.bodies.len() {
+        for k in a.bodies[i].keys {if k==key {return .Some(i)}}
+    }
+    .None
+}
+
+/// Borrow the requested original until the next mutation. Return an empty
+/// slice for built-ins, missing sources or a changed identity.
+pub fn Attachments.bytes(a:Attachments,p:Project,key:Key) -> [u8] from {a} {
+    if a.slot(key) is .Some(i) && a.bodies[i].file.describes(p,key) {
+        return a.bodies[i].bytes[0u64..a.bodies[i].bytes.len()]
+    }
+    []
+}
+
+/// Release just this link. Drop the payload when its last user detaches.
+pub fn Attachments.detach(mut a:Attachments,key:Key) -> bool {
+    let .Some(i)=a.slot(key) else {return false}
+    a.unlink(i,key)
+}
+
+fn Attachments.unlink(mut a:Attachments,i:u64,key:Key) -> bool {
+    for j in 0u64..a.bodies[i].keys.len() {
+        if a.bodies[i].keys[j]!=key {continue}
+        let _=try a.bodies[i].keys.remove(j)
+        if a.bodies[i].keys.is_empty() {
+            a.used-=a.bodies[i].bytes.len()
+            let _=try a.bodies.remove(i)
+        }
+        return true
+    }
+    false
+}
+
+/// Discard orphaned payloads after committing a source change or removal.
+pub fn Attachments.prune(mut a:Attachments,p:Project) {
+    let stale:Vec<Key> = []
+    for row in a.bodies {
+        for key in row.keys {if !row.file.describes(p,key) {stale.push(key)}}
+    }
+    for key in stale {let _=a.detach(key)}
+}
+
+fn Attachments.find(a:Attachments,file:FileRef) -> Option<u64> {
+    for i in 0u64..a.bodies.len() {
+        if a.bodies[i].file.identical(file.bytes,file.sha256) {return .Some(i)}
+    }
+    .None
+}
+
+// Insert before removing the old link. Dropping a payload can shift i.
+fn Attachments.connect(mut a:Attachments,i:u64,key:Key) {
+    let old=a.slot(key)
+    if old==.Some(i) {return}
+    a.bodies[i].keys.push(key)
+    if old is .Some(j) {let _=a.unlink(j,key)}
+}
+
+// Install only after validating the full source and budgeting a replacement.
+fn Attachments.keep(mut a:Attachments,key:Key,move file:FileRef,src:[u8]) fails {Issue} {
+    if a.find(file) is .Some(i) {
+        a.connect(i,key)
+        return
+    }
+    let old=a.slot(key)
+    let reclaim=0u64
+    if old is .Some(i) && a.bodies[i].keys.len()==1 {reclaim=a.bodies[i].bytes.len()}
+    if src.len()>RETAIN_LIMIT-(a.used-reclaim) {fail Issue.Size}
+    let _=a.detach(key)
+    a.bodies.push(Payload {file:move file,bytes:src.to_vec(),keys:[key]})
+    a.used+=src.len()
+}
+
+/// Validate a local selection. A mismatch leaves all prior links intact.
+pub fn Attachments.link(mut a:Attachments,p:Project,key:Key,src:[u8]) fails {Issue} {
+    let .Some(file)=p.source(key) else {fail Issue.Reference}
+    if file.bytes>RETAIN_LIMIT {fail Issue.Size}
+    if a.find(file) is .Some(i) {
+        if !std.bytes.eq(a.bodies[i].bytes,src) {fail Issue.Identity}
+    } else if !file.matches(src) {fail Issue.Identity}
+    a.keep(key,move file,src)?
+}
+
+/// Return a live attachment that could be shared without reading a file.
+/// This does not make any bytes available through the requested key.
+pub fn Attachments.candidate(a:Attachments,p:Project,key:Key) -> Option<Key> {
+    for row in a.bodies {
+        if !row.file.describes(p,key) {continue}
+        for other in row.keys {
+            if key!=other && row.file.describes(p,other) {return .Some(other)}
+        }
+    }
+    .None
+}
+
+/// Explicitly link an already verified file to another matching reference.
+/// Equal fingerprints alone do not implicitly attach a source to a project.
+pub fn Attachments.share(mut a:Attachments,p:Project,from:Key,to:Key) fails {Issue} {
+    let .Some(i)=a.slot(from) else {fail Issue.Missing}
+    if !a.bodies[i].file.describes(p,from) {fail Issue.Missing}
+    if !a.bodies[i].file.describes(p,to) {
+        if p.source(to) is .None {fail Issue.Reference}
+        fail Issue.Identity
+    }
+    a.connect(i,to)
+}
+
+/// Read a manifest or a stored ZIP. Retain one copy of each original in
+/// the archive. Thumbnails, review images and the raw ZIP may be released.
+pub fn Attachments.open(src:[u8]) -> (Project,Attachments) fails {Issue} {
+    let data=open(src)?
+    let a=Attachments.new()
+    for link in data.originals {
+        let .Some(file)=data.project.source(link.key) else {fail Issue.Reference}
+        a.keep(link.key,move file,src[link.start..link.end])?
+    }
+    (move data.project,move a)
+}
+
+/// Only the supplied keys are included. Omitted sources stay external,
+/// including other views which use the same original.
+pub fn Attachments.review(a:Attachments,p:Project,include:[Key]) -> Review fails {Issue} {
+    if include.len()>DATASETS*2 {fail Issue.Size}
+    let total=0u64
+    for i in 0u64..include.len() {
+        for j in 0u64..i {if include[i]==include[j] {fail Issue.Path}}
+        let size=a.bytes(p,include[i]).len()
+        if size==0 {fail Issue.Missing}
+        total+=size
+        if size>EMBED_LIMIT || total>RETAIN_LIMIT {fail Issue.Size}
+    }
+    let r=Review.prepare(p,std.bytes.Bytes.new(),total)?
+    for k in include {
+        let .Some(i)=a.slot(k) else {fail Issue.Missing}
+        r.verified(k,a.bodies[i])?
+    }
+    move r
+}

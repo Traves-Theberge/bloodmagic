@@ -1,0 +1,147 @@
+namespace bm_workspace
+
+pub fn Workspace.can_open(mut a:Workspace,value:bool) {a.allow_open=value}
+pub fn Workspace.take_request(mut a:Workspace) -> u32 {std.mem.replace(mut a.request,0u32)}
+pub fn Workspace.file_id(a:Workspace) -> u32 {a.generation}
+pub fn Workspace.take_download(mut a:Workspace) -> Option<Download> {std.mem.replace(mut a.download,.None)}
+
+pub fn Workspace.text_input(a:Workspace) -> bool {
+    a.menu==.View || a.menu==.Pin || a.menu==.Rename || a.menu==.Project || a.menu==.Credit
+}
+
+fn Workspace.dismiss(mut a:Workspace) {
+    a.pending.clear()
+    a.menu=.None
+    a.focus=.None
+    a.editing=0
+    a.second=false
+    a.note=.None
+    a.draft=""
+    a.detail=""
+    a.error=false
+    a.status=""
+    a.dirty=true
+}
+
+fn Workspace.ask(mut a:Workspace,op:Operation) {
+    a.dismiss()
+    if !a.allow_open {a.say("Use --project or --add with a file path.",true);return}
+    a.generation=a.generation.wrapping_add(1)
+    a.operation=op
+    a.request=if op==.NewSurface {GRID_BYTES.to_u32()} else {WORKSPACE_BYTES.to_u32()}
+}
+
+fn Workspace.install(mut a:Workspace,move incoming:ProjectBook) -> bool {
+    let .Ok(h)=try bm_project.History.new(incoming.project) else {a.say("Could not open project.",true);return false}
+    a.dismiss()
+    let same=incoming.reuses(a.book)
+    let background=same && reuse_background(incoming.current(),a.book.current())
+    if same {incoming.source=std.mem.replace(mut a.book.source,ActiveSource.empty())}
+    a.library=Library.new()
+    a.book=move incoming
+    a.history=move h
+    a.changed=false
+    a.external=true
+    a.images=false
+    a.reveal(background)
+    let n=a.book.project.datasets.len()
+    let count=if n==1 {"1 dataset"} else {"${n} datasets"}
+    a.say("Opened ${a.book.project.title}. ${count}.")
+    true
+}
+
+fn Workspace.file_changed(mut a:Workspace,edited:bool=true) {
+    a.reveal()
+    if edited {a.changed=true}
+    if !a.book.source.ready() {
+        a.tab=.Files
+        a.say("One more original is needed for this dataset.")
+    } else {a.say("${a.book.current().name}. ${a.book.label()}")}
+}
+
+fn Workspace.ingest(mut a:Workspace,op:Operation,name:str,data:[u8]) fails {bm_project.Issue} {
+    let key=key_for(a.book.current(),op==.Surface)
+    if op==.Original || op==.Surface {
+        a.book.relink(a.assets,key,data)?
+        a.file_changed(false)
+        return
+    }
+    let tiff=name.ends_with(".tif") || name.ends_with(".tiff")
+    if op==.NewSurface || (tiff && op==.Open) {
+        if !tiff {fail bm_project.Issue.Reference}
+        let ext=if name.ends_with(".tiff") {"tiff"} else {"tif"}
+        a.book.terrain(ext,data)?
+    } else if op==.Section {
+        let .Some((kind,_))=bm_project.detect(name) else {fail bm_project.Issue.Reference}
+        if kind!=.Survey {fail bm_project.Issue.Reference}
+        a.book.add(name,data,true)?
+    } else {a.book.add(name,data)?}
+    a.file_changed()
+}
+
+fn Workspace.replace_book(mut a:Workspace,move next:ProjectBook,creating:bool) -> bool {
+    if a.changed {
+        a.dismiss()
+        a.pending.push(move next)
+        a.menu=if creating {.ReplaceNew} else {.Replace}
+        a.say("Replace the current project and its unsaved changes?")
+        return true
+    }
+    if !a.install(move next) {return false}
+    a.changed=creating
+    true
+}
+
+/// A file picker or drop arrives as a temporary slice. Nothing in the live
+/// project is replaced until verification and any required confirmation.
+pub fn Workspace.upload(mut a:Workspace,name:str,data:[u8],failure:u32=0) -> bool {
+    if a.menu!=.None || a.drag is .Some(_) {return false}
+    a.pause()
+    a.generation=a.generation.wrapping_add(1)
+    a.request=0
+    let op=std.mem.replace(mut a.operation,.Open)
+    if failure==1 || data.len()>WORKSPACE_BYTES {a.say("Choose a project or dataset up to 160 MiB.",true);return false}
+    if failure!=0 || data.is_empty() {a.say("Cannot read this file.",true);return false}
+    let lower=name.lower()
+    if op==.First || op==.FirstSection {
+        if op==.FirstSection {
+            let .Some((kind,_))=bm_project.detect(lower) else {a.say("Choose a LAS or LAZ file.",true);return false}
+            if kind!=.Survey {a.say("Choose a LAS or LAZ file.",true);return false}
+        }
+        let b=try {ProjectBook.local(lower,data,op==.FirstSection)?} catch {e=>{a.say(e.message(),true);return false}}
+        return a.replace_book(move b,true)
+    }
+    if op==.Open && ((lower.ends_with(".json") && !lower.ends_with(".blueprint.json")) || lower.ends_with(".zip")) {
+        let b=try {ProjectBook.unpack(data)?} catch {e=>{a.say(e.message(),true);return false}}
+        if (try b.prepare(a.assets,a.book)) is .Err(e) {a.say(e.message(),true);return false}
+        return a.replace_book(move b,false)
+    }
+    if (try a.ingest(op,lower,data)) is .Err(e) {a.say(e.message(),true);return false}
+    true
+}
+
+fn Workspace.toggle_key(mut a:Workspace,k:bm_project.Key) {
+    let selected= !a.book.included(k)
+    if (try a.book.include(k,selected)) is .Err(e) {a.say(e.message(),true);return}
+    if a.book.selected_bytes()>=WORKSPACE_BYTES {
+        let _=try a.book.include(k,false)
+        a.say("Selected originals must fit in a 160 MiB project.",true)
+        return
+    }
+    let size=bytes_text(a.book.selected_bytes())
+    a.say("Included originals    /    ${size}")
+}
+
+fn Workspace.link(mut a:Workspace,id:u32,index:u64) {
+    if id==PICK_FILE {a.ask(.Open);return}
+    if id==OPEN_TIF {a.ask(.NewSurface);return}
+    if id==LINK_FILE {a.ask(if index==1 {.Surface} else {.Original});return}
+    let key=key_for(a.book.current(),index==1)
+    if id==SHARE {
+        if (try a.book.share(a.assets,key)) is .Err(e) {a.say(e.message(),true);return}
+        a.file_changed(false)
+    } else if id==ALTERNATE {
+        if (try a.book.alternate()) is .Err(e) {a.say(e.message(),true);return}
+        a.file_changed()
+    } else if id==ZIP_KEY {a.toggle_key(key)}
+}

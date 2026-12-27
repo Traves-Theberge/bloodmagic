@@ -1,0 +1,131 @@
+namespace bm_site_survey
+
+/// South-to-north rows at the original vertical scale in metres.
+/// Only the cropped nodes and returns survive source registration.
+pub struct Ground {
+    pub extent:Extent
+    pub control:Control
+    pub horizontal:u32
+    pub vertical:u32
+    pub heights:Vec<f32>
+    pub valid:u64
+    pub low:f64,pub high:f64
+    pub photo:Vec<u32>
+    pub returns:Vec<Return>
+}
+
+fn missing() -> f32 {std.f32.from_bits(0x7fc00000u32)}
+
+/// Coordinates are measured from the first sample centre. Never transfer
+/// the weight of a no-data cell to its neighbours.
+fn interpolate(data:[f32],w:u64,h:u64,x:f64,y:f64) -> Option<f64> {
+    if w==0 || h==0 || data.len()!=w*h || !(x>= -0.5 && y>= -0.5 &&
+            x<w.to_f64()-0.5 && y<h.to_f64()-0.5) {return .None}
+    let a=std.f64.max(x,0.0)
+    let b=std.f64.max(y,0.0)
+    let col=a.to_u64()
+    let row=b.to_u64()
+    let u=a-col.to_f64()
+    let v=b-row.to_f64()
+    let result=0.0
+    for dy in 0u64..2 {
+        for dx in 0u64..2 {
+            let weight=(if dx==0 {1.0-u} else {u})*(if dy==0 {1.0-v} else {v})
+            if weight==0.0 {continue}
+            let i=if col+dx>=w {col} else {col+dx}
+            let j=if row+dy>=h {row} else {row+dy}
+            let z=data[j*w+i].to_f64()
+            if !std.f64.is_finite(z) {return .None}
+            result+=z*weight
+        }
+    }
+    .Some(result)
+}
+
+pub fn Ground.height(g:Ground,x:f64,y:f64) -> Option<f64> {
+    let e=g.extent
+    if !e.contains(x,y) {return .None}
+    interpolate(g.heights,e.w,e.h,(x-e.x)/e.cell,(y-e.y)/e.cell)
+}
+
+fn pixel(c:Control,e:Extent,i:u64,p:Projection,t:bm_geo.GeoTransform) -> Option<bm_geo.XY> {
+    let .Some(q)=c.grid.position(e.at(i)) else {return .None}
+    let .Some(xy)=p.project(q.point) else {return .None}
+    t.pixel(xy)
+}
+
+/// Read a bounded elevation tile. Provide unit only if the file does not
+/// declare a vertical unit and it is known from the survey documentation.
+pub fn Ground.elevation(c:Control,e:Extent,bytes:[u8],unit:u32=0) -> Ground fails {Issue} {
+    if !e.valid() || bytes.len()>100663296 {fail Issue.Limit}
+    let .Ok(t)=try bm_geotiff.elevation(bytes) else {fail Issue.Raster}
+    let w=t.width()
+    let h=t.height()
+    if w>4194304 || h>4194304 || w*h>4194304 {fail Issue.Limit}
+    let meta=t.reference
+    if meta.unit==0 {meta.unit=unit}
+    let .Some(scale)=meta.metres() else {fail Issue.Elevation}
+    let projection=c.projection(meta.epsg)?
+    let .Ok(data)=try t.read_f32(bytes,bm_geotiff.Window {x:0,y:0,width:w,height:h}) else {fail Issue.Raster}
+    let nodes=Vec.filled(e.w*e.h,missing())
+    let valid=0u64
+    let low=20001.0
+    let high= -20001.0
+    for i in 0u64..nodes.len() {
+        let .Some(q)=pixel(c,e,i,projection,meta.transform) else {continue}
+        let .Some(z)=interpolate(data,w,h,q.x-0.5,q.y-0.5) else {continue}
+        let dz=z*scale-c.zero
+        if std.f64.abs(dz)>20000.0 {continue}
+        nodes[i]=dz.to_f32()
+        low=std.f64.min(low,dz)
+        high=std.f64.max(high,dz)
+        valid+=1
+    }
+    if valid==0 {fail Issue.Outside}
+    Ground {extent:e,control:c,horizontal:meta.epsg,vertical:meta.vertical,heights:move nodes,
+        valid,low,high,photo:[],returns:[]}
+}
+
+pub fn world_file(bytes:[u8]) -> bm_geo.GeoTransform fails {Issue} {
+    if bytes.len()>4096 {fail Issue.Registration}
+    let text=std.text.from_utf8_lossy(bytes)
+    let numbers=[0.0f64;6]
+    let n=0u64
+    for line in text.split("\n") {
+        let v=line.trim()
+        if v=="" {continue}
+        if n>=6 {fail Issue.Registration}
+        let .Ok(x)=try std.num.parse_f64(v) else {fail Issue.Registration}
+        if !std.f64.is_finite(x) {fail Issue.Registration}
+        numbers[n]=x
+        n+=1
+    }
+    if n!=6 {fail Issue.Registration}
+    let .Some(t)=bm_geo.GeoTransform.from_world_file(numbers) else {fail Issue.Registration}
+    t
+}
+
+/// Tie the photo to exactly the same nodes as the terrain. A failed
+/// registration leaves any existing photo intact.
+pub fn Ground.orthophoto(mut g:Ground,jpeg:[u8],jgw:[u8],epsg:u32) -> u64 fails {Issue} {
+    let t=world_file(jgw)?
+    let projection=g.control.projection(epsg)?
+    if jpeg.len()>33554432 {fail Issue.Limit}
+    let .Ok(img)=try image.jpeg_decode(jpeg,image.Caps {max_pixels:8388608},8u32) else {fail Issue.Photo}
+    let w=img.w.to_u64()
+    let h=img.h.to_u64()
+    let colors=Vec.filled(g.heights.len(),0u32)
+    let valid=0u64
+    for i in 0u64..colors.len() {
+        if !std.f64.is_finite(g.heights[i].to_f64()) {continue}
+        let .Some(q)=pixel(g.control,g.extent,i,projection,t) else {continue}
+        if !(q.x>=0.0 && q.y>=0.0 && q.x<w.to_f64() && q.y<h.to_f64()) {continue}
+        let k=(q.y.to_u64()*w+q.x.to_u64())*4
+        colors[i]=0xff000000u32 | (img.pixels[k].to_u32()<<16u32) |
+            (img.pixels[k+1].to_u32()<<8u32) | img.pixels[k+2].to_u32()
+        valid+=1
+    }
+    if valid==0 {fail Issue.Outside}
+    g.photo=move colors
+    valid
+}

@@ -1,0 +1,164 @@
+namespace bm_workspace
+
+// Export with an independent stage so a review never changes the selection,
+// viewport cache or keyboard targets of the live workspace.
+fn plate_view(mut board:bm_surface.Board,p:bm_folio.Panel,d:bm_project.Dataset,src:ActiveSource,ground:[bm_site_survey.Ground]) -> bool {
+    if !src.ready() {
+        board.c.fill(p.bounds(),board.colors.panel)
+        board.text(p,p.w*0.5,p.h*0.5,"SOURCE REQUIRED",14.0,board.colors.dim,.Mono,.Middle,p.w-16.0)
+        return true
+    }
+    let .Some(plan)=bm_project.plan(d.layers) else {return false}
+    let stage=ProjectStage.new()
+    stage.single=true
+    stage.paint(mut board,p,d,src,plan,ground)
+    true
+}
+
+fn attribution(d:bm_project.Dataset) -> str {
+    if d.r#ref.builtin==.Some("trails") {return "USDA FOREST SERVICE    /    USGS 3DEP    /    NAVD88    /    ESTIMATED"}
+    if d.r#ref.builtin==.Some("bedretto") {return "POOYA HAMDI  +  ETH    /    2026    /    CC BY 4.0    /    10 cm E57 TO LAZ    /    DOI 10.3929/ethz-c-000801363"}
+    if d.r#ref.builtin==.Some("rim") {return "USGS 3DEP    /    MOUNT ST. HELENS"}
+    if d.r#ref.builtin==.Some("campus") {return "CASCADE 17    /    SAMPLE BUILDING    /    USGS 3DEP    +    USDA NAIP    /    NAVD88"}
+    if d.r#ref.builtin==.Some("bench") {return "LOOPBACK    /    SAMPLE RECORDING"}
+    if d.credit is .Some(credit) {return credit.clone()}
+    "LOCAL DATASET"
+}
+
+fn review_page(mut board:bm_surface.Board,d:bm_project.Dataset,src:ActiveSource,
+        out:bm_project.Output,title:str,ground:[bm_site_survey.Ground]) -> Vec<u8> fails {bm_project.Issue} {
+    if !src.ready() {fail bm_project.Issue.Missing}
+    let w=out.width.to_u64()
+    let .Some(c)=bm_folio.Canvas.new(w,w*9/16) else {fail bm_project.Issue.Output}
+    let saved=board.begin_sheet(move c)
+    let p=bm_folio.Panel.in_rect(board.bounds(),w.to_f64()/1600.0)
+    let foot=out.labels || d.credit is .Some(_)
+    let y=if out.labels {72.0} else {0.0}
+    let k=board.colors
+    let good=plate_view(mut board,p.inset(0.0,y,p.w,p.h-y-(if foot {49.0} else {0.0})),d,src,ground)
+    if out.labels {
+        board.c.fill(p.box(24.0,20.0,5.0,31.0),k.hot)
+        board.text(p,45.0,35.0,d.name.upper(),30.0,k.bright,.Display,.Start,744.0)
+        board.text(p,p.w-26.0,35.0,title.upper(),18.0,k.text,.Mono,.End,755.0)
+        board.text(p,p.w-26.0,p.h-25.0,view_hint(d.pose,d.kind),15.0,k.cool,.Mono,.End,330.0)
+    }
+    if foot {board.text(p,25.0,p.h-25.0,attribution(d),14.0,k.dim,.Mono,.Start,p.w-390.0)}
+    let page=board.finish_sheet(move saved)
+    if !good {fail bm_project.Issue.Output}
+    bm_folio.Canvas.into_png(move page)
+}
+
+fn Workspace.picture(mut a:Workspace,index:u64) -> Vec<u8> fails {bm_project.Issue} {
+    let d=a.book.current()
+    if index==0 {return review_page(mut a.board,d,a.book.source,a.book.project.output,"Current view",a.ground)?}
+    if index>d.bookmarks.len() {fail bm_project.Issue.Bookmark}
+    let b=d.bookmarks[index-1]
+    let shot=bm_project.Dataset {id:d.id,kind:d.kind.clone(),name:d.name.clone(),r#ref:d.r#ref.clone(),
+        pose:b.pose,layers:b.layers.clone(),notes:d.notes.clone(),bookmarks:[],credit:d.credit.clone(),units:d.units.clone()}
+    let title=b.name.clone()
+    let base=plane(d.pose)
+    if !a.book.source.sections.is_empty() && !a.book.source.sections[0].update(plane(shot.pose)) {fail bm_project.Issue.Pose}
+    let image=try review_page(mut a.board,shot,a.book.source,a.book.project.output,title,a.ground)
+    if !a.book.source.sections.is_empty() {let _=a.book.source.sections[0].update(base)}
+    if image is .Err(e) {fail e}
+    let .Ok(bytes)=image else {fail bm_project.Issue.Output}
+    move bytes
+}
+
+fn Workspace.package_bytes(mut a:Workspace) -> Vec<u8> fails {bm_project.Issue} {
+    let n=a.book.current().bookmarks.len()
+    let total=a.book.selected_bytes()
+    if total>=WORKSPACE_BYTES {fail bm_project.Issue.Size}
+    let zip=a.book.review()?
+    if a.images {
+        for i in 0u64..n+1 {
+            let image=a.picture(i)?
+            total+=image.len()
+            if total>=WORKSPACE_BYTES {fail bm_project.Issue.Size}
+            zip.image(image)?
+        }
+    }
+    let data=bm_project.Review.finish(move zip)?
+    if data.len()>WORKSPACE_BYTES {fail bm_project.Issue.Size}
+    move data
+}
+
+fn Workspace.tile(mut a:Workspace,p:bm_folio.Panel,i:u64) -> bool {
+    let d=a.book.project.datasets[i]
+    let k=a.board.colors
+    a.board.c.fill(p.box(0.0,0.0,p.w,44.0),k.key)
+    a.board.text(p,12.0,22.0,two(i+1),13.0,k.hot)
+    a.board.text(p,46.0,22.0,d.name.upper(),18.0,k.bright,.Display,.Start,p.w-197.0)
+    a.board.text(p,p.w-13.0,22.0,dataset_type(d).upper(),13.0,k.text,.Mono,.End,139.0)
+    let r=p.inset(0.0,44.0,p.w,p.h-44.0)
+    let ok=false
+    if i==a.book.index {ok=plate_view(mut a.board,r,d,a.book.source,a.ground)}
+    else {
+        let .Ok(src)=try a.book.load(a.assets,i) else {return false}
+        ok=plate_view(mut a.board,r,d,src,a.ground)
+    }
+    a.board.c.stroke(p.bounds(),k.edge,p.scale)
+    ok
+}
+
+/// Render an overview in dataset order, decoding one additional source at
+/// a time. The active project and its original file choices stay unchanged.
+pub fn Workspace.overview(mut a:Workspace) -> Vec<u8> fails {bm_project.Issue} {
+    let n=a.book.project.datasets.len()
+    let cols=if n<=2 {n} else if n<=12 {3u64} else {4u64}
+    let rows=if n==5 {2u64} else {(n+cols-1)/cols}
+    let height=if n==5 {1148u64} else if n<=2 {995u64} else {184+rows*(if cols==3 {427u64} else {331u64})}
+    let width=a.book.project.output.width.to_u64()
+    let .Some(c)=bm_folio.Canvas.new(width,width*height/1760) else {fail bm_project.Issue.Output}
+    let saved=a.board.begin_sheet(move c)
+    let p=bm_folio.Panel.in_rect(a.board.bounds(),width.to_f64()/1760.0)
+    let k=a.board.colors
+    a.board.c.fill(p.box(30.0,28.0,5.0,26.0),k.hot)
+    a.board.text(p,50.0,41.0,a.book.project.title.upper(),30.0,k.bright,.Display,.Start,p.w-450.0)
+    a.board.text(p,p.w-30.0,42.0,"PROJECT WORKSPACE     /     ${two(n)} DATASETS",15.0,k.dim,.Mono,.End)
+    let ok=true
+    let bedretto=false
+    let trails=false
+    let rim=false
+    for i in 0u64..n {
+        let d=a.book.project.datasets[i]
+        if d.r#ref.builtin==.Some("bedretto") {bedretto=true}
+        if d.r#ref.builtin==.Some("trails") {trails=true}
+        if d.r#ref.builtin==.Some("rim") {rim=true}
+        let count=if n==5 && i<2 {2u64} else {cols}
+        let x=if n==5 && i>=2 {i-2} else {i%count}
+        let y=if n==5 && i>=2 {1u64} else {i/count}
+        let w=1716.0/count.to_f64()-16.0
+        let step=(p.h-161.0)/rows.to_f64()
+        let top=if n==5 && y>0 {659.0} else {84.0+y.to_f64()*step}
+        let h=if n==5 {if i<2 {551.0} else {398.0}} else {step-16.0}
+        if !a.tile(p.inset(30.0+x.to_f64()*(w+16.0),top,w,h),i) {ok=false;break}
+    }
+    if trails || rim {a.board.text(p,30.0,p.h-42.0,"MOUNT ST. HELENS    /    USGS + USDA FOREST SERVICE",13.5,k.dim)}
+    if bedretto {a.board.text(p,p.w-30.0,p.h-42.0,"BEDRETTO   /   POOYA HAMDI + ETH   /   2026   /   CC BY 4.0   /   10 cm E57 TO LAZ   /   DOI 10.3929/ethz-c-000801363",13.5,k.dim,.Mono,.End)}
+    let page=a.board.finish_sheet(move saved)
+    if !ok {fail bm_project.Issue.Dataset}
+    bm_folio.Canvas.into_png(move page)
+}
+
+pub fn Workspace.export_file(mut a:Workspace,kind:u64) -> Download fails {bm_project.Issue} {
+    a.pause()
+    if !a.sync() {fail bm_project.Issue.Output}
+    if kind==0 {return Download {name:"notes.csv",bytes:a.book.project.annotations()?}}
+    if kind==1 {return Download {name:"review.zip",bytes:a.package_bytes()?}}
+    if kind==2 {return Download {name:"view.png",bytes:a.picture(0)?}}
+    if kind==3 {
+        let text=a.book.project.serialize()?
+        return Download {name:"project.workspace.json",bytes:std.bytes.of_str(text)}
+    }
+    if kind==4 {return Download {name:"overview.png",bytes:a.overview()?}}
+    if kind==5 {
+        if !a.book.source.routes.is_empty() && section_csv(a.book.source.routes[0],a.book.current()) is .Some(bytes) {
+            return Download {name:"trail.csv",bytes:move bytes}
+        }
+        if !a.book.source.sections.is_empty() && cloud_csv(a.book.source.sections[0],a.book.current()) is .Some(bytes) {
+            return Download {name:"section.csv",bytes:move bytes}
+        }
+    }
+    fail bm_project.Issue.Output
+}
