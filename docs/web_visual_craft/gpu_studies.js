@@ -5219,6 +5219,72 @@ export async function loadGpuStudies(stage) {
     return true;
   }
 
+  // Study 58 (id=57): Amber CRT Automaton (B5-E studio env + optical dome + Beer-Lambert, B5-A brushed_gunmetal atlas)
+  try {
+    const code = await fetchWgsl("./study_58_amber_crt_automaton.wgsl");
+    const envRig = stage.createStudioEnvUniforms("amber_crt_lab");
+    envRig.update({ preset: "amber_crt_lab" });
+    const mdAtlas = stage.bakeMicroDetailAtlas({
+      preset: "brushed_gunmetal",
+      size: 1024,
+      seed: 58,
+      scale: 10,
+      octaves: 5,
+      relief: 0.9,
+    });
+    const s58Pipe = stage.createPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      label: "s58-crt-automaton",
+    });
+    let s58Cached = null, s58BG = null;
+    registry.set(57, {
+      gpu: [530, 792],
+      gpuHi: [854, 1280],
+      evalSize: [392, 586],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0035,
+        selectiveBloom: true,
+        bloomThreshold: 0.78,
+        bloomStrength: 0.24,
+        caStrength: 0.0004,
+        exposure: 1.05,
+        agxLook: 1,
+      },
+      studioEnv: envRig,
+      microDetailAtlas: mdAtlas,
+      record(enc, sceneView, uBuf) {
+        if (s58Cached !== uBuf) {
+          s58Cached = uBuf;
+          s58BG = dev.createBindGroup({
+            layout: s58Pipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: { buffer: envRig.gpuBuffer } },
+              { binding: 2, resource: mdAtlas.sampler },
+              { binding: 3, resource: mdAtlas.heightAoCurvRoughView },
+              { binding: 4, resource: mdAtlas.normalAnisoView },
+            ],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: sceneView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0.004, g: 0.003, b: 0.002, a: 0 },
+          }],
+        });
+        p.setPipeline(s58Pipe);
+        p.setBindGroup(0, s58BG);
+        p.draw(3);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 58 GPU load failed:", e); }
+
   const BATCH4_SPECS = [
     [45, "./study_46_arcane_runic_hands.wgsl", "s46-runic-hands", [532, 788], [860, 1280], [394, 582]],
     [46, "./study_47_crimson_ascension_rift.wgsl", "s47-ascension-rift", [530, 792], [854, 1280], [392, 586]],
