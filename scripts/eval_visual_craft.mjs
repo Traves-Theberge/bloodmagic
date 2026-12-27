@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// Canonical fail-closed Visual Craft evaluator: WGSL reserved-word lint, headless WebGPU capture,
-// vc_eval_diff scoring, and mandatory animated H.264 MP4 motion reel encoding (zero npm deps).
+// Canonical fail-closed Visual Craft evaluator: delegates WGSL reserved-word lint and
+// metrics-gate checking to bm_visual_craft_cli, drives headless WebGPU capture, vc_eval_diff
+// scoring, and mandatory animated H.264 MP4 motion reel encoding (zero npm deps).
 
 import fs from "node:fs";
 import http from "node:http";
@@ -16,7 +17,6 @@ const DOCS_ROOT = path.join(REPO_ROOT, "docs");
 const VC_DIR = path.join(DOCS_ROOT, "web_visual_craft");
 const MAX_DIFF_PIXELS = 368640;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
-const MOTION_THRESHOLD = 0.005;
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -33,133 +33,15 @@ const MIME_TYPES = {
   ".webp": "image/webp",
 };
 
-const WGSL_RESERVED_WORDS = new Set([
-  "active", "alignas", "alignof", "as", "asm", "asm_fragment", "async",
-  "attribute", "auto", "await", "become", "binding_array", "cast", "catch",
-  "class", "co_await", "co_return", "co_yield", "coherent", "column_major",
-  "common", "compile", "compile_fragment", "concept", "const_cast", "debugger",
-  "decltype", "delete", "demote", "demote_to_helper", "do", "dynamic_cast",
-  "enum", "explicit", "export", "extends", "extern", "external", "fallthrough",
-  "filter", "final", "finally", "friend", "from", "fxgroup", "get", "goto",
-  "groupshared", "highp", "impl", "implements", "import", "inline", "input",
-  "instanceof", "interface", "layout", "lowp", "macro", "macro_rules", "match",
-  "mediump", "meta", "mod", "module", "move", "mut", "mutable", "namespace",
-  "new", "nil", "noexcept", "noinline", "nointerpolation", "noperspective",
-  "null", "nullptr", "of", "operator", "output", "package", "packoffset",
-  "partition", "patch", "pixelfragment", "precise", "precision", "premerge",
-  "priv", "protected", "pub", "public", "readonly", "ref", "regardless",
-  "register", "reinterpret_cast", "require", "resource", "restrict", "sample",
-  "self", "set", "shared", "sizeof", "smooth", "snorm", "static",
-  "static_assert", "static_cast", "std", "subroutine", "super", "target",
-  "template", "this", "thread_local", "throw", "trait", "try", "type",
-  "typedef", "typeid", "typename", "typeof", "uniform", "union", "unless",
-  "unorm", "unsafe", "unsized", "use", "using", "varying", "virtual",
-  "volatile", "wgsl", "where", "with", "writeonly", "yield",
-]);
-
-function stripWgslCommentsAndStrings(src) {
-  let out = "";
-  let i = 0;
-  let blockDepth = 0;
-  let inString = false;
-  while (i < src.length) {
-    const ch = src[i];
-    const nx = src[i + 1];
-    if (inString) {
-      if (ch === "\\" && i + 1 < src.length) {
-        out += src[i + 1] === "\n" ? " \n" : "  ";
-        i += 2;
-      } else if (ch === "\"") {
-        inString = false;
-        out += " ";
-        i += 1;
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-        i += 1;
-      }
-      continue;
-    }
-    if (blockDepth > 0) {
-      if (ch === "/" && nx === "*") {
-        blockDepth += 1;
-        out += "  ";
-        i += 2;
-      } else if (ch === "*" && nx === "/") {
-        blockDepth -= 1;
-        out += "  ";
-        i += 2;
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && nx === "/") {
-      while (i < src.length && src[i] !== "\n") {
-        out += " ";
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && nx === "*") {
-      blockDepth = 1;
-      out += "  ";
-      i += 2;
-      continue;
-    }
-    if (ch === "\"") {
-      inString = true;
-      out += " ";
-      i += 1;
-      continue;
-    }
-    out += ch;
-    i += 1;
+function runBloodTool(args) {
+  const bloodArgs = ["run", "tools/bm_visual_craft_cli", "--", ...args];
+  let r = spawnSync("blood", bloodArgs, { cwd: REPO_ROOT, encoding: "utf8" });
+  if (r.error && r.error.code === "ENOENT") {
+    const fallback = path.join(os.homedir(), ".blood", "bin", "blood");
+    r = spawnSync(fallback, bloodArgs, { cwd: REPO_ROOT, encoding: "utf8" });
   }
-  return out;
-}
-
-function isInsideAddressSpace(clean, start, end) {
-  const before = clean.slice(Math.max(0, start - 24), start);
-  const after = clean.slice(end, Math.min(clean.length, end + 8));
-  return /(?:^|[^\w])(?:var|ptr)\s*<\s*$/.test(before) && /^\s*[,>]/.test(after);
-}
-
-function isInsideInterpolate(clean, start) {
-  const before = clean.slice(Math.max(0, start - 48), start);
-  return /@interpolate\s*\([^)]*$/.test(before);
-}
-
-export function lintWgslReservedWords(src, label = "<wgsl>") {
-  const clean = stripWgslCommentsAndStrings(src);
-  const hits = [];
-  const lineStarts = [0];
-  for (let i = 0; i < clean.length; i++) {
-    if (clean[i] === "\n") lineStarts.push(i + 1);
-  }
-  const lineOf = (idx) => {
-    let lo = 0, hi = lineStarts.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (lineStarts[mid] <= idx) lo = mid + 1;
-      else hi = mid - 1;
-    }
-    return hi + 1;
-  };
-  const re = /\b[A-Za-z_][A-Za-z0-9_]*\b/g;
-  let m;
-  while ((m = re.exec(clean)) !== null) {
-    const word = m[0];
-    if (!WGSL_RESERVED_WORDS.has(word)) continue;
-    const start = m.index;
-    const end = start + word.length;
-    if (word === "uniform" && isInsideAddressSpace(clean, start, end)) continue;
-    if (word === "sample" && isInsideInterpolate(clean, start)) continue;
-    const prevCh = start > 0 ? clean[start - 1] : "";
-    if (prevCh === "@") continue;
-    hits.push({ file: label, line: lineOf(start), word });
-  }
-  return hits;
+  if (r.error) throw r.error;
+  return r;
 }
 
 function parseBoolArg(val, fallback) {
@@ -375,13 +257,10 @@ async function main() {
   }
   if (opts.lintWgsl) {
     const target = path.resolve(opts.lintWgsl);
-    const hits = lintWgslReservedWords(fs.readFileSync(target, "utf8"), target);
-    if (hits.length) {
-      for (const h of hits) console.error(`WGSL reserved word "${h.word}" at ${h.file}:${h.line}`);
-      process.exitCode = 1;
-      return;
-    }
-    console.log(`WGSL lint passed: ${target}`);
+    const res = runBloodTool(["--lint-wgsl", target]);
+    if (res.stdout) process.stdout.write(res.stdout);
+    if (res.stderr) process.stderr.write(res.stderr);
+    process.exitCode = res.status ?? 1;
     return;
   }
   if (!Number.isInteger(opts.study) || opts.study < 0 || !opts.ref || !opts.out || !opts.iter) {
@@ -404,10 +283,10 @@ async function main() {
 
   const wgslPath = resolveStudyWgsl(opts.study);
   const slug = path.basename(wgslPath, ".wgsl");
-  const wgslHits = lintWgslReservedWords(fs.readFileSync(wgslPath, "utf8"), path.relative(REPO_ROOT, wgslPath));
-  if (wgslHits.length) {
-    for (const h of wgslHits) console.error(`WGSL reserved word "${h.word}" at ${h.file}:${h.line}`);
-    throw new Error(`WGSL reserved-word lint failed with ${wgslHits.length} violation(s)`);
+  const lintRes = runBloodTool(["--lint-wgsl", wgslPath]);
+  if (lintRes.status !== 0) {
+    if (lintRes.stderr) process.stderr.write(lintRes.stderr);
+    throw new Error(`WGSL reserved-word lint failed (exit ${lintRes.status ?? 1})`);
   }
 
   if (!opts.noMp4) ensureFfmpeg();
@@ -701,11 +580,16 @@ async function main() {
     fs.writeFileSync(metricsPath, JSON.stringify(metrics, null, 2) + "\n");
     console.log(JSON.stringify(metrics));
 
-    if (errs.length > 0) {
-      throw new Error(`Console/WebGPU validation errors detected (${errs.length}): ${errs[0]}`);
-    }
-    if (!opts.noMp4 && motionDelta <= MOTION_THRESHOLD) {
-      throw new Error(`Static animation rejected: motionDelta=${motionDelta.toFixed(6)} <= ${MOTION_THRESHOLD}`);
+    if (opts.noMp4) {
+      if (errs.length > 0) {
+        throw new Error(`Console/WebGPU validation errors detected (${errs.length}): ${errs[0]}`);
+      }
+    } else {
+      const gateRes = runBloodTool(["--check-metrics", metricsPath]);
+      if (gateRes.status !== 0) {
+        const msg = (gateRes.stderr || gateRes.stdout || "").trim() || `exit ${gateRes.status ?? 1}`;
+        throw new Error(`Metrics gate failed: ${msg}`);
+      }
     }
   } finally {
     if (ffProc && ffProc.exitCode === null) {
