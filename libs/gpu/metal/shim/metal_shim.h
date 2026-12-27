@@ -23,6 +23,80 @@ enum {
 enum {
     BM_STORAGE_SHARED = 0,
     BM_STORAGE_PRIVATE = 1,
+    BM_STORAGE_MANAGED = 2,
+};
+
+enum {
+    BM_TEX_USAGE_SHADER_READ = 1,
+    BM_TEX_USAGE_SHADER_WRITE = 2,
+    BM_TEX_USAGE_RENDER_TARGET = 4,
+};
+
+enum {
+    BM_FORMAT_RGBA8_UNORM = 0,
+    BM_FORMAT_R32_FLOAT = 1,
+    BM_FORMAT_RGBA16_FLOAT = 2,
+    BM_FORMAT_RGBA32_FLOAT = 3,
+    BM_FORMAT_BGRA8_UNORM = 4,
+    BM_FORMAT_R16_FLOAT = 5,
+    BM_FORMAT_RG16_FLOAT = 6,
+    BM_FORMAT_DEPTH32_FLOAT = 7,
+    BM_FORMAT_BGRA8_UNORM_SRGB = 8,
+    BM_FORMAT_RGBA8_UNORM_SRGB = 9,
+    BM_FORMAT_R8_UNORM = 10,
+    BM_FORMAT_RG8_UNORM = 11,
+};
+
+enum {
+    BM_MIP_FILTER_NEAREST = 0,
+    BM_MIP_FILTER_LINEAR = 1,
+    BM_MIP_FILTER_NONE = 2,
+};
+
+enum {
+    BM_DEPTH_COMPARE_ALWAYS = 0,
+    BM_DEPTH_COMPARE_LESS = 1,
+    BM_DEPTH_COMPARE_LESS_EQUAL = 2,
+    BM_DEPTH_COMPARE_GREATER = 3,
+    BM_DEPTH_COMPARE_GREATER_EQUAL = 4,
+};
+
+enum {
+    BM_BLEND_OPAQUE = 0,
+    BM_BLEND_ALPHA = 1,
+    BM_BLEND_PREMULTIPLIED_ALPHA = 2,
+    BM_BLEND_ADDITIVE = 3,
+};
+
+enum {
+    BM_LOAD_DONT_CARE = 0,
+    BM_LOAD_LOAD = 1,
+    BM_LOAD_CLEAR = 2,
+};
+
+enum {
+    BM_STORE_DONT_CARE = 0,
+    BM_STORE_STORE = 1,
+    BM_STORE_MULTISAMPLE_RESOLVE = 2,
+};
+
+enum {
+    BM_CULL_NONE = 0,
+    BM_CULL_FRONT = 1,
+    BM_CULL_BACK = 2,
+};
+
+enum {
+    BM_PRIM_POINT = 0,
+    BM_PRIM_LINE = 1,
+    BM_PRIM_LINE_STRIP = 2,
+    BM_PRIM_TRIANGLE = 3,
+    BM_PRIM_TRIANGLE_STRIP = 4,
+};
+
+enum {
+    BM_INDEX_UINT16 = 0,
+    BM_INDEX_UINT32 = 1,
 };
 
 enum {
@@ -223,6 +297,84 @@ int32_t bm_buffer_counter_value(uint64_t buffer, uint64_t *out_value);
 int32_t bm_cb_status(uint64_t cb);
 uint64_t bm_cb_gpu_time_ns(uint64_t cb);
 uint64_t bm_cb_error(uint64_t cb, uint8_t *buf, size_t len);
+
+// Extended textures & mipmaps
+int32_t bm_device_new_texture_2d_ex(
+    uint64_t device,
+    uint64_t width, uint64_t height,
+    uint32_t mip_levels, uint32_t sample_count,
+    uint32_t format, uint32_t usage, uint32_t storage,
+    uint64_t *out_texture);
+uint64_t bm_texture_mip_levels(uint64_t texture);
+uint64_t bm_texture_sample_count(uint64_t texture);
+int32_t bm_texture_replace_region(
+    uint64_t texture,
+    uint64_t x, uint64_t y, uint64_t width, uint64_t height,
+    uint32_t mip_level, uint64_t bytes_per_row,
+    const uint8_t *src, size_t len);
+int32_t bm_blit_generate_mipmaps(uint64_t blit, uint64_t texture);
+int32_t bm_blit_copy_texture(
+    uint64_t blit,
+    uint64_t src, uint32_t src_level, uint64_t src_x, uint64_t src_y,
+    uint64_t dst, uint32_t dst_level, uint64_t dst_x, uint64_t dst_y,
+    uint64_t width, uint64_t height);
+
+// Extended samplers (min/mag: 0=nearest, 1=linear; mip: 0=nearest, 1=linear, 2=none; max_anisotropy: 1..=16)
+int32_t bm_device_new_sampler_ex(
+    uint64_t device,
+    uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter,
+    uint32_t address_s, uint32_t address_t,
+    uint32_t max_anisotropy,
+    uint64_t *out_sampler);
+
+// Depth/stencil state & render pipelines
+int32_t bm_device_new_depth_stencil_state(
+    uint64_t device, uint32_t compare, int32_t depth_write_enabled, uint64_t *out_state);
+int32_t bm_device_new_render_pipeline(
+    uint64_t device,
+    uint64_t vs_fn, uint64_t fs_fn,
+    const uint32_t *color_formats, size_t color_count,
+    uint32_t depth_format, uint32_t sample_count,
+    uint32_t blend_mode, int32_t alpha_to_coverage,
+    uint64_t *out_pipeline);
+
+// Render pass & render command encoder
+// `color_attachments` holds `1..=4` packed 8-word (64-byte) records:
+//   [texture, resolve_texture (0=none), load_op, store_op, clear_r_f64_bits, clear_g_f64_bits, clear_b_f64_bits, clear_a_f64_bits]
+// `depth_texture == 0` disables depth attachment.
+int32_t bm_cb_new_render_encoder(
+    uint64_t cb,
+    const uint64_t *color_attachments, size_t color_words,
+    uint64_t depth_texture, uint32_t depth_load_op, uint32_t depth_store_op, double clear_depth,
+    uint64_t *out_encoder);
+int32_t bm_render_set_pipeline(uint64_t encoder, uint64_t pipeline);
+int32_t bm_render_set_depth_stencil_state(uint64_t encoder, uint64_t state);
+int32_t bm_render_set_cull_mode(uint64_t encoder, uint32_t cull_mode);
+int32_t bm_render_set_viewport(
+    uint64_t encoder, double x, double y, double width, double height, double znear, double zfar);
+int32_t bm_render_set_scissor(uint64_t encoder, uint64_t x, uint64_t y, uint64_t width, uint64_t height);
+int32_t bm_render_set_vertex_buffer(uint64_t encoder, uint64_t index, uint64_t buffer, uint64_t offset);
+int32_t bm_render_set_fragment_buffer(uint64_t encoder, uint64_t index, uint64_t buffer, uint64_t offset);
+int32_t bm_render_set_vertex_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len);
+int32_t bm_render_set_fragment_bytes(uint64_t encoder, uint64_t index, const uint8_t *src, size_t len);
+int32_t bm_render_set_fragment_texture(uint64_t encoder, uint64_t index, uint64_t texture);
+int32_t bm_render_set_fragment_sampler(uint64_t encoder, uint64_t index, uint64_t sampler);
+int32_t bm_render_draw(
+    uint64_t encoder, uint32_t prim_type, uint64_t vertex_start, uint64_t vertex_count, uint64_t instance_count);
+int32_t bm_render_draw_indexed(
+    uint64_t encoder, uint32_t prim_type, uint64_t index_count, uint32_t index_type,
+    uint64_t index_buffer, uint64_t index_buffer_offset, uint64_t instance_count);
+int32_t bm_render_end(uint64_t encoder);
+
+// CAMetalLayer swapchain (headless-safe)
+int32_t bm_layer_new(uint64_t device, uint32_t format, uint64_t *out_layer);
+int32_t bm_layer_create_from_ptr(uint64_t layer_ptr, uint64_t *out_layer);
+int32_t bm_layer_set_device(uint64_t layer, uint64_t device);
+int32_t bm_layer_set_pixel_format(uint64_t layer, uint32_t format);
+int32_t bm_layer_set_drawable_size(uint64_t layer, double width, double height);
+int32_t bm_layer_next_drawable(uint64_t layer, uint64_t *out_drawable);
+int32_t bm_drawable_texture(uint64_t drawable, uint64_t *out_texture);
+int32_t bm_cb_present_drawable(uint64_t cb, uint64_t drawable);
 
 // Capture
 int32_t bm_capture_supported(void);

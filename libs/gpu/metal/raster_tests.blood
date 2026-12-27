@@ -1,0 +1,505 @@
+namespace metal
+
+const RASTER_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct ColorOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex ColorOut tri_vs(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(0.0, 0.8), float2(-0.8, -0.8), float2(0.8, -0.8) };
+    ColorOut out;
+    out.position = float4(pos[vid], 0.5, 1.0);
+    out.color = float4(1.0, 0.0, 0.0, 1.0);
+    return out;
+}
+
+fragment float4 solid_fs(ColorOut in [[stage_in]]) {
+    return in.color;
+}
+
+struct QuadVert {
+    float4 position;
+    float4 color;
+};
+
+vertex ColorOut quad_vs(device const QuadVert* verts [[buffer(0)]], uint vid [[vertex_id]]) {
+    ColorOut out;
+    out.position = verts[vid].position;
+    out.color = verts[vid].color;
+    return out;
+}
+
+struct MrtOut {
+    float4 color [[color(0)]];
+    float mask [[color(1)]];
+};
+
+vertex ColorOut full_vs(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    ColorOut out;
+    out.position = float4(pos[vid], 0.0, 1.0);
+    out.color = float4(0.0);
+    return out;
+}
+
+fragment MrtOut mrt_fs(ColorOut in [[stage_in]]) {
+    MrtOut out;
+    if (in.position.x < 16.0) {
+        out.color = float4(1.5, 0.25, 0.0, 1.0);
+        out.mask = 1.0;
+    } else {
+        out.color = float4(0.5, 0.5, 0.5, 1.0);
+        out.mask = 0.0;
+    }
+    return out;
+}
+
+struct TexVert {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex TexVert oblique_vs(uint vid [[vertex_id]]) {
+    float2 ndc[4] = {
+        float2(-0.9, -0.9),
+        float2( 0.9, -0.9),
+        float2(-0.25, 0.9),
+        float2( 0.25, 0.9)
+    };
+    float inv_w[4] = { 1.0, 1.0, 0.125, 0.125 };
+    float2 uvs[4] = {
+        float2(0.0, 0.0),
+        float2(4.0, 0.0),
+        float2(0.0, 12.0),
+        float2(4.0, 12.0)
+    };
+    float w = 1.0 / inv_w[vid];
+    TexVert out;
+    out.position = float4(ndc[vid] * w, 0.5 * w, w);
+    out.uv = uvs[vid];
+    return out;
+}
+
+fragment float4 sample_fs(
+    TexVert in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    float3 c = tex.sample(samp, in.uv).rgb;
+    return float4(c, 1.0);
+}
+"""
+
+priv fn tex_rt_usage() -> TextureUsage {
+    TextureUsage { shader_read: true, shader_write: false, render_target: true }
+}
+
+@overflow(wrap)
+priv fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+test "raster validation rejects invalid texture, sampler, pipeline, and pass params" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let lib = dev.new_library(RASTER_MSL)?
+        let vs = lib.new_function("tri_vs")?
+        let fs = lib.new_function("solid_fs")?
+
+        let rt = tex_rt_usage()
+        let bad_dim0 = try { let _ = dev.new_texture_2d_ex(0, 64, 1, 1, .Rgba8Unorm, rt, .Shared)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_dim_big = try { let _ = dev.new_texture_2d_ex(4097, 64, 1, 1, .Rgba8Unorm, rt, .Shared)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_mip0 = try { let _ = dev.new_texture_2d_ex(64, 64, 0, 1, .Rgba8Unorm, rt, .Shared)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_mip_hi = try { let _ = dev.new_texture_2d_ex(64, 64, 8, 1, .Rgba8Unorm, rt, .Shared)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_msaa = try { let _ = dev.new_texture_2d_ex(64, 64, 1, 3, .Rgba8Unorm, rt, .Private)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_msaa_mip = try { let _ = dev.new_texture_2d_ex(64, 64, 2, 4, .Rgba8Unorm, rt, .Private)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_msaa_shared = try { let _ = dev.new_texture_2d_ex(64, 64, 1, 4, .Rgba8Unorm, rt, .Shared)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_usage = try {
+            let _ = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, TextureUsage { shader_read: false, shader_write: false, render_target: false }, .Shared)?
+            false
+        } catch { Error { message } => message.len > 0 }
+        assert bad_dim0 && bad_dim_big && bad_mip0 && bad_mip_hi
+        assert bad_msaa && bad_msaa_mip && bad_msaa_shared && bad_usage
+
+        let bad_aniso0 = try { let _ = dev.new_sampler_ex(.Linear, .Linear, .Linear, .Repeat, .Repeat, 0)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_aniso17 = try { let _ = dev.new_sampler_ex(.Linear, .Linear, .Linear, .Repeat, .Repeat, 17)?; false }
+            catch { Error { message } => message.len > 0 }
+        assert bad_aniso0 && bad_aniso17
+
+        let empty_mrt: [TextureFormat; 0] = []
+        let bad_mrt0 = try { let _ = dev.new_render_pipeline(vs, fs, empty_mrt, .None, 1, .Opaque, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        let five_mrt: [TextureFormat; 5] = [.Rgba8Unorm, .Rgba8Unorm, .Rgba8Unorm, .Rgba8Unorm, .Rgba8Unorm]
+        let bad_mrt5 = try { let _ = dev.new_render_pipeline(vs, fs, five_mrt, .None, 1, .Opaque, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_depth_fmt = try { let _ = dev.new_render_pipeline(vs, fs, [.Rgba8Unorm], .Some(.Rgba8Unorm), 1, .Opaque, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        assert bad_mrt0 && bad_mrt5 && bad_depth_fmt
+
+        let color_tex = dev.new_texture_2d_ex(16, 16, 1, 1, .Rgba8Unorm, rt, .Shared)?
+        let depth_tex = dev.new_texture_2d_ex(16, 16, 1, 1, .Depth32Float, TextureUsage { shader_read: false, shader_write: false, render_target: true }, .Private)?
+        let cb = q.new_command_buffer()?
+        let no_color: [ColorAttachment; 0] = []
+        let bad_pass0 = try { let _ = cb.render_encoder(no_color, .None)?; false }
+            catch { Error { message } => message.len > 0 }
+        let depth_as_color = try {
+            let _ = cb.render_encoder([ColorAttachment { texture: depth_tex, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+            false
+        } catch { Error { message } => message.len > 0 }
+        let color_as_depth = try {
+            let _ = cb.render_encoder(
+                [ColorAttachment { texture: color_tex, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }],
+                .Some(DepthAttachment { texture: color_tex, load_op: .Clear, store_op: .DontCare, clear_depth: 1.0 }),
+            )?
+            false
+        } catch { Error { message } => message.len > 0 }
+        let bad_resolve = try {
+            let _ = cb.render_encoder([ColorAttachment { texture: color_tex, resolve_texture: .None, load_op: .Clear, store_op: .MultisampleResolve, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+            false
+        } catch { Error { message } => message.len > 0 }
+        assert bad_pass0 && depth_as_color && color_as_depth && bad_resolve
+
+        cb.close()
+        depth_tex.close()
+        color_tex.close()
+        fs.close()
+        vs.close()
+        lib.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
+
+test "offscreen render pass clears and draws a red triangle into RGBA8Unorm" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let lib = dev.new_library(RASTER_MSL)?
+        let vs = lib.new_function("tri_vs")?
+        let fs = lib.new_function("solid_fs")?
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba8Unorm], .None, 1, .Opaque, false)?
+        let target = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, tex_rt_usage(), .Shared)?
+
+        let cb = q.new_command_buffer()?
+        let enc = cb.render_encoder(
+            [ColorAttachment {
+                texture: target,
+                resolve_texture: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_r: 0.0,
+                clear_g: 0.0,
+                clear_b: 0.0,
+                clear_a: 1.0,
+            }],
+            .None,
+        )?
+        enc.set_pipeline(pipe)?
+        enc.set_cull_mode(.None)?
+        enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+        enc.set_scissor(0, 0, 64, 64)?
+        enc.draw(.Triangle, 0, 3, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let px: [u8; 16384] = [0; 16384]
+        target.read(mut px)?
+        assert px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 255
+        let mid: u64 = (32u64 * 64u64 + 32u64) * 4u64
+        assert px[mid] == 255 && px[mid + 1] == 0 && px[mid + 2] == 0 && px[mid + 3] == 255
+
+        enc.close()
+        cb.close()
+        target.close()
+        pipe.close()
+        fs.close()
+        vs.close()
+        lib.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
+
+test "Depth32Float occlusion keeps near red quad drawn before far blue quad" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let lib = dev.new_library(RASTER_MSL)?
+        let vs = lib.new_function("quad_vs")?
+        let fs = lib.new_function("solid_fs")?
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba8Unorm], .Some(.Depth32Float), 1, .Opaque, false)?
+        let ds = dev.new_depth_stencil_state(.Less, true)?
+        let color_tex = dev.new_texture_2d_ex(32, 32, 1, 1, .Rgba8Unorm, tex_rt_usage(), .Shared)?
+        let depth_tex = dev.new_texture_2d_ex(32, 32, 1, 1, .Depth32Float, TextureUsage { shader_read: false, shader_write: false, render_target: true }, .Private)?
+
+        let verts: Vec<f32> = [
+            // Near red quad (z = 0.2)
+            -0.5, -0.5, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+             0.5, -0.5, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+             0.5,  0.5, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+            -0.5,  0.5, 0.2, 1.0,  1.0, 0.0, 0.0, 1.0,
+            // Far blue quad (z = 0.8), larger so its border shows behind near red
+            -0.9, -0.9, 0.8, 1.0,  0.0, 0.0, 1.0, 1.0,
+             0.9, -0.9, 0.8, 1.0,  0.0, 0.0, 1.0, 1.0,
+             0.9,  0.9, 0.8, 1.0,  0.0, 0.0, 1.0, 1.0,
+            -0.9,  0.9, 0.8, 1.0,  0.0, 0.0, 1.0, 1.0,
+        ]
+        let vb = dev.new_buffer(verts.len() * 4)?
+        vb.write_f32(0, verts)?
+        let idx16: [u16; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+        let ib = dev.new_buffer(24)?
+        ib.write_u16(0, idx16)?
+
+        let cb = q.new_command_buffer()?
+        let enc = cb.render_encoder(
+            [ColorAttachment {
+                texture: color_tex,
+                resolve_texture: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_r: 0.0,
+                clear_g: 0.0,
+                clear_b: 0.0,
+                clear_a: 1.0,
+            }],
+            .Some(DepthAttachment {
+                texture: depth_tex,
+                load_op: .Clear,
+                store_op: .DontCare,
+                clear_depth: 1.0,
+            }),
+        )?
+        enc.set_pipeline(pipe)?
+        enc.set_depth_stencil_state(ds)?
+        enc.set_vertex_buffer(0, vb, 0)?
+        enc.draw_indexed(.Triangle, 6, .Uint16, ib, 0, 1)?
+        enc.draw_indexed(.Triangle, 6, .Uint16, ib, 12, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let px: [u8; 4096] = [0; 4096]
+        color_tex.read(mut px)?
+        let center: u64 = (16u64 * 32u64 + 16u64) * 4u64
+        let border: u64 = (4u64 * 32u64 + 16u64) * 4u64
+        assert px[center] == 255 && px[center + 1] == 0 && px[center + 2] == 0 && px[center + 3] == 255
+        assert px[border] == 0 && px[border + 1] == 0 && px[border + 2] == 255 && px[border + 3] == 255
+
+        enc.close()
+        cb.close()
+        ib.close()
+        vb.close()
+        depth_tex.close()
+        color_tex.close()
+        ds.close()
+        pipe.close()
+        fs.close()
+        vs.close()
+        lib.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
+
+test "MRT render pass writes RGBA16Float HDR color and R8Unorm bloom mask" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let lib = dev.new_library(RASTER_MSL)?
+        let vs = lib.new_function("full_vs")?
+        let fs = lib.new_function("mrt_fs")?
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba16Float, .R8Unorm], .None, 1, .Opaque, false)?
+        let hdr = dev.new_texture_2d_ex(32, 32, 1, 1, .Rgba16Float, tex_rt_usage(), .Shared)?
+        let mask = dev.new_texture_2d_ex(32, 32, 1, 1, .R8Unorm, tex_rt_usage(), .Shared)?
+
+        let cb = q.new_command_buffer()?
+        let enc = cb.render_encoder(
+            [
+                ColorAttachment { texture: hdr, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 },
+                ColorAttachment { texture: mask, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 },
+            ],
+            .None,
+        )?
+        enc.set_pipeline(pipe)?
+        enc.draw(.Triangle, 0, 3, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let hdr_px: [u8; 8192] = [0; 8192]
+        let mask_px: [u8; 1024] = [0; 1024]
+        hdr.read(mut hdr_px)?
+        mask.read(mut mask_px)?
+        // Left half (x=8, y=16): r=1.5 (fp16 0x3E00), mask=255
+        let left_hdr: u64 = (16u64 * 32u64 + 8u64) * 8u64
+        let left_r_bits: u16 = hdr_px[left_hdr].to_u16() | (hdr_px[left_hdr + 1].to_u16() << 8)
+        assert left_r_bits == 0x3E00u16
+        assert mask_px[16u64 * 32u64 + 8u64] == 255
+        // Right half (x=24, y=16): r=0.5 (fp16 0x3800), mask=0
+        let right_hdr: u64 = (16u64 * 32u64 + 24u64) * 8u64
+        let right_r_bits: u16 = hdr_px[right_hdr].to_u16() | (hdr_px[right_hdr + 1].to_u16() << 8)
+        assert right_r_bits == 0x3800u16
+        assert mask_px[16u64 * 32u64 + 24u64] == 0
+
+        enc.close()
+        cb.close()
+        mask.close()
+        hdr.close()
+        pipe.close()
+        fs.close()
+        vs.close()
+        lib.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
+
+test "blit generate_mipmaps and 16x anisotropic oblique quad readback are deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let lib = dev.new_library(RASTER_MSL)?
+        let vs = lib.new_function("oblique_vs")?
+        let fs = lib.new_function("sample_fs")?
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba8Unorm], .None, 1, .Opaque, false)?
+        let src = dev.new_texture_2d_ex(64, 64, 7, 1, .Rgba8Unorm, tex_rt_usage(), .Shared)?
+        assert src.mip_levels() == 7 && src.sample_count() == 1
+        let mip_probe = dev.new_texture_2d_ex(1, 1, 1, 1, .Rgba8Unorm, tex_rt_usage(), .Shared)?
+        let target = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, tex_rt_usage(), .Shared)?
+        let samp = dev.new_sampler_ex(.Linear, .Linear, .Linear, .Repeat, .Repeat, 16)?
+
+        let checker: Vec<u8> = Vec.with_capacity<u8>(64 * 64 * 4)
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                let c: u8 = if ((x + y) & 1u64) == 0u64 { 0u8 } else { 255u8 }
+                checker.push(c)
+                checker.push(c)
+                checker.push(c)
+                checker.push(255u8)
+            }
+        }
+        src.replace_region(0, 0, 64, 64, 0, 64 * 4, checker)?
+
+        let cb1 = q.new_command_buffer()?
+        let blit = cb1.blit_encoder()?
+        blit.generate_mipmaps(src)?
+        blit.copy_texture(src, 6, 0, 0, mip_probe, 0, 0, 0, 1, 1)?
+        blit.end()?
+        let enc1 = cb1.render_encoder(
+            [ColorAttachment { texture: target, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }],
+            .None,
+        )?
+        enc1.set_pipeline(pipe)?
+        enc1.set_fragment_texture(0, src)?
+        enc1.set_fragment_sampler(0, samp)?
+        enc1.draw(.TriangleStrip, 0, 4, 1)?
+        enc1.end()?
+        cb1.commit()?
+        cb1.wait()?
+
+        let probe_px: [u8; 4] = [0; 4]
+        mip_probe.read(mut probe_px)?
+        assert probe_px[0] >= 120 && probe_px[0] <= 135 && probe_px[3] == 255
+
+        let px1: [u8; 16384] = [0; 16384]
+        target.read(mut px1)?
+        let h1 = fnv1a_bytes(px1)
+
+        // Second identical pass must match bit-for-bit.
+        let cb2 = q.new_command_buffer()?
+        let enc2 = cb2.render_encoder(
+            [ColorAttachment { texture: target, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }],
+            .None,
+        )?
+        enc2.set_pipeline(pipe)?
+        enc2.set_fragment_texture(0, src)?
+        enc2.set_fragment_sampler(0, samp)?
+        enc2.draw(.TriangleStrip, 0, 4, 1)?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        let px2: [u8; 16384] = [0; 16384]
+        target.read(mut px2)?
+        assert fnv1a_bytes(px2) == h1
+        let mid: u64 = (32u64 * 64u64 + 32u64) * 4u64
+        assert px1[mid] > 0 && px1[mid] < 255 && px1[mid + 3] == 255
+
+        enc2.close()
+        cb2.close()
+        enc1.close()
+        blit.close()
+        cb1.close()
+        samp.close()
+        target.close()
+        mip_probe.close()
+        src.close()
+        pipe.close()
+        fs.close()
+        vs.close()
+        lib.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
+
+test "CAMetalLayer swapchain validates inputs and acquires headless drawable" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let bad_ptr = try { let _ = MetalLayer.from_ptr(0)?; false }
+            catch { Error { message } => message.len > 0 }
+        assert bad_ptr
+
+        let layer = MetalLayer.new(dev, .Bgra8Unorm)?
+        let bad_fmt = try { layer.set_pixel_format(.Depth32Float)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_zero = try { layer.set_drawable_size(0.0, 64.0)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_neg = try { layer.set_drawable_size(64.0, -1.0)?; false }
+            catch { Error { message } => message.len > 0 }
+        let no_size = try { let _ = layer.next_drawable()?; false }
+            catch { Error { message } => message.len > 0 }
+        assert bad_fmt && bad_zero && bad_neg && no_size
+
+        layer.set_drawable_size(64.0, 64.0)?
+        layer.set_pixel_format(.Bgra8UnormSrgb)?
+        layer.set_device(dev)?
+        let dr = layer.next_drawable()?
+        let tex = dr.texture()?
+        assert tex.width() == 64 && tex.height() == 64
+        let cb = q.new_command_buffer()?
+        cb.present_drawable(dr)?
+        cb.commit()?
+        cb.wait()?
+        cb.close()
+        tex.close()
+        dr.close()
+        layer.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
