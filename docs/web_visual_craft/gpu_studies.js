@@ -286,6 +286,13 @@ export async function loadGpuStudies(stage) {
       gpu: [720, 720],
       gpuHi: [960, 960],
       evalSize: [480, 480],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.75,
+        bloomStrength: 0.38,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
@@ -302,7 +309,7 @@ export async function loadGpuStudies(stage) {
         }
         const scnBG = getScnBG(pp.readView, uBuf);
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00018, g: 0.00015, b: 0.00018, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0001, g: 0.0001, b: 0.0001, a: 0.0 } }],
         });
         p.setPipeline(scenePipe); p.setBindGroup(0, scnBG); p.draw(3);
         p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 320);
@@ -311,7 +318,7 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 04 GPU load failed:", e); }
 
-  // Study 06 (id=5): Singularity Plume (3-pass engraved horizon: lensed bg + 36,864 AA streamlines + occluded obsidian iris)
+  // Study 06 (id=5): Singularity Plume v2 (Gothic occult ether-inflow: stretched upward suction + 40,320 infalling ribbons + zero-bloom obsidian eye)
   try {
     const code = await fetchWgsl("./study_06_singularity_plume.wgsl");
     const bgPipe = stage.createPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", label: "s06-bg" });
@@ -321,7 +328,7 @@ export async function loadGpuStudies(stage) {
       fsEntry: "fs_eye",
       blend: {
         color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
       },
       label: "s06-eye",
     });
@@ -330,6 +337,7 @@ export async function loadGpuStudies(stage) {
       gpu: [576, 720],
       gpuHi: [864, 1080],
       evalSize: [384, 480],
+      postOverride: { crtMask: 0, grainStrength: 0.004, selectiveBloom: true, bloomThreshold: 0.85, bloomStrength: 0.38 },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
@@ -338,10 +346,10 @@ export async function loadGpuStudies(stage) {
           eyeBG = dev.createBindGroup({ layout: eyePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0007, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0002, g: 0.0002, b: 0.0004, a: 0.0 } }],
         });
         p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
-        p.setPipeline(streamPipe); p.setBindGroup(0, streamBG); p.draw(6, 448 * 88);
+        p.setPipeline(streamPipe); p.setBindGroup(0, streamBG); p.draw(6, 480 * 84);
         p.setPipeline(eyePipe); p.setBindGroup(0, eyeBG); p.draw(6);
         p.end();
       },
