@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: MIT
+namespace bm_panel_raster
+
+/// Maximum `UiQuad` records permitted in a single compiled panel batch.
+pub const MAX_QUADS_PER_PANEL: u64 = 1024u64
+/// Maximum `UiStroke` records permitted in a single compiled panel batch.
+pub const MAX_STROKES_PER_PANEL: u64 = 1024u64
+/// Maximum `UiTri` records permitted in a single compiled panel batch.
+pub const MAX_TRIS_PER_PANEL: u64 = 512u64
+/// Hard byte ceiling for a single packed panel draw batch (`UiFrame` + quads + strokes + tris).
+pub const MAX_BYTES_PER_BATCH: u64 = 262144u64
+/// Exact serialized byte size of `bm_ui_draw.UiFrame`.
+pub const PACKED_FRAME_BYTES: u64 = bm_ui_draw.UI_FRAME_BYTES
+/// Exact serialized byte size of `bm_ui_draw.UiQuad`.
+pub const PACKED_QUAD_BYTES: u64 = bm_ui_draw.UI_QUAD_BYTES
+/// Exact serialized byte size of `bm_ui_draw.UiTri`.
+pub const PACKED_TRI_BYTES: u64 = bm_ui_draw.UI_TRI_BYTES
+/// Exact serialized byte size of `bm_ui_draw.UiStroke`.
+pub const PACKED_STROKE_BYTES: u64 = bm_ui_draw.UI_STROKE_BYTES
+
+priv const FNV1A_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const FNV1A_PRIME: u64 = 0x100000001b3u64
+priv const STROKE_AA_PAD_LOGICAL: f64 = 2.0f64
+
+/// Fail-closed validation error returned while compiling, packing, or planning panel batches.
+@derive(Copy, Eq, Show)
+pub enum PanelRasterError {
+    InvalidPanelSize,
+    InvalidScale,
+    InvalidScissor,
+    OutOfBoundsRecord,
+    InvalidRecordValue,
+    TooManyQuads,
+    TooManyStrokes,
+    TooManyTris,
+    BatchTooLarge,
+    InvalidVramBudget,
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn PanelRasterError.code(err: PanelRasterError) -> str {
+    match err {
+        .InvalidPanelSize => "invalid_panel_size",
+        .InvalidScale => "invalid_scale",
+        .InvalidScissor => "invalid_scissor",
+        .OutOfBoundsRecord => "out_of_bounds_record",
+        .InvalidRecordValue => "invalid_record_value",
+        .TooManyQuads => "too_many_quads",
+        .TooManyStrokes => "too_many_strokes",
+        .TooManyTris => "too_many_tris",
+        .BatchTooLarge => "batch_too_large",
+        .InvalidVramBudget => "invalid_vram_budget",
+    }
+}
+
+/// Integer scissor rectangle in either logical panel points or backing pixels.
+@derive(Copy, Eq, Show)
+pub struct PanelScissor {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Returns a scissor rectangle covering the entire `(w, h)` region.
+pub fn PanelScissor.full(w: u32, h: u32) -> PanelScissor {
+    PanelScissor { x: 0u32, y: 0u32, w: w, h: h }
+}
+
+/// Returns true when the scissor rectangle encloses zero area.
+pub fn PanelScissor.is_empty(s: PanelScissor) -> bool {
+    s.w == 0u32 || s.h == 0u32
+}
+
+/// Compiled offscreen panel draw batch pairing bounded `bm_ui_draw` records with scissor metadata.
+pub struct PanelDrawBatch {
+    pub panel_id: u32,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub dpr: f32,
+    pub scissor: PanelScissor,
+    pub content_hash: u64,
+    pub frame: bm_ui_draw.UiFrame,
+    pub quads: Vec<bm_ui_draw.UiQuad>,
+    pub strokes: Vec<bm_ui_draw.UiStroke>,
+    pub tris: Vec<bm_ui_draw.UiTri>,
+}
+
+/// Paired scheduler repaint job and compiled draw-batch metadata consumed by GPU executors.
+@derive(Eq, Show)
+pub struct PanelRasterDispatch {
+    pub panel_id: u32,
+    pub pixel_w: u32,
+    pub pixel_h: u32,
+    pub dirty_rect: bm_spatial_console.PanelDirtyRect,
+    pub scissor_px: PanelScissor,
+    pub mip_levels: u32,
+    pub vram_bytes: u64,
+    pub quad_count: u32,
+    pub stroke_count: u32,
+    pub tri_count: u32,
+    pub byte_count: u64,
+    pub content_hash: u64,
+    pub generate_mips: bool,
+    pub has_draws: bool,
+}
+
+/// Separate little-endian byte buffers matching WebGPU and Metal storage buffer bindings.
+pub struct PackedPanelBuffers {
+    pub frame_bytes: std.bytes.Bytes,
+    pub quad_bytes: std.bytes.Bytes,
+    pub stroke_bytes: std.bytes.Bytes,
+    pub tri_bytes: std.bytes.Bytes,
+    pub quad_count: u32,
+    pub stroke_count: u32,
+    pub tri_count: u32,
+    pub total_bytes: u64,
+}
+
+@derive(Copy)
+priv struct RectF64 {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+/// Returns the full mip-chain count from `(w, h)` down to `1x1`.
+pub fn panel_mip_count(w: u32, h: u32) -> u32 {
+    bm_spatial_console.compute_mip_levels(w, h)
+}
+
+/// Returns exact RGBA8 byte usage for `(w, h)` including every mip level when `mipmapped` is true.
+pub fn panel_vram_bytes(w: u32, h: u32, mipmapped: bool) -> u64 {
+    bm_spatial_console.estimate_rgba8_vram_bytes(w, h, mipmapped)
+}
+
+/// Returns true if allocating `(w, h)` within `budget_bytes` fits alongside `used_bytes`.
+pub fn fits_panel_vram_budget(
+    used_bytes: u64,
+    w: u32,
+    h: u32,
+    mipmapped: bool,
+    budget_bytes: u64,
+) -> bool {
+    if budget_bytes == 0u64 || used_bytes > budget_bytes {
+        return false
+    }
+    let need = panel_vram_bytes(w, h, mipmapped)
+    need > 0u64 && need <= budget_bytes - used_bytes
+}
+
+/// Validates that `scissor` is non-empty and fits strictly inside `[0, logical_w) x [0, logical_h)`.
+pub fn validate_scissor(
+    scissor: PanelScissor,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PanelScissor, PanelRasterError> {
+    if logical_w == 0u32 || logical_h == 0u32
+        || logical_w > bm_spatial_console.MAX_SURFACE_DIM
+        || logical_h > bm_spatial_console.MAX_SURFACE_DIM
+    {
+        return .Err(.InvalidPanelSize)
+    }
+    if scissor.w == 0u32 || scissor.h == 0u32 {
+        return .Err(.InvalidScissor)
+    }
+    if scissor.x >= logical_w || scissor.y >= logical_h {
+        return .Err(.InvalidScissor)
+    }
+    let x1 = scissor.x.to_u64() + scissor.w.to_u64()
+    let y1 = scissor.y.to_u64() + scissor.h.to_u64()
+    if x1 > logical_w.to_u64() || y1 > logical_h.to_u64() {
+        return .Err(.InvalidScissor)
+    }
+    .Ok(scissor)
+}
+
+/// Clamps an arbitrary signed rectangle to `[0, bounds_w] x [0, bounds_h]`, returning `None` if empty.
+pub fn clamp_scissor_to_bounds(
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    bounds_w: u32,
+    bounds_h: u32,
+) -> Option<PanelScissor> {
+    if w <= 0i64 || h <= 0i64 || bounds_w == 0u32 || bounds_h == 0u32 {
+        return .None
+    }
+    let bw = bounds_w.to_i64()
+    let bh = bounds_h.to_i64()
+    let x0 = if x < 0i64 { 0i64 } else if x > bw { bw } else { x }
+    let y0 = if y < 0i64 { 0i64 } else if y > bh { bh } else { y }
+    let raw_x1 = if x > bw - w { bw } else { x + w }
+    let raw_y1 = if y > bh - h { bh } else { y + h }
+    let x1 = if raw_x1 < x0 { x0 } else if raw_x1 > bw { bw } else { raw_x1 }
+    let y1 = if raw_y1 < y0 { y0 } else if raw_y1 > bh { bh } else { raw_y1 }
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some(PanelScissor {
+        x: x0.to_u32(),
+        y: y0.to_u32(),
+        w: (x1 - x0).to_u32(),
+        h: (y1 - y0).to_u32(),
+    })
+}
+
+/// Computes the exact packed byte size for record counts while enforcing per-panel and batch caps.
+pub fn batch_byte_count(
+    quad_count: u64,
+    stroke_count: u64,
+    tri_count: u64,
+) -> Result<u64, PanelRasterError> {
+    if quad_count > MAX_QUADS_PER_PANEL {
+        return .Err(.TooManyQuads)
+    }
+    if stroke_count > MAX_STROKES_PER_PANEL {
+        return .Err(.TooManyStrokes)
+    }
+    if tri_count > MAX_TRIS_PER_PANEL {
+        return .Err(.TooManyTris)
+    }
+    let total = PACKED_FRAME_BYTES
+        + quad_count * PACKED_QUAD_BYTES
+        + stroke_count * PACKED_STROKE_BYTES
+        + tri_count * PACKED_TRI_BYTES
+    if total > MAX_BYTES_PER_BATCH {
+        return .Err(.BatchTooLarge)
+    }
+    .Ok(total)
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over raw bytes.
+pub fn hash_batch_bytes(data: std.bytes.Bytes) -> u64 {
+    let h = FNV1A_OFFSET
+    let n = data.len()
+    for i in 0u64..n {
+        h = (h ^ data.byte(i).to_u64()).wrapping_mul(FNV1A_PRIME)
+    }
+    h
+}
+
+priv fn hash_u32(h: u64, v: u32) -> u64 {
+    let x = h
+    x = (x ^ (v & 0xFFu32).to_u64()).wrapping_mul(FNV1A_PRIME)
+    x = (x ^ ((v >> 8u32) & 0xFFu32).to_u64()).wrapping_mul(FNV1A_PRIME)
+    x = (x ^ ((v >> 16u32) & 0xFFu32).to_u64()).wrapping_mul(FNV1A_PRIME)
+    x = (x ^ ((v >> 24u32) & 0xFFu32).to_u64()).wrapping_mul(FNV1A_PRIME)
+    x
+}
+
+priv fn hash_f32(h: u64, v: f32) -> u64 {
+    hash_u32(h, v.to_bits())
+}
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    push_u32_le(mut buf, v.to_bits())
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+priv fn finite_f32(v: f32) -> bool {
+    std.f32.is_finite(v)
+}
+
+priv fn rects_overlap(a: RectF64, b: RectF64) -> bool {
+    a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0
+}
+
+priv fn intersect_rects(a: RectF64, b: RectF64) -> Option<RectF64> {
+    let x0 = max_f64(a.x0, b.x0)
+    let y0 = max_f64(a.y0, b.y0)
+    let x1 = min_f64(a.x1, b.x1)
+    let y1 = min_f64(a.y1, b.y1)
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some(RectF64 { x0: x0, y0: y0, x1: x1, y1: y1 })
+}
+
+priv fn compute_pixel_dim(logical: u32, dpr: f32) -> u32 {
+    let scaled = std.f64.round(logical.to_f64() * dpr.to_f64())
+    if !std.f64.is_finite(scaled) || scaled < 1.0f64 {
+        return 0u32
+    }
+    if scaled > bm_spatial_console.MAX_SURFACE_DIM.to_f64() {
+        return 0u32
+    }
+    scaled.to_u32()
+}
+
+priv fn quad_bounds(q: RectF64, shadow_alpha: f32, shadow_sigma: f32, shadow_offset_y: f32, flags: u32) -> RectF64 {
+    let pad = if (flags & bm_ui_draw.QUAD_FLAG_PLAIN) != 0u32 {
+        0.0f64
+    } else if shadow_alpha > 0.001f32 {
+        shadow_sigma.to_f64() * 2.4f64 + abs_f64(shadow_offset_y.to_f64()) + 2.0f64
+    } else {
+        1.5f64
+    }
+    RectF64 {
+        x0: q.x0 - pad,
+        y0: q.y0 - pad,
+        x1: q.x1 + pad,
+        y1: q.y1 + pad,
+    }
+}
+
+priv fn validate_panel_dims(logical_w: u32, logical_h: u32, dpr: f32) -> Result<(), PanelRasterError> {
+    if logical_w == 0u32 || logical_h == 0u32
+        || logical_w > bm_spatial_console.MAX_SURFACE_DIM
+        || logical_h > bm_spatial_console.MAX_SURFACE_DIM
+    {
+        return .Err(.InvalidPanelSize)
+    }
+    if !finite_f32(dpr) || dpr < bm_spatial_console.MIN_DPR || dpr > bm_spatial_console.MAX_DPR {
+        return .Err(.InvalidScale)
+    }
+    let pw = compute_pixel_dim(logical_w, dpr)
+    let ph = compute_pixel_dim(logical_h, dpr)
+    if pw == 0u32 || ph == 0u32 {
+        return .Err(.InvalidPanelSize)
+    }
+    .Ok(())
+}
+
+priv fn validate_quad_at(batch: PanelDrawBatch, i: u64, panel_rect: RectF64) -> Result<(), PanelRasterError> {
+    let rx = batch.quads[i].rect_x
+    let ry = batch.quads[i].rect_y
+    let rw = batch.quads[i].rect_w
+    let rh = batch.quads[i].rect_h
+    let cx = batch.quads[i].clip_x
+    let cy = batch.quads[i].clip_y
+    let cw = batch.quads[i].clip_w
+    let ch = batch.quads[i].clip_h
+    let r_tl = batch.quads[i].r_tl
+    let r_tr = batch.quads[i].r_tr
+    let r_br = batch.quads[i].r_br
+    let r_bl = batch.quads[i].r_bl
+    let bw = batch.quads[i].border_width
+    let ssig = batch.quads[i].shadow_sigma
+    let soy = batch.quads[i].shadow_offset_y
+    let sa = batch.quads[i].shadow_alpha
+    let ang = batch.quads[i].gradient_angle
+    let flags = batch.quads[i].flags
+    if !finite_f32(rx) || !finite_f32(ry) || !finite_f32(rw) || !finite_f32(rh)
+        || !finite_f32(cx) || !finite_f32(cy) || !finite_f32(cw) || !finite_f32(ch)
+        || !finite_f32(r_tl) || !finite_f32(r_tr) || !finite_f32(r_br) || !finite_f32(r_bl)
+        || !finite_f32(bw) || !finite_f32(ssig) || !finite_f32(soy) || !finite_f32(sa)
+        || !finite_f32(ang)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if rw <= 0.0f32 || rh <= 0.0f32 || bw < 0.0f32 || ssig < 0.0f32
+        || sa < 0.0f32 || sa > 1.0f32
+        || r_tl < 0.0f32 || r_tr < 0.0f32 || r_br < 0.0f32 || r_bl < 0.0f32
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    let qr = RectF64 {
+        x0: rx.to_f64(),
+        y0: ry.to_f64(),
+        x1: rx.to_f64() + rw.to_f64(),
+        y1: ry.to_f64() + rh.to_f64(),
+    }
+    let padded = quad_bounds(qr, sa, ssig, soy, flags)
+    if !rects_overlap(padded, panel_rect) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    if (flags & bm_ui_draw.QUAD_FLAG_CLIP) != 0u32 && (cw < 0.0f32 || ch < 0.0f32) {
+        return .Err(.InvalidRecordValue)
+    }
+    .Ok(())
+}
+
+priv fn validate_stroke_at(batch: PanelDrawBatch, i: u64, panel_rect: RectF64) -> Result<(), PanelRasterError> {
+    let p0x = batch.strokes[i].p0x
+    let p0y = batch.strokes[i].p0y
+    let p1x = batch.strokes[i].p1x
+    let p1y = batch.strokes[i].p1y
+    let p2x = batch.strokes[i].p2x
+    let p2y = batch.strokes[i].p2y
+    let p3x = batch.strokes[i].p3x
+    let p3y = batch.strokes[i].p3y
+    let width = batch.strokes[i].width
+    let dash = batch.strokes[i].dash_period
+    let kind = batch.strokes[i].kind
+    if !finite_f32(p0x) || !finite_f32(p0y) || !finite_f32(p1x) || !finite_f32(p1y)
+        || !finite_f32(p2x) || !finite_f32(p2y) || !finite_f32(p3x) || !finite_f32(p3y)
+        || !finite_f32(width) || !finite_f32(dash)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if width < 0.0f32 || dash < 0.0f32 || kind > bm_ui_draw.STROKE_KIND_CUBIC {
+        return .Err(.InvalidRecordValue)
+    }
+    let x0 = min_f64(p0x.to_f64(), p3x.to_f64())
+    let y0 = min_f64(p0y.to_f64(), p3y.to_f64())
+    let x1 = max_f64(p0x.to_f64(), p3x.to_f64())
+    let y1 = max_f64(p0y.to_f64(), p3y.to_f64())
+    if kind >= bm_ui_draw.STROKE_KIND_QUAD {
+        x0 = min_f64(x0, p1x.to_f64())
+        y0 = min_f64(y0, p1y.to_f64())
+        x1 = max_f64(x1, p1x.to_f64())
+        y1 = max_f64(y1, p1y.to_f64())
+    }
+    if kind == bm_ui_draw.STROKE_KIND_CUBIC {
+        x0 = min_f64(x0, p2x.to_f64())
+        y0 = min_f64(y0, p2y.to_f64())
+        x1 = max_f64(x1, p2x.to_f64())
+        y1 = max_f64(y1, p2y.to_f64())
+    }
+    let pad = width.to_f64() * 0.5f64 + STROKE_AA_PAD_LOGICAL
+    let sr = RectF64 { x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad }
+    if !rects_overlap(sr, panel_rect) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+priv fn validate_tri_at(batch: PanelDrawBatch, i: u64, panel_rect: RectF64) -> Result<(), PanelRasterError> {
+    let ax = batch.tris[i].ax
+    let ay = batch.tris[i].ay
+    let bx = batch.tris[i].bx
+    let by = batch.tris[i].by
+    let cx = batch.tris[i].cx
+    let cy = batch.tris[i].cy
+    if !finite_f32(ax) || !finite_f32(ay) || !finite_f32(bx)
+        || !finite_f32(by) || !finite_f32(cx) || !finite_f32(cy)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    let x0 = min_f64(ax.to_f64(), min_f64(bx.to_f64(), cx.to_f64()))
+    let y0 = min_f64(ay.to_f64(), min_f64(by.to_f64(), cy.to_f64()))
+    let x1 = max_f64(ax.to_f64(), max_f64(bx.to_f64(), cx.to_f64()))
+    let y1 = max_f64(ay.to_f64(), max_f64(by.to_f64(), cy.to_f64()))
+    let tr = RectF64 { x0: x0, y0: y0, x1: x1, y1: y1 }
+    if !rects_overlap(tr, panel_rect) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+priv fn compute_batch_hash(batch: PanelDrawBatch) -> u64 {
+    let h = FNV1A_OFFSET
+    h = hash_u32(h, batch.panel_id)
+    h = hash_u32(h, batch.logical_w)
+    h = hash_u32(h, batch.logical_h)
+    h = hash_f32(h, batch.dpr)
+    h = hash_u32(h, batch.scissor.x)
+    h = hash_u32(h, batch.scissor.y)
+    h = hash_u32(h, batch.scissor.w)
+    h = hash_u32(h, batch.scissor.h)
+    h = hash_f32(h, batch.frame.width)
+    h = hash_f32(h, batch.frame.height)
+    h = hash_f32(h, batch.frame.scale)
+    h = hash_f32(h, batch.frame.cut)
+    h = hash_u32(h, batch.quads.len().to_u32())
+    h = hash_u32(h, batch.strokes.len().to_u32())
+    h = hash_u32(h, batch.tris.len().to_u32())
+    for i in 0u64..batch.quads.len() {
+        h = hash_f32(h, batch.quads[i].rect_x)
+        h = hash_f32(h, batch.quads[i].rect_y)
+        h = hash_f32(h, batch.quads[i].rect_w)
+        h = hash_f32(h, batch.quads[i].rect_h)
+        h = hash_f32(h, batch.quads[i].clip_x)
+        h = hash_f32(h, batch.quads[i].clip_y)
+        h = hash_f32(h, batch.quads[i].clip_w)
+        h = hash_f32(h, batch.quads[i].clip_h)
+        h = hash_f32(h, batch.quads[i].r_tl)
+        h = hash_f32(h, batch.quads[i].r_tr)
+        h = hash_f32(h, batch.quads[i].r_br)
+        h = hash_f32(h, batch.quads[i].r_bl)
+        h = hash_f32(h, batch.quads[i].border_width)
+        h = hash_f32(h, batch.quads[i].shadow_sigma)
+        h = hash_f32(h, batch.quads[i].shadow_offset_y)
+        h = hash_f32(h, batch.quads[i].shadow_alpha)
+        h = hash_u32(h, batch.quads[i].fill_rgba)
+        h = hash_u32(h, batch.quads[i].second_rgba)
+        h = hash_u32(h, batch.quads[i].border_rgba)
+        h = hash_u32(h, batch.quads[i].shadow_rgba)
+        h = hash_u32(h, batch.quads[i].kind)
+        h = hash_u32(h, batch.quads[i].flags)
+        h = hash_f32(h, batch.quads[i].gradient_angle)
+        h = hash_u32(h, batch.quads[i].pad)
+    }
+    for i in 0u64..batch.strokes.len() {
+        h = hash_f32(h, batch.strokes[i].p0x)
+        h = hash_f32(h, batch.strokes[i].p0y)
+        h = hash_f32(h, batch.strokes[i].p1x)
+        h = hash_f32(h, batch.strokes[i].p1y)
+        h = hash_f32(h, batch.strokes[i].p2x)
+        h = hash_f32(h, batch.strokes[i].p2y)
+        h = hash_f32(h, batch.strokes[i].p3x)
+        h = hash_f32(h, batch.strokes[i].p3y)
+        h = hash_f32(h, batch.strokes[i].width)
+        h = hash_f32(h, batch.strokes[i].dash_period)
+        h = hash_u32(h, batch.strokes[i].ink_rgba)
+        h = hash_u32(h, batch.strokes[i].kind)
+        h = hash_u32(h, batch.strokes[i].flags)
+        h = hash_u32(h, batch.strokes[i].clip_x)
+        h = hash_u32(h, batch.strokes[i].clip_y)
+        h = hash_u32(h, batch.strokes[i].pad)
+    }
+    for i in 0u64..batch.tris.len() {
+        h = hash_f32(h, batch.tris[i].ax)
+        h = hash_f32(h, batch.tris[i].ay)
+        h = hash_f32(h, batch.tris[i].bx)
+        h = hash_f32(h, batch.tris[i].by)
+        h = hash_f32(h, batch.tris[i].cx)
+        h = hash_f32(h, batch.tris[i].cy)
+        h = hash_u32(h, batch.tris[i].ink_a)
+        h = hash_u32(h, batch.tris[i].ink_b)
+        h = hash_u32(h, batch.tris[i].ink_c)
+        h = hash_u32(h, batch.tris[i].flags)
+        h = hash_u32(h, batch.tris[i].clip_x)
+        h = hash_u32(h, batch.tris[i].clip_y)
+    }
+    h
+}
+
+/// Validates panel dimensions, scissor, record counts, byte ceiling, and record bounds.
+pub fn validate_batch(batch: PanelDrawBatch) -> Result<u64, PanelRasterError> {
+    validate_panel_dims(batch.logical_w, batch.logical_h, batch.dpr)?
+    let _ = validate_scissor(batch.scissor, batch.logical_w, batch.logical_h)?
+    if !finite_f32(batch.frame.width) || !finite_f32(batch.frame.height)
+        || !finite_f32(batch.frame.scale) || !finite_f32(batch.frame.cut)
+        || batch.frame.width <= 0.0f32 || batch.frame.height <= 0.0f32
+        || batch.frame.scale <= 0.0f32
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    let total_bytes = batch_byte_count(batch.quads.len(), batch.strokes.len(), batch.tris.len())?
+    let panel_rect = RectF64 {
+        x0: 0.0f64,
+        y0: 0.0f64,
+        x1: batch.logical_w.to_f64(),
+        y1: batch.logical_h.to_f64(),
+    }
+    for i in 0u64..batch.quads.len() {
+        validate_quad_at(batch, i, panel_rect)?
+    }
+    for i in 0u64..batch.strokes.len() {
+        validate_stroke_at(batch, i, panel_rect)?
+    }
+    for i in 0u64..batch.tris.len() {
+        validate_tri_at(batch, i, panel_rect)?
+    }
+    .Ok(total_bytes)
+}
+
+/// Builds an empty validated batch for an idle panel surface (`0` draws).
+pub fn PanelDrawBatch.empty(
+    panel_id: u32,
+    logical_w: u32,
+    logical_h: u32,
+    dpr: f32,
+) -> Result<PanelDrawBatch, PanelRasterError> {
+    validate_panel_dims(logical_w, logical_h, dpr)?
+    let scissor = PanelScissor.full(logical_w, logical_h)
+    let batch = PanelDrawBatch {
+        panel_id: panel_id,
+        logical_w: logical_w,
+        logical_h: logical_h,
+        dpr: dpr,
+        scissor: scissor,
+        content_hash: 0u64,
+        frame: bm_ui_draw.UiFrame {
+            width: logical_w.to_f32(),
+            height: logical_h.to_f32(),
+            scale: dpr,
+            cut: 1.0f32,
+        },
+        quads: [],
+        strokes: [],
+        tris: [],
+    }
+    batch.content_hash = compute_batch_hash(batch)
+    .Ok(move batch)
+}
+
+/// Validates and compiles a `bm_ui_draw.DrawList` into a bounded offscreen `PanelDrawBatch`.
+pub fn compile_panel_batch(
+    panel_id: u32,
+    logical_w: u32,
+    logical_h: u32,
+    dpr: f32,
+    scissor: PanelScissor,
+    move draw_list: bm_ui_draw.DrawList,
+) -> Result<PanelDrawBatch, PanelRasterError> {
+    validate_panel_dims(logical_w, logical_h, dpr)?
+    let valid_scissor = validate_scissor(scissor, logical_w, logical_h)?
+    let _ = batch_byte_count(draw_list.quads.len(), draw_list.strokes.len(), draw_list.tris.len())?
+    let frame = bm_ui_draw.UiFrame {
+        width: logical_w.to_f32(),
+        height: logical_h.to_f32(),
+        scale: dpr,
+        cut: if finite_f32(draw_list.frame.cut) && draw_list.frame.cut > 0.0f32 {
+            draw_list.frame.cut
+        } else {
+            1.0f32
+        },
+    }
+    let batch = PanelDrawBatch {
+        panel_id: panel_id,
+        logical_w: logical_w,
+        logical_h: logical_h,
+        dpr: dpr,
+        scissor: valid_scissor,
+        content_hash: 0u64,
+        frame: frame,
+        quads: draw_list.quads,
+        strokes: draw_list.strokes,
+        tris: draw_list.tris,
+    }
+    let _ = validate_batch(batch)?
+    batch.content_hash = compute_batch_hash(batch)
+    .Ok(move batch)
+}
+
+priv fn write_frame_into(mut buf: std.bytes.Bytes, frame: bm_ui_draw.UiFrame) {
+    push_f32_le(mut buf, frame.width)
+    push_f32_le(mut buf, frame.height)
+    push_f32_le(mut buf, frame.scale)
+    push_f32_le(mut buf, frame.cut)
+}
+
+priv fn write_quad_into(mut buf: std.bytes.Bytes, batch: PanelDrawBatch, i: u64) {
+    push_f32_le(mut buf, batch.quads[i].rect_x)
+    push_f32_le(mut buf, batch.quads[i].rect_y)
+    push_f32_le(mut buf, batch.quads[i].rect_w)
+    push_f32_le(mut buf, batch.quads[i].rect_h)
+    push_f32_le(mut buf, batch.quads[i].clip_x)
+    push_f32_le(mut buf, batch.quads[i].clip_y)
+    push_f32_le(mut buf, batch.quads[i].clip_w)
+    push_f32_le(mut buf, batch.quads[i].clip_h)
+    push_f32_le(mut buf, batch.quads[i].r_tl)
+    push_f32_le(mut buf, batch.quads[i].r_tr)
+    push_f32_le(mut buf, batch.quads[i].r_br)
+    push_f32_le(mut buf, batch.quads[i].r_bl)
+    push_f32_le(mut buf, batch.quads[i].border_width)
+    push_f32_le(mut buf, batch.quads[i].shadow_sigma)
+    push_f32_le(mut buf, batch.quads[i].shadow_offset_y)
+    push_f32_le(mut buf, batch.quads[i].shadow_alpha)
+    push_u32_le(mut buf, batch.quads[i].fill_rgba)
+    push_u32_le(mut buf, batch.quads[i].second_rgba)
+    push_u32_le(mut buf, batch.quads[i].border_rgba)
+    push_u32_le(mut buf, batch.quads[i].shadow_rgba)
+    push_u32_le(mut buf, batch.quads[i].kind)
+    push_u32_le(mut buf, batch.quads[i].flags)
+    push_f32_le(mut buf, batch.quads[i].gradient_angle)
+    push_u32_le(mut buf, batch.quads[i].pad)
+}
+
+priv fn write_stroke_into(mut buf: std.bytes.Bytes, batch: PanelDrawBatch, i: u64) {
+    push_f32_le(mut buf, batch.strokes[i].p0x)
+    push_f32_le(mut buf, batch.strokes[i].p0y)
+    push_f32_le(mut buf, batch.strokes[i].p1x)
+    push_f32_le(mut buf, batch.strokes[i].p1y)
+    push_f32_le(mut buf, batch.strokes[i].p2x)
+    push_f32_le(mut buf, batch.strokes[i].p2y)
+    push_f32_le(mut buf, batch.strokes[i].p3x)
+    push_f32_le(mut buf, batch.strokes[i].p3y)
+    push_f32_le(mut buf, batch.strokes[i].width)
+    push_f32_le(mut buf, batch.strokes[i].dash_period)
+    push_u32_le(mut buf, batch.strokes[i].ink_rgba)
+    push_u32_le(mut buf, batch.strokes[i].kind)
+    push_u32_le(mut buf, batch.strokes[i].flags)
+    push_u32_le(mut buf, batch.strokes[i].clip_x)
+    push_u32_le(mut buf, batch.strokes[i].clip_y)
+    push_u32_le(mut buf, batch.strokes[i].pad)
+}
+
+priv fn write_tri_into(mut buf: std.bytes.Bytes, batch: PanelDrawBatch, i: u64) {
+    push_f32_le(mut buf, batch.tris[i].ax)
+    push_f32_le(mut buf, batch.tris[i].ay)
+    push_f32_le(mut buf, batch.tris[i].bx)
+    push_f32_le(mut buf, batch.tris[i].by)
+    push_f32_le(mut buf, batch.tris[i].cx)
+    push_f32_le(mut buf, batch.tris[i].cy)
+    push_u32_le(mut buf, batch.tris[i].ink_a)
+    push_u32_le(mut buf, batch.tris[i].ink_b)
+    push_u32_le(mut buf, batch.tris[i].ink_c)
+    push_u32_le(mut buf, batch.tris[i].flags)
+    push_u32_le(mut buf, batch.tris[i].clip_x)
+    push_u32_le(mut buf, batch.tris[i].clip_y)
+}
+
+/// Packs `batch` into one little-endian stream: `UiFrame` (16B), `UiQuad`s (96B each),
+/// `UiStroke`s (64B each), then `UiTri`s (48B each).
+pub fn pack_panel_batch(batch: PanelDrawBatch) -> Result<std.bytes.Bytes, PanelRasterError> {
+    let total = validate_batch(batch)?
+    let out = std.bytes.Bytes.with_capacity(total)
+    write_frame_into(mut out, batch.frame)
+    for i in 0u64..batch.quads.len() {
+        write_quad_into(mut out, batch, i)
+    }
+    for i in 0u64..batch.strokes.len() {
+        write_stroke_into(mut out, batch, i)
+    }
+    for i in 0u64..batch.tris.len() {
+        write_tri_into(mut out, batch, i)
+    }
+    .Ok(move out)
+}
+
+/// Packs `batch` into separate little-endian buffers matching GPU uniform/storage bindings.
+pub fn pack_panel_buffers(batch: PanelDrawBatch) -> Result<PackedPanelBuffers, PanelRasterError> {
+    let total = validate_batch(batch)?
+    let frame_bytes = std.bytes.Bytes.with_capacity(PACKED_FRAME_BYTES)
+    write_frame_into(mut frame_bytes, batch.frame)
+
+    let quad_bytes = std.bytes.Bytes.with_capacity(batch.quads.len() * PACKED_QUAD_BYTES)
+    for i in 0u64..batch.quads.len() {
+        write_quad_into(mut quad_bytes, batch, i)
+    }
+    let stroke_bytes = std.bytes.Bytes.with_capacity(batch.strokes.len() * PACKED_STROKE_BYTES)
+    for i in 0u64..batch.strokes.len() {
+        write_stroke_into(mut stroke_bytes, batch, i)
+    }
+    let tri_bytes = std.bytes.Bytes.with_capacity(batch.tris.len() * PACKED_TRI_BYTES)
+    for i in 0u64..batch.tris.len() {
+        write_tri_into(mut tri_bytes, batch, i)
+    }
+    .Ok(PackedPanelBuffers {
+        frame_bytes: move frame_bytes,
+        quad_bytes: move quad_bytes,
+        stroke_bytes: move stroke_bytes,
+        tri_bytes: move tri_bytes,
+        quad_count: batch.quads.len().to_u32(),
+        stroke_count: batch.strokes.len().to_u32(),
+        tri_count: batch.tris.len().to_u32(),
+        total_bytes: total,
+    })
+}
+
+priv fn scale_scissor_to_px(scissor: PanelScissor, dpr: f32, pixel_w: u32, pixel_h: u32) -> PanelScissor {
+    let d = dpr.to_f64()
+    let x0 = std.f64.floor(scissor.x.to_f64() * d).to_i64()
+    let y0 = std.f64.floor(scissor.y.to_f64() * d).to_i64()
+    let x1 = std.f64.ceil((scissor.x.to_u64() + scissor.w.to_u64()).to_f64() * d).to_i64()
+    let y1 = std.f64.ceil((scissor.y.to_u64() + scissor.h.to_u64()).to_f64() * d).to_i64()
+    match clamp_scissor_to_bounds(x0, y0, x1 - x0, y1 - y0, pixel_w, pixel_h) {
+        .Some(s) => s,
+        .None => PanelScissor { x: 0u32, y: 0u32, w: 0u32, h: 0u32 },
+    }
+}
+
+priv fn union_opt_rect(cur: Option<RectF64>, next: RectF64) -> Option<RectF64> {
+    match cur {
+        .None => .Some(next),
+        .Some(a) => .Some(RectF64 {
+            x0: min_f64(a.x0, next.x0),
+            y0: min_f64(a.y0, next.y0),
+            x1: max_f64(a.x1, next.x1),
+            y1: max_f64(a.y1, next.y1),
+        }),
+    }
+}
+
+/// Computes the deterministic dirty pixel rectangle between `prev_hash` and `batch`.
+/// Returns an empty rect (`w == 0, h == 0, full == false`) when hashes match.
+pub fn compute_tile_dirty_rect(
+    prev_hash: u64,
+    batch: PanelDrawBatch,
+    pixel_w: u32,
+    pixel_h: u32,
+) -> bm_spatial_console.PanelDirtyRect {
+    if prev_hash == batch.content_hash || pixel_w == 0u32 || pixel_h == 0u32 {
+        return bm_spatial_console.PanelDirtyRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32, full: false }
+    }
+    let has_any = batch.quads.len() > 0u64 || batch.strokes.len() > 0u64 || batch.tris.len() > 0u64
+    if !has_any {
+        return bm_spatial_console.PanelDirtyRect.full_rect(pixel_w, pixel_h)
+    }
+    let scissor_rect = RectF64 {
+        x0: batch.scissor.x.to_f64(),
+        y0: batch.scissor.y.to_f64(),
+        x1: (batch.scissor.x.to_u64() + batch.scissor.w.to_u64()).to_f64(),
+        y1: (batch.scissor.y.to_u64() + batch.scissor.h.to_u64()).to_f64(),
+    }
+    let acc: Option<RectF64> = .None
+    for i in 0u64..batch.quads.len() {
+        let qr = RectF64 {
+            x0: batch.quads[i].rect_x.to_f64(),
+            y0: batch.quads[i].rect_y.to_f64(),
+            x1: batch.quads[i].rect_x.to_f64() + batch.quads[i].rect_w.to_f64(),
+            y1: batch.quads[i].rect_y.to_f64() + batch.quads[i].rect_h.to_f64(),
+        }
+        let pb = quad_bounds(qr, batch.quads[i].shadow_alpha, batch.quads[i].shadow_sigma, batch.quads[i].shadow_offset_y, batch.quads[i].flags)
+        let clipped: Option<RectF64> = if (batch.quads[i].flags & bm_ui_draw.QUAD_FLAG_CLIP) != 0u32
+            && batch.quads[i].clip_w > 0.0f32 && batch.quads[i].clip_h > 0.0f32
+        {
+            let cr = RectF64 {
+                x0: batch.quads[i].clip_x.to_f64(),
+                y0: batch.quads[i].clip_y.to_f64(),
+                x1: batch.quads[i].clip_x.to_f64() + batch.quads[i].clip_w.to_f64(),
+                y1: batch.quads[i].clip_y.to_f64() + batch.quads[i].clip_h.to_f64(),
+            }
+            intersect_rects(pb, cr)
+        } else {
+            .Some(pb)
+        }
+        match clipped {
+            .Some(r) => match intersect_rects(r, scissor_rect) {
+                .Some(ir) => { acc = union_opt_rect(acc, ir) }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    for i in 0u64..batch.strokes.len() {
+        let sx0 = min_f64(batch.strokes[i].p0x.to_f64(), batch.strokes[i].p3x.to_f64())
+        let sy0 = min_f64(batch.strokes[i].p0y.to_f64(), batch.strokes[i].p3y.to_f64())
+        let sx1 = max_f64(batch.strokes[i].p0x.to_f64(), batch.strokes[i].p3x.to_f64())
+        let sy1 = max_f64(batch.strokes[i].p0y.to_f64(), batch.strokes[i].p3y.to_f64())
+        if batch.strokes[i].kind >= bm_ui_draw.STROKE_KIND_QUAD {
+            sx0 = min_f64(sx0, batch.strokes[i].p1x.to_f64())
+            sy0 = min_f64(sy0, batch.strokes[i].p1y.to_f64())
+            sx1 = max_f64(sx1, batch.strokes[i].p1x.to_f64())
+            sy1 = max_f64(sy1, batch.strokes[i].p1y.to_f64())
+        }
+        if batch.strokes[i].kind == bm_ui_draw.STROKE_KIND_CUBIC {
+            sx0 = min_f64(sx0, batch.strokes[i].p2x.to_f64())
+            sy0 = min_f64(sy0, batch.strokes[i].p2y.to_f64())
+            sx1 = max_f64(sx1, batch.strokes[i].p2x.to_f64())
+            sy1 = max_f64(sy1, batch.strokes[i].p2y.to_f64())
+        }
+        let pad = batch.strokes[i].width.to_f64() * 0.5f64 + STROKE_AA_PAD_LOGICAL
+        let sr = RectF64 { x0: sx0 - pad, y0: sy0 - pad, x1: sx1 + pad, y1: sy1 + pad }
+        match intersect_rects(sr, scissor_rect) {
+            .Some(ir) => { acc = union_opt_rect(acc, ir) }
+            .None => {}
+        }
+    }
+    for i in 0u64..batch.tris.len() {
+        let tx0 = min_f64(batch.tris[i].ax.to_f64(), min_f64(batch.tris[i].bx.to_f64(), batch.tris[i].cx.to_f64()))
+        let ty0 = min_f64(batch.tris[i].ay.to_f64(), min_f64(batch.tris[i].by.to_f64(), batch.tris[i].cy.to_f64()))
+        let tx1 = max_f64(batch.tris[i].ax.to_f64(), max_f64(batch.tris[i].bx.to_f64(), batch.tris[i].cx.to_f64()))
+        let ty1 = max_f64(batch.tris[i].ay.to_f64(), max_f64(batch.tris[i].by.to_f64(), batch.tris[i].cy.to_f64()))
+        let tr = RectF64 { x0: tx0, y0: ty0, x1: tx1, y1: ty1 }
+        match intersect_rects(tr, scissor_rect) {
+            .Some(ir) => { acc = union_opt_rect(acc, ir) }
+            .None => {}
+        }
+    }
+    match acc {
+        .None => bm_spatial_console.PanelDirtyRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32, full: false },
+        .Some(r) => {
+            let d = batch.dpr.to_f64()
+            let px0 = std.f64.floor(r.x0 * d).to_i64()
+            let py0 = std.f64.floor(r.y0 * d).to_i64()
+            let px1 = std.f64.ceil(r.x1 * d).to_i64()
+            let py1 = std.f64.ceil(r.y1 * d).to_i64()
+            match clamp_scissor_to_bounds(px0, py0, px1 - px0, py1 - py0, pixel_w, pixel_h) {
+                .None => bm_spatial_console.PanelDirtyRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32, full: false },
+                .Some(s) => {
+                    let is_full = s.x == 0u32 && s.y == 0u32 && s.w == pixel_w && s.h == pixel_h
+                    bm_spatial_console.PanelDirtyRect { x: s.x, y: s.y, w: s.w, h: s.h, full: is_full }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_batch_index(batches: [PanelDrawBatch], panel_id: u32) -> Option<u64> {
+    for i in 0u64..batches.len() {
+        if batches[i].panel_id == panel_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Pairs scheduled Layer 3 `PanelRepaintJob`s with compiled draw batches, enforcing record caps
+/// and cumulative panel texture VRAM bounds.
+pub fn build_panel_raster_plan(
+    pool_jobs: [bm_spatial_console.PanelRepaintJob],
+    batches: [PanelDrawBatch],
+    max_vram_bytes: u64,
+) -> Result<Vec<PanelRasterDispatch>, PanelRasterError> {
+    let out: Vec<PanelRasterDispatch> = []
+    let used_vram = 0u64
+    for ji in 0u64..pool_jobs.len() {
+        let job = pool_jobs[ji]
+        if job.pixel_w == 0u32 || job.pixel_h == 0u32
+            || job.pixel_w > bm_spatial_console.MAX_SURFACE_DIM
+            || job.pixel_h > bm_spatial_console.MAX_SURFACE_DIM
+        {
+            return .Err(.InvalidPanelSize)
+        }
+        let vram = panel_vram_bytes(job.pixel_w, job.pixel_h, job.generate_mips)
+        if max_vram_bytes > 0u64 && !fits_panel_vram_budget(used_vram, job.pixel_w, job.pixel_h, job.generate_mips, max_vram_bytes) {
+            return .Err(.InvalidVramBudget)
+        }
+        used_vram = used_vram + vram
+        let mips = if job.generate_mips { panel_mip_count(job.pixel_w, job.pixel_h) } else { 1u32 }
+        let job_scissor = if job.rect.full {
+            PanelScissor.full(job.pixel_w, job.pixel_h)
+        } else {
+            match clamp_scissor_to_bounds(
+                job.rect.x.to_i64(),
+                job.rect.y.to_i64(),
+                job.rect.w.to_i64(),
+                job.rect.h.to_i64(),
+                job.pixel_w,
+                job.pixel_h,
+            ) {
+                .Some(s) => s,
+                .None => PanelScissor { x: 0u32, y: 0u32, w: 0u32, h: 0u32 },
+            }
+        }
+        match find_batch_index(batches, job.id) {
+            .None => {
+                let d = PanelRasterDispatch {
+                    panel_id: job.id,
+                    pixel_w: job.pixel_w,
+                    pixel_h: job.pixel_h,
+                    dirty_rect: job.rect,
+                    scissor_px: job_scissor,
+                    mip_levels: mips,
+                    vram_bytes: vram,
+                    quad_count: 0u32,
+                    stroke_count: 0u32,
+                    tri_count: 0u32,
+                    byte_count: PACKED_FRAME_BYTES,
+                    content_hash: 0u64,
+                    generate_mips: job.generate_mips,
+                    has_draws: false,
+                }
+                out.push(move d)
+            }
+            .Some(bi) => {
+                let bytes = validate_batch(batches[bi])?
+                let batch_scissor_px = scale_scissor_to_px(batches[bi].scissor, batches[bi].dpr, job.pixel_w, job.pixel_h)
+                let inter_x0 = if job_scissor.x > batch_scissor_px.x { job_scissor.x } else { batch_scissor_px.x }
+                let inter_y0 = if job_scissor.y > batch_scissor_px.y { job_scissor.y } else { batch_scissor_px.y }
+                let jx1 = job_scissor.x.to_u64() + job_scissor.w.to_u64()
+                let jy1 = job_scissor.y.to_u64() + job_scissor.h.to_u64()
+                let bx1 = batch_scissor_px.x.to_u64() + batch_scissor_px.w.to_u64()
+                let by1 = batch_scissor_px.y.to_u64() + batch_scissor_px.h.to_u64()
+                let inter_x1 = if jx1 < bx1 { jx1 } else { bx1 }
+                let inter_y1 = if jy1 < by1 { jy1 } else { by1 }
+                let final_scissor = if inter_x1 > inter_x0.to_u64() && inter_y1 > inter_y0.to_u64() {
+                    PanelScissor {
+                        x: inter_x0,
+                        y: inter_y0,
+                        w: (inter_x1 - inter_x0.to_u64()).to_u32(),
+                        h: (inter_y1 - inter_y0.to_u64()).to_u32(),
+                    }
+                } else {
+                    PanelScissor { x: 0u32, y: 0u32, w: 0u32, h: 0u32 }
+                }
+                let qn = batches[bi].quads.len().to_u32()
+                let sn = batches[bi].strokes.len().to_u32()
+                let tn = batches[bi].tris.len().to_u32()
+                let has_draws = (qn > 0u32 || sn > 0u32 || tn > 0u32) && !final_scissor.is_empty()
+                let d = PanelRasterDispatch {
+                    panel_id: job.id,
+                    pixel_w: job.pixel_w,
+                    pixel_h: job.pixel_h,
+                    dirty_rect: job.rect,
+                    scissor_px: final_scissor,
+                    mip_levels: mips,
+                    vram_bytes: vram,
+                    quad_count: qn,
+                    stroke_count: sn,
+                    tri_count: tn,
+                    byte_count: bytes,
+                    content_hash: batches[bi].content_hash,
+                    generate_mips: job.generate_mips,
+                    has_draws: has_draws,
+                }
+                out.push(move d)
+            }
+        }
+    }
+    .Ok(move out)
+}
