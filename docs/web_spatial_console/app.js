@@ -5,6 +5,10 @@ const STAGE_Y_OFFSET = 0.36;
 const PANEL_DPR = 1.5;
 const CAM_ANIM_INTERVAL_MS = 32;
 const SPARK_CAP = 16;
+const PRIMARY_SWIPE_STEP_PX = 1;
+const PRIMARY_FADE_MS = 260;
+
+const PANEL_BG = ["#080b0f", "#0a0d11", "#0a0d11", "#050607", "#080a0d"];
 
 const PALETTE = {
   bg: "#07090b",
@@ -1557,6 +1561,66 @@ function drawLogsPanel(ctx, snap, logScroll, hoverHit) {
   drawCornerTicks(ctx, 10, 10, W - 20, H - 20, 12, "rgba(255, 255, 255, 0.14)");
 }
 
+function drawPrimaryPanelBackdrop(ctx, panelId, viewW, viewH, pr) {
+  const s = pr.scale;
+  ctx.fillStyle = PANEL_BG[panelId] || "#080b0f";
+  ctx.fillRect(0, 0, viewW, viewH);
+
+  if (panelId === 0) {
+    const step = 32 * s;
+    const major = 128 * s;
+    const ox = ((pr.x % step) + step) % step;
+    const oy = ((pr.y % step) + step) % step;
+    ctx.strokeStyle = "rgba(140, 165, 190, 0.055)";
+    ctx.lineWidth = Math.max(1, s * 0.9);
+    ctx.beginPath();
+    for (let x = ox; x <= viewW; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, viewH); }
+    for (let y = oy; y <= viewH; y += step) { ctx.moveTo(0, y); ctx.lineTo(viewW, y); }
+    ctx.stroke();
+
+    const mx = ((pr.x % major) + major) % major;
+    const my = ((pr.y % major) + major) % major;
+    ctx.strokeStyle = "rgba(140, 165, 190, 0.11)";
+    ctx.beginPath();
+    for (let x = mx; x <= viewW; x += major) { ctx.moveTo(x, 0); ctx.lineTo(x, viewH); }
+    for (let y = my; y <= viewH; y += major) { ctx.moveTo(0, y); ctx.lineTo(viewW, y); }
+    ctx.stroke();
+
+    ctx.fillStyle = "rgba(8, 11, 15, 0.88)";
+    ctx.fillRect(0, pr.y, viewW, 76 * s);
+    ctx.fillStyle = "rgba(8, 11, 15, 0.86)";
+    ctx.fillRect(0, pr.y + (640 - 48) * s, viewW, 48 * s);
+    ctx.fillStyle = PALETTE.line;
+    ctx.fillRect(0, pr.y + 76 * s, viewW, s);
+    ctx.fillRect(0, pr.y + (640 - 48) * s, viewW, s);
+  } else if (panelId === 1) {
+    ctx.fillStyle = PALETTE.panelAlt;
+    ctx.fillRect(0, pr.y, viewW, 92 * s);
+    ctx.fillStyle = PALETTE.line;
+    ctx.fillRect(0, pr.y + 92 * s, viewW, s);
+  } else if (panelId === 2) {
+    ctx.fillStyle = PALETTE.panelAlt;
+    ctx.fillRect(0, pr.y, viewW, 68 * s);
+    ctx.fillRect(0, pr.y + 514 * s, viewW, viewH - (pr.y + 514 * s));
+    ctx.fillStyle = PALETTE.line;
+    ctx.fillRect(0, pr.y + 68 * s, viewW, s);
+    ctx.fillRect(0, pr.y + 514 * s, viewW, s);
+  } else if (panelId === 4) {
+    ctx.fillStyle = "#0e1217";
+    ctx.fillRect(0, pr.y, viewW, 72 * s);
+    ctx.fillStyle = PALETTE.line;
+    ctx.fillRect(0, pr.y + 72 * s, viewW, s);
+  }
+}
+
+function getPrimaryPanelRect(panelId, viewW, viewH) {
+  const spec = PANEL_SPECS[panelId] || PANEL_SPECS[0];
+  const scale = Math.min(viewW / spec.logicalW, viewH / spec.logicalH);
+  const w = spec.logicalW * scale;
+  const h = spec.logicalH * scale;
+  return { x: (viewW - w) * 0.5, y: (viewH - h) * 0.5, w, h, scale, viewW, viewH };
+}
+
 function showFallback(reason) {
   const card = document.getElementById("webgpu-fallback");
   const p = document.getElementById("fallback-reason");
@@ -1606,7 +1670,11 @@ function createWasmClient(instance) {
 }
 
 async function boot() {
+  const stageRoot = document.getElementById("stage-root");
   const canvas = document.getElementById("console-canvas");
+  const primaryStage = document.getElementById("primary-stage");
+  const primaryCanvas = document.getElementById("primary-canvas");
+  const primaryCtx = primaryCanvas.getContext("2d", { alpha: false });
   if (!navigator.gpu) {
     showFallback("This browser does not expose WebGPU (navigator.gpu is unavailable).");
     return;
@@ -1671,17 +1739,25 @@ async function boot() {
   });
   let lastSparkMs = snap.now_ms;
 
-  // View state: "overview" (custom wide pullback framing all 5 panels) or "wasm" (bookmark/inspect/swivel)
-  let viewMode = "overview";
+  // View state synced directly from WASM snap.mode: "primary" | "overview" (swivel 3D Arc) | "wasm" (bookmark/inspect)
+  let viewMode = snap.mode === "primary" ? "primary" : snap.mode === "swivel" ? "overview" : "wasm";
   let overviewYaw = 0;
   let overviewPitch = 0;
+  let arcTransitionUntilMs = 0;
+  let primaryDirty = true;
+  let gpuDirty = true;
+  let lastPrimaryCamMs = 0;
+  let lastPrimaryKey = "";
+  let primaryCssW = 1280;
+  let primaryCssH = 674;
+  let primaryDpr = 1;
 
   // Smoothed displayed camera
   const dispCam = {
     eye: [...OVERVIEW_CAM.eye],
     target: [...OVERVIEW_CAM.target],
     fov: OVERVIEW_CAM.fov,
-    glare: OVERVIEW_CAM.glare,
+    glare: snap.camera.glare,
   };
 
   let hoverHit = null;
@@ -1697,6 +1773,7 @@ async function boot() {
 
   const ecDot = document.getElementById("ec-dot");
   const ecId = document.getElementById("ec-id");
+  const arcTopLabel = document.getElementById("arc-top-label");
   const tlDot = document.getElementById("tl-alert-dot");
   const tlSector = document.getElementById("tl-sector");
   const inspectChip = document.getElementById("inspect-chip");
@@ -1704,12 +1781,35 @@ async function boot() {
   const perfChip = document.getElementById("perf-chip");
   const liveStatus = document.getElementById("live-status");
   const dockButtons = Array.from(document.querySelectorAll(".dock-btn[data-bm]"));
+  const prevBtn = document.getElementById("btn-prev");
+  const nextBtn = document.getElementById("btn-next");
+
+  function syncViewModeFromSnap() {
+    const nextMode = snap.mode === "primary" ? "primary" : snap.mode === "swivel" ? "overview" : "wasm";
+    if (nextMode !== viewMode) {
+      arcTransitionUntilMs = performance.now() + PRIMARY_FADE_MS;
+      if (nextMode === "primary") {
+        primaryDirty = true;
+      } else {
+        gpuDirty = true;
+        forceAllRepaint = true;
+      }
+      viewMode = nextMode;
+    }
+  }
 
   function updateSize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(320, Math.round(window.innerWidth * dpr));
     const h = Math.max(200, Math.round(window.innerHeight * dpr));
     stage.resize(w, h);
+    const pRect = primaryStage.getBoundingClientRect();
+    primaryCssW = Math.max(320, Math.round(pRect.width || window.innerWidth));
+    primaryCssH = Math.max(200, Math.round(pRect.height || Math.max(200, window.innerHeight - 46)));
+    primaryDpr = dpr;
+    primaryCanvas.width = Math.round(primaryCssW * primaryDpr);
+    primaryCanvas.height = Math.round(primaryCssH * primaryDpr);
+    primaryDirty = true;
   }
   updateSize();
   window.addEventListener("resize", updateSize);
@@ -1725,12 +1825,30 @@ async function boot() {
     }
     if (tlSector) tlSector.textContent = sel.zone;
 
-    const activeBm = viewMode === "overview" ? "overview" : String(snap.camera.active_panel);
+    const isPrimary = viewMode === "primary";
+    const isArc = !isPrimary;
+    primaryStage.classList.toggle("is-hidden", isArc);
+    stageRoot.classList.toggle("is-arc", isArc);
+    if (arcTopLabel) arcTopLabel.hidden = isPrimary;
+
+    const activePid = isPrimary ? snap.primary_panel : snap.camera.active_panel;
+    const activeBm = viewMode === "overview" ? "overview" : String(activePid);
+    const updated = snap.updated_panels || [0, 0, 0, 0, 0];
     for (const btn of dockButtons) {
-      const on = btn.dataset.bm === activeBm;
+      const bm = btn.dataset.bm;
+      const on = bm === activeBm;
       btn.classList.toggle("active", on);
-      btn.setAttribute("aria-selected", on ? "true" : "false");
+      if (bm === "overview") {
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      } else {
+        btn.setAttribute("aria-selected", on ? "true" : "false");
+        const idx = Number(bm);
+        btn.classList.toggle("has-update", (updated[idx] || 0) > 0);
+      }
     }
+
+    if (prevBtn) prevBtn.disabled = false;
+    if (nextBtn) nextBtn.disabled = false;
 
     const inInspect = viewMode === "wasm" && snap.camera.mode === "inspect";
     if (inspectChip) {
@@ -1739,24 +1857,73 @@ async function boot() {
         inspectChipLabel.textContent = `Inspect · ${PANEL_SPECS[snap.camera.active_panel]?.title ?? ""}`;
       }
     }
-    document.getElementById("btn-inspect")?.classList.toggle("active", inInspect);
   }
 
   function updateAlerts() {
-    // Keep outer stage alerts at 0 to preserve crisp obsidian bezels without neon outer frame
-    // bands or brick-red desk washout; live fault/preview/program tallies render cleanly on each panel.
     for (let id = 0; id < PANEL_SPECS.length; id++) stage.setPanelAlert(id, 0);
   }
 
-  function drawPanel(id, timeS, immediate) {
-    const { canvas: c, ctx } = surfaces[id];
+  function renderPanelContent(ctx, id, timeS) {
     if (id === 0) drawBlueprintPanel(ctx, snap, hoverHit);
     else if (id === 1) drawSchematicPanel(ctx, snap, hoverHit);
     else if (id === 2) drawHealthPanel(ctx, snap, sparkHistory, hoverHit);
     else if (id === 3) drawCamerasPanel(ctx, snap, grainCanvas, timeS, hoverHit);
     else if (id === 4) drawLogsPanel(ctx, snap, logScroll, hoverHit);
+  }
+
+  function drawPanel(id, timeS, immediate) {
+    const { canvas: c, ctx } = surfaces[id];
+    renderPanelContent(ctx, id, timeS);
     stage.uploadCanvasToPanel(id, c, { immediate });
     uploadCounts[id]++;
+  }
+
+  function drawPrimarySlice(id, offsetX, timeS) {
+    const pr = getPrimaryPanelRect(id, primaryCssW, primaryCssH);
+    primaryCtx.save();
+    primaryCtx.beginPath();
+    primaryCtx.rect(offsetX, 0, primaryCssW, primaryCssH);
+    primaryCtx.clip();
+    primaryCtx.translate(offsetX, 0);
+    drawPrimaryPanelBackdrop(primaryCtx, id, primaryCssW, primaryCssH, pr);
+    primaryCtx.translate(pr.x, pr.y);
+    primaryCtx.scale(pr.scale, pr.scale);
+    renderPanelContent(primaryCtx, id, timeS);
+    primaryCtx.restore();
+  }
+
+  function renderPrimaryView(nowMs) {
+    const timeS = nowMs * 0.001;
+    const sw = snap.swipe;
+    primaryCtx.setTransform(primaryDpr, 0, 0, primaryDpr, 0, 0);
+
+    if (sw && sw.active) {
+      const fromId = sw.from;
+      const toId = sw.to;
+      const prog = Math.max(0, Math.min(1, sw.progress));
+      const dir = sw.dir < 0 ? -1 : 1;
+      const fromX = -dir * prog * primaryCssW;
+      const toX = dir * (1 - prog) * primaryCssW;
+      drawPrimarySlice(fromId, fromX, timeS);
+      drawPrimarySlice(toId, toX, timeS);
+
+      const divX = dir > 0 ? toX : fromX;
+      if (divX > 0 && divX < primaryCssW) {
+        const sg = primaryCtx.createLinearGradient(divX - 18, 0, divX + 18, 0);
+        sg.addColorStop(0, "rgba(0, 0, 0, 0)");
+        sg.addColorStop(0.5, "rgba(0, 0, 0, 0.52)");
+        sg.addColorStop(1, "rgba(0, 0, 0, 0)");
+        primaryCtx.fillStyle = sg;
+        primaryCtx.fillRect(divX - 18, 0, 36, primaryCssH);
+        primaryCtx.fillStyle = "rgba(255, 113, 61, 0.34)";
+        primaryCtx.fillRect(Math.round(divX), 0, 1, primaryCssH);
+      }
+      primaryDirty = false;
+      return;
+    }
+
+    drawPrimarySlice(snap.primary_panel, 0, timeS);
+    primaryDirty = false;
   }
 
   function flushDirtyPanels(nowMs, immediate = false) {
@@ -1767,25 +1934,53 @@ async function boot() {
         arr.push(e.temp_c);
         if (arr.length > SPARK_CAP) arr.shift();
       });
+      primaryDirty = true;
     }
 
     const timeS = nowMs * 0.001;
+    const sw = snap.swipe;
+    const needGpu = immediate || gpuDirty || viewMode !== "primary";
+    let anyWasmPaint = false;
+
     for (let id = 0; id < PANEL_SPECS.length; id++) {
       const p = snap.panels[id];
       const wasmPainted = p.paints !== lastPaints[id];
-      if (id === 3) {
-        if (forceAllRepaint || (nowMs - lastCamAnimMs >= CAM_ANIM_INTERVAL_MS)) {
-          lastCamAnimMs = nowMs;
+      if (wasmPainted) anyWasmPaint = true;
+      if (needGpu) {
+        if (id === 3) {
+          if (forceAllRepaint || (nowMs - lastCamAnimMs >= CAM_ANIM_INTERVAL_MS)) {
+            lastCamAnimMs = nowMs;
+            lastPaints[id] = p.paints;
+            drawPanel(id, timeS, immediate);
+          }
+        } else if (forceAllRepaint || wasmPainted || hoverDirtyPanel === id) {
           lastPaints[id] = p.paints;
           drawPanel(id, timeS, immediate);
         }
-      } else if (forceAllRepaint || wasmPainted || hoverDirtyPanel === id) {
+      } else if (wasmPainted) {
         lastPaints[id] = p.paints;
-        drawPanel(id, timeS, immediate);
       }
     }
+
+    if (needGpu) {
+      gpuDirty = false;
+      forceAllRepaint = false;
+    }
+
+    const activeCamVisible = snap.primary_panel === 3 || (sw && sw.active && (sw.from === 3 || sw.to === 3));
+    const camTick = activeCamVisible && (nowMs - lastPrimaryCamMs >= CAM_ANIM_INTERVAL_MS);
+    if (camTick) lastPrimaryCamMs = nowMs;
+
+    const pKey = `${snap.primary_panel}|${sw?.active ? 1 : 0}|${sw?.from}|${sw?.to}|${sw?.progress?.toFixed(3)}|${snap.selected.idx}|${snap.selected.isolated ? 1 : 0}|${snap.selected.alert_acked ? 1 : 0}|${snap.blueprint.exploded ? 1 : 0}|${snap.blueprint.explode_t?.toFixed(3)}|${snap.blueprint.zoom?.toFixed(3)}|${snap.cameras.solo}|${snap.logs.filter}|${snap.logs.entity_scoped ? 1 : 0}|${snap.logs.total}|${logScroll}|${hoverHit?.panelId ?? -1}`;
+    if (pKey !== lastPrimaryKey || anyWasmPaint || hoverDirtyPanel >= 0) {
+      lastPrimaryKey = pKey;
+      primaryDirty = true;
+    }
+
+    if ((viewMode === "primary" || nowMs < arcTransitionUntilMs) && (immediate || primaryDirty || camTick || (sw && sw.active))) {
+      renderPrimaryView(nowMs);
+    }
     hoverDirtyPanel = -1;
-    forceAllRepaint = false;
   }
 
   function desiredCamera() {
@@ -1839,11 +2034,15 @@ async function boot() {
     const name = String(actionObj.action || "");
     if (name === "overview") {
       if (snap.camera.mode === "inspect") wasm.dispatchAgentJson({ action: "exit_inspect" });
-      viewMode = "overview";
+      wasm.setMode(0, snap.primary_panel);
       overviewYaw = 0;
       overviewPitch = 0;
       wasm.step(16);
       snap = wasm.getSnapshot();
+      syncViewModeFromSnap();
+      gpuDirty = true;
+      forceAllRepaint = true;
+      updateAlerts();
       syncHud();
       return { accepted: true, code: "ok", snapshot: snap };
     }
@@ -1853,18 +2052,24 @@ async function boot() {
     }
     const ok = wasm.dispatchAgentJson(payload);
     if (ok) {
-      if (payload.action === "bookmark" || payload.action === "inspect_panel" || payload.action === "swivel") {
-        viewMode = "wasm";
-      } else if (payload.action === "reset_console") {
-        viewMode = "overview";
+      if (payload.action === "reset_console") {
         overviewYaw = 0;
         overviewPitch = 0;
         logScroll = 0;
       }
-      // Step twice so EventDriven cross-panel fan-out paints within the same action call.
-      wasm.step(16);
-      wasm.step(16);
+      const isSwipe = payload.action === "swipe_next" || payload.action === "swipe_prev";
+      if (!isSwipe) {
+        // Step twice so EventDriven cross-panel fan-out paints within the same action call.
+        wasm.step(16);
+        wasm.step(16);
+      }
       snap = wasm.getSnapshot();
+      syncViewModeFromSnap();
+      primaryDirty = true;
+      if (viewMode !== "primary") {
+        gpuDirty = true;
+        forceAllRepaint = true;
+      }
       updateAlerts();
       syncHud();
       if (liveStatus) {
@@ -1961,8 +2166,118 @@ async function boot() {
     return hit;
   }
 
+  function primaryPointerToLocal(ev, panelId = snap.primary_panel) {
+    const rect = primaryCanvas.getBoundingClientRect();
+    const px = ev.clientX - rect.left;
+    const py = ev.clientY - rect.top;
+    const pr = getPrimaryPanelRect(panelId, rect.width, rect.height);
+    if (px < pr.x || px > pr.x + pr.w || py < pr.y || py > pr.y + pr.h) return null;
+    const u = Math.max(0, Math.min(1, (px - pr.x) / pr.w));
+    const v = Math.max(0, Math.min(1, (py - pr.y) / pr.h));
+    const spec = PANEL_SPECS[panelId] || PANEL_SPECS[0];
+    return { panelId, u, v, nx: u * 2 - 1, ny: 1 - v * 2, lx: u * spec.logicalW, ly: v * spec.logicalH };
+  }
+
+  function updatePrimaryHoverFromEvent(ev) {
+    const hit = primaryPointerToLocal(ev);
+    if (hit) {
+      if (hoverHit?.panelId !== hit.panelId || Math.abs((hoverHit?.lx ?? -999) - hit.lx) > 0.5 || Math.abs((hoverHit?.ly ?? -999) - hit.ly) > 0.5) {
+        hoverDirtyPanel = hit.panelId;
+        primaryDirty = true;
+      }
+      hoverHit = hit;
+      wasm.pointerMove(hit.nx, hit.ny);
+    } else if (hoverHit) {
+      hoverDirtyPanel = hoverHit.panelId;
+      hoverHit = null;
+      primaryDirty = true;
+    }
+    return hit;
+  }
+
+  function triggerPrimaryClick(hit) {
+    if (!hit) return;
+    wasm.pointerDown(hit.nx, hit.ny);
+    wasm.pointerUp(hit.nx, hit.ny);
+    wasm.step(16);
+    wasm.step(16);
+    snap = wasm.getSnapshot();
+    syncViewModeFromSnap();
+    primaryDirty = true;
+    updateAlerts();
+    syncHud();
+    if (liveStatus) {
+      liveStatus.textContent = `${snap.selected.id} ${snap.selected.status}`;
+    }
+  }
+
+  primaryCanvas.addEventListener("pointermove", (ev) => {
+    if (dragState && dragState.surface === "primary") {
+      const dx = ev.clientX - dragState.x;
+      const dy = ev.clientY - dragState.y;
+      dragState.x = ev.clientX;
+      dragState.y = ev.clientY;
+      dragState.totalDx += dx;
+      dragState.totalDy += dy;
+      dragState.dist += Math.hypot(dx, dy);
+      if (dragState.dist > 6) primaryCanvas.classList.add("dragging");
+      if (!dragState.swiped && Math.abs(dragState.totalDx) > Math.abs(dragState.totalDy) * 1.15 && Math.abs(dx) > 0) {
+        wasm.scroll(-dx * PRIMARY_SWIPE_STEP_PX, 0);
+        const nextSnap = wasm.getSnapshot();
+        if (nextSnap.primary_panel !== snap.primary_panel || (nextSnap.swipe && nextSnap.swipe.active)) {
+          dragState.swiped = true;
+        }
+        snap = nextSnap;
+        syncViewModeFromSnap();
+        primaryDirty = true;
+        syncHud();
+      }
+      return;
+    }
+    if (viewMode === "primary" && !(snap.swipe && snap.swipe.active)) {
+      updatePrimaryHoverFromEvent(ev);
+    }
+  });
+
+  primaryCanvas.addEventListener("pointerdown", (ev) => {
+    primaryCanvas.focus({ preventScroll: true });
+    dragState = { surface: "primary", x: ev.clientX, y: ev.clientY, totalDx: 0, totalDy: 0, dist: 0, swiped: false };
+    primaryCanvas.setPointerCapture?.(ev.pointerId);
+  });
+
+  primaryCanvas.addEventListener("pointerup", (ev) => {
+    primaryCanvas.releasePointerCapture?.(ev.pointerId);
+    primaryCanvas.classList.remove("dragging");
+    const wasClick = dragState && dragState.surface === "primary" && !dragState.swiped && dragState.dist <= 6;
+    dragState = null;
+    if (wasClick && viewMode === "primary") {
+      const hit = updatePrimaryHoverFromEvent(ev);
+      if (hit) triggerPrimaryClick(hit);
+    }
+  });
+
+  primaryCanvas.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    if (viewMode !== "primary") return;
+    if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) && Math.abs(ev.deltaX) > 2) {
+      wasm.scroll(ev.deltaX, -ev.deltaY);
+      snap = wasm.getSnapshot();
+      syncViewModeFromSnap();
+      primaryDirty = true;
+      syncHud();
+    } else if (snap.primary_panel === 4) {
+      logScroll = Math.max(0, Math.min(12, logScroll + (ev.deltaY < 0 ? 1 : -1)));
+      primaryDirty = true;
+    } else if (snap.primary_panel === 0) {
+      wasm.scroll(0, -ev.deltaY * 0.01);
+      wasm.step(16);
+      snap = wasm.getSnapshot();
+      primaryDirty = true;
+    }
+  }, { passive: false });
+
   canvas.addEventListener("pointermove", (ev) => {
-    if (dragState) {
+    if (dragState && dragState.surface === "arc") {
       const dx = ev.clientX - dragState.x;
       const dy = ev.clientY - dragState.y;
       dragState.dist += Math.hypot(dx, dy);
@@ -1987,18 +2302,21 @@ async function boot() {
 
   canvas.addEventListener("pointerdown", (ev) => {
     canvas.focus({ preventScroll: true });
-    dragState = { x: ev.clientX, y: ev.clientY, dist: 0 };
+    dragState = { surface: "arc", x: ev.clientX, y: ev.clientY, dist: 0 };
     canvas.setPointerCapture?.(ev.pointerId);
   });
 
   canvas.addEventListener("pointerup", (ev) => {
     canvas.releasePointerCapture?.(ev.pointerId);
     canvas.classList.remove("dragging");
-    const wasClick = dragState && dragState.dist <= 6;
+    const wasClick = dragState && dragState.surface === "arc" && dragState.dist <= 6;
     dragState = null;
     if (wasClick) {
       const hit = updateHoverFromEvent(ev);
-      if (hit) handleCanvasClick(hit);
+      if (hit) {
+        if (viewMode === "overview") executeConsoleAction({ action: "primary", panel_id: hit.panelId });
+        else handleCanvasClick(hit);
+      }
     }
   });
 
@@ -2029,12 +2347,40 @@ async function boot() {
     }
   }, { passive: false });
 
+  function dispatchKeyToWasm(code, skipBurst = false) {
+    wasm.key(code, 1, 0);
+    if (!skipBurst) wasm.step(16);
+    snap = wasm.getSnapshot();
+    syncViewModeFromSnap();
+    primaryDirty = true;
+    if (viewMode !== "primary") {
+      gpuDirty = true;
+      forceAllRepaint = true;
+    }
+    updateAlerts();
+    syncHud();
+  }
+
   window.addEventListener("keydown", (ev) => {
     if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA")) return;
-    if (ev.key === "0" || ev.key === "Home") {
-      executeConsoleAction({ action: "overview" });
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      if (viewMode === "primary") dispatchKeyToWasm(37, true);
+      else executeConsoleAction({ action: "swipe_prev" });
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      if (viewMode === "primary") dispatchKeyToWasm(39, true);
+      else executeConsoleAction({ action: "swipe_next" });
+    } else if (ev.key === "0" || ev.key === "Home") {
+      overviewYaw = 0;
+      overviewPitch = 0;
+      dispatchKeyToWasm(48, false);
+    } else if (ev.key === "w" || ev.key === "W") {
+      overviewYaw = 0;
+      overviewPitch = 0;
+      dispatchKeyToWasm(87, false);
     } else if (ev.key >= "1" && ev.key <= "5") {
-      executeConsoleAction({ action: "bookmark", panel_id: Number(ev.key) - 1 });
+      dispatchKeyToWasm(49 + Number(ev.key) - 1, false);
     } else if (ev.key === "f" || ev.key === "F") {
       const pid = hoverHit ? hoverHit.panelId : snap.camera.active_panel;
       executeConsoleAction({ action: "inspect_panel", panel_id: pid });
@@ -2042,12 +2388,13 @@ async function boot() {
       if (snap.camera.mode === "inspect") {
         executeConsoleAction({ action: "exit_inspect" });
       } else if (viewMode === "wasm") {
-        executeConsoleAction({ action: "overview" });
+        executeConsoleAction({ action: "primary", panel_id: snap.camera.active_panel });
+      } else if (viewMode === "overview") {
+        executeConsoleAction({ action: "toggle_overview" });
       }
     } else if (ev.key === "Tab") {
       ev.preventDefault();
-      const next = (snap.camera.active_panel + 1) % 5;
-      executeConsoleAction({ action: "bookmark", panel_id: next });
+      executeConsoleAction({ action: "swipe_next" });
     } else if (ev.key === "e" || ev.key === "E") {
       executeConsoleAction({ action: "toggle_explode" });
     } else if (ev.key === "i" || ev.key === "I") {
@@ -2068,23 +2415,24 @@ async function boot() {
   for (const btn of dockButtons) {
     btn.addEventListener("click", () => {
       const bm = btn.dataset.bm;
-      if (bm === "overview") executeConsoleAction({ action: "overview" });
-      else executeConsoleAction({ action: "bookmark", panel_id: Number(bm) });
+      if (bm === "overview") {
+        overviewYaw = 0;
+        overviewPitch = 0;
+        executeConsoleAction({ action: "toggle_overview" });
+      } else {
+        executeConsoleAction({ action: "primary", panel_id: Number(bm) });
+      }
     });
   }
-  document.getElementById("btn-inspect")?.addEventListener("click", () => {
-    executeConsoleAction({ action: "inspect_panel", panel_id: snap.camera.active_panel });
-  });
-  document.getElementById("btn-exit")?.addEventListener("click", () => {
-    if (snap.camera.mode === "inspect") executeConsoleAction({ action: "exit_inspect" });
-    else executeConsoleAction({ action: "overview" });
-  });
+  prevBtn?.addEventListener("click", () => executeConsoleAction({ action: "swipe_prev" }));
+  nextBtn?.addEventListener("click", () => executeConsoleAction({ action: "swipe_next" }));
 
-  // Wire universal agent-bridge with direct WASM action routing
+  // Wire universal agent-bridge with direct WASM action routing (11 existing + 4 Q70 actions)
   const consoleActions = new Set([
     "pivot_panel", "bookmark", "inspect_panel", "exit_inspect",
     "select_entity", "toggle_explode", "toggle_isolate", "ack_alert",
     "solo_camera", "log_filter", "swivel", "reset_console", "overview",
+    "primary", "swipe_next", "swipe_prev", "toggle_overview",
   ]);
   const api = {
     version: "1.0",
@@ -2094,6 +2442,11 @@ async function boot() {
       stage: stage.getStats(),
       uploadCounts: [...uploadCounts],
       viewMode,
+      mode: snap.mode,
+      primaryPanel: snap.primary_panel,
+      swipe: snap.swipe,
+      updatedPanels: snap.updated_panels,
+      glare: snap.camera.glare,
       avgFrameMs: frameTimes.length ? +(frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length).toFixed(2) : 0,
       avgFps: frameTimes.length ? +(1000 / Math.max(0.1, frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length)).toFixed(1) : 0,
       camera: { ...dispCam },
@@ -2101,6 +2454,14 @@ async function boot() {
     projectPanelPoint: (panelId, lx, ly) => {
       const spec = PANEL_SPECS[panelId];
       if (!spec) return null;
+      if (viewMode === "primary") {
+        const rect = primaryCanvas.getBoundingClientRect();
+        const pr = getPrimaryPanelRect(panelId, rect.width, rect.height);
+        return {
+          x: rect.left + pr.x + (lx / spec.logicalW) * pr.w,
+          y: rect.top + pr.y + (ly / spec.logicalH) * pr.h,
+        };
+      }
       const u = lx / spec.logicalW;
       const v = ly / spec.logicalH;
       let lp;
@@ -2130,6 +2491,8 @@ async function boot() {
     },
     forceRepaint: () => {
       forceAllRepaint = true;
+      gpuDirty = true;
+      primaryDirty = true;
       flushDirtyPanels(performance.now(), true);
       stage.renderFrame({ timeS: performance.now() * 0.001 });
     },
@@ -2148,7 +2511,7 @@ async function boot() {
     };
   }
 
-  // Initial draw with all 5 mipmapped panels populated immediately
+  // Initial draw: prime both WebGPU 3D Arc stage and crisp full-window primary view
   updateAlerts();
   syncHud();
   flushDirtyPanels(performance.now(), true);
@@ -2158,6 +2521,8 @@ async function boot() {
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(() => {
       forceAllRepaint = true;
+      gpuDirty = true;
+      primaryDirty = true;
       flushDirtyPanels(performance.now(), true);
     });
   }
@@ -2170,12 +2535,15 @@ async function boot() {
 
     wasm.step(dtMs);
     snap = wasm.getSnapshot();
+    syncViewModeFromSnap();
     updateAlerts();
     flushDirtyPanels(now, false);
-    applyCameraStep(dtMs * 0.001, false);
-    stage.renderFrame({ timeS: now * 0.001 });
+    if (viewMode !== "primary" || now < arcTransitionUntilMs) {
+      applyCameraStep(dtMs * 0.001, false);
+      stage.renderFrame({ timeS: now * 0.001 });
+    }
 
-    if (now - lastPerfUiTs > 250) {
+    if (now - lastPerfUiTs > 120) {
       lastPerfUiTs = now;
       const avgMs = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
       const fps = Math.round(1000 / Math.max(1, avgMs));
