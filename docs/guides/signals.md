@@ -98,6 +98,8 @@ The request asks for instantaneous readings (statistic 00011) for discharge (000
 
 [Open Recorder](../web_signals_studio/recorder/) at Mount St. Helens. The four point sources contain 655,613 sampled returns from a [USGS 3DEP survey](../web_signals_studio/data/README.md). The lit band follows the times recorded at the returns. The survey provides no aircraft track.
 
+Choose **Play tour** or press **Shift+T** to orbit the survey, follow the sequence of returns, then compare intensity and elevation in profile. On surveys with multiple strips, the last view isolates your strip. The tour uses the survey you have open and preserves your cursor and interval. Pause with **Space**, step with **Left** and **Right**, and return with **Escape**.
+
 1. Choose a **Strip**. Use **Play** or Space to run through its returns. Drag to orbit, Shift-drag to pan, scroll to zoom and press **R** to reset. Use **1–3** for Orbit, Top and Side. Press **T** to color by elevation, intensity, scan angle, classification or recorded RGB when present.
 2. Select a point or click in the footprint to inspect coordinates, elevation, scan angle, intensity and class. **Context** shows or hides other strips. Select the elevation profile to inspect an individual return within the last 0.3 seconds. On a narrow screen, choose **Details** to see the footprint and profile.
 3. Drag the timeline to inspect a moment. Shift-drag to select an interval or use the handles. Use the arrow keys to step by return, Home and End to reach the first or last return, and Page Up and Page Down to move by 5% of the duration. Use **Loop** to repeat the interval, or **Full strip** to restore its limits.
@@ -108,6 +110,8 @@ Use **Open** for timed LAS 1.2–1.4 or LAZ. Formats 0 and 2 lack GPS times. Use
 ## Record devices
 
 [Try the loopback recording](../web_signals_studio/recorder/bench.html) before connecting a source. This sample uses generated readings sent through a real pseudo-terminal and local UDP sockets. Each of 160 scans has 360 rays. Select a dot in **History** to inspect that ray and time in **Sweep**. X and Y are sensor-local metres. Height in History represents elapsed time. Each sweep retains the scanner frame in which it was measured. No georeferencing or pose alignment is inferred from a nearby GPS fix.
+
+Choose **Play tour** or press **Shift+T** to see the views supported by the current take. The loopback example goes from scan history through a single sweep to a track and a sensor trace. Recordings with camera frames can show those too. The tour reads recorded samples and never requests access to a device.
 
 **Connect** offers three independent inputs. Access begins only when you choose a source. The browser can use device permissions on HTTPS or localhost.
 
