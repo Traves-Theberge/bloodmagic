@@ -426,3 +426,168 @@ fn bm_silk_sheen_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, t: vec3<f32>, ro
   let graze = bm_pow_safe(1.0 - ndv, 2.2);
   return min(d_sheen * (0.25 + 0.75 * graze) * ndl / max(4.0 * ndv * max(ndl, 0.15), 1e-3), 16.0);
 }
+
+// v5 — Painterly, sculptural & volumetric shading helpers.
+
+fn bm_sss_wrap(n_dot_l: f32, wrap: f32, scatter_rgb: vec3<f32>, micro_pore: f32) -> vec3<f32> {
+  let ndl = clamp(n_dot_l, -1.0, 1.0);
+  let w = clamp(wrap, 0.0, 1.0);
+  let pore = clamp(micro_pore, 0.0, 1.0);
+  let sc = clamp(scatter_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lambert = max(ndl, 0.0);
+  let diff_w = clamp((ndl + w) / (1.0 + w), 0.0, 1.0);
+  let pore_atten = 1.0 - 0.22 * pore * (0.4 + 0.6 * lambert);
+  let base_diff = mix(lambert, diff_w * (1.0 - 0.45 * w * (1.0 - lambert)), select(1.0, 0.0, w <= 0.0)) * pore_atten;
+  let term_center = -0.12 * w;
+  let term_width = max(0.18 + 0.32 * w, 0.12);
+  let dist = (ndl - term_center) / term_width;
+  let bleed = exp(-dist * dist * 2.2) * smoothstep(-max(w, 0.01), 0.02, ndl) * (0.72 * w) * pore_atten;
+  let energy_norm = 1.0 / (1.0 + 0.30 * w);
+  return clamp((vec3<f32>(base_diff) + sc * bleed) * energy_norm, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn bm_cloth_fold_height(uv: vec2<f32>, d: vec2<f32>, perp: vec2<f32>, freq: f32, t: f32) -> f32 {
+  let p = vec2<f32>(dot(uv, perp) * freq, dot(uv, d) * freq * 0.42);
+  let w = vec2<f32>(
+    bm_fbm4(p * 0.55 + vec2<f32>(0.0, t * 0.14)),
+    bm_fbm4(p * 0.55 + vec2<f32>(4.3, 1.9 - t * 0.10))
+  ) - vec2<f32>(0.5);
+  let sway = 0.28 * sin(p.y * 0.85 + t * 0.65) + 0.85 * w.x;
+  let ph1 = p.x * BM_TAU * 0.5 + sway * 1.45;
+  let o1 = sin(ph1) + 0.22 * sin(ph1 * 2.0 + 0.65);
+  let o2 = 0.48 * sin(p.x * BM_TAU * 1.07 + w.x * 2.2 + w.y * 0.9 - p.y * 0.65);
+  let o3 = 0.22 * sin(p.x * BM_TAU * 2.13 + w.y * 2.8 + p.y * 1.15);
+  return (o1 + o2 + o3) * (1.0 / 1.92);
+}
+
+fn bm_cloth_fold_normal(uv: vec2<f32>, drape_dir: vec2<f32>, fold_freq: f32, crease_depth: f32, t: f32) -> vec3<f32> {
+  let dl2 = dot(drape_dir, drape_dir);
+  let d = select(vec2<f32>(0.0, 1.0), drape_dir * inverseSqrt(max(dl2, 1e-12)), dl2 > 1e-10);
+  let perp = vec2<f32>(-d.y, d.x);
+  let freq = clamp(fold_freq, 0.25, 64.0);
+  let depth = clamp(crease_depth, 0.0, 4.0);
+  let eps = clamp(0.015 / freq, 0.0008, 0.015);
+  let inv2e = 0.5 / eps;
+  let gx = (bm_cloth_fold_height(uv + vec2<f32>(eps, 0.0), d, perp, freq, t) - bm_cloth_fold_height(uv - vec2<f32>(eps, 0.0), d, perp, freq, t)) * inv2e;
+  let gy = (bm_cloth_fold_height(uv + vec2<f32>(0.0, eps), d, perp, freq, t) - bm_cloth_fold_height(uv - vec2<f32>(0.0, eps), d, perp, freq, t)) * inv2e;
+  let k = depth * 0.12 / max(freq * 0.25, 0.5);
+  return bm_safe_norm(vec3<f32>(-gx * k, -gy * k, 1.0));
+}
+
+fn bm_hair_strand_aniso(uv: vec2<f32>, tangent: vec2<f32>, view_dir: vec3<f32>, light_dir: vec3<f32>, shift: f32, seed: f32) -> vec2<f32> {
+  let tl2 = dot(tangent, tangent);
+  let t2 = select(vec2<f32>(0.0, 1.0), tangent * inverseSqrt(max(tl2, 1e-12)), tl2 > 1e-10);
+  let n2 = vec2<f32>(-t2.y, t2.x);
+  let u = dot(uv, n2);
+  let v = dot(uv, t2);
+  let sd = seed * 1.37;
+  let curl = (bm_fbm4(vec2<f32>(u * 3.5 + sd, v * 1.8 - sd * 0.6)) - 0.5) * 0.22;
+  let n_coarse = bm_vnoise(vec2<f32>((u + curl * 0.5) * 18.0 + sd, v * 2.4));
+  let n_mid = bm_vnoise(vec2<f32>((u + curl) * 46.0 + sd * 2.3 + 7.1, v * 4.5 + 3.7));
+  let n_fine = bm_vnoise(vec2<f32>((u + curl * 1.3) * 112.0 - sd * 1.7 + 13.3, v * 7.5 - 5.1));
+  let clump = smoothstep(0.18, 0.86, n_coarse * 0.55 + n_mid * 0.45);
+  let alpha = clamp(smoothstep(0.16, 0.72, clump * 0.62 + n_fine * 0.52), 0.0, 1.0);
+  let strand_slope = (n_mid - 0.5) * 0.35 + (n_fine - 0.5) * 0.25;
+  let surf_n = bm_safe_norm(vec3<f32>(n2 * strand_slope, 1.0));
+  let t3 = bm_safe_norm(vec3<f32>(t2, strand_slope * 0.25));
+  let sh = clamp(shift, -1.0, 1.0);
+  let jitter = (n_mid - 0.5) * 0.16 + (n_coarse - 0.5) * 0.12;
+  let t_primary = bm_safe_norm(t3 + surf_n * (sh - 0.08 + jitter));
+  let t_secondary = bm_safe_norm(t3 + surf_n * (sh + 0.14 + jitter * 1.35));
+  let l_dir = bm_safe_norm(light_dir);
+  let h = bm_safe_norm(bm_safe_norm(view_dir) + l_dir);
+  let th1 = clamp(dot(t_primary, h), -1.0, 1.0);
+  let th2 = clamp(dot(t_secondary, h), -1.0, 1.0);
+  let spec1 = bm_pow_safe(sqrt(max(1.0 - th1 * th1, 0.0)), 48.0) * 1.15;
+  let spec2 = bm_pow_safe(sqrt(max(1.0 - th2 * th2, 0.0)), 14.0) * 0.55 * (0.45 + 0.55 * n_mid);
+  let ndl_fade = smoothstep(-0.25, 0.35, dot(surf_n, l_dir));
+  let spec = clamp((spec1 + spec2) * (0.25 + 0.75 * alpha) * ndl_fade, 0.0, 2.0);
+  return vec2<f32>(alpha, spec);
+}
+
+fn bm_painterly_brush(uv: vec2<f32>, flow_dir: vec2<f32>, scale: f32, bristle: f32) -> f32 {
+  let fl2 = dot(flow_dir, flow_dir);
+  let fdir = select(vec2<f32>(1.0, 0.0), flow_dir * inverseSqrt(max(fl2, 1e-12)), fl2 > 1e-10);
+  let perp = vec2<f32>(-fdir.y, fdir.x);
+  let sc = clamp(scale, 0.25, 64.0);
+  let br = clamp(bristle, 0.0, 1.0);
+  let q = vec2<f32>(dot(uv, fdir) * sc * 0.42, dot(uv, perp) * sc * 2.15);
+  let warp = bm_fbm4(q * vec2<f32>(0.55, 0.28)) - 0.5;
+  let qw = vec2<f32>(q.x + warp * 0.65, q.y + warp * 1.15);
+  let dab = bm_vnoise(qw * vec2<f32>(0.65, 1.0) + vec2<f32>(2.7, 5.1));
+  let streak1 = bm_vnoise(vec2<f32>(qw.x * 0.85 + 11.3, qw.y * 5.2 + 3.7));
+  let streak2 = bm_vnoise(vec2<f32>(qw.x * 1.45 - 4.9, qw.y * 11.4 + 9.2));
+  let hair = streak1 * 0.62 + streak2 * 0.38;
+  let impasto = mix(dab, dab * 0.42 + hair * 0.58, br);
+  let dry_gap = smoothstep(0.18 + 0.16 * br, 0.78 - 0.10 * br, impasto);
+  let ridge = (1.0 - abs(hair * 2.0 - 1.0)) * 0.18 * br;
+  return clamp(dry_gap + ridge * (0.4 + 0.6 * dab), 0.0, 1.0);
+}
+
+fn bm_charcoal_grain(uv: vec2<f32>, luma: f32, scale: f32) -> f32 {
+  let l = clamp(luma, 0.0, 1.0);
+  let sc = clamp(scale, 0.5, 256.0);
+  let p = uv * sc;
+  let rot = vec2<f32>(p.x * 0.80 - p.y * 0.60, p.x * 0.60 + p.y * 0.80);
+  let tooth_lo = bm_vnoise(p * 1.05);
+  let tooth_mid = bm_vnoise(rot * 2.65 + vec2<f32>(7.3, 2.9));
+  let tooth_hi = bm_vnoise(vec2<f32>(p.x * 5.3 - p.y * 2.1, p.x * 2.1 + p.y * 5.3) + vec2<f32>(13.1, 4.7));
+  let paper = tooth_lo * 0.44 + tooth_mid * 0.34 + tooth_hi * 0.22;
+  let chisel_p = vec2<f32>(p.x * 0.70710678 + p.y * 0.70710678, -p.x * 0.70710678 + p.y * 0.70710678);
+  let chisel = bm_vnoise(vec2<f32>(chisel_p.x * 0.65, chisel_p.y * 3.4) + vec2<f32>(3.7, 11.9));
+  let grain = mix(paper, chisel, 0.32);
+  let mid_amp = 0.28 + 0.62 * (4.0 * l * (1.0 - l));
+  let modulated = l + (grain - 0.5) * mid_amp;
+  return clamp(mix(modulated, smoothstep(0.14, 0.86, modulated), 0.45), 0.0, 1.0);
+}
+
+fn bm_calligraphy_ribbon(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, w0: f32, w1: f32, pressure: f32) -> vec2<f32> {
+  let pr = clamp(pressure, 0.0, 1.0);
+  let r0 = max(w0, 1e-4);
+  let r1 = max(w1, 1e-4);
+  let base = bm_sd_taper_qbez(p, a, b, c, r0, r1);
+  let r_lin = max(mix(r0, r1, base.y), 1e-4);
+  let center_dist = base.x + r_lin;
+  let swell = 0.55 + (0.60 + 0.55 * pr) * sin(clamp(base.y, 0.0, 1.0) * BM_PI);
+  let r_eff = max(r_lin * swell, 1e-4);
+  let edge_dist = center_dist - r_eff;
+  let rel = abs(center_dist / r_eff);
+  let n_edge = bm_vnoise(vec2<f32>(base.y * 18.0 + pr * 3.1, base.z * 3.5 + 7.4)) - 0.5;
+  let dry_amp = (1.0 - 0.55 * pr) * r_eff * 0.28;
+  let disp_dist = edge_dist + n_edge * dry_amp * smoothstep(0.25, 0.95, rel);
+  let aa = max(r_eff * 0.14, 1e-4);
+  let cov_body = 1.0 - smoothstep(-aa, aa, disp_dist);
+  let dry_gap = 1.0 - smoothstep(0.55, 1.05, rel) * max(n_edge, 0.0) * (1.0 - pr) * 0.65;
+  return vec2<f32>(clamp(cov_body * dry_gap, 0.0, 1.0), edge_dist);
+}
+
+fn bm_volumetric_cloud_layer(uv: vec2<f32>, light_pos: vec2<f32>, density: f32, g: f32, t: f32) -> vec2<f32> {
+  let dens_k = clamp(density, 0.0, 4.0);
+  let g_c = clamp(g, -0.85, 0.85);
+  let drift = vec2<f32>(t * 0.045, t * 0.012);
+  let p = uv * 3.1 + drift;
+  let warp = vec2<f32>(
+    bm_fbm4(p * 0.85 + vec2<f32>(1.7, 9.2)),
+    bm_fbm4(p * 0.85 + vec2<f32>(8.3, 2.8))
+  ) - vec2<f32>(0.5);
+  let f_base = bm_fbm4(p + warp * 1.15);
+  let f_detail = bm_fbm4(p * 2.15 - warp * 0.7 + vec2<f32>(4.1, -3.3));
+  let d = clamp(smoothstep(0.24, 0.86, clamp(f_base * 0.76 + f_detail * 0.28, 0.0, 1.0)) * dens_k, 0.0, 1.0);
+  let to_light = light_pos - uv;
+  let l2 = dot(to_light, to_light);
+  let ldir = select(vec2<f32>(0.0, 1.0), to_light * inverseSqrt(max(l2, 1e-12)), l2 > 1e-10);
+  let f1 = bm_fbm4((uv + ldir * 0.045) * 3.1 + drift + warp * 1.05);
+  let f2 = bm_fbm4((uv + ldir * 0.11) * 3.1 + drift + warp * 0.90);
+  let tau = (smoothstep(0.24, 0.86, f1) * 0.55 + smoothstep(0.24, 0.86, f2) * 0.45) * dens_k * 2.8;
+  let trans = exp(-tau);
+  let powder = 1.0 - exp(-d * 3.2);
+  let r_norm = sqrt(l2);
+  let cos_theta = clamp(1.0 / sqrt(1.0 + r_norm * r_norm * 6.5), -1.0, 1.0);
+  let g2 = g_c * g_c;
+  let denom = max(1.0 + g2 - 2.0 * g_c * cos_theta, 0.04);
+  let hg = (1.0 - g2) / (4.0 * BM_PI * denom * sqrt(denom));
+  let phase = clamp(hg * 0.85 + 0.15, 0.0, 3.5);
+  let silver_edge = (1.0 - smoothstep(0.32, 0.95, d)) * smoothstep(0.02, 0.35, d) * 2.2;
+  let rim = clamp(trans * powder * (0.45 + silver_edge) * phase, 0.0, 4.0);
+  return vec2<f32>(d, rim);
+}
