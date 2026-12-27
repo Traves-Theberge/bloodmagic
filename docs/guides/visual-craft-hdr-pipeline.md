@@ -24,21 +24,22 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 
 | Study | Target Optical / Physics Model | Status |
 | --- | --- | --- |
-| `08` Chromatic Caustic Knot | Instanced 3D Hopf/Lissajous pinched-torus ribbons (8,064 AA segments) + spectral RGB dispersion + bokeh bead trails accumulating in `rgba16float` HDR + AgX | **Shipped** (`study_08_chromatic_knot.wgsl`) |
-| `04` Crimson Vortex Astrolabe | Ping-pong Navier-Stokes curl-noise ink advection + emissive double ring + SDF rune sigils | Queued |
-| `02` Chromatic Filament Torus | Compute micro-filament hair field + GPU bitonic/radix pixel-sorting tails | Queued |
-| `06` Singularity Plume | Kerr-style gravitational lensing raymarch + dense accretion particles + anamorphic flare | Queued |
-| `01` Thermal Topographic Bezel | Raymarched anodized chamfer bezel, glass refraction, and multi-radius thermal isoline bloom | Queued |
-| `07` Gyro Armillary | Analytical SDF / 8× MSAA hidden-line wireframe tubes with depth-cued specular edges | Queued |
-| `03` Gravity Dot Field | Instanced HDR specular perspective lattice with animated normal-slope caustics | Queued |
-| `05` Op-Art Perspective Corridor | Analytical supersampled perspective bands with bank/glide optical parallax and fog | Queued |
+| `08` Chromatic Caustic Knot | Instanced 3D braided hourglass ribbons + 88-bead meridian arcs in `rgba16float` HDR + AgX (`2.8 ms` @ `1080×1080`) | **Shipped** (`study_08_chromatic_knot.wgsl`) |
+| `04` Crimson Vortex Astrolabe | Persistent `512×512` ping-pong curl-noise advection ink + oil specular + SDF double ring + 12 runes + 384 embers (`3.1 ms` @ `960×960`) | **Shipped** (`study_04_crimson_vortex.wgsl`) |
+| `02` Chromatic Filament Torus | 24,576 instanced micro-filaments + hairline shadow grooves + iridescent pixel-sort waterfall (`2.9 ms` @ `768×1366`) | **Shipped** (`study_02_filament_torus.wgsl`) |
+| `06` Singularity Plume | Event horizon iris + relativistic flare + 16,384 jittered directional engraved streamlines (`2.8 ms` @ `864×1080`) | **Shipped** (`study_06_singularity_plume.wgsl`) |
+| `01` Thermal Topographic Bezel | Raymarched anodized chamfer bezel, glass refraction, and multi-radius thermal isoline bloom | Queued (Wave 2) |
+| `07` Gyro Armillary | Hardware `4× MSAA` + `depth24plus` hidden-line wireframe tubes with depth-cued edges | Queued (Wave 2) |
+| `03` Gravity Dot Field | Instanced HDR specular perspective lattice with animated normal-slope caustics | Queued (Wave 2) |
+| `05` Op-Art Perspective Corridor | Analytical supersampled perspective bands with bank/glide optical parallax and fog | Queued (Wave 2) |
 
 ## Tier 3 — Lower-Level Blood & Engine Capability Roadmap
 
-1. **Shared `bm_postfx` GPU/CPU Parity Contract:** unify AgX, dual-Kawase bloom, spectral chromatic aberration, and blue-noise grain parameters across live WebGPU studios and headless Metal / `bm_code_video` MP4 renders.
-2. **Typed Blood-to-WGSL/Metal Shader Pipeline:** lower pure-Blood GPU kernels directly through `bnaga` (`libs/gpu/bm_platform_gpu`) so fragment and compute shaders stay single-source across Metal, Vulkan, DX12, and WebGPU.
-3. **WASM SIMD (`v128` / `f32x4`) & Native SIMD Intrinsics:** accelerate pure-CPU fallback and offline software rendering by `4×–8×` when no GPU adapter is present.
-4. **Perceptual Visual Critique Harness:** pair multi-scale SSIM, HDR bloom-energy ratios, and spatial frequency-spectrum checks with mandatory side-by-side inspection of `[REFERENCE | RENDER | 2.4x DIFF]` plates (never gating on `MAE%` alone on dark renders).
+1. **Shared `bm_postfx` GPU/CPU Parity Contract:** **Shipped** (`pack_postfx_uniforms` + canonical `libs/gpu/bm_postfx/shaders/bm_postfx_hdr.wgsl`, shared with `docs/components/hdr-postfx.wgsl`).
+2. **Multi-Pass Engine (`docs/components/hdr-stage.js`):** **Shipped** (`createPingPong`, `createMsaaPipeline` / `4× MSAA` + `depth24plus`, `createComputePipeline`, `createStorageBuffer`).
+3. **Perceptual Visual Critique Harness:** **Shipped** (`evaluate_perceptual_rgba`: 3-scale MS-SSIM, highlight energy match, and RMS contrast ratio written alongside `vc_eval_diff` metrics).
+4. **Typed Blood-to-WGSL/Metal Shader Pipeline:** lower pure-Blood GPU kernels directly through `bnaga` (`libs/gpu/bm_platform_gpu`).
+5. **WASM SIMD (`v128` / `f32x4`) & Native SIMD Intrinsics:** accelerate pure-CPU fallback and offline rendering by `4×–8×`.
 
 ## Further Reading
 

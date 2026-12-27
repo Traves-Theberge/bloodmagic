@@ -1714,13 +1714,13 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
     name: "Visual Craft Studio",
     tag: "CONTOUR / TORUS / LATTICE / VORTEX / OP-ART / SINGULARITY / ARMILLARY / KNOT",
     primitive: "bm_visual_craft",
-    wasmSize: "76.1 KB",
-    wasmBytes: "77,968 B",
+    wasmSize: "80.0 KB",
+    wasmBytes: "81,939 B",
     gpuMs: "WebGPU HDR",
-    wgslLines: "WebGPU rgba16float HDR + 5-mip dual-Kawase bloom + AgX stage (Study 08: 4,608 instanced AA ribbons + 672 bokeh beads @ 3-8ms 1080p) + 8 pure-Blood CPU fallback studies",
+    wgslLines: "WebGPU rgba16float HDR + ping-pong advection + 4x MSAA + 5-mip Kawase bloom + AgX (Wave 1: Studies 02, 04, 06, 08 @ 2.8-3.1ms) + 8 Blood CPU fallbacks & MS-SSIM",
     href: "./web_visual_craft/",
-    tagline: "Reusable WebGPU linear HDR + dual-Kawase bloom + AgX filmic post-FX stage (Study 08 GPU caustic knot @ 1080x1080) driven by a zero-import Blood WASM uniform packer, plus 8 pure-Blood procedural fallback studies and a 2.4x diff heatmap evaluator.",
-    guarantees: "caps: [] · 0 WASM imports · 13 exports · 76.1 KB · WebGPU HDR + AgX · 8 studies",
+    tagline: "Reusable WebGPU linear HDR + ping-pong simulation + 4x MSAA + AgX stage (Studies 02, 04, 06, 08 live on GPU) paired with a zero-import Blood WASM uniform packer, 3-scale MS-SSIM evaluator, and 8 CPU fallback studies.",
+    guarantees: "caps: [] · 0 WASM imports · 13 exports · 80.0 KB · WebGPU HDR + MS-SSIM · Wave 1 (4/8 GPU)",
     code: `// web_visual_craft — 8 pure Blood studies + live diff heatmap
 vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }

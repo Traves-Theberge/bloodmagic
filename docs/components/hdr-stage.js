@@ -124,6 +124,8 @@ export async function createHdrStage(canvas, opts = {}) {
 
   let width = 0, height = 0;
   let sceneTex = null, sceneView = null;
+  let msaaColorTex = null, msaaColorView = null;
+  let msaaDepthTex = null, msaaDepthView = null;
   let presentTex = null, presentView = null;
   let bloomTexs = [], bloomViews = [], bloomSizes = [];
   let prefilterBG = null, downBGs = [], upBGs = [], compBG = null;
@@ -143,6 +145,8 @@ export async function createHdrStage(canvas, opts = {}) {
 
   function destroyTargets() {
     sceneTex?.destroy();
+    msaaColorTex?.destroy(); msaaColorTex = null; msaaColorView = null;
+    msaaDepthTex?.destroy(); msaaDepthTex = null; msaaDepthView = null;
     presentTex?.destroy();
     for (const t of bloomTexs) t.destroy();
     bloomTexs = [];
@@ -220,13 +224,104 @@ export async function createHdrStage(canvas, opts = {}) {
           color: { srcFactor: "one", dstFactor: "one", operation: "add" },
           alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
         }
-      : undefined;
+      : desc.blend;
+    return device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
+      fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: desc.format || sceneFormat, blend }] },
+      primitive: { topology: desc.topology || "triangle-list", cullMode: desc.cullMode || "none" },
+    });
+  }
+
+  function createMsaaPipeline(wgslCode, desc = {}) {
+    const module = device.createShaderModule({ code: wgslCode, label: desc.label || "bm-hdr-msaa" });
+    const samples = desc.sampleCount || 4;
+    const depthStencil = desc.depth === false ? undefined : {
+      format: "depth24plus",
+      depthWriteEnabled: desc.depthWrite !== false,
+      depthCompare: desc.depthCompare || "less",
+    };
+    const blend = desc.additive
+      ? {
+          color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        }
+      : desc.blend;
     return device.createRenderPipeline({
       layout: "auto",
       vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
       fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: sceneFormat, blend }] },
-      primitive: { topology: desc.topology || "triangle-list" },
+      primitive: { topology: desc.topology || "triangle-list", cullMode: desc.cullMode || "none" },
+      depthStencil,
+      multisample: { count: samples },
     });
+  }
+
+  function getMsaaAttachments() {
+    if (!msaaColorTex) {
+      msaaColorTex = device.createTexture({
+        size: [width, height],
+        sampleCount: 4,
+        format: sceneFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        label: "bm-hdr-msaa-color",
+      });
+      msaaColorView = msaaColorTex.createView();
+      msaaDepthTex = device.createTexture({
+        size: [width, height],
+        sampleCount: 4,
+        format: "depth24plus",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        label: "bm-hdr-msaa-depth",
+      });
+      msaaDepthView = msaaDepthTex.createView();
+    }
+    return { colorView: msaaColorView, resolveView: sceneView, depthView: msaaDepthView };
+  }
+
+  function createPingPong(pw, ph) {
+    const texA = device.createTexture({
+      size: [pw, ph],
+      format: sceneFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      label: "bm-hdr-pp-a",
+    });
+    const texB = device.createTexture({
+      size: [pw, ph],
+      format: sceneFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      label: "bm-hdr-pp-b",
+    });
+    const views = [texA.createView(), texB.createView()];
+    let flip = 0;
+    return {
+      width: pw,
+      height: ph,
+      get readView() { return views[flip]; },
+      get writeView() { return views[1 - flip]; },
+      swap() { flip = 1 - flip; },
+      clear(enc, color = { r: 0, g: 0, b: 0, a: 1 }) {
+        for (const v of views) {
+          const p = enc.beginRenderPass({ colorAttachments: [{ view: v, loadOp: "clear", storeOp: "store", clearValue: color }] });
+          p.end();
+        }
+      },
+      destroy() { texA.destroy(); texB.destroy(); },
+    };
+  }
+
+  function createComputePipeline(wgslCode, entryPoint = "cs_main") {
+    const module = device.createShaderModule({ code: wgslCode, label: "bm-hdr-compute" });
+    return device.createComputePipeline({ layout: "auto", compute: { module, entryPoint } });
+  }
+
+  function createStorageBuffer(byteSize, initData = null) {
+    const buf = device.createBuffer({
+      size: Math.max(16, Math.ceil(byteSize / 16) * 16),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    if (initData) device.queue.writeBuffer(buf, 0, initData);
+    return buf;
   }
 
   function encodePost(enc, targetView, compPipe) {
@@ -315,12 +410,18 @@ export async function createHdrStage(canvas, opts = {}) {
 
   return {
     device,
+    sampler,
     sceneFormat,
     presentFormat,
     get width() { return width; },
     get height() { return height; },
     resize,
     createPipeline,
+    createMsaaPipeline,
+    getMsaaAttachments,
+    createPingPong,
+    createComputePipeline,
+    createStorageBuffer,
     renderFrame,
     readbackRgba,
     destroy() {

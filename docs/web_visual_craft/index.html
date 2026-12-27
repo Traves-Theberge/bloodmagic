@@ -409,6 +409,7 @@
 <script type="module" src="../components/agent-bridge.js"></script>
 <script type="module">
 import { createHdrStage } from "../components/hdr-stage.js";
+import { loadGpuStudies } from "./gpu_studies.js";
 const STUDIES = [
   {
     id: 0,
@@ -537,46 +538,16 @@ let wasm = null;
 let fbPtr = 0, refPtr = 0, diffPtr = 0, metPtr = 0, gpuUPtr = 0;
 let hdrStage = null;
 let gpuPrefer = qp.get("engine") !== "cpu";
-let knotRibbonPipe = null, knotBeadPipe = null;
-let knotRibbonBG = null, knotBeadBG = null, cachedUBuf = null;
+let gpuStudies = new Map();
 
 function isGpuActive() {
-  return Boolean(gpuPrefer && hdrStage && knotRibbonPipe && knotBeadPipe && STUDIES[studyId].gpu);
+  return Boolean(gpuPrefer && hdrStage && gpuStudies.has(studyId));
 }
 
 function packUniforms(w, h, t) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   wasm.vc_pack_gpu_uniforms(studyId, w, h, dpr, Math.max(0, Math.round(t * 1000)), params[0], params[1], params[2]);
   return new Float32Array(wasm.memory.buffer, gpuUPtr, 16).slice();
-}
-
-function recordKnotScene(enc, sceneView, postUniformBuf) {
-  if (cachedUBuf !== postUniformBuf) {
-    cachedUBuf = postUniformBuf;
-    knotRibbonBG = hdrStage.device.createBindGroup({
-      layout: knotRibbonPipe.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: postUniformBuf } }],
-    });
-    knotBeadBG = hdrStage.device.createBindGroup({
-      layout: knotBeadPipe.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: postUniformBuf } }],
-    });
-  }
-  const pass = enc.beginRenderPass({
-    colorAttachments: [{
-      view: sceneView,
-      loadOp: "clear",
-      storeOp: "store",
-      clearValue: { r: 0.0022, g: 0.0022, b: 0.0028, a: 1.0 },
-    }],
-  });
-  pass.setPipeline(knotRibbonPipe);
-  pass.setBindGroup(0, knotRibbonBG);
-  pass.draw(6, 3 * 8 * 192);
-  pass.setPipeline(knotBeadPipe);
-  pass.setBindGroup(0, knotBeadBG);
-  pass.draw(6, 3 * 4 * 56);
-  pass.end();
 }
 
 function showErr(msg) {
@@ -611,7 +582,8 @@ function syncUI() {
   const playBtn = document.getElementById("btn-play");
   playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
   playBtn.textContent = playing ? "Pause" : "Play";
-  const hasGpu = Boolean(hdrStage && knotRibbonPipe && s.gpu);
+  const gSpec = gpuStudies.get(studyId);
+  const hasGpu = Boolean(hdrStage && gSpec);
   const engBtn = document.getElementById("btn-engine");
   engBtn.hidden = !hasGpu;
   const activeGpu = isGpuActive();
@@ -627,11 +599,12 @@ function renderOnce(tOverride = null) {
   const s = STUDIES[studyId];
   const t = tOverride === null ? timeSec : tOverride;
   if (isGpuActive()) {
-    const [w, h] = hiRes ? s.gpuHi : s.gpu;
+    const gSpec = gpuStudies.get(studyId);
+    const [w, h] = hiRes ? gSpec.gpuHi : gSpec.gpu;
     hdrStage.resize(w, h);
     const t0 = performance.now();
     const uArr = packUniforms(w, h, t);
-    hdrStage.renderFrame(uArr, recordKnotScene);
+    hdrStage.renderFrame(uArr, gSpec.record);
     const dt = performance.now() - t0;
     frameNum++;
     document.getElementById("stat-ms").textContent = dt.toFixed(1);
@@ -769,15 +742,20 @@ window.__setStudy = (id) => setStudy(Number(id) || 0);
 window.__setHiRes = (v) => { hiRes = Boolean(v); syncUI(); renderOnce(timeSec); };
 window.__setEngine = (m) => { gpuPrefer = String(m) !== "cpu"; syncUI(); renderOnce(timeSec); };
 window.__gpuActive = () => isGpuActive();
+window.__gpuMeta = () => {
+  const g = gpuStudies.get(studyId);
+  return g ? { active: isGpuActive(), gpu: g.gpu, gpuHi: g.gpuHi, evalSize: g.evalSize } : null;
+};
 window.__readbackGpu = async (rw, rh, tOverride = null) => {
   if (!isGpuActive()) return null;
-  const w = rw || (hiRes ? STUDIES[studyId].gpuHi[0] : STUDIES[studyId].gpu[0]);
-  const h = rh || (hiRes ? STUDIES[studyId].gpuHi[1] : STUDIES[studyId].gpu[1]);
+  const gSpec = gpuStudies.get(studyId);
+  const w = rw || (hiRes ? gSpec.gpuHi[0] : gSpec.gpu[0]);
+  const h = rh || (hiRes ? gSpec.gpuHi[1] : gSpec.gpu[1]);
   const t = tOverride === null ? timeSec : tOverride;
   hdrStage.resize(w, h);
   const t0 = performance.now();
   const uArr = packUniforms(w, h, t);
-  const res = await hdrStage.readbackRgba(uArr, recordKnotScene);
+  const res = await hdrStage.readbackRgba(uArr, gSpec.record);
   const ms = performance.now() - t0;
   return { w: res.width, h: res.height, ms, data: res.data };
 };
@@ -787,7 +765,7 @@ window.__evalDiffRaw = (refBytes, renBytes, dw, dh) => {
   new Uint8Array(wasm.memory.buffer, fbPtr, n).set(renBytes);
   const ok = wasm.vc_eval_diff(dw, dh);
   const hm = new Uint8ClampedArray(wasm.memory.buffer, diffPtr, n).slice();
-  const m = Array.from(new Float32Array(wasm.memory.buffer, metPtr, 8));
+  const m = Array.from(new Float32Array(wasm.memory.buffer, metPtr, 12));
   return { ok, m, hm };
 };
 
@@ -824,12 +802,7 @@ try {
   try {
     hdrStage = await createHdrStage(gpuCanvas);
     if (hdrStage) {
-      const kResp = await fetch("./study_08_chromatic_knot.wgsl");
-      if (kResp.ok) {
-        const kCode = await kResp.text();
-        knotRibbonPipe = hdrStage.createPipeline(kCode, { vsEntry: "vs_ribbon", fsEntry: "fs_ribbon", additive: true, label: "study08-ribbons" });
-        knotBeadPipe = hdrStage.createPipeline(kCode, { vsEntry: "vs_bead", fsEntry: "fs_bead", additive: true, label: "study08-beads" });
-      }
+      gpuStudies = await loadGpuStudies(hdrStage);
     }
   } catch (gpuErr) {
     console.warn("WebGPU HDR init fallback to CPU WASM:", gpuErr);

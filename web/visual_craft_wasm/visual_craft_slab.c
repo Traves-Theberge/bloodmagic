@@ -6,7 +6,7 @@ static uint8_t g_vc_fb[540u * 960u * 4u] __attribute__((aligned(16)));
 // 360 * 640 * 4 = 921,600 bytes (reference and 2.4x amplified diff heatmap).
 static uint8_t g_vc_ref[360u * 640u * 4u] __attribute__((aligned(16)));
 static uint8_t g_vc_diff[360u * 640u * 4u] __attribute__((aligned(16)));
-static float g_vc_metrics[8] __attribute__((aligned(16)));
+static float g_vc_metrics[12] __attribute__((aligned(16)));
 static float g_vc_gpu_u[16] __attribute__((aligned(16)));
 
 uint32_t vc_fb_addr(void) { return (uint32_t)(uintptr_t)g_vc_fb; }

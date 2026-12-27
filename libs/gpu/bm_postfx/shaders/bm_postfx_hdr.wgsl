@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+// Reusable Linear HDR Post-FX pipeline for BloodMagic WebGPU studios.
+// Layout matches bm_visual_craft.pack_gpu_uniforms (16 x f32 = 64 bytes).
+
+struct PostUniforms {
+  u0: vec4<f32>, // time_s, width, height, dpr
+  u1: vec4<f32>, // p0, p1, p2, study_id
+  u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
+  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, pad
+};
+
+struct PassParams {
+  texel: vec2<f32>,
+  radius: f32,
+  weight: f32,
+};
+
+@group(0) @binding(0) var u_sampler: sampler;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> post_u: PostUniforms;
+@group(0) @binding(4) var<uniform> pass_p: PassParams;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32) -> VsOut {
+  var out: VsOut;
+  let x = f32((vid << 1u) & 2u);
+  let y = f32(vid & 2u);
+  out.uv = vec2<f32>(x, 1.0 - y);
+  out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+  return out;
+}
+
+fn luma_rec709(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn safe_hdr(c: vec3<f32>) -> vec3<f32> {
+  return clamp(max(c, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(64.0));
+}
+
+fn soft_threshold(c: vec3<f32>, thresh: f32) -> vec3<f32> {
+  let br = max(c.r, max(c.g, c.b));
+  let knee = max(thresh * 0.45, 0.001);
+  var soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
+  soft = (soft * soft) / (4.0 * knee + 0.00001);
+  let contrib = max(soft, br - thresh) / max(br, 0.00001);
+  return c * max(contrib, 0.0);
+}
+
+// Karis-weighted 4-tap box prefilter to eliminate HDR fireflies.
+@fragment
+fn fs_prefilter(in: VsOut) -> @location(0) vec4<f32> {
+  let t = pass_p.texel * 0.5;
+  let s0 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x, -t.y)).rgb);
+  let s1 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x, -t.y)).rgb);
+  let s2 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x,  t.y)).rgb);
+  let s3 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x,  t.y)).rgb);
+  let w0 = 1.0 / (1.0 + luma_rec709(s0));
+  let w1 = 1.0 / (1.0 + luma_rec709(s1));
+  let w2 = 1.0 / (1.0 + luma_rec709(s2));
+  let w3 = 1.0 / (1.0 + luma_rec709(s3));
+  let avg = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / (w0 + w1 + w2 + w3);
+  return vec4<f32>(soft_threshold(avg, post_u.u2.y), 1.0);
+}
+
+// 13-tap Jimenez dual-Kawase downsample.
+@fragment
+fn fs_kawase_down(in: VsOut) -> @location(0) vec4<f32> {
+  let x = pass_p.texel.x;
+  let y = pass_p.texel.y;
+  let uv = in.uv;
+  let a = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>(-2.0 * x,  2.0 * y)).rgb);
+  let b = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( 0.0,      2.0 * y)).rgb);
+  let c = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( 2.0 * x,  2.0 * y)).rgb);
+  let d = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>(-2.0 * x,  0.0)).rgb);
+  let e = safe_hdr(textureSample(src_tex, u_sampler, uv).rgb);
+  let f = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( 2.0 * x,  0.0)).rgb);
+  let g = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>(-2.0 * x, -2.0 * y)).rgb);
+  let h = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( 0.0,     -2.0 * y)).rgb);
+  let i = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( 2.0 * x, -2.0 * y)).rgb);
+  let j = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>(-x,  y)).rgb);
+  let k = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( x,  y)).rgb);
+  let l = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>(-x, -y)).rgb);
+  let m = safe_hdr(textureSample(src_tex, u_sampler, uv + vec2<f32>( x, -y)).rgb);
+  let out = e * 0.125
+          + (a + c + g + i) * 0.03125
+          + (b + d + f + h) * 0.0625
+          + (j + k + l + m) * 0.125;
+  return vec4<f32>(out, 1.0);
+}
+
+// 9-tap tent upsample (drawn additively onto parent bloom mip).
+@fragment
+fn fs_kawase_up(in: VsOut) -> @location(0) vec4<f32> {
+  let x = pass_p.texel.x * pass_p.radius;
+  let y = pass_p.texel.y * pass_p.radius;
+  let uv = in.uv;
+  let a = textureSample(src_tex, u_sampler, uv + vec2<f32>(-x,  y)).rgb;
+  let b = textureSample(src_tex, u_sampler, uv + vec2<f32>( 0.0, y)).rgb;
+  let c = textureSample(src_tex, u_sampler, uv + vec2<f32>( x,  y)).rgb;
+  let d = textureSample(src_tex, u_sampler, uv + vec2<f32>(-x,  0.0)).rgb;
+  let e = textureSample(src_tex, u_sampler, uv).rgb;
+  let f = textureSample(src_tex, u_sampler, uv + vec2<f32>( x,  0.0)).rgb;
+  let g = textureSample(src_tex, u_sampler, uv + vec2<f32>(-x, -y)).rgb;
+  let h = textureSample(src_tex, u_sampler, uv + vec2<f32>( 0.0, -y)).rgb;
+  let i = textureSample(src_tex, u_sampler, uv + vec2<f32>( x, -y)).rgb;
+  let out = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+  return vec4<f32>(out * pass_p.weight, 1.0);
+}
+
+fn agx_default_contrast(x: vec3<f32>) -> vec3<f32> {
+  let x2 = x * x;
+  let x4 = x2 * x2;
+  return 15.5 * x4 * x2
+       - 40.14 * x4 * x
+       + 31.96 * x4
+       - 6.868 * x2 * x
+       + 0.4298 * x2
+       + 0.1191 * x
+       - 0.00232;
+}
+
+// Canonical AgX filmic tonemapping (inset -> log2 -> 6th-order sigmoid -> outset).
+fn agx_tonemap(color: vec3<f32>) -> vec3<f32> {
+  let agx_mat = mat3x3<f32>(
+    vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+    vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+    vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
+  );
+  let agx_mat_inv = mat3x3<f32>(
+    vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+    vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+    vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
+  );
+  var val = agx_mat * max(color, vec3<f32>(0.0));
+  val = clamp(log2(max(val, vec3<f32>(1e-10))), vec3<f32>(-12.47393), vec3<f32>(4.026069));
+  val = (val - vec3<f32>(-12.47393)) / (4.026069 - (-12.47393));
+  val = agx_default_contrast(val);
+  val = agx_mat_inv * val;
+  return clamp(pow(max(val, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn ign(p: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
+  let uv = in.uv;
+  let time_s = post_u.u0.x;
+  let bloom_str = post_u.u2.x;
+  let ca_str = post_u.u2.z;
+  let exposure = post_u.u2.w;
+  let grain_str = post_u.u3.x;
+  let crt_mask = post_u.u3.y;
+  let agx_on = post_u.u3.z > 0.5;
+
+  // Radial spectral chromatic aberration.
+  let ctr = uv - vec2<f32>(0.5);
+  let r2 = dot(ctr, ctr);
+  let ca_off = ctr * (ca_str * (0.35 + 2.2 * r2));
+  let scene_r = safe_hdr(textureSample(src_tex, u_sampler, uv + ca_off).rgb).r;
+  let scene_g = safe_hdr(textureSample(src_tex, u_sampler, uv).rgb).g;
+  let scene_b = safe_hdr(textureSample(src_tex, u_sampler, uv - ca_off).rgb).b;
+  let scene_col = vec3<f32>(scene_r, scene_g, scene_b);
+
+  let bloom_col = safe_hdr(textureSample(bloom_tex, u_sampler, uv).rgb);
+  var hdr = (scene_col + bloom_col * bloom_str) * exposure;
+
+  var mapped = select(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)), agx_tonemap(hdr), agx_on);
+  let out_luma = luma_rec709(mapped);
+
+  // Subtle phosphor dot/grille mask attenuated in highlights so white cores stay silky.
+  if (crt_mask > 0.001) {
+    let p = in.pos.xy;
+    let mx = sin(p.x * 2.0943951) * 0.5 + 0.5;
+    let my = sin(p.y * 1.5707963) * 0.5 + 0.5;
+    let mask_mod = 1.0 - crt_mask * (0.65 * (1.0 - mx) + 0.35 * (1.0 - my)) * (1.0 - smoothstep(0.42, 0.90, out_luma));
+    mapped = mapped * mask_mod;
+  }
+
+  // Animated Interleaved Gradient Noise film grain.
+  if (grain_str > 0.0005) {
+    let frame_off = fract(time_s * 17.31) * 47.0;
+    let g = (ign(in.pos.xy + vec2<f32>(frame_off, frame_off * 0.7)) - 0.5) * grain_str;
+    mapped = clamp(mapped + vec3<f32>(g), vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+
+  return vec4<f32>(linear_to_srgb(mapped), 1.0);
+}

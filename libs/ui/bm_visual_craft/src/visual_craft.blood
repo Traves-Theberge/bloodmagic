@@ -667,3 +667,164 @@ pub fn pack_gpu_uniforms(kind: StudyKind, w: u32, h: u32, dpr: f32, params: Stud
     out.push(0.0f32)
     out
 }
+
+@derive(Copy)
+pub struct PerceptualMetrics {
+    pub ms_ssim: f32
+    pub highlight_match: f32
+    pub contrast_ratio: f32
+    pub perceptual_score: f32
+}
+
+priv fn ssim_scale(a: Vec<f64>, b: Vec<f64>, w: u32, h: u32) -> f64 {
+    let bw = 8u32
+    let nx = if w >= bw { w / bw } else { 1u32 }
+    let ny = if h >= bw { h / bw } else { 1u32 }
+    let c1 = 0.0001f64
+    let c2 = 0.0009f64
+    let sum = 0.0f64
+    let cnt = 0u64
+    let by = 0u32
+    while by < ny {
+        let bx = 0u32
+        while bx < nx {
+            let y0 = by * bw
+            let x0 = bx * bw
+            let y1 = if y0 + bw < h { y0 + bw } else { h }
+            let x1 = if x0 + bw < w { x0 + bw } else { w }
+            let mx = 0.0f64
+            let my = 0.0f64
+            let n = 0.0f64
+            let yy = y0
+            while yy < y1 {
+                let row = yy.to_u64() * w.to_u64()
+                let xx = x0
+                while xx < x1 {
+                    let i = row + xx.to_u64()
+                    mx = mx + a[i]
+                    my = my + b[i]
+                    n = n + 1.0f64
+                    xx = xx + 1u32
+                }
+                yy = yy + 1u32
+            }
+            if n > 0.0f64 {
+                mx = mx / n
+                my = my / n
+                let vx = 0.0f64
+                let vy = 0.0f64
+                let cov = 0.0f64
+                yy = y0
+                while yy < y1 {
+                    let row = yy.to_u64() * w.to_u64()
+                    let xx = x0
+                    while xx < x1 {
+                        let i = row + xx.to_u64()
+                        let dx = a[i] - mx
+                        let dy = b[i] - my
+                        vx = vx + dx * dx
+                        vy = vy + dy * dy
+                        cov = cov + dx * dy
+                        xx = xx + 1u32
+                    }
+                    yy = yy + 1u32
+                }
+                vx = vx / n
+                vy = vy / n
+                cov = cov / n
+                let num = (2.0f64 * mx * my + c1) * (2.0f64 * cov + c2)
+                let den = (mx * mx + my * my + c1) * (vx + vy + c2)
+                let s = if den > 1.0e-12f64 { num / den } else { 0.0f64 }
+                sum = sum + (if s < 0.0f64 { 0.0f64 } else if s > 1.0f64 { 1.0f64 } else { s })
+                cnt = cnt + 1u64
+            }
+            bx = bx + 1u32
+        }
+        by = by + 1u32
+    }
+    if cnt > 0u64 { sum / cnt.to_f64() } else { 0.0f64 }
+}
+
+priv fn downsample_luma2x(src: Vec<f64>, w: u32, h: u32) -> (Vec<f64>, u32, u32) {
+    let nw = if w / 2u32 > 0u32 { w / 2u32 } else { 1u32 }
+    let nh = if h / 2u32 > 0u32 { h / 2u32 } else { 1u32 }
+    let out: Vec<f64> = Vec.with_capacity(nw.to_u64() * nh.to_u64())
+    let y = 0u32
+    while y < nh {
+        let sy = (y * 2u32).to_u64()
+        let sy1 = if y * 2u32 + 1u32 < h { sy + 1u64 } else { sy }
+        let x = 0u32
+        while x < nw {
+            let sx = (x * 2u32).to_u64()
+            let sx1 = if x * 2u32 + 1u32 < w { sx + 1u64 } else { sx }
+            let wu = w.to_u64()
+            let v = (src[sy * wu + sx] + src[sy * wu + sx1] + src[sy1 * wu + sx] + src[sy1 * wu + sx1]) * 0.25f64
+            out.push(v)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    (out, nw, nh)
+}
+
+/// Evaluates 3-scale MS-SSIM, HDR highlight energy match, and RMS contrast ratio.
+pub fn evaluate_perceptual_rgba(ref_rgba: Vec<u8>, ren_rgba: Vec<u8>, w: u32, h: u32) -> PerceptualMetrics {
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels == 0u64 || pixels > MAX_PIXELS || ref_rgba.len() < pixels * 4u64 || ren_rgba.len() < pixels * 4u64 {
+        return PerceptualMetrics { ms_ssim: 0.0f32, highlight_match: 0.0f32, contrast_ratio: 0.0f32, perceptual_score: 0.0f32 }
+    }
+    let la: Vec<f64> = Vec.with_capacity(pixels)
+    let lb: Vec<f64> = Vec.with_capacity(pixels)
+    let sum_a = 0.0f64
+    let sum_b = 0.0f64
+    let hi_a = 0.0f64
+    let hi_b = 0.0f64
+    for p in 0u64..pixels {
+        let i = p * 4u64
+        let ya = (0.2126f64 * ref_rgba[i].to_f64() + 0.7152f64 * ref_rgba[i + 1u64].to_f64() + 0.0722f64 * ref_rgba[i + 2u64].to_f64()) / 255.0f64
+        let yb = (0.2126f64 * ren_rgba[i].to_f64() + 0.7152f64 * ren_rgba[i + 1u64].to_f64() + 0.0722f64 * ren_rgba[i + 2u64].to_f64()) / 255.0f64
+        la.push(ya)
+        lb.push(yb)
+        sum_a = sum_a + ya
+        sum_b = sum_b + yb
+        if ya > 0.65f64 { hi_a = hi_a + (ya - 0.65f64) }
+        if yb > 0.65f64 { hi_b = hi_b + (yb - 0.65f64) }
+    }
+    let mu_a = sum_a / pixels.to_f64()
+    let mu_b = sum_b / pixels.to_f64()
+    let va = 0.0f64
+    let vb = 0.0f64
+    for p in 0u64..pixels {
+        let da = la[p] - mu_a
+        let db = lb[p] - mu_b
+        va = va + da * da
+        vb = vb + db * db
+    }
+    let rms_a = std.f64.sqrt(va / pixels.to_f64())
+    let rms_b = std.f64.sqrt(vb / pixels.to_f64())
+    let c_max = if rms_a > rms_b { rms_a } else { rms_b }
+    let c_min = if rms_a < rms_b { rms_a } else { rms_b }
+    let contrast_r = if c_max > 1.0e-5f64 { c_min / c_max } else { 1.0f64 }
+    let h_max = if hi_a > hi_b { hi_a } else { hi_b }
+    let h_min = if hi_a < hi_b { hi_a } else { hi_b }
+    let hi_match = if h_max > 1.0e-4f64 { h_min / h_max } else { 1.0f64 }
+
+    let s0 = ssim_scale(la, lb, w, h)
+    let (la1, w1, h1) = downsample_luma2x(la, w, h)
+    let (lb1, _, _) = downsample_luma2x(lb, w, h)
+    let s1 = ssim_scale(la1, lb1, w1, h1)
+    let (la2, w2, h2) = downsample_luma2x(la1, w1, h1)
+    let (lb2, _, _) = downsample_luma2x(lb1, w1, h1)
+    let s2 = ssim_scale(la2, lb2, w2, h2)
+
+    let ms = (0.25f64 * s0 + 0.45f64 * s1 + 0.30f64 * s2) * 100.0f64
+    let hm = hi_match * 100.0f64
+    let cr = contrast_r * 100.0f64
+    let comp = 0.60f64 * ms + 0.20f64 * hm + 0.20f64 * cr
+    PerceptualMetrics {
+        ms_ssim: ms.to_f32(),
+        highlight_match: hm.to_f32(),
+        contrast_ratio: cr.to_f32(),
+        perceptual_score: comp.to_f32(),
+    }
+}
