@@ -3531,6 +3531,54 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 34 GPU load failed:", e); }
+||||||| parent of 8d8e819 (feat(visual_craft): creative director pass on Batch 3 study 36 (monochrome_moon_mirror))
+  // Study 36 (id=35): Monochrome Moon Mirror (woodcut etching + MRT r8unorm bloom mask + band-limited GGX water ripples)
+  try {
+    const code = await fetchWgsl("./study_36_monochrome_moon_mirror.wgsl");
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s36-moon-mirror-mrt",
+    });
+    let cachedU = null, mainBG = null;
+    registry.set(35, {
+      gpu: [480, 876],
+      gpuHi: [702, 1280],
+      evalSize: [350, 638],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0020,
+        bloomMaskMrt: true,
+        bloomThreshold: 2.6,
+        bloomStrength: 0.11,
+        anamorphicGlare: 0.0,
+        caStrength: 0.0,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const maskView = stage.getBloomMaskView();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00022, g: 0.00022, b: 0.00026, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(mainPipe); p.setBindGroup(0, mainBG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 36 GPU load failed:", e); }
 
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
