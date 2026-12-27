@@ -208,10 +208,11 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     mapped = mapped * mask_mod;
   }
 
-  // Animated Interleaved Gradient Noise film grain.
+  // Animated Interleaved Gradient Noise film grain, attenuated in pure obsidian blacks so dark voids stay glass-pure.
   if (grain_str > 0.0005) {
     let frame_off = fract(time_s * 17.31) * 47.0;
-    let g = (ign(in.pos.xy + vec2<f32>(frame_off, frame_off * 0.7)) - 0.5) * grain_str;
+    let grain_mask = smoothstep(0.015, 0.14, out_luma);
+    let g = (ign(in.pos.xy + vec2<f32>(frame_off, frame_off * 0.7)) - 0.5) * grain_str * grain_mask;
     mapped = clamp(mapped + vec3<f32>(g), vec3<f32>(0.0), vec3<f32>(1.0));
   }
 

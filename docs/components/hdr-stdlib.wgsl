@@ -97,3 +97,36 @@ fn bm_sample_thin_film(lut_tex: texture_2d<f32>, samp: sampler, opd_norm: f32) -
 fn bm_sample_blue_noise(bn_tex: texture_2d<f32>, samp: sampler, px: vec2<f32>) -> vec4<f32> {
   return textureSampleLevel(bn_tex, samp, px * (1.0 / 64.0), 0.0);
 }
+
+// Analytical antiderivative box-filtered periodic square wave (duty in [0,1]) — moire-free without fwidth UB.
+fn bm_aa_box_periodic(phase: f32, width: f32, duty: f32) -> f32 {
+  let w = max(width, 1e-5);
+  let p0 = phase - 0.5 * w;
+  let p1 = phase + 0.5 * w;
+  let i0 = floor(p0) * duty + clamp(fract(p0), 0.0, duty);
+  let i1 = floor(p1) * duty + clamp(fract(p1), 0.0, duty);
+  return mix(clamp((i1 - i0) / w, 0.0, 1.0), duty, smoothstep(0.65, 1.15, w));
+}
+
+// Divergence-free 2D curl-noise velocity vector from scalar bm_fbm4 streamfunction.
+fn bm_curl2(p: vec2<f32>) -> vec2<f32> {
+  let e = 0.025;
+  let dx = bm_fbm4(p + vec2<f32>(e, 0.0)) - bm_fbm4(p - vec2<f32>(e, 0.0));
+  let dy = bm_fbm4(p + vec2<f32>(0.0, e)) - bm_fbm4(p - vec2<f32>(0.0, e));
+  return vec2<f32>(dy, -dx) * (1.0 / (2.0 * e));
+}
+
+// 8-sample N-rooks rotated-grid supersample pixel offset (idx in 0..7).
+fn bm_rgss8_offset(idx: u32) -> vec2<f32> {
+  let tbl = array<vec2<f32>, 8>(
+    vec2<f32>(-0.4375,  0.0625),
+    vec2<f32>(-0.3125, -0.3125),
+    vec2<f32>(-0.1875,  0.3125),
+    vec2<f32>(-0.0625, -0.0625),
+    vec2<f32>( 0.0625,  0.4375),
+    vec2<f32>( 0.1875, -0.4375),
+    vec2<f32>( 0.3125,  0.1875),
+    vec2<f32>( 0.4375, -0.1875)
+  );
+  return tbl[idx & 7u];
+}
