@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+pub const CRAFT_FG_LUMA_MIN: f64 = 0.04f64
+pub const CRAFT_MIN_DETAIL_RATIO: f64 = 0.65f64
+pub const CRAFT_MIN_DYNAMIC_RANGE: f64 = 0.35f64
+pub const CRAFT_MIN_FG_FILL: f64 = 0.01f64
+pub const CRAFT_MIN_MOTION_DELTA: f64 = 0.012f64
+pub const CRAFT_CROP_SIZE: u32 = 256u32
+pub const CRAFT_MAX_DIM: u32 = 4096u32
+pub const CRAFT_MAX_PIXELS: u64 = 4194304u64
+pub const CRAFT_MAX_PNG_BYTES: u64 = 33554432u64
+pub const CRAFT_HF_EPS: f64 = 1.0e-6f64
+
+const PNG_SIG: u64 = 0x89504e470d0a1a0au64
+const CHUNK_IHDR: u32 = 0x49484452u32
+const CHUNK_IDAT: u32 = 0x49444154u32
+const CHUNK_IEND: u32 = 0x49454e44u32
+
+@derive(Show)
+pub struct RgbaImage {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+@derive(Copy, Show)
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub gradient_energy: f64,
+}
+
+@derive(Show)
+pub struct CraftImageStats {
+    pub fg_count: u64,
+    pub total_pixels: u64,
+    pub fg_fill: f64,
+    pub fg_hf: f64,
+    pub fg_luma_p10: f64,
+    pub fg_luma_p99: f64,
+    pub fg_dynamic_range: f64,
+    pub crop: CropRect,
+}
+
+@derive(Show)
+pub struct CraftMetricsInput {
+    pub ok: bool,
+    pub motion_delta: f64,
+    pub errs: Vec<str>,
+    pub error_message: str,
+}
+
+@derive(Show)
+pub struct CraftGateReport {
+    pub ok: bool,
+    pub detail_ratio: f64,
+    pub fg_hf_render: f64,
+    pub fg_hf_ref: f64,
+    pub fg_dynamic_range: f64,
+    pub fg_fill_render: f64,
+    pub fg_fill_ref: f64,
+    pub motion_delta: f64,
+    pub errs: Vec<str>,
+    pub crop_render: CropRect,
+    pub crop_ref: CropRect,
+    pub failures: Vec<str>,
+}
+
+priv fn valid_craft_dims(w: u32, h: u32) -> bool {
+    w >= 1u32 && h >= 1u32 && w <= CRAFT_MAX_DIM && h <= CRAFT_MAX_DIM
+        && w.to_u64() * h.to_u64() <= CRAFT_MAX_PIXELS
+}
+
+priv fn luma_01(buf: [u8], byte_idx: u64) -> f64 {
+    (0.2126f64 * buf[byte_idx].to_f64()
+        + 0.7152f64 * buf[byte_idx + 1u64].to_f64()
+        + 0.0722f64 * buf[byte_idx + 2u64].to_f64()) / 255.0f64
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn paeth_predictor(a: u32, b: u32, c: u32) -> u32 {
+    let p = a + b + 512u32 - c
+    let pa = abs_diff_u32(p, a + 512u32)
+    let pb = abs_diff_u32(p, b + 512u32)
+    let pc = abs_diff_u32(p, c + 512u32)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+pub fn is_png_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 8u64 && std.bytes.load_u64_be(bytes, 0u64) == PNG_SIG
+}
+
+pub fn decode_png_rgba(bytes: [u8]) -> Result<RgbaImage, str> {
+    if bytes.len() > CRAFT_MAX_PNG_BYTES {
+        return .Err("PNG exceeds maximum allowed byte size")
+    }
+    if !is_png_bytes(bytes) {
+        return .Err("Invalid PNG signature")
+    }
+    let pos = 8u64
+    let seen_ihdr = false
+    let seen_iend = false
+    let w = 0u32
+    let h = 0u32
+    let bpp = 0u64
+    let color_type = 0u8
+    let idat: Vec<u8> = []
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12u64 {
+            return .Err("Truncated PNG chunk header")
+        }
+        let clen = std.bytes.load_u32_be(bytes, pos).to_u64()
+        let ctype = std.bytes.load_u32_be(bytes, pos + 4u64)
+        if bytes.len() - pos - 12u64 < clen {
+            return .Err("Truncated PNG chunk payload")
+        }
+        let data_start = pos + 8u64
+        let data_end = data_start + clen
+        let crc_got = std.bytes.load_u32_be(bytes, data_end)
+        let crc_exp = std.hash.crc32(bytes[pos + 4u64..data_end])
+        if crc_got != crc_exp {
+            return .Err("PNG chunk CRC mismatch")
+        }
+        if !seen_ihdr {
+            if ctype != CHUNK_IHDR || clen != 13u64 {
+                return .Err("PNG must start with a 13-byte IHDR chunk")
+            }
+            w = std.bytes.load_u32_be(bytes, data_start)
+            h = std.bytes.load_u32_be(bytes, data_start + 4u64)
+            if !valid_craft_dims(w, h) {
+                return .Err("PNG dimensions out of allowed bounds")
+            }
+            let bit_depth = bytes[data_start + 8u64]
+            color_type = bytes[data_start + 9u64]
+            let comp = bytes[data_start + 10u64]
+            let filt = bytes[data_start + 11u64]
+            let interlace = bytes[data_start + 12u64]
+            if bit_depth != 8u8 || comp != 0u8 || filt != 0u8 || interlace != 0u8 {
+                return .Err("Unsupported PNG encoding (require 8-bit non-interlaced)")
+            }
+            bpp = if color_type == 0u8 {
+                1u64
+            } else if color_type == 2u8 {
+                3u64
+            } else if color_type == 4u8 {
+                2u64
+            } else if color_type == 6u8 {
+                4u64
+            } else {
+                return .Err("Unsupported PNG color type")
+            }
+            seen_ihdr = true
+        } else if ctype == CHUNK_IHDR {
+            return .Err("Duplicate PNG IHDR chunk")
+        } else if ctype == CHUNK_IDAT {
+            if idat.len() > CRAFT_MAX_PNG_BYTES || clen > CRAFT_MAX_PNG_BYTES - idat.len() {
+                return .Err("PNG IDAT exceeds maximum allowed size")
+            }
+            for i in data_start..data_end {
+                idat.push(bytes[i])
+            }
+        } else if ctype == CHUNK_IEND {
+            if clen != 0u64 {
+                return .Err("Invalid PNG IEND chunk length")
+            }
+            seen_iend = true
+            break
+        }
+        pos = data_end + 4u64
+    }
+    if !seen_ihdr || !seen_iend || idat.is_empty() {
+        return .Err("Incomplete PNG stream")
+    }
+    let row_bytes = w.to_u64() * bpp
+    let stride = 1u64 + row_bytes
+    let expected = h.to_u64() * stride
+    let opts = std.compress.deflate.Options { max_out: expected, size_hint: expected }
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat, opts)?
+    } catch {
+        _ => { return .Err("PNG zlib inflate failed") }
+    }
+    if raw.len() != expected {
+        return .Err("Decoded PNG scanline size mismatch")
+    }
+    let unfilt: Vec<u8> = Vec.filled(h.to_u64() * row_bytes, 0u8)
+    for y in 0u64..h.to_u64() {
+        let f = raw[y * stride]
+        let src_row = y * stride + 1u64
+        let dst_row = y * row_bytes
+        for x in 0u64..row_bytes {
+            let cur = raw[src_row + x].to_u32()
+            let a = if x >= bpp { unfilt[dst_row + x - bpp].to_u32() } else { 0u32 }
+            let b = if y > 0u64 { unfilt[dst_row - row_bytes + x].to_u32() } else { 0u32 }
+            let c = if x >= bpp && y > 0u64 { unfilt[dst_row - row_bytes + x - bpp].to_u32() } else { 0u32 }
+            let v = if f == 0u8 {
+                cur
+            } else if f == 1u8 {
+                cur + a
+            } else if f == 2u8 {
+                cur + b
+            } else if f == 3u8 {
+                cur + ((a + b) / 2u32)
+            } else if f == 4u8 {
+                cur + paeth_predictor(a, b, c)
+            } else {
+                return .Err("Invalid PNG scanline filter")
+            }
+            unfilt[dst_row + x] = (v & 255u32).to_u8()
+        }
+    }
+    let npix = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(npix * 4u64)
+    for p in 0u64..npix {
+        let s = p * bpp
+        if color_type == 6u8 {
+            rgba.push(unfilt[s])
+            rgba.push(unfilt[s + 1u64])
+            rgba.push(unfilt[s + 2u64])
+            rgba.push(unfilt[s + 3u64])
+        } else if color_type == 2u8 {
+            rgba.push(unfilt[s])
+            rgba.push(unfilt[s + 1u64])
+            rgba.push(unfilt[s + 2u64])
+            rgba.push(255u8)
+        } else if color_type == 4u8 {
+            let g = unfilt[s]
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(unfilt[s + 1u64])
+        } else {
+            let g = unfilt[s]
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(g)
+            rgba.push(255u8)
+        }
+    }
+    .Ok(RgbaImage { w: w, h: h, rgba: move rgba })
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_str(tag)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_range(start, out.len())))
+}
+
+pub fn encode_rgba_png(rgba: [u8], w: u32, h: u32) -> Result<Vec<u8>, str> {
+    if !valid_craft_dims(w, h) {
+        return .Err("PNG encode dimensions out of allowed bounds")
+    }
+    let row_bytes = w.to_u64() * 4u64
+    if rgba.len() < row_bytes * h.to_u64() {
+        return .Err("RGBA buffer shorter than declared dimensions")
+    }
+    let stride = 1u64 + row_bytes
+    let raw: Vec<u8> = Vec.filled(h.to_u64() * stride, 0u8)
+    for y in 0u64..h.to_u64() {
+        let dst = y * stride
+        let src = y * row_bytes
+        raw[dst] = 1u8
+        for x in 0u64..row_bytes {
+            let prev = if x >= 4u64 { rgba[src + x - 4u64].to_u32() } else { 0u32 }
+            raw[dst + 1u64 + x] = ((256u32 + rgba[src + x].to_u32() - prev) & 255u32).to_u8()
+        }
+    }
+    let z = std.compress.deflate.deflate_zlib_level(raw, 3u8)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x89504e47u32)
+    out.push_u32_be(0x0d0a1a0au32)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    head.push_u32_be(0x08060000u32)
+    head.push_byte(0u8)
+    push_png_chunk(mut out, "IHDR", head.view_of())
+    push_png_chunk(mut out, "IDAT", z)
+    let empty: Vec<u8> = []
+    push_png_chunk(mut out, "IEND", empty)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn compute_fg_luma_and_grads(rgba: [u8], w: u32, h: u32) -> (Vec<f32>, Vec<u8>, Vec<f32>, u64, u64, f64) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    let vals: Vec<f32> = Vec.filled(n, 0.0f32)
+    let gbuf: Vec<f32> = Vec.filled(n, 0.0f32)
+    let fg: Vec<u8> = Vec.filled(n, 0u8)
+    let grads: Vec<f32> = Vec.filled(n, 0.0f32)
+    let fg_count = 0u64
+    for p in 0u64..n {
+        let i = p * 4u64
+        let l = luma_01(rgba, i)
+        let r = rgba[i].to_f64()
+        let g = rgba[i + 1u64].to_f64()
+        let b = rgba[i + 2u64].to_f64()
+        let v = (if r >= g && r >= b { r } else if g >= b { g } else { b }) / 255.0f64
+        let sv = v * 0.85f64
+        vals[p] = v.to_f32()
+        gbuf[p] = (if l >= sv { l } else { sv }).to_f32()
+        if rgba[i + 3u64] > 0u8 && v > CRAFT_FG_LUMA_MIN {
+            fg[p] = 1u8
+            fg_count = fg_count + 1u64
+        }
+    }
+    if w < 3u32 || h < 3u32 { return (move vals, move fg, move grads, fg_count, 0u64, 0.0f64) }
+    let fg_interior = 0u64
+    let hf_sum = 0.0f64
+    let y = 1u64
+    while y + 1u64 < hu {
+        let x = 1u64
+        while x + 1u64 < wu {
+            let p = y * wu + x
+            if fg[p] != 0u8 {
+                let r0 = (y - 1u64) * wu + x
+                let r1 = y * wu + x
+                let r2 = (y + 1u64) * wu + x
+                let g11 = gbuf[r1].to_f64()
+                let gx = -gbuf[r0 - 1u64].to_f64() + gbuf[r0 + 1u64].to_f64() - 2.0f64 * gbuf[r1 - 1u64].to_f64() + 2.0f64 * gbuf[r1 + 1u64].to_f64() - gbuf[r2 - 1u64].to_f64() + gbuf[r2 + 1u64].to_f64()
+                let gy = -gbuf[r0 - 1u64].to_f64() - 2.0f64 * gbuf[r0].to_f64() - gbuf[r0 + 1u64].to_f64() + gbuf[r2 - 1u64].to_f64() + 2.0f64 * gbuf[r2].to_f64() + gbuf[r2 + 1u64].to_f64()
+                let sobel = hypot2(gx, gy) * 0.25f64
+                let lap = std.f64.abs(-4.0f64 * g11 + gbuf[r1 - 1u64].to_f64() + gbuf[r1 + 1u64].to_f64() + gbuf[r0].to_f64() + gbuf[r2].to_f64()) * 0.25f64
+                let e = 0.5f64 * sobel + 0.5f64 * lap
+                grads[p] = e.to_f32()
+                hf_sum = hf_sum + e
+                fg_interior = fg_interior + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let fg_hf = if fg_interior > 0u64 { hf_sum / fg_interior.to_f64() } else { 0.0f64 }
+    (move vals, move fg, move grads, fg_count, fg_interior, fg_hf)
+}
+
+priv fn locate_crop_from_grads(grads: [f32], w: u32, h: u32, window_size: u32) -> CropRect {
+    if w == 0u32 || h == 0u32 || window_size == 0u32 {
+        return CropRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32, gradient_energy: 0.0f64 }
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let cw = if w < window_size { w } else { window_size }
+    let ch = if h < window_size { h } else { window_size }
+    let cwu = cw.to_u64()
+    let chu = ch.to_u64()
+    let sat_w = wu + 1u64
+    let sat: Vec<f64> = Vec.filled(sat_w * (hu + 1u64), 0.0f64)
+    for y in 0u64..hu {
+        let row_sum = 0.0f64
+        let dst_row = (y + 1u64) * sat_w
+        let prev_row = y * sat_w
+        let g_row = y * wu
+        for x in 0u64..wu {
+            row_sum = row_sum + grads[g_row + x].to_f64()
+            sat[dst_row + x + 1u64] = sat[prev_row + x + 1u64] + row_sum
+        }
+    }
+    let best_x = 0u32
+    let best_y = 0u32
+    let best_energy = -1.0f64
+    let max_y = hu - chu
+    let max_x = wu - cwu
+    for y in 0u64..(max_y + 1u64) {
+        let r0 = y * sat_w
+        let r1 = (y + chu) * sat_w
+        for x in 0u64..(max_x + 1u64) {
+            let energy = sat[r1 + x + cwu] - sat[r0 + x + cwu] - sat[r1 + x] + sat[r0 + x]
+            if energy > best_energy {
+                best_energy = energy
+                best_x = x.to_u32()
+                best_y = y.to_u32()
+            }
+        }
+    }
+    CropRect {
+        x: best_x,
+        y: best_y,
+        w: cw,
+        h: ch,
+        gradient_energy: if best_energy > 0.0f64 { best_energy } else { 0.0f64 },
+    }
+}
+
+pub fn locate_hero_crop(rgba: [u8], w: u32, h: u32, window_size: u32) -> CropRect {
+    if !valid_craft_dims(w, h) || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return CropRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32, gradient_energy: 0.0f64 }
+    }
+    let (_, _, grads, _, _, _) = compute_fg_luma_and_grads(rgba, w, h)
+    locate_crop_from_grads(grads, w, h, window_size)
+}
+
+pub fn measure_craft_image(rgba: [u8], w: u32, h: u32) -> CraftImageStats {
+    let empty_crop = CropRect { x: 0u32, y: 0u32, w: 0u32, h: 0u32, gradient_energy: 0.0f64 }
+    if !valid_craft_dims(w, h) || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return CraftImageStats {
+            fg_count: 0u64,
+            total_pixels: 0u64,
+            fg_fill: 0.0f64,
+            fg_hf: 0.0f64,
+            fg_luma_p10: 0.0f64,
+            fg_luma_p99: 0.0f64,
+            fg_dynamic_range: 0.0f64,
+            crop: empty_crop,
+        }
+    }
+    let n = w.to_u64() * h.to_u64()
+    let (vals, fg, grads, fg_count, _, fg_hf) = compute_fg_luma_and_grads(rgba, w, h)
+    let p10 = 0.0f64
+    let p99 = 0.0f64
+    if fg_count > 0u64 {
+        let hist: Vec<u64> = Vec.filled(1024u64, 0u64)
+        for p in 0u64..n {
+            if fg[p] != 0u8 {
+                let scaled = clamp01(vals[p].to_f64()) * 1023.0f64 + 0.5f64
+                let bin = scaled.to_u64()
+                let idx = if bin > 1023u64 { 1023u64 } else { bin }
+                hist[idx] = hist[idx] + 1u64
+            }
+        }
+        let target_p10 = (fg_count + 9u64) / 10u64
+        let target_p99 = (fg_count * 99u64 + 99u64) / 100u64
+        let cum = 0u64
+        let found_p10 = false
+        let found_p99 = false
+        for b in 0u64..1024u64 {
+            cum = cum + hist[b]
+            if !found_p10 && cum >= target_p10 {
+                p10 = b.to_f64() / 1023.0f64
+                found_p10 = true
+            }
+            if !found_p99 && cum >= target_p99 {
+                p99 = b.to_f64() / 1023.0f64
+                found_p99 = true
+            }
+        }
+    }
+    let dyn_range = if p99 > p10 { p99 - p10 } else { 0.0f64 }
+    let crop = locate_crop_from_grads(grads, w, h, CRAFT_CROP_SIZE)
+    CraftImageStats {
+        fg_count: fg_count,
+        total_pixels: n,
+        fg_fill: fg_count.to_f64() / n.to_f64(),
+        fg_hf: fg_hf,
+        fg_luma_p10: p10,
+        fg_luma_p99: p99,
+        fg_dynamic_range: dyn_range,
+        crop: crop,
+    }
+}
+
+priv fn metrics_err(msg: str) -> CraftMetricsInput {
+    CraftMetricsInput {
+        ok: false,
+        motion_delta: 0.0f64,
+        errs: [],
+        error_message: msg.clone(),
+    }
+}
+
+pub fn parse_craft_metrics_json(bytes: [u8]) -> CraftMetricsInput {
+    try {
+        let cursor = std.json.Cursor.new(bytes)
+        let .Some(root) = cursor.next_doc()? else {
+            return metrics_err("Invalid metrics JSON: empty input")
+        }
+        if cursor.next_doc()? is .Some(_) {
+            return metrics_err("Invalid metrics JSON: trailing document")
+        }
+        if root.kind()? != .Object {
+            return metrics_err("Invalid metrics JSON: root must be an object")
+        }
+        let .Some(motion_c) = root.get_field("motionDelta")? else {
+            return metrics_err("Missing required metrics field: motionDelta")
+        }
+        let motion_delta = motion_c.as_f64()?
+        if !std.f64.is_finite(motion_delta) {
+            return metrics_err("Invalid motionDelta metric: must be finite")
+        }
+        let .Some(errs_c) = root.get_field("errs")? else {
+            return metrics_err("Missing required metrics field: errs")
+        }
+        if errs_c.kind()? != .Array {
+            return metrics_err("Invalid metrics field: errs must be an array")
+        }
+        let errs: Vec<str> = []
+        let list = errs_c
+        loop {
+            let .Some(item) = list.next_elem()? else { break }
+            if item.kind()? == .Str {
+                errs.push(item.as_str()?)
+            } else {
+                errs.push("non-string error entry")
+            }
+        }
+        CraftMetricsInput {
+            ok: true,
+            motion_delta: motion_delta,
+            errs: move errs,
+            error_message: "",
+        }
+    } catch {
+        std.json.Bad { .. } => metrics_err("Invalid metrics JSON syntax or field type"),
+    }
+}
+
+pub fn evaluate_craft_gate(
+    ren_rgba: [u8],
+    ren_w: u32,
+    ren_h: u32,
+    ref_rgba: [u8],
+    ref_w: u32,
+    ref_h: u32,
+    motion_delta: f64,
+    errs: [str],
+) -> CraftGateReport {
+    let ren = measure_craft_image(ren_rgba, ren_w, ren_h)
+    let rref = measure_craft_image(ref_rgba, ref_w, ref_h)
+    let denom = if rref.fg_hf > CRAFT_HF_EPS { rref.fg_hf } else { CRAFT_HF_EPS }
+    let detail_raw = ren.fg_hf / denom
+    let detail_ratio = if std.f64.is_finite(detail_raw) { detail_raw } else { 0.0f64 }
+    let err_vec: Vec<str> = []
+    for e in errs {
+        err_vec.push(e.clone())
+    }
+    let failures: Vec<str> = []
+    if ren.total_pixels == 0u64 {
+        failures.push("invalid render image buffer or dimensions")
+    }
+    if rref.total_pixels == 0u64 {
+        failures.push("invalid ref image buffer or dimensions")
+    }
+    if rref.total_pixels > 0u64 && rref.fg_count == 0u64 {
+        failures.push("ref has no foreground pixels (luma > 0.04)")
+    }
+    if ren.total_pixels > 0u64 && ren.fg_fill < CRAFT_MIN_FG_FILL {
+        failures.push("fg_fill=${ren.fg_fill} < ${CRAFT_MIN_FG_FILL}")
+    }
+    if ren.total_pixels > 0u64 && ren.fg_dynamic_range < CRAFT_MIN_DYNAMIC_RANGE {
+        failures.push("fg_dynamic_range=${ren.fg_dynamic_range} < ${CRAFT_MIN_DYNAMIC_RANGE}")
+    }
+    if ren.total_pixels > 0u64 && rref.total_pixels > 0u64 && detail_ratio < CRAFT_MIN_DETAIL_RATIO {
+        failures.push("detail_ratio=${detail_ratio} < ${CRAFT_MIN_DETAIL_RATIO}")
+    }
+    if !std.f64.is_finite(motion_delta) || motion_delta < CRAFT_MIN_MOTION_DELTA {
+        failures.push("motion_delta=${motion_delta} < ${CRAFT_MIN_MOTION_DELTA}")
+    }
+    if !err_vec.is_empty() {
+        failures.push("webgpu_errors=${err_vec.len()}")
+    }
+    CraftGateReport {
+        ok: failures.is_empty(),
+        detail_ratio: detail_ratio,
+        fg_hf_render: ren.fg_hf,
+        fg_hf_ref: rref.fg_hf,
+        fg_dynamic_range: ren.fg_dynamic_range,
+        fg_fill_render: ren.fg_fill,
+        fg_fill_ref: rref.fg_fill,
+        motion_delta: if std.f64.is_finite(motion_delta) { motion_delta } else { 0.0f64 },
+        errs: move err_vec,
+        crop_render: ren.crop,
+        crop_ref: rref.crop,
+        failures: move failures,
+    }
+}
+
+pub fn evaluate_craft_gate_with_metrics_json(
+    ren_rgba: [u8],
+    ren_w: u32,
+    ren_h: u32,
+    ref_rgba: [u8],
+    ref_w: u32,
+    ref_h: u32,
+    metrics_json: [u8],
+) -> CraftGateReport {
+    let parsed = parse_craft_metrics_json(metrics_json)
+    if !parsed.ok {
+        let ren = measure_craft_image(ren_rgba, ren_w, ren_h)
+        let rref = measure_craft_image(ref_rgba, ref_w, ref_h)
+        let denom = if rref.fg_hf > CRAFT_HF_EPS { rref.fg_hf } else { CRAFT_HF_EPS }
+        let detail_raw = ren.fg_hf / denom
+        let failures: Vec<str> = [parsed.error_message]
+        return CraftGateReport {
+            ok: false,
+            detail_ratio: if std.f64.is_finite(detail_raw) { detail_raw } else { 0.0f64 },
+            fg_hf_render: ren.fg_hf,
+            fg_hf_ref: rref.fg_hf,
+            fg_dynamic_range: ren.fg_dynamic_range,
+            fg_fill_render: ren.fg_fill,
+            fg_fill_ref: rref.fg_fill,
+            motion_delta: 0.0f64,
+            errs: [],
+            crop_render: ren.crop,
+            crop_ref: rref.crop,
+            failures: move failures,
+        }
+    }
+    evaluate_craft_gate(ren_rgba, ren_w, ren_h, ref_rgba, ref_w, ref_h, parsed.motion_delta, parsed.errs)
+}
+
+priv fn blit_crop_2x(
+    mut dst: Vec<u8>,
+    dst_w: u64,
+    dst_x0: u64,
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    crop: CropRect,
+) {
+    if src.len() < src_w.to_u64() * src_h.to_u64() * 4u64 {
+        return
+    }
+    let sw = src_w.to_u64()
+    let cw = crop.w.to_u64()
+    let ch = crop.h.to_u64()
+    let cx = crop.x.to_u64()
+    let cy = crop.y.to_u64()
+    if cx + cw > sw || cy + ch > src_h.to_u64() {
+        return
+    }
+    for y in 0u64..ch {
+        for x in 0u64..cw {
+            let si = ((cy + y) * sw + (cx + x)) * 4u64
+            let r = src[si]
+            let g = src[si + 1u64]
+            let b = src[si + 2u64]
+            let a = src[si + 3u64]
+            for dy in 0u64..2u64 {
+                for dx in 0u64..2u64 {
+                    let di = ((y * 2u64 + dy) * dst_w + (dst_x0 + x * 2u64 + dx)) * 4u64
+                    dst[di] = r
+                    dst[di + 1u64] = g
+                    dst[di + 2u64] = b
+                    dst[di + 3u64] = a
+                }
+            }
+        }
+    }
+}
+
+pub fn render_crop_pair_2x_rgba(
+    ref_rgba: [u8],
+    ref_w: u32,
+    ref_h: u32,
+    ref_crop: CropRect,
+    ren_rgba: [u8],
+    ren_w: u32,
+    ren_h: u32,
+    ren_crop: CropRect,
+) -> RgbaImage {
+    let out_w_u64 = (ref_crop.w.to_u64() + ren_crop.w.to_u64()) * 2u64
+    let max_h = if ref_crop.h > ren_crop.h { ref_crop.h } else { ren_crop.h }
+    let out_h_u64 = max_h.to_u64() * 2u64
+    if out_w_u64 == 0u64 || out_h_u64 == 0u64 || out_w_u64 > CRAFT_MAX_DIM.to_u64()
+        || out_h_u64 > CRAFT_MAX_DIM.to_u64() || out_w_u64 * out_h_u64 > CRAFT_MAX_PIXELS
+    {
+        return RgbaImage { w: 0u32, h: 0u32, rgba: [] }
+    }
+    let out = alloc_rgba(out_w_u64.to_u32(), out_h_u64.to_u32(), Rgba8.new(0u8, 0u8, 0u8, 255u8))
+    blit_crop_2x(mut out, out_w_u64, 0u64, ref_rgba, ref_w, ref_h, ref_crop)
+    blit_crop_2x(mut out, out_w_u64, ref_crop.w.to_u64() * 2u64, ren_rgba, ren_w, ren_h, ren_crop)
+    RgbaImage { w: out_w_u64.to_u32(), h: out_h_u64.to_u32(), rgba: move out }
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_finite(x) {
+        out.push_str("${x}")
+    } else {
+        out.push_str("0")
+    }
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_json_escaped(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_json_crop(mut out: std.bytes.Bytes, crop: CropRect) {
+    out.push_str("{\"x\":${crop.x},\"y\":${crop.y},\"w\":${crop.w},\"h\":${crop.h},\"gradient_energy\":")
+    push_json_f64(mut out, crop.gradient_energy)
+    out.push_byte('}')
+}
+
+pub fn craft_report_json(report: CraftGateReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if report.ok { "true" } else { "false" })
+    out.push_str(",\"detail_ratio\":")
+    push_json_f64(mut out, report.detail_ratio)
+    out.push_str(",\"fg_hf_render\":")
+    push_json_f64(mut out, report.fg_hf_render)
+    out.push_str(",\"fg_hf_ref\":")
+    push_json_f64(mut out, report.fg_hf_ref)
+    out.push_str(",\"fg_dynamic_range\":")
+    push_json_f64(mut out, report.fg_dynamic_range)
+    out.push_str(",\"fg_fill_render\":")
+    push_json_f64(mut out, report.fg_fill_render)
+    out.push_str(",\"fg_fill_ref\":")
+    push_json_f64(mut out, report.fg_fill_ref)
+    out.push_str(",\"motion_delta\":")
+    push_json_f64(mut out, report.motion_delta)
+    out.push_str(",\"errs\":")
+    push_json_str_array(mut out, report.errs)
+    out.push_str(",\"crop_render\":")
+    push_json_crop(mut out, report.crop_render)
+    out.push_str(",\"crop_ref\":")
+    push_json_crop(mut out, report.crop_ref)
+    out.push_str(",\"failures\":")
+    push_json_str_array(mut out, report.failures)
+    out.push_byte('}')
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}

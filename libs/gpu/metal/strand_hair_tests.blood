@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+@overflow(wrap)
+priv fn sh_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn sh_f16_to_f32(h: u16) -> f32 {
+    let sign = (h.to_u32() & 0x8000u32) << 16u32
+    let exp = (h.to_u32() >> 10u32) & 0x1fu32
+    let mant = h.to_u32() & 0x03ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return f32.from_bits(sign)
+        }
+        let s = mant.to_f32() * (1.0f32 / 16777216.0f32)
+        return if sign != 0u32 { -s } else { s }
+    }
+    if exp == 31u32 {
+        return f32.from_bits(sign | 0x7f800000u32 | (mant << 13u32))
+    }
+    f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+priv fn sh_read_f16_rgba(buf: [u8], px_idx: u64) -> (f32, f32, f32, f32) {
+    let o = px_idx * 8u64
+    let r = sh_f16_to_f32(buf[o].to_u16() | (buf[o + 1u64].to_u16() << 8u16))
+    let g = sh_f16_to_f32(buf[o + 2u64].to_u16() | (buf[o + 3u64].to_u16() << 8u16))
+    let b = sh_f16_to_f32(buf[o + 4u64].to_u16() | (buf[o + 5u64].to_u16() << 8u16))
+    let a = sh_f16_to_f32(buf[o + 6u64].to_u16() | (buf[o + 7u64].to_u16() << 8u16))
+    (r, g, b, a)
+}
+
+priv fn sh_frame_stats(buf: [u8], npx: u64) -> (u64, f32, f32) {
+    let covered: u64 = 0u64
+    let luma_sum: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    for i in 0u64..npx {
+        let (r, g, b, a) = sh_read_f16_rgba(buf, i)
+        if a > 0.02f32 {
+            covered = covered + 1u64
+            let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+            luma_sum = luma_sum + lum
+            let mx = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+            if mx > peak { peak = mx }
+        }
+    }
+    (covered, luma_sum, peak)
+}
+
+priv fn sh_pack_or_fail(params: bm_postfx.StrandHairStageParams) -> Vec<u8> fails { Error } {
+    try { bm_postfx.pack_strand_hair_stage_params(params)? } catch {
+        err => {
+            fail Error { message: err.code() }
+        }
+    }
+}
+
+priv fn sh_render_buffers(
+    dev: Device,
+    q: Queue,
+    pipe: RenderPipeline,
+    ds: DepthStencilState,
+    verts: [u8],
+    indices: [u8],
+    index_count: u32,
+    params: bm_postfx.StrandHairStageParams,
+    mut out_bytes: [u8],
+) needs { MetalSys } fails { Error } {
+    let packed = sh_pack_or_fail(params)?
+    let w = params.viewport_width.to_u64()
+    let h = params.viewport_height.to_u64()
+    let vb = dev.new_buffer(verts.len())?
+    defer vb.close()
+    vb.write(0u64, verts)?
+    let ib = dev.new_buffer(indices.len())?
+    defer ib.close()
+    ib.write(0u64, indices)?
+
+    let rt_usage = TextureUsage { shader_read: true, shader_write: false, render_target: true }
+    let color_tex = dev.new_texture_2d_ex(w, h, 1u32, 1u32, .Rgba16Float, rt_usage, .Shared)?
+    defer color_tex.close()
+    let depth_tex = dev.new_texture_2d_ex(w, h, 1u32, 1u32, .Depth32Float, TextureUsage { shader_read: false, shader_write: false, render_target: true }, .Private)?
+    defer depth_tex.close()
+
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: color_tex,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .Some(DepthAttachment {
+            texture: depth_tex,
+            load_op: .Clear,
+            store_op: .DontCare,
+            clear_depth: 1.0,
+        }),
+    )?
+    defer enc.close()
+    enc.set_pipeline(pipe)?
+    enc.set_depth_stencil_state(ds)?
+    enc.set_cull_mode(.None)?
+    enc.set_vertex_buffer(0u64, vb, 0u64)?
+    enc.set_vertex_bytes(1u64, packed)?
+    enc.set_fragment_bytes(1u64, packed)?
+    enc.draw_indexed(.Triangle, index_count.to_u64(), .Uint32, ib, 0u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    color_tex.read(mut out_bytes)?
+}
+
+test "bm_postfx MSL strand-hair renders all 4 presets deterministically with distinct frames" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_STRAND_HAIR_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("bm_strand_vs")?
+        defer vs.close()
+        let fs = lib.new_function("bm_strand_fs")?
+        defer fs.close()
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba16Float], .Some(.Depth32Float), 1u32, .Alpha, false)?
+        defer pipe.close()
+        let ds = dev.new_depth_stencil_state(.Less, true)?
+        defer ds.close()
+
+        let dim: u32 = 128u32
+        let npx = dim.to_u64() * dim.to_u64()
+        let nbytes = npx * 8u64
+        let buf_a = std.bytes.Bytes.zeroed(nbytes)
+        let buf_b = std.bytes.Bytes.zeroed(nbytes)
+        let presets: [bm_postfx.StrandHairPreset; 4] = [
+            bm_postfx.StrandHairPreset.WetPorcelainLocks,
+            bm_postfx.StrandHairPreset.SeraphFeatherPlume,
+            bm_postfx.StrandHairPreset.SilkenVeil,
+            bm_postfx.StrandHairPreset.StormTendrils,
+        ]
+        let hashes: [u64; 4] = [0u64; 4]
+
+        for i in 0u64..4u64 {
+            let mesh = try { bm_postfx.build_strand_hair_mesh(bm_postfx.StrandHairParams.for_preset(presets[i]))? } catch {
+                _ => {
+                    assert false
+                    bm_postfx.StrandRibbonMesh { preset: presets[i], vertex_count: 0u32, index_count: 0u32, vertices: Vec.new<u8>(), indices: Vec.new<u8>() }
+                }
+            }
+            let fmode = if presets[i] == .SeraphFeatherPlume { 1.0f32 } else { 0.0f32 }
+            let stage_p = bm_postfx.StrandHairStageParams {
+                viewport_width: dim,
+                viewport_height: dim,
+                distance: 3.1f32,
+                yaw: 0.42f32,
+                pitch: 0.16f32,
+                feather_mode: fmode,
+            }
+            sh_render_buffers(dev, q, pipe, ds, mesh.vertices, mesh.indices, mesh.index_count, stage_p, mut buf_a.slice_mut(0u64, nbytes))?
+            sh_render_buffers(dev, q, pipe, ds, mesh.vertices, mesh.indices, mesh.index_count, stage_p, mut buf_b.slice_mut(0u64, nbytes))?
+            let ha = sh_fnv1a_bytes(buf_a.slice_mut(0u64, nbytes))
+            let hb = sh_fnv1a_bytes(buf_b.slice_mut(0u64, nbytes))
+            assert ha == hb
+            let (cov, lum, peak) = sh_frame_stats(buf_a.slice_mut(0u64, nbytes), npx)
+            assert cov > 200u64 && cov < npx
+            assert std.f32.is_finite(lum) && lum > 1.0f32
+            assert std.f32.is_finite(peak) && peak > 0.05f32
+            hashes[i] = ha
+        }
+        for i in 0u64..4u64 {
+            for j in (i + 1u64)..4u64 {
+                assert hashes[i] != hashes[j]
+            }
+        }
+        ()
+    }
+}
+
+test "bm_postfx MSL strand-hair renders compact BMESH blob and shows Kajiya-Kay light-angle sheen delta" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_STRAND_HAIR_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("bm_strand_vs")?
+        defer vs.close()
+        let fs = lib.new_function("bm_strand_fs")?
+        defer fs.close()
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba16Float], .Some(.Depth32Float), 1u32, .Alpha, false)?
+        defer pipe.close()
+        let ds = dev.new_depth_stencil_state(.Less, true)?
+        defer ds.close()
+
+        let raw_mesh = try { bm_postfx.build_strand_hair_mesh(bm_postfx.StrandHairParams.for_preset(.WetPorcelainLocks))? } catch {
+            _ => {
+                assert false
+                bm_postfx.StrandRibbonMesh { preset: .WetPorcelainLocks, vertex_count: 0u32, index_count: 0u32, vertices: Vec.new<u8>(), indices: Vec.new<u8>() }
+            }
+        }
+        let blob = try {
+            bm_postfx.encode_compact_mesh_blob(
+                raw_mesh.vertex_count,
+                raw_mesh.index_count,
+                bm_postfx.COMPACT_MESH_FLAG_TWO_SIDED | bm_postfx.COMPACT_MESH_FLAG_STRAND_CARDS,
+                raw_mesh.vertices,
+                raw_mesh.indices,
+            )?
+        } catch {
+            _ => {
+                assert false
+                Vec.new<u8>()
+            }
+        }
+        let decoded = try { bm_postfx.parse_compact_mesh_blob(blob)? } catch {
+            _ => {
+                assert false
+                bm_postfx.CompactMesh { vertex_count: 0u32, index_count: 0u32, flags: 0u32, vertices: Vec.new<u8>(), indices: Vec.new<u8>() }
+            }
+        }
+
+        let dim: u32 = 128u32
+        let npx = dim.to_u64() * dim.to_u64()
+        let nbytes = npx * 8u64
+        let buf_raw = std.bytes.Bytes.zeroed(nbytes)
+        let buf_dec = std.bytes.Bytes.zeroed(nbytes)
+
+        let p_front = bm_postfx.StrandHairStageParams {
+            viewport_width: dim,
+            viewport_height: dim,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            distance: 2.9f32,
+            key_light_dir_x: 0.15f32,
+            key_light_dir_y: 0.25f32,
+            key_light_dir_z: 0.96f32,
+            key_light_r: 3.4f32,
+            key_light_g: 3.2f32,
+            key_light_b: 3.0f32,
+            rim_strength: 0.0f32,
+            emissive_bloom_gain: 0.0f32,
+            shift_primary: -0.08f32,
+            shift_secondary: 0.22f32,
+            exp_primary: 72.0f32,
+            exp_secondary: 18.0f32,
+        }
+        sh_render_buffers(dev, q, pipe, ds, raw_mesh.vertices, raw_mesh.indices, raw_mesh.index_count, p_front, mut buf_raw.slice_mut(0u64, nbytes))?
+        sh_render_buffers(dev, q, pipe, ds, decoded.vertices, decoded.indices, decoded.index_count, p_front, mut buf_dec.slice_mut(0u64, nbytes))?
+        let h_raw = sh_fnv1a_bytes(buf_raw.slice_mut(0u64, nbytes))
+        let h_dec = sh_fnv1a_bytes(buf_dec.slice_mut(0u64, nbytes))
+        assert h_raw == h_dec
+        let (_, lum_front, peak_front) = sh_frame_stats(buf_dec.slice_mut(0u64, nbytes), npx)
+
+        let p_grazing = bm_postfx.StrandHairStageParams {
+            viewport_width: dim,
+            viewport_height: dim,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            distance: 2.9f32,
+            key_light_dir_x: 0.05f32,
+            key_light_dir_y: 0.98f32,
+            key_light_dir_z: -0.18f32,
+            key_light_r: 3.4f32,
+            key_light_g: 3.2f32,
+            key_light_b: 3.0f32,
+            rim_strength: 0.0f32,
+            emissive_bloom_gain: 0.0f32,
+            shift_primary: -0.08f32,
+            shift_secondary: 0.22f32,
+            exp_primary: 72.0f32,
+            exp_secondary: 18.0f32,
+        }
+        sh_render_buffers(dev, q, pipe, ds, decoded.vertices, decoded.indices, decoded.index_count, p_grazing, mut buf_dec.slice_mut(0u64, nbytes))?
+        let h_grazing = sh_fnv1a_bytes(buf_dec.slice_mut(0u64, nbytes))
+        let (_, lum_grazing, peak_grazing) = sh_frame_stats(buf_dec.slice_mut(0u64, nbytes), npx)
+        assert h_grazing != h_dec
+        let lum_delta = std.f32.abs(lum_front - lum_grazing)
+        let peak_delta = std.f32.abs(peak_front - peak_grazing)
+        assert lum_delta > 5.0f32 || peak_delta > 0.15f32
+
+        let bad_p = bm_postfx.StrandHairStageParams { viewport_width: dim, viewport_height: dim, pitch: 2.5f32 }
+        let rejected = try {
+            sh_render_buffers(dev, q, pipe, ds, decoded.vertices, decoded.indices, decoded.index_count, bad_p, mut buf_dec.slice_mut(0u64, nbytes))?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected
+        ()
+    }
+}

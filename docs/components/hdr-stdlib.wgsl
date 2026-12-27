@@ -591,3 +591,374 @@ fn bm_volumetric_cloud_layer(uv: vec2<f32>, light_pos: vec2<f32>, density: f32, 
   let rim = clamp(trans * powder * (0.45 + silver_edge) * phase, 0.0, 4.0);
   return vec2<f32>(d, rim);
 }
+
+// Init-time baked micro-detail dual-atlas sampling & tangent-space normal perturbation.
+struct BmMicroDetailSample {
+  height: f32,
+  ao: f32,
+  curvature: f32,
+  roughness: f32,
+  normal_xy: vec2<f32>,
+  aniso_angle: f32,
+  grain_mask: f32,
+}
+
+fn bm_sample_micro_detail(
+  height_ao_curv_rough: texture_2d<f32>,
+  normal_aniso: texture_2d<f32>,
+  samp: sampler,
+  uv: vec2<f32>,
+  tiling: f32,
+) -> BmMicroDetailSample {
+  let t_uv = uv * max(tiling, 1e-4);
+  let m0 = textureSampleLevel(height_ao_curv_rough, samp, t_uv, 0.0);
+  let m1 = textureSampleLevel(normal_aniso, samp, t_uv, 0.0);
+  return BmMicroDetailSample(
+    m0.r,
+    m0.g,
+    m0.b,
+    m0.a,
+    m1.rg * 2.0 - vec2<f32>(1.0),
+    m1.b,
+    m1.a
+  );
+}
+
+fn bm_perturb_normal_micro(
+  base_normal: vec3<f32>,
+  tangent: vec3<f32>,
+  micro_normal_xy: vec2<f32>,
+  strength: f32,
+) -> vec3<f32> {
+  let n = bm_safe_norm(base_normal);
+  let t_raw = tangent - n * dot(tangent, n);
+  let t_alt = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.9);
+  let t = bm_safe_norm(select(t_raw, t_alt - n * dot(t_alt, n), dot(t_raw, t_raw) < 1e-8));
+  let b = bm_safe_norm(cross(n, t));
+  let xy = micro_normal_xy * clamp(strength, 0.0, 4.0);
+  let z = sqrt(max(1.0 - min(dot(xy, xy), 0.9999), 1e-4));
+  return bm_safe_norm(t * xy.x + b * xy.y + n * z);
+}
+
+// GPU compute curl-flow particle & ribbon trail helpers (parity with MSL_CURL_PARTICLES_LIB).
+struct BmCurlParticle {
+  pos_age: vec4<f32>,
+  vel_max_life: vec4<f32>,
+}
+
+fn bm_curl_ribbon_alpha(seg_frac: f32, age_frac: f32) -> f32 {
+  let s = clamp(seg_frac, 0.0, 1.0);
+  let a = clamp(age_frac, 0.0, 1.0);
+  let fade_in = smoothstep(0.0, 0.12, a);
+  let fade_out = 1.0 - smoothstep(0.65, 1.0, a);
+  let tail = (1.0 - s) * (1.0 - s);
+  return clamp(fade_in * fade_out * tail, 0.0, 1.0);
+}
+
+fn bm_curl_particle_color(preset: u32, age_frac: f32, speed: f32) -> vec3<f32> {
+  let a = clamp(age_frac, 0.0, 1.0);
+  let sp = clamp(speed * 0.25, 0.0, 2.0);
+  let hot = 0.55 + 0.75 * sp;
+  if (preset == 0u) {
+    return mix(vec3<f32>(0.45, 0.78, 1.45), vec3<f32>(0.18, 0.12, 0.65), a) * hot;
+  } else if (preset == 1u) {
+    return mix(vec3<f32>(2.20, 0.95, 0.22), vec3<f32>(0.85, 0.08, 0.02), a) * hot;
+  } else if (preset == 2u) {
+    return mix(vec3<f32>(0.62, 0.58, 0.55), vec3<f32>(0.16, 0.15, 0.15), a) * (0.45 + 0.55 * sp);
+  } else if (preset == 3u) {
+    return mix(vec3<f32>(1.15, 0.68, 0.92), vec3<f32>(0.32, 0.62, 1.10), a) * hot;
+  }
+  return mix(vec3<f32>(2.60, 2.05, 0.95), vec3<f32>(1.45, 0.24, 0.06), a) * (0.75 + 0.85 * sp);
+}
+
+// 3D procedural mesh PBR + subsurface + selective emissive bloom & raymarch AO (parity with MSL_MESH_STAGE_LIB).
+struct BmMeshLightParams {
+  view_dir: vec3<f32>,
+  key_dir: vec3<f32>,
+  key_color: vec3<f32>,
+  rim_dir: vec3<f32>,
+  rim_color: vec3<f32>,
+  base_color: vec3<f32>,
+  emissive_color: vec3<f32>,
+  sss_color: vec3<f32>,
+  roughness: f32,
+  metallic: f32,
+  sss_strength: f32,
+  rim_strength: f32,
+  emissive_bloom_gain: f32,
+  cavity_ao: f32,
+}
+
+fn bm_shade_pbr_sss(p: BmMeshLightParams, n_in: vec3<f32>) -> vec3<f32> {
+  let nn = bm_safe_norm(n_in);
+  let v = bm_safe_norm(p.view_dir);
+  let kl = bm_safe_norm(p.key_dir);
+  let rl = bm_safe_norm(p.rim_dir);
+  let ndv = max(dot(nn, v), 1e-4);
+  let ndl_k = dot(nn, kl);
+  let ndl_k_pos = max(ndl_k, 0.0);
+  let ndl_r_pos = max(dot(nn, rl), 0.0);
+  let rough = clamp(p.roughness, 0.04, 1.0);
+  let metal = clamp(p.metallic, 0.0, 1.0);
+  let ao = clamp(p.cavity_ao, 0.05, 1.0);
+  let f0 = mix(vec3<f32>(0.04), p.base_color, metal);
+  let diff_col = p.base_color * (1.0 - metal);
+  let a = rough * rough;
+  let a2 = a * a;
+  let hk = bm_safe_norm(v + kl);
+  let ndh = max(dot(nn, hk), 0.0);
+  let vdh = max(dot(v, hk), 0.0);
+  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  let d_ggx = a2 / max(BM_PI * denom * denom, 1e-7);
+  let kg = (rough + 1.0) * (rough + 1.0) * 0.125;
+  let gv = ndv / max(ndv * (1.0 - kg) + kg, 1e-5);
+  let gl = ndl_k_pos / max(ndl_k_pos * (1.0 - kg) + kg, 1e-5);
+  let f_k = bm_fresnel_schlick(vdh, f0);
+  let spec_k = min((d_ggx * gv * gl) * f_k / max(4.0 * ndv * ndl_k_pos, 1e-4), vec3<f32>(32.0));
+  let kd = (vec3<f32>(1.0) - f_k) * (1.0 - metal);
+  let wrap = clamp(p.sss_strength * 0.65, 0.0, 0.85);
+  let diff_wrap = clamp((ndl_k + wrap) / (1.0 + wrap), 0.0, 1.0);
+  let term_dist = (ndl_k + 0.12 * wrap) / max(0.20 + 0.32 * wrap, 0.12);
+  let sss_bleed = exp(-term_dist * term_dist * 2.2) * smoothstep(-max(wrap, 0.01), 0.04, ndl_k) * p.sss_strength * 0.65;
+  let back_scatter = bm_pow_safe(clamp(dot(v, -kl), 0.0, 1.0), 3.0) * p.sss_strength * 0.35;
+  let key_term = (kd * p.base_color * (diff_wrap / BM_PI) + spec_k) * p.key_color * ndl_k_pos
+    + p.sss_color * (sss_bleed + back_scatter) * p.key_color * (1.0 - metal) * 0.28;
+  let hr = bm_safe_norm(v + rl);
+  let ndh_r = max(dot(nn, hr), 0.0);
+  let f_rim = bm_fresnel_schlick(ndv, f0);
+  let fresnel_rim = bm_pow_safe(clamp(1.0 - ndv, 0.0, 1.0), 3.0);
+  let rim_exp = max(2.0 / max(a2, 1e-3) - 2.0, 2.0);
+  let rim_term = p.rim_color * p.rim_strength
+    * (fresnel_rim * (0.35 + 0.65 * ndl_r_pos) * 0.55 + f_rim * bm_pow_safe(ndh_r, rim_exp) * 0.06 * ndl_r_pos);
+  let hemi = mix(vec3<f32>(0.03, 0.035, 0.05), vec3<f32>(0.14, 0.16, 0.21), nn.y * 0.5 + 0.5);
+  let amb_term = hemi * (diff_col * 0.85 + f0 * 0.35) * ao;
+  let em_mask = smoothstep(0.35, 0.92, fresnel_rim * 0.75 + (1.0 - ao) * 0.55 + 0.25);
+  let emissive_term = p.emissive_color * p.emissive_bloom_gain * (0.35 + 0.65 * em_mask);
+  return max(key_term * (0.35 + 0.65 * ao) + rim_term + amb_term + emissive_term, vec3<f32>(0.0));
+}
+
+fn bm_raymarch_ao(d1: f32, d2: f32, d3: f32, d4: f32, d5: f32, step_size: f32) -> f32 {
+  let s = max(step_size, 1e-4);
+  var occ = 0.0;
+  occ = occ + max(s * 1.0 - d1, 0.0) * 0.50;
+  occ = occ + max(s * 2.0 - d2, 0.0) * 0.25;
+  occ = occ + max(s * 3.0 - d3, 0.0) * 0.125;
+  occ = occ + max(s * 4.0 - d4, 0.0) * 0.0625;
+  occ = occ + max(s * 5.0 - d5, 0.0) * 0.03125;
+  return clamp(1.0 - occ / s * 0.95, 0.05, 1.0);
+}
+
+// Dual-lobe shifted Kajiya-Kay strand hair & feather vane shading (parity with MSL_STRAND_HAIR_LIB).
+fn bm_feather_barb_alpha(uv: vec2<f32>, feather_mode: f32, tip_fade: f32) -> f32 {
+  let u = clamp(uv.x, 0.0, 1.0);
+  let v = clamp(uv.y, 0.0, 1.0);
+  let x = u * 2.0 - 1.0;
+  let ax = abs(x);
+  let tf = clamp(tip_fade, 0.0, 1.0);
+  let tip_env = mix(1.0, smoothstep(1.0, 0.56, v), tf);
+  let root_env = smoothstep(0.0, 0.08, v);
+
+  let edge_hair = 1.0 - smoothstep(0.56, 0.98, ax + v * 0.24);
+  let f1 = 0.5 + 0.5 * sin(u * 44.0 + sin(v * 9.0) * 0.9);
+  let f2 = 0.5 + 0.5 * sin(u * 97.0 - v * 6.5);
+  let fiber_split = mix(1.0, smoothstep(0.18, 0.88, f1 * 0.62 + f2 * 0.38), smoothstep(0.15, 0.92, v) * 0.72);
+  let hair_alpha = clamp(edge_hair * fiber_split * tip_env * (0.35 + 0.65 * root_env), 0.0, 1.0);
+
+  let vane_w = sin(clamp(v, 0.0, 1.0) * BM_PI * 0.92) * (1.0 - 0.18 * v);
+  let rachis = 1.0 - smoothstep(0.025, 0.085, ax);
+  let barb_coord = ax * 22.0 - v * 28.0;
+  let barb_wave = 0.5 + 0.5 * sin(barb_coord * BM_PI);
+  let notch = smoothstep(0.12, 0.62, barb_wave + (1.0 - ax) * 0.35);
+  let vane_mask = 1.0 - smoothstep(max(vane_w - 0.26, 0.05), max(vane_w + 0.06, 0.12), ax);
+  let feather_alpha = clamp(max(rachis * tip_env, vane_mask * notch * tip_env) * (0.40 + 0.60 * root_env), 0.0, 1.0);
+
+  return mix(hair_alpha, feather_alpha, clamp(feather_mode, 0.0, 1.0));
+}
+
+fn bm_kajiya_kay_hair(
+  p: BmMeshLightParams,
+  n_in: vec3<f32>,
+  t_in: vec3<f32>,
+  uv: vec2<f32>,
+  shift_primary: f32,
+  shift_secondary: f32,
+  exp_primary: f32,
+  exp_secondary: f32,
+  self_shadow: f32,
+) -> vec3<f32> {
+  let nn = bm_safe_norm(n_in);
+  let v = bm_safe_norm(p.view_dir);
+  let kl = bm_safe_norm(p.key_dir);
+  let rl = bm_safe_norm(p.rim_dir);
+  let t_raw = t_in - nn * dot(t_in, nn);
+  let t_alt = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(nn.y) > 0.9);
+  let t = bm_safe_norm(select(t_raw, t_alt - nn * dot(t_alt, nn), dot(t_raw, t_raw) < 1e-8));
+
+  let jitter = (sin(uv.x * 37.7) * 0.5 + sin(uv.x * 89.3 + uv.y * 6.0) * 0.5) * 0.075;
+  let t1 = bm_safe_norm(t + nn * (clamp(shift_primary, -1.0, 1.0) + jitter));
+  let t2 = bm_safe_norm(t + nn * (clamp(shift_secondary, -1.0, 1.0) + jitter * 1.4));
+  let e1 = clamp(exp_primary, 2.0, 512.0);
+  let e2 = clamp(exp_secondary, 2.0, 256.0);
+
+  let hk = bm_safe_norm(v + kl);
+  let th1 = clamp(dot(t1, hk), -1.0, 1.0);
+  let th2 = clamp(dot(t2, hk), -1.0, 1.0);
+  let sin1 = sqrt(max(1.0 - th1 * th1, 0.0));
+  let sin2 = sqrt(max(1.0 - th2 * th2, 0.0));
+  let lobe1 = bm_pow_safe(sin1, e1);
+  let lobe2 = bm_pow_safe(sin2, e2);
+
+  let ndl = dot(nn, kl);
+  let wrap = 0.42 + clamp(p.sss_strength * 0.25, 0.0, 0.35);
+  let diff_w = clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0);
+  let ndv = clamp(dot(nn, v), 0.0, 1.0);
+  let root_ao = mix(0.32, 1.0, smoothstep(0.0, 0.74, clamp(uv.y, 0.0, 1.0)));
+  let shadow = mix(1.0, root_ao, clamp(self_shadow, 0.0, 1.0)) * clamp(p.cavity_ao, 0.05, 1.0);
+  let spec_gate = smoothstep(-0.35, 0.45, ndl);
+
+  let prim_col = mix(vec3<f32>(1.0), p.key_color, 0.28);
+  let sec_col = mix(p.base_color, p.sss_color, 0.45) * p.key_color;
+  let diff_term = p.base_color * (diff_w / BM_PI) * p.key_color * (1.0 - clamp(p.metallic, 0.0, 1.0));
+  let spec_term = (prim_col * lobe1 * (0.95 + 0.35 * (1.0 - clamp(p.roughness, 0.04, 1.0)))
+    + sec_col * lobe2 * 0.65) * spec_gate;
+
+  let hr = bm_safe_norm(v + rl);
+  let thr = clamp(dot(t1, hr), -1.0, 1.0);
+  let sin_r = sqrt(max(1.0 - thr * thr, 0.0));
+  let fresnel = bm_pow_safe(clamp(1.0 - ndv, 0.0, 1.0), 2.8);
+  let rim_term = p.rim_color * p.rim_strength * (fresnel * 0.55 + bm_pow_safe(sin_r, e2 * 1.4) * 0.45);
+
+  let back_sss = bm_pow_safe(clamp(dot(v, -kl), 0.0, 1.0), 3.0) * p.sss_strength;
+  let sss_term = p.sss_color * p.key_color * back_sss * (0.25 + 0.75 * clamp(uv.y, 0.0, 1.0)) * 0.38;
+  let hemi = mix(vec3<f32>(0.03, 0.035, 0.05), vec3<f32>(0.16, 0.18, 0.24), nn.y * 0.5 + 0.5);
+  let amb_term = hemi * p.base_color * shadow;
+  let em_term = p.emissive_color * p.emissive_bloom_gain * smoothstep(0.35, 1.0, clamp(uv.y, 0.0, 1.0));
+
+  return max((diff_term + spec_term) * shadow + rim_term + sss_term + amb_term + em_term, vec3<f32>(0.0));
+}
+
+// Studio env-map reflection, dielectric optical dome refraction & Beer-Lambert volume absorption (parity with MSL_STUDIO_ENV_LIB).
+struct BmStudioEnvParams {
+  key_dir_radius: vec4<f32>,
+  key_col_intensity: vec4<f32>,
+  fill_dir_radius: vec4<f32>,
+  fill_col_intensity: vec4<f32>,
+  rim_col_intensity: vec4<f32>,
+  rim_floor_rough: vec4<f32>,
+  dome_optics: vec4<f32>,
+  extinction_preset: vec4<f32>,
+  base_albedo_pad: vec4<f32>,
+}
+
+struct BmOpticalDomeSample {
+  normal: vec3<f32>,
+  fresnel: f32,
+  refract_r_uv: vec2<f32>,
+  refract_g_uv: vec2<f32>,
+  refract_b_uv: vec2<f32>,
+  optical_depth: f32,
+  inside_mask: f32,
+}
+
+fn bm_se_softbox_lobe(d: vec3<f32>, light_dir: vec3<f32>, angular_radius: f32, roughness: f32) -> f32 {
+  let l = bm_safe_norm(light_dir);
+  let a_s = clamp(angular_radius, 0.04, 1.2);
+  let a_r = roughness * roughness;
+  let s2 = a_s * a_s + a_r * a_r * 1.65;
+  let cos_t = clamp(dot(d, l), -1.0, 1.0);
+  let d2 = 2.0 * max(1.0 - cos_t, 0.0);
+  let u2 = d2 / max(s2, 1e-5);
+  let w_diff = clamp(roughness * 1.35, 0.0, 1.0);
+  let tight = exp(-u2 * u2 * 0.85);
+  let wide = exp(-u2 * 0.65);
+  let energy_norm = (a_s * a_s) / max(s2, 1e-5);
+  return mix(tight * 0.72 + wide * 0.28, wide, w_diff) * energy_norm;
+}
+
+fn bm_eval_studio_env(reflected_dir: vec3<f32>, roughness: f32, params: BmStudioEnvParams) -> vec3<f32> {
+  let d = bm_safe_norm(reflected_dir);
+  let r = clamp(roughness, 0.02, 1.0);
+  let a_r = r * r;
+
+  let key_lobe = bm_se_softbox_lobe(d, params.key_dir_radius.xyz, params.key_dir_radius.w, r);
+  let fill_lobe = bm_se_softbox_lobe(d, params.fill_dir_radius.xyz, params.fill_dir_radius.w, r);
+
+  let key_rad = max(params.key_col_intensity.xyz, vec3<f32>(0.0)) * max(params.key_col_intensity.w, 0.0) * key_lobe;
+  let fill_rad = max(params.fill_col_intensity.xyz, vec3<f32>(0.0)) * max(params.fill_col_intensity.w, 0.0) * fill_lobe;
+
+  let rim_elev = clamp(params.rim_floor_rough.x, -1.0, 1.0);
+  let rim_w = clamp(params.rim_floor_rough.y, 0.02, 0.8);
+  let rw = sqrt(rim_w * rim_w + a_r * a_r * 0.45);
+  let rim_dy = (d.y - rim_elev) / max(rw, 1e-4);
+  let rim_az = smoothstep(-0.35, 0.55, -d.z * 0.75 + abs(d.x) * 0.65);
+  let rim_lobe = exp(-rim_dy * rim_dy * 1.6) * (rim_w / max(rw, 1e-4)) * rim_az;
+  let rim_rad = max(params.rim_col_intensity.xyz, vec3<f32>(0.0)) * max(params.rim_col_intensity.w, 0.0) * rim_lobe;
+
+  let floor_gain = max(params.rim_floor_rough.z, 0.0);
+  let floor_mask = smoothstep(0.18, -0.55, d.y);
+  let floor_soft = 0.65 + 0.35 * exp(-(d.y + 0.55) * (d.y + 0.55) * 3.0);
+  let bounce_tint = mix(max(params.key_col_intensity.xyz, vec3<f32>(0.0)), max(params.fill_col_intensity.xyz, vec3<f32>(0.0)), 0.35) * 0.14
+    + vec3<f32>(0.012, 0.013, 0.017);
+  let floor_rad = bounce_tint * floor_gain * floor_mask * floor_soft;
+
+  let cyc_rad = mix(vec3<f32>(0.008, 0.009, 0.013), vec3<f32>(0.032, 0.036, 0.048), smoothstep(-0.4, 0.85, d.y)) * (0.4 + 0.6 * floor_gain);
+  return max(cyc_rad + floor_rad + key_rad + fill_rad + rim_rad, vec3<f32>(0.0));
+}
+
+fn bm_se_refract_ray(inc: vec3<f32>, n: vec3<f32>, eta: f32) -> vec3<f32> {
+  let inv_eta = 1.0 / max(eta, 1.0);
+  let ndv = clamp(-dot(inc, n), 0.0, 1.0);
+  let k = 1.0 - inv_eta * inv_eta * max(1.0 - ndv * ndv, 0.0);
+  return inv_eta * inc + (inv_eta * ndv - sqrt(max(k, 0.0))) * n;
+}
+
+fn bm_optical_dome_refract(
+  uv: vec2<f32>,
+  dome_radius: f32,
+  dome_height: f32,
+  ior: f32,
+  dispersion: f32,
+) -> BmOpticalDomeSample {
+  let p = (uv - vec2<f32>(0.5)) * 2.0;
+  let rad = max(dome_radius, 0.05);
+  let h_dome = max(dome_height, 0.01);
+  let q = p / rad;
+  let r2 = dot(q, q);
+  let r_len = sqrt(max(r2, 0.0));
+  let inside = 1.0 - smoothstep(0.995, 1.005, r_len);
+  let z_norm = sqrt(max(1.0 - min(r2, 0.9999), 0.0));
+  let z = h_dome * z_norm;
+  let n = bm_safe_norm(vec3<f32>(q.x * (h_dome / rad), q.y * (h_dome / rad), z_norm));
+  let inc = vec3<f32>(0.0, 0.0, -1.0);
+  let cos_t = clamp(n.z, 0.0, 1.0);
+  let eta = clamp(ior, 1.0, 2.5);
+  let f0_s = (eta - 1.0) / (eta + 1.0);
+  let f0 = f0_s * f0_s;
+  let fresnel = clamp(f0 + (1.0 - f0) * bm_pow_safe(1.0 - cos_t, 5.0), 0.0, 1.0);
+  let disp = clamp(dispersion, 0.0, 0.2);
+  let t_r = bm_se_refract_ray(inc, n, max(eta - disp * 0.5, 1.0));
+  let t_g = bm_se_refract_ray(inc, n, eta);
+  let t_b = bm_se_refract_ray(inc, n, eta + disp * 0.5);
+  let d_r = z / max(-t_r.z, 0.15);
+  let d_g = z / max(-t_g.z, 0.15);
+  let d_b = z / max(-t_b.z, 0.15);
+  let uv_r = clamp((p + t_r.xy * d_r) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_g = clamp((p + t_g.xy * d_g) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_b = clamp((p + t_b.xy * d_b) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  return BmOpticalDomeSample(
+    select(vec3<f32>(0.0, 0.0, 1.0), n, inside > 0.0),
+    select(0.0, fresnel, inside > 0.0),
+    mix(uv, uv_r, inside),
+    mix(uv, uv_g, inside),
+    mix(uv, uv_b, inside),
+    d_g * inside,
+    inside,
+  );
+}
+
+fn bm_beer_lambert_absorb(depth: f32, extinction_rgb: vec3<f32>, base_albedo: vec3<f32>) -> vec3<f32> {
+  let d = max(depth, 0.0);
+  let sigma = max(extinction_rgb, vec3<f32>(0.0));
+  let albedo = max(base_albedo, vec3<f32>(0.0));
+  return albedo * exp(-sigma * d);
+}

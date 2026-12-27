@@ -9,8 +9,8 @@ const status = globalThis.document?.querySelector("[role=status]");
 const encoder = new TextEncoder();
 const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
-async function read(url) {
-  const response = await fetch(url);
+async function read(url, signal) {
+  const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`${url} (${response.status})`);
   return new Uint8Array(await response.arrayBuffer());
 }
@@ -38,13 +38,17 @@ export function handoff(spec, file, fail) {
 
 async function run() {
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
-  const [binary, ...assets] = await Promise.all(
-    [...[canvas.dataset.blood, ...paths].map(read),
-      ...(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []).map(path => read(path).catch(() => new Uint8Array()))]
-  );
-  const { instance } = await WebAssembly.instantiate(binary, {
-    env: { blood_present_rgba: present }
-  });
+  const sources = paths.concat(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []);
+  const deferred = new Set((canvas.dataset.defer?.match(/\d+/g) ?? []).map(Number));
+  if ([...deferred].some(i => i >= 32 || i >= sources.length)) throw new Error("Invalid deferred file slot");
+  const empty = new Uint8Array();
+  const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
+  const [{ instance }, ...assets] = await Promise.all([
+    read(canvas.dataset.blood).then(data => WebAssembly.instantiate(data, {
+      env: { blood_present_rgba: present }
+    })),
+    ...sources.map((_, i) => deferred.has(i) ? empty : load(i))
+  ]);
   const api = instance.exports;
   api.__wasm_call_ctors?.();
   const context = canvas.getContext("2d", { alpha: false });
@@ -87,6 +91,11 @@ async function run() {
     image = null;
   }
   const files = api.files?.() ?? 0n;
+  // An older module still receives its complete asset list on a cache transition.
+  if (deferred.size && (!api.want_files || !api.supply)) {
+    await Promise.all([...deferred].map(async i => { assets[i] = await load(i); }));
+    deferred.clear();
+  }
   for (const file of assets) {
     if (!send(file, (p, n) => api.append(files, p, n))) throw new Error("Asset upload failed");
   }
@@ -95,6 +104,32 @@ async function run() {
   id = send(encoder.encode(location.search + location.hash), (p, n) =>
     api.start(files, canvas.width, canvas.height, density, p, n));
   if (!id) throw new Error("Invalid application data");
+
+  // Blood selects slots in the static file list. Superseded replies cannot
+  // reach the module. An empty slot reports an unavailable sample.
+  const pending = new Map();
+  function syncFiles(cancel = false) {
+    if (!deferred.size) return;
+    const mask = cancel ? 0 : api.want_files(id);
+    for (const i of deferred) {
+      if (!(mask & (1 << i))) {
+        pending.get(i)?.abort();
+        pending.delete(i);
+      } else if (!pending.has(i)) {
+        const task = new AbortController();
+        pending.set(i, task);
+        const timer = setTimeout(() => task.abort(), 30000);
+        read(sources[i], task.signal).catch(() => empty).then(data => {
+          clearTimeout(timer);
+          if (pending.get(i) !== task) return;
+          pending.delete(i);
+          send(data, (p, n) => api.supply(id, i, p, n));
+          syncFiles();
+        });
+      }
+    }
+  }
+  syncFiles();
 
   function download() {
     const n = api.size?.(id);
@@ -301,6 +336,7 @@ async function run() {
     }
   }
   function actions() {
+    syncFiles();
     syncRequest();
     sound();
     syncDevices(true);
@@ -368,6 +404,7 @@ async function run() {
   function route(event) {
     reduceFromLink = new URLSearchParams(location.search).get("reduced") === "1";
     if (api.route && (event || !api.query_string)) send(encoder.encode(location.search + location.hash), (p, n) => api.route(id, p, n));
+    syncFiles();
     syncRequest();
     focus();
   }
@@ -543,6 +580,7 @@ async function run() {
       : api.frame(id, time / 1000, quiet, buffer, length, clock, Date.now());
     if (device) { sound(); fill(clock); }
     if (changed) {
+      syncFiles();
       if (!api.present) present(buffer, length);
       if (!status.hidden) {
         status.hidden = true;
@@ -576,11 +614,13 @@ async function run() {
     requestAnimationFrame(paint);
   }
   paint(performance.now());
+  if (deferred.size) addEventListener("pageshow", () => syncFiles());
   if (api.hidden) document.addEventListener("visibilitychange", () => {
     if (document.hidden) { api.hidden(id); syncRequest(); syncDevices(); sound(); }
   });
   addEventListener("pagehide", e => {
     ++ticket;
+    syncFiles(true);
     api.hidden?.(id);
     syncRequest();
     api.disconnect?.(id);

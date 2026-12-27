@@ -1,0 +1,820 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+pub const BATCH_AUDIT_MAX_STUDIES: u64 = 1024u64
+pub const BATCH_AUDIT_MAX_ERRS: u64 = 256u64
+pub const BATCH_AUDIT_MAX_ID_LEN: u64 = 128u64
+pub const BATCH_AUDIT_MAX_STR_LEN: u64 = 512u64
+
+@derive(Copy, Eq, Show)
+pub enum CriticVerdict {
+    Pending,
+    Pass,
+    Fail,
+}
+
+pub fn CriticVerdict.as_str(v: CriticVerdict) -> str {
+    match v {
+        .Pending => "pending",
+        .Pass => "pass",
+        .Fail => "fail",
+    }
+}
+
+@derive(Show)
+pub struct CriticRubricEntry {
+    pub study_id: str,
+    pub iter_tag: str,
+    pub essence_note: str,
+    pub motion_note: str,
+    pub glamour_note: str,
+    pub tenacity_note: str,
+    pub verdict: CriticVerdict,
+    pub strike_count: u32,
+}
+
+@derive(Show)
+pub struct BatchMetricsFields {
+    pub ok: bool,
+    pub error_message: str,
+    pub study_id: str,
+    pub iter_tag: str,
+    pub detail_ratio: Option<f64>,
+    pub fg_dynamic_range: Option<f64>,
+    pub fg_fill_render: Option<f64>,
+    pub motion_delta: f64,
+    pub comp: Option<f64>,
+    pub mae: Option<f64>,
+    pub mp4_bytes_reported: Option<u64>,
+    pub mp4_path: str,
+    pub errs: Vec<str>,
+}
+
+@derive(Show)
+pub struct BatchStudyInput {
+    pub study_id: str,
+    pub iter_tag: str,
+    pub metrics_file: str,
+    pub detail_ratio: Option<f64>,
+    pub fg_dynamic_range: Option<f64>,
+    pub fg_fill_render: Option<f64>,
+    pub motion_delta: f64,
+    pub comp: Option<f64>,
+    pub mae: Option<f64>,
+    pub has_crop_hero_2x: bool,
+    pub crop_file: str,
+    pub has_mp4: bool,
+    pub mp4_bytes: u64,
+    pub mp4_file: str,
+    pub errs: Vec<str>,
+}
+
+@derive(Show)
+pub struct BatchStudyAudit {
+    pub study_id: str,
+    pub iter_tag: str,
+    pub metrics_file: str,
+    pub ok: bool,
+    pub loop_back: bool,
+    pub flat: bool,
+    pub low_detail: bool,
+    pub static_motion: bool,
+    pub missing_artifacts: bool,
+    pub priority_rank: u64,
+    pub priority_score: f64,
+    pub detail_ratio: Option<f64>,
+    pub fg_dynamic_range: Option<f64>,
+    pub fg_fill_render: Option<f64>,
+    pub motion_delta: f64,
+    pub comp: Option<f64>,
+    pub mae: Option<f64>,
+    pub has_crop_hero_2x: bool,
+    pub has_mp4: bool,
+    pub mp4_bytes: u64,
+    pub err_count: u64,
+    pub errs: Vec<str>,
+    pub failures: Vec<str>,
+    pub rubric: CriticRubricEntry,
+}
+
+@derive(Show)
+pub struct BatchAuditSummary {
+    pub ok: bool,
+    pub valid: bool,
+    pub error_message: str,
+    pub total_studies: u64,
+    pub passed_studies: u64,
+    pub failed_studies: u64,
+    pub loop_back_studies: u64,
+    pub ranked_loop_back: Vec<str>,
+    pub studies: Vec<BatchStudyAudit>,
+}
+
+priv fn ba_has_ctl(s: str) -> bool {
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_safe_study_id(s: str) -> bool {
+    if s.is_empty() || s.len > BATCH_AUDIT_MAX_ID_LEN || s == "." || s == ".." {
+        return false
+    }
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == '/' || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_safe_artifact_path(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    if s.len > BATCH_AUDIT_MAX_STR_LEN || ba_has_ctl(s) {
+        return false
+    }
+    if s.byte(0u64) == '/' || s.byte(0u64) == 92u8 {
+        return false
+    }
+    let seg_start = 0u64
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b == 92u8 {
+            return false
+        }
+        if b == '/' {
+            let seg = s[seg_start..i]
+            if seg == ".." {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    s[seg_start..s.len] != ".."
+}
+
+pub fn ba_str_lt(a: str, b: str) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    a.len < b.len
+}
+
+priv fn ba_metrics_err(msg: str) -> BatchMetricsFields {
+    BatchMetricsFields {
+        ok: false,
+        error_message: msg.clone(),
+        study_id: "",
+        iter_tag: "",
+        detail_ratio: .None,
+        fg_dynamic_range: .None,
+        fg_fill_render: .None,
+        motion_delta: 0.0f64,
+        comp: .None,
+        mae: .None,
+        mp4_bytes_reported: .None,
+        mp4_path: "",
+        errs: [],
+    }
+}
+
+priv fn ba_opt_f64(root: std.json.Cursor, field: str, lo: f64, hi_opt: Option<f64>) -> Result<Option<f64>, str> {
+    let found = try {
+        root.get_field(field)?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid metrics JSON syntax for field: ${field}") }
+    }
+    let .Some(cur) = found else {
+        return .Ok(.None)
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid metrics JSON kind for field: ${field}") }
+    }
+    if kind == .Null {
+        return .Ok(.None)
+    }
+    let v = try {
+        cur.as_f64()?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid numeric metrics field: ${field}") }
+    }
+    if !std.f64.is_finite(v) || v < lo {
+        return .Err("Out-of-bounds metrics field ${field}: ${v}")
+    }
+    if hi_opt is .Some(hi) {
+        if v > hi {
+            return .Err("Out-of-bounds metrics field ${field}: ${v}")
+        }
+    }
+    .Ok(.Some(v))
+}
+
+priv fn ba_opt_str(root: std.json.Cursor, field: str) -> Result<str, str> {
+    let found = try {
+        root.get_field(field)?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid metrics JSON syntax for field: ${field}") }
+    }
+    let .Some(cur) = found else {
+        return .Ok("")
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid metrics JSON kind for field: ${field}") }
+    }
+    if kind == .Null {
+        return .Ok("")
+    }
+    let s = try {
+        cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid string metrics field: ${field}") }
+    }
+    if s.len > BATCH_AUDIT_MAX_STR_LEN || ba_has_ctl(s) {
+        return .Err("Invalid string value in metrics field: ${field}")
+    }
+    .Ok(s)
+}
+
+priv fn ba_opt_u64(root: std.json.Cursor, field: str) -> Result<Option<u64>, str> {
+    let found = try {
+        root.get_field(field)?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid metrics JSON syntax for field: ${field}") }
+    }
+    let .Some(cur) = found else {
+        return .Ok(.None)
+    }
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid metrics JSON kind for field: ${field}") }
+    }
+    if kind == .Null {
+        return .Ok(.None)
+    }
+    let v = try {
+        cur.as_u64()?
+    } catch {
+        std.json.Bad { .. } => { return .Err("Invalid unsigned integer metrics field: ${field}") }
+    }
+    .Ok(.Some(v))
+}
+
+pub fn parse_batch_metrics_json(bytes: [u8]) -> BatchMetricsFields {
+    let base = parse_craft_metrics_json(bytes)
+    if !base.ok {
+        return ba_metrics_err(base.error_message)
+    }
+    if base.motion_delta < 0.0f64 {
+        return ba_metrics_err("Invalid motionDelta metric: must be non-negative")
+    }
+    if base.errs.len() > BATCH_AUDIT_MAX_ERRS {
+        return ba_metrics_err("Too many errs entries in metrics JSON")
+    }
+    let study_id = ""
+    let iter_tag = ""
+    let detail_ratio: Option<f64> = .None
+    let fg_dynamic_range: Option<f64> = .None
+    let fg_fill_render: Option<f64> = .None
+    let comp: Option<f64> = .None
+    let mae: Option<f64> = .None
+    let mp4_bytes_reported: Option<u64> = .None
+    let mp4_path = ""
+    let parse_err = ""
+    try {
+        let cursor = std.json.Cursor.new(bytes)
+        let .Some(root) = cursor.next_doc()? else {
+            return ba_metrics_err("Invalid metrics JSON: empty input")
+        }
+        match ba_opt_str(root, "slug") { .Ok(v) => { study_id = v }, .Err(m) => { parse_err = m } }
+        if parse_err.is_empty() { match ba_opt_str(root, "iter") { .Ok(v) => { iter_tag = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_f64(root, "detail_ratio", 0.0f64, .None) { .Ok(v) => { detail_ratio = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_f64(root, "fg_dynamic_range", 0.0f64, .Some(1.0f64)) { .Ok(v) => { fg_dynamic_range = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_f64(root, "fg_fill_render", 0.0f64, .Some(1.0f64)) { .Ok(v) => { fg_fill_render = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_f64(root, "comp", 0.0f64, .Some(100.0f64)) { .Ok(v) => { comp = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_f64(root, "mae", 0.0f64, .None) { .Ok(v) => { mae = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_u64(root, "mp4Bytes") { .Ok(v) => { mp4_bytes_reported = v }, .Err(m) => { parse_err = m } } }
+        if parse_err.is_empty() { match ba_opt_str(root, "mp4Path") { .Ok(v) => { mp4_path = v }, .Err(m) => { parse_err = m } } }
+    } catch {
+        std.json.Bad { .. } => { return ba_metrics_err("Invalid metrics JSON syntax or field type") }
+    }
+    if !parse_err.is_empty() {
+        return ba_metrics_err(parse_err)
+    }
+    BatchMetricsFields {
+        ok: true,
+        error_message: "",
+        study_id: study_id,
+        iter_tag: iter_tag,
+        detail_ratio: detail_ratio,
+        fg_dynamic_range: fg_dynamic_range,
+        fg_fill_render: fg_fill_render,
+        motion_delta: base.motion_delta,
+        comp: comp,
+        mae: mae,
+        mp4_bytes_reported: mp4_bytes_reported,
+        mp4_path: mp4_path,
+        errs: base.errs,
+    }
+}
+
+priv fn ba_invalid_summary(msg: str) -> BatchAuditSummary {
+    BatchAuditSummary {
+        ok: false,
+        valid: false,
+        error_message: msg.clone(),
+        total_studies: 0u64,
+        passed_studies: 0u64,
+        failed_studies: 0u64,
+        loop_back_studies: 0u64,
+        ranked_loop_back: [],
+        studies: [],
+    }
+}
+
+priv fn ba_validate_input(inp: BatchStudyInput) -> Result<(), str> {
+    if !is_safe_study_id(inp.study_id) {
+        return .Err("Invalid or unsafe study_id: ${inp.study_id}")
+    }
+    if !inp.iter_tag.is_empty() && !is_safe_study_id(inp.iter_tag) {
+        return .Err("Invalid or unsafe iter_tag for ${inp.study_id}")
+    }
+    if !is_safe_artifact_path(inp.metrics_file)
+        || !is_safe_artifact_path(inp.crop_file)
+        || !is_safe_artifact_path(inp.mp4_file)
+    {
+        return .Err("Unsafe artifact path for ${inp.study_id}")
+    }
+    if !std.f64.is_finite(inp.motion_delta) || inp.motion_delta < 0.0f64 {
+        return .Err("Invalid motionDelta for ${inp.study_id}: ${inp.motion_delta}")
+    }
+    if inp.detail_ratio is .Some(dr) {
+        if !std.f64.is_finite(dr) || dr < 0.0f64 {
+            return .Err("Invalid detail_ratio for ${inp.study_id}: ${dr}")
+        }
+    }
+    if inp.fg_dynamic_range is .Some(dyn) {
+        if !std.f64.is_finite(dyn) || dyn < 0.0f64 || dyn > 1.0f64 {
+            return .Err("Invalid fg_dynamic_range for ${inp.study_id}: ${dyn}")
+        }
+    }
+    if inp.fg_fill_render is .Some(fill) {
+        if !std.f64.is_finite(fill) || fill < 0.0f64 || fill > 1.0f64 {
+            return .Err("Invalid fg_fill_render for ${inp.study_id}: ${fill}")
+        }
+    }
+    if inp.comp is .Some(comp) {
+        if !std.f64.is_finite(comp) || comp < 0.0f64 || comp > 100.0f64 {
+            return .Err("Invalid comp metric for ${inp.study_id}: ${comp}")
+        }
+    }
+    if inp.mae is .Some(mae) {
+        if !std.f64.is_finite(mae) || mae < 0.0f64 {
+            return .Err("Invalid mae metric for ${inp.study_id}: ${mae}")
+        }
+    }
+    if inp.errs.len() > BATCH_AUDIT_MAX_ERRS {
+        return .Err("Too many errs entries for ${inp.study_id}")
+    }
+    .Ok(())
+}
+
+priv fn ba_evaluate_one(inp: BatchStudyInput) -> BatchStudyAudit {
+    let failures: Vec<str> = []
+    let missing_artifacts = false
+    let low_detail = false
+    let flat = false
+    let static_motion = false
+
+    if !inp.has_crop_hero_2x {
+        failures.push("missing crop_hero_2x.png")
+        missing_artifacts = true
+    }
+    if !inp.has_mp4 {
+        failures.push("missing .mp4 artifact")
+        missing_artifacts = true
+    } else if inp.mp4_bytes == 0u64 {
+        failures.push("mp4Bytes == 0")
+        missing_artifacts = true
+    }
+    if !inp.errs.is_empty() {
+        failures.push("webgpu_errors=${inp.errs.len()}")
+    }
+    match inp.detail_ratio {
+        .Some(dr) => {
+            if dr < CRAFT_MIN_DETAIL_RATIO {
+                failures.push("detail_ratio=${dr} < ${CRAFT_MIN_DETAIL_RATIO}")
+                low_detail = true
+            }
+        }
+        .None => {
+            failures.push("missing detail_ratio")
+        }
+    }
+    match inp.fg_dynamic_range {
+        .Some(dyn) => {
+            if dyn < CRAFT_MIN_DYNAMIC_RANGE {
+                failures.push("fg_dynamic_range=${dyn} < ${CRAFT_MIN_DYNAMIC_RANGE}")
+                flat = true
+            }
+        }
+        .None => {
+            failures.push("missing fg_dynamic_range")
+        }
+    }
+    if inp.fg_fill_render is .Some(fill) {
+        if fill < CRAFT_MIN_FG_FILL {
+            failures.push("fg_fill_render=${fill} < ${CRAFT_MIN_FG_FILL}")
+        }
+    }
+    if inp.motion_delta < CRAFT_MIN_MOTION_DELTA {
+        failures.push("motion_delta=${inp.motion_delta} < ${CRAFT_MIN_MOTION_DELTA}")
+        static_motion = true
+    }
+
+    let ok = failures.is_empty()
+    let loop_back = !ok
+    let dr_deficit = match inp.detail_ratio {
+        .Some(dr) => if dr < 1.0f64 { 1.0f64 - dr } else { 0.0f64 },
+        .None => 1.0f64,
+    }
+    let dyn_deficit = match inp.fg_dynamic_range {
+        .Some(dyn) => 1.0f64 - dyn,
+        .None => 1.0f64,
+    }
+    let priority_score = if ok {
+        0.0f64
+    } else {
+        (if missing_artifacts { 100.0f64 } else { 0.0f64 })
+            + dr_deficit * 50.0f64
+            + dyn_deficit * 20.0f64
+            + (if !inp.errs.is_empty() { 15.0f64 } else { 0.0f64 })
+            + (if static_motion { 10.0f64 } else { 0.0f64 })
+    }
+    let err_copy: Vec<str> = []
+    for e in inp.errs {
+        err_copy.push(e.clone())
+    }
+    let rubric = CriticRubricEntry {
+        study_id: inp.study_id.clone(),
+        iter_tag: inp.iter_tag.clone(),
+        essence_note: "",
+        motion_note: "",
+        glamour_note: "",
+        tenacity_note: "",
+        verdict: .Pending,
+        strike_count: 0u32,
+    }
+    BatchStudyAudit {
+        study_id: inp.study_id.clone(),
+        iter_tag: inp.iter_tag.clone(),
+        metrics_file: inp.metrics_file.clone(),
+        ok: ok,
+        loop_back: loop_back,
+        flat: flat,
+        low_detail: low_detail,
+        static_motion: static_motion,
+        missing_artifacts: missing_artifacts,
+        priority_rank: 0u64,
+        priority_score: priority_score,
+        detail_ratio: inp.detail_ratio,
+        fg_dynamic_range: inp.fg_dynamic_range,
+        fg_fill_render: inp.fg_fill_render,
+        motion_delta: inp.motion_delta,
+        comp: inp.comp,
+        mae: inp.mae,
+        has_crop_hero_2x: inp.has_crop_hero_2x,
+        has_mp4: inp.has_mp4,
+        mp4_bytes: inp.mp4_bytes,
+        err_count: err_copy.len(),
+        errs: move err_copy,
+        failures: move failures,
+        rubric: move rubric,
+    }
+}
+
+priv fn ba_opt_sort_key(v: Option<f64>) -> f64 {
+    match v {
+        .Some(x) => x,
+        .None => -1.0f64,
+    }
+}
+
+priv fn ba_audit_before(a: BatchStudyAudit, b: BatchStudyAudit) -> bool {
+    if a.ok != b.ok {
+        return !a.ok
+    }
+    if !a.ok {
+        if a.missing_artifacts != b.missing_artifacts {
+            return a.missing_artifacts
+        }
+        let ad = ba_opt_sort_key(a.detail_ratio)
+        let bd = ba_opt_sort_key(b.detail_ratio)
+        if ad != bd {
+            return ad < bd
+        }
+        let ar = ba_opt_sort_key(a.fg_dynamic_range)
+        let br = ba_opt_sort_key(b.fg_dynamic_range)
+        if ar != br {
+            return ar < br
+        }
+        if a.motion_delta != b.motion_delta {
+            return a.motion_delta < b.motion_delta
+        }
+    }
+    ba_str_lt(a.study_id, b.study_id)
+}
+
+pub fn evaluate_batch_audit(inputs: [BatchStudyInput]) -> BatchAuditSummary {
+    if inputs.is_empty() {
+        return ba_invalid_summary("Batch audit requires at least one study")
+    }
+    if inputs.len() > BATCH_AUDIT_MAX_STUDIES {
+        return ba_invalid_summary("Batch audit exceeds maximum study count (${BATCH_AUDIT_MAX_STUDIES})")
+    }
+    let seen: Set<str> = Set.new()
+    let raw: Vec<BatchStudyAudit> = Vec.with_capacity(inputs.len())
+    for i in 0u64..inputs.len() {
+        if ba_validate_input(inputs[i]) is .Err(msg) {
+            return ba_invalid_summary(msg)
+        }
+        if !seen.insert(inputs[i].study_id.clone()) {
+            return ba_invalid_summary("Duplicate study_id in batch audit: ${inputs[i].study_id}")
+        }
+        raw.push(ba_evaluate_one(inputs[i]))
+    }
+
+    // Deterministic insertion sort avoids unstable ordering across runs.
+    let order: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        order.push(i)
+    }
+    let i = 1u64
+    while i < order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0u64 && ba_audit_before(raw[cur], raw[order[j - 1u64]]) {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = cur
+        i = i + 1u64
+    }
+
+    let sorted: Vec<BatchStudyAudit> = Vec.with_capacity(raw.len())
+    let ranked_loop_back: Vec<str> = []
+    let passed = 0u64
+    let failed = 0u64
+    let loop_back = 0u64
+    let next_rank = 1u64
+    for k in 0u64..order.len() {
+        let st = ba_evaluate_one(inputs[order[k]])
+        if st.ok {
+            passed = passed + 1u64
+        } else {
+            failed = failed + 1u64
+            loop_back = loop_back + 1u64
+            st.priority_rank = next_rank
+            next_rank = next_rank + 1u64
+            ranked_loop_back.push(st.study_id.clone())
+        }
+        sorted.push(move st)
+    }
+    BatchAuditSummary {
+        ok: failed == 0u64,
+        valid: true,
+        error_message: "",
+        total_studies: sorted.len(),
+        passed_studies: passed,
+        failed_studies: failed,
+        loop_back_studies: loop_back,
+        ranked_loop_back: move ranked_loop_back,
+        studies: move sorted,
+    }
+}
+
+priv fn ba_hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn ba_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(ba_hex_digit(b >> 4u8))
+            out.push_byte(ba_hex_digit(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn ba_push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_finite(x) {
+        out.push_str("${x}")
+    } else {
+        out.push_str("0")
+    }
+}
+
+priv fn ba_push_json_opt_f64(mut out: std.bytes.Bytes, x: Option<f64>) {
+    match x {
+        .Some(v) => {
+            if std.f64.is_finite(v) {
+                out.push_str("${v}")
+            } else {
+                out.push_str("null")
+            }
+        }
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn ba_push_json_str_list(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        ba_push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn ba_push_json_rubric(mut out: std.bytes.Bytes, r: CriticRubricEntry) {
+    out.push_str("{\"essence_note\":")
+    ba_push_json_str(mut out, r.essence_note)
+    out.push_str(",\"motion_note\":")
+    ba_push_json_str(mut out, r.motion_note)
+    out.push_str(",\"glamour_note\":")
+    ba_push_json_str(mut out, r.glamour_note)
+    out.push_str(",\"tenacity_note\":")
+    ba_push_json_str(mut out, r.tenacity_note)
+    out.push_str(",\"verdict\":")
+    ba_push_json_str(mut out, r.verdict.as_str())
+    out.push_str(",\"strike_count\":${r.strike_count}}")
+}
+
+pub fn batch_audit_json(summary: BatchAuditSummary) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"valid\":")
+    out.push_str(if summary.valid { "true" } else { "false" })
+    out.push_str(",\"ok\":")
+    out.push_str(if summary.ok { "true" } else { "false" })
+    out.push_str(",\"error\":")
+    if summary.error_message.is_empty() {
+        out.push_str("null")
+    } else {
+        ba_push_json_str(mut out, summary.error_message)
+    }
+    out.push_str(",\"thresholds\":{\"detail_ratio_min\":")
+    ba_push_json_f64(mut out, CRAFT_MIN_DETAIL_RATIO)
+    out.push_str(",\"fg_dynamic_range_min\":")
+    ba_push_json_f64(mut out, CRAFT_MIN_DYNAMIC_RANGE)
+    out.push_str(",\"motion_delta_min\":")
+    ba_push_json_f64(mut out, CRAFT_MIN_MOTION_DELTA)
+    out.push_str("},\"total_studies\":${summary.total_studies}")
+    out.push_str(",\"passed_studies\":${summary.passed_studies}")
+    out.push_str(",\"failed_studies\":${summary.failed_studies}")
+    out.push_str(",\"loop_back_studies\":${summary.loop_back_studies}")
+    out.push_str(",\"ranked_loop_back\":")
+    ba_push_json_str_list(mut out, summary.ranked_loop_back)
+    out.push_str(",\"studies\":[")
+    for i in 0u64..summary.studies.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let s = summary.studies[i]
+        out.push_str("{\"study_id\":")
+        ba_push_json_str(mut out, s.study_id)
+        out.push_str(",\"iter\":")
+        ba_push_json_str(mut out, s.iter_tag)
+        out.push_str(",\"metrics_file\":")
+        ba_push_json_str(mut out, s.metrics_file)
+        out.push_str(",\"ok\":")
+        out.push_str(if s.ok { "true" } else { "false" })
+        out.push_str(",\"loop_back\":")
+        out.push_str(if s.loop_back { "true" } else { "false" })
+        out.push_str(",\"priority_rank\":${s.priority_rank},\"priority_score\":")
+        ba_push_json_f64(mut out, s.priority_score)
+        out.push_str(",\"flags\":{\"flat\":")
+        out.push_str(if s.flat { "true" } else { "false" })
+        out.push_str(",\"low_detail\":")
+        out.push_str(if s.low_detail { "true" } else { "false" })
+        out.push_str(",\"static_motion\":")
+        out.push_str(if s.static_motion { "true" } else { "false" })
+        out.push_str(",\"missing_artifacts\":")
+        out.push_str(if s.missing_artifacts { "true" } else { "false" })
+        out.push_str("},\"detail_ratio\":")
+        ba_push_json_opt_f64(mut out, s.detail_ratio)
+        out.push_str(",\"fg_dynamic_range\":")
+        ba_push_json_opt_f64(mut out, s.fg_dynamic_range)
+        out.push_str(",\"fg_fill_render\":")
+        ba_push_json_opt_f64(mut out, s.fg_fill_render)
+        out.push_str(",\"motion_delta\":")
+        ba_push_json_f64(mut out, s.motion_delta)
+        out.push_str(",\"informational\":{\"comp\":")
+        ba_push_json_opt_f64(mut out, s.comp)
+        out.push_str(",\"mae\":")
+        ba_push_json_opt_f64(mut out, s.mae)
+        out.push_str("},\"artifacts\":{\"has_crop_hero_2x\":")
+        out.push_str(if s.has_crop_hero_2x { "true" } else { "false" })
+        out.push_str(",\"has_mp4\":")
+        out.push_str(if s.has_mp4 { "true" } else { "false" })
+        out.push_str(",\"mp4_bytes\":${s.mp4_bytes}},\"err_count\":${s.err_count},\"errs\":")
+        ba_push_json_str_list(mut out, s.errs)
+        out.push_str(",\"failures\":")
+        ba_push_json_str_list(mut out, s.failures)
+        out.push_str(",\"rubric\":")
+        ba_push_json_rubric(mut out, s.rubric)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn ba_md_escape(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    for i in 0u64..s.len {
+        let b = s.byte(i)
+        if b == '|' {
+            out.push(92u8)
+            out.push('|')
+        } else if b == '\n' || b == '\r' {
+            out.push(' ')
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn ba_fmt_opt_f64(x: Option<f64>) -> str {
+    match x {
+        .Some(v) => "${v}",
+        .None => "missing",
+    }
+}
+
+pub fn batch_audit_markdown_rubric(summary: BatchAuditSummary) -> str {
+    if !summary.valid {
+        return "# Gate B Batch Audit (Invalid)\n\nError: ${ba_md_escape(summary.error_message)}\n"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Gate B Batch Audit\n\n")
+    out.push_str("Studies: ${summary.total_studies} | Pass: ${summary.passed_studies} | Fail: ${summary.failed_studies} | Loop-back: ${summary.loop_back_studies}\n")
+    out.push_str("Thresholds: `detail_ratio >= ${CRAFT_MIN_DETAIL_RATIO}`, `fg_dynamic_range >= ${CRAFT_MIN_DYNAMIC_RANGE}`, `motionDelta >= ${CRAFT_MIN_MOTION_DELTA}` (`comp`/`mae` informational only).\n\n")
+    out.push_str("| Rank | Study | Iter | Gate B | detail_ratio | dyn_range | motionDelta | crop_2x | mp4 | comp (info) | mae (info) | Verdict | Strikes | Failures |\n")
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+    for i in 0u64..summary.studies.len() {
+        let s = summary.studies[i]
+        let rank_s = if s.priority_rank > 0u64 { "${s.priority_rank}" } else { "-" }
+        let gate_s = if s.ok { "PASS" } else { "FAIL" }
+        let crop_s = if s.has_crop_hero_2x { "ok" } else { "missing" }
+        let mp4_s = if s.has_mp4 && s.mp4_bytes > 0u64 { "${s.mp4_bytes}B" } else { "missing/0B" }
+        let fail_s = if s.failures.is_empty() { "-" } else { ba_md_escape(std.text.join(s.failures, "; ")) }
+        let iter_s = if s.iter_tag.is_empty() { "-" } else { ba_md_escape(s.iter_tag) }
+        out.push_str("| ${rank_s} | ${ba_md_escape(s.study_id)} | ${iter_s} | ${gate_s} | ${ba_fmt_opt_f64(s.detail_ratio)} | ${ba_fmt_opt_f64(s.fg_dynamic_range)} | ${s.motion_delta} | ${crop_s} | ${mp4_s} | ${ba_fmt_opt_f64(s.comp)} | ${ba_fmt_opt_f64(s.mae)} | ${s.rubric.verdict.as_str()} | ${s.rubric.strike_count} | ${fail_s} |\n")
+    }
+    out.push_str("\n## Hostile Art-Director Critic Rubric\n")
+    for i in 0u64..summary.studies.len() {
+        let s = summary.studies[i]
+        out.push_str("\n### ${ba_md_escape(s.study_id)}\n")
+        out.push_str("- essence_note: ${ba_md_escape(s.rubric.essence_note)}\n")
+        out.push_str("- motion_note: ${ba_md_escape(s.rubric.motion_note)}\n")
+        out.push_str("- glamour_note: ${ba_md_escape(s.rubric.glamour_note)}\n")
+        out.push_str("- tenacity_note: ${ba_md_escape(s.rubric.tenacity_note)}\n")
+        out.push_str("- verdict: ${s.rubric.verdict.as_str()} (pending|pass|fail)\n")
+        out.push_str("- strike_count: ${s.rubric.strike_count}\n")
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}

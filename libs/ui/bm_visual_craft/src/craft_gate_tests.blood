@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+priv fn make_textured_disk(w: u32, h: u32, cx: f64, cy: f64, radius: f64, phase: f64, swap_rb: bool) -> Vec<u8> {
+    let buf = alloc_rgba(w, h, Rgba8.new(0u8, 0u8, 0u8, 255u8))
+    let r2 = radius * radius
+    let wu = w.to_u64()
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let dx = x.to_f64() - cx
+            let dy = y.to_f64() - cy
+            if dx * dx + dy * dy <= r2 {
+                let wave1 = std.f64.sin(dx * 0.45f64 + phase) * std.f64.cos(dy * 0.51f64 - phase * 0.5f64)
+                let wave2 = std.f64.sin((dx - dy) * 0.92f64 + phase * 1.3f64)
+                let l = clamp01(0.50f64 + 0.30f64 * wave1 + 0.18f64 * wave2)
+                let v = to_u8_clamped(l * 255.0f64)
+                let c2 = to_u8_clamped(clamp01(0.18f64 + 0.72f64 * l) * 255.0f64)
+                let i = (y.to_u64() * wu + x.to_u64()) * 4u64
+                if swap_rb {
+                    buf[i] = c2
+                    buf[i + 1u64] = v
+                    buf[i + 2u64] = to_u8_clamped(l * 90.0f64)
+                } else {
+                    buf[i] = to_u8_clamped(l * 90.0f64)
+                    buf[i + 1u64] = v
+                    buf[i + 2u64] = c2
+                }
+                buf[i + 3u64] = 255u8
+            }
+        }
+    }
+    buf
+}
+
+priv fn make_flat_disk(w: u32, h: u32, cx: f64, cy: f64, radius: f64, shade: u8, gradient: bool) -> Vec<u8> {
+    let buf = alloc_rgba(w, h, Rgba8.new(0u8, 0u8, 0u8, 255u8))
+    let r2 = radius * radius
+    let wu = w.to_u64()
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let dx = x.to_f64() - cx
+            let dy = y.to_f64() - cy
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 {
+                let v = if gradient {
+                    let frac = std.f64.sqrt(d2) / radius
+                    to_u8_clamped(lerp_f64(235.0f64, 30.0f64, frac))
+                } else {
+                    shade
+                }
+                let i = (y.to_u64() * wu + x.to_u64()) * 4u64
+                buf[i] = v
+                buf[i + 1u64] = v
+                buf[i + 2u64] = v
+                buf[i + 3u64] = 255u8
+            }
+        }
+    }
+    buf
+}
+
+test "craft_gate_rejects_flat_and_smooth_blobs_and_passes_shifted_detail" {
+    let w = 160u32
+    let h = 160u32
+    let ref_img = make_textured_disk(w, h, 46.0f64, 46.0f64, 36.0f64, 0.0f64, false)
+    let flat_blob = make_flat_disk(w, h, 46.0f64, 46.0f64, 36.0f64, 190u8, false)
+    let smooth_blob = make_flat_disk(w, h, 46.0f64, 46.0f64, 36.0f64, 190u8, true)
+    let shifted_rich = make_textured_disk(w, h, 114.0f64, 114.0f64, 36.0f64, 1.7f64, true)
+
+    let flat_rep = evaluate_craft_gate(flat_blob, w, h, ref_img, w, h, 0.05f64, [])
+    assert !flat_rep.ok
+    assert flat_rep.detail_ratio < CRAFT_MIN_DETAIL_RATIO
+    assert flat_rep.fg_dynamic_range < CRAFT_MIN_DYNAMIC_RANGE
+
+    let smooth_rep = evaluate_craft_gate(smooth_blob, w, h, ref_img, w, h, 0.05f64, [])
+    assert !smooth_rep.ok
+    assert smooth_rep.fg_dynamic_range >= CRAFT_MIN_DYNAMIC_RANGE
+    assert smooth_rep.detail_ratio < CRAFT_MIN_DETAIL_RATIO
+
+    let px_cmp = evaluate_rgba(ref_img, shifted_rich, w, h)
+    assert px_cmp.composite_score < 65.0f32
+
+    let shift_rep = evaluate_craft_gate(shifted_rich, w, h, ref_img, w, h, 0.025f64, [])
+    assert shift_rep.ok
+    assert shift_rep.detail_ratio >= CRAFT_MIN_DETAIL_RATIO
+    assert shift_rep.fg_dynamic_range >= CRAFT_MIN_DYNAMIC_RANGE
+    assert shift_rep.failures.is_empty()
+
+    let json = craft_report_json(shift_rep)
+    let cursor = std.json.Cursor.new(std.bytes.of_str(json))
+    let parsed = try cursor.next_doc()
+    assert parsed is .Ok(.Some(_))
+    assert std.text.contains(json, "\"ok\":true")
+    assert std.text.contains(json, "\"detail_ratio\":")
+    assert std.text.contains(json, "\"crop_render\":")
+    assert std.text.contains(json, "\"failures\":[]")
+}
+
+test "craft_gate_enforces_motion_errors_and_foreground_guards" {
+    let w = 96u32
+    let h = 96u32
+    let rich = make_textured_disk(w, h, 48.0f64, 48.0f64, 32.0f64, 0.4f64, false)
+    let black = alloc_rgba(w, h, Rgba8.new(0u8, 0u8, 0u8, 255u8))
+
+    let low_motion = evaluate_craft_gate(rich, w, h, rich, w, h, 0.0119f64, [])
+    assert !low_motion.ok
+    assert low_motion.failures.len() == 1u64
+
+    let edge_motion = evaluate_craft_gate(rich, w, h, rich, w, h, 0.012f64, [])
+    assert edge_motion.ok
+
+    let with_err = evaluate_craft_gate(rich, w, h, rich, w, h, 0.05f64, ["webgpu validation failed"])
+    assert !with_err.ok
+    assert with_err.errs.len() == 1u64
+
+    let empty_ren = evaluate_craft_gate(black, w, h, rich, w, h, 0.05f64, [])
+    assert !empty_ren.ok
+    assert empty_ren.fg_fill_render < CRAFT_MIN_FG_FILL
+
+    let empty_ref = evaluate_craft_gate(rich, w, h, black, w, h, 0.05f64, [])
+    assert !empty_ref.ok
+
+    let no_comp_json = std.bytes.of_str("{\"motionDelta\":0.02,\"errs\":[]}")
+    let rep_json = evaluate_craft_gate_with_metrics_json(rich, w, h, rich, w, h, no_comp_json)
+    assert rep_json.ok
+
+    let bad_json = std.bytes.of_str("{\"motionDelta\":0.02}")
+    let rep_bad = evaluate_craft_gate_with_metrics_json(rich, w, h, rich, w, h, bad_json)
+    assert !rep_bad.ok
+}
+
+test "craft_gate_focal_crop_locator_and_png_roundtrip" {
+    let w = 384u32
+    let h = 384u32
+    let img = make_textured_disk(w, h, 310.0f64, 305.0f64, 52.0f64, 0.2f64, false)
+    let crop = locate_hero_crop(img, w, h, CRAFT_CROP_SIZE)
+    assert crop.w == 256u32 && crop.h == 256u32
+    assert crop.x >= 100u32 && crop.y >= 100u32
+    assert crop.gradient_energy > 0.0f64
+
+    let small_w = 40u32
+    let small_h = 30u32
+    let small = make_textured_disk(small_w, small_h, 20.0f64, 15.0f64, 12.0f64, 0.3f64, false)
+    let small_crop = locate_hero_crop(small, small_w, small_h, CRAFT_CROP_SIZE)
+    assert small_crop.x == 0u32 && small_crop.y == 0u32
+    assert small_crop.w == small_w && small_crop.h == small_h
+
+    let pair = render_crop_pair_2x_rgba(small, small_w, small_h, small_crop, small, small_w, small_h, small_crop)
+    assert pair.w == small_w * 4u32 && pair.h == small_h * 2u32
+    let si = (15u64 * small_w.to_u64() + 20u64) * 4u64
+    let di = (30u64 * pair.w.to_u64() + 40u64) * 4u64
+    assert pair.rgba[di] == small[si] && pair.rgba[di + 1u64] == small[si + 1u64]
+
+    let png = match encode_rgba_png(pair.rgba, pair.w, pair.h) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return }
+    }
+    assert is_png_bytes(png)
+    let dec = match decode_png_rgba(png) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return }
+    }
+    assert dec.w == pair.w && dec.h == pair.h
+    assert dec.rgba.len() == pair.rgba.len()
+    assert dec.rgba[di] == pair.rgba[di] && dec.rgba[di + 1u64] == pair.rgba[di + 1u64]
+
+    let corrupt = png.clone()
+    let last = corrupt.len() - 1u64
+    corrupt[last] = corrupt[last] ^ 1u8
+    assert decode_png_rgba(corrupt) is .Err(_)
+}
+
+priv fn make_crimson_disk(w: u32, h: u32, cx: f64, cy: f64, radius: f64, textured: bool) -> Vec<u8> {
+    let buf = alloc_rgba(w, h, Rgba8.new(0u8, 0u8, 0u8, 255u8))
+    let r2 = radius * radius
+    let wu = w.to_u64()
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let dx = x.to_f64() - cx
+            let dy = y.to_f64() - cy
+            if dx * dx + dy * dy <= r2 {
+                let r01 = if textured {
+                    let wave1 = std.f64.sin(dx * 0.45f64) * std.f64.cos(dy * 0.51f64)
+                    let wave2 = std.f64.sin((dx - dy) * 0.92f64)
+                    let t = clamp01(0.50f64 + 0.30f64 * wave1 + 0.18f64 * wave2)
+                    0.06f64 + 0.84f64 * t
+                } else {
+                    0.75f64
+                }
+                let i = (y.to_u64() * wu + x.to_u64()) * 4u64
+                buf[i] = to_u8_clamped(r01 * 255.0f64)
+                buf[i + 1u64] = to_u8_clamped(0.01f64 * 255.0f64)
+                buf[i + 2u64] = to_u8_clamped(0.02f64 * 255.0f64)
+                buf[i + 3u64] = 255u8
+            }
+        }
+    }
+    buf
+}
+
+test "craft_gate_crimson_value_dynamic_range_passes_textured_and_rejects_flat" {
+    let w = 160u32
+    let h = 160u32
+    let ref_img = make_textured_disk(w, h, 80.0f64, 80.0f64, 36.0f64, 0.0f64, false)
+    let rich_crimson = make_crimson_disk(w, h, 80.0f64, 80.0f64, 36.0f64, true)
+    let flat_crimson = make_crimson_disk(w, h, 80.0f64, 80.0f64, 36.0f64, false)
+
+    let rich_rep = evaluate_craft_gate(rich_crimson, w, h, ref_img, w, h, 0.05f64, [])
+    assert rich_rep.ok
+    assert rich_rep.fg_dynamic_range >= CRAFT_MIN_DYNAMIC_RANGE
+    assert rich_rep.detail_ratio >= CRAFT_MIN_DETAIL_RATIO
+
+    let flat_rep = evaluate_craft_gate(flat_crimson, w, h, ref_img, w, h, 0.05f64, [])
+    assert !flat_rep.ok
+    assert flat_rep.fg_dynamic_range == 0.0f64
+    assert flat_rep.fg_dynamic_range < CRAFT_MIN_DYNAMIC_RANGE
+    assert flat_rep.detail_ratio < CRAFT_MIN_DETAIL_RATIO
+}

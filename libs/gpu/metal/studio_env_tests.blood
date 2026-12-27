@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+@overflow(wrap)
+priv fn se_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn se_f16_to_f32(h: u16) -> f32 {
+    let sign = (h.to_u32() & 0x8000u32) << 16u32
+    let exp = (h.to_u32() >> 10u32) & 0x1fu32
+    let mant = h.to_u32() & 0x03ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return f32.from_bits(sign)
+        }
+        let s = mant.to_f32() * (1.0f32 / 16777216.0f32)
+        return if sign != 0u32 { -s } else { s }
+    }
+    if exp == 31u32 {
+        return f32.from_bits(sign | 0x7f800000u32 | (mant << 13u32))
+    }
+    f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+priv fn se_pack_or_fail(params: bm_postfx.StudioEnvParams) -> Vec<u8> fails { Error } {
+    try { bm_postfx.pack_studio_env_params(params)? } catch {
+        err => {
+            fail Error { message: err.code() }
+        }
+    }
+}
+
+priv fn se_eval_frame(
+    dev: Device,
+    q: Queue,
+    pipe: Pipeline,
+    params: bm_postfx.StudioEnvParams,
+    dim: u64,
+    mut out_bytes: [u8],
+) needs { MetalSys } fails { Error } {
+    let packed = se_pack_or_fail(params)?
+    let tex = dev.new_texture_2d_ex(dim, dim, 1u32, 1u32, .Rgba16Float, TextureUsage { shader_read: false, shader_write: true, render_target: false }, .Shared)?
+    defer tex.close()
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(pipe)?
+    enc.set_bytes(0u64, packed)?
+    enc.set_texture(0u64, tex)?
+    enc.dispatch_threads(dim, dim, 1u64, 8u64, 8u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    tex.read(mut out_bytes)?
+}
+
+priv fn se_run_probe(
+    dev: Device,
+    q: Queue,
+    pipe: Pipeline,
+    params: bm_postfx.StudioEnvParams,
+    mut out_floats: [f32],
+) needs { MetalSys } fails { Error } {
+    let packed = se_pack_or_fail(params)?
+    let out_buf = dev.new_buffer(36u64 * 4u64)?
+    defer out_buf.close()
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    enc.set_pipeline(pipe)?
+    enc.set_bytes(0u64, packed)?
+    enc.set_buffer(1u64, out_buf, 0u64)?
+    enc.dispatch_threads(1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    out_buf.read_f32(0u64, mut out_floats)?
+}
+
+priv fn se_frame_stats(buf: [u8], npx: u64) -> (f32, f32) {
+    let luma_sum: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    for i in 0u64..npx {
+        let o = i * 8u64
+        let r = se_f16_to_f32(buf[o].to_u16() | (buf[o + 1u64].to_u16() << 8u16))
+        let g = se_f16_to_f32(buf[o + 2u64].to_u16() | (buf[o + 3u64].to_u16() << 8u16))
+        let b = se_f16_to_f32(buf[o + 4u64].to_u16() | (buf[o + 5u64].to_u16() << 8u16))
+        assert std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b)
+        let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+        luma_sum = luma_sum + lum
+        let mx = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+        if mx > peak { peak = mx }
+    }
+    (luma_sum, peak)
+}
+
+test "bm_postfx MSL studio-env renders all 4 presets deterministically with distinct frames" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_STUDIO_ENV_LIB)?
+        defer lib.close()
+        let f_eval = lib.new_function("studio_env_eval_kernel")?
+        defer f_eval.close()
+        let p_eval = dev.new_pipeline(f_eval)?
+        defer p_eval.close()
+
+        let dim: u64 = 128u64
+        let npx = dim * dim
+        let nbytes = npx * 8u64
+        let buf_a = std.bytes.Bytes.zeroed(nbytes)
+        let buf_b = std.bytes.Bytes.zeroed(nbytes)
+        let presets: [bm_postfx.StudioEnvPreset; 4] = [
+            bm_postfx.StudioEnvPreset.DarkroomSoftbox,
+            bm_postfx.StudioEnvPreset.CathedralRim,
+            bm_postfx.StudioEnvPreset.AmberCrtLab,
+            bm_postfx.StudioEnvPreset.ObsidianVault,
+        ]
+        let hashes: [u64; 4] = [0u64; 4]
+
+        for i in 0u64..4u64 {
+            let p = presets[i].default_params()
+            se_eval_frame(dev, q, p_eval, p, dim, mut buf_a.slice_mut(0u64, nbytes))?
+            se_eval_frame(dev, q, p_eval, p, dim, mut buf_b.slice_mut(0u64, nbytes))?
+            let ha = se_fnv1a_bytes(buf_a.slice_mut(0u64, nbytes))
+            let hb = se_fnv1a_bytes(buf_b.slice_mut(0u64, nbytes))
+            assert ha == hb
+            let (lum, peak) = se_frame_stats(buf_a.slice_mut(0u64, nbytes), npx)
+            assert lum > 20.0f32 && peak > 0.25f32
+            hashes[i] = ha
+        }
+        for i in 0u64..4u64 {
+            for j in (i + 1u64)..4u64 {
+                assert hashes[i] != hashes[j]
+            }
+        }
+
+        // Verify tiny render vertex/fragment shaders compile and execute cleanly under MTL_DEBUG_LAYER=1.
+        let vs = lib.new_function("bm_studio_env_vs")?
+        defer vs.close()
+        let fs = lib.new_function("bm_studio_env_fs")?
+        defer fs.close()
+        let rpipe = dev.new_render_pipeline(vs, fs, [.Rgba16Float], .None, 1u32, .Opaque, false)?
+        defer rpipe.close()
+        let rdim: u64 = 64u64
+        let rnbytes = rdim * rdim * 8u64
+        let rtex = dev.new_texture_2d_ex(rdim, rdim, 1u32, 1u32, .Rgba16Float, TextureUsage { shader_read: false, shader_write: false, render_target: true }, .Shared)?
+        defer rtex.close()
+        let packed0 = se_pack_or_fail(bm_postfx.StudioEnvPreset.DarkroomSoftbox.default_params())?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let renc = cb.render_encoder(
+            [ColorAttachment {
+                texture: rtex,
+                resolve_texture: .None,
+                load_op: .Clear,
+                store_op: .Store,
+                clear_r: 0.0,
+                clear_g: 0.0,
+                clear_b: 0.0,
+                clear_a: 1.0,
+            }],
+            .None,
+        )?
+        defer renc.close()
+        renc.set_pipeline(rpipe)?
+        renc.set_fragment_bytes(0u64, packed0)?
+        renc.draw(.Triangle, 0u64, 3u64, 1u64)?
+        renc.end()?
+        cb.commit()?
+        cb.wait()?
+        let rbuf = std.bytes.Bytes.zeroed(rnbytes)
+        rtex.read(mut rbuf.slice_mut(0u64, rnbytes))?
+        let (rlum, rpeak) = se_frame_stats(rbuf.slice_mut(0u64, rnbytes), rdim * rdim)
+        assert rlum > 5.0f32 && rpeak > 0.25f32
+        ()
+    }
+}
+
+test "bm_postfx MSL studio-env checks Fresnel, Beer-Lambert, dispersion, roughness broadening, and param rejection" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_STUDIO_ENV_LIB)?
+        defer lib.close()
+        let f_probe = lib.new_function("studio_env_probe_kernel")?
+        defer f_probe.close()
+        let p_probe = dev.new_pipeline(f_probe)?
+        defer p_probe.close()
+
+        let probes: [f32; 36] = [0.0f32; 36]
+        let p_dark = bm_postfx.StudioEnvPreset.DarkroomSoftbox.default_params()
+        se_run_probe(dev, q, p_probe, p_dark, mut probes)?
+
+        // Fresnel grazing brightening & exact Schlick F0 from IOR=1.52.
+        let f0_expected = ((1.52f32 - 1.0f32) / (1.52f32 + 1.0f32)) * ((1.52f32 - 1.0f32) / (1.52f32 + 1.0f32))
+        let f_center = probes[0]
+        let f_edge = probes[1]
+        assert std.f32.abs(f_center - f0_expected) < 0.002f32
+        assert f_edge > f_center * 6.0f32 && f_edge > 0.30f32
+        assert probes[2] > probes[3] && probes[3] >= 0.0f32
+
+        // Beer-Lambert deep absorption darkening & crimson chroma shift without neon clipping.
+        let r0 = probes[4]
+        let g0 = probes[5]
+        let b0 = probes[6]
+        let l0 = probes[7]
+        let r1 = probes[8]
+        let g1 = probes[9]
+        let b1 = probes[10]
+        let l1 = probes[11]
+        let r2 = probes[12]
+        let g2 = probes[13]
+        let b2 = probes[14]
+        let l2 = probes[15]
+        assert l0 > l1 && l1 > l2 && l2 > 0.0f32
+        assert r0 <= 1.0f32 && g0 <= 1.0f32 && b0 <= 1.0f32
+        assert r1 > g1 * 2.5f32 && r1 > b1 * 3.0f32
+        assert (r2 / g2) > (r1 / g1) && (r1 / g1) > (r0 / g0)
+
+        // Chromatic RGB dispersion off-axis vs zero at center & normalized dome normal.
+        assert std.f32.abs(probes[32]) > 0.001f32
+        assert std.f32.abs(probes[34]) < 1e-5f32
+        assert probes[35] > 0.999f32 && probes[35] < 1.001f32
+
+        // Isolated single-softbox roughness energy broadening check.
+        let p_iso = bm_postfx.StudioEnvParams {
+            preset: .DarkroomSoftbox,
+            fill_intensity: 0.0f32,
+            rim_intensity: 0.0f32,
+            floor_bounce: 0.0f32,
+            dispersion: 0.0f32,
+        }
+        let iso: [f32; 36] = [0.0f32; 36]
+        se_run_probe(dev, q, p_probe, p_iso, mut iso)?
+        let on_sharp = iso[19]
+        let on_rough = iso[23]
+        let off_sharp = iso[27]
+        let off_rough = iso[31]
+        assert on_sharp > on_rough * 2.0f32
+        assert off_rough > off_sharp * 1.5f32
+        assert std.f32.abs(iso[32]) < 1e-5f32
+
+        // Invalid parameters are rejected before GPU dispatch.
+        let bad_ior = bm_postfx.StudioEnvParams.default()
+        bad_ior.ior = 3.0f32
+        let rej_ior = try {
+            se_run_probe(dev, q, p_probe, bad_ior, mut iso)?
+            false
+        } catch {
+            _ => true
+        }
+        assert rej_ior
+
+        let bad_ext = bm_postfx.StudioEnvParams.default()
+        bad_ext.extinction_r = -1.0f32
+        let rej_ext = try {
+            se_run_probe(dev, q, p_probe, bad_ext, mut iso)?
+            false
+        } catch {
+            _ => true
+        }
+        assert rej_ext
+
+        let bad_rough = bm_postfx.StudioEnvParams.default()
+        bad_rough.roughness = 0.0f32 / 0.0f32
+        let rej_rough = try {
+            se_run_probe(dev, q, p_probe, bad_rough, mut iso)?
+            false
+        } catch {
+            _ => true
+        }
+        assert rej_rough
+        ()
+    }
+}

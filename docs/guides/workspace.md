@@ -2,6 +2,18 @@
 
 [Open the workspace](../web_project_studio/) · [Inspect a flight strip](../web_project_studio/?dataset=rim&strip=10005&at=4.375) · [Try a recording](../web_project_studio/?dataset=bench) · [Trail Survey](../web_trail_inspector/) · [Cloud Section](../web_cloud_inspector/?bookmark=3) · [Inspect a tunnel](../web_project_studio/?dataset=bedretto) · [Layer tree in Storybook](../storybook/?story=bm_map_workspace)
 
+## Take a guided tour
+
+Choose **Play tour** or press **T**. In about 27 seconds the workspace opens the example building, separates its six storeys, registers the plan against imagery and laser returns, then moves through a flight strip, a recording, a trail and a tunnel section. The tour uses its own example project. Your document, undo history and original file selections stay in place.
+
+- **Space** pauses or resumes. Use **Left** and **Right** to step through views. While paused, stepping shows the destination without motion.
+- In the workspace, choose a dataset in the tour or press **1** through **5** to jump to it.
+- **Exit** or **Escape** returns to your project. **Replay** restarts a finished tour. Switching away from the page pauses playback. With reduced motion, each view holds still.
+
+[Layer Inspector](../web_layer_inspector/), [Trail Survey](../web_trail_inspector/) and [Cloud Section](../web_cloud_inspector/) each offer a shorter tour of the current drawing, track or scan. Their camera movements leave the saved view unchanged.
+
+The web workspace opens the site first. It fetches other bundled datasets when you choose one, follow a link or play the tour. During playback it can fetch the next dataset while you inspect the current one. Use **Escape** to cancel a pending selection. If a public sample is unavailable, select it again to retry. Local files stay on your device.
+
 ## Leave a note on a floor
 
 1. Select **Cascade 17**, press **V** and recall **Vertical services**. Drag to orbit, Shift-drag to pan and scroll to zoom. Adjust **Floor separation** to see the storeys.

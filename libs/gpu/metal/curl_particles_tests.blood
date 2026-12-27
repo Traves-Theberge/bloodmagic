@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+@overflow(wrap)
+priv fn cp_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn cp_pack_or_fail(params: bm_postfx.CurlParticleParams) -> Vec<u8> fails { Error } {
+    try { bm_postfx.pack_curl_particle_params(params)? } catch {
+        err => {
+            fail Error { message: err.code() }
+        }
+    }
+}
+
+priv fn cp_sim_and_read(
+    dev: Device,
+    q: Queue,
+    p_init: Pipeline,
+    p_step: Pipeline,
+    params: bm_postfx.CurlParticleParams,
+    steps: u32,
+    mut out_particles: [u8],
+    mut out_trails: [u8],
+) needs { MetalSys } fails { Error } {
+    let packed_init = cp_pack_or_fail(params)?
+    let cnt = params.count.to_u64()
+    let tr = params.trail_segments.to_u64()
+    let p_bytes = cnt * bm_postfx.CURL_PARTICLE_STRIDE_BYTES
+    let t_bytes = cnt * tr * bm_postfx.CURL_PARTICLE_TRAIL_STRIDE_BYTES
+    let buf_a = dev.new_buffer(p_bytes)?
+    defer buf_a.close()
+    let buf_b = dev.new_buffer(p_bytes)?
+    defer buf_b.close()
+    let trail_buf = dev.new_buffer(t_bytes)?
+    defer trail_buf.close()
+
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+
+    enc.set_pipeline(p_init)?
+    enc.set_bytes(0, packed_init)?
+    enc.set_buffer(1, buf_a, 0u64)?
+    enc.set_buffer(2, trail_buf, 0u64)?
+    enc.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+
+    let read_a = true
+    for s in 0u32..steps {
+        enc.memory_barrier(.Buffers)?
+        let step_p = params
+        step_p.time = params.time + s.to_f32() * params.dt
+        let packed_step = cp_pack_or_fail(step_p)?
+        enc.set_pipeline(p_step)?
+        enc.set_bytes(0, packed_step)?
+        if read_a {
+            enc.set_buffer(1, buf_a, 0u64)?
+            enc.set_buffer(2, buf_b, 0u64)?
+        } else {
+            enc.set_buffer(1, buf_b, 0u64)?
+            enc.set_buffer(2, buf_a, 0u64)?
+        }
+        enc.set_buffer(3, trail_buf, 0u64)?
+        enc.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        read_a = !read_a
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    if read_a {
+        buf_a.read(0u64, mut out_particles)?
+    } else {
+        buf_b.read(0u64, mut out_particles)?
+    }
+    trail_buf.read(0u64, mut out_trails)?
+}
+
+test "bm_postfx MSL curl-particle sim is deterministic, distinct, bounded, and shifts/respawns cleanly" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_CURL_PARTICLES_LIB)?
+        defer lib.close()
+        let f_init = lib.new_function("curl_particles_init")?
+        defer f_init.close()
+        let f_step = lib.new_function("curl_particles_step")?
+        defer f_step.close()
+        let p_init = dev.new_pipeline(f_init)?
+        defer p_init.close()
+        let p_step = dev.new_pipeline(f_step)?
+        defer p_step.close()
+
+        let cnt: u64 = 1024u64
+        let tr: u64 = 8u64
+        let p_bytes = cnt * bm_postfx.CURL_PARTICLE_STRIDE_BYTES
+        let t_bytes = cnt * tr * bm_postfx.CURL_PARTICLE_TRAIL_STRIDE_BYTES
+        let p0 = std.bytes.Bytes.zeroed(p_bytes)
+        let t0 = std.bytes.Bytes.zeroed(t_bytes)
+        let p1 = std.bytes.Bytes.zeroed(p_bytes)
+        let t1 = std.bytes.Bytes.zeroed(t_bytes)
+
+        let presets: [bm_postfx.CurlParticlePreset; 5] = [
+            bm_postfx.CurlParticlePreset.EtherWisp,
+            bm_postfx.CurlParticlePreset.EmberRise,
+            bm_postfx.CurlParticlePreset.AshDrift,
+            bm_postfx.CurlParticlePreset.SilkStream,
+            bm_postfx.CurlParticlePreset.SparkBurst,
+        ]
+        let hp: [u64; 5] = [0u64; 5]
+        let ht: [u64; 5] = [0u64; 5]
+
+        for i in 0u64..5u64 {
+            let params = bm_postfx.CurlParticleParams.for_preset(presets[i])
+            params.count = 1024u32
+            params.trail_segments = 8u32
+            params.seed = 7u32
+            cp_sim_and_read(dev, q, p_init, p_step, params, 5u32, mut p0.slice_mut(0u64, p_bytes), mut t0.slice_mut(0u64, t_bytes))?
+            cp_sim_and_read(dev, q, p_init, p_step, params, 5u32, mut p1.slice_mut(0u64, p_bytes), mut t1.slice_mut(0u64, t_bytes))?
+            let hpi = cp_fnv1a_bytes(p0.slice_mut(0u64, p_bytes))
+            let hti = cp_fnv1a_bytes(t0.slice_mut(0u64, t_bytes))
+            assert hpi == cp_fnv1a_bytes(p1.slice_mut(0u64, p_bytes))
+            assert hti == cp_fnv1a_bytes(t1.slice_mut(0u64, t_bytes))
+            hp[i] = hpi
+            ht[i] = hti
+        }
+        for i in 0u64..5u64 {
+            for j in (i + 1u64)..5u64 {
+                assert hp[i] != hp[j]
+                assert ht[i] != ht[j]
+            }
+        }
+
+        // Displacement, velocity energy, bounded stability, and trail segment shifting.
+        let buf_a = dev.new_buffer(p_bytes)?
+        defer buf_a.close()
+        let buf_b = dev.new_buffer(p_bytes)?
+        defer buf_b.close()
+        let trail_buf = dev.new_buffer(t_bytes)?
+        defer trail_buf.close()
+
+        let shift_p = bm_postfx.CurlParticleParams {
+            preset: .SilkStream,
+            count: 1024u32,
+            trail_segments: 8u32,
+            seed: 19u32,
+            dt: 0.02f32,
+            time: 0.0f32,
+            curl_frequency: 1.1f32,
+            curl_strength: 2.2f32,
+            damping: 0.05f32,
+            attractor_strength: 1.2f32,
+            min_life: 5.0f32,
+            max_life: 8.0f32,
+        }
+        let packed_s = cp_pack_or_fail(shift_p)?
+        let cb1 = q.new_command_buffer()?
+        defer cb1.close()
+        let e1 = cb1.compute_encoder()?
+        defer e1.close()
+        e1.set_pipeline(p_init)?
+        e1.set_bytes(0, packed_s)?
+        e1.set_buffer(1, buf_a, 0u64)?
+        e1.set_buffer(2, trail_buf, 0u64)?
+        e1.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        e1.end()?
+        cb1.commit()?
+        cb1.wait()?
+
+        let init_f: [f32; 512] = [0.0f32; 512]
+        buf_a.read_f32(0u64, mut init_f)?
+
+        let cb2 = q.new_command_buffer()?
+        defer cb2.close()
+        let e2 = cb2.compute_encoder()?
+        defer e2.close()
+        e2.set_pipeline(p_step)?
+        e2.set_bytes(0, packed_s)?
+        e2.set_buffer(1, buf_a, 0u64)?
+        e2.set_buffer(2, buf_b, 0u64)?
+        e2.set_buffer(3, trail_buf, 0u64)?
+        e2.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        e2.end()?
+        cb2.commit()?
+        cb2.wait()?
+
+        let step_f: [f32; 512] = [0.0f32; 512]
+        buf_b.read_f32(0u64, mut step_f)?
+        let trail_f: [f32; 512] = [0.0f32; 512]
+        trail_buf.read_f32(0u64, mut trail_f)?
+
+        let disp_sum: f32 = 0.0f32
+        let vel_sum: f32 = 0.0f32
+        for i in 0u64..16u64 {
+            let po = i * 8u64
+            let dx = step_f[po] - init_f[po]
+            let dy = step_f[po + 1u64] - init_f[po + 1u64]
+            let dz = step_f[po + 2u64] - init_f[po + 2u64]
+            let vx = step_f[po + 4u64]
+            let vy = step_f[po + 5u64]
+            let vz = step_f[po + 6u64]
+            let r = std.f32.sqrt(step_f[po] * step_f[po] + step_f[po + 1u64] * step_f[po + 1u64] + step_f[po + 2u64] * step_f[po + 2u64])
+            let sp = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+            assert std.f32.is_finite(r) && r <= 8.001f32
+            assert std.f32.is_finite(sp) && sp <= 12.001f32
+            disp_sum = disp_sum + std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            vel_sum = vel_sum + sp
+            // Trail slot 0 holds new pos; slot 1 holds previous (init) pos.
+            let to = i * 32u64
+            assert trail_f[to] == step_f[po] && trail_f[to + 1u64] == step_f[po + 1u64] && trail_f[to + 2u64] == step_f[po + 2u64]
+            assert trail_f[to + 4u64] == init_f[po] && trail_f[to + 5u64] == init_f[po + 1u64] && trail_f[to + 6u64] == init_f[po + 2u64]
+        }
+        assert disp_sum > 0.05f32 && vel_sum > 0.5f32
+
+        // Respawn continuity when age >= max_life resets age and trail cleanly.
+        let respawn_p = bm_postfx.CurlParticleParams {
+            preset: .SparkBurst,
+            count: 1024u32,
+            trail_segments: 8u32,
+            seed: 23u32,
+            dt: 0.06f32,
+            time: 0.25f32,
+            curl_frequency: 2.0f32,
+            curl_strength: 3.0f32,
+            damping: 0.1f32,
+            attractor_strength: 0.0f32,
+            min_life: 0.05f32,
+            max_life: 0.05f32,
+        }
+        let packed_r = cp_pack_or_fail(respawn_p)?
+        let cb3 = q.new_command_buffer()?
+        defer cb3.close()
+        let e3 = cb3.compute_encoder()?
+        defer e3.close()
+        e3.set_pipeline(p_init)?
+        e3.set_bytes(0, packed_r)?
+        e3.set_buffer(1, buf_a, 0u64)?
+        e3.set_buffer(2, trail_buf, 0u64)?
+        e3.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        e3.memory_barrier(.Buffers)?
+        e3.set_pipeline(p_step)?
+        e3.set_bytes(0, packed_r)?
+        e3.set_buffer(1, buf_a, 0u64)?
+        e3.set_buffer(2, buf_b, 0u64)?
+        e3.set_buffer(3, trail_buf, 0u64)?
+        e3.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        e3.end()?
+        cb3.commit()?
+        cb3.wait()?
+
+        buf_b.read_f32(0u64, mut step_f)?
+        trail_buf.read_f32(0u64, mut trail_f)?
+        for i in 0u64..16u64 {
+            let po = i * 8u64
+            let to = i * 32u64
+            assert step_f[po + 3u64] == 0.0f32
+            assert std.f32.is_finite(step_f[po]) && std.f32.is_finite(step_f[po + 1u64]) && std.f32.is_finite(step_f[po + 2u64])
+            for s in 0u64..8u64 {
+                let so = to + s * 4u64
+                assert trail_f[so] == step_f[po] && trail_f[so + 1u64] == step_f[po + 1u64] && trail_f[so + 2u64] == step_f[po + 2u64]
+                assert trail_f[so + 3u64] == 0.0f32
+            }
+        }
+        ()
+    }
+}
+
+test "bm_postfx MSL curl-particle 65536 dispatch, invalid rejection, and render helpers" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_CURL_PARTICLES_LIB)?
+        defer lib.close()
+        let f_init = lib.new_function("curl_particles_init")?
+        defer f_init.close()
+        let f_step = lib.new_function("curl_particles_step")?
+        defer f_step.close()
+        let p_init = dev.new_pipeline(f_init)?
+        defer p_init.close()
+        let p_step = dev.new_pipeline(f_step)?
+        defer p_step.close()
+
+        let dummy_p = std.bytes.Bytes.zeroed(64u64)
+        let dummy_t = std.bytes.Bytes.zeroed(64u64)
+        let bad = bm_postfx.CurlParticleParams.default()
+        bad.count = 1000u32
+        let rejected = try {
+            cp_sim_and_read(dev, q, p_init, p_step, bad, 1u32, mut dummy_p.slice_mut(0u64, 64u64), mut dummy_t.slice_mut(0u64, 64u64))?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected
+
+        // Default 65536-particle dispatch cleanly executes under MTL_DEBUG_LAYER=1.
+        let p_def = bm_postfx.CurlParticleParams.default()
+        let cnt = p_def.count.to_u64()
+        let tr = p_def.trail_segments.to_u64()
+        let packed_def = cp_pack_or_fail(p_def)?
+        let buf_a = dev.new_buffer(cnt * bm_postfx.CURL_PARTICLE_STRIDE_BYTES)?
+        defer buf_a.close()
+        let buf_b = dev.new_buffer(cnt * bm_postfx.CURL_PARTICLE_STRIDE_BYTES)?
+        defer buf_b.close()
+        let trail_buf = dev.new_buffer(cnt * tr * bm_postfx.CURL_PARTICLE_TRAIL_STRIDE_BYTES)?
+        defer trail_buf.close()
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(p_init)?
+        enc.set_bytes(0, packed_def)?
+        enc.set_buffer(1, buf_a, 0u64)?
+        enc.set_buffer(2, trail_buf, 0u64)?
+        enc.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        enc.memory_barrier(.Buffers)?
+        enc.set_pipeline(p_step)?
+        enc.set_bytes(0, packed_def)?
+        enc.set_buffer(1, buf_a, 0u64)?
+        enc.set_buffer(2, buf_b, 0u64)?
+        enc.set_buffer(3, trail_buf, 0u64)?
+        enc.dispatch_threads(cnt, 1u64, 1u64, 64u64, 1u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let tail_f: [f32; 256] = [0.0f32; 256]
+        buf_b.read_f32((cnt - 32u64) * 8u64, mut tail_f)?
+        let energy: f32 = 0.0f32
+        for i in 0u64..32u64 {
+            let po = i * 8u64
+            let r = std.f32.sqrt(tail_f[po] * tail_f[po] + tail_f[po + 1u64] * tail_f[po + 1u64] + tail_f[po + 2u64] * tail_f[po + 2u64])
+            assert std.f32.is_finite(r) && r <= 8.001f32
+            energy = energy + std.f32.sqrt(tail_f[po + 4u64] * tail_f[po + 4u64] + tail_f[po + 5u64] * tail_f[po + 5u64] + tail_f[po + 6u64] * tail_f[po + 6u64])
+        }
+        assert energy > 1.0f32
+
+        // Compile and run render-ready helper functions.
+        let src = std.bytes.Bytes.with_capacity(bm_postfx.MSL_CURL_PARTICLES_LIB.len() + 1024u64)
+        src.push_str(bm_postfx.MSL_CURL_PARTICLES_LIB)
+        src.push_str("""
+
+kernel void test_curl_render_helpers(
+    device float4* out [[buffer(0)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid != 0u) return;
+    float a_head = bm_curl_ribbon_alpha(0.0f, 0.35f);
+    float a_mid  = bm_curl_ribbon_alpha(0.5f, 0.35f);
+    float a_tail = bm_curl_ribbon_alpha(1.0f, 0.35f);
+    float a_dead = bm_curl_ribbon_alpha(0.0f, 1.0f);
+    out[0] = float4(a_head, a_mid, a_tail, a_dead);
+    for (uint i = 0u; i < 5u; i = i + 1u) {
+        out[1u + i] = float4(bm_curl_particle_color(i, 0.25f, 2.0f), 1.0f);
+    }
+}
+""")
+        let src_str = match (try { src.into_str()? }) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        let hlib = dev.new_library(src_str)?
+        defer hlib.close()
+        let fh = hlib.new_function("test_curl_render_helpers")?
+        defer fh.close()
+        let ph = dev.new_pipeline(fh)?
+        defer ph.close()
+        let out_buf = dev.new_buffer(96u64)?
+        defer out_buf.close()
+
+        let cbh = q.new_command_buffer()?
+        defer cbh.close()
+        let eh = cbh.compute_encoder()?
+        defer eh.close()
+        eh.set_pipeline(ph)?
+        eh.set_buffer(0, out_buf, 0u64)?
+        eh.dispatch_threads(1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+        eh.end()?
+        cbh.commit()?
+        cbh.wait()?
+
+        let hr: [f32; 24] = [0.0f32; 24]
+        out_buf.read_f32(0u64, mut hr)?
+        assert hr[0] > hr[1] && hr[1] > hr[2] && hr[2] == 0.0f32 && hr[3] == 0.0f32
+        for i in 0u64..5u64 {
+            let co = (1u64 + i) * 4u64
+            assert std.f32.is_finite(hr[co]) && hr[co] >= 0.0f32
+            assert std.f32.is_finite(hr[co + 1u64]) && hr[co + 1u64] >= 0.0f32
+            assert std.f32.is_finite(hr[co + 2u64]) && hr[co + 2u64] >= 0.0f32
+            for j in (i + 1u64)..5u64 {
+                let cj = (1u64 + j) * 4u64
+                assert hr[co] != hr[cj] || hr[co + 1u64] != hr[cj + 1u64] || hr[co + 2u64] != hr[cj + 2u64]
+            }
+        }
+        ()
+    }
+}

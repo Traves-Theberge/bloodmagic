@@ -4,6 +4,15 @@
 
 Start with [Blackpine in layers](../web_strata_studio/?mode=0&view=layers). The crowns float above a relief model. The contours below describe the same ground. Choose **Relief** to bring them together. Click a ridge and follow the selected row into the profile at lower right.
 
+## Play the tour
+
+Choose **Play tour** or focus the drawing and press **T**. In about 25 seconds, Strata crosses the forest canopy, opens six station levels, follows a camera through the equipment diagram and traces a Pacific route on the night globe. On a phone the button reads **Tour**.
+
+- Use **Space** to pause or resume. Step back or forward with **Left** and **Right**, including while paused. **Replay** starts the sequence again.
+- Use **Exit** or **Escape** to restore the original drawing, including any local survey. Drag, zoom or choose a view to keep exploring the current scene.
+- With reduced motion, each stop goes directly to its settled view. The tour stays paused when you return to a hidden tab.
+- In the browser, Play requests the example data for upcoming scenes. A slow request holds its step. An unavailable sample is marked and the tour continues. Local files and the shared URL stay untouched during playback.
+
 ## Read a section
 
 1. Drag to orbit, Shift-drag to pan and scroll to zoom toward the pointer. On a touch screen, use one finger to orbit and two to pan and pinch. **F** frames the current projection.
