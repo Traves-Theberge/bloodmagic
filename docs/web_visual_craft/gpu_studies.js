@@ -3261,6 +3261,277 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 31 GPU load failed:", e); }
 
+  // Study 34 (id=33): Sapphire Moon Warden (CD-34: bloomMask MRT + anamorphic glare + half-res smokeTarget fog + 3,800 instanced stars)
+  try {
+    const code = await fetchWgsl("./study_34_sapphire_moon_warden.wgsl");
+    const addBlend = {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    };
+    const fogPipe = stage.createPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_fog",
+      stdlib: true,
+      label: "s34-moon-warden-fog",
+    });
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s34-moon-warden-main",
+    });
+    const starPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_star",
+      fsEntry: "fs_star",
+      stdlib: true,
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat, blend: addBlend }, { format: "r8unorm", blend: addBlend }],
+      label: "s34-moon-warden-stars",
+    });
+
+    // Deterministic cloak-boundary helper matching WGSL wing_bounds / wing_bottom_y (t=0)
+    const wingBoundsJs = (y, side) => {
+      const s = Math.min(1, Math.max(0, (0.280 - y) / 0.750));
+      const shoulderIn = 0.095 + 0.118 * Math.pow(Math.sin(Math.min(1, s * 1.08) * Math.PI * 0.5), 0.72);
+      const t0 = Math.min(1, Math.max(0, (s - 0.68) / 0.32));
+      const lowerTuck = t0 * t0 * (3 - 2 * t0);
+      const outerMag = shoulderIn + ((0.070 + 0.010 * Math.max(side, 0)) - shoulderIn) * (lowerTuck * lowerTuck * 0.96);
+      const outerX = Math.max(0.025, outerMag + side * 0.003 * s);
+      const innerMag = 0.014 + 0.064 * (1 - Math.exp(-s * 5.2)) - 0.012 * Math.pow(Math.min(1, Math.max(0, (s - 0.55) / 0.45)), 2) * (3 - 2 * Math.min(1, Math.max(0, (s - 0.55) / 0.45)));
+      const innerX = Math.max(0.014, innerMag);
+      return [innerX, outerX];
+    };
+    const wingBottomYJs = (uFrac, side) => {
+      const uC = Math.min(1, Math.max(0, uFrac));
+      const baseL = -0.464 + 0.018 * Math.abs(uC - 0.16) + 0.172 * Math.pow(uC, 1.42);
+      const notch = Math.sin(uC * 24.0 + side * 2.1) * 0.0095
+                  + Math.sin(uC * 51.0 - side * 1.4) * 0.0046
+                  + Math.cos(uC * 14.0 + side * 0.8) * 0.0072;
+      const asym = side < 0 ? 0.006 : 0.0;
+      const sm = Math.min(1, Math.max(0, (uC - 0.06) / 0.22));
+      return baseL + asym + notch * (sm * sm * (3 - 2 * sm));
+    };
+
+    let seed = 0x34c00a17;
+    const rng = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const starData = [];
+    const pushStar = (x, y, z, sz, r, g, b, kind, phase) => {
+      starData.push(x, y, z, sz, r, g, b, kind + Math.min(0.999, Math.max(0, phase)));
+    };
+    const aspect = 718 / 1280;
+
+    // Kind 0: Delicate ambient nocturnal sanctuary specks (420, hero-occluded in vs_star!)
+    for (let i = 0; i < 420; i++) {
+      const x = (rng() - 0.5) * aspect;
+      const y = (rng() - 0.5) * 0.98;
+      const mag = Math.pow(rng(), 4.2);
+      const sz = 0.00055 + mag * 0.0014;
+      const lum = 0.30 + mag * 2.4;
+      const cool = rng();
+      const cr = 0.72 + cool * 0.22;
+      const cg = 0.88 + cool * 0.10;
+      const cb = 1.08;
+      pushStar(x, y, 0.0, sz, cr * lum, cg * lum, cb * lum, 0, rng());
+    }
+
+    // Kind 1: Cloak wing jeweled starfield (2,650 crisp diamond pinpoints draped on both wings!)
+    for (let i = 0; i < 2650; i++) {
+      const side = rng() < 0.5 ? -1.0 : 1.0;
+      let y, uFrac;
+      const roll = rng();
+      if (roll < 0.32) {
+        // Dense lower curved constellation embroidery hem clusters
+        uFrac = 0.04 + rng() * 0.92;
+        const bot = wingBottomYJs(uFrac, side);
+        const band = 0.008 + Math.pow(rng(), 1.38) * 0.19;
+        y = Math.min(0.24, bot + band);
+      } else if (roll < 0.48) {
+        // Radiant shoulder burst & upper crescent-clasp scatter
+        y = 0.13 + Math.pow(rng(), 0.75) * 0.14;
+        uFrac = 0.04 + Math.pow(rng(), 1.4) * 0.92;
+      } else if (roll < 0.66) {
+        // Bright frosted inner lapel constellations
+        y = -0.44 + rng() * 0.70;
+        uFrac = 0.02 + Math.pow(rng(), 2.2) * 0.32;
+      } else {
+        const sBias = Math.pow(rng(), 0.72);
+        y = 0.265 - sBias * 0.72;
+        uFrac = 0.03 + rng() * 0.94;
+      }
+      const [ix, ox] = wingBoundsJs(y, side);
+      const bot = wingBottomYJs(uFrac, side);
+      if (y < bot + 0.004) y = bot + 0.004 + rng() * 0.08;
+      const x = side * (ix + uFrac * (ox - ix));
+      const mag = Math.pow(rng(), 3.4);
+      const lowerBoost = 0.68 + 0.80 * Math.min(1, Math.max(0, (0.12 - y) / 0.55));
+      const sz = (0.00052 + mag * 0.00175) * (0.9 + 0.15 * lowerBoost);
+      const lum = (0.55 + mag * 4.8) * lowerBoost;
+      const tint = rng();
+      let cr = 0.78, cg = 0.95, cb = 1.18;
+      if (tint < 0.38) { cr = 0.36; cg = 0.78; cb = 1.28; }
+      else if (tint > 0.80) { cr = 1.04; cg = 1.08; cb = 1.15; }
+      pushStar(x, y, 0.0, sz, cr * lum, cg * lum, cb * lum, 1, rng());
+    }
+
+    // Kind 2: Inner cowl throat veil micro-stars + hood crown crest sparkles (280)
+    for (let i = 0; i < 185; i++) {
+      const y = 0.275 + Math.pow(rng(), 0.65) * 0.195;
+      const s = Math.min(1, Math.max(0, (0.478 - y) / 0.258));
+      const hwOut = 0.005 + Math.pow(Math.sin(Math.min(1, s * 0.94) * Math.PI * 0.54), 0.60) * 0.078 + Math.pow(Math.max(s - 0.54, 0) / 0.46, 1.90) * 0.042;
+      const sIn = Math.min(1, Math.max(0, (0.432 - y) / 0.188));
+      const hwIn = y > 0.432 ? 0 : Math.max(0, Math.pow(Math.sin(sIn * Math.PI * 0.56), 0.62) * 0.050 - Math.pow(Math.max(sIn - 0.42, 0) / 0.58, 1.22) * 0.028);
+      const side = rng() < 0.5 ? -1.0 : 1.0;
+      const x = side * (hwIn + rng() * Math.max(0.004, hwOut - hwIn));
+      const mag = Math.pow(rng(), 3.0);
+      const lum = 0.60 + mag * 4.4;
+      pushStar(x, y, 0.0, 0.00052 + mag * 0.00155, 0.78 * lum, 0.96 * lum, 1.20 * lum, 2, rng());
+    }
+    for (let i = 0; i < 42; i++) {
+      const x = (rng() - 0.5) * 0.048;
+      const y = 0.254 + Math.pow(rng(), 1.9) * 0.052;
+      const mag = Math.pow(rng(), 2.6);
+      const lum = 0.36 + mag * 1.9;
+      pushStar(x, y, 0.0, 0.00050 + mag * 0.0010, 0.72 * lum, 0.90 * lum, 1.15 * lum, 2, rng());
+    }
+    for (let i = 0; i < 53; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = 0.015 + Math.pow(rng(), 1.1) * 0.058;
+      const x = -0.002 + Math.cos(a) * r;
+      const y = 0.244 + Math.sin(a) * r * 0.60;
+      const mag = Math.pow(rng(), 2.5);
+      const lum = 0.70 + mag * 4.2;
+      pushStar(x, y, 0.0, 0.00055 + mag * 0.0015, 0.88 * lum, 0.98 * lum, 1.18 * lum, 2, rng());
+    }
+
+    // Kind 3: Crisp interior stardust inside all 8 floating crystalline orbs (600)
+    const orbCounts = [82, 84, 24, 44, 18, 48, 20, 280];
+    for (let oi = 0; oi < 8; oi++) {
+      const cnt = orbCounts[oi];
+      for (let i = 0; i < cnt; i++) {
+        const a = rng() * Math.PI * 2;
+        const rr = Math.sqrt(rng()) * 0.92;
+        const lx = Math.cos(a) * rr;
+        const ly = Math.sin(a) * rr;
+        const mag = Math.pow(rng(), 2.8);
+        const sz = 0.00048 + mag * 0.00125;
+        const lum = 0.75 + mag * 4.4;
+        const tint = rng();
+        const cr = tint < 0.48 ? 0.50 : 0.94;
+        const cg = tint < 0.48 ? 0.92 : 1.04;
+        const cb = 1.28;
+        pushStar(lx, ly, oi, sz, cr * lum, cg * lum, cb * lum, 3, rng());
+      }
+    }
+
+    // Kind 4: Subtle drifting window god-ray & lower mist cyan-silver motes (120)
+    for (let i = 0; i < 120; i++) {
+      const inWin = rng() < 0.45;
+      const x = inWin ? (0.14 + rng() * 0.14) : ((rng() - 0.5) * aspect * 0.96);
+      const y = inWin ? (0.04 + rng() * 0.38) : (-0.48 + rng() * 0.22);
+      const mag = Math.pow(rng(), 3.2);
+      const sz = 0.0006 + mag * 0.0015;
+      const lum = 0.22 + mag * 1.15;
+      pushStar(x, y, 0.0, sz, 0.40 * lum, 0.80 * lum, 1.22 * lum, 4, rng());
+    }
+
+    const starCount = starData.length / 8;
+    const starBuf = stage.createStorageBuffer(starData.length * 4, new Float32Array(starData));
+    let smokeTarget = null;
+    let smokeW = 0, smokeH = 0;
+    let cachedU = null, bgFog = null, bgMain = null, bgStar = null;
+
+    registry.set(33, {
+      gpu: [480, 856],
+      gpuHi: [718, 1280],
+      evalSize: [352, 628],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0026,
+        bloomMaskMrt: true,
+        anamorphicGlare: 0.08,
+        bloomThreshold: 1.02,
+        bloomStrength: 0.22,
+        caStrength: 0.00045,
+        exposure: 1.02,
+        agxLook: 0,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const sw = Math.max(16, Math.round((w || 480) * 0.5));
+        const sh = Math.max(16, Math.round((h || 856) * 0.5));
+        if (!smokeTarget || smokeW !== sw || smokeH !== sh) {
+          smokeTarget?.destroy();
+          smokeTarget = stage.createSmokeTarget(0.5);
+          smokeW = smokeTarget.width;
+          smokeH = smokeTarget.height;
+          smokeTarget.clear(enc, { r: 0, g: 0, b: 0, a: 0 });
+          cachedU = null;
+        }
+        const fogRead = smokeTarget.readView;
+        const fogWrite = smokeTarget.writeView;
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          bgStar = dev.createBindGroup({
+            layout: starPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 3, resource: { buffer: starBuf } },
+            ],
+          });
+        }
+        // Rebuild lightweight fog/main bind groups against current ping-pong view
+        bgFog = dev.createBindGroup({
+          layout: fogPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: stage.sampler },
+            { binding: 2, resource: fogRead },
+          ],
+        });
+        const fp = enc.beginRenderPass({
+          colorAttachments: [{ view: fogWrite, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        });
+        fp.setPipeline(fogPipe);
+        fp.setBindGroup(0, bgFog);
+        fp.draw(3);
+        fp.end();
+        smokeTarget.swap();
+
+        bgMain = dev.createBindGroup({
+          layout: mainPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: stage.sampler },
+            { binding: 2, resource: smokeTarget.readView },
+          ],
+        });
+
+        const maskView = stage.getBloomMaskView();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00018, g: 0.00022, b: 0.00042, a: 1.0 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } },
+          ],
+        });
+        p.setPipeline(mainPipe);
+        p.setBindGroup(0, bgMain);
+        p.draw(3);
+        p.setPipeline(starPipe);
+        p.setBindGroup(0, bgStar);
+        p.draw(6, starCount);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 34 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
