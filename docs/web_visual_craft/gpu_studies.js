@@ -286,6 +286,13 @@ export async function loadGpuStudies(stage) {
       gpu: [720, 720],
       gpuHi: [960, 960],
       evalSize: [480, 480],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.75,
+        bloomStrength: 0.38,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
@@ -302,7 +309,7 @@ export async function loadGpuStudies(stage) {
         }
         const scnBG = getScnBG(pp.readView, uBuf);
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00018, g: 0.00015, b: 0.00018, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0001, g: 0.0001, b: 0.0001, a: 0.0 } }],
         });
         p.setPipeline(scenePipe); p.setBindGroup(0, scnBG); p.draw(3);
         p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 320);
