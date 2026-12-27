@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15) continue;
+    if (id === 15 || id === 16) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -1288,6 +1288,188 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 16 GPU load failed:", e); }
+
+  // Study 17 (id=16): Astral Void Sphere (seamless gothic occult singularity: rotated starfield + ash-plum nebula + 3D basalt sphere + razor fractal lightning + curl-warped ink smoke veil + shards + sparks)
+  try {
+    const code = await fetchWgsl("./study_17_astral_void_sphere.wgsl");
+    const occludeBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+    };
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_void_bg", stdlib: true, label: "s17-bg" });
+    const sphOccPipe = stage.createPipeline(code, { vsEntry: "vs_sphere_quad", fsEntry: "fs_sphere_occlude", stdlib: true, blend: occludeBlend, label: "s17-sph-occ" });
+    const sphGlowPipe = stage.createPipeline(code, { vsEntry: "vs_sphere_quad", fsEntry: "fs_sphere_glow", stdlib: true, additive: true, label: "s17-sph-glow" });
+    const boltBackPipe = stage.createPipeline(code, { vsEntry: "vs_bolt_back", fsEntry: "fs_bolt", stdlib: true, additive: true, label: "s17-bolt-back" });
+    const boltFrontPipe = stage.createPipeline(code, { vsEntry: "vs_bolt_front", fsEntry: "fs_bolt", stdlib: true, additive: true, label: "s17-bolt-front" });
+    const smokeFrontPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_smoke_front", stdlib: true, blend: occludeBlend, label: "s17-smoke-front" });
+    const shardBackPipe = stage.createPipeline(code, { vsEntry: "vs_shard_back", fsEntry: "fs_shard", stdlib: true, blend: occludeBlend, label: "s17-shard-back" });
+    const shardFrontPipe = stage.createPipeline(code, { vsEntry: "vs_shard_front", fsEntry: "fs_shard", stdlib: true, blend: occludeBlend, label: "s17-shard-front" });
+    const sparkPipe = stage.createPipeline(code, { vsEntry: "vs_spark", fsEntry: "fs_spark", stdlib: true, additive: true, label: "s17-spark" });
+
+    // Deterministic seeded PRNG for razor-thin fractal 3D lightning trees & shattered basalt shards.
+    let rs = 0x71c9a53b;
+    const rng = () => {
+      rs = (rs + 0x6d2b79f5) | 0;
+      let z = Math.imul(rs ^ (rs >>> 15), 1 | rs);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+    const norm3 = (v) => {
+      const l = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / l, v[1] / l, v[2] / l];
+    };
+    const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const segData = [];
+    const pushSeg = (p0, w0, p1, w1, lvl, seed, kind, arcT) => {
+      segData.push(p0[0], p0[1], p0[2], w0, p1[0], p1[1], p1[2], w1, lvl, seed, kind, arcT);
+    };
+
+    const buildFractalArc = (ptsStart, ptsEnd, depth, jitter, onSphere, w0, w1, lvl, seed, kind, t0, t1, branchesOut) => {
+      if (depth === 0) {
+        pushSeg(ptsStart, w0, ptsEnd, w1, lvl, seed, kind, 0.5 * (t0 + t1));
+        return;
+      }
+      const dx = ptsEnd[0] - ptsStart[0], dy = ptsEnd[1] - ptsStart[1], dz = ptsEnd[2] - ptsStart[2];
+      const len = Math.hypot(dx, dy, dz) || 1e-4;
+      let mid = [0.5 * (ptsStart[0] + ptsEnd[0]), 0.5 * (ptsStart[1] + ptsEnd[1]), 0.5 * (ptsStart[2] + ptsEnd[2])];
+      let perp;
+      if (onSphere) {
+        perp = norm3(cross3([dx, dy, dz], norm3(mid)));
+      } else {
+        const cRef = Math.abs(dz / len) > 0.85 ? [1, 0, 0] : [0, 0, 1];
+        perp = norm3(cross3([dx, dy, dz], cRef));
+      }
+      const disp = (rng() - 0.5) * 2.0 * jitter * len;
+      mid = [mid[0] + perp[0] * disp, mid[1] + perp[1] * disp, mid[2] + perp[2] * disp + (onSphere ? 0.0 : (rng() - 0.5) * jitter * len * 0.35)];
+      if (onSphere) {
+        const mn = norm3(mid);
+        const rLift = 1.006 + rng() * 0.012;
+        mid = [mn[0] * rLift, mn[1] * rLift, mn[2] * rLift];
+      }
+      const tm = 0.5 * (t0 + t1), wm = 0.5 * (w0 + w1);
+      if (branchesOut && depth >= 2 && depth <= 3 && rng() < 0.44) {
+        branchesOut.push([mid, norm3([dx, dy, dz]), onSphere ? norm3(mid) : [0, 0, 1], wm * 0.65, tm, lvl + 1, rng()]);
+      }
+      buildFractalArc(ptsStart, mid, depth - 1, jitter * 0.90, onSphere, w0, wm, lvl, seed, kind, t0, tm, branchesOut);
+      buildFractalArc(mid, ptsEnd, depth - 1, jitter * 0.90, onSphere, wm, w1, lvl, seed, kind, tm, t1, branchesOut);
+    };
+
+    const nexus3 = norm3([0.032, 0.050, 1.0]);
+    const boltBranches = [];
+    // 9 sharp asymmetric surface lightning arteries wrapping across the obsidian shell!
+    const heroAngles = [-2.68, -2.02, -1.06, -0.52, -0.05, 0.64, 1.56, 2.34, 2.74];
+    for (let i = 0; i < heroAngles.length; i++) {
+      const ang = heroAngles[i] + (rng() - 0.5) * 0.14;
+      const major = i === 1 || i === 2 || i === 5 || i === 7 || i === 8;
+      const arcSpan = (major ? 1.24 : 0.78) + rng() * 0.48;
+      const d = [Math.cos(ang), Math.sin(ang), 0.0];
+      const endN = norm3([nexus3[0] * Math.cos(arcSpan) + d[0] * Math.sin(arcSpan), nexus3[1] * Math.cos(arcSpan) + d[1] * Math.sin(arcSpan), nexus3[2] * Math.cos(arcSpan)]);
+      const pStart = [nexus3[0] * 1.010, nexus3[1] * 1.010, nexus3[2] * 1.010];
+      const pEnd = [endN[0] * 1.006, endN[1] * 1.006, endN[2] * 1.006];
+      const midA = norm3([0.54 * pStart[0] + 0.46 * pEnd[0] + (rng() - 0.5) * 0.24, 0.54 * pStart[1] + 0.46 * pEnd[1] + (rng() - 0.5) * 0.24, 0.54 * pStart[2] + 0.46 * pEnd[2]]);
+      const pMid = [midA[0] * 1.010, midA[1] * 1.010, midA[2] * 1.010];
+      const sd = rng();
+      const baseW = major ? 0.0022 : 0.0014;
+      buildFractalArc(pStart, pMid, 4, 0.34, true, baseW, baseW * 0.72, major ? 0.0 : 1.0, sd, 0.0, 0.0, 0.5, boltBranches);
+      buildFractalArc(pMid, pEnd, 4, 0.38, true, baseW * 0.72, 0.0005, major ? 0.0 : 1.0, sd, 0.0, 0.5, 1.0, boltBranches);
+    }
+    for (let i = 0; i < 8; i++) {
+      const a0 = rng() * Math.PI * 2;
+      const span = 0.16 + rng() * 0.28;
+      const e0 = norm3([nexus3[0] + Math.cos(a0) * span, nexus3[1] + Math.sin(a0) * span, nexus3[2]]);
+      buildFractalArc([nexus3[0] * 1.016, nexus3[1] * 1.016, nexus3[2] * 1.016], [e0[0] * 1.010, e0[1] * 1.010, e0[2] * 1.010], 3, 0.42, true, 0.0017, 0.0005, 0.0, rng(), 2.0, 0.0, 0.65, null);
+    }
+    for (const [org, dirV, normalV, bw, bt, blvl, bsd] of boltBranches) {
+      const side = rng() < 0.5 ? 1 : -1;
+      const perp = norm3(cross3(dirV, normalV));
+      const fLen = 0.18 + rng() * 0.34;
+      const endN = norm3([org[0] + dirV[0] * fLen * 0.68 + perp[0] * side * fLen * 0.68, org[1] + dirV[1] * fLen * 0.68 + perp[1] * side * fLen * 0.68, org[2] + dirV[2] * fLen * 0.68 + perp[2] * side * fLen * 0.68]);
+      buildFractalArc(org, [endN[0] * 1.006, endN[1] * 1.006, endN[2] * 1.006], 3, 0.40, true, bw, 0.0004, blvl, bsd, 0.0, bt, Math.min(1.0, bt + 0.30), null);
+    }
+    // 7 delicate dramatic void-escaping lightning arcs tearing off lower-left, lower-right & upper-right limbs!
+    const voidBranches = [];
+    const voidSpecs = [
+      [2.64, 1.98, 0.0020], [0.76, 2.02, 0.0020], [-0.90, 1.54, 0.0013],
+      [2.30, 1.52, 0.0012], [1.14, 1.46, 0.0011], [-2.54, 1.42, 0.0011], [0.18, 1.44, 0.0010],
+    ];
+    for (const [aBase, rEnd, vw] of voidSpecs) {
+      const a = aBase + (rng() - 0.5) * 0.12;
+      const zS = (rng() - 0.4) * 0.25;
+      const p0 = [Math.cos(a) * 0.94, Math.sin(a) * 0.94, zS];
+      const p1 = [Math.cos(a + (rng() - 0.5) * 0.32) * rEnd, Math.sin(a + (rng() - 0.5) * 0.32) * rEnd, zS + (rng() - 0.5) * 0.22];
+      buildFractalArc(p0, p1, 4, 0.36, false, vw, 0.00045, 0.0, rng(), 1.0, 0.0, 1.0, voidBranches);
+    }
+    for (const [org, dirV, , bw, bt, blvl, bsd] of voidBranches) {
+      const side = rng() < 0.5 ? 1 : -1;
+      const perp = norm3(cross3(dirV, [0, 0, 1]));
+      const fLen = 0.22 + rng() * 0.34;
+      const p1 = [org[0] + dirV[0] * fLen * 0.62 + perp[0] * side * fLen * 0.72, org[1] + dirV[1] * fLen * 0.62 + perp[1] * side * fLen * 0.72, org[2] + (rng() - 0.5) * 0.12];
+      buildFractalArc(org, p1, 3, 0.40, false, bw * 0.75, 0.0004, blvl, bsd, 1.0, bt, Math.min(1.0, bt + 0.30), null);
+    }
+    const boltCount = segData.length / 12;
+
+    // 108 angular shattered basalt rock shards (clear hero rocks + orbiting debris ring!).
+    const shardData = [];
+    for (let i = 0; i < 108; i++) {
+      const hero = i < 22;
+      const orbitR = hero ? 0.65 + rng() * 1.18 : 1.05 + rng() * 1.12;
+      const ang0 = rng() * Math.PI * 2;
+      const speed = (0.04 + rng() * 0.09) * (rng() < 0.2 ? -1 : 1);
+      const incl = (rng() - 0.5) * 2.6;
+      const sz = hero ? 0.056 + rng() * 0.054 : 0.018 + rng() * 0.032;
+      shardData.push(orbitR, ang0, speed, incl, sz, rng() * Math.PI * 2, rng(), rng() * 6.28);
+    }
+
+    const segBuf = stage.createStorageBuffer(segData.length * 4, new Float32Array(segData));
+    const shardBuf = stage.createStorageBuffer(shardData.length * 4, new Float32Array(shardData));
+
+    let cached = null;
+    let bgBG = null, sphOccBG = null, sphGlowBG = null;
+    let boltBackBG = null, boltFrontBG = null, smokeFrontBG = null;
+    let shardBackBG = null, shardFrontBG = null, sparkBG = null;
+    registry.set(16, {
+      gpu: [720, 720],
+      gpuHi: [1024, 1024],
+      evalSize: [480, 480],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0038,
+        selectiveBloom: true,
+        bloomThreshold: 0.84,
+        bloomStrength: 0.40,
+        caStrength: 0.00044,
+        exposure: 1.05,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sphOccBG = dev.createBindGroup({ layout: sphOccPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sphGlowBG = dev.createBindGroup({ layout: sphGlowPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          boltBackBG = dev.createBindGroup({ layout: boltBackPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: segBuf } }] });
+          boltFrontBG = dev.createBindGroup({ layout: boltFrontPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: segBuf } }] });
+          smokeFrontBG = dev.createBindGroup({ layout: smokeFrontPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          shardBackBG = dev.createBindGroup({ layout: shardBackPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 2, resource: { buffer: shardBuf } }] });
+          shardFrontBG = dev.createBindGroup({ layout: shardFrontPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 2, resource: { buffer: shardBuf } }] });
+          sparkBG = dev.createBindGroup({ layout: sparkPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0003, b: 0.0007, a: 0.0 } }],
+        });
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        p.setPipeline(shardBackPipe); p.setBindGroup(0, shardBackBG); p.draw(6, 108);
+        p.setPipeline(boltBackPipe); p.setBindGroup(0, boltBackBG); p.draw(6, boltCount);
+        p.setPipeline(sphOccPipe); p.setBindGroup(0, sphOccBG); p.draw(6);
+        p.setPipeline(sphGlowPipe); p.setBindGroup(0, sphGlowBG); p.draw(6);
+        p.setPipeline(boltFrontPipe); p.setBindGroup(0, boltFrontBG); p.draw(6, boltCount);
+        p.setPipeline(smokeFrontPipe); p.setBindGroup(0, smokeFrontBG); p.draw(3);
+        p.setPipeline(shardFrontPipe); p.setBindGroup(0, shardFrontBG); p.draw(6, 108);
+        p.setPipeline(sparkPipe); p.setBindGroup(0, sparkBG); p.draw(6, 1024);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 17 GPU load failed:", e); }
 
   return registry;
 }
