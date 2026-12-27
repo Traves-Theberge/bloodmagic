@@ -110,10 +110,10 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 07 GPU load failed:", e); }
 
-  // Study 02 (id=1): Chromatic Filament Torus
+  // Study 02 (id=1): Chromatic Filament Torus (2-pass offscreen HDR torus + 57,344 AA micro-filaments + live pixel-sort waterfall)
   try {
     const code = await fetchWgsl("./study_02_filament_torus.wgsl");
-    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", label: "s02-bg" });
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_torus_bg", label: "s02-torus-bg" });
     const hairPipe = stage.createPipeline(code, {
       vsEntry: "vs_hair",
       fsEntry: "fs_hair",
@@ -123,23 +123,60 @@ export async function loadGpuStudies(stage) {
       },
       label: "s02-hair",
     });
-    let cached = null, bgBG = null, hairBG = null;
+    const sortPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_sort_composite", label: "s02-sort" });
+    const bgBGL = bgPipe.getBindGroupLayout(0);
+    const hairBGL = hairPipe.getBindGroupLayout(0);
+    const sortBGL = sortPipe.getBindGroupLayout(0);
+    let torusTex = null, torusView = null, tw = 0, th = 0;
+    let cached = null, bgBG = null, hairBG = null, sortBG = null;
     registry.set(1, {
       gpu: [480, 854],
       gpuHi: [768, 1366],
       evalSize: [360, 640],
-      record(enc, sceneView, uBuf) {
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        if (!torusTex || tw !== rw || th !== rh) {
+          torusTex?.destroy();
+          tw = rw;
+          th = rh;
+          torusTex = dev.createTexture({
+            size: [tw, th],
+            format: stage.sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            label: "s02-torus-hdr",
+          });
+          torusView = torusTex.createView();
+          sortBG = null;
+        }
         if (cached !== uBuf) {
           cached = uBuf;
-          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
-          hairBG = dev.createBindGroup({ layout: hairPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          bgBG = dev.createBindGroup({ layout: bgBGL, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          hairBG = dev.createBindGroup({ layout: hairBGL, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sortBG = null;
         }
-        const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.001, g: 0.001, b: 0.0015, a: 1 } }],
+        if (!sortBG) {
+          sortBG = dev.createBindGroup({
+            layout: sortBGL,
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: torusView },
+            ],
+          });
+        }
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [{ view: torusView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
         });
-        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
-        p.setPipeline(hairPipe); p.setBindGroup(0, hairBG); p.draw(6, 3072 * 8);
-        p.end();
+        p1.setPipeline(bgPipe); p1.setBindGroup(0, bgBG); p1.draw(3);
+        p1.setPipeline(hairPipe); p1.setBindGroup(0, hairBG); p1.draw(6, 57344);
+        p1.end();
+
+        const p2 = enc.beginRenderPass({
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0006, a: 1 } }],
+        });
+        p2.setPipeline(sortPipe); p2.setBindGroup(0, sortBG); p2.draw(3);
+        p2.end();
       },
     });
   } catch (e) { console.warn("Study 02 GPU load failed:", e); }
