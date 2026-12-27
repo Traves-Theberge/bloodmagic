@@ -326,6 +326,7 @@
     <button id="tab-7" role="tab" aria-selected="false" data-study="7"><span>08</span> Caustic Knot</button>
   </nav>
   <div class="actions">
+    <button class="btn-outline" id="btn-engine" aria-pressed="true" hidden title="Toggle WebGPU HDR vs CPU WASM">GPU HDR</button>
     <button class="btn-outline" id="btn-hi" aria-pressed="false" title="Toggle High Resolution">Hi-Res</button>
     <button class="btn-outline" id="btn-play" aria-pressed="true" title="Play or pause animation">Pause</button>
     <button class="btn-primary" id="btn-export">Export PNG</button>
@@ -336,6 +337,7 @@
   <section class="stage" aria-label="Pure Blood render viewport">
     <div class="canvas-frame">
       <canvas id="vc-canvas" width="270" height="480" aria-label="Pure Blood procedural canvas"></canvas>
+      <canvas id="vc-gpu-canvas" width="720" height="720" hidden aria-label="WebGPU Linear HDR canvas"></canvas>
     </div>
     <div class="diff-wrap" id="diff-panel" hidden>
       <span class="diff-cap">Diff Heatmap (2.4x)</span>
@@ -346,7 +348,7 @@
   <aside class="rail" aria-label="Study controls and telemetry">
     <section class="sec">
       <div class="sec-head">
-        <span>Pure Blood Renderer</span>
+        <span id="renderer-lbl">Pure Blood Renderer</span>
         <span id="study-tag">01 / 03</span>
       </div>
       <h1 class="study-title" id="study-title">Thermal Topographic Bezel</h1>
@@ -406,6 +408,7 @@
 
 <script type="module" src="../components/agent-bridge.js"></script>
 <script type="module">
+import { createHdrStage } from "../components/hdr-stage.js";
 const STUDIES = [
   {
     id: 0,
@@ -495,9 +498,11 @@ const STUDIES = [
     id: 7,
     tag: "08 / 08",
     title: "Chromatic Caustic Knot",
-    sub: "Nine pinched 3D toroidal bead orbitals with phase-shifted RGB aberration and incandescent waist caustic.",
+    sub: "Instanced 3D pinched-torus spectral ribbons and bokeh bead trails accumulating in linear HDR with dual-Kawase bloom and AgX.",
     live: [360, 360],
     hi: [480, 480],
+    gpu: [720, 720],
+    gpuHi: [1080, 1080],
     diff: [240, 240],
     labels: ["Orbit Speed", "RGB Split", "Exposure Gain"],
     ranges: [[0.0, 2.5, 0.05], [0.0, 2.2, 0.05], [0.3, 1.8, 0.05]],
@@ -521,6 +526,7 @@ let fpsFrames = 0;
 
 const params = [1.0, 1.0, 1.0];
 const canvas = document.getElementById("vc-canvas");
+const gpuCanvas = document.getElementById("vc-gpu-canvas");
 const ctx = canvas.getContext("2d", { willReadFrequently: true });
 const diffCanvas = document.getElementById("vc-diff-canvas");
 const diffCtx = diffCanvas.getContext("2d");
@@ -528,7 +534,50 @@ const errEl = document.getElementById("err");
 const imgCache = new Map();
 
 let wasm = null;
-let fbPtr = 0, refPtr = 0, diffPtr = 0, metPtr = 0;
+let fbPtr = 0, refPtr = 0, diffPtr = 0, metPtr = 0, gpuUPtr = 0;
+let hdrStage = null;
+let gpuPrefer = qp.get("engine") !== "cpu";
+let knotRibbonPipe = null, knotBeadPipe = null;
+let knotRibbonBG = null, knotBeadBG = null, cachedUBuf = null;
+
+function isGpuActive() {
+  return Boolean(gpuPrefer && hdrStage && knotRibbonPipe && knotBeadPipe && STUDIES[studyId].gpu);
+}
+
+function packUniforms(w, h, t) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  wasm.vc_pack_gpu_uniforms(studyId, w, h, dpr, Math.max(0, Math.round(t * 1000)), params[0], params[1], params[2]);
+  return new Float32Array(wasm.memory.buffer, gpuUPtr, 16).slice();
+}
+
+function recordKnotScene(enc, sceneView, postUniformBuf) {
+  if (cachedUBuf !== postUniformBuf) {
+    cachedUBuf = postUniformBuf;
+    knotRibbonBG = hdrStage.device.createBindGroup({
+      layout: knotRibbonPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: postUniformBuf } }],
+    });
+    knotBeadBG = hdrStage.device.createBindGroup({
+      layout: knotBeadPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: postUniformBuf } }],
+    });
+  }
+  const pass = enc.beginRenderPass({
+    colorAttachments: [{
+      view: sceneView,
+      loadOp: "clear",
+      storeOp: "store",
+      clearValue: { r: 0.0022, g: 0.0022, b: 0.0028, a: 1.0 },
+    }],
+  });
+  pass.setPipeline(knotRibbonPipe);
+  pass.setBindGroup(0, knotRibbonBG);
+  pass.draw(6, 3 * 8 * 192);
+  pass.setPipeline(knotBeadPipe);
+  pass.setBindGroup(0, knotBeadBG);
+  pass.draw(6, 3 * 4 * 56);
+  pass.end();
+}
 
 function showErr(msg) {
   errEl.textContent = msg;
@@ -562,17 +611,39 @@ function syncUI() {
   const playBtn = document.getElementById("btn-play");
   playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
   playBtn.textContent = playing ? "Pause" : "Play";
+  const hasGpu = Boolean(hdrStage && knotRibbonPipe && s.gpu);
+  const engBtn = document.getElementById("btn-engine");
+  engBtn.hidden = !hasGpu;
+  const activeGpu = isGpuActive();
+  engBtn.setAttribute("aria-pressed", activeGpu ? "true" : "false");
+  engBtn.textContent = activeGpu ? "GPU HDR" : "CPU WASM";
+  document.getElementById("renderer-lbl").textContent = activeGpu ? "WebGPU HDR · AgX" : "Pure Blood Renderer";
+  canvas.hidden = activeGpu;
+  gpuCanvas.hidden = !activeGpu;
 }
 
 function renderOnce(tOverride = null) {
   if (!wasm) return 0;
   const s = STUDIES[studyId];
+  const t = tOverride === null ? timeSec : tOverride;
+  if (isGpuActive()) {
+    const [w, h] = hiRes ? s.gpuHi : s.gpu;
+    hdrStage.resize(w, h);
+    const t0 = performance.now();
+    const uArr = packUniforms(w, h, t);
+    hdrStage.renderFrame(uArr, recordKnotScene);
+    const dt = performance.now() - t0;
+    frameNum++;
+    document.getElementById("stat-ms").textContent = dt.toFixed(1);
+    document.getElementById("stat-res").textContent = `${w}×${h}`;
+    document.getElementById("stat-frame").textContent = String(frameNum);
+    return dt;
+  }
   const [w, h] = hiRes ? s.hi : s.live;
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
   }
-  const t = tOverride === null ? timeSec : tOverride;
   const t0 = performance.now();
   const written = wasm.vc_render(studyId, w, h, Math.max(0, Math.round(t * 1000)), params[0], params[1], params[2]);
   const dt = performance.now() - t0;
@@ -648,6 +719,11 @@ for (let i = 0; i < 3; i++) {
   });
 }
 
+document.getElementById("btn-engine").addEventListener("click", () => {
+  gpuPrefer = !gpuPrefer;
+  syncUI();
+  renderOnce(timeSec);
+});
 document.getElementById("btn-hi").addEventListener("click", () => {
   hiRes = !hiRes;
   syncUI();
@@ -664,9 +740,10 @@ document.getElementById("btn-reset").addEventListener("click", () => {
   renderOnce(timeSec);
 });
 document.getElementById("btn-export").addEventListener("click", () => {
+  const activeC = isGpuActive() ? gpuCanvas : canvas;
   const a = document.createElement("a");
-  a.download = `visual_craft_${studyId}_${canvas.width}x${canvas.height}.png`;
-  a.href = canvas.toDataURL("image/png");
+  a.download = `visual_craft_${studyId}_${activeC.width}x${activeC.height}.png`;
+  a.href = activeC.toDataURL("image/png");
   a.click();
 });
 document.getElementById("ref-file").addEventListener("change", (ev) => {
@@ -690,6 +767,29 @@ document.getElementById("btn-clear-diff").addEventListener("click", () => {
 window.__setTime = (t) => { timeSec = Number(t) || 0; renderOnce(timeSec); };
 window.__setStudy = (id) => setStudy(Number(id) || 0);
 window.__setHiRes = (v) => { hiRes = Boolean(v); syncUI(); renderOnce(timeSec); };
+window.__setEngine = (m) => { gpuPrefer = String(m) !== "cpu"; syncUI(); renderOnce(timeSec); };
+window.__gpuActive = () => isGpuActive();
+window.__readbackGpu = async (rw, rh, tOverride = null) => {
+  if (!isGpuActive()) return null;
+  const w = rw || (hiRes ? STUDIES[studyId].gpuHi[0] : STUDIES[studyId].gpu[0]);
+  const h = rh || (hiRes ? STUDIES[studyId].gpuHi[1] : STUDIES[studyId].gpu[1]);
+  const t = tOverride === null ? timeSec : tOverride;
+  hdrStage.resize(w, h);
+  const t0 = performance.now();
+  const uArr = packUniforms(w, h, t);
+  const res = await hdrStage.readbackRgba(uArr, recordKnotScene);
+  const ms = performance.now() - t0;
+  return { w: res.width, h: res.height, ms, data: res.data };
+};
+window.__evalDiffRaw = (refBytes, renBytes, dw, dh) => {
+  const n = dw * dh * 4;
+  new Uint8Array(wasm.memory.buffer, refPtr, n).set(refBytes);
+  new Uint8Array(wasm.memory.buffer, fbPtr, n).set(renBytes);
+  const ok = wasm.vc_eval_diff(dw, dh);
+  const hm = new Uint8ClampedArray(wasm.memory.buffer, diffPtr, n).slice();
+  const m = Array.from(new Float32Array(wasm.memory.buffer, metPtr, 8));
+  return { ok, m, hm };
+};
 
 let tPrev = performance.now();
 function tick(now) {
@@ -719,9 +819,25 @@ try {
   refPtr = wasm.vc_ref_ptr();
   diffPtr = wasm.vc_diff_ptr();
   metPtr = wasm.vc_metrics_ptr();
+  gpuUPtr = wasm.vc_gpu_uniforms_ptr();
   document.getElementById("stat-kb").textContent = `${(bytes.byteLength / 1024).toFixed(1)} KB`;
+  try {
+    hdrStage = await createHdrStage(gpuCanvas);
+    if (hdrStage) {
+      const kResp = await fetch("./study_08_chromatic_knot.wgsl");
+      if (kResp.ok) {
+        const kCode = await kResp.text();
+        knotRibbonPipe = hdrStage.createPipeline(kCode, { vsEntry: "vs_ribbon", fsEntry: "fs_ribbon", additive: true, label: "study08-ribbons" });
+        knotBeadPipe = hdrStage.createPipeline(kCode, { vsEntry: "vs_bead", fsEntry: "fs_bead", additive: true, label: "study08-beads" });
+      }
+    }
+  } catch (gpuErr) {
+    console.warn("WebGPU HDR init fallback to CPU WASM:", gpuErr);
+    hdrStage = null;
+  }
   syncUI();
   renderOnce(0);
+  window.__vcReady = true;
   if (!captureMode) requestAnimationFrame(tick);
 } catch (e) {
   showErr(String(e));

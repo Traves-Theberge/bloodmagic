@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MIT
+// Reusable zero-dependency WebGPU Linear HDR + 5-mip Dual-Kawase Bloom + AgX Stage.
+
+const BLOOM_LEVELS = 5;
+const UNIFORM_BYTES = 64;
+const PASS_PARAM_BYTES = 16;
+
+function align256(n) {
+  return Math.ceil(n / 256) * 256;
+}
+
+export async function createHdrStage(canvas, opts = {}) {
+  if (!navigator.gpu) return null;
+  let adapter;
+  try {
+    adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+  } catch {
+    return null;
+  }
+  if (!adapter) return null;
+  let device;
+  try {
+    device = await adapter.requestDevice();
+  } catch {
+    return null;
+  }
+  device.addEventListener("uncapturederror", (ev) => {
+    console.error("WebGPU uncaptured error:", ev.error?.message || ev.error);
+  });
+
+  const ctx = canvas.getContext("webgpu");
+  if (!ctx) return null;
+  const presentFormat = navigator.gpu.getPreferredCanvasFormat();
+  const sceneFormat = "rgba16float";
+  ctx.configure({ device, format: presentFormat, alphaMode: "opaque" });
+
+  const postUrl = opts.postWgslUrl || new URL("./hdr-postfx.wgsl", import.meta.url).href;
+  const postResp = await fetch(postUrl);
+  if (!postResp.ok) throw new Error(`HTTP ${postResp.status} loading hdr-postfx.wgsl`);
+  const postCode = await postResp.text();
+  const postMod = device.createShaderModule({ code: postCode, label: "bm-hdr-postfx" });
+
+  const sampler = device.createSampler({
+    magFilter: "linear",
+    minFilter: "linear",
+    addressModeU: "clamp-to-edge",
+    addressModeV: "clamp-to-edge",
+  });
+  const dummyTex = device.createTexture({
+    size: [1, 1],
+    format: sceneFormat,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    label: "bm-hdr-dummy",
+  });
+  const dummyView = dummyTex.createView();
+
+  const postUniformBuf = device.createBuffer({
+    size: UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    label: "bm-hdr-post-uniforms",
+  });
+
+  // One small uniform buffer per pass so uploads never overwrite earlier passes in a single submit.
+  const prefilterParamBuf = device.createBuffer({ size: PASS_PARAM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const downParamBufs = Array.from({ length: BLOOM_LEVELS - 1 }, () =>
+    device.createBuffer({ size: PASS_PARAM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  );
+  const upParamBufs = Array.from({ length: BLOOM_LEVELS - 1 }, () =>
+    device.createBuffer({ size: PASS_PARAM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+  );
+  const compParamBuf = device.createBuffer({ size: PASS_PARAM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+  const bgl = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+    ],
+  });
+  const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+
+  const prefilterPipe = device.createRenderPipeline({
+    layout: pipeLayout,
+    vertex: { module: postMod, entryPoint: "vs_quad" },
+    fragment: { module: postMod, entryPoint: "fs_prefilter", targets: [{ format: sceneFormat }] },
+    primitive: { topology: "triangle-list" },
+  });
+  const downPipe = device.createRenderPipeline({
+    layout: pipeLayout,
+    vertex: { module: postMod, entryPoint: "vs_quad" },
+    fragment: { module: postMod, entryPoint: "fs_kawase_down", targets: [{ format: sceneFormat }] },
+    primitive: { topology: "triangle-list" },
+  });
+  const upPipe = device.createRenderPipeline({
+    layout: pipeLayout,
+    vertex: { module: postMod, entryPoint: "vs_quad" },
+    fragment: {
+      module: postMod,
+      entryPoint: "fs_kawase_up",
+      targets: [{
+        format: sceneFormat,
+        blend: {
+          color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        },
+      }],
+    },
+    primitive: { topology: "triangle-list" },
+  });
+  const compCanvasPipe = device.createRenderPipeline({
+    layout: pipeLayout,
+    vertex: { module: postMod, entryPoint: "vs_quad" },
+    fragment: { module: postMod, entryPoint: "fs_composite", targets: [{ format: presentFormat }] },
+    primitive: { topology: "triangle-list" },
+  });
+  const compReadbackPipe = device.createRenderPipeline({
+    layout: pipeLayout,
+    vertex: { module: postMod, entryPoint: "vs_quad" },
+    fragment: { module: postMod, entryPoint: "fs_composite", targets: [{ format: "rgba8unorm" }] },
+    primitive: { topology: "triangle-list" },
+  });
+
+  let width = 0, height = 0;
+  let sceneTex = null, sceneView = null;
+  let presentTex = null, presentView = null;
+  let bloomTexs = [], bloomViews = [], bloomSizes = [];
+  let prefilterBG = null, downBGs = [], upBGs = [], compBG = null;
+
+  function makeBG(srcV, bloomV, paramBuf) {
+    return device.createBindGroup({
+      layout: bgl,
+      entries: [
+        { binding: 0, resource: sampler },
+        { binding: 1, resource: srcV },
+        { binding: 2, resource: bloomV },
+        { binding: 3, resource: { buffer: postUniformBuf } },
+        { binding: 4, resource: { buffer: paramBuf } },
+      ],
+    });
+  }
+
+  function destroyTargets() {
+    sceneTex?.destroy();
+    presentTex?.destroy();
+    for (const t of bloomTexs) t.destroy();
+    bloomTexs = [];
+    bloomViews = [];
+    bloomSizes = [];
+  }
+
+  function resize(w, h) {
+    const nw = Math.max(16, Math.min(4096, Math.round(w)));
+    const nh = Math.max(16, Math.min(4096, Math.round(h)));
+    if (nw === width && nh === height && sceneTex) return;
+    destroyTargets();
+    width = nw;
+    height = nh;
+    canvas.width = width;
+    canvas.height = height;
+
+    sceneTex = device.createTexture({
+      size: [width, height],
+      format: sceneFormat,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      label: "bm-hdr-scene",
+    });
+    sceneView = sceneTex.createView();
+
+    presentTex = device.createTexture({
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+      label: "bm-hdr-present-readback",
+    });
+    presentView = presentTex.createView();
+
+    let mw = Math.max(1, Math.ceil(width / 2));
+    let mh = Math.max(1, Math.ceil(height / 2));
+    for (let i = 0; i < BLOOM_LEVELS; i++) {
+      const tex = device.createTexture({
+        size: [mw, mh],
+        format: sceneFormat,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        label: `bm-hdr-bloom-${i}`,
+      });
+      bloomTexs.push(tex);
+      bloomViews.push(tex.createView());
+      bloomSizes.push([mw, mh]);
+      mw = Math.max(1, Math.ceil(mw / 2));
+      mh = Math.max(1, Math.ceil(mh / 2));
+    }
+
+    device.queue.writeBuffer(prefilterParamBuf, 0, new Float32Array([1 / width, 1 / height, 1.0, 1.0]));
+    prefilterBG = makeBG(sceneView, dummyView, prefilterParamBuf);
+
+    downBGs = [];
+    for (let i = 0; i < BLOOM_LEVELS - 1; i++) {
+      const [sw, sh] = bloomSizes[i];
+      device.queue.writeBuffer(downParamBufs[i], 0, new Float32Array([1 / sw, 1 / sh, 1.0, 1.0]));
+      downBGs.push(makeBG(bloomViews[i], dummyView, downParamBufs[i]));
+    }
+    upBGs = [];
+    const upWeights = [0.68, 0.56, 0.44, 0.34];
+    for (let i = 0; i < BLOOM_LEVELS - 1; i++) {
+      const srcIdx = BLOOM_LEVELS - 1 - i;
+      const [sw, sh] = bloomSizes[srcIdx];
+      device.queue.writeBuffer(upParamBufs[i], 0, new Float32Array([1 / sw, 1 / sh, 1.15, upWeights[i]]));
+      upBGs.push(makeBG(bloomViews[srcIdx], dummyView, upParamBufs[i]));
+    }
+    device.queue.writeBuffer(compParamBuf, 0, new Float32Array([1 / width, 1 / height, 1.0, 1.0]));
+    compBG = makeBG(sceneView, bloomViews[0], compParamBuf);
+  }
+
+  function createPipeline(wgslCode, desc = {}) {
+    const module = device.createShaderModule({ code: wgslCode, label: desc.label || "bm-hdr-study" });
+    const blend = desc.additive
+      ? {
+          color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        }
+      : undefined;
+    return device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
+      fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: sceneFormat, blend }] },
+      primitive: { topology: desc.topology || "triangle-list" },
+    });
+  }
+
+  function encodePost(enc, targetView, compPipe) {
+    // Prefilter scene -> bloom[0]
+    let p = enc.beginRenderPass({
+      colorAttachments: [{ view: bloomViews[0], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    });
+    p.setPipeline(prefilterPipe);
+    p.setBindGroup(0, prefilterBG);
+    p.draw(3);
+    p.end();
+
+    // Downsample pyramid bloom[0] -> bloom[4]
+    for (let i = 0; i < BLOOM_LEVELS - 1; i++) {
+      p = enc.beginRenderPass({
+        colorAttachments: [{ view: bloomViews[i + 1], loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+      });
+      p.setPipeline(downPipe);
+      p.setBindGroup(0, downBGs[i]);
+      p.draw(3);
+      p.end();
+    }
+
+    // Additive tent upsample bloom[4] -> bloom[0]
+    for (let i = 0; i < BLOOM_LEVELS - 1; i++) {
+      const dstIdx = BLOOM_LEVELS - 2 - i;
+      p = enc.beginRenderPass({
+        colorAttachments: [{ view: bloomViews[dstIdx], loadOp: "load", storeOp: "store" }],
+      });
+      p.setPipeline(upPipe);
+      p.setBindGroup(0, upBGs[i]);
+      p.draw(3);
+      p.end();
+    }
+
+    // Final composite (CA + bloom + AgX + grain + CRT -> sRGB)
+    p = enc.beginRenderPass({
+      colorAttachments: [{ view: targetView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+    });
+    p.setPipeline(compPipe);
+    p.setBindGroup(0, compBG);
+    p.draw(3);
+    p.end();
+  }
+
+  function renderFrame(uniformF32, recordScenePassFn, optsFrame = {}) {
+    if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
+    device.queue.writeBuffer(postUniformBuf, 0, uniformF32.buffer, uniformF32.byteOffset, UNIFORM_BYTES);
+    const enc = device.createCommandEncoder();
+    recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
+    encodePost(enc, ctx.getCurrentTexture().createView(), compCanvasPipe);
+    if (optsFrame.alsoReadback) {
+      encodePost(enc, presentView, compReadbackPipe);
+    }
+    device.queue.submit([enc.finish()]);
+  }
+
+  async function readbackRgba(uniformF32, recordScenePassFn) {
+    if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
+    device.queue.writeBuffer(postUniformBuf, 0, uniformF32.buffer, uniformF32.byteOffset, UNIFORM_BYTES);
+    const enc = device.createCommandEncoder();
+    recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
+    encodePost(enc, presentView, compReadbackPipe);
+    const rowBytes = width * 4;
+    const paddedBytes = align256(rowBytes);
+    const readBuf = device.createBuffer({
+      size: paddedBytes * height,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    enc.copyTextureToBuffer(
+      { texture: presentTex },
+      { buffer: readBuf, bytesPerRow: paddedBytes, rowsPerImage: height },
+      [width, height]
+    );
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const mapped = new Uint8Array(readBuf.getMappedRange());
+    const data = new Uint8ClampedArray(rowBytes * height);
+    for (let y = 0; y < height; y++) {
+      data.set(mapped.subarray(y * paddedBytes, y * paddedBytes + rowBytes), y * rowBytes);
+    }
+    readBuf.unmap();
+    readBuf.destroy();
+    return { width, height, data };
+  }
+
+  return {
+    device,
+    sceneFormat,
+    presentFormat,
+    get width() { return width; },
+    get height() { return height; },
+    resize,
+    createPipeline,
+    renderFrame,
+    readbackRgba,
+    destroy() {
+      destroyTargets();
+      dummyTex.destroy();
+      postUniformBuf.destroy();
+      prefilterParamBuf.destroy();
+      compParamBuf.destroy();
+      for (const b of downParamBufs) b.destroy();
+      for (const b of upParamBufs) b.destroy();
+      device.destroy();
+    },
+  };
+}
