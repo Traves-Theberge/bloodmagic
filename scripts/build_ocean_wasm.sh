@@ -17,8 +17,8 @@ awk '
 ' package.lock > "$tmp/package.lock"
 cd "$tmp"
 echo 'Workspace { members: ["libs/gpu/bm_water_fft", "libs/gpu/bm_sky_atmos", "libs/gpu/bm_volumetrics", "web/ocean_vol_studio"] }' > workspace.blood
-[ "${1:-}" != test ] || { blood test ocean_vol_studio --all-reaching; exit; }
-blood build ocean_vol_studio --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ocean.wasm
+[ "${1:-}" != test ] || { blood test slow_water --all-reaching; exit; }
+blood build slow_water --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ocean.wasm
 cp ocean.wasm "$target"
 chmod 644 "$target"
 echo "$(wc -c < "$target" | tr -d " ") bytes"
