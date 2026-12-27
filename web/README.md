@@ -1,6 +1,6 @@
 # Blood WASM + WebGPU Kinetic Split-Flap Board
 
-Zero-dependency browser showcase compiling Blood `0.0.19` (`web/bm_splitflap_wasm/`) directly to a **19.1 KB** freestanding `wasm32-unknown-unknown` module paired with a real-time **WebGPU WGSL** renderer (`web/kinetic_board/splitflap.wgsl`), a 2D Canvas fallback, and procedural Web Audio Solari flap acoustics (`web/kinetic_board/app.js`).
+Zero-dependency browser showcase compiling Blood `0.0.24` (`web/bm_splitflap_wasm/`) directly to a **19.1 KB** freestanding `wasm32-unknown-unknown` module paired with a real-time **WebGPU WGSL** renderer (`web/kinetic_board/splitflap.wgsl`), a 2D Canvas fallback, and procedural Web Audio Solari flap acoustics (`web/kinetic_board/app.js`).
 
 ## Contents
 
@@ -29,7 +29,7 @@ Then open `http://localhost:8080` in a WebGPU-capable browser (Chrome, Edge, Saf
 
 ## Rebuild `kinetic_board.wasm` from Blood Source
 
-Requires `blood 0.0.19` with the `wasm32-unknown-unknown` target toolchain:
+Requires `blood 0.0.24` with the `wasm32-unknown-unknown` target toolchain:
 
 ```sh
 cd web/bm_splitflap_wasm
