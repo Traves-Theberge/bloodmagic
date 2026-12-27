@@ -19,7 +19,7 @@ const preset = query.get("theme") || "PostIndustrial";
 const graph = document.getElementById("open-graph");
 
 function updateNavigation() {
-  document.getElementById("nav-playground").href = StudioUI.catalogURL("../index.html", preset, reduced);
+  document.getElementById("nav-playground").href = StudioUI.catalogURL("../playground.html", preset, reduced);
   document.getElementById("nav-api").href = StudioUI.catalogURL("../api/", preset, reduced);
   document.getElementById("nav-storybook").href = StudioUI.catalogURL("../storybook/", preset, reduced);
 }

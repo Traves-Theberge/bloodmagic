@@ -1,0 +1,95 @@
+namespace web_physics_sim
+
+@derive(Copy, Eq)
+enum Pull { Undecided, Height, Tilt }
+
+/// A hold on one point of the orbit. Every move is measured from the start of the
+/// hold, so returning the pointer returns the orbit.
+@derive(Copy)
+struct Grip {
+    base: Flight
+    /// True anomaly and unit direction of the held point.
+    nu: f64
+    out: [f64;3]
+    radius: f64
+    /// Screen directions, in globe radii per Earth radius.
+    rise: [f64;2]
+    lean: [f64;2]
+    pull: Pull
+}
+
+fn Flight.hold(f: Flight, view: Axes, anomaly: f64) -> Grip {
+    let r = f.ring()
+    let p = r.point(anomaly)
+    let out = unit(p)
+    let a = view.see(out)
+    let b = view.see(r.w)
+    let nu = std.f64.atan2(dot(p,r.q),dot(p,r.p))
+    Grip { base: f, nu, out, radius: std.f64.sqrt(dot(p,p)), rise: [a[0],a[1]], lean: [b[0],b[1]], pull: .Undecided }
+}
+
+fn altitude(x: f64) -> f64 { bm_folio.clamp(x,LOWEST,HIGHEST) }
+
+/// Move the held point out by `gain` Earth radii. The near and far points share the
+/// change by their distance along the orbit, so the held point follows the hand.
+fn Grip.raise(g: Grip, gain: f64) -> Flight {
+    let f = g.base
+    let nu = g.nu
+    let round = f.shape()<0.004
+    if round {
+        // A circle has no near point. The hand makes one here, or opposite.
+        let shift = if gain>=0.0 { std.f64.PI-nu } else { -nu }
+        nu += shift
+        f.argument -= shift
+    }
+    let far = 0.5*(1.0-std.f64.cos(nu))
+    let near = 1.0-far
+    let goal = (g.radius+gain)*KM
+    let next = f
+    // Half way round, the point moves by only half of the step.
+    let give = far*far+near*near
+    let step = gain*KM/give
+    for i in 0u64..6u64 {
+        next.apogee = altitude(f.apogee+step*far)
+        next.perigee = std.f64.min(next.apogee,altitude(f.perigee+step*near))
+        let e = next.shape()
+        let now = next.axis()*(1.0-e*e)/(1.0+e*std.f64.cos(nu))
+        step += (goal-now)/give
+    }
+    // Keep the satellite at the same angle from the node, so it does not jump.
+    let along = true_anomaly(g.base)+g.base.argument-f.argument
+    next.mean = bm_orbit_sgp4.true_to_mean_anomaly(along,next.shape()).unwrap_or(next.mean)
+    next
+}
+
+fn true_anomaly(f: Flight) -> f64 {
+    bm_orbit_sgp4.eccentric_to_true_anomaly(f.anomaly(),f.shape()).unwrap_or(f.mean)
+}
+
+/// Swing the plane so the held point moves `angle` radians toward the orbit's pole.
+fn Grip.swing(g: Grip, angle: f64) -> Flight {
+    let ring = g.base.ring()
+    let (s,c) = std.f64.sin_cos(angle)
+    let out = blend(g.out,c,ring.w,s)
+    let pole = blend(ring.w,c,g.out,-s)
+    let next = g.base
+    next.tilt = std.f64.acos(std.f64.clamp(pole[2],-1.0,1.0))
+    // A plane on the equator has no node. Keep the old one.
+    if pole[0]*pole[0]+pole[1]*pole[1]>1e-9 { next.node = std.f64.atan2(pole[0],-pole[1]) }
+    let node = [std.f64.cos(next.node),std.f64.sin(next.node),0.0]
+    let u = std.f64.atan2(dot(out,cross(pole,node)),dot(out,node))
+    next.argument = u-g.nu
+    next
+}
+
+/// Pointer travel in globe radii, x right and y up.
+fn Grip.drag(mut g: Grip, x: f64, y: f64) -> Flight {
+    let r = std.f64.sqrt(g.rise[0]*g.rise[0]+g.rise[1]*g.rise[1])
+    let l = std.f64.sqrt(g.lean[0]*g.lean[0]+g.lean[1]*g.lean[1])
+    let up = (x*g.rise[0]+y*g.rise[1])/std.f64.max(r,1e-6)
+    let across = (x*g.lean[0]+y*g.lean[1])/std.f64.max(l,1e-6)
+    // The hold starts with no travel, which says nothing about the direction.
+    if g.pull==.Undecided && x*x+y*y<1e-7 { return g.base }
+    if g.pull==.Undecided { g.pull = if std.f64.abs(up)*r>=std.f64.abs(across)*l { .Height } else { .Tilt } }
+    if g.pull==.Height { g.raise(up/std.f64.max(r,0.35)) } else { g.swing(across/(std.f64.max(l,0.3)*g.radius)) }
+}

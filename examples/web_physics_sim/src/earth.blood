@@ -1,0 +1,221 @@
+namespace web_physics_sim
+
+// The planet's surface as one square texture in an octahedral projection. A
+// lookup needs one division and no trigonometry, and has no seam at the poles.
+
+const COLS: u64 = 2160
+const ROWS: u64 = 1080
+/// Vertical exaggeration of the relief. The page states it.
+const RELIEF: f64 = 14.0
+const SIDE: u64 = 2048
+const LEVELS: u64 = 5
+
+/// Texel bytes from the lowest: red, green, blue, city light, slope x, y, z and
+/// a spare. Colour is stored as a square root, so multiplying it by the square root
+/// of a light level is correct in linear light. Slopes are biased by 128.
+struct Level {
+    side: u64
+    stride: u64
+    texels: Vec<u64>
+}
+
+pub struct Earth { levels: Vec<Level> }
+
+struct Grid {
+    height: Vec<f32>
+    east: Vec<f32>
+    north: Vec<f32>
+    lights: Vec<u8>
+}
+
+fn unzip(data: [u8], size: u64) -> Option<Vec<u8>> {
+    if data.len==size { return .Some(data.to_vec()) }
+    let out = try { std.compress.gzip.decompress(data,size)? } catch { _ => { return .None } }
+    if out.len()==size { .Some(move out) } else { .None }
+}
+
+fn Grid.load(relief: [u8], lights: [u8]) -> Option<Grid> {
+    let .Some(raw) = unzip(relief,COLS*ROWS*2) else { return .None }
+    let .Some(glow) = unzip(lights,COLS*ROWS) else { return .None }
+    let height: Vec<f32> = Vec.filled(COLS*ROWS,0.0f32)
+    for i in 0u64..COLS*ROWS {
+        let word = raw[2*i].to_u32() | (raw[2*i+1].to_u32()<<8u32)
+        let value = if word>=32768u32 { word.to_i32()-65536 } else { word.to_i32() }
+        height[i] = value.to_f32()*16.0f32
+    }
+    let east: Vec<f32> = Vec.filled(COLS*ROWS,0.0f32)
+    let north: Vec<f32> = Vec.filled(COLS*ROWS,0.0f32)
+    let cell = 6371009.0*std.f64.PI/ROWS.to_f64()
+    for row in 0u64..ROWS {
+        let lat = std.f64.PI*(0.5-(row.to_f64()+0.5)/ROWS.to_f64())
+        let wide = (RELIEF/(2.0*cell*std.f64.max(0.12,std.f64.cos(lat)))).to_f32()
+        let tall = (RELIEF/(2.0*cell)).to_f32()
+        let up = if row>0 { row-1 } else { row }
+        let down = if row+1<ROWS { row+1 } else { row }
+        for col in 0u64..COLS {
+            let left = if col>0 { col-1 } else { COLS-1 }
+            let right = if col+1<COLS { col+1 } else { 0u64 }
+            // The sea floor is drawn at half the land's exaggeration.
+            let k = if height[row*COLS+col]<0.0f32 { 0.5f32 } else { 1.0f32 }
+            east[row*COLS+col] = k*wide*(height[row*COLS+right]-height[row*COLS+left])
+            north[row*COLS+col] = k*tall*(height[up*COLS+col]-height[down*COLS+col])
+        }
+    }
+    .Some(Grid { height: move height, east: move east, north: move north, lights: move glow })
+}
+
+@derive(Copy)
+struct Ground { height: f64, east: f64, north: f64, glow: f64 }
+
+fn Grid.at(g: Grid, lat: f64, lon: f64) -> Ground {
+    let x = (lon/std.f64.TAU+0.5)*COLS.to_f64()-0.5
+    let y = std.f64.max(0.0,std.f64.min(ROWS.to_f64()-1.001,(0.5-lat/std.f64.PI)*ROWS.to_f64()-0.5))
+    let fx = std.f64.floor(x)
+    let row = y.to_u64()
+    let col = (fx.to_i64()+COLS.to_i64()).to_u64()%COLS
+    let next = if col+1<COLS { col+1 } else { 0u64 }
+    let u = x-fx
+    let v = y-row.to_f64()
+    let a = row*COLS+col
+    let b = row*COLS+next
+    let c = a+COLS
+    let d = b+COLS
+    let wa = ((1.0-u)*(1.0-v)).to_f32()
+    let wb = (u*(1.0-v)).to_f32()
+    let wc = ((1.0-u)*v).to_f32()
+    let wd = (u*v).to_f32()
+    Ground {
+        height: (wa*g.height[a]+wb*g.height[b]+wc*g.height[c]+wd*g.height[d]).to_f64()
+        east: (wa*g.east[a]+wb*g.east[b]+wc*g.east[c]+wd*g.east[d]).to_f64()
+        north: (wa*g.north[a]+wb*g.north[b]+wc*g.north[c]+wd*g.north[d]).to_f64()
+        glow: (wa*g.lights[a].to_f32()+wb*g.lights[b].to_f32()+wc*g.lights[c].to_f32()+wd*g.lights[d].to_f32()).to_f64()
+    }
+}
+
+// Layer tints, sRGB. Metres, then red, green and blue.
+const SEA: [f64;28] = [
+    -8000.0, 8.0,16.0,24.0,  -5600.0, 14.0,27.0,39.0,  -4200.0, 21.0,39.0,54.0,
+    -2800.0, 30.0,53.0,70.0,  -1200.0, 42.0,71.0,90.0,  -180.0, 58.0,92.0,112.0,  0.0, 70.0,106.0,126.0]
+const LAND: [f64;32] = [
+    0.0, 60.0,78.0,90.0,  180.0, 74.0,92.0,103.0,  450.0, 95.0,112.0,120.0,  900.0, 122.0,136.0,140.0,
+    1700.0, 164.0,171.0,167.0,  2800.0, 206.0,206.0,196.0,  4300.0, 234.0,231.0,218.0,  5600.0, 250.0,248.0,240.0]
+
+fn tint(table: [f64], x: f64) -> (f64,f64,f64) {
+    let last = table.len-4
+    let i = 0u64
+    while i+4<last && x>table[i+4] { i+=4 }
+    let t = bm_folio.clamp((x-table[i])/(table[i+4]-table[i]))
+    (bm_folio.ramp(table[i+1],table[i+5],t),bm_folio.ramp(table[i+2],table[i+6],t),bm_folio.ramp(table[i+3],table[i+7],t))
+}
+
+/// Ice sheets are a rule of thumb: all land south of 60 S and the Greenland interior.
+fn ice(lat: f64, lon: f64, height: f64) -> f64 {
+    let phi = lat*57.29578
+    let lam = lon*57.29578
+    if phi < -60.0 { return bm_folio.clamp((height+40.0)/80.0) }
+    let west = if phi>76.0 { -68.0 } else { -58.0 }
+    if phi>59.5 && phi<84.0 && lam>west && lam < -18.0 && !(phi<67.5 && lam > -26.0) {
+        return bm_folio.clamp((height-500.0)/700.0)
+    }
+    0.0
+}
+
+fn paint(g: Ground, lat: f64, lon: f64) -> (f64,f64,f64) {
+    let wet = g.height < -8.0
+    let (r,gr,b) = if wet { tint(SEA,g.height) } else { tint(LAND,g.height) }
+    let frost = if wet { 0.0 } else { ice(lat,lon,g.height) }
+    r = bm_folio.ramp(r,240.0,frost)
+    gr = bm_folio.ramp(gr,245.0,frost)
+    b = bm_folio.ramp(b,247.0,frost)
+    // A fixed north-west light, as on a relief sheet. The Sun is added later.
+    let shade = std.f64.max(-1.0,std.f64.min(1.0,(-g.north+g.east)*0.72))
+    let slope = std.f64.sqrt(g.east*g.east+g.north*g.north)
+    let k = 1.0-(if wet { 0.2 } else { 0.42 })*shade/(1.0+0.6*slope)
+    // Coast ink. Distance to the shore comes from the height and its slope.
+    let run = std.f64.abs(g.height+8.0)/(std.f64.max(0.00025,slope/RELIEF))
+    let shore = 1.0-0.55*bm_folio.clamp(1.0-run/11000.0)
+    k*=shore
+    (r*k,gr*k,b*k)
+}
+
+fn byte(x: f64) -> u64 { bm_folio.clamp(x+0.5,0.0,255.0).to_u64() }
+
+fn unfold(u: f64, v: f64) -> (f64,f64,f64) {
+    // Border texels lie past the edge of the square and wrap to the mirrored edge.
+    let a = u
+    let b = v
+    if std.f64.abs(a)>1.0 { a = 2.0*std.f64.signum(a)-a; b = -b }
+    if std.f64.abs(b)>1.0 { b = 2.0*std.f64.signum(b)-b; a = -a }
+    let z = 1.0-std.f64.abs(a)-std.f64.abs(b)
+    let x = a
+    let y = b
+    if z<0.0 {
+        x = (1.0-std.f64.abs(b))*(if a<0.0 { -1.0 } else { 1.0 })
+        y = (1.0-std.f64.abs(a))*(if b<0.0 { -1.0 } else { 1.0 })
+    }
+    let n = 1.0/std.f64.sqrt(x*x+y*y+z*z)
+    (x*n,y*n,z*n)
+}
+
+@overflow(wrap)
+fn Level.average(a: Level) -> Level {
+    // Each texel is the mean of four. The border repeats its nearest neighbour.
+    let side = a.side/2
+    let stride = side+2
+    let texels: Vec<u64> = Vec.filled(stride*stride,0u64)
+    let mask = 0x00ff00ff00ff00ffu64
+    for row in 0u64..stride {
+        let j = 1+2*(if row==0 { 0u64 } else if row>side { side-1 } else { row-1 })
+        for col in 0u64..stride {
+            let i = 1+2*(if col==0 { 0u64 } else if col>side { side-1 } else { col-1 })
+            let p = a.texels[j*a.stride+i]
+            let q = a.texels[j*a.stride+i+1]
+            let r = a.texels[(j+1)*a.stride+i]
+            let s = a.texels[(j+1)*a.stride+i+1]
+            let round = 0x0002000200020002u64
+            let even = ((p&mask)+(q&mask)+(r&mask)+(s&mask)+round)>>2u64
+            let odd = (((p>>8u64)&mask)+((q>>8u64)&mask)+((r>>8u64)&mask)+((s>>8u64)&mask)+round)>>2u64
+            texels[row*stride+col] = (even&mask) | ((odd&mask)<<8u64)
+        }
+    }
+    Level { side, stride, texels: move texels }
+}
+
+pub fn Earth.load(relief: [u8], lights: [u8], side: u64 = SIDE) -> Option<Earth> {
+    let .Some(grid) = Grid.load(relief,lights) else { return .None }
+    let stride = side+2
+    let texels: Vec<u64> = Vec.filled(stride*stride,0u64)
+    for row in 0u64..stride {
+        let v = (row.to_f64()-0.5)*2.0/side.to_f64()-1.0
+        for col in 0u64..stride {
+            let u = (col.to_f64()-0.5)*2.0/side.to_f64()-1.0
+            let (x,y,z) = unfold(u,v)
+            let lat = std.f64.asin(z)
+            let lon = std.f64.atan2(y,x)
+            let g = grid.at(lat,lon)
+            let (r,gr,b) = paint(g,lat,lon)
+            let flat = std.f64.max(0.000001,std.f64.sqrt(x*x+y*y))
+            // The slope vector leans the surface normal away from uphill.
+            let limit = 1.0/(1.0+0.5*std.f64.sqrt(g.east*g.east+g.north*g.north))
+            let e = -g.east*limit
+            let n = -g.north*limit
+            let sx = -y/flat*e-z*x/flat*n
+            let sy = x/flat*e-z*y/flat*n
+            let sz = flat*n
+            let word = byte(r) | (byte(gr)<<8u64) | (byte(b)<<16u64) | (byte(g.glow)<<24u64)
+            word = word | (byte(128.0+100.0*sx)<<32u64) | (byte(128.0+100.0*sy)<<40u64) | (byte(128.0+100.0*sz)<<48u64)
+            texels[row*stride+col] = word
+        }
+    }
+    let levels: Vec<Level> = []
+    levels.push(Level { side, stride, texels: move texels })
+    for i in 1u64..LEVELS { levels.push(levels[i-1].average()) }
+    .Some(Earth { levels: move levels })
+}
+
+/// The coarsest level that still resolves a globe of `radius` pixels.
+fn Earth.level(e: Earth, radius: f64) -> u64 {
+    let i = 0u64
+    while i+1<e.levels.len() && e.levels[i+1].side.to_f64()>=3.6*radius { i+=1 }
+    i
+}

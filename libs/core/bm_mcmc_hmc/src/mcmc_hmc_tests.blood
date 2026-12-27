@@ -10,29 +10,6 @@ priv fn rel_err(est: f64, exact: f64) -> f64 {
     std.f64.abs(est - exact) / denom
 }
 
-priv fn str_contains(haystack: str, needle: str) -> bool {
-    if needle.len() == 0u64 {
-        return true
-    }
-    if needle.len() > haystack.len() {
-        return false
-    }
-    let limit = haystack.len() - needle.len() + 1u64
-    for i in 0u64..limit {
-        let ok = true
-        for j in 0u64..needle.len() {
-            if haystack.byte(i + j) != needle.byte(j) {
-                ok = false
-                break
-            }
-        }
-        if ok {
-            return true
-        }
-    }
-    false
-}
-
 priv fn make_vec1(a: f64) -> Vec<f64> {
     let v: Vec<f64> = Vec.with_capacity<f64>(1u64)
     v.push(a)
@@ -52,6 +29,49 @@ priv fn make_zeros(n: u64) -> Vec<f64> {
         v.push(0.0f64)
     }
     v
+}
+
+/// Monte Carlo standard error of the sample variance of Gaussian draws `xs`, relative to the exact variance.
+/// `Var[(x - mu)^2] = 2 sigma^4`, so it is `sqrt(2 / ESS)` with the ESS of the squared deviations.
+/// (The ESS of `xs` itself is no guide: HMC can be anti-correlated in `x` and still slow in `x^2`.)
+priv fn rel_variance_mcse(xs: Vec<f64>, mean: f64) -> f64 {
+    let sq = make_zeros(xs.len())
+    for i in 0u64..xs.len() {
+        sq[i] = (xs[i] - mean) * (xs[i] - mean)
+    }
+    match effective_sample_size(sq) { .Ok(ess) => std.f64.sqrt(2.0f64 / ess), .Err(_) => std.f64.INFINITY }
+}
+
+/// Requires the 2D Gaussian moments of `draws` to be within 5% of the exact ones, and the run to be long
+/// enough that 5% is at least 4 Monte Carlo standard errors of each variance.
+priv fn assert_gaussian_moments_2d(
+    draws: Vec<f64>,
+    n_draws: u64,
+    mean0: f64,
+    mean1: f64,
+    var0: f64,
+    var1: f64,
+    corr01: f64,
+) {
+    let xs = make_zeros(n_draws)
+    let ys = make_zeros(n_draws)
+    let _ = match extract_coord_into(draws, n_draws, 2u64, 0u64, mut xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let _ = match extract_coord_into(draws, n_draws, 2u64, 1u64, mut ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
+
+    assert rel_variance_mcse(xs, mean0) <= 0.05f64 / 4.0f64
+    assert rel_variance_mcse(ys, mean1) <= 0.05f64 / 4.0f64
+
+    let mx = match chain_mean(xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let my = match chain_mean(ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let vx = match chain_variance(xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let vy = match chain_variance(ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let corr = match chain_correlation(xs, ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
+
+    assert rel_err(mx, mean0) < 0.05f64
+    assert rel_err(my, mean1) < 0.05f64
+    assert rel_err(vx, var0) < 0.05f64
+    assert rel_err(vy, var1) < 0.05f64
+    assert rel_err(corr, corr01) < 0.05f64
 }
 
 priv fn make_linear_reg_model() -> TargetModel {
@@ -565,18 +585,21 @@ test "17. Dual-Averaging step-size adaptation steers too-small and too-large eps
         .Ok(m) => m,
         .Err(_) => { assert false; return },
     }
+    // Dual averaging holds the mean acceptance *during* warmup at the target. The averaged step size it returns
+    // accepts more than that, because acceptance is concave in log(eps); the excess shrinks as warmup grows.
+    // Over many seeds with target 0.72: 400 warmup steps give 0.82 +- 0.02, 4000 give 0.746 +- 0.009.
     // Start far too small (eps0 = 0.005)
     let ws_lo = match HmcWorkspace.new(2u64, 6u64, 1701u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
     let cfg_lo = HmcConfig {
         step_size: 0.005f64,
         num_leapfrog: 1u64,
         max_tree_depth: 6u64,
-        num_warmup: 400u64,
-        num_draws: 400u64,
+        num_warmup: 4000u64,
+        num_draws: 4000u64,
         target_accept: 0.72f64,
         adapt: .DualAveraging,
     }
-    let draws = make_zeros(800u64)
+    let draws = make_zeros(8000u64)
     let rep_lo = match nuts_sample_into(model, mut ws_lo, cfg_lo, mut draws) { .Ok(r) => r, .Err(_) => { assert false; return } }
     assert rep_lo.adapted_step_size > 0.15f64
     assert rep_lo.mean_accept_prob >= 0.65f64 && rep_lo.mean_accept_prob <= 0.80f64
@@ -587,8 +610,8 @@ test "17. Dual-Averaging step-size adaptation steers too-small and too-large eps
         step_size: 1.5f64,
         num_leapfrog: 1u64,
         max_tree_depth: 6u64,
-        num_warmup: 400u64,
-        num_draws: 400u64,
+        num_warmup: 4000u64,
+        num_draws: 4000u64,
         target_accept: 0.72f64,
         adapt: .DualAveraging,
     }
@@ -603,10 +626,11 @@ test "18. HMC recovers exact mean, variance, and correlation on CorrelatedGaussi
         .Err(_) => { assert false; return },
     }
     let ws = match HmcWorkspace.new(2u64, 6u64, 1801u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let n_draws = 3000u64
+    let n_draws = 40000u64
+    // 5 steps is about a quarter period. 12 steps is near a half period, where q -> -q and x^2 barely mixes.
     let cfg = HmcConfig {
         step_size: 0.15f64,
-        num_leapfrog: 12u64,
+        num_leapfrog: 5u64,
         max_tree_depth: 6u64,
         num_warmup: 400u64,
         num_draws: n_draws,
@@ -617,23 +641,7 @@ test "18. HMC recovers exact mean, variance, and correlation on CorrelatedGaussi
     let rep = match hmc_sample_into(model, mut ws, cfg, mut draws) { .Ok(r) => r, .Err(_) => { assert false; return } }
     assert rep.divergences == 0u64
     assert rep.mean_accept_prob >= 0.65f64
-
-    let xs = make_zeros(n_draws)
-    let ys = make_zeros(n_draws)
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 0u64, mut xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 1u64, mut ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    let mx = match chain_mean(xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let my = match chain_mean(ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let vx = match chain_variance(xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let vy = match chain_variance(ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let corr = match chain_correlation(xs, ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    assert rel_err(mx, 1.5f64) < 0.05f64
-    assert rel_err(my, -2.0f64) < 0.05f64
-    assert rel_err(vx, 1.44f64) < 0.05f64
-    assert rel_err(vy, 0.64f64) < 0.05f64
-    assert rel_err(corr, 0.90f64) < 0.05f64
+    assert_gaussian_moments_2d(draws, n_draws, 1.5f64, -2.0f64, 1.44f64, 0.64f64, 0.90f64)
 }
 
 test "19. NUTS-lite recovers exact mean, variance, and correlation on CorrelatedGaussian2D (rho=0.90) to < 5%" {
@@ -642,30 +650,14 @@ test "19. NUTS-lite recovers exact mean, variance, and correlation on Correlated
         .Err(_) => { assert false; return },
     }
     let ws = match HmcWorkspace.new(2u64, 6u64, 1901u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let n_draws = 2000u64
+    let n_draws = 120000u64
     let cfg = HmcConfig.default_nuts(400u64, n_draws)
     let draws = make_zeros(n_draws * 2u64)
     let rep = match nuts_sample_into(model, mut ws, cfg, mut draws) { .Ok(r) => r, .Err(_) => { assert false; return } }
     assert rep.divergences == 0u64
-    assert rep.uturn_stops > 1500u64
+    assert rep.uturn_stops > n_draws / 4u64 * 3u64
     assert rep.mean_accept_prob >= 0.70f64 && rep.mean_accept_prob <= 0.90f64
-
-    let xs = make_zeros(n_draws)
-    let ys = make_zeros(n_draws)
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 0u64, mut xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 1u64, mut ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    let mx = match chain_mean(xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let my = match chain_mean(ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let vx = match chain_variance(xs) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let vy = match chain_variance(ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let corr = match chain_correlation(xs, ys) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    assert rel_err(mx, 1.5f64) < 0.05f64
-    assert rel_err(my, -2.0f64) < 0.05f64
-    assert rel_err(vx, 1.44f64) < 0.05f64
-    assert rel_err(vy, 0.64f64) < 0.05f64
-    assert rel_err(corr, 0.90f64) < 0.05f64
+    assert_gaussian_moments_2d(draws, n_draws, 1.5f64, -2.0f64, 1.44f64, 0.64f64, 0.90f64)
 }
 
 test "20. NUTS U-turn criterion (q+ - q-) . (M^-1 p) < 0 terminates harmonic trajectories before max_tree_depth" {
@@ -725,10 +717,11 @@ test "21. HMC recovers exact BayesianLinearReg conjugate posterior mean, varianc
     let ws = match HmcWorkspace.new(2u64, 6u64, 2101u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
     let _ = match hmc_set_position(mut ws, make_vec2(post.mu0, post.mu1)) { .Ok(v) => v, .Err(_) => { assert false; return } }
 
-    let n_draws = 3000u64
+    let n_draws = 40000u64
+    // 5 steps is about a quarter period. 12 steps is near a half period, where q -> -q and x^2 barely mixes.
     let cfg = HmcConfig {
         step_size: 0.05f64,
-        num_leapfrog: 12u64,
+        num_leapfrog: 5u64,
         max_tree_depth: 6u64,
         num_warmup: 400u64,
         num_draws: n_draws,
@@ -738,23 +731,7 @@ test "21. HMC recovers exact BayesianLinearReg conjugate posterior mean, varianc
     let draws = make_zeros(n_draws * 2u64)
     let rep = match hmc_sample_into(model, mut ws, cfg, mut draws) { .Ok(r) => r, .Err(_) => { assert false; return } }
     assert rep.divergences == 0u64
-
-    let b0 = make_zeros(n_draws)
-    let b1 = make_zeros(n_draws)
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 0u64, mut b0) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 1u64, mut b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    let m0 = match chain_mean(b0) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let m1 = match chain_mean(b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let v0 = match chain_variance(b0) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let v1 = match chain_variance(b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let corr = match chain_correlation(b0, b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    assert rel_err(m0, post.mu0) < 0.05f64
-    assert rel_err(m1, post.mu1) < 0.05f64
-    assert rel_err(v0, post.var0) < 0.05f64
-    assert rel_err(v1, post.var1) < 0.05f64
-    assert rel_err(corr, post.corr) < 0.05f64
+    assert_gaussian_moments_2d(draws, n_draws, post.mu0, post.mu1, post.var0, post.var1, post.corr)
 }
 
 test "22. NUTS-lite recovers exact BayesianLinearReg conjugate posterior mean, variance, and correlation to < 5%" {
@@ -763,7 +740,7 @@ test "22. NUTS-lite recovers exact BayesianLinearReg conjugate posterior mean, v
     let ws = match HmcWorkspace.new(2u64, 8u64, 2201u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
     let _ = match hmc_set_position(mut ws, make_vec2(post.mu0, post.mu1)) { .Ok(v) => v, .Err(_) => { assert false; return } }
 
-    let n_draws = 3500u64
+    let n_draws = 120000u64
     let cfg = HmcConfig {
         step_size: 0.04f64,
         num_leapfrog: 1u64,
@@ -776,23 +753,7 @@ test "22. NUTS-lite recovers exact BayesianLinearReg conjugate posterior mean, v
     let draws = make_zeros(n_draws * 2u64)
     let rep = match nuts_sample_into(model, mut ws, cfg, mut draws) { .Ok(r) => r, .Err(_) => { assert false; return } }
     assert rep.divergences == 0u64
-
-    let b0 = make_zeros(n_draws)
-    let b1 = make_zeros(n_draws)
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 0u64, mut b0) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let _ = match extract_coord_into(draws, n_draws, 2u64, 1u64, mut b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    let m0 = match chain_mean(b0) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let m1 = match chain_mean(b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let v0 = match chain_variance(b0) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let v1 = match chain_variance(b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let corr = match chain_correlation(b0, b1) { .Ok(v) => v, .Err(_) => { assert false; return } }
-
-    assert rel_err(m0, post.mu0) < 0.05f64
-    assert rel_err(m1, post.mu1) < 0.05f64
-    assert rel_err(v0, post.var0) < 0.05f64
-    assert rel_err(v1, post.var1) < 0.05f64
-    assert rel_err(corr, post.corr) < 0.05f64
+    assert_gaussian_moments_2d(draws, n_draws, post.mu0, post.mu1, post.var0, post.var1, post.corr)
 }
 
 test "23. NUTS-lite on heavy-tailed StudentT1D recovers exact mean and variance s^2 * df/(df-2)" {
@@ -802,7 +763,7 @@ test "23. NUTS-lite on heavy-tailed StudentT1D recovers exact mean and variance 
     }
     let exact_var = 1.5f64 * 1.5f64 * (6.0f64 / 4.0f64)
     let ws = match HmcWorkspace.new(1u64, 6u64, 2301u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
-    let n_draws = 3000u64
+    let n_draws = 40000u64
     let cfg = HmcConfig.default_nuts(400u64, n_draws)
     let draws = make_zeros(n_draws)
     let rep = match nuts_sample_into(model, mut ws, cfg, mut draws) { .Ok(r) => r, .Err(_) => { assert false; return } }
@@ -1320,23 +1281,23 @@ test "42. hmc_footprint_bytes scales monotonically and hmc_snapshot_json exposes
     let sh_before = hmc_state_hash(w2)
     let snap = hmc_snapshot_json(w2, model)
 
-    assert str_contains(snap, "\"model\":\"banana_rosenbrock_2d\"")
-    assert str_contains(snap, "\"dim\":2")
-    assert str_contains(snap, "\"max_tree_depth\":6")
-    assert str_contains(snap, "\"step_size\":")
-    assert str_contains(snap, "\"steps_total\":1")
-    assert str_contains(snap, "\"accept_rate\":")
-    assert str_contains(snap, "\"divergences_total\":")
-    assert str_contains(snap, "\"uturn_stops_total\":")
-    assert str_contains(snap, "\"grad_evals_total\":")
-    assert str_contains(snap, "\"last_log_prob\":")
-    assert str_contains(snap, "\"last_hamiltonian\":")
-    assert str_contains(snap, "\"last_delta_h\":")
-    assert str_contains(snap, "\"q\":[")
-    assert str_contains(snap, "\"p\":[")
-    assert str_contains(snap, "\"footprint_bytes\":")
-    assert str_contains(snap, "\"state_hash\":")
-    assert str_contains(snap, "\"fnv1a64\":")
+    assert snap.contains("\"model\":\"banana_rosenbrock_2d\"")
+    assert snap.contains("\"dim\":2")
+    assert snap.contains("\"max_tree_depth\":6")
+    assert snap.contains("\"step_size\":")
+    assert snap.contains("\"steps_total\":1")
+    assert snap.contains("\"accept_rate\":")
+    assert snap.contains("\"divergences_total\":")
+    assert snap.contains("\"uturn_stops_total\":")
+    assert snap.contains("\"grad_evals_total\":")
+    assert snap.contains("\"last_log_prob\":")
+    assert snap.contains("\"last_hamiltonian\":")
+    assert snap.contains("\"last_delta_h\":")
+    assert snap.contains("\"q\":[")
+    assert snap.contains("\"p\":[")
+    assert snap.contains("\"footprint_bytes\":")
+    assert snap.contains("\"state_hash\":")
+    assert snap.contains("\"fnv1a64\":")
 
     // Mutating position updates both state_hash and snapshot_json
     let _ = match hmc_set_position(mut w2, make_vec2(1.234f64, -0.567f64)) { .Ok(v) => v, .Err(_) => { assert false; return } }
