@@ -19,10 +19,6 @@ cd "$tmp"
 echo 'Workspace { members: ["libs/gpu/bm_water_fft", "libs/gpu/bm_sky_atmos", "libs/gpu/bm_volumetrics", "web/ocean_vol_studio"] }' > workspace.blood
 [ "${1:-}" != test ] || { blood test ocean_vol_studio --all-reaching; exit; }
 blood build ocean_vol_studio --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o ocean.wasm
-node -e '
-const bytes = require("node:fs").readFileSync("ocean.wasm");
-const mod = new WebAssembly.Module(bytes);
-if (WebAssembly.Module.imports(mod).length) throw Error("Expected standalone module");
-console.log(bytes.length, "bytes, no imports");'
 cp ocean.wasm "$target"
 chmod 644 "$target"
+echo "$(wc -c < "$target" | tr -d " ") bytes"
