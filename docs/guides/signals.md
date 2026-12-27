@@ -6,6 +6,14 @@ Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose *
 
 In the web recorder choose **Export → All flight strips** for a survey or **Export → Open selected rows** for devices to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For a local survey, confirm sending the entire file to a same-site tab. For a device recording, choose which rows and optional location or camera data to transfer.
 
+## Take the storm tour
+
+Choose **Play tour** in the [field console](../web_signals_studio/) or press **Shift+T**. Over about 20 seconds the radar beam finds the gauge, climbs through elevations, rotates into a volume and cuts through the nearest returns. The tour then follows the station readings to a measured peak and opens the interval controls.
+
+**Space** pauses and resumes. Use **Left** and **Right** to step through the views. **Escape** or **Exit** brings back your original selection. **T** still opens the tilt control outside a tour. With reduced motion, each step shows the settled view.
+
+The tour uses a bundled storm even when you have a local file open. If only a radar or a gauge is available, it skips the missing views. To tour the second storm, open [Boulder Creek](../web_signals_studio/?event=boulder&view=volume) first. In a browser the second radar volume and station table load when you select the event or open its link. **Escape** cancels the request.
+
 ## Run the field console
 
 The macOS window, browser studio and embedded gauge share [bm_field_signals](../api/bm_field_signals.html). Blood draws each view and handles selections, measurements and exports. The browser uses a shared canvas host and one WASM module. The gauge loads only the fonts and the Tower Road observations. A missing radar file leaves its station usable. A missing terrain grid falls back to the signal matrix. You can still open local data if both example recordings are unavailable.
