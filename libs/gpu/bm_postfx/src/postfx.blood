@@ -27,6 +27,8 @@ pub struct BloomConfig {
     pub knee: f32 = 0.5f32
     pub intensity: f32 = 0.35f32
     pub levels: u32 = 4u32
+    pub glare_angle: f32 = 0.0f32
+    pub receiver_mask: bool = false
 }
 
 pub fn BloomConfig.default() -> BloomConfig { BloomConfig {} }
@@ -358,6 +360,32 @@ pub fn apply_bloom(src: HdrImage, cfg: BloomConfig) -> (HdrImage, f32) {
         out.pixels[i] = clean_hdr_rgb(color.Rgb.new(s.r + b.r * intensity, s.g + b.g * intensity, s.b + b.b * intensity))
     }
     (out, if std.f32.is_finite(energy) { energy } else { 0.0f32 })
+}
+
+pub fn apply_bloom_masked(src: HdrImage, mask: Vec<f32>, cfg: BloomConfig) -> (HdrImage, f32) {
+    let intensity = clamp_f32(cfg.intensity, 0.0f32, 16.0f32)
+    let n = src.width * src.height
+    let gated = HdrImage.new(src.width, src.height)
+    for i in 0u64..n {
+        let m = if i < mask.len() { clamp_f32(mask[i], 0.0f32, 1.0f32) } else { 1.0f32 }
+        let s = clean_hdr_rgb(src.pixels[i])
+        gated.pixels[i] = color.Rgb.new(s.r * m, s.g * m, s.b * m)
+    }
+    let bloom = compute_bloom(gated, cfg)
+    let out = HdrImage.new(src.width, src.height)
+    let energy: f64 = 0.0
+    for i in 0u64..n {
+        let s = clean_hdr_rgb(src.pixels[i])
+        let m = if i < mask.len() { clamp_f32(mask[i], 0.0f32, 1.0f32) } else { 1.0f32 }
+        let recv = if cfg.receiver_mask { m } else { 1.0f32 }
+        let b = bloom.pixels[i]
+        let br = b.r * intensity * recv
+        let bg = b.g * intensity * recv
+        let bb = b.b * intensity * recv
+        energy += luminance(color.Rgb.new(br, bg, bb)).to_f64()
+        out.pixels[i] = clean_hdr_rgb(color.Rgb.new(s.r + br, s.g + bg, s.b + bb))
+    }
+    (out, if std.f64.is_finite(energy) { energy.to_f32() } else { 0.0f32 })
 }
 
 pub fn tonemap_aces_filmic_scalar(x: f32) -> f32 {
@@ -757,6 +785,27 @@ priv fn fxaa_soft_filter(img: HdrImage, x: u64, y: u64) -> color.Rgb {
 }
 
 pub const POSTFX_UNIFORM_FLOATS: u64 = 16u64
+pub const POSTFX_PASS_PARAM_FLOATS: u64 = 8u64
+
+/// Packs per-pass parameters into the 32-byte WebGPU PassParams layout shared with bm_postfx_hdr.wgsl.
+pub fn pack_postfx_pass_params(
+    texel_x: f32,
+    texel_y: f32,
+    radius: f32,
+    weight: f32,
+    glare_angle: f32,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(POSTFX_PASS_PARAM_FLOATS)
+    out.push(if std.f32.is_finite(texel_x) { texel_x } else { 0.0f32 })
+    out.push(if std.f32.is_finite(texel_y) { texel_y } else { 0.0f32 })
+    out.push(if std.f32.is_finite(radius) { radius } else { 1.0f32 })
+    out.push(if std.f32.is_finite(weight) { weight } else { 0.0f32 })
+    out.push(if std.f32.is_finite(glare_angle) { glare_angle } else { 0.0f32 })
+    out.push(0.0f32)
+    out.push(0.0f32)
+    out.push(0.0f32)
+    out
+}
 
 /// Packs PostFxConfig into the canonical 64-byte WebGPU uniform layout shared with bm_postfx_hdr.wgsl.
 pub fn pack_postfx_uniforms(cfg: PostFxConfig, w: u32, h: u32, time_s: f32) -> Vec<f32> {
@@ -766,11 +815,12 @@ pub fn pack_postfx_uniforms(cfg: PostFxConfig, w: u32, h: u32, time_s: f32) -> V
         .AgX => 1.0f32,
         _ => 0.0f32,
     }
-    let look_code = match cfg.agx_look {
+    let look_base = match cfg.agx_look {
         .Default => 0.0f32,
         .Punchy => 1.0f32,
         .Golden => 2.0f32,
     }
+    let look_code = if cfg.bloom.receiver_mask { look_base + 40.0f32 } else { look_base }
     let out: Vec<f32> = Vec.with_capacity(POSTFX_UNIFORM_FLOATS)
     out.push(clamp_f32(time_s, 0.0f32, 1.0e6f32))
     out.push((if w > 0u32 { w } else { 1u32 }).to_f32())

@@ -3,9 +3,9 @@
 
 // 540 * 960 * 4 = 2,073,600 bytes (supports all 15 studies at crisp high-DPI).
 static uint8_t g_vc_fb[540u * 960u * 4u] __attribute__((aligned(16)));
-// 360 * 640 * 4 = 921,600 bytes (reference and 2.4x amplified diff heatmap).
-static uint8_t g_vc_ref[360u * 640u * 4u] __attribute__((aligned(16)));
-static uint8_t g_vc_diff[360u * 640u * 4u] __attribute__((aligned(16)));
+// 368,640 px * 4 = 1,474,560 bytes (supports up to 640x576, 512x720, 480x768, 450x600).
+static uint8_t g_vc_ref[368640u * 4u] __attribute__((aligned(16)));
+static uint8_t g_vc_diff[368640u * 4u] __attribute__((aligned(16)));
 static float g_vc_metrics[12] __attribute__((aligned(16)));
 static float g_vc_gpu_u[16] __attribute__((aligned(16)));
 // Packed 256x4 RGBA8 optical LUT (CIE spectral, Planckian blackbody, thin-film, AgX inverse).

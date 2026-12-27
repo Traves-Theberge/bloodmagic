@@ -6,13 +6,14 @@ struct PostUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
   u1: vec4<f32>, // p0, p1, p2, study_id
   u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
-  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden; +10 sceneTex.a selective bloom, +20 bloom_mask_tex.r MRT)
+  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden; +10 sceneTex.a selective bloom, +20 bloom_mask_tex.r MRT, +40 receiverMask bloom suppression)
 };
 
 struct PassParams {
   texel: vec2<f32>,
   radius: f32,
   weight: f32,
+  extra: vec4<f32>, // x = glare_angle_rad (0.0 = horizontal), yzw reserved
 };
 
 @group(0) @binding(0) var u_sampler: sampler;
@@ -58,7 +59,8 @@ fn soft_threshold(c: vec3<f32>, thresh: f32) -> vec3<f32> {
 @fragment
 fn fs_prefilter(in: VsOut) -> @location(0) vec4<f32> {
   let t = pass_p.texel * 0.5;
-  let mask_mode = select(select(0, 1, post_u.u3.w >= 9.5), 2, post_u.u3.w >= 19.5);
+  let flags = i32(floor((max(post_u.u3.w, 0.0) + 0.5) * 0.1));
+  let mask_mode = select(select(0, 1, (flags & 1) != 0), 2, (flags & 2) != 0);
   let uv0 = in.uv + vec2<f32>(-t.x, -t.y);
   let uv1 = in.uv + vec2<f32>( t.x, -t.y);
   let uv2 = in.uv + vec2<f32>(-t.x,  t.y);
@@ -139,29 +141,35 @@ fn fs_kawase_up(in: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(out * pass_p.weight, 1.0);
 }
 
-// Horizontal anamorphic diffraction streak with faint vertical cross, blended additively onto bloom[0].
+// Oriented anamorphic diffraction streak (extra.x = angle rad, default 0.0 horizontal) with faint perpendicular cross.
 @fragment
 fn fs_anamorphic_glare(in: VsOut) -> @location(0) vec4<f32> {
-  let tx = pass_p.texel.x * max(pass_p.radius, 0.5);
-  let ty = pass_p.texel.y * max(pass_p.radius, 0.5);
+  let r = max(pass_p.radius, 0.5);
+  let tx = pass_p.texel.x * r;
+  let ty = pass_p.texel.y * r;
+  let ang = pass_p.extra.x;
+  let ca = cos(ang);
+  let sa = sin(ang);
+  let dir_h = vec2<f32>(ca * tx, sa * ty);
+  let dir_v = vec2<f32>(-sa * tx, ca * ty);
   var h_acc = safe_hdr(textureSample(src_tex, u_sampler, in.uv).rgb) * 0.18;
   var h_w = 0.18;
   for (var i = 1; i <= 7; i = i + 1) {
     let fi = f32(i);
-    let off = fi * 2.25 * tx;
+    let off = dir_h * (fi * 2.25);
     let w = exp(-fi * 0.42);
-    h_acc = h_acc + (safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(off, 0.0)).rgb)
-                   + safe_hdr(textureSample(src_tex, u_sampler, in.uv - vec2<f32>(off, 0.0)).rgb)) * w;
+    h_acc = h_acc + (safe_hdr(textureSample(src_tex, u_sampler, in.uv + off).rgb)
+                   + safe_hdr(textureSample(src_tex, u_sampler, in.uv - off).rgb)) * w;
     h_w = h_w + 2.0 * w;
   }
   var v_acc = vec3<f32>(0.0);
   var v_w = 0.0;
   for (var j = 1; j <= 4; j = j + 1) {
     let fj = f32(j);
-    let off = fj * 2.0 * ty;
+    let off = dir_v * (fj * 2.0);
     let w = exp(-fj * 0.72);
-    v_acc = v_acc + (safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(0.0, off)).rgb)
-                   + safe_hdr(textureSample(src_tex, u_sampler, in.uv - vec2<f32>(0.0, off)).rgb)) * w;
+    v_acc = v_acc + (safe_hdr(textureSample(src_tex, u_sampler, in.uv + off).rgb)
+                   + safe_hdr(textureSample(src_tex, u_sampler, in.uv - off).rgb)) * w;
     v_w = v_w + 2.0 * w;
   }
   let streak = (h_acc / h_w) + (v_acc / max(v_w, 1e-4)) * 0.22;
@@ -237,19 +245,30 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
   let crt_mask = post_u.u3.y;
   let agx_on = post_u.u3.z > 0.5;
   let raw_look = post_u.u3.w;
-  let agx_look = select(raw_look, raw_look - floor((raw_look + 0.5) * 0.1) * 10.0, raw_look >= 9.5);
+  let flags = i32(floor((max(raw_look, 0.0) + 0.5) * 0.1));
+  let agx_look = select(raw_look, raw_look - f32(flags) * 10.0, raw_look >= 9.5);
+  let recv_mask_on = (flags & 4) != 0;
 
   // Radial spectral chromatic aberration.
   let ctr = uv - vec2<f32>(0.5);
   let r2 = dot(ctr, ctr);
   let ca_off = ctr * (ca_str * (0.35 + 2.2 * r2));
   let scene_r = safe_hdr(textureSample(src_tex, u_sampler, uv + ca_off).rgb).r;
-  let scene_g = safe_hdr(textureSample(src_tex, u_sampler, uv).rgb).g;
+  let scene_g_sample = textureSample(src_tex, u_sampler, uv);
+  let scene_g = safe_hdr(scene_g_sample.rgb).g;
   let scene_b = safe_hdr(textureSample(src_tex, u_sampler, uv - ca_off).rgb).b;
   let scene_col = vec3<f32>(scene_r, scene_g, scene_b);
 
   let bloom_col = safe_hdr(textureSample(bloom_tex, u_sampler, uv).rgb);
-  let hdr = (scene_col + bloom_col * bloom_str) * exposure;
+  var recv_m = 1.0;
+  if (recv_mask_on) {
+    if ((flags & 1) != 0 && (flags & 2) == 0) {
+      recv_m = clamp(scene_g_sample.a, 0.0, 1.0);
+    } else {
+      recv_m = clamp(textureSampleLevel(bloom_mask_tex, u_sampler, uv, 0.0).r, 0.0, 1.0);
+    }
+  }
+  let hdr = (scene_col + bloom_col * (bloom_str * recv_m)) * exposure;
 
   var mapped = select(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)), apply_agx_look(agx_tonemap(hdr), agx_look), agx_on);
   let out_luma = luma_rec709(mapped);
