@@ -19,6 +19,11 @@ pub const SUN_RADIUS: f32 = 0.00465f32
 pub struct SkyTable {
     pub air: AtmosphereParams
     pub sun_elevation: f32
+    /// Height above a point, in metres, whose sunlight feeds the second-order
+    /// term. Scattered light comes from all of the sky, mostly from thinner air
+    /// above, so a few kilometres keep the zenith blue at a low sun. Zero gives
+    /// the same value as integrate_sky_luminance. Call aim after a change.
+    pub lift: f32
     // Transmittance from height h towards the sun, rgb plus padding.
     priv light: Vec<f32>
     // For each view elevation and step: x, height, then the view
@@ -29,6 +34,7 @@ pub struct SkyTable {
     // Rayleigh and Mie radiance without their phase functions.
     priv rayleigh: Vec<f32>
     priv mie: Vec<f32>
+    priv second: Vec<f32>
 }
 
 /// Integrate the air once. The solar elevation starts at ten degrees.
@@ -41,6 +47,8 @@ pub fn SkyTable.new(params: AtmosphereParams) -> SkyTable {
         bounce: [],
         rayleigh: Vec.filled(cells, 0.0f32),
         mie: Vec.filled(cells, 0.0f32),
+        second: Vec.filled(cells, 0.0f32),
+        lift: 0.0f32,
         air,
         sun_elevation: 0.0f32,
     }
@@ -180,11 +188,16 @@ pub fn SkyTable.aim(mut s: SkyTable, elevation: f32) {
     s.sun_elevation = el
     let up = std.f32.sin(el)
     let side = std.f32.cos(el)
+    // Once the sun has set, second-order light starts above the shadow of the
+    // earth, and thins out with the air up there.
+    let shadow = if s.lift > 0.0f32 && el < 0.0f32 { s.air.planet_radius * (1.0f32 / side - 1.0f32) } else { 0.0f32 }
+    let left = std.f32.exp(-shadow / (2.0f32 * s.air.rayleigh_scale_height))
     for i in 0u64..VIEW_EL {
         for a in 0u64..VIEW_AZ {
             let across = side * std.f32.cos(a.to_f32() / (VIEW_AZ - 1u64).to_f32() * PI)
             let r = [0.0f32; 3]
             let m = [0.0f32; 3]
+            let q = [0.0f32; 3]
             for k in 0u64..VIEW_STEPS {
                 let at = (i * VIEW_STEPS + k) * 10u64
                 let x = s.path[at]
@@ -198,11 +211,16 @@ pub fn SkyTable.aim(mut s: SkyTable, elevation: f32) {
                 m[1] += s.path[at + 7u64] * t.g
                 r[2] += s.path[at + 8u64] * t.b
                 m[2] += s.path[at + 9u64] * t.b
+                let w = if s.lift > 0.0f32 { s.sunlight(h + s.lift + shadow, mu) } else { t }
+                q[0] += (s.path[at + 4u64] + s.path[at + 5u64]) * w.r
+                q[1] += (s.path[at + 6u64] + s.path[at + 7u64]) * w.g
+                q[2] += (s.path[at + 8u64] + s.path[at + 9u64]) * w.b
             }
             let at = (i * VIEW_AZ + a) * 4u64
             for c in 0u64..3u64 {
                 s.rayleigh[at + c] = r[c]
                 s.mie[at + c] = m[c]
+                s.second[at + c] = q[c] * left
             }
         }
     }
@@ -226,8 +244,9 @@ pub fn SkyTable.radiance(s: SkyTable, view_dir: math.Vec3) -> color.Rgb {
     let m = patch(s.mie, at, fx, fy)
     let c = clamp_f32(view_dir.z * std.f32.cos(s.sun_elevation) + view_dir.y * std.f32.sin(s.sun_elevation), -1.0f32, 1.0f32)
     let iso = p.multi_scatter_strength / (4.0f32 * PI)
-    let sum = r * std.simd.f32x4.splat(phase_rayleigh(c) + iso)
-        + m * std.simd.f32x4.splat(phase_mie_cornette_shanks(c, p.mie_g) + iso)
+    let sum = r * std.simd.f32x4.splat(phase_rayleigh(c))
+        + m * std.simd.f32x4.splat(phase_mie_cornette_shanks(c, p.mie_g))
+        + patch(s.second, at, fx, fy) * std.simd.f32x4.splat(iso)
     let above = clamp01(std.f32.sin(s.sun_elevation) * 4.0f32 + 0.35f32)
     let k = p.sun_intensity
     let lift = 1.0f32 + 0.65f32 * (1.0f32 - clamp01(view_dir.y))

@@ -1,0 +1,405 @@
+namespace ocean_vol_studio
+
+// The sea, drawn from the near edge to the horizon. Each step takes one line
+// of water at constant distance, sums three wave bands, shades it and projects
+// it. A crest that rises above the water in front of it covers what lies behind.
+//
+// Slopes too small for a sample come from the Cox-Munk fit and spread the
+// reflection of the sun and the sky instead of being drawn.
+
+priv const BANDS: u64 = 3u64
+pub const SWELL: bm_water_fft.Swell = bm_water_fft.Swell { height: 0.45f32, length: 58.0f32 }
+/// How much each band's folding counts towards breaking.
+priv const FOLD: [f32; 3] = [1.0f32, 0.9f32, 0.8f32]
+priv const UNSEEN: f32 = 1.0e9f32
+priv const FETCH: f32 = 60000.0f32
+/// Swell and wind come in from the left, towards the shore.
+priv const WIND_X: f32 = 0.62f32
+priv const WIND_Z: f32 = -0.785f32
+
+pub struct Sea {
+    pub wind: f32
+    pub bands: Vec<bm_water_fft.Cascade>
+    /// Significant wave height in metres.
+    pub height: f32
+    /// One exposure at sample resolution, rgb.
+    pub shot: Vec<f32>
+    pub cols: u64
+    pub rows: u64
+    pub pitch: u64
+    priv foam_low: f32
+    priv foam_high: f32
+    priv due: u64
+    priv line: Vec<f32>
+    priv water: Vec<f32>
+    priv color: Vec<f32>
+    priv last_y: Vec<f32>
+    priv last_c: Vec<f32>
+    priv rough_x: Vec<f32>
+    priv rough_z: Vec<f32>
+    priv haze: Vec<f32>
+    // The same colours, one plane per channel.
+    priv planes: Vec<f32>
+}
+
+pub fn Sea.new(view: View, wind: f32, pitch: u64) -> Sea {
+    let s = Sea {
+        wind,
+        bands: [],
+        height: 0.0f32,
+        shot: [],
+        cols: 0u64,
+        rows: 0u64,
+        pitch,
+        foam_low: 0.0f32,
+        foam_high: 0.1f32,
+        due: 0u64,
+        line: Vec.filled(512u64, 0.0f32),
+        water: [],
+        color: [],
+        last_y: [],
+        last_c: [],
+        rough_x: [],
+        rough_z: [],
+        haze: [],
+        planes: [],
+    }
+    let cut0 = 1.05f32
+    let cut1 = 7.2f32
+    s.bands.push(bm_water_fft.Cascade.new(128u64, 271.0f32, 0.0f32, cut0, 11u32))
+    s.bands.push(bm_water_fft.Cascade.new(128u64, 43.7f32, cut0, cut1, 23u32))
+    s.bands.push(bm_water_fft.Cascade.new(128u64, 7.9f32, cut1, 45.0f32, 37u32))
+    for i in 0u64..BANDS { s.bands[i].blow(wind_at(wind), SWELL) }
+    s.measure()
+    s.resize(view, pitch)
+    s
+}
+
+priv fn wind_at(speed: f32) -> bm_water_fft.Wind {
+    bm_water_fft.Wind { speed, x: WIND_X, z: WIND_Z, fetch: FETCH }
+}
+
+pub fn Sea.resize(mut s: Sea, view: View, pitch: u64) {
+    s.pitch = pitch
+    s.cols = (view.w + pitch - 1u64) / pitch
+    // Shade in fours.
+    s.cols = (s.cols + 3u64) / 4u64 * 4u64
+    s.rows = (view.h - view.horizon + pitch - 1u64) / pitch
+    let n = s.cols * 4u64
+    s.shot = Vec.filled(n * s.rows, 0.0f32)
+    s.water = Vec.filled(n, 0.0f32)
+    s.color = Vec.filled(n, 0.0f32)
+    s.last_y = Vec.filled(s.cols, 0.0f32)
+    s.last_c = Vec.filled(n, 0.0f32)
+    s.haze = Vec.filled(n, 0.0f32)
+    s.planes = Vec.filled(n, 0.0f32)
+    s.rough_x = Vec.filled(s.rows * 3u64, 0.02f32)
+    s.rough_z = Vec.filled(s.rows * 3u64, 0.02f32)
+}
+
+/// Set the wind. One band follows at once and the others on the next frames.
+pub fn Sea.blow(mut s: Sea, wind: f32) {
+    if (wind - s.wind).abs() > 0.0005f32 {
+        s.wind = wind
+        s.due = BANDS
+    }
+}
+
+priv fn Sea.measure(mut s: Sea) {
+    let sum = 0.0f32
+    for i in 0u64..BANDS { sum += s.bands[i].variance }
+    s.height = 4.0f32 * std.f32.sqrt(sum)
+}
+
+/// Move the water to this time, in seconds.
+pub fn Sea.advance(mut s: Sea, seconds: f32) {
+    if s.due > 0u64 {
+        s.due -= 1u64
+        s.bands[s.due].blow(wind_at(s.wind), SWELL)
+        s.measure()
+    }
+    for i in 0u64..BANDS { s.bands[i].advance(seconds) }
+    // Whitecaps sit where the long waves fold most. The threshold is the
+    // quantile of the Jacobian that leaves the observed cover.
+    let cover = bm_water_fft.whitecap_cover(s.wind)
+    let z = upper_quantile(std.f32.clamp(cover, 1.0e-6f32, 0.4f32))
+    let square = 1.0e-8f32
+    for i in 0u64..BANDS {
+        square += FOLD[i] * FOLD[i] * s.bands[i].jacobian_sd * s.bands[i].jacobian_sd
+    }
+    let sd = std.f32.sqrt(square)
+    s.foam_low = -(z - 0.30f32) * sd
+    s.foam_high = 1.0f32 / (0.6f32 * sd)
+}
+
+/// x with a standard normal probability p above it, Hastings' fit.
+priv fn upper_quantile(p: f32) -> f32 {
+    let t = std.f32.sqrt(-2.0f32 * std.f32.ln(p))
+    t - (2.30753f32 + 0.27061f32 * t) / (1.0f32 + 0.99229f32 * t + 0.04481f32 * t * t)
+}
+
+/// Draw one exposure. jx and jy move the sample grid inside a pixel block.
+pub fn Sea.draw(mut s: Sea, sky: Sky, jx: f32, jy: f32) {
+    let v = sky.view
+    let pitch = s.pitch.to_f32()
+    let cols = s.cols
+    s.look_ahead(sky)
+    for c in 0u64..cols { s.last_y[c] = UNSEEN }
+    // Crests taller than the calm surface pull water into view from below.
+    let extra = std.f32.min(s.height * 0.95f32 / (EYE - std.f32.min(s.height, 6.0f32) * 0.95f32), 1.2f32)
+    let r = (s.rows.to_f32() * (1.0f32 + extra)).to_u64() + 2u64
+    while r > 0u64 {
+        // Water below the frame is only seen on a crest. Take it in wider steps.
+        r -= if r > s.rows * 5u64 / 4u64 { 2u64 } else { 1u64 }
+        let o = (r.to_f32() * pitch + jy + 0.5f32)
+        let d = EYE * v.focal / o
+        s.trace(sky, d, d * d / (EYE * v.focal) * pitch, d / v.focal * pitch, jx)
+        let k = std.num.min(r, s.rough_x.len() - 1u64)
+        s.shade(sky, d, k)
+        s.project(v, d)
+    }
+    s.close()
+}
+
+/// Colour of the air at the horizon for every column.
+priv fn Sea.look_ahead(mut s: Sea, sky: Sky) {
+    // Just above the horizon, where the air path is about as long.
+    let row = (std.num.max(sky.view.horizon / CELL, 3u64) - 3u64) * sky.cw
+    for c in 0u64..s.cols {
+        let x = c.to_f32() * s.pitch.to_f32() / CELL.to_f32()
+        let i = std.num.min(x.to_u64(), sky.cw - 2u64)
+        let at = (row + i) * 4u64
+        std.simd.f32x4.store_slice(mix4(load4(sky.cells, at), load4(sky.cells, at + 4u64), all4(x - i.to_f32())), mut s.haze, c * 4u64)
+    }
+    // Air has no edges: smooth out what the clouds left.
+    let k = all4(24.0f32 / s.cols.to_f32())
+    let run = load4(s.haze, 0u64)
+    for c in 0u64..s.cols {
+        run = mix4(run, load4(s.haze, c * 4u64), k)
+        std.simd.f32x4.store_slice(run, mut s.haze, c * 4u64)
+    }
+    for c in 0u64..s.cols {
+        let i = (s.cols - 1u64 - c) * 4u64
+        run = mix4(run, load4(s.haze, i), k)
+        std.simd.f32x4.store_slice(run, mut s.haze, i)
+        for k in 0u64..3u64 { s.planes[k * s.cols + s.cols - 1u64 - c] = s.haze[i + k] }
+    }
+}
+
+/// Sum the wave bands along a line of water d metres out.
+@overflow(wrap)
+priv fn Sea.trace(mut s: Sea, sky: Sky, d: f32, depth: f32, width: f32, jx: f32) {
+    let v = sky.view
+    let step = s.pitch.to_f32() * d / v.focal
+    let left = (jx + 0.5f32 - v.middle()) * d / v.focal
+    let cols = s.cols
+    let var_x = 0.0f32
+    let var_z = 0.0f32
+    for b in 0u64..BANDS {
+        let length = s.bands[b].length
+        // A band blurs to nothing once a sample spans it.
+        if b > 0u64 && depth > length * 2.0f32 {
+            continue
+        }
+        let n = s.bands[b].n
+        let (vx, vz) = s.bands[b].line(d + 1000.0f32, depth, width, mut s.line)
+        var_x += vx
+        var_z += vz
+        let per = n.to_f32() / length
+        let start = std.f32.rem_euclid(left * per, n.to_f32())
+        let gain = step * per
+        let mask = (n - 1u64).to_u32()
+        let line: [f32] = s.line
+        let level = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, FOLD[b] * s.bands[b].jacobian_mean])
+        let keep = std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, FOLD[b]])
+        for c in 0u64..cols {
+            let p = start + gain * c.to_f32()
+            let i = p.to_u32()
+            let f = all4(p - i.to_f32())
+            let a = load4(line, (i & mask).to_u64() * 4u64)
+            let e = load4(line, (i.wrapping_add(1u32) & mask).to_u64() * 4u64)
+            let w = mix4(a, e, f) * keep - level
+            let old = if b == 0u64 { w } else { w + load4(s.water, c * 4u64) }
+            std.simd.f32x4.store_slice(old, mut s.water, c * 4u64)
+        }
+    }
+    s.line[508] = var_x
+    s.line[509] = var_z
+}
+
+@overflow(wrap)
+priv fn Sea.shade(mut s: Sea, sky: Sky, d: f32, slot: u64) {
+    let v = sky.view
+    let one = all4(1.0f32)
+    let zero = all4(0.0f32)
+    let half = all4(0.49999f32)
+    // What the waves drawn on this line leave out of the total slope.
+    let total = 0.5f32 * bm_water_fft.mean_square_slope(s.wind)
+    let want_x = std.f32.max(total - s.line[508], 0.0012f32 + 0.06f32 * total)
+    let want_z = std.f32.max(total - s.line[509], 0.0012f32 + 0.06f32 * total)
+    let vx0 = s.rough_x[slot] + (want_x - s.rough_x[slot]) * 0.15f32
+    let vz0 = s.rough_z[slot] + (want_z - s.rough_z[slot]) * 0.15f32
+    s.rough_x[slot] = vx0
+    s.rough_z[slot] = vz0
+    let sd = std.f32.sqrt(0.5f32 * (vx0 + vz0))
+    let sd_all = std.f32.sqrt(total)
+    let peak = 1.0f32 / (6.2831853f32 * std.f32.sqrt(vx0 * vz0))
+    let half_x = all4(-0.5f32 / vx0)
+    let half_z = all4(-0.5f32 / vz0)
+    // Extinction of the air: molecules, haze, and spray that grows with wind.
+    let spray = 2.6e-5f32 + 1.1e-8f32 * s.wind * s.wind * s.wind
+    let tr = std.f32.exp(-(5.8e-6f32 + spray) * d)
+    let tg = std.f32.exp(-(1.36e-5f32 + spray) * d)
+    let tb = std.f32.exp(-(3.31e-5f32 + spray) * d)
+    let sun_x = all4(sky.sun.x)
+    let sun_y = all4(sky.sun.y)
+    let sun_z = all4(sky.sun.z)
+    let br = std.simd.f32x4.lane(sky.beam, 0u64) * sky.reach
+    let bg = std.simd.f32x4.lane(sky.beam, 1u64) * sky.reach
+    let bb = std.simd.f32x4.lane(sky.beam, 2u64) * sky.reach
+    let down = std.f32.max(sky.sun.y, 0.0f32)
+    let er = br * down + std.simd.f32x4.lane(sky.fill, 0u64)
+    let eg = bg * down + std.simd.f32x4.lane(sky.fill, 1u64)
+    let eb = bb * down + std.simd.f32x4.lane(sky.fill, 2u64)
+    // Bubbles beaten into the water send more light back up.
+    let bubbles = 1.0f32 + 0.007f32 * s.wind * s.wind
+    let mirror: [f32] = sky.mirror
+    let i = 0u64
+    while i < s.cols {
+        let (h, sx, sz, jac) = bm_water_fft.turn4(load4(s.water, i * 4u64), load4(s.water, i * 4u64 + 4u64), load4(s.water, i * 4u64 + 8u64), load4(s.water, i * 4u64 + 12u64))
+        let col = std.simd.f32x4.from_array([i.to_f32(), (i + 1u64).to_f32(), (i + 2u64).to_f32(), (i + 3u64).to_f32()])
+        let ax = (col * all4(s.pitch.to_f32()) - all4(v.middle())) * all4(1.0f32 / v.focal)
+        let ay = (all4(EYE) - h) * all4(1.0f32 / d)
+        // Unit vector from the water to the eye.
+        let inv = one / std.simd.f32x4.sqrt(ax * ax + ay * ay + one)
+        let vx = std.simd.f32x4.neg(ax * inv)
+        let vy = ay * inv
+        let vz = std.simd.f32x4.neg(inv)
+        // Facets that face the eye fill more of the view at a low angle.
+        let lean = all4(sd * sd) / (std.simd.f32x4.max(vy, zero) + all4(0.8f32 * sd))
+        let nx0 = lean * vx - sx
+        let nz0 = lean * vz - sz
+        let ni = one / std.simd.f32x4.sqrt(nx0 * nx0 + nz0 * nz0 + one)
+        let nx = nx0 * ni
+        let nz = nz0 * ni
+        let nv = std.simd.f32x4.max(nx * vx + ni * vy + nz * vz, all4(0.01f32))
+        let m = one - std.simd.f32x4.min(nv + all4(0.35f32 * sd), one)
+        let m2 = m * m
+        let fresnel = all4(0.02f32) + all4(0.98f32) * m2 * m2 * m
+        // Mirror direction into the sky map.
+        let two = nv + nv
+        let rx = two * nx - vx
+        let ry = std.simd.f32x4.max(std.simd.f32x4.abs(two * ni - vy), all4(0.0004f32))
+        let u = std.simd.f32x4.clamp((rx + one) * all4(0.5f32 * (MIRROR_W - 1u64).to_f32()), 0.0f32, 62.999f32)
+        let w = std.simd.f32x4.clamp(std.simd.f32x4.sqrt(ry) * all4((MIRROR_H - 1u64).to_f32()), 0.0f32, 46.999f32)
+        let ui = bm_water_fft.round4(u - half)
+        let wi = bm_water_fft.round4(w - half)
+        let uf = u - ui
+        let wf = w - wi
+        let cell = wi * all4(MIRROR_W.to_f32()) + ui
+        let (r, g, b, _a) = bm_water_fft.turn4(
+            mirror_at(mirror, std.simd.f32x4.lane(cell, 0u64), std.simd.f32x4.lane(uf, 0u64), std.simd.f32x4.lane(wf, 0u64)),
+            mirror_at(mirror, std.simd.f32x4.lane(cell, 1u64), std.simd.f32x4.lane(uf, 1u64), std.simd.f32x4.lane(wf, 1u64)),
+            mirror_at(mirror, std.simd.f32x4.lane(cell, 2u64), std.simd.f32x4.lane(uf, 2u64), std.simd.f32x4.lane(wf, 2u64)),
+            mirror_at(mirror, std.simd.f32x4.lane(cell, 3u64), std.simd.f32x4.lane(uf, 3u64), std.simd.f32x4.lane(wf, 3u64)))
+        // Sun: the share of facets tilted to throw it at the eye.
+        let hx = sun_x + vx
+        let hy = std.simd.f32x4.max(sun_y + vy, all4(1.0e-4f32))
+        let hz = sun_z + vz
+        let hh = one / hy
+        let ex = hx * hh + sx
+        let ez = hz * hh + sz
+        let q = std.simd.f32x4.max(ex * ex * half_x + ez * ez * half_z, all4(-60.0f32))
+        let hl = one / std.simd.f32x4.sqrt(hx * hx + hy * hy + hz * hz)
+        let vh = one - std.simd.f32x4.max((hx * vx + hy * vy + hz * vz) * hl, zero)
+        let vh2 = vh * vh
+        let tilt = one / (hy * hl)
+        let tilt2 = tilt * tilt
+        let slant = std.simd.f32x4.sqrt(vy * vy + all4(0.16f32 * sd_all * sd_all))
+        let glint = fade4(q) * all4(peak * 0.25f32) * (all4(0.02f32) + all4(0.98f32) * vh2 * vh2 * vh) * tilt2 * tilt2 / slant
+        // Light that comes back out of the water, more through raised crests.
+        let through = (one - fresnel) * (one + std.simd.f32x4.clamp(h * all4(0.45f32), -0.35f32, 1.6f32))
+        let foam = std.simd.f32x4.clamp((all4(s.foam_low) - jac) * all4(s.foam_high), 0.0f32, 1.0f32)
+        let foam_mix = foam * foam * (all4(3.0f32) - foam - foam) * all4(0.9f32)
+        // Foam faces catch light by their tilt.
+        let white = std.simd.f32x4.clamp(one - sz * all4(1.6f32) + sx * all4(0.5f32), 0.45f32, 1.5f32) * all4(0.19f32)
+        let hr = load4(s.planes, i)
+        let hg = load4(s.planes, s.cols + i)
+        let hb = load4(s.planes, 2u64 * s.cols + i)
+        let cr = finish(r, fresnel, glint * all4(br), through * all4(er * bubbles * 0.0008f32), foam_mix, white * all4(er), hr, tr)
+        let cg = finish(g, fresnel, glint * all4(bg), through * all4(eg * bubbles * 0.0062f32), foam_mix, white * all4(eg), hg, tg)
+        let cb = finish(b, fresnel, glint * all4(bb), through * all4(eb * bubbles * 0.0088f32), foam_mix, white * all4(eb), hb, tb)
+        // Keep the height in the fourth lane for the projection.
+        let (p0, p1, p2, p3) = bm_water_fft.turn4(cr, cg, cb, h)
+        std.simd.f32x4.store_slice(p0, mut s.color, i * 4u64)
+        std.simd.f32x4.store_slice(p1, mut s.color, i * 4u64 + 4u64)
+        std.simd.f32x4.store_slice(p2, mut s.color, i * 4u64 + 8u64)
+        std.simd.f32x4.store_slice(p3, mut s.color, i * 4u64 + 12u64)
+        i += 4u64
+    }
+}
+
+@inline(always)
+priv fn finish(sky: simd<f32, 4>, fresnel: simd<f32, 4>, sun: simd<f32, 4>, body: simd<f32, 4>, foam: simd<f32, 4>, white: simd<f32, 4>, haze: simd<f32, 4>, clear: f32) -> simd<f32, 4> {
+    let water = sky * fresnel + sun + body
+    let c = mix4(water, white, foam)
+    haze + (c - haze) * all4(clear)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mirror_at(t: [f32], cell: f32, fx: f32, fy: f32) -> simd<f32, 4> {
+    let at = cell.to_u32().to_u64() * 4u64
+    let f = all4(fx)
+    let a = mix4(load4(t, at), load4(t, at + 4u64), f)
+    let b = mix4(load4(t, at + MIRROR_W * 4u64), load4(t, at + MIRROR_W * 4u64 + 4u64), f)
+    mix4(a, b, all4(fy))
+}
+
+/// Paint each column from its last visible point up to this one.
+@overflow(wrap)
+priv fn Sea.project(mut s: Sea, v: View, d: f32) {
+    let k = v.focal / (d * s.pitch.to_f32())
+    let bottom = s.rows.to_f32()
+    let cols = s.cols
+    for c in 0u64..cols {
+        let now = load4(s.color, c * 4u64)
+        let y = (EYE - std.simd.f32x4.lane(now, 3u64)) * k
+        let last = s.last_y[c]
+        if y < last {
+            if y < bottom {
+                let r = std.f32.ceil(std.f32.max(y, 0.0f32)).to_u64()
+                let end = std.f32.ceil(std.f32.min(last, bottom)).to_u64()
+                if r < end {
+                    let was = if last == UNSEEN { now } else { load4(s.last_c, c * 4u64) }
+                    let inv = 1.0f32 / (last - y)
+                    while r < end {
+                        let t = (r.to_f32() - y) * inv
+                        std.simd.f32x4.store_slice(mix4(now, was, all4(t)), mut s.shot, (r * cols + c) * 4u64)
+                        r += 1u64
+                    }
+                }
+            }
+            s.last_y[c] = y
+            std.simd.f32x4.store_slice(now, mut s.last_c, c * 4u64)
+        }
+    }
+}
+
+/// Fill what is left below the horizon with the colour of the air.
+priv fn Sea.close(mut s: Sea) {
+    let cols = s.cols
+    for c in 0u64..cols {
+        let end = std.num.min(std.f32.ceil(std.f32.max(s.last_y[c], 0.0f32)).to_u64(), s.rows)
+        for r in 0u64..end {
+            std.simd.f32x4.store_slice(load4(s.haze, c * 4u64), mut s.shot, (r * cols + c) * 4u64)
+        }
+    }
+}
+
+/// Apply a pending wind to every band now.
+pub fn Sea.settle(mut s: Sea) {
+    for i in 0u64..BANDS { s.bands[i].blow(wind_at(s.wind), SWELL) }
+    s.due = 0u64
+    s.measure()
+}

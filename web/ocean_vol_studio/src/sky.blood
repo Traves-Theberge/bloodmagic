@@ -1,0 +1,319 @@
+namespace ocean_vol_studio
+
+// The sky and one layer of cloud. The clear sky comes from bm_sky_atmos. The
+// cloud is a thin sheet on the curved earth whose thickness is a random field
+// with a power-law spectrum. It is lit by the sun as seen from its height, so
+// it stays lit for a while after the sea has lost the sun.
+
+pub const CELL: u64 = 4u64
+priv const CLEAR: u64 = 16u64
+priv const TILE: u64 = 256u64
+priv const TILE_LENGTH: f32 = 26000.0f32
+priv const CLOUD_HEIGHT: f32 = 2400.0f32
+priv const EARTH: f32 = 6_360_000.0f32
+pub const MIRROR_W: u64 = 64u64
+pub const MIRROR_H: u64 = 48u64
+priv const LIT: u64 = 64u64
+
+pub struct Sky {
+    pub view: View
+    pub air: bm_sky_atmos.SkyTable
+    /// Unit vector to the sun. +z looks out to sea, +x is right.
+    pub sun: math.Vec3
+    /// Sunlight on the water, facing the sun.
+    pub beam: simd<f32, 4>
+    /// Skylight on level water.
+    pub fill: simd<f32, 4>
+    /// Radiance of the picture in cells of CELL pixels, rgb and cloud transmittance.
+    pub cells: Vec<f32>
+    pub cw: u64
+    pub ch: u64
+    /// What the water reflects, indexed by the x and sqrt(y) of a direction.
+    pub mirror: Vec<f32>
+    pub cover: f32
+    /// Share of the direct sun that gets through to the water.
+    pub reach: f32
+    priv gloom: f32
+    priv depth: f32
+    priv drift: f32
+    priv field: Vec<f32>
+    priv clear: Vec<f32>
+    priv gw: u64
+    priv gh: u64
+    // Sunlight at cloud height along the ground towards the sun.
+    priv lit: Vec<f32>
+}
+
+pub fn Sky.new(view: View) -> Sky {
+    let air = bm_sky_atmos.AtmosphereParams {
+        turbidity: 1.7f32,
+        multi_scatter_strength: 1.7f32,
+        mie_g: 0.80f32,
+        ground_albedo: math.Vec3.new(0.06f32, 0.06f32, 0.06f32),
+        ambient_floor: math.Vec3.new(0.00006f32, 0.00010f32, 0.00020f32),
+        ..bm_sky_atmos.noon_clear_sky()
+    }
+    let s = Sky {
+        view,
+        air: bm_sky_atmos.SkyTable.new(air),
+        sun: math.Vec3.new(0.0f32, 0.1f32, 1.0f32),
+        beam: all4(0.0f32),
+        fill: all4(0.0f32),
+        cells: [],
+        cw: 0u64,
+        ch: 0u64,
+        mirror: Vec.filled(MIRROR_W * MIRROR_H * 4u64, 0.0f32),
+        cover: 0.3f32,
+        reach: 1.0f32,
+        gloom: 1.0f32,
+        depth: 2.0f32,
+        drift: 0.0f32,
+        field: cloud_field(2027u32),
+        clear: [],
+        gw: 0u64,
+        gh: 0u64,
+        lit: Vec.filled(LIT * 4u64, 0.0f32),
+    }
+    s.air.lift = 7000.0f32
+    s.resize(view)
+    s
+}
+
+pub fn Sky.resize(mut s: Sky, view: View) {
+    s.view = view
+    s.cw = view.w / CELL + 2u64
+    s.ch = view.horizon / CELL + 2u64
+    s.gw = view.w / CLEAR + 2u64
+    s.gh = view.horizon / CLEAR + 2u64
+    s.cells = Vec.filled(s.cw * s.ch * 4u64, 0.0f32)
+    s.clear = Vec.filled(s.gw * s.gh * 4u64, 0.0f32)
+}
+
+/// A tile of a Gaussian random field, mean 0 and variance 1.
+priv fn cloud_field(seed: u32) -> Vec<f32> {
+    let n = TILE
+    let re: Vec<f32> = Vec.with_capacity(n * n)
+    let im: Vec<f32> = Vec.with_capacity(n * n)
+    for z in 0u64..n {
+        for x in 0u64..n {
+            let (kx, kz) = bm_water_fft.wave_vector(x, z, n, bm_water_fft.TWO_PI)
+            // Rolls form across the wind, so the field is longer along x.
+            let k = std.f32.sqrt(kx * kx * 1.9f32 + kz * kz * 0.75f32)
+            let (a, b) = bm_water_fft.gaussian_pair(x, z, seed)
+            let amp = if k < 1.6f32 { 0.0f32 } else { std.f32.pow(k, -1.75f32) }
+            re.push(a * amp)
+            im.push(b * amp)
+        }
+    }
+    let _ = bm_water_fft.fft_2d_inplace(mut re, mut im, n, true)
+    let sum = 0.0f32
+    for v in re { sum += v * v }
+    let k = 1.0f32 / std.f32.sqrt(sum / (n * n).to_f32())
+    for i in 0u64..n * n { re[i] = re[i] * k }
+    re
+}
+
+@inline
+@overflow(wrap)
+priv fn field_at(f: [f32], x: f32, z: f32) -> f32 {
+    // Positions stay within a few thousand tiles of the origin.
+    let u = x + 1048576.0f32
+    let v = z + 1048576.0f32
+    let i = u.to_u32()
+    let j = v.to_u32()
+    let fx = u - i.to_f32()
+    let fz = v - j.to_f32()
+    let mask = (TILE - 1u64).to_u32()
+    let x0 = (i & mask).to_u64()
+    let x1 = (i.wrapping_add(1u32) & mask).to_u64()
+    let z0 = (j & mask).to_u64() * TILE
+    let z1 = (j.wrapping_add(1u32) & mask).to_u64() * TILE
+    let a = f[z0 + x0] + (f[z0 + x1] - f[z0 + x0]) * fx
+    let b = f[z1 + x0] + (f[z1 + x1] - f[z1 + x0]) * fx
+    a + (b - a) * fz
+}
+
+/// Turn the scene towards a new sun. Angles in radians, azimuth from +z to +x.
+pub fn Sky.aim(mut s: Sky, elevation: f32, azimuth: f32) {
+    s.air.aim(elevation)
+    let ce = std.f32.cos(elevation)
+    s.sun = math.Vec3.new(ce * std.f32.sin(azimuth), std.f32.sin(elevation), ce * std.f32.cos(azimuth))
+    let k = s.air.air.sun_intensity
+    let t = s.air.sunlight(EYE, s.sun.y)
+    s.beam = rgb4(t.r * k, t.g * k, t.b * k)
+    for i in 0u64..LIT {
+        let along = (i.to_f32() / (LIT - 1u64).to_f32() * 2.0f32 - 1.0f32) * 240000.0f32
+        let c = s.air.sunlight(CLOUD_HEIGHT, s.sun.y + ce * along / EARTH)
+        s.lit[i * 4u64] = c.r * k
+        s.lit[i * 4u64 + 1u64] = c.g * k
+        s.lit[i * 4u64 + 2u64] = c.b * k
+    }
+    let v = s.view
+    for y in 0u64..s.gh {
+        for x in 0u64..s.gw {
+            let d = math.Vec3.new((x * CLEAR).to_f32() - v.middle(), std.f32.max(v.horizon.to_f32() - (y * CLEAR).to_f32(), 0.0f32), v.focal)
+            let c = clear_at(s, d)
+            std.simd.f32x4.store_slice(c, mut s.clear, (y * s.gw + x) * 4u64)
+        }
+    }
+}
+
+priv fn clear_at(s: Sky, d: math.Vec3) -> simd<f32, 4> {
+    let flat = std.f32.max(std.f32.sqrt(s.sun.x * s.sun.x + s.sun.z * s.sun.z), 1.0e-6f32)
+    let len = std.f32.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    let sx = s.sun.x / flat
+    let sz = s.sun.z / flat
+    let c = s.air.radiance(math.Vec3.new((d.x * sz - d.z * sx) / len, d.y / len, (d.x * sx + d.z * sz) / len))
+    rgb4(c.r, c.g, c.b)
+}
+
+/// Cloud over the clear radiance in the unit direction x, y, z.
+priv fn cloudy(s: Sky, clear: simd<f32, 4>, x: f32, y: f32, z: f32, ambient: simd<f32, 4>) -> simd<f32, 4> {
+    let up = std.f32.max(y, 0.002f32)
+    // Distance to the layer above a curved earth.
+    let a = EARTH * up
+    let b = 2.0f32 * EARTH * CLOUD_HEIGHT
+    let far = b / (a + std.f32.sqrt(a * a + b))
+    let per = TILE.to_f32() / TILE_LENGTH
+    let px = x * far
+    let pz = z * far
+    let u = (px - s.drift * 0.45f32) * per
+    let v = (pz + s.drift) * per
+    let f: [f32] = s.field
+    // Fine structure blurs out with distance.
+    let near = std.f32.clamp(26000.0f32 / far, 0.0f32, 1.0f32)
+    let calm = std.f32.min(55000.0f32 / far, 1.0f32)
+    let body = field_at(f, u, v) * calm
+    let fine = field_at(f, u * 5.3f32 + 17.0f32, v * 5.3f32 + 71.0f32) * 0.30f32 * near
+    let tau = thickness(s, body + fine)
+    if tau < 0.004f32 { return std.simd.f32x4.from_array([std.simd.f32x4.lane(clear, 0u64), std.simd.f32x4.lane(clear, 1u64), std.simd.f32x4.lane(clear, 2u64), 1.0f32]) }
+    // Two looks towards the sun through the sheet give it relief.
+    let sx = s.sun.x * per
+    let sz = s.sun.z * per
+    let shade = 0.55f32 * thickness(s, field_at(f, u + sx * 500.0f32, v + sz * 500.0f32) + fine * 0.6f32)
+        + 0.55f32 * thickness(s, field_at(f, u + sx * 1500.0f32, v + sz * 1500.0f32))
+    let toward = std.f32.clamp((px * s.sun.x + pz * s.sun.z) / 480000.0f32 + 0.5f32, 0.0f32, 0.9999f32) * (LIT - 1u64).to_f32()
+    let at = toward.to_u64()
+    let lit: [f32] = s.lit
+    let sun = mix4(load4(lit, at * 4u64), load4(lit, at * 4u64 + 4u64), all4(toward - at.to_f32()))
+    let c = x * s.sun.x + y * s.sun.y + z * s.sun.z
+    let phase = bm_volumetrics.hg_dual_lobe(c, 0.78f32, -0.25f32, 0.72f32)
+    let slant = tau * (0.35f32 + 0.65f32 / std.f32.sqrt(up + 0.12f32))
+    let e = fade4(std.simd.f32x4.from_array([-0.55f32 * slant, -shade, 0.0f32, -slant]))
+    let through = std.simd.f32x4.lane(e, 0u64)
+    let single = std.simd.f32x4.lane(e, 1u64) * phase * 1.6f32
+    // Two-stream transmission: light that wandered through the whole sheet.
+    let soft = 1.0f32 / (1.0f32 + 0.11f32 * (shade + tau))
+    let spread = soft * (0.045f32 + 0.24f32 * std.f32.max(s.sun.y, 0.0f32))
+    let body4 = (sun * all4(single + spread) + ambient * all4(0.15f32 + 0.6f32 * soft)) * all4(1.0f32 - std.simd.f32x4.lane(e, 3u64))
+    // Air in front of the cloud.
+    let air = fade4(rgb4(-9.0e-6f32 * far, -1.7e-5f32 * far, -3.4e-5f32 * far) * all4(0.75f32))
+    let solid = all4(1.0f32 - through)
+    let o = clear * all4(through) + (body4 * air + clear * (all4(1.0f32) - air) * all4(s.gloom)) * solid
+    std.simd.f32x4.from_array([std.simd.f32x4.lane(o, 0u64), std.simd.f32x4.lane(o, 1u64), std.simd.f32x4.lane(o, 2u64), through])
+}
+
+@inline(always)
+priv fn thickness(s: Sky, v: f32) -> f32 {
+    // cover sets the threshold of the normal field, about its quantile.
+    let d = v - (0.5f32 - s.cover) * 3.2f32
+    if d <= -0.35f32 { return 0.0f32 }
+    let a = d + 0.35f32
+    s.depth * a * a / (0.8f32 + a)
+}
+
+pub struct SkyBlend {
+    /// Weight of the new exposure.
+    pub part: f32
+    pub first: u64
+    pub step: u64
+}
+
+/// Redraw every step-th line of cells, then blend it into the exposure.
+@overflow(wrap)
+pub fn Sky.expose(mut s: Sky, wind: f32, seconds: f32, blend: SkyBlend) {
+    s.drift = std.f32.rem_euclid(seconds, 4096.0f32) * (5.0f32 + wind * 0.9f32)
+    s.cover = std.f32.clamp(0.34f32 + 0.0021f32 * wind * wind, 0.0f32, 0.98f32)
+    s.depth = 1.0f32 + 0.02f32 * wind * wind
+    // Air under an overcast sky is in shade as well.
+    s.gloom = 1.0f32 + (1.0f32 / (1.0f32 + 0.11f32 * s.depth * 2.0f32) - 1.0f32) * std.f32.clamp(s.cover, 0.0f32, 1.0f32)
+    let ambient = s.fill * all4(0.318f32)
+    let v = s.view
+    let part = all4(blend.part)
+    let y = blend.first
+    while y < s.ch {
+        let dy = std.f32.max(v.horizon.to_f32() - (y * CELL).to_f32(), 0.0f32)
+        let gy = std.num.min(y * CELL / CLEAR, s.gh - 2u64)
+        let fy = all4(((y * CELL).to_f32() - (gy * CLEAR).to_f32()) / CLEAR.to_f32())
+        for x in 0u64..s.cw {
+            let dx = (x * CELL).to_f32() - v.middle()
+            let inv = 1.0f32 / std.f32.sqrt(dx * dx + dy * dy + v.focal * v.focal)
+            let gx = std.num.min(x * CELL / CLEAR, s.gw - 2u64)
+            let fx = all4(((x * CELL).to_f32() - (gx * CLEAR).to_f32()) / CLEAR.to_f32())
+            let at = (gy * s.gw + gx) * 4u64
+            let g: [f32] = s.clear
+            let top = mix4(load4(g, at), load4(g, at + 4u64), fx)
+            let low = mix4(load4(g, at + s.gw * 4u64), load4(g, at + s.gw * 4u64 + 4u64), fx)
+            let c = cloudy(s, mix4(top, low, fy), dx * inv, dy * inv, v.focal * inv, ambient)
+            let o = (y * s.cw + x) * 4u64
+            let old = load4(s.cells, o)
+            std.simd.f32x4.store_slice(mix4(old, c, part), mut s.cells, o)
+        }
+        y += blend.step
+    }
+    let sum = 0.0f32
+    let count = 0.0f32
+    let i = 3u64
+    while i < s.cells.len() {
+        sum += s.cells[i]
+        count += 1.0f32
+        i += 52u64
+    }
+    s.reach = 0.5f32 * (sum / count + s.opening())
+}
+
+/// Redraw every step-th line of the reflected sky and refresh the skylight.
+pub fn Sky.reflect(mut s: Sky, first: u64, step: u64) {
+    let ambient = s.fill * all4(0.318f32)
+    let y = first
+    while y < MIRROR_H {
+        let r = y.to_f32() / (MIRROR_H - 1u64).to_f32()
+        let dy = r * r
+        for x in 0u64..MIRROR_W {
+            let limit = std.f32.sqrt(std.f32.max(1.0f32 - dy * dy, 0.0f32))
+            let dx = std.f32.clamp((x.to_f32() / (MIRROR_W - 1u64).to_f32() * 2.0f32 - 1.0f32), -limit, limit)
+            let dz = std.f32.sqrt(std.f32.max(1.0f32 - dx * dx - dy * dy, 0.0f32))
+            let c = cloudy(s, clear_at(s, math.Vec3.new(dx, dy, dz + 1.0e-4f32)), dx, dy, dz, ambient)
+            std.simd.f32x4.store_slice(c, mut s.mirror, (y * MIRROR_W + x) * 4u64)
+        }
+        y += step
+    }
+    // Irradiance over the half sky in front, doubled. dx dy maps to
+    // solid angle times 1/z, and dy = 2 r dr.
+    let sum = all4(0.0f32)
+    let weight = 0.0f32
+    for j in 0u64..MIRROR_H {
+        let r = j.to_f32() / (MIRROR_H - 1u64).to_f32()
+        for i in 0u64..MIRROR_W {
+            let dx = i.to_f32() / (MIRROR_W - 1u64).to_f32() * 2.0f32 - 1.0f32
+            let zz = 1.0f32 - dx * dx - r * r * r * r
+            if zz > 0.004f32 {
+                let w = r * r * r / std.f32.sqrt(zz)
+                sum = sum + load4(s.mirror, (j * MIRROR_W + i) * 4u64) * all4(w)
+                weight += w
+            }
+        }
+    }
+    s.fill = sum * all4(3.1415927f32 / weight)
+}
+
+/// How much of the sun gets through the cloud in front of it.
+pub fn Sky.opening(s: Sky) -> f32 {
+    let v = s.view
+    if s.sun.z <= 0.05f32 { return 0.0f32 }
+    let x = (v.middle() + s.sun.x / s.sun.z * v.focal) / CELL.to_f32()
+    let y = (v.horizon.to_f32() - s.sun.y / s.sun.z * v.focal) / CELL.to_f32()
+    let i = std.num.min(std.f32.max(x, 0.0f32).to_u64(), s.cw - 1u64)
+    let j = std.num.min(std.f32.max(y, 0.0f32).to_u64(), s.ch - 1u64)
+    s.cells[(j * s.cw + i) * 4u64 + 3u64]
+}

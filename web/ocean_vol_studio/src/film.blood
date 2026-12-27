@@ -1,0 +1,322 @@
+namespace ocean_vol_studio
+
+// The film. It adds linear light over the shutter time, then develops it:
+// exposure, a soft shoulder, a graduated filter and a little noise so smooth
+// gradients do not band.
+
+/// Colour balance of the film: a little magenta against the green of haze.
+priv const BALANCE: [f32; 3] = [1.05f32, 0.955f32, 1.035f32]
+
+pub struct Film {
+    pub view: View
+    /// Exposed sea at the working resolution, rgb.
+    pub sea: Vec<f32>
+    pub gain: f32
+    priv noise: Vec<f32>
+    priv across: Vec<f32>
+    priv wide: Vec<f32>
+    priv row_a: Vec<f32>
+    priv row_b: Vec<f32>
+}
+
+pub fn Film.new(view: View) -> Film {
+    let noise: Vec<f32> = Vec.with_capacity(4096u64)
+    for i in 0u64..4096u64 {
+        noise.push(bm_volumetrics.interleaved_gradient_noise((i & 63u64).to_f32(), (i / 64u64).to_f32(), 3u32) + 0.0f32)
+    }
+    let f = Film { view, sea: [], gain: 1.0f32, noise, across: [], wide: [], row_a: [], row_b: [] }
+    f.resize(view)
+    f
+}
+
+pub fn Film.resize(mut f: Film, view: View) {
+    f.view = view
+    f.sea = Vec.filled(view.w * (view.h - view.horizon) * 4u64, 0.0f32)
+    let n = view.w + 8u64
+    f.row_a = Vec.filled(n * 4u64, 0.0f32)
+    f.row_b = Vec.filled(n * 4u64, 0.0f32)
+    f.across = Vec.with_capacity(n)
+    for x in 0u64..n {
+        let a = (x.to_f32() / view.w.to_f32() - 0.5f32) * 2.0f32
+        f.across.push(1.0f32 - 0.20f32 * a * a * a * a)
+    }
+}
+
+/// Add one exposure. Each block of the shot lands on one pixel, or on the whole
+/// block while the exposure is too young to have filled the others.
+@overflow(wrap)
+pub fn Film.expose(mut f: Film, shot: Sea, jx: u64, jy: u64, part: f32, whole: bool) {
+    let w = f.view.w
+    let rows = f.view.h - f.view.horizon
+    let p = shot.pitch
+    let k = all4(part)
+    let from: [f32] = shot.shot
+    for r in 0u64..shot.rows {
+        let y0 = r * p
+        if whole {
+            let next = std.num.min(r + 1u64, shot.rows - 1u64)
+            for y in y0..std.num.min(y0 + p, rows) {
+                let fy = all4((y - y0).to_f32() / p.to_f32())
+                let c = 0u64
+                let x = 0u64
+                let a = mix4(load4(from, r * shot.cols * 4u64), load4(from, next * shot.cols * 4u64), fy)
+                while x < w {
+                    let n = std.num.min(c + 1u64, shot.cols - 1u64)
+                    let b = mix4(load4(from, (r * shot.cols + n) * 4u64), load4(from, (next * shot.cols + n) * 4u64), fy)
+                    for i in 0u64..p {
+                        if x + i < w {
+                            let at = (y * w + x + i) * 4u64
+                            let new = mix4(a, b, all4(i.to_f32() / p.to_f32()))
+                            std.simd.f32x4.store_slice(mix4(load4(f.sea, at), new, k), mut f.sea, at)
+                        }
+                    }
+                    a = b
+                    c = n
+                    x += p
+                }
+            }
+        } else {
+            let y = y0 + jy
+            if y < rows {
+                let x = jx
+                let c = r * shot.cols * 4u64
+                while x < w {
+                    let at = (y * w + x) * 4u64
+                    std.simd.f32x4.store_slice(mix4(load4(f.sea, at), load4(from, c), k), mut f.sea, at)
+                    x += p
+                    c += 4u64
+                }
+            }
+        }
+    }
+}
+
+/// Follow the light of the scene the way a photographer would: most of the
+/// change, not all of it, so dusk still looks darker than noon.
+pub fn Film.meter(mut f: Film, sky: Sky, part: f32) {
+    let sum = 0.0f32
+    let count = 0.0f32
+    let i = 0u64
+    while i < sky.cells.len() {
+        let l = 0.2126f32 * sky.cells[i] + 0.7152f32 * sky.cells[i + 1u64] + 0.0722f32 * sky.cells[i + 2u64]
+        sum += std.f32.sqrt(std.f32.max(l, 0.0f32))
+        count += 1.0f32
+        i += 68u64
+    }
+    let mean = sum / count
+    let want = 0.33f32 * std.f32.pow(std.f32.max(mean * mean, 1.0e-6f32), -0.86f32)
+    f.gain = f.gain * std.f32.pow(want / std.f32.max(f.gain, 1.0e-6f32), part)
+}
+
+/// Linear radiance of one row of the picture, before exposure.
+@overflow(wrap)
+priv fn Film.light(f: Film, sky: Sky, y: u64, mut out: [f32]) {
+    let v = f.view
+    if y >= v.horizon {
+        let at = (y - v.horizon) * v.w * 4u64
+        let i = 0u64
+        let end = v.w * 4u64
+        let sea: [f32] = f.sea
+        // Neighbouring pixels were exposed on different frames. Averaging two
+        // by two gives every pixel all four of them.
+        let down = if y + 1u64 < v.h { end } else { 0u64 }
+        let a = load4(sea, at) + load4(sea, at + down)
+        while i < end {
+            let r = if i + 4u64 < end { i + 4u64 } else { i }
+            let b = load4(sea, at + r) + load4(sea, at + down + r)
+            std.simd.f32x4.store_slice((a + b) * all4(0.25f32), mut out, i)
+            a = b
+            i += 4u64
+        }
+        f.glare(sky, y, mut out)
+        return
+    }
+    let j = y / CELL
+    let fy = all4((y - j * CELL).to_f32() / CELL.to_f32())
+    let cells: [f32] = sky.cells
+    let a = mix4(load4(cells, j * sky.cw * 4u64), load4(cells, (j + 1u64) * sky.cw * 4u64), fy)
+    let x = 0u64
+    let i = 0u64
+    let q = all4(1.0f32 / CELL.to_f32())
+    while x < v.w {
+        i += 1u64
+        let b = mix4(load4(cells, (j * sky.cw + i) * 4u64), load4(cells, ((j + 1u64) * sky.cw + i) * 4u64), fy)
+        let d = (b - a) * q
+        let c = a
+        std.simd.f32x4.store_slice(c, mut out, x * 4u64)
+        c = c + d
+        std.simd.f32x4.store_slice(c, mut out, x * 4u64 + 4u64)
+        c = c + d
+        std.simd.f32x4.store_slice(c, mut out, x * 4u64 + 8u64)
+        c = c + d
+        std.simd.f32x4.store_slice(c, mut out, x * 4u64 + 12u64)
+        a = b
+        x += CELL
+    }
+    f.sun(sky, y, mut out)
+    f.glare(sky, y, mut out)
+}
+
+/// Light the lens scatters around the sun, over sky and water alike.
+@overflow(wrap)
+priv fn Film.glare(f: Film, sky: Sky, y: u64, mut out: [f32]) {
+    let v = f.view
+    if sky.sun.z <= 0.05f32 { return }
+    let cx = v.middle() + sky.sun.x / sky.sun.z * v.focal
+    let cy = v.horizon.to_f32() - sky.sun.y / sky.sun.z * v.focal
+    let reach = 0.20f32 * v.focal
+    let dy = (y.to_f32() + 0.5f32 - cy)
+    if dy.abs() > reach || cx < 0.0f32 || cx > v.w.to_f32() { return }
+    let open = sky.opening()
+    let scale = 1.0f32 / v.focal
+    let ty = all4(dy * dy * scale * scale)
+    let rim = 1.0f32 - dy * dy / (reach * reach)
+    let tint = sky.beam * all4(open * rim * 3.0e-5f32)
+    let x = std.f32.max(cx - reach, 0.0f32).to_u64()
+    let end = std.num.min((cx + reach).to_u64(), v.w)
+    while x < end {
+        let dx = (x.to_f32() + 0.5f32 - cx) * scale
+        let side = all4(1.0f32 - (dx / 0.20f32) * (dx / 0.20f32))
+        let g = tint * side / (ty + all4(dx * dx + 9.0e-5f32))
+        std.simd.f32x4.store_slice(load4(out, x * 4u64) + g, mut out, x * 4u64)
+        x += 1u64
+    }
+}
+
+/// The disc, with limb darkening, seen through whatever cloud covers it.
+priv fn Film.sun(f: Film, sky: Sky, y: u64, mut out: [f32]) {
+    let v = f.view
+    if sky.sun.z <= 0.05f32 { return }
+    let cx = v.middle() + sky.sun.x / sky.sun.z * v.focal
+    let cy = v.horizon.to_f32() - sky.sun.y / sky.sun.z * v.focal
+    let r = bm_sky_atmos.SUN_RADIUS * v.focal / sky.sun.z
+    let dy = y.to_f32() + 0.5f32 - cy
+    if dy.abs() > r + 1.0f32 || cx < -r || cx > v.w.to_f32() + r { return }
+    let x = std.f32.max(cx - r - 1.0f32, 0.0f32).to_u64()
+    let end = std.num.min((cx + r + 2.0f32).to_u64(), v.w)
+    // The real disc is about 15,000 times the sky. Film clips far below that.
+    let disc = sky.beam * all4(26.0f32)
+    while x < end {
+        let dx = x.to_f32() + 0.5f32 - cx
+        let q = std.f32.sqrt(dx * dx + dy * dy)
+        let edge = std.f32.clamp(r + 0.5f32 - q, 0.0f32, 1.0f32)
+        if edge > 0.0f32 {
+            let rim = std.f32.sqrt(std.f32.max(1.0f32 - q * q / (r * r), 0.0f32))
+            let c = load4(out, x * 4u64)
+            let open = std.simd.f32x4.lane(c, 3u64)
+            std.simd.f32x4.store_slice(c + disc * all4(edge * (0.4f32 + 0.6f32 * rim) * open * open), mut out, x * 4u64)
+        }
+        x += 1u64
+    }
+}
+
+/// Graduated filter: the foreground is held back a little, as on the film.
+priv fn grade(v: View, y: f32) -> f32 {
+    let t = std.f32.clamp((y - v.horizon.to_f32()) / (v.h - v.horizon).to_f32(), 0.0f32, 1.0f32)
+    let u = std.f32.clamp(1.0f32 - y / v.horizon.to_f32(), 0.0f32, 1.0f32)
+    (1.0f32 - 0.50f32 * t * t * (3.0f32 - 2.0f32 * t)) * (1.0f32 - 0.30f32 * u * u)
+}
+
+/// Print rows of the picture as RGBA. The output may be larger than the
+/// working image. Every step-th output row from first is written.
+pub fn Film.print(mut f: Film, sky: Sky, mut out: [u8], w: u64, h: u64, first: u64, step: u64) {
+    let v = f.view
+    let same = w == v.w && h == v.h
+    let sx = v.w.to_f32() / w.to_f32()
+    let sy = v.h.to_f32() / h.to_f32()
+    if f.wide.len() < (w + 8u64) * 4u64 { f.wide = Vec.filled((w + 8u64) * 4u64, 0.0f32) }
+    let wide = std.mem.take(mut f.wide)
+    let a = std.mem.take(mut f.row_a)
+    let b = std.mem.take(mut f.row_b)
+    let held = v.h
+    let y = first
+    while y < h {
+        let py = std.f32.max((y.to_f32() + 0.5f32) * sy - 0.5f32, 0.0f32)
+        if same {
+            f.light(sky, y, mut wide)
+        } else {
+            let j = std.num.min(py.to_u64(), v.h - 1u64)
+            if j != held {
+                f.light(sky, j, mut a)
+                f.light(sky, std.num.min(j + 1u64, v.h - 1u64), mut b)
+                held = j
+            }
+            stretch(a, b, py - j.to_f32(), sx, w, v.w, mut wide)
+        }
+        develop(f, wide, f.gain * grade(v, py), y, w, mut out)
+        y += step
+    }
+    f.wide = move wide
+    f.row_a = move a
+    f.row_b = move b
+}
+
+@overflow(wrap)
+priv fn stretch(a: [f32], b: [f32], fy: f32, step: f32, w: u64, from: u64, mut out: [f32]) {
+    let ky = all4(fy)
+    let x = 0u64
+    while x < w {
+        let p = std.f32.max((x.to_f32() + 0.5f32) * step - 0.5f32, 0.0f32)
+        let i = std.num.min(p.to_u64(), from - 1u64)
+        let n = std.num.min(i + 1u64, from - 1u64) * 4u64
+        let k = all4(p - i.to_f32())
+        let top = mix4(load4(a, i * 4u64), load4(a, n), k)
+        let low = mix4(load4(b, i * 4u64), load4(b, n), k)
+        std.simd.f32x4.store_slice(mix4(top, low, ky), mut out, x * 4u64)
+        x += 1u64
+    }
+}
+
+/// Display value of scaled linear light, after Hejl and Burgess-Dawson.
+/// The curve includes the transfer to sRGB.
+@inline(always)
+priv fn curve4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = x * all4(6.2f32)
+    x * (a + all4(0.5f32)) / (x * (a + all4(1.7f32)) + all4(0.06f32))
+}
+
+@overflow(wrap)
+priv fn develop(f: Film, light: [f32], gain: f32, y: u64, w: u64, mut out: [u8]) {
+    let noise: [f32] = f.noise
+    let across: [f32] = f.across
+    let edge = f.view.w.to_f32() / w.to_f32()
+    let k = all4(gain)
+    let full = all4(255.0f32)
+    let bits = [0u8; 16]
+    let at = y * w * 4u64
+    let line = (y & 63u64) * 64u64
+    let x = 0u64
+    while x < w {
+        // The last block may hang over the edge, so step back to fit.
+        if x + 4u64 > w { x = if w >= 4u64 { w - 4u64 } else { return } }
+        let (r, g, b, _a) = bm_water_fft.turn4(load4(light, x * 4u64), load4(light, x * 4u64 + 4u64), load4(light, x * 4u64 + 8u64), load4(light, x * 4u64 + 12u64))
+        // Hold bright light back by its luminance, so glitter keeps its colour.
+        let e0 = k * all4(across[(x.to_f32() * edge).to_u64()])
+        let lum = (r * all4(0.21f32) + g * all4(0.72f32) + b * all4(0.07f32)) * e0
+        let e = e0 / (all4(1.0f32) + lum * all4(0.14f32))
+        // Very bright light bleaches the film.
+        let bleach = std.simd.f32x4.min(lum * lum, all4(30.0f32)) * all4(0.022f32)
+        let d = load4(noise, line + (x & 60u64))
+        let ri = byte4(curve4(r * e * all4(BALANCE[0]) + bleach) * full + d, mut bits)
+        let gi = byte4(curve4(g * e * all4(BALANCE[1]) + bleach) * full + d, mut bits)
+        let bi = byte4(curve4(b * e * all4(BALANCE[2]) + bleach) * full + d, mut bits)
+        let px = pack(ri, gi, bi)
+        std.simd.u32x4.store(px, mut out, at + x * 4u64)
+        x += 4u64
+    }
+}
+
+/// Lanes in 0..256 rounded down, read back as integers. At 2^23 the last bit
+/// of an f32 is one, so the low byte of the sum is the number.
+@inline(always)
+priv fn byte4(x: simd<f32, 4>, mut bits: [u8]) -> simd<u32, 4> {
+    let v = std.simd.f32x4.max(std.simd.f32x4.min(x, all4(255.49f32)) - all4(0.5f32), all4(0.0f32)) + all4(8388608.0f32)
+    std.simd.f32x4.store(v, mut bits, 0u64)
+    std.simd.u32x4.load(bits, 0u64) & std.simd.u32x4.splat(255u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack(r: simd<u32, 4>, g: simd<u32, 4>, b: simd<u32, 4>) -> simd<u32, 4> {
+    r | (g << 8u32) | (b << 16u32) | std.simd.u32x4.splat(4278190080u32)
+}

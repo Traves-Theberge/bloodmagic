@@ -38,6 +38,8 @@ pub struct Cascade {
     pub texel: Vec<f32>
     pub jacobian_mean: f32
     pub jacobian_sd: f32
+    /// Height variance the current wind and swell put in this band, in m2.
+    pub variance: f32
     priv k_low: f32
     priv k_high: f32
     // Everything in frequency space is indexed [x][z]. The two transforms
@@ -70,6 +72,7 @@ pub fn Cascade.new(n: u64, length: f32, k_low: f32, k_high: f32, seed: u32) -> C
         texel: Vec.filled(total * 4u64, 0.0f32),
         jacobian_mean: 1.0f32,
         jacobian_sd: 0.0f32,
+        variance: 0.0f32,
         k_low,
         k_high,
         gauss_re: Vec.with_capacity(total),
@@ -139,6 +142,7 @@ pub fn Cascade.blow(mut c: Cascade, wind: Wind, swell: Swell) {
         swell_sum += g
     }
     let m0 = swell.height * swell.height / 16.0f32
+    c.variance = 0.0f32
     let holds = swell_k >= c.k_low && swell_k < c.k_high && swell_sum > 0.0f32
     for i in 0u64..n * n {
         let k = band_k(c, i, dk)
@@ -153,6 +157,7 @@ pub fn Cascade.blow(mut c: Cascade, wind: Wind, swell: Swell) {
         if holds {
             var += m0 * swell_shape(c, i, k, swell_k, swell_dir_x, swell_dir_z) / swell_sum
         }
+        c.variance += var
         // Half of the variance sits at k, the other half at its conjugate.
         let amp = 0.5f32 * std.f32.sqrt(var)
         c.a_re[i] = c.gauss_re[i] * amp
@@ -184,12 +189,19 @@ priv fn swell_shape(c: Cascade, i: u64, k: f32, peak: f32, x: f32, z: f32) -> f3
     std.f32.exp(-0.5f32 * off * off) * std.f32.pow(along, 40.0f32)
 }
 
+/// Nearest whole number for |x| below 2^22. Adding 1.5 * 2^23 leaves no room
+/// for a fraction, and this stays in vector registers.
+@inline(always)
+pub fn round4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let big = std.simd.f32x4.splat(12582912.0f32)
+    x + big - big
+}
+
 /// sin and cos of four angles, good to about 1e-5 for |x| below 1e4.
 priv fn sin_cos4(x: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
-    let half = std.simd.f32x4.splat(0.5f32)
     let one = std.simd.f32x4.splat(1.0f32)
     let turns = x * std.simd.f32x4.splat(1.0f32 / TWO_PI)
-    let near = std.simd.i32x4.to_f32(std.simd.f32x4.to_i32(turns + std.simd.f32x4.select(turns >= std.simd.f32x4.splat(0.0f32), half, std.simd.f32x4.neg(half))))
+    let near = round4(turns)
     // Work with half the angle in [-pi/2, pi/2], then double it.
     let a = (turns - near) * std.simd.f32x4.splat(PI)
     let q = a * a
@@ -200,6 +212,7 @@ priv fn sin_cos4(x: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
 }
 
 /// Move the band to this time, in seconds. No allocation.
+@overflow(wrap)
 pub fn Cascade.advance(mut c: Cascade, seconds: f32) {
     let n = c.n
     let total = n * n
@@ -232,6 +245,7 @@ priv fn transform(mut re: [f32], mut im: [f32], mut tmp: [f32], w: [f32], n: u64
     columns(mut re, mut im, w, n)
 }
 
+@overflow(wrap)
 priv fn transpose(mut a: [f32], mut tmp: [f32], n: u64) {
     let y = 0u64
     while y < n {
@@ -269,6 +283,7 @@ priv fn lane4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>
 }
 
 /// Transform every column. Whole rows move together, four columns at a time.
+@overflow(wrap)
 priv fn columns(mut re: [f32], mut im: [f32], w: [f32], n: u64) {
     let bits = log2_pow2(n)
     for i in 0u64..n {
@@ -318,6 +333,7 @@ priv fn columns(mut re: [f32], mut im: [f32], w: [f32], n: u64) {
 }
 
 /// Apply the horizontal displacement, then take slopes of the moved surface.
+@overflow(wrap)
 priv fn Cascade.fold(mut c: Cascade) {
     let n = c.n
     let mask = n - 1u64
@@ -377,6 +393,7 @@ priv fn Cascade.fold(mut c: Cascade) {
 /// Read one line of constant z into out, 4 floats per grid column. The line
 /// is averaged over depth metres of z and width metres of x, which is what a
 /// distant pixel sees. Returns the variance of dh/dx and dh/dz it still holds.
+@overflow(wrap)
 pub fn Cascade.line(c: Cascade, z: f32, depth: f32, width: f32, mut out: [f32]) -> (f32, f32) {
     let n = c.n
     let mask = n - 1u64
