@@ -210,7 +210,7 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 02 GPU load failed:", e); }
 
-  // Study 04 (id=3): Crimson Vortex Astrolabe (512x512 ping-pong curl-noise advection!)
+  // Study 04 (id=3): Crimson Vortex Astrolabe (512x512 ping-pong curl-noise advection + native ferro-oil + embers)
   try {
     const code = await fetchWgsl("./study_04_crimson_vortex.wgsl");
     const advectPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_advect", label: "s04-advect" });
@@ -218,19 +218,46 @@ export async function loadGpuStudies(stage) {
     const emberPipe = stage.createPipeline(code, { vsEntry: "vs_ember", fsEntry: "fs_ember", additive: true, label: "s04-ember" });
     const pp = stage.createPingPong(512, 512);
     let warmed = false, cached = null, emberBG = null;
+    let advBGs = new WeakMap();
+    let scnBGs = new WeakMap();
     const advBGL = advectPipe.getBindGroupLayout(0);
     const scnBGL = scenePipe.getBindGroupLayout(0);
 
-    function stepAdvect(enc, uBuf, steps) {
-      for (let i = 0; i < steps; i++) {
-        const bg = dev.createBindGroup({
+    function getAdvBG(view, uBuf) {
+      let bg = advBGs.get(view);
+      if (!bg) {
+        bg = dev.createBindGroup({
           layout: advBGL,
           entries: [
             { binding: 0, resource: stage.sampler },
-            { binding: 1, resource: pp.readView },
+            { binding: 1, resource: view },
             { binding: 2, resource: { buffer: uBuf } },
           ],
         });
+        advBGs.set(view, bg);
+      }
+      return bg;
+    }
+
+    function getScnBG(view, uBuf) {
+      let bg = scnBGs.get(view);
+      if (!bg) {
+        bg = dev.createBindGroup({
+          layout: scnBGL,
+          entries: [
+            { binding: 0, resource: stage.sampler },
+            { binding: 1, resource: view },
+            { binding: 2, resource: { buffer: uBuf } },
+          ],
+        });
+        scnBGs.set(view, bg);
+      }
+      return bg;
+    }
+
+    function stepAdvect(enc, uBuf, steps) {
+      for (let i = 0; i < steps; i++) {
+        const bg = getAdvBG(pp.readView, uBuf);
         const p = enc.beginRenderPass({
           colorAttachments: [{ view: pp.writeView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
         });
@@ -245,30 +272,25 @@ export async function loadGpuStudies(stage) {
       gpuHi: [960, 960],
       evalSize: [480, 480],
       record(enc, sceneView, uBuf) {
-        if (!warmed) {
-          pp.clear(enc, { r: 0, g: 0, b: 0, a: 1 });
-          stepAdvect(enc, uBuf, 28);
-          warmed = true;
-        } else {
-          stepAdvect(enc, uBuf, 2);
-        }
         if (cached !== uBuf) {
           cached = uBuf;
+          advBGs = new WeakMap();
+          scnBGs = new WeakMap();
           emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 2, resource: { buffer: uBuf } }] });
         }
-        const scnBG = dev.createBindGroup({
-          layout: scnBGL,
-          entries: [
-            { binding: 0, resource: stage.sampler },
-            { binding: 1, resource: pp.readView },
-            { binding: 2, resource: { buffer: uBuf } },
-          ],
-        });
+        if (!warmed) {
+          pp.clear(enc, { r: 0, g: 0, b: 0, a: 1 });
+          stepAdvect(enc, uBuf, 18);
+          warmed = true;
+        } else {
+          stepAdvect(enc, uBuf, 1);
+        }
+        const scnBG = getScnBG(pp.readView, uBuf);
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.001, b: 0.002, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00018, g: 0.00015, b: 0.00018, a: 1 } }],
         });
         p.setPipeline(scenePipe); p.setBindGroup(0, scnBG); p.draw(3);
-        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 384);
+        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 320);
         p.end();
       },
     });
