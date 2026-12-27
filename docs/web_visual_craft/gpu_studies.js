@@ -3714,6 +3714,394 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 35 GPU load failed:", e); }
 
+  // Study 37 (id=36): Magenta Chasm Eye (CD-37: half-res ping-pong volumetric storm clouds,
+  // bloomMask MRT, concave stretched obsidian-sinew web canopy, braided catenary tendons,
+  // serrated gothic spires & basalt shelf, and 1,100+ stars / rising ruby chasm embers)
+  try {
+    const code = await fetchWgsl("./study_37_magenta_chasm_eye.wgsl");
+    const premulBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+    };
+    const maskBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+    };
+    const addBlend = {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    };
+    const fogPipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_fog", stdlib: true, label: "s37-chasm-fog" });
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, sampleCount: 1, depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s37-chasm-main",
+    });
+    const patchPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_patch", fsEntry: "fs_patch", stdlib: true, sampleCount: 1, depth: false,
+      targets: [{ format: stage.sceneFormat, blend: premulBlend }, { format: "r8unorm", blend: maskBlend }],
+      label: "s37-chasm-patch",
+    });
+    const tendonPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_tendon", fsEntry: "fs_tendon", stdlib: true, sampleCount: 1, depth: false,
+      targets: [{ format: stage.sceneFormat, blend: premulBlend }, { format: "r8unorm", blend: maskBlend }],
+      label: "s37-chasm-tendon",
+    });
+    const fgPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main", fsEntry: "fs_foreground", stdlib: true, sampleCount: 1, depth: false,
+      targets: [{ format: stage.sceneFormat, blend: premulBlend }, { format: "r8unorm", blend: maskBlend }],
+      label: "s37-chasm-fg",
+    });
+    const sparkPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_spark", fsEntry: "fs_spark", stdlib: true, sampleCount: 1, depth: false,
+      targets: [{ format: stage.sceneFormat, blend: addBlend }, { format: "r8unorm", blend: addBlend }],
+      label: "s37-chasm-spark",
+    });
+
+    // Deterministic PRNG for procedural gothic chasm geometry
+    let rngS = 0x37a9c15d;
+    const rng = () => {
+      rngS ^= rngS << 13; rngS ^= rngS >>> 17; rngS ^= rngS << 5;
+      return ((rngS >>> 0) % 1000000) / 1000000;
+    };
+
+    const EYE = [0.004, 0.124];
+    const patchArr = [];
+    const tendonArr = [];
+    const sparkArr = [];
+
+    const pushPatch = (p00, p10, p01, p11, depth, seed, sagX, sagY, pullA, pullB, opacity, tintMode) => {
+      patchArr.push(
+        p00[0], p00[1], depth, seed,
+        p10[0], p10[1], sagX, sagY,
+        p01[0], p01[1], pullA, pullB,
+        p11[0], p11[1], opacity, tintMode
+      );
+    };
+    const pushSeg = (ax, ay, bx, by, r0, r1, depth, kind, seed, t0, t1, glowBias) => {
+      tendonArr.push(ax, ay, bx, by, r0, r1, depth, kind, seed, t0, t1, glowBias);
+    };
+    const pushCubic = (p0, p1, p2, p3, rStart, rEnd, steps, depth, kind, seed, glowBias, wig = 0.0) => {
+      let prev = p0;
+      for (let i = 1; i <= steps; i++) {
+        const s = i / steps;
+        const m = 1 - s;
+        let x = m * m * m * p0[0] + 3 * m * m * s * p1[0] + 3 * m * s * s * p2[0] + s * s * s * p3[0];
+        let y = m * m * m * p0[1] + 3 * m * m * s * p1[1] + 3 * m * s * s * p2[1] + s * s * s * p3[1];
+        if (wig > 0 && i < steps) {
+          x += Math.sin(s * 17.0 + seed * 31.0) * wig * Math.sin(s * Math.PI);
+          y += Math.cos(s * 13.0 + seed * 19.0) * wig * Math.sin(s * Math.PI);
+        }
+        // Hyperbolic organic shoulder flare: thick sculpted vault roots tapering to needle tips!
+        const taper = kind === 0.0 ? 0.48 : 0.72;
+        const ra = rStart + (rEnd - rStart) * Math.pow((i - 1) / steps, taper);
+        const rb = rStart + (rEnd - rStart) * Math.pow(s, taper);
+        pushSeg(prev[0], prev[1], x, y, ra, rb, depth, kind, seed, (i - 1) / steps, s, glowBias);
+        prev = [x, y];
+      }
+    };
+    const pushQuadCurve = (p0, p1, p2, r0, r1, steps, depth, kind, seed, glowBias) => {
+      let prev = p0;
+      for (let i = 1; i <= steps; i++) {
+        const s = i / steps;
+        const m = 1 - s;
+        const x = m * m * p0[0] + 2 * m * s * p1[0] + s * s * p2[0];
+        const y = m * m * p0[1] + 2 * m * s * p1[1] + s * s * p2[1];
+        const midW = 1.0 - 0.35 * Math.sin(s * Math.PI);
+        const ra = (r0 + (r1 - r0) * ((i - 1) / steps)) * midW;
+        const rb = (r0 + (r1 - r0) * s) * midW;
+        pushSeg(prev[0], prev[1], x, y, ra, rb, depth, kind, seed, (i - 1) / steps, s, glowBias);
+        prev = [x, y];
+      }
+    };
+    const pushSpark = (x, y, phase, sz, r, g, b, kind) => {
+      sparkArr.push(x, y, phase, sz, r, g, b, kind);
+    };
+
+    // 1. Concave frayed dark obsidian-sinew wing sheets clinging strictly around hero corner arms!
+    // No boxy top horizontal sheet or rectangular inner eye frame — open dramatic sky & curved vault!
+    pushPatch([-0.088, 0.212], [-0.365, 0.445], [-0.112, 0.082], [-0.365, 0.058], 0.22, 1.3, 0.044, -0.020, 0.042, 0.032, 0.78, 0.65);
+    pushPatch([0.086, 0.215], [0.340, 0.480], [0.104, 0.092], [0.365, 0.102], 0.16, 4.1, -0.048, -0.018, 0.046, 0.028, 0.80, 0.72);
+    pushPatch([-0.108, 0.082], [-0.365, 0.055], [-0.072, -0.042], [-0.355, -0.285], 0.20, 5.4, 0.044, 0.032, 0.032, 0.030, 0.76, 0.68);
+    pushPatch([0.100, 0.095], [0.365, 0.095], [0.068, -0.035], [0.355, -0.255], 0.18, 6.8, -0.046, 0.028, 0.030, 0.030, 0.78, 0.70);
+
+    // 2. Sculpted organic concave sinew vaults flaring smoothly past circular eye shoulders!
+    // Wide tapered obsidian roots curving radially out from circular collar (ZERO boxy rectangle!).
+    const heroArms = [
+      // NW Great Sweeping Vault
+      [[-0.044, 0.184], [-0.125, 0.258], [-0.242, 0.362], [-0.365, 0.485], 0.0290, 0.0024, 0.06, 0.90],
+      [[-0.068, 0.168], [-0.168, 0.225], [-0.278, 0.312], [-0.365, 0.405], 0.0215, 0.0018, 0.10, 0.82],
+      [[-0.042, 0.194], [-0.118, 0.288], [-0.205, 0.388], [-0.295, 0.505], 0.0155, 0.0012, 0.20, 0.70],
+      // NE Tallest Sweeping Spire Vault cutting diagonally across moody dark-violet thunderheads!
+      [[0.052, 0.184], [0.128, 0.268], [0.215, 0.380], [0.332, 0.515], 0.0345, 0.0030, 0.04, 1.00],
+      [[0.072, 0.168], [0.168, 0.250], [0.258, 0.348], [0.365, 0.468], 0.0245, 0.0022, 0.06, 0.88],
+      [[0.082, 0.148], [0.182, 0.202], [0.282, 0.258], [0.365, 0.312], 0.0165, 0.0016, 0.12, 0.85],
+      // W Sweeping Side Blades
+      [[-0.072, 0.116], [-0.172, 0.094], [-0.272, 0.068], [-0.365, 0.052], 0.0205, 0.0020, 0.08, 0.84],
+      [[-0.068, 0.096], [-0.175, 0.040], [-0.280, -0.022], [-0.365, -0.078], 0.0225, 0.0024, 0.06, 0.86],
+      [[-0.058, 0.078], [-0.162, -0.022], [-0.266, -0.105], [-0.365, -0.182], 0.0155, 0.0014, 0.14, 0.78],
+      // E Mid-Right Sweeping Blades
+      [[0.078, 0.118], [0.178, 0.112], [0.276, 0.120], [0.365, 0.132], 0.0210, 0.0022, 0.06, 0.88],
+      [[0.074, 0.098], [0.182, 0.048], [0.280, -0.004], [0.365, -0.055], 0.0218, 0.0022, 0.05, 0.84],
+      [[0.062, 0.080], [0.162, -0.016], [0.266, -0.092], [0.365, -0.162], 0.0158, 0.0014, 0.14, 0.78],
+      // SW Massive Gnarled Buttress Vaults
+      [[-0.032, 0.068], [-0.112, -0.036], [-0.224, -0.164], [-0.355, -0.295], 0.0305, 0.0032, 0.03, 0.96],
+      [[-0.052, 0.056], [-0.142, -0.076], [-0.240, -0.212], [-0.325, -0.355], 0.0212, 0.0020, 0.09, 0.82],
+      // SE Sweeping Arch Buttress Vaults
+      [[0.042, 0.068], [0.126, -0.036], [0.228, -0.162], [0.355, -0.305], 0.0290, 0.0030, 0.04, 0.92],
+      [[0.062, 0.056], [0.150, -0.074], [0.236, -0.214], [0.315, -0.365], 0.0205, 0.0018, 0.10, 0.80],
+    ];
+    for (let i = 0; i < heroArms.length; i++) {
+      const [p0, p1, p2, p3, r0, r1, dep, gb] = heroArms[i];
+      pushCubic(p0, p1, p2, p3, r0, r1, 18, dep, 0.0, i * 1.37 + 0.5, gb, 0.0030);
+      const off = (i % 2 === 0 ? 1 : -1) * 0.0085;
+      pushCubic(
+        [p0[0] + off, p0[1] - off * 0.6],
+        [p1[0] - off * 1.3, p1[1] + off],
+        [p2[0] + off * 1.1, p2[1] - off * 0.7],
+        [p3[0] + off * 0.35, p3[1] + off * 0.35],
+        r0 * 0.50, r1 * 0.60, 16, dep + 0.02, 1.0, i * 2.13 + 3.1, gb * 0.82, 0.0040
+      );
+      if (i < 12) {
+        const bx = p2[0], by = p2[1];
+        const dirX = p3[0] - p1[0], dirY = p3[1] - p1[1];
+        const len = Math.hypot(dirX, dirY) || 1;
+        const side = (i % 2 === 0 ? 1 : -1);
+        const nx = -dirY / len * side, ny = dirX / len * side;
+        const tip = [bx + (dirX / len * 0.10 + nx * 0.052), by + (dirY / len * 0.10 + ny * 0.052)];
+        pushQuadCurve([bx, by], [bx + nx * 0.022, by + ny * 0.022], tip, r0 * 0.32, 0.0006, 8, dep + 0.05, 1.0, i * 3.7 + 7.2, 0.68);
+      }
+    }
+
+    // 3. Asymmetric slender obsidian roots plunging into the fiery ruby abyss (no uniform ladder spacing!).
+    const roots = [
+      [[-0.095, 0.005], [-0.132, -0.140], [-0.156, -0.290], [-0.185, -0.435], 0.0056, 0.0018],
+      [[-0.022, 0.016], [-0.042, -0.132], [-0.036, -0.285], [-0.032, -0.425], 0.0074, 0.0022],
+      [[0.048, 0.014], [0.072, -0.128], [0.088, -0.282], [0.098, -0.425], 0.0068, 0.0020],
+      [[0.118, 0.004], [0.165, -0.138], [0.205, -0.278], [0.238, -0.405], 0.0048, 0.0014],
+    ];
+    for (let i = 0; i < roots.length; i++) {
+      const [p0, p1, p2, p3, r0, r1] = roots[i];
+      pushCubic(p0, p1, p2, p3, r0, r1, 14, 0.16 + (i % 2) * 0.06, 3.0, i * 4.1 + 1.1, 0.85, 0.0045);
+    }
+
+    // 4. Pinched concave hyperbolic arches sweeping around the circular eye socket (NO flat box bars!).
+    const archWebs = [
+      // Four primary concave diagonal swoops cradling the eye cavity organically
+      [[-0.145, 0.258], [-0.028, 0.194], [0.004, 0.186], [0.148, 0.272], 0.0115, 0.0135],
+      [[-0.168, 0.052], [-0.052, 0.062], [0.032, 0.064], [0.172, 0.062], 0.0108, 0.0118],
+      [[-0.138, 0.252], [-0.066, 0.142], [-0.068, 0.096], [-0.158, 0.036], 0.0118, 0.0105],
+      [[0.142, 0.264], [0.074, 0.146], [0.076, 0.098], [0.164, 0.046], 0.0126, 0.0112],
+      // Swept inner pinched catenary swoops pulling tightly around the dark eye throat
+      [[-0.215, 0.318], [-0.078, 0.205], [0.082, 0.210], [0.222, 0.342], 0.0068, 0.0076],
+      [[-0.225, -0.025], [-0.068, 0.054], [0.074, 0.054], [0.228, -0.018], 0.0064, 0.0070],
+      [[-0.218, 0.292], [-0.082, 0.128], [-0.080, 0.112], [-0.208, -0.042], 0.0066, 0.0062],
+      [[0.224, 0.318], [0.088, 0.130], [0.086, 0.114], [0.216, -0.034], 0.0072, 0.0066],
+    ];
+    for (let i = 0; i < archWebs.length; i++) {
+      const [p0, p1, p2, p3, r0, r1] = archWebs[i];
+      pushCubic(p0, p1, p2, p3, r0, r1, 14, 0.08 + (i >= 4 ? 0.08 : 0.0), 4.0, i * 2.7 + 4.3, 1.15, 0.0025);
+    }
+    // Delicate swirling spiral tendril fibers wrapping tightly around the circular socket throat.
+    const spiralCount = 16;
+    for (let i = 0; i < spiralCount; i++) {
+      const a0 = (i / spiralCount) * Math.PI * 2 + 0.21;
+      const a1 = a0 + 0.62;
+      const rIn = 0.056 + (i % 3) * 0.014;
+      const rOut = rIn + 0.058 + (i % 2) * 0.022;
+      const p0 = [EYE[0] + Math.cos(a0) * rIn, EYE[1] + Math.sin(a0) * rIn];
+      const p1 = [EYE[0] + Math.cos(a0 + 0.28) * (rIn * 1.12), EYE[1] + Math.sin(a0 + 0.28) * (rIn * 1.12)];
+      const p2 = [EYE[0] + Math.cos(a1) * rOut, EYE[1] + Math.sin(a1) * rOut];
+      pushQuadCurve(p0, p1, p2, 0.0052 - (i % 3) * 0.0010, 0.0012, 8, 0.14 + (i % 2) * 0.05, 4.0, i * 3.1 + 8.5, 1.22);
+    }
+
+    // 5. Delicate taut catenary cross-web silk cables linking outer arms.
+    const catenaryPairs = [
+      [[-0.25, 0.36], [0.22, 0.38], 0.095, 0.0010],
+      [[-0.18, 0.27], [0.16, 0.29], 0.058, 0.0012],
+      [[-0.31, 0.42], [-0.30, 0.08], 0.072, 0.0010],
+      [[0.29, 0.40], [0.30, 0.11], 0.068, 0.0011],
+      [[-0.24, 0.07], [-0.22, -0.19], 0.042, 0.0009],
+      [[0.24, 0.09], [0.23, -0.18], 0.045, 0.0010],
+      [[-0.22, -0.18], [-0.04, -0.34], 0.042, 0.0010],
+      [[0.22, -0.17], [0.03, -0.33], 0.042, 0.0010],
+    ];
+    for (let i = 0; i < catenaryPairs.length; i++) {
+      const [a, b, sag, rw] = catenaryPairs[i];
+      const mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5 - sag];
+      pushQuadCurve(a, mid, b, rw, rw * 0.9, 10, 0.24, 2.0, i * 2.9 + 9.0, 0.90);
+    }
+
+    // Fine lacy radial web hairs crossing outer sky gaps.
+    for (let i = 0; i < 38; i++) {
+      const side = rng() < 0.5 ? -1 : 1;
+      const rIn = 0.085 + rng() * 0.14;
+      const ang = (rng() - 0.5) * 1.9 + (side > 0 ? 0.0 : Math.PI);
+      const a = [EYE[0] + Math.cos(ang) * rIn, EYE[1] + Math.sin(ang) * rIn];
+      const rOut = rIn + 0.08 + rng() * 0.16;
+      const b = [EYE[0] + Math.cos(ang + (rng() - 0.5) * 0.25) * rOut, EYE[1] + Math.sin(ang + (rng() - 0.5) * 0.25) * rOut];
+      const m = [(a[0] + b[0]) * 0.5 + (rng() - 0.5) * 0.025, (a[1] + b[1]) * 0.5 - 0.014 - rng() * 0.018];
+      pushQuadCurve(a, m, b, 0.00095 + rng() * 0.00065, 0.00040, 5, 0.18 + rng() * 0.20, 2.0, rng() * 40.0, 0.72 + rng() * 0.40);
+    }
+
+    // 6. Crisp sky stars, rising fiery ruby chasm embers, streaks & magenta web motes!
+    for (let i = 0; i < 420; i++) {
+      const inUL = rng() < 0.78;
+      const x = inUL ? (-0.34 + rng() * 0.31) : ((rng() - 0.5) * 0.67);
+      const y = inUL ? (0.18 + Math.pow(rng(), 0.72) * 0.32) : (0.30 + rng() * 0.20);
+      const mag = Math.pow(rng(), 3.2);
+      const sz = 0.0007 + mag * 0.0019;
+      const lum = 0.42 + mag * 2.8;
+      const cool = rng();
+      pushSpark(x, y, rng(), sz, (0.68 + cool * 0.28) * lum, (0.72 + cool * 0.22) * lum, (1.02 + cool * 0.32) * lum, 0.0);
+    }
+    for (let i = 0; i < 280; i++) {
+      const x = (rng() - 0.5) * 0.38 * Math.pow(rng(), 0.68);
+      const mag = Math.pow(rng(), 2.2);
+      const sz = 0.0012 + mag * 0.0032;
+      const lum = 1.05 + mag * 3.4;
+      pushSpark(x, -0.35, rng(), sz, lum, 0.0, 0.03 * lum, 1.0);
+    }
+    for (let i = 0; i < 220; i++) {
+      const a = rng() * Math.PI * 2;
+      const rr = 0.072 + Math.pow(rng(), 0.85) * 0.20;
+      const x = EYE[0] + Math.cos(a) * rr;
+      const y = EYE[1] + Math.sin(a) * rr * 1.1;
+      const mag = Math.pow(rng(), 2.8);
+      const sz = 0.0009 + mag * 0.0020;
+      const lum = 0.72 + mag * 2.6;
+      pushSpark(x, y, rng(), sz, 1.15 * lum, 0.04 * lum, 0.58 * lum, 2.0);
+    }
+    for (let i = 0; i < 42; i++) {
+      const x = (rng() - 0.5) * 0.26;
+      const sz = 0.0022 + rng() * 0.0028;
+      const lum = 1.3 + rng() * 2.2;
+      pushSpark(x, -0.36, rng(), sz, lum, 0.0, 0.02 * lum, 3.0);
+    }
+    // Kind 4: Tiny pinpoint glowing ruby magma embers nestled across the dark wet basalt shelf!
+    const floorSpots = [
+      [-0.272, -0.452, 0.0065, 2.4], [-0.155, -0.456, 0.0052, 2.8], [-0.086, -0.468, 0.0070, 3.2],
+      [-0.048, -0.464, 0.0058, 2.6], [-0.024, -0.470, 0.0046, 2.2], [0.042, -0.466, 0.0052, 2.5],
+      [-0.192, -0.448, 0.0044, 1.9], [-0.118, -0.462, 0.0040, 2.1], [0.006, -0.458, 0.0042, 2.3],
+    ];
+    for (const [fx, fy, fsz, flum] of floorSpots) {
+      pushSpark(fx, fy, rng(), fsz, flum, 0.0, 0.025 * flum, 4.0);
+    }
+    for (let i = 0; i < 24; i++) {
+      const x = -0.30 + rng() * 0.44;
+      const y = -0.49 + rng() * 0.05;
+      const mag = Math.pow(rng(), 2.2);
+      pushSpark(x, y, rng(), 0.0018 + mag * 0.0028, 1.4 + mag * 2.2, 0.0, 0.03, 4.0);
+    }
+
+    const patchCount = patchArr.length / 16;
+    const tendonCount = tendonArr.length / 12;
+    const sparkCount = sparkArr.length / 8;
+
+    const patchBuf = stage.createStorageBuffer(patchArr.length * 4, new Float32Array(patchArr));
+    const tendonBuf = stage.createStorageBuffer(tendonArr.length * 4, new Float32Array(tendonArr));
+    const sparkBuf = stage.createStorageBuffer(sparkArr.length * 4, new Float32Array(sparkArr));
+
+    let smokeTarget = null;
+    let smokeW = 0, smokeH = 0;
+    let cachedU = null;
+    let bgPatch = null, bgTendon = null, bgFg = null, bgSpark = null;
+
+    registry.set(36, {
+      gpu: [512, 762],
+      gpuHi: [774, 1152],
+      evalSize: [386, 576],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0028,
+        bloomMaskMrt: true,
+        anamorphicGlare: 0.06,
+        bloomThreshold: 0.96,
+        bloomStrength: 0.22,
+        caStrength: 0.00045,
+        exposure: 1.0,
+        agxLook: 0,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const sw = Math.max(16, Math.round((w || 512) * 0.5));
+        const sh = Math.max(16, Math.round((h || 762) * 0.5));
+        if (!smokeTarget || smokeW !== sw || smokeH !== sh) {
+          smokeTarget?.destroy();
+          smokeTarget = stage.createSmokeTarget(0.5);
+          smokeW = smokeTarget.width;
+          smokeH = smokeTarget.height;
+          smokeTarget.clear(enc, { r: 0, g: 0, b: 0, a: 0 });
+          cachedU = null;
+        }
+        const fogRead = smokeTarget.readView;
+        const fogWrite = smokeTarget.writeView;
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          bgPatch = dev.createBindGroup({
+            layout: patchPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 3, resource: { buffer: patchBuf } },
+            ],
+          });
+          bgTendon = dev.createBindGroup({
+            layout: tendonPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 4, resource: { buffer: tendonBuf } },
+            ],
+          });
+          bgFg = dev.createBindGroup({
+            layout: fgPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          bgSpark = dev.createBindGroup({
+            layout: sparkPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 5, resource: { buffer: sparkBuf } },
+            ],
+          });
+        }
+        const bgFog = dev.createBindGroup({
+          layout: fogPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: stage.sampler },
+            { binding: 2, resource: fogRead },
+          ],
+        });
+        const fp = enc.beginRenderPass({
+          colorAttachments: [{ view: fogWrite, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        });
+        fp.setPipeline(fogPipe); fp.setBindGroup(0, bgFog); fp.draw(3); fp.end();
+        smokeTarget.swap();
+
+        const bgMain = dev.createBindGroup({
+          layout: mainPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: stage.sampler },
+            { binding: 2, resource: smokeTarget.readView },
+          ],
+        });
+        const maskView = stage.getBloomMaskView();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0002, b: 0.0007, a: 1.0 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } },
+          ],
+        });
+        p.setPipeline(mainPipe); p.setBindGroup(0, bgMain); p.draw(3);
+        p.setPipeline(patchPipe); p.setBindGroup(0, bgPatch); p.draw(8 * 8 * 6, patchCount);
+        p.setPipeline(tendonPipe); p.setBindGroup(0, bgTendon); p.draw(6, tendonCount);
+        p.setPipeline(fgPipe); p.setBindGroup(0, bgFg); p.draw(3);
+        p.setPipeline(sparkPipe); p.setBindGroup(0, bgSpark); p.draw(6, sparkCount);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 37 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
