@@ -4,7 +4,10 @@
 
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
-434 libraries for UI, graphics, audio, maps and science.<br>
+<!-- count:begin (generated from catalog/ by bm_catalog) -->
+436 libraries for UI, graphics, audio, maps and science.<br>
+
+<!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
 [**Gallery**](https://voidfab.github.io/bloodmagic/) · [Playground](https://voidfab.github.io/bloodmagic/playground.html) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
