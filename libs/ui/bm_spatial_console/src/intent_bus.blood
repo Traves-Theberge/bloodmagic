@@ -1,0 +1,870 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+/// Hard maximum ring capacity for `SpatialIntentBus`.
+pub const INTENT_BUS_MAX_CAP: u64 = 256u64
+/// Maximum fan-out relay depth allowed by the cycle guard.
+pub const MAX_HOP_DEPTH: u8 = 4u8
+/// Maximum byte length allowed for `entity_id` or `payload` strings.
+pub const MAX_INTENT_FIELD_LEN: u64 = 1024u64
+/// Maximum number of `(seq, source_panel)` pairs tracked in the cycle deduplication ring.
+pub const MAX_SEEN_PAIRS: u64 = 1024u64
+/// Maximum number of drained intents retained in the JSON-exportable audit ring.
+pub const MAX_INTENT_AUDIT_LOG: u64 = 512u64
+
+priv const J_NUL: u8 = 0u8
+priv const J_BS: u8 = 8u8
+priv const J_TAB: u8 = 9u8
+priv const J_LF: u8 = 10u8
+priv const J_FF: u8 = 12u8
+priv const J_CR: u8 = 13u8
+priv const J_SPACE: u8 = 32u8
+priv const J_QUOT: u8 = 34u8
+priv const J_COMMA: u8 = 44u8
+priv const J_SLASH: u8 = 47u8
+priv const J_ZERO: u8 = 48u8
+priv const J_NINE: u8 = 57u8
+priv const J_COLON: u8 = 58u8
+priv const J_UPPER_A: u8 = 65u8
+priv const J_UPPER_F: u8 = 70u8
+priv const J_BACKSLASH: u8 = 92u8
+priv const J_LOWER_A: u8 = 97u8
+priv const J_LOWER_B: u8 = 98u8
+priv const J_LOWER_F: u8 = 102u8
+priv const J_LOWER_N: u8 = 110u8
+priv const J_LOWER_R: u8 = 114u8
+priv const J_LOWER_T: u8 = 116u8
+priv const J_LOWER_U: u8 = 117u8
+priv const J_LBRACE: u8 = 123u8
+priv const J_RBRACE: u8 = 125u8
+
+/// Fail-closed error returned by `SpatialIntentBus` and its JSON codec.
+@derive(Copy, Eq, Show)
+pub enum IntentBusError {
+    InvalidCapacity,
+    HopDepthExceeded,
+    CycleDetected,
+    FieldTooLong,
+    InvalidUtf8,
+    MalformedJson,
+    MissingField,
+    UnknownIntentKind,
+    InvalidNumber,
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn IntentBusError.code(err: IntentBusError) -> str {
+    match err {
+        .InvalidCapacity => "invalid_capacity",
+        .HopDepthExceeded => "hop_depth_exceeded",
+        .CycleDetected => "cycle_detected",
+        .FieldTooLong => "field_too_long",
+        .InvalidUtf8 => "invalid_utf8",
+        .MalformedJson => "malformed_json",
+        .MissingField => "missing_field",
+        .UnknownIntentKind => "unknown_intent_kind",
+        .InvalidNumber => "invalid_number",
+    }
+}
+
+/// Typed cross-panel interaction verb shared by human inputs and AI agents.
+@derive(Copy, Eq, Show)
+pub enum SpatialIntentKind {
+    FocusEntity,
+    OpenView,
+    FilterLogs,
+    SoloCamera,
+    AckAlert,
+    PivotToPanel,
+    InspectPanel,
+    ExitInspect,
+    SetPanelParam,
+    ResetConsole,
+}
+
+/// Returns the canonical snake_case wire name of `kind`.
+pub fn SpatialIntentKind.as_str(kind: SpatialIntentKind) -> str {
+    match kind {
+        .FocusEntity => "focus_entity",
+        .OpenView => "open_view",
+        .FilterLogs => "filter_logs",
+        .SoloCamera => "solo_camera",
+        .AckAlert => "ack_alert",
+        .PivotToPanel => "pivot_to_panel",
+        .InspectPanel => "inspect_panel",
+        .ExitInspect => "exit_inspect",
+        .SetPanelParam => "set_panel_param",
+        .ResetConsole => "reset_console",
+    }
+}
+
+/// Parses a canonical snake_case wire name into a `SpatialIntentKind`.
+pub fn SpatialIntentKind.from_str(name: str) -> Result<SpatialIntentKind, IntentBusError> {
+    if name == "focus_entity" { return .Ok(.FocusEntity) }
+    if name == "open_view" { return .Ok(.OpenView) }
+    if name == "filter_logs" { return .Ok(.FilterLogs) }
+    if name == "solo_camera" { return .Ok(.SoloCamera) }
+    if name == "ack_alert" { return .Ok(.AckAlert) }
+    if name == "pivot_to_panel" { return .Ok(.PivotToPanel) }
+    if name == "inspect_panel" { return .Ok(.InspectPanel) }
+    if name == "exit_inspect" { return .Ok(.ExitInspect) }
+    if name == "set_panel_param" { return .Ok(.SetPanelParam) }
+    if name == "reset_console" { return .Ok(.ResetConsole) }
+    .Err(.UnknownIntentKind)
+}
+
+/// Typed cross-panel message routed through `SpatialIntentBus`.
+pub struct SpatialIntent {
+    pub seq: u64,
+    pub source_panel: u32,
+    pub target_panel: Option<u32>,
+    pub kind: SpatialIntentKind,
+    pub entity_id: str,
+    pub payload: str,
+    pub priority: u8,
+    pub hop_depth: u8,
+}
+
+/// Per-panel topic subscription entry.
+pub struct IntentSubscription {
+    pub panel_id: u32,
+    pub kinds: Vec<SpatialIntentKind>,
+}
+
+/// Single routed delivery emitted by `SpatialIntentBus.drain`.
+pub struct IntentDelivery {
+    pub recipient_panel: u32,
+    pub intent: SpatialIntent,
+}
+
+@derive(Copy, Eq)
+priv struct SeenPair {
+    seq: u64,
+    source_panel: u32,
+}
+
+/// Bounded FIFO cross-panel intent bus with topic fan-out and cycle prevention.
+pub struct SpatialIntentBus {
+    cap: u64,
+    next_seq: u64,
+    dropped_overflow: u64,
+    queue: Vec<SpatialIntent>,
+    subscriptions: Vec<IntentSubscription>,
+    seen_pairs: Vec<SeenPair>,
+    seen_cursor: u64,
+    audit_log: Vec<SpatialIntent>,
+}
+
+priv fn clone_intent(it: SpatialIntent) -> SpatialIntent {
+    SpatialIntent {
+        seq: it.seq,
+        source_panel: it.source_panel,
+        target_panel: it.target_panel,
+        kind: it.kind,
+        entity_id: it.entity_id.clone(),
+        payload: it.payload.clone(),
+        priority: it.priority,
+        hop_depth: it.hop_depth,
+    }
+}
+
+priv fn validate_field(s: str) -> Result<(), IntentBusError> {
+    if s.len() > MAX_INTENT_FIELD_LEN {
+        return .Err(.FieldTooLong)
+    }
+    .Ok(())
+}
+
+/// Creates a new `SpatialIntentBus` with maximum capacity (`256`).
+pub fn SpatialIntentBus.new() -> SpatialIntentBus {
+    SpatialIntentBus {
+        cap: INTENT_BUS_MAX_CAP,
+        next_seq: 1u64,
+        dropped_overflow: 0u64,
+        queue: [],
+        subscriptions: [],
+        seen_pairs: [],
+        seen_cursor: 0u64,
+        audit_log: [],
+    }
+}
+
+/// Creates a new `SpatialIntentBus` with bounded ring capacity in `[1, 256]`.
+pub fn SpatialIntentBus.with_capacity(cap: u64) -> Result<SpatialIntentBus, IntentBusError> {
+    if cap == 0u64 || cap > INTENT_BUS_MAX_CAP {
+        return .Err(.InvalidCapacity)
+    }
+    .Ok(SpatialIntentBus {
+        cap: cap,
+        next_seq: 1u64,
+        dropped_overflow: 0u64,
+        queue: [],
+        subscriptions: [],
+        seen_pairs: [],
+        seen_cursor: 0u64,
+        audit_log: [],
+    })
+}
+
+/// Returns the number of queued intents waiting for `drain`.
+pub fn SpatialIntentBus.queued_len(bus: SpatialIntentBus) -> u64 {
+    bus.queue.len()
+}
+
+/// Returns the cumulative count of oldest intents dropped due to bounded-ring overflow.
+pub fn SpatialIntentBus.dropped_count(bus: SpatialIntentBus) -> u64 {
+    bus.dropped_overflow
+}
+
+/// Returns the number of drained intents retained in the audit log.
+pub fn SpatialIntentBus.audit_len(bus: SpatialIntentBus) -> u64 {
+    bus.audit_log.len()
+}
+
+priv fn sub_has_kind(sub: IntentSubscription, kind: SpatialIntentKind) -> bool {
+    for i in 0u64..sub.kinds.len() {
+        if sub.kinds[i] == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Subscribes `panel_id` to broadcast intents of `kind` (idempotent).
+pub fn SpatialIntentBus.subscribe(
+    mut bus: SpatialIntentBus,
+    panel_id: u32,
+    kind: SpatialIntentKind,
+) {
+    for i in 0u64..bus.subscriptions.len() {
+        if bus.subscriptions[i].panel_id == panel_id {
+            if !sub_has_kind(bus.subscriptions[i], kind) {
+                bus.subscriptions[i].kinds.push(kind)
+            }
+            return
+        }
+    }
+    let sub = IntentSubscription { panel_id: panel_id, kinds: [kind] }
+    bus.subscriptions.push(move sub)
+}
+
+/// Removes `kind` from `panel_id`'s topic subscription list, if present.
+pub fn SpatialIntentBus.unsubscribe(
+    mut bus: SpatialIntentBus,
+    panel_id: u32,
+    kind: SpatialIntentKind,
+) {
+    for i in 0u64..bus.subscriptions.len() {
+        if bus.subscriptions[i].panel_id == panel_id {
+            let kept: Vec<SpatialIntentKind> = []
+            for j in 0u64..bus.subscriptions[i].kinds.len() {
+                if bus.subscriptions[i].kinds[j] != kind {
+                    kept.push(bus.subscriptions[i].kinds[j])
+                }
+            }
+            bus.subscriptions[i].kinds = kept
+            return
+        }
+    }
+}
+
+priv fn has_seen_pair(bus: SpatialIntentBus, seq: u64, source_panel: u32) -> bool {
+    let target = SeenPair { seq: seq, source_panel: source_panel }
+    for i in 0u64..bus.seen_pairs.len() {
+        if bus.seen_pairs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_seen_pair(mut bus: SpatialIntentBus, seq: u64, source_panel: u32) {
+    let pair = SeenPair { seq: seq, source_panel: source_panel }
+    if bus.seen_pairs.len() < MAX_SEEN_PAIRS {
+        bus.seen_pairs.push(pair)
+    } else {
+        bus.seen_pairs[bus.seen_cursor] = pair
+        bus.seen_cursor = (bus.seen_cursor + 1u64) % MAX_SEEN_PAIRS
+    }
+}
+
+priv fn push_ring(mut bus: SpatialIntentBus, move intent: SpatialIntent) {
+    if bus.queue.len() >= bus.cap {
+        let trimmed: Vec<SpatialIntent> = []
+        for i in 1u64..bus.queue.len() {
+            trimmed.push(clone_intent(bus.queue[i]))
+        }
+        bus.queue = trimmed
+        bus.dropped_overflow = bus.dropped_overflow + 1u64
+    }
+    bus.queue.push(move intent)
+}
+
+/// Emits a new root intent (`hop_depth = 0`) with a monotonic sequence ID.
+///
+/// Drops the oldest queued intent and increments `dropped_count()` when the bounded ring is full.
+pub fn SpatialIntentBus.emit(
+    mut bus: SpatialIntentBus,
+    source_panel: u32,
+    target_panel: Option<u32>,
+    kind: SpatialIntentKind,
+    entity_id: str,
+    payload: str,
+    priority: u8,
+) -> Result<u64, IntentBusError> {
+    validate_field(entity_id)?
+    validate_field(payload)?
+    let seq = bus.next_seq
+    bus.next_seq = bus.next_seq + 1u64
+    record_seen_pair(mut bus, seq, source_panel)
+    let intent = SpatialIntent {
+        seq: seq,
+        source_panel: source_panel,
+        target_panel: target_panel,
+        kind: kind,
+        entity_id: entity_id.clone(),
+        payload: payload.clone(),
+        priority: priority,
+        hop_depth: 0u8,
+    }
+    push_ring(mut bus, move intent)
+    .Ok(seq)
+}
+
+/// Relays a derived fan-out intent preserving `parent_seq` under the cycle guard.
+///
+/// Rejects relays with `hop_depth > MAX_HOP_DEPTH` or repeated `(parent_seq, source_panel)`.
+pub fn SpatialIntentBus.relay(
+    mut bus: SpatialIntentBus,
+    parent_seq: u64,
+    source_panel: u32,
+    target_panel: Option<u32>,
+    kind: SpatialIntentKind,
+    entity_id: str,
+    payload: str,
+    priority: u8,
+    hop_depth: u8,
+) -> Result<u64, IntentBusError> {
+    validate_field(entity_id)?
+    validate_field(payload)?
+    if hop_depth > MAX_HOP_DEPTH {
+        return .Err(.HopDepthExceeded)
+    }
+    if has_seen_pair(bus, parent_seq, source_panel) {
+        return .Err(.CycleDetected)
+    }
+    record_seen_pair(mut bus, parent_seq, source_panel)
+    let intent = SpatialIntent {
+        seq: parent_seq,
+        source_panel: source_panel,
+        target_panel: target_panel,
+        kind: kind,
+        entity_id: entity_id.clone(),
+        payload: payload.clone(),
+        priority: priority,
+        hop_depth: hop_depth,
+    }
+    push_ring(mut bus, move intent)
+    .Ok(parent_seq)
+}
+
+priv fn sort_u32_asc(mut xs: Vec<u32>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let cur = xs[i]
+        let j = i
+        while j > 0u64 && cur < xs[j - 1u64] {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = cur
+    }
+}
+
+priv fn push_audit(mut bus: SpatialIntentBus, move intent: SpatialIntent) {
+    if bus.audit_log.len() >= MAX_INTENT_AUDIT_LOG {
+        let trimmed: Vec<SpatialIntent> = []
+        for i in 1u64..bus.audit_log.len() {
+            trimmed.push(clone_intent(bus.audit_log[i]))
+        }
+        bus.audit_log = trimmed
+    }
+    bus.audit_log.push(move intent)
+}
+
+/// Drains all queued intents in FIFO order, expanding broadcasts to matching subscribers
+/// sorted deterministically by ascending `panel_id` without echoing back to `source_panel`.
+pub fn SpatialIntentBus.drain(mut bus: SpatialIntentBus) -> Vec<IntentDelivery> {
+    let drained: Vec<SpatialIntent> = []
+    for i in 0u64..bus.queue.len() {
+        drained.push(clone_intent(bus.queue[i]))
+    }
+    bus.queue = []
+    let deliveries: Vec<IntentDelivery> = []
+    for i in 0u64..drained.len() {
+        let it = drained[i]
+        match it.target_panel {
+            .Some(tid) => {
+                deliveries.push(IntentDelivery {
+                    recipient_panel: tid,
+                    intent: clone_intent(it),
+                })
+            }
+            .None => {
+                let recipients: Vec<u32> = []
+                for si in 0u64..bus.subscriptions.len() {
+                    let sub = bus.subscriptions[si]
+                    if sub.panel_id != it.source_panel && sub_has_kind(sub, it.kind) {
+                        recipients.push(sub.panel_id)
+                    }
+                }
+                sort_u32_asc(mut recipients)
+                for ri in 0u64..recipients.len() {
+                    deliveries.push(IntentDelivery {
+                        recipient_panel: recipients[ri],
+                        intent: clone_intent(it),
+                    })
+                }
+            }
+        }
+        let audit_copy = clone_intent(it)
+        push_audit(mut bus, move audit_copy)
+    }
+    deliveries
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(J_ZERO)
+        return
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        digits.push((x % 10u64).to_u8() + J_ZERO)
+        x = x / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(J_QUOT)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(J_QUOT)
+}
+
+/// Encodes `intent` as a deterministic, properly escaped JSON object.
+pub fn encode_intent_json(intent: SpatialIntent) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"seq\":")
+    push_u64_dec(mut out, intent.seq)
+    out.push_str(",\"source_panel\":")
+    push_u64_dec(mut out, intent.source_panel.to_u64())
+    out.push_str(",\"target_panel\":")
+    match intent.target_panel {
+        .Some(t) => push_u64_dec(mut out, t.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"kind\":")
+    push_json_str(mut out, SpatialIntentKind.as_str(intent.kind))
+    out.push_str(",\"entity_id\":")
+    push_json_str(mut out, intent.entity_id)
+    out.push_str(",\"payload\":")
+    push_json_str(mut out, intent.payload)
+    out.push_str(",\"priority\":")
+    push_u64_dec(mut out, intent.priority.to_u64())
+    out.push_str(",\"hop_depth\":")
+    push_u64_dec(mut out, intent.hop_depth.to_u64())
+    out.push_byte(J_RBRACE)
+    out.into_str_lossy()
+}
+
+/// Exports the retained audit ring as a JSON array for `bm_agent_control` inspection.
+pub fn SpatialIntentBus.audit_log_json(bus: SpatialIntentBus) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(91u8)
+    for i in 0u64..bus.audit_log.len() {
+        if i > 0u64 {
+            out.push_byte(J_COMMA)
+        }
+        out.push_str(encode_intent_json(bus.audit_log[i]))
+    }
+    out.push_byte(93u8)
+    out.into_str_lossy()
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == J_SPACE || b == J_TAB || b == J_LF || b == J_CR
+}
+
+priv fn skip_ws(s: str, mut pos: u64) {
+    while pos < s.len() && is_json_ws(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= J_ZERO && b <= J_NINE {
+        return .Some((b - J_ZERO).to_u32())
+    }
+    if b >= J_UPPER_A && b <= J_UPPER_F {
+        return .Some((b - J_UPPER_A + 10u8).to_u32())
+    }
+    if b >= J_LOWER_A && b <= J_LOWER_F {
+        return .Some((b - J_LOWER_A + 10u8).to_u32())
+    }
+    .None
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> Result<u32, IntentBusError> {
+    if pos + 4u64 > s.len() {
+        return .Err(.MalformedJson)
+    }
+    let acc = 0u32
+    for i in 0u64..4u64 {
+        let d = match hex_val(s.byte(pos + i)) {
+            .Some(v) => v,
+            .None => { return .Err(.MalformedJson) }
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Ok(acc)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_json_str(s: str, mut pos: u64) -> Result<str, IntentBusError> {
+    if pos >= s.len() || s.byte(pos) != J_QUOT {
+        return .Err(.MalformedJson)
+    }
+    pos = pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == J_QUOT {
+            pos = pos + 1u64
+            let decoded = try {
+                out.to_str()?
+            } catch {
+                std.Malformed { .. } => { return .Err(.InvalidUtf8) }
+            }
+            return .Ok(decoded)
+        }
+        if b < 0x20u8 {
+            return .Err(.MalformedJson)
+        }
+        if b == J_BACKSLASH {
+            pos = pos + 1u64
+            if pos >= s.len() {
+                return .Err(.MalformedJson)
+            }
+            let esc = s.byte(pos)
+            pos = pos + 1u64
+            if esc == J_QUOT {
+                out.push_byte(J_QUOT)
+            } else if esc == J_BACKSLASH {
+                out.push_byte(J_BACKSLASH)
+            } else if esc == J_SLASH {
+                out.push_byte(J_SLASH)
+            } else if esc == J_LOWER_B {
+                out.push_byte(J_BS)
+            } else if esc == J_LOWER_F {
+                out.push_byte(J_FF)
+            } else if esc == J_LOWER_N {
+                out.push_byte(J_LF)
+            } else if esc == J_LOWER_R {
+                out.push_byte(J_CR)
+            } else if esc == J_LOWER_T {
+                out.push_byte(J_TAB)
+            } else if esc == J_LOWER_U {
+                let u1 = parse_hex4(s, pos)?
+                pos = pos + 4u64
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    if pos + 2u64 > s.len() || s.byte(pos) != J_BACKSLASH || s.byte(pos + 1u64) != J_LOWER_U {
+                        return .Err(.MalformedJson)
+                    }
+                    let u2 = parse_hex4(s, pos + 2u64)?
+                    pos = pos + 6u64
+                    if u2 < 0xDC00u32 || u2 > 0xDFFFu32 {
+                        return .Err(.MalformedJson)
+                    }
+                    let cp = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                    push_utf8_scalar(mut out, cp)
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    return .Err(.MalformedJson)
+                } else {
+                    push_utf8_scalar(mut out, u1)
+                }
+            } else {
+                return .Err(.MalformedJson)
+            }
+        } else {
+            out.push_byte(b)
+            pos = pos + 1u64
+        }
+    }
+    .Err(.MalformedJson)
+}
+
+priv fn parse_json_u64(s: str, mut pos: u64) -> Result<u64, IntentBusError> {
+    if pos >= s.len() {
+        return .Err(.InvalidNumber)
+    }
+    let first = s.byte(pos)
+    if first < J_ZERO || first > J_NINE {
+        return .Err(.InvalidNumber)
+    }
+    if first == J_ZERO && pos + 1u64 < s.len() {
+        let next = s.byte(pos + 1u64)
+        if next >= J_ZERO && next <= J_NINE {
+            return .Err(.InvalidNumber)
+        }
+    }
+    let acc = 0u64
+    let max_u64 = 18446744073709551615u64
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b < J_ZERO || b > J_NINE {
+            break
+        }
+        let d = (b - J_ZERO).to_u64()
+        if acc > (max_u64 - d) / 10u64 {
+            return .Err(.InvalidNumber)
+        }
+        acc = acc * 10u64 + d
+        pos = pos + 1u64
+    }
+    .Ok(acc)
+}
+
+priv fn expect_literal(s: str, mut pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    pos = pos + lit.len()
+    true
+}
+
+/// Strictly decodes a `SpatialIntent` JSON object produced by `encode_intent_json`.
+pub fn decode_intent_json(json: str) -> Result<SpatialIntent, IntentBusError> {
+    for bi in 0u64..json.len() {
+        if json.byte(bi) == J_NUL {
+            return .Err(.MalformedJson)
+        }
+    }
+    let pos = 0u64
+    skip_ws(json, mut pos)
+    if pos >= json.len() || json.byte(pos) != J_LBRACE {
+        return .Err(.MalformedJson)
+    }
+    pos = pos + 1u64
+    skip_ws(json, mut pos)
+
+    let has_seq = false
+    let has_source = false
+    let has_target = false
+    let has_kind = false
+    let has_entity = false
+    let has_payload = false
+    let has_priority = false
+    let has_hop = false
+
+    let seq = 0u64
+    let source_panel = 0u32
+    let target_panel: Option<u32> = .None
+    let kind = SpatialIntentKind.FocusEntity
+    let entity_id = ""
+    let payload = ""
+    let priority = 0u8
+    let hop_depth = 0u8
+
+    let first_field = true
+    while pos < json.len() {
+        skip_ws(json, mut pos)
+        if pos >= json.len() {
+            return .Err(.MalformedJson)
+        }
+        if json.byte(pos) == J_RBRACE {
+            pos = pos + 1u64
+            break
+        }
+        if !first_field {
+            if json.byte(pos) != J_COMMA {
+                return .Err(.MalformedJson)
+            }
+            pos = pos + 1u64
+            skip_ws(json, mut pos)
+        }
+        first_field = false
+        let key = parse_json_str(json, mut pos)?
+        skip_ws(json, mut pos)
+        if pos >= json.len() || json.byte(pos) != J_COLON {
+            return .Err(.MalformedJson)
+        }
+        pos = pos + 1u64
+        skip_ws(json, mut pos)
+
+        if key == "seq" {
+            if has_seq { return .Err(.MalformedJson) }
+            seq = parse_json_u64(json, mut pos)?
+            has_seq = true
+        } else if key == "source_panel" {
+            if has_source { return .Err(.MalformedJson) }
+            let v = parse_json_u64(json, mut pos)?
+            if v > 4294967295u64 { return .Err(.InvalidNumber) }
+            source_panel = v.to_u32()
+            has_source = true
+        } else if key == "target_panel" {
+            if has_target { return .Err(.MalformedJson) }
+            if pos < json.len() && json.byte(pos) == J_LOWER_N {
+                if !expect_literal(json, mut pos, "null") {
+                    return .Err(.MalformedJson)
+                }
+                target_panel = .None
+            } else {
+                let v = parse_json_u64(json, mut pos)?
+                if v > 4294967295u64 { return .Err(.InvalidNumber) }
+                target_panel = .Some(v.to_u32())
+            }
+            has_target = true
+        } else if key == "kind" {
+            if has_kind { return .Err(.MalformedJson) }
+            let ks = parse_json_str(json, mut pos)?
+            kind = SpatialIntentKind.from_str(ks)?
+            has_kind = true
+        } else if key == "entity_id" {
+            if has_entity { return .Err(.MalformedJson) }
+            let es = parse_json_str(json, mut pos)?
+            validate_field(es)?
+            entity_id = move es
+            has_entity = true
+        } else if key == "payload" {
+            if has_payload { return .Err(.MalformedJson) }
+            let ps = parse_json_str(json, mut pos)?
+            validate_field(ps)?
+            payload = move ps
+            has_payload = true
+        } else if key == "priority" {
+            if has_priority { return .Err(.MalformedJson) }
+            let v = parse_json_u64(json, mut pos)?
+            if v > 255u64 { return .Err(.InvalidNumber) }
+            priority = v.to_u8()
+            has_priority = true
+        } else if key == "hop_depth" {
+            if has_hop { return .Err(.MalformedJson) }
+            let v = parse_json_u64(json, mut pos)?
+            if v > 255u64 { return .Err(.InvalidNumber) }
+            hop_depth = v.to_u8()
+            has_hop = true
+        } else {
+            return .Err(.MalformedJson)
+        }
+    }
+
+    skip_ws(json, mut pos)
+    if pos != json.len() {
+        return .Err(.MalformedJson)
+    }
+    if !has_seq || !has_source || !has_target || !has_kind || !has_entity || !has_payload || !has_priority || !has_hop {
+        return .Err(.MissingField)
+    }
+    .Ok(SpatialIntent {
+        seq: seq,
+        source_panel: source_panel,
+        target_panel: target_panel,
+        kind: kind,
+        entity_id: entity_id,
+        payload: payload,
+        priority: priority,
+        hop_depth: hop_depth,
+    })
+}
+
+priv fn fmt_panel_id(prefix: str, panel_id: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str(prefix)
+    push_u64_dec(mut out, panel_id.to_u64())
+    out.into_str_lossy()
+}
+
+/// Maps any `SpatialIntent` deterministically onto a `bm_agent_control.AgentAction`
+/// so human console interactions and AI agent actions execute the exact same surface controls.
+pub fn intent_to_agent_action(intent: SpatialIntent) -> bm_agent_control.AgentAction {
+    let target = match intent.target_panel {
+        .Some(tid) => tid,
+        .None => intent.source_panel,
+    }
+    match intent.kind {
+        .FocusEntity => .SetText { id: "console.focus_entity", text: intent.entity_id.clone() },
+        .OpenView => .SetText { id: fmt_panel_id("panel.view.", target), text: intent.entity_id.clone() },
+        .FilterLogs => .SetText { id: "console.logs.filter", text: intent.entity_id.clone() },
+        .SoloCamera => .Click { id: fmt_panel_id("console.camera.solo.", target) },
+        .AckAlert => .Click { id: fmt_panel_id("console.alert.ack.", target) },
+        .PivotToPanel => .Navigate { page: fmt_panel_id("panel_", target) },
+        .InspectPanel => .Focus { id: fmt_panel_id("panel.", target) },
+        .ExitInspect => .KeyPress { key: "Escape" },
+        .SetPanelParam => .SetText { id: fmt_panel_id("panel.param.", target), text: intent.payload.clone() },
+        .ResetConsole => .Click { id: "console.reset" },
+    }
+}
+
+/// Formats `intent` as a single-line `bm_agent_control` command string accepted by `parse_action_command`.
+pub fn intent_to_agent_command(intent: SpatialIntent) -> str {
+    let act = intent_to_agent_action(intent)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    match act {
+        .Click { id } => {
+            out.push_str("click ")
+            out.push_str(id)
+        }
+        .SetText { id, text } => {
+            out.push_str("text ")
+            out.push_str(id)
+            out.push_byte(J_SPACE)
+            out.push_str(text)
+        }
+        .Navigate { page } => {
+            out.push_str("nav ")
+            out.push_str(page)
+        }
+        .Focus { id } => {
+            out.push_str("focus ")
+            out.push_str(id)
+        }
+        .KeyPress { key } => {
+            out.push_str("key ")
+            out.push_str(key)
+        }
+        _ => {
+            out.push_str("click console.reset")
+        }
+    }
+    out.into_str_lossy()
+}

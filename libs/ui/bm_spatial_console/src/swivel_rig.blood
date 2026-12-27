@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+priv const RIG_DEG_TO_RAD: f64 = 0.017453292519943295f64
+/// Minimum seated neck yaw envelope (`-120 deg`).
+pub const NECK_MIN_YAW_RAD: f32 = -2.0943951f32
+/// Maximum seated neck yaw envelope (`+120 deg`).
+pub const NECK_MAX_YAW_RAD: f32 = 2.0943951f32
+/// Minimum seated neck pitch envelope (`-42 deg`).
+pub const NECK_MIN_PITCH_RAD: f32 = -0.7330383f32
+/// Maximum seated neck pitch envelope (`+38 deg`).
+pub const NECK_MAX_PITCH_RAD: f32 = 0.6632251f32
+/// Default dielectric glass glare factor in free swivel or bookmark overview.
+pub const GLARE_FREE_SWIVEL: f32 = 1.0f32
+/// Reduced glass glare factor while leaning into `InspectDetent`.
+pub const GLARE_INSPECT_DETENT: f32 = 0.15f32
+/// Maximum simulation step accepted per `SwivelChairRig.step` call.
+pub const RIG_MAX_DT_S: f32 = 0.1f32
+/// Default critically damped spring angular frequency (`rad/s`).
+pub const DEFAULT_RIG_OMEGA: f32 = 12.0f32
+
+/// Operating mode of the seated swivel-chair camera state machine.
+@derive(Copy, Eq, Show)
+pub enum OperatorMode {
+    SwivelFree,
+    BookmarkFocus(u32),
+    InspectDetent(u32),
+}
+
+/// Non-hijacking ambient alert severity delivered to the operator rig.
+@derive(Copy, Eq, Show)
+pub enum AlertSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+priv fn severity_rank(s: AlertSeverity) -> u8 {
+    match s {
+        .Info => 1u8,
+        .Warning => 2u8,
+        .Critical => 3u8,
+    }
+}
+
+/// Ergonomic camera bookmark bound to a console monitor and hotkey slot.
+@derive(Copy, Show)
+pub struct CameraBookmark {
+    pub panel_id: u32,
+    pub key_slot: u8,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub focus_dist_m: f32,
+    pub inspect_dist_m: f32,
+    pub fov_rad: f32,
+}
+
+/// Subtle diegetic alert indicator state; never steals camera control.
+@derive(Copy, Eq, Show)
+pub struct AlertHint {
+    pub panel_id: u32,
+    pub severity: AlertSeverity,
+    pub pulse_milli: u16,
+    pub active: bool,
+}
+
+/// Exact camera pose placing a monitor squarely in front of the viewport at `fill_frac`.
+@derive(Copy)
+pub struct InspectPose {
+    pub eye_pos: bm_scene3d.Vec3,
+    pub target_pos: bm_scene3d.Vec3,
+    pub distance_m: f32,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub fov_rad: f32,
+}
+
+priv fn clamp_yaw(yaw_rad: f32) -> f32 {
+    if !std.f32.is_finite(yaw_rad) {
+        return 0.0f32
+    }
+    std.f32.clamp(yaw_rad, NECK_MIN_YAW_RAD, NECK_MAX_YAW_RAD)
+}
+
+priv fn clamp_pitch(pitch_rad: f32) -> f32 {
+    if !std.f32.is_finite(pitch_rad) {
+        return 0.0f32
+    }
+    std.f32.clamp(pitch_rad, NECK_MIN_PITCH_RAD, NECK_MAX_PITCH_RAD)
+}
+
+priv fn clamp_fov(fov_rad: f32) -> f32 {
+    if !std.f32.is_finite(fov_rad) {
+        return (55.0f64 * RIG_DEG_TO_RAD).to_f32()
+    }
+    std.f32.clamp(fov_rad, 0.25f32, 2.2f32)
+}
+
+/// Computes exact inspect distance `max(d_h, d_w)` so a `(width_m, height_m)` panel fills
+/// `fill_frac` of the viewport without clipping wide or tall panels.
+pub fn compute_inspect_distance(
+    width_m: f32,
+    height_m: f32,
+    fov_rad: f32,
+    viewport_aspect: f32,
+    fill_frac: f32,
+) -> f32 {
+    let w = if std.f32.is_finite(width_m) && width_m > 0.0f32 { width_m.to_f64() } else { 1.0f64 }
+    let h = if std.f32.is_finite(height_m) && height_m > 0.0f64.to_f32() { height_m.to_f64() } else { 0.6f64 }
+    let fov = clamp_fov(fov_rad).to_f64()
+    let asp = if std.f32.is_finite(viewport_aspect) && viewport_aspect > 0.1f32 {
+        viewport_aspect.to_f64()
+    } else {
+        1.0f64
+    }
+    let fill = if std.f32.is_finite(fill_frac) {
+        std.f64.clamp(fill_frac.to_f64(), 0.1f64, 0.98f64)
+    } else {
+        0.85f64
+    }
+    let tan_half_v = std.f64.tan(fov * 0.5f64)
+    let denom_h = 2.0f64 * fill * tan_half_v
+    let denom_w = denom_h * asp
+    let d_h = h / denom_h
+    let d_w = w / denom_w
+    let d = std.f64.max(d_h, d_w)
+    std.f64.max(0.05f64, d).to_f32()
+}
+
+/// Solves an exact front-normal camera pose framing `panel_center` at `fill_frac`.
+pub fn compute_inspect_pose(
+    panel_center: bm_scene3d.Vec3,
+    panel_front_normal: bm_scene3d.Vec3,
+    width_m: f32,
+    height_m: f32,
+    fov_rad: f32,
+    viewport_aspect: f32,
+    fill_frac: f32,
+) -> InspectPose {
+    let fov = clamp_fov(fov_rad)
+    let d = compute_inspect_distance(width_m, height_m, fov, viewport_aspect, fill_frac)
+    let nx = panel_front_normal.x.to_f64()
+    let ny = panel_front_normal.y.to_f64()
+    let nz = panel_front_normal.z.to_f64()
+    let nlen = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    let (ux, uy, uz) = if std.f64.is_finite(nlen) && nlen > 1.0e-6f64 {
+        (nx / nlen, ny / nlen, nz / nlen)
+    } else {
+        (0.0f64, 0.0f64, 1.0f64)
+    }
+    let eye = bm_scene3d.Vec3.new(
+        (panel_center.x.to_f64() + ux * d.to_f64()).to_f32(),
+        (panel_center.y.to_f64() + uy * d.to_f64()).to_f32(),
+        (panel_center.z.to_f64() + uz * d.to_f64()).to_f32(),
+    )
+    // Look direction is opposite the panel front normal (`-u`), matching `-Z` forward convention.
+    let look_x = 0.0f64 - ux
+    let look_y = 0.0f64 - uy
+    let look_z = 0.0f64 - uz
+    let yaw = std.f64.atan2(look_x, 0.0f64 - look_z).to_f32()
+    let pitch = std.f64.asin(std.f64.clamp(look_y, -1.0f64, 1.0f64)).to_f32()
+    InspectPose {
+        eye_pos: eye,
+        target_pos: panel_center,
+        distance_m: d,
+        yaw_rad: clamp_yaw(yaw),
+        pitch_rad: clamp_pitch(pitch),
+        fov_rad: fov,
+    }
+}
+
+// Exact analytical critically damped spring (zeta = 1.0): zero overshoot for any dt > 0.
+priv fn spring_step_cd(x: f64, v: f64, target: f64, omega: f64, dt: f64) -> (f64, f64) {
+    let e = std.f64.exp(0.0f64 - omega * dt)
+    let d = x - target
+    let temp = (v + omega * d) * dt
+    let next_x = target + (d + temp) * e
+    let next_v = (v - omega * temp) * e
+    if std.f64.abs(next_x - target) < 1.0e-6f64 && std.f64.abs(next_v) < 1.0e-6f64 {
+        (target, 0.0f64)
+    } else {
+        (next_x, next_v)
+    }
+}
+
+/// Seated swivel-chair camera rig with neck envelope clamps, critically damped transitions,
+/// interrupt safety, non-hijacking alert hints, and inspect-detent glass glare fade.
+pub struct SwivelChairRig {
+    pub mode: OperatorMode,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub dist_m: f32,
+    pub fov_rad: f32,
+    pub omega: f32,
+    target_yaw: f64,
+    target_pitch: f64,
+    target_dist: f64,
+    target_fov: f64,
+    target_glare: f64,
+    vel_yaw: f64,
+    vel_pitch: f64,
+    vel_dist: f64,
+    vel_fov: f64,
+    vel_glare: f64,
+    glare_factor: f64,
+    dragging: bool,
+    bookmarks: Vec<CameraBookmark>,
+    alert: Option<AlertHint>,
+    alert_pulse: f64,
+}
+
+/// Creates a `SwivelChairRig` centered forward in `SwivelFree` mode.
+pub fn SwivelChairRig.new() -> SwivelChairRig {
+    let default_fov = (55.0f64 * RIG_DEG_TO_RAD).to_f32()
+    SwivelChairRig {
+        mode: .SwivelFree,
+        yaw_rad: 0.0f32,
+        pitch_rad: 0.0f32,
+        dist_m: 1.8f32,
+        fov_rad: default_fov,
+        omega: DEFAULT_RIG_OMEGA,
+        target_yaw: 0.0f64,
+        target_pitch: 0.0f64,
+        target_dist: 1.8f64,
+        target_fov: default_fov.to_f64(),
+        target_glare: GLARE_FREE_SWIVEL.to_f64(),
+        vel_yaw: 0.0f64,
+        vel_pitch: 0.0f64,
+        vel_dist: 0.0f64,
+        vel_fov: 0.0f64,
+        vel_glare: 0.0f64,
+        glare_factor: GLARE_FREE_SWIVEL.to_f64(),
+        dragging: false,
+        bookmarks: [],
+        alert: .None,
+        alert_pulse: 0.0f64,
+    }
+}
+
+priv fn zero_velocities(mut rig: SwivelChairRig) {
+    rig.vel_yaw = 0.0f64
+    rig.vel_pitch = 0.0f64
+    rig.vel_dist = 0.0f64
+    rig.vel_fov = 0.0f64
+    rig.vel_glare = 0.0f64
+}
+
+priv fn find_bookmark_index(rig: SwivelChairRig, panel_id: u32) -> Option<u64> {
+    for i in 0u64..rig.bookmarks.len() {
+        if rig.bookmarks[i].panel_id == panel_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds or replaces a clamped bookmark; returns false if distances are non-positive or non-finite.
+pub fn SwivelChairRig.add_bookmark(mut rig: SwivelChairRig, bm: CameraBookmark) -> bool {
+    if !std.f32.is_finite(bm.focus_dist_m) || bm.focus_dist_m <= 0.0f32 {
+        return false
+    }
+    if !std.f32.is_finite(bm.inspect_dist_m) || bm.inspect_dist_m <= 0.0f32 {
+        return false
+    }
+    let clean = CameraBookmark {
+        panel_id: bm.panel_id,
+        key_slot: bm.key_slot,
+        yaw_rad: clamp_yaw(bm.yaw_rad),
+        pitch_rad: clamp_pitch(bm.pitch_rad),
+        focus_dist_m: bm.focus_dist_m,
+        inspect_dist_m: bm.inspect_dist_m,
+        fov_rad: clamp_fov(bm.fov_rad),
+    }
+    match find_bookmark_index(rig, clean.panel_id) {
+        .Some(idx) => {
+            rig.bookmarks[idx] = clean
+        }
+        .None => {
+            rig.bookmarks.push(clean)
+        }
+    }
+    true
+}
+
+/// Records whether the operator is actively dragging the look camera, interrupting active springs.
+pub fn SwivelChairRig.set_dragging(mut rig: SwivelChairRig, dragging: bool) {
+    rig.dragging = dragging
+    if dragging {
+        rig.mode = .SwivelFree
+        rig.target_yaw = rig.yaw_rad.to_f64()
+        rig.target_pitch = rig.pitch_rad.to_f64()
+        rig.target_dist = rig.dist_m.to_f64()
+        rig.target_fov = rig.fov_rad.to_f64()
+        rig.target_glare = GLARE_FREE_SWIVEL.to_f64()
+        zero_velocities(mut rig)
+    }
+}
+
+/// Applies immediate clamped operator swivel deltas, interrupting any bookmark or inspect transition.
+pub fn SwivelChairRig.swivel_by(mut rig: SwivelChairRig, delta_yaw_rad: f32, delta_pitch_rad: f32) {
+    let dy = if std.f32.is_finite(delta_yaw_rad) { delta_yaw_rad } else { 0.0f32 }
+    let dp = if std.f32.is_finite(delta_pitch_rad) { delta_pitch_rad } else { 0.0f32 }
+    rig.mode = .SwivelFree
+    rig.yaw_rad = clamp_yaw(rig.yaw_rad + dy)
+    rig.pitch_rad = clamp_pitch(rig.pitch_rad + dp)
+    rig.target_yaw = rig.yaw_rad.to_f64()
+    rig.target_pitch = rig.pitch_rad.to_f64()
+    rig.target_glare = GLARE_FREE_SWIVEL.to_f64()
+    zero_velocities(mut rig)
+}
+
+/// Begins a zero-overshoot spring transition to `panel_id`'s registered bookmark.
+pub fn SwivelChairRig.focus_bookmark(mut rig: SwivelChairRig, panel_id: u32) -> bool {
+    let idx = match find_bookmark_index(rig, panel_id) {
+        .Some(i) => i,
+        .None => { return false }
+    }
+    let bm = rig.bookmarks[idx]
+    rig.dragging = false
+    rig.mode = .BookmarkFocus(panel_id)
+    rig.target_yaw = bm.yaw_rad.to_f64()
+    rig.target_pitch = bm.pitch_rad.to_f64()
+    rig.target_dist = bm.focus_dist_m.to_f64()
+    rig.target_fov = bm.fov_rad.to_f64()
+    rig.target_glare = GLARE_FREE_SWIVEL.to_f64()
+    zero_velocities(mut rig)
+    true
+}
+
+/// Transitions smoothly into `InspectDetent` framing `(width_m, height_m)` and fading glass glare.
+pub fn SwivelChairRig.enter_inspect(
+    mut rig: SwivelChairRig,
+    panel_id: u32,
+    width_m: f32,
+    height_m: f32,
+    viewport_aspect: f32,
+    fill_frac: f32,
+) -> bool {
+    if !std.f32.is_finite(width_m) || width_m <= 0.0f32 || !std.f32.is_finite(height_m) || height_m <= 0.0f32 {
+        return false
+    }
+    rig.dragging = false
+    match find_bookmark_index(rig, panel_id) {
+        .Some(idx) => {
+            let bm = rig.bookmarks[idx]
+            rig.target_yaw = bm.yaw_rad.to_f64()
+            rig.target_pitch = bm.pitch_rad.to_f64()
+            rig.target_fov = bm.fov_rad.to_f64()
+        }
+        .None => {
+            rig.target_yaw = rig.yaw_rad.to_f64()
+            rig.target_pitch = rig.pitch_rad.to_f64()
+            rig.target_fov = rig.fov_rad.to_f64()
+        }
+    }
+    let d = compute_inspect_distance(
+        width_m,
+        height_m,
+        rig.target_fov.to_f32(),
+        viewport_aspect,
+        fill_frac,
+    )
+    rig.mode = .InspectDetent(panel_id)
+    rig.target_dist = d.to_f64()
+    rig.target_glare = GLARE_INSPECT_DETENT.to_f64()
+    zero_velocities(mut rig)
+    true
+}
+
+/// Exits `InspectDetent`, restoring full glare and returning to the panel's bookmark if registered.
+pub fn SwivelChairRig.exit_inspect(mut rig: SwivelChairRig) {
+    match rig.mode {
+        .InspectDetent(pid) => {
+            match find_bookmark_index(rig, pid) {
+                .Some(idx) => {
+                    let bm = rig.bookmarks[idx]
+                    rig.mode = .BookmarkFocus(pid)
+                    rig.target_yaw = bm.yaw_rad.to_f64()
+                    rig.target_pitch = bm.pitch_rad.to_f64()
+                    rig.target_dist = bm.focus_dist_m.to_f64()
+                    rig.target_fov = bm.fov_rad.to_f64()
+                }
+                .None => {
+                    rig.mode = .SwivelFree
+                }
+            }
+            rig.target_glare = GLARE_FREE_SWIVEL.to_f64()
+            zero_velocities(mut rig)
+        }
+        _ => {}
+    }
+}
+
+/// Advances the critically damped spring state and alert pulse decay with `dt_s` clamped to `<= 0.1`.
+pub fn SwivelChairRig.step(mut rig: SwivelChairRig, dt_s: f32) {
+    if !std.f32.is_finite(dt_s) || dt_s <= 0.0f32 {
+        return
+    }
+    let dt = std.f32.clamp(dt_s, 0.0f32, RIG_MAX_DT_S).to_f64()
+    let omega = if std.f32.is_finite(rig.omega) && rig.omega > 0.1f32 {
+        rig.omega.to_f64()
+    } else {
+        DEFAULT_RIG_OMEGA.to_f64()
+    }
+
+    let (ny, vy) = spring_step_cd(rig.yaw_rad.to_f64(), rig.vel_yaw, rig.target_yaw, omega, dt)
+    let (np, vp) = spring_step_cd(rig.pitch_rad.to_f64(), rig.vel_pitch, rig.target_pitch, omega, dt)
+    let (nd, vd) = spring_step_cd(rig.dist_m.to_f64(), rig.vel_dist, rig.target_dist, omega, dt)
+    let (nf, vf) = spring_step_cd(rig.fov_rad.to_f64(), rig.vel_fov, rig.target_fov, omega, dt)
+    let (ng, vg) = spring_step_cd(rig.glare_factor, rig.vel_glare, rig.target_glare, omega, dt)
+
+    rig.yaw_rad = clamp_yaw(ny.to_f32())
+    rig.pitch_rad = clamp_pitch(np.to_f32())
+    rig.dist_m = std.f64.max(0.05f64, nd).to_f32()
+    rig.fov_rad = clamp_fov(nf.to_f32())
+    rig.glare_factor = std.f64.clamp(ng, GLARE_INSPECT_DETENT.to_f64(), GLARE_FREE_SWIVEL.to_f64())
+    rig.vel_yaw = vy
+    rig.vel_pitch = vp
+    rig.vel_dist = vd
+    rig.vel_fov = vf
+    rig.vel_glare = vg
+
+    if rig.alert_pulse > 0.0f64 {
+        rig.alert_pulse = std.f64.max(0.0f64, rig.alert_pulse - dt * 0.5f64)
+        match rig.alert {
+            .Some(a) => {
+                rig.alert = .Some(AlertHint {
+                    panel_id: a.panel_id,
+                    severity: a.severity,
+                    pulse_milli: std.f64.round(rig.alert_pulse * 1000.0f64).to_u16(),
+                    active: rig.alert_pulse > 0.0f64,
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Records a non-hijacking diegetic alert cue; never changes camera mode, angles, or targets.
+pub fn SwivelChairRig.on_alert_hint(
+    mut rig: SwivelChairRig,
+    panel_id: u32,
+    severity: AlertSeverity,
+) {
+    let keep_existing = match rig.alert {
+        .Some(cur) => cur.active && severity_rank(cur.severity) > severity_rank(severity),
+        .None => false,
+    }
+    if keep_existing {
+        return
+    }
+    rig.alert_pulse = 1.0f64
+    rig.alert = .Some(AlertHint {
+        panel_id: panel_id,
+        severity: severity,
+        pulse_milli: 1000u16,
+        active: true,
+    })
+}
+
+/// Clears any active diegetic alert hint.
+pub fn SwivelChairRig.clear_alert_hint(mut rig: SwivelChairRig) {
+    rig.alert = .None
+    rig.alert_pulse = 0.0f64
+}
+
+/// Returns the dielectric glass glare multiplier (`1.0` free swivel -> `0.15` in `InspectDetent`).
+pub fn SwivelChairRig.glass_glare_factor(rig: SwivelChairRig) -> f32 {
+    rig.glare_factor.to_f32()
+}
+
+/// Returns the current active or decaying alert hint, if any.
+pub fn SwivelChairRig.alert_hint(rig: SwivelChairRig) -> Option<AlertHint> {
+    rig.alert
+}
+
+/// Returns true when the rig is currently in `InspectDetent`.
+pub fn SwivelChairRig.is_in_inspect(rig: SwivelChairRig) -> bool {
+    match rig.mode {
+        .InspectDetent(_) => true,
+        _ => false,
+    }
+}

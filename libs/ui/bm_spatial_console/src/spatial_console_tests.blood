@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn make_desc(
+    id: u32,
+    w: u32,
+    h: u32,
+    dpr: f32,
+    cadence: PanelCadence,
+    mipmapped: bool,
+) -> PanelSurfaceDesc {
+    PanelSurfaceDesc {
+        id: id,
+        title: "Panel",
+        logical_w: w,
+        logical_h: h,
+        dpr: dpr,
+        cadence: cadence,
+        max_vram_bytes: 0u64,
+        mipmapped: mipmapped,
+    }
+}
+
+priv fn make_planar_panel(id: u32, surface_id: u32, z_pos: f32, width_m: f32, height_m: f32) -> SpatialPanel {
+    let tf = bm_scene3d.Mat4.translation(bm_scene3d.Vec3.new(0.0f32, 0.0f32, z_pos))
+    match SpatialPanel.new(
+        id,
+        surface_id,
+        tf,
+        .PlanarQuad { width_m: width_m, height_m: height_m },
+        0.02f32,
+        true,
+    ) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            SpatialPanel {
+                id: id,
+                surface_id: surface_id,
+                transform: tf,
+                geom: .PlanarQuad { width_m: width_m, height_m: height_m },
+                bezel_m: 0.02f32,
+                interactable: true,
+            }
+        }
+    }
+}
+
+test "1. Surface pool validation, RGBA8+mip estimate, and dirty rect union" {
+    assert compute_mip_levels(4u32, 4u32) == 3u32
+    // 4x4*4 = 64, 2x2*4 = 16, 1x1*4 = 4 => 84 bytes
+    assert estimate_rgba8_vram_bytes(4u32, 4u32, false) == 64u64
+    assert estimate_rgba8_vram_bytes(4u32, 4u32, true) == 84u64
+    // Non-square: 8x2*4=64, 4x1*4=16, 2x1*4=8, 1x1*4=4 => 92 bytes
+    assert estimate_rgba8_vram_bytes(8u32, 2u32, true) == 92u64
+
+    let pool = PanelSurfacePool.with_vram_budget(1024u64 * 1024u64)
+    assert match pool.register(make_desc(1u32, 0u32, 100u32, 1.0f32, .EventDriven, false)) {
+        .Err(.InvalidDimensions) => true,
+        _ => false,
+    }
+    assert match pool.register(make_desc(1u32, 100u32, 100u32, 0.0f32, .EventDriven, false)) {
+        .Err(.InvalidDpr) => true,
+        _ => false,
+    }
+    assert match pool.register(make_desc(1u32, 100u32, 100u32, 1.0f32, .CappedHz(0u32), false)) {
+        .Err(.InvalidCadence) => true,
+        _ => false,
+    }
+    assert match pool.register(make_desc(1u32, 256u32, 256u32, 1.0f32, .EventDriven, true)) {
+        .Ok(_) => true,
+        _ => false,
+    }
+    assert match pool.register(make_desc(1u32, 128u32, 128u32, 1.0f32, .EventDriven, false)) {
+        .Err(.DuplicateId) => true,
+        _ => false,
+    }
+    assert match pool.mark_dirty(1u32, PanelDirtyRect.region(10u32, 20u32, 30u32, 40u32), 0u8) {
+        .Ok(_) => true,
+        _ => false,
+    }
+    assert match pool.mark_dirty(1u32, PanelDirtyRect.region(50u32, 10u32, 20u32, 15u32), 1u8) {
+        .Ok(_) => true,
+        _ => false,
+    }
+    let jobs = pool.plan_frame(16u64, [1u32], 3u32, 1024u64 * 1024u64)
+    assert jobs.len() == 1u64
+    assert jobs[0u64].rect.x == 10u32
+    assert jobs[0u64].rect.y == 10u32
+    assert jobs[0u64].rect.w == 60u32
+    assert jobs[0u64].rect.h == 50u32
+    assert !jobs[0u64].rect.full
+    assert jobs[0u64].generate_mips
+}
+
+test "2. Surface pool idle zero-repaint, frustum sleep/wake, starvation freedom, and VRAM cap" {
+    let pool = PanelSurfacePool.new()
+    assert match pool.register(make_desc(10u32, 100u32, 100u32, 1.0f32, .EventDriven, false)) { .Ok(_) => true, _ => false }
+    assert match pool.register(make_desc(20u32, 100u32, 100u32, 1.0f32, .EventDriven, false)) { .Ok(_) => true, _ => false }
+    assert match pool.register(make_desc(30u32, 100u32, 100u32, 1.0f32, .CappedHz(10u32), false)) { .Ok(_) => true, _ => false }
+
+    // Idle EventDriven panels emit zero repaints.
+    let idle_jobs = pool.plan_frame(0u64, [10u32, 20u32], 3u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert idle_jobs.len() == 0u64
+
+    // Off-frustum sleep keeps dirty = true and wakes immediately upon re-entry.
+    assert match pool.mark_full_dirty(10u32) { .Ok(_) => true, _ => false }
+    let hidden_jobs = pool.plan_frame(16u64, [], 3u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert hidden_jobs.len() == 0u64
+    assert match pool.get_state(10u32) { .Some(s) => s.dirty && s.skip_count == 1u64, .None => false }
+    let wake_jobs = pool.plan_frame(32u64, [10u32], 3u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert wake_jobs.len() == 1u64 && wake_jobs[0u64].id == 10u32
+    assert match pool.get_state(10u32) { .Some(s) => !s.dirty && s.paint_count == 1u64, .None => false }
+
+    // CappedHz(10) respects 100 ms interval.
+    let c0 = pool.plan_frame(100u64, [30u32], 3u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert c0.len() == 1u64 && c0[0u64].id == 30u32
+    let c1 = pool.plan_frame(150u64, [30u32], 3u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert c1.len() == 0u64
+    let c2 = pool.plan_frame(200u64, [30u32], 3u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert c2.len() == 1u64 && c2[0u64].id == 30u32
+
+    // Starvation freedom: low-priority panel 20 waits under repeated high-priority alerts on panel 10,
+    // then preempts once age_ticks reaches STARVATION_AGE_THRESHOLD.
+    assert match pool.mark_dirty(20u32, PanelDirtyRect.full_rect(100u32, 100u32), 0u8) { .Ok(_) => true, _ => false }
+    for tick in 0u64..4u64 {
+        assert match pool.mark_dirty(10u32, PanelDirtyRect.full_rect(100u32, 100u32), 9u8) { .Ok(_) => true, _ => false }
+        let step_jobs = pool.plan_frame(300u64 + tick * 16u64, [10u32, 20u32], 1u32, DEFAULT_TOTAL_VRAM_BUDGET)
+        assert step_jobs.len() == 1u64 && step_jobs[0u64].id == 10u32
+    }
+    assert match pool.mark_dirty(10u32, PanelDirtyRect.full_rect(100u32, 100u32), 9u8) { .Ok(_) => true, _ => false }
+    let starved_win = pool.plan_frame(400u64, [10u32, 20u32], 1u32, DEFAULT_TOTAL_VRAM_BUDGET)
+    assert starved_win.len() == 1u64 && starved_win[0u64].id == 20u32
+
+    // Hard VRAM budget enforcement: each 100x100 RGBA8 panel is 40,000 bytes.
+    assert match pool.mark_full_dirty(10u32) { .Ok(_) => true, _ => false }
+    assert match pool.mark_full_dirty(20u32) { .Ok(_) => true, _ => false }
+    let vram_jobs = pool.plan_frame(500u64, [10u32, 20u32], 3u32, 50000u64)
+    assert vram_jobs.len() == 1u64
+}
+
+test "3. PlanarQuad and CylindricalArc ray-to-UV round-trip, backface, grazing, and tie-break" {
+    // Degenerate geometry rejected.
+    assert match PanelGeometry.validate(.PlanarQuad { width_m: 0.0f32, height_m: 1.0f32 }) {
+        .Err(.InvalidWidth) => true,
+        _ => false,
+    }
+    assert match PanelGeometry.validate(.CylindricalArc { radius_m: -1.0f32, arc_rad: 1.0f32, height_m: 1.0f32, concave: true }) {
+        .Err(.InvalidRadius) => true,
+        _ => false,
+    }
+
+    // PlanarQuad hit round-trip accuracy < 1e-4.
+    let quads = [make_planar_panel(1u32, 101u32, -2.0f32, 2.0f32, 1.0f32)]
+    let hit_q = raycast_panels(
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        bm_scene3d.Vec3.new(0.5f32, 0.25f32, -2.0f32),
+        quads,
+    )
+    assert match hit_q {
+        .Some(h) => {
+            approx_f32(h.u, 0.75f32, 1.0e-4f32)
+                && approx_f32(h.v, 0.25f32, 1.0e-4f32)
+                && approx_f32(h.local_x, 0.5f32, 1.0e-4f32)
+                && approx_f32(h.local_y, 0.25f32, 1.0e-4f32)
+                && approx_f32(h.world_normal.z, 1.0f32, 1.0e-4f32)
+        }
+        .None => false,
+    }
+
+    // Backface & grazing rejection on PlanarQuad.
+    assert match raycast_panels(
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, -3.0f32),
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        quads,
+    ) {
+        .None => true,
+        .Some(_) => false,
+    }
+    assert match raycast_panels(
+        bm_scene3d.Vec3.new(-3.0f32, 0.0f32, -2.0f32),
+        bm_scene3d.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        quads,
+    ) {
+        .None => true,
+        .Some(_) => false,
+    }
+
+    // Deterministic tie-break for coplanar overlapping panels: lower panel_id wins.
+    let q_hi = make_planar_panel(9u32, 109u32, -2.0f32, 2.0f32, 1.0f32)
+    let q_lo = make_planar_panel(3u32, 103u32, -2.0f32, 2.0f32, 1.0f32)
+    assert match raycast_panels(
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        [q_hi, q_lo],
+    ) {
+        .Some(h) => h.panel_id == 3u32,
+        .None => false,
+    }
+
+    // Concave CylindricalArc ray-to-UV round-trip (< 1e-4) & backface rejection.
+    let arc_rad = 1.2f64
+    let r = 2.0f64
+    let h_cyl = 1.0f64
+    let cyl = match SpatialPanel.new(
+        5u32,
+        105u32,
+        bm_scene3d.Mat4.identity(),
+        .CylindricalArc { radius_m: r.to_f32(), arc_rad: arc_rad.to_f32(), height_m: h_cyl.to_f32(), concave: true },
+        0.02f32,
+        true,
+    ) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let theta = 0.3f64
+    let y_target = 0.2f64
+    let dir_c = bm_scene3d.Vec3.new(
+        (r * std.f64.sin(theta)).to_f32(),
+        y_target.to_f32(),
+        (0.0f64 - r * std.f64.cos(theta)).to_f32(),
+    )
+    let expected_u = ((theta + arc_rad * 0.5f64) / arc_rad).to_f32()
+    let expected_v = ((h_cyl * 0.5f64 - y_target) / h_cyl).to_f32()
+    let cyls = [cyl]
+    assert match raycast_panels(bm_scene3d.Vec3.zero(), dir_c, cyls) {
+        .Some(h) => {
+            approx_f32(h.u, expected_u, 1.0e-4f32)
+                && approx_f32(h.v, expected_v, 1.0e-4f32)
+                && approx_f32(h.local_x, (r * theta).to_f32(), 1.0e-4f32)
+        }
+        .None => false,
+    }
+    // Shooting into concave cylinder from behind is rejected.
+    assert match raycast_panels(
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, -3.5f32),
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+        cyls,
+    ) {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+test "4. Pointer capture off-bezel clamping, scroll arbitration, and keyboard/IME focus matrix" {
+    let panels = [make_planar_panel(7u32, 70u32, -2.0f32, 2.0f32, 1.0f32)]
+    let router = SpatialInputRouter.new()
+    router.register_surface_extent(PanelSurfaceExtent {
+        surface_id: 70u32,
+        logical_w: 1000.0f32,
+        logical_h: 500.0f32,
+        scrollable: true,
+        cursor_kind: .Pointer,
+    })
+
+    // No hover -> scroll goes to console camera.
+    assert match router.route_scroll(0.0f32, -12.0f32) {
+        .ConsoleCamera { dx: _, dy } => approx_f32(dy, -12.0f32, 1.0e-4f32),
+        _ => false,
+    }
+
+    let down = router.on_pointer_down(
+        bm_scene3d.Vec3.zero(),
+        bm_scene3d.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+        panels,
+    )
+    assert match down {
+        .PanelEvent { panel_id, captured, clamped, logical_x, logical_y, .. } => {
+            panel_id == 7u32 && captured && !clamped
+                && approx_f32(logical_x, 500.0f32, 0.5f32)
+                && approx_f32(logical_y, 250.0f32, 0.5f32)
+        }
+        .Miss => false,
+    }
+
+    // Hovering scrollable panel routes scroll to panel.
+    assert match router.route_scroll(1.0f32, 4.0f32) {
+        .PanelHovered { panel_id, dy, .. } => panel_id == 7u32 && approx_f32(dy, 4.0f32, 1.0e-4f32),
+        _ => false,
+    }
+
+    // Drag far off the right/top bezel -> stays captured and clamps to [logical_w, 0].
+    let drag = router.on_pointer_move(
+        bm_scene3d.Vec3.zero(),
+        bm_scene3d.Vec3.new(4.0f32, 4.0f32, -2.0f32),
+        panels,
+    )
+    assert match drag {
+        .PanelEvent { panel_id, captured, clamped, logical_x, logical_y, .. } => {
+            panel_id == 7u32 && captured && clamped
+                && approx_f32(logical_x, 1000.0f32, 1.0e-3f32)
+                && approx_f32(logical_y, 0.0f32, 1.0e-3f32)
+        }
+        .Miss => false,
+    }
+
+    // Keyboard & IME matrix: PanelFocused routes text & keys; first Esc releases focus before exiting inspect.
+    assert match router.route_key(KeyRouteEvent { key_code: 65u32, is_esc: false, in_inspect_detent: true, is_text_or_ime: true }) {
+        .ToPanel { panel_id, key_code, is_text } => panel_id == 7u32 && key_code == 65u32 && is_text,
+        _ => false,
+    }
+    assert match router.route_key(KeyRouteEvent { key_code: 27u32, is_esc: true, in_inspect_detent: true, is_text_or_ime: false }) {
+        .ReleasedPanelFocus { panel_id } => panel_id == 7u32,
+        _ => false,
+    }
+    assert match router.route_key(KeyRouteEvent { key_code: 65u32, is_esc: false, in_inspect_detent: true, is_text_or_ime: true }) {
+        .Ignored => true,
+        _ => false,
+    }
+    assert match router.route_key(KeyRouteEvent { key_code: 27u32, is_esc: true, in_inspect_detent: true, is_text_or_ime: false }) {
+        .ExitInspectRequested => true,
+        _ => false,
+    }
+    assert match router.route_key(KeyRouteEvent { key_code: 49u32, is_esc: false, in_inspect_detent: false, is_text_or_ime: false }) {
+        .ToConsole { key_code } => key_code == 49u32,
+        _ => false,
+    }
+
+    // Release drops capture cleanly.
+    let _up = router.on_pointer_up(
+        bm_scene3d.Vec3.zero(),
+        bm_scene3d.Vec3.new(4.0f32, 4.0f32, -2.0f32),
+        panels,
+    )
+    assert match router.captured_panel() { .None => true, .Some(_) => false }
+}
+
+test "5. SwivelChairRig spring zero-overshoot, neck clamp, inspect framing, glare fade, and non-hijack alerts" {
+    // Wide panel in narrow portrait viewport uses d_w; tall panel in wide viewport uses d_h.
+    let denom_h = 2.0f64 * 0.85f64 * std.f64.tan(0.5f64)
+    let d_wide = compute_inspect_distance(2.0f32, 0.5f32, 1.0f32, 0.5f32, 0.85f32)
+    let d_tall = compute_inspect_distance(0.5f32, 2.0f32, 1.0f32, 2.0f32, 0.85f32)
+    assert approx_f32(d_wide, (4.0f64 / denom_h).to_f32(), 1.0e-3f32)
+    assert approx_f32(d_tall, (2.0f64 / denom_h).to_f32(), 1.0e-3f32)
+    assert approx_f32(d_wide, 2.0f32 * d_tall, 1.0e-3f32)
+
+    let rig = SwivelChairRig.new()
+    assert rig.add_bookmark(CameraBookmark {
+        panel_id: 2u32,
+        key_slot: 2u8,
+        yaw_rad: 5.0f32, // must clamp to +120 deg
+        pitch_rad: -5.0f32, // must clamp to -42 deg
+        focus_dist_m: 1.5f32,
+        inspect_dist_m: 0.9f32,
+        fov_rad: 1.0f32,
+    })
+
+    // Spring transitions monotonically with zero overshoot.
+    assert rig.focus_bookmark(2u32)
+    let prev_yaw = rig.yaw_rad
+    for _step in 0u64..80u64 {
+        rig.step(0.016f32)
+        assert rig.yaw_rad >= prev_yaw - 1.0e-5f32
+        assert rig.yaw_rad <= NECK_MAX_YAW_RAD + 1.0e-5f32
+        assert rig.pitch_rad >= NECK_MIN_PITCH_RAD - 1.0e-5f32
+        prev_yaw = rig.yaw_rad
+    }
+    assert approx_f32(rig.yaw_rad, NECK_MAX_YAW_RAD, 1.0e-3f32)
+    assert approx_f32(rig.pitch_rad, NECK_MIN_PITCH_RAD, 1.0e-3f32)
+
+    // InspectDetent fades glare toward 0.15 and alert hint never hijacks camera state.
+    assert rig.enter_inspect(2u32, 1.6f32, 0.9f32, 1.7777f32, 0.85f32)
+    assert rig.is_in_inspect()
+    let mode_before = rig.mode
+    let yaw_before = rig.yaw_rad
+    rig.on_alert_hint(9u32, .Critical)
+    assert rig.mode == mode_before
+    assert approx_f32(rig.yaw_rad, yaw_before, 1.0e-6f32)
+    // Lower severity info alert must not overwrite an active critical hint.
+    rig.on_alert_hint(4u32, .Info)
+    assert match rig.alert_hint() {
+        .Some(a) => a.panel_id == 9u32 && a.severity == .Critical && a.active,
+        .None => false,
+    }
+    for _step in 0u64..80u64 {
+        rig.step(0.05f32)
+    }
+    assert approx_f32(rig.glass_glare_factor(), GLARE_INSPECT_DETENT, 1.0e-3f32)
+    assert match rig.alert_hint() {
+        .Some(a) => !a.active,
+        .None => false,
+    }
+
+    // Dragging interrupts InspectDetent immediately into SwivelFree and ignores alert hijack.
+    rig.set_dragging(true)
+    assert rig.mode == .SwivelFree
+    rig.on_alert_hint(4u32, .Info)
+    assert rig.mode == .SwivelFree
+    assert match rig.alert_hint() {
+        .Some(a) => a.panel_id == 4u32 && a.severity == .Info && a.active,
+        .None => false,
+    }
+}
+
+test "6. SpatialIntentBus fan-out, overflow accounting, cycle guard, JSON round-trip, and agent parity" {
+    let bus = match SpatialIntentBus.with_capacity(2u64) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    bus.subscribe(3u32, .FocusEntity)
+    bus.subscribe(1u32, .FocusEntity)
+    bus.subscribe(0u32, .FocusEntity) // emitter must not receive echo
+
+    let s1 = match bus.emit(0u32, .None, .FocusEntity, "DOOR-A1", "first", 1u8) { .Ok(s) => s, .Err(_) => 0u64 }
+    let s2 = match bus.emit(0u32, .None, .FocusEntity, "DOOR-B2", "second", 2u8) { .Ok(s) => s, .Err(_) => 0u64 }
+    let s3 = match bus.emit(0u32, .None, .FocusEntity, "RELAY-04", "third", 3u8) { .Ok(s) => s, .Err(_) => 0u64 }
+    assert s1 == 1u64 && s2 == 2u64 && s3 == 3u64
+    assert bus.queued_len() == 2u64
+    assert bus.dropped_count() == 1u64
+
+    // Deterministic fan-out order: ascending recipient panel_id (1 then 3), oldest surviving seq first (2 then 3).
+    let deliveries = bus.drain()
+    assert deliveries.len() == 4u64
+    assert deliveries[0u64].recipient_panel == 1u32 && deliveries[0u64].intent.seq == 2u64
+    assert deliveries[1u64].recipient_panel == 3u32 && deliveries[1u64].intent.seq == 2u64
+    assert deliveries[2u64].recipient_panel == 1u32 && deliveries[2u64].intent.seq == 3u64
+    assert deliveries[3u64].recipient_panel == 3u32 && deliveries[3u64].intent.seq == 3u64
+
+    // Cycle guard rejects repeated (seq, source_panel) and hop_depth > MAX_HOP_DEPTH.
+    assert match bus.relay(s3, 0u32, .Some(1u32), .FilterLogs, "RELAY-04", "", 1u8, 1u8) {
+        .Err(.CycleDetected) => true,
+        _ => false,
+    }
+    assert match bus.relay(s3, 1u32, .Some(2u32), .FilterLogs, "RELAY-04", "", 1u8, MAX_HOP_DEPTH + 1u8) {
+        .Err(.HopDepthExceeded) => true,
+        _ => false,
+    }
+    assert match bus.relay(s3, 1u32, .Some(2u32), .FilterLogs, "RELAY-04", "", 1u8, 1u8) {
+        .Ok(seq) => seq == s3,
+        _ => false,
+    }
+
+    // JSON encode/decode round-trip with quotes, backslashes, and newline escaping.
+    let sample = SpatialIntent {
+        seq: 42u64,
+        source_panel: 0u32,
+        target_panel: .Some(2u32),
+        kind: .SetPanelParam,
+        entity_id: "DOOR-\"B2\"",
+        payload: "line1\\next\nline2",
+        priority: 7u8,
+        hop_depth: 1u8,
+    }
+    let encoded = encode_intent_json(sample)
+    let decoded = match decode_intent_json(encoded) {
+        .Ok(it) => it,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert decoded.seq == 42u64
+    assert decoded.source_panel == 0u32
+    assert match decoded.target_panel { .Some(t) => t == 2u32, .None => false }
+    assert decoded.kind == .SetPanelParam
+    assert decoded.entity_id == "DOOR-\"B2\""
+    assert decoded.payload == "line1\\next\nline2"
+    assert decoded.priority == 7u8
+    assert decoded.hop_depth == 1u8
+
+    // Malformed / missing fields rejected.
+    assert match decode_intent_json("{\"seq\":1}") {
+        .Err(.MissingField) => true,
+        _ => false,
+    }
+
+    // Agent control command parity round-trips through bm_agent_control.parse_action_command.
+    let pivot = SpatialIntent {
+        seq: 7u64,
+        source_panel: 0u32,
+        target_panel: .Some(4u32),
+        kind: .PivotToPanel,
+        entity_id: "",
+        payload: "",
+        priority: 1u8,
+        hop_depth: 0u8,
+    }
+    let cmd = intent_to_agent_command(pivot)
+    assert match bm_agent_control.parse_action_command(cmd) {
+        .Ok(.Navigate { page }) => page == "panel_4",
+        _ => false,
+    }
+    let exit_cmd = intent_to_agent_command(SpatialIntent {
+        seq: 8u64,
+        source_panel: 4u32,
+        target_panel: .None,
+        kind: .ExitInspect,
+        entity_id: "",
+        payload: "",
+        priority: 1u8,
+        hop_depth: 0u8,
+    })
+    assert match bm_agent_control.parse_action_command(exit_cmd) {
+        .Ok(.KeyPress { key }) => key == "Escape",
+        _ => false,
+    }
+}

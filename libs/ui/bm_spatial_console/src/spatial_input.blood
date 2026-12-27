@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+priv const RAY_PI: f64 = 3.14159265358979323846f64
+priv const RAY_TAU: f64 = 6.28318530717958647692f64
+priv const GRAZING_EPS: f64 = 1.0e-6f64
+priv const DET_EPS: f64 = 1.0e-9f64
+priv const MIN_T_WORLD: f64 = 1.0e-5f64
+priv const TIE_BREAK_EPS: f64 = 1.0e-5f64
+
+/// Fail-closed validation error for spatial panel geometry and mounting transforms.
+@derive(Copy, Eq, Show)
+pub enum PanelGeomError {
+    InvalidWidth,
+    InvalidHeight,
+    InvalidRadius,
+    InvalidArc,
+    InvalidBezel,
+    InvalidTransform,
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn PanelGeomError.code(err: PanelGeomError) -> str {
+    match err {
+        .InvalidWidth => "invalid_width",
+        .InvalidHeight => "invalid_height",
+        .InvalidRadius => "invalid_radius",
+        .InvalidArc => "invalid_arc",
+        .InvalidBezel => "invalid_bezel",
+        .InvalidTransform => "invalid_transform",
+    }
+}
+
+/// Geometric shape of a mounted virtual UI panel in panel local space.
+///
+/// Local space uses `+X` right, `+Y` up, and `-Z` forward from a seated operator at the origin.
+/// Planar quads lie on `z = 0` with front normal `+Z`. Cylindrical arcs wrap around the `Y`
+/// axis centered at `theta = 0` (`(0, y, -radius_m)`), spanning `[-arc_rad / 2, +arc_rad / 2]`.
+@derive(Copy, Show)
+pub enum PanelGeometry {
+    PlanarQuad { width_m: f32, height_m: f32 },
+    CylindricalArc { radius_m: f32, arc_rad: f32, height_m: f32, concave: bool },
+}
+
+/// Validates finite, strictly positive panel dimensions and arc span.
+pub fn PanelGeometry.validate(geom: PanelGeometry) -> Result<(), PanelGeomError> {
+    match geom {
+        .PlanarQuad { width_m, height_m } => {
+            if !std.f32.is_finite(width_m) || width_m <= 0.0f32 {
+                return .Err(.InvalidWidth)
+            }
+            if !std.f32.is_finite(height_m) || height_m <= 0.0f32 {
+                return .Err(.InvalidHeight)
+            }
+            .Ok(())
+        }
+        .CylindricalArc { radius_m, arc_rad, height_m, concave: _ } => {
+            if !std.f32.is_finite(radius_m) || radius_m <= 0.0f32 {
+                return .Err(.InvalidRadius)
+            }
+            let arc = arc_rad.to_f64()
+            if !std.f64.is_finite(arc) || arc <= 0.0f64 || arc > RAY_TAU + 1.0e-6f64 {
+                return .Err(.InvalidArc)
+            }
+            if !std.f32.is_finite(height_m) || height_m <= 0.0f32 {
+                return .Err(.InvalidHeight)
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Spatial mount binding a logical panel surface to a 3D transform and display geometry.
+pub struct SpatialPanel {
+    pub id: u32,
+    pub surface_id: u32,
+    pub transform: bm_scene3d.Mat4,
+    pub geom: PanelGeometry,
+    pub bezel_m: f32,
+    pub interactable: bool,
+}
+
+/// Validates geometry, bezel width, and matrix invertibility before creating a `SpatialPanel`.
+pub fn SpatialPanel.new(
+    id: u32,
+    surface_id: u32,
+    transform: bm_scene3d.Mat4,
+    geom: PanelGeometry,
+    bezel_m: f32,
+    interactable: bool,
+) -> Result<SpatialPanel, PanelGeomError> {
+    PanelGeometry.validate(geom)?
+    if !std.f32.is_finite(bezel_m) || bezel_m < 0.0f32 {
+        return .Err(.InvalidBezel)
+    }
+    match invert_affine_f64(transform) {
+        .Some(_) => {}
+        .None => { return .Err(.InvalidTransform) }
+    }
+    .Ok(SpatialPanel {
+        id: id,
+        surface_id: surface_id,
+        transform: transform,
+        geom: geom,
+        bezel_m: bezel_m,
+        interactable: interactable,
+    })
+}
+
+/// Analytic intersection result in world and panel UV space.
+///
+/// `u` runs `0..1` left-to-right across the viewed front face, `v` runs `0..1` top-to-bottom.
+/// `local_x` and `local_y` are panel-local coordinates in meters (`x, y` on planar quads;
+/// signed arc-length `radius_m * theta` and `y` on cylindrical arcs).
+@derive(Copy)
+pub struct PanelHit {
+    pub panel_id: u32,
+    pub surface_id: u32,
+    pub t_world: f32,
+    pub world_pos: bm_scene3d.Vec3,
+    pub world_normal: bm_scene3d.Vec3,
+    pub u: f32,
+    pub v: f32,
+    pub local_x: f32,
+    pub local_y: f32,
+}
+
+@derive(Copy)
+priv struct V3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+priv fn v3_new(x: f64, y: f64, z: f64) -> V3 {
+    V3 { x: x, y: y, z: z }
+}
+
+priv fn v3_from(v: bm_scene3d.Vec3) -> V3 {
+    V3 { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() }
+}
+
+priv fn v3_to(v: V3) -> bm_scene3d.Vec3 {
+    bm_scene3d.Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+priv fn v3_is_finite(v: V3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+priv fn v3_add(a: V3, b: V3) -> V3 {
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn v3_sub(a: V3, b: V3) -> V3 {
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn v3_scale(a: V3, s: f64) -> V3 {
+    V3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+priv fn v3_dot(a: V3, b: V3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn v3_len(a: V3) -> f64 {
+    std.f64.sqrt(v3_dot(a, a))
+}
+
+priv fn v3_normalize(a: V3) -> Option<V3> {
+    if !v3_is_finite(a) {
+        return .None
+    }
+    let len = v3_len(a)
+    if !std.f64.is_finite(len) || len <= GRAZING_EPS {
+        return .None
+    }
+    .Some(v3_scale(a, 1.0f64 / len))
+}
+
+priv struct InvAffine {
+    // Inverse upper 3x3 rows (row-major).
+    r00: f64, r01: f64, r02: f64,
+    r10: f64, r11: f64, r12: f64,
+    r20: f64, r21: f64, r22: f64,
+    tx: f64, ty: f64, tz: f64,
+}
+
+priv fn mat4_is_finite(m: bm_scene3d.Mat4) -> bool {
+    std.f32.is_finite(m.c0.x) && std.f32.is_finite(m.c0.y) && std.f32.is_finite(m.c0.z) && std.f32.is_finite(m.c0.w)
+        && std.f32.is_finite(m.c1.x) && std.f32.is_finite(m.c1.y) && std.f32.is_finite(m.c1.z) && std.f32.is_finite(m.c1.w)
+        && std.f32.is_finite(m.c2.x) && std.f32.is_finite(m.c2.y) && std.f32.is_finite(m.c2.z) && std.f32.is_finite(m.c2.w)
+        && std.f32.is_finite(m.c3.x) && std.f32.is_finite(m.c3.y) && std.f32.is_finite(m.c3.z) && std.f32.is_finite(m.c3.w)
+}
+
+priv fn invert_affine_f64(m: bm_scene3d.Mat4) -> Option<InvAffine> {
+    if !mat4_is_finite(m) {
+        return .None
+    }
+    let a00 = m.c0.x.to_f64()
+    let a10 = m.c0.y.to_f64()
+    let a20 = m.c0.z.to_f64()
+    let a01 = m.c1.x.to_f64()
+    let a11 = m.c1.y.to_f64()
+    let a21 = m.c1.z.to_f64()
+    let a02 = m.c2.x.to_f64()
+    let a12 = m.c2.y.to_f64()
+    let a22 = m.c2.z.to_f64()
+
+    let c00 = a11 * a22 - a12 * a21
+    let c01 = a12 * a20 - a10 * a22
+    let c02 = a10 * a21 - a11 * a20
+    let det = a00 * c00 + a01 * c01 + a02 * c02
+    if !std.f64.is_finite(det) || std.f64.abs(det) < DET_EPS {
+        return .None
+    }
+    let inv_det = 1.0f64 / det
+    .Some(InvAffine {
+        r00: c00 * inv_det,
+        r01: (a02 * a21 - a01 * a22) * inv_det,
+        r02: (a01 * a12 - a02 * a11) * inv_det,
+        r10: c01 * inv_det,
+        r11: (a00 * a22 - a02 * a20) * inv_det,
+        r12: (a02 * a10 - a00 * a12) * inv_det,
+        r20: c02 * inv_det,
+        r21: (a01 * a20 - a00 * a21) * inv_det,
+        r22: (a00 * a11 - a01 * a10) * inv_det,
+        tx: m.c3.x.to_f64(),
+        ty: m.c3.y.to_f64(),
+        tz: m.c3.z.to_f64(),
+    })
+}
+
+priv fn transform_point_world(m: bm_scene3d.Mat4, p: V3) -> V3 {
+    v3_new(
+        m.c0.x.to_f64() * p.x + m.c1.x.to_f64() * p.y + m.c2.x.to_f64() * p.z + m.c3.x.to_f64(),
+        m.c0.y.to_f64() * p.x + m.c1.y.to_f64() * p.y + m.c2.y.to_f64() * p.z + m.c3.y.to_f64(),
+        m.c0.z.to_f64() * p.x + m.c1.z.to_f64() * p.y + m.c2.z.to_f64() * p.z + m.c3.z.to_f64(),
+    )
+}
+
+priv fn transform_point_local(inv: InvAffine, p: V3) -> V3 {
+    let px = p.x - inv.tx
+    let py = p.y - inv.ty
+    let pz = p.z - inv.tz
+    v3_new(
+        inv.r00 * px + inv.r01 * py + inv.r02 * pz,
+        inv.r10 * px + inv.r11 * py + inv.r12 * pz,
+        inv.r20 * px + inv.r21 * py + inv.r22 * pz,
+    )
+}
+
+priv fn transform_vec_local(inv: InvAffine, d: V3) -> V3 {
+    v3_new(
+        inv.r00 * d.x + inv.r01 * d.y + inv.r02 * d.z,
+        inv.r10 * d.x + inv.r11 * d.y + inv.r12 * d.z,
+        inv.r20 * d.x + inv.r21 * d.y + inv.r22 * d.z,
+    )
+}
+
+// Inverse-transpose upper 3x3 preserves normal orthogonality even under non-uniform scale.
+priv fn transform_normal_world(inv: InvAffine, n: V3) -> Option<V3> {
+    let wn = v3_new(
+        inv.r00 * n.x + inv.r10 * n.y + inv.r20 * n.z,
+        inv.r01 * n.x + inv.r11 * n.y + inv.r21 * n.z,
+        inv.r02 * n.x + inv.r12 * n.y + inv.r22 * n.z,
+    )
+    v3_normalize(wn)
+}
+
+priv struct LocalHit {
+    pos: V3,
+    normal: V3,
+    u: f64,
+    v: f64,
+    local_x: f64,
+    local_y: f64,
+    clamped: bool,
+}
+
+priv fn intersect_planar_quad(
+    orig: V3,
+    dir: V3,
+    width_m: f64,
+    height_m: f64,
+    allow_clamp: bool,
+) -> Option<LocalHit> {
+    if std.f64.abs(dir.z) < GRAZING_EPS {
+        return .None
+    }
+    let t = (0.0f64 - orig.z) / dir.z
+    if !std.f64.is_finite(t) || t <= MIN_T_WORLD {
+        return .None
+    }
+    let hx = width_m * 0.5f64
+    let hy = height_m * 0.5f64
+    let px = orig.x + dir.x * t
+    let py = orig.y + dir.y * t
+    let u_raw = (px + hx) / width_m
+    let v_raw = (hy - py) / height_m
+    let inside = u_raw >= 0.0f64 && u_raw <= 1.0f64 && v_raw >= 0.0f64 && v_raw <= 1.0f64
+    if !inside && !allow_clamp {
+        return .None
+    }
+    let u = std.f64.clamp(u_raw, 0.0f64, 1.0f64)
+    let v = std.f64.clamp(v_raw, 0.0f64, 1.0f64)
+    .Some(LocalHit {
+        pos: v3_new(px, py, 0.0f64),
+        normal: v3_new(0.0f64, 0.0f64, 1.0f64),
+        u: u,
+        v: v,
+        local_x: if allow_clamp { (u - 0.5f64) * width_m } else { px },
+        local_y: if allow_clamp { (0.5f64 - v) * height_m } else { py },
+        clamped: !inside,
+    })
+}
+
+priv fn cyl_candidate_hit(
+    orig: V3,
+    dir: V3,
+    t: f64,
+    radius_m: f64,
+    arc_rad: f64,
+    height_m: f64,
+    concave: bool,
+    allow_clamp: bool,
+) -> Option<LocalHit> {
+    if !std.f64.is_finite(t) || t <= MIN_T_WORLD {
+        return .None
+    }
+    let p = v3_add(orig, v3_scale(dir, t))
+    let theta = std.f64.atan2(p.x, 0.0f64 - p.z)
+    let half_arc = arc_rad * 0.5f64
+    let half_h = height_m * 0.5f64
+
+    let u_raw = if concave {
+        (theta + half_arc) / arc_rad
+    } else {
+        (half_arc - theta) / arc_rad
+    }
+    let v_raw = (half_h - p.y) / height_m
+    let inside = std.f64.abs(theta) <= half_arc + 1.0e-6f64
+        && std.f64.abs(p.y) <= half_h + 1.0e-6f64
+    if !inside && !allow_clamp {
+        return .None
+    }
+
+    let sin_t = std.f64.sin(theta)
+    let cos_t = std.f64.cos(theta)
+    let n = if concave {
+        v3_new(0.0f64 - sin_t, 0.0f64, cos_t)
+    } else {
+        v3_new(sin_t, 0.0f64, 0.0f64 - cos_t)
+    }
+    if !allow_clamp {
+        let dir_n = v3_normalize(dir)
+        let cos_inc = match dir_n {
+            .Some(dn) => v3_dot(dn, n),
+            .None => { return .None }
+        }
+        if std.f64.abs(cos_inc) < GRAZING_EPS || cos_inc >= 0.0f64 {
+            return .None
+        }
+    }
+
+    let u = std.f64.clamp(u_raw, 0.0f64, 1.0f64)
+    let v = std.f64.clamp(v_raw, 0.0f64, 1.0f64)
+    let theta_clamped = std.f64.clamp(theta, 0.0f64 - half_arc, half_arc)
+    let y_clamped = std.f64.clamp(p.y, 0.0f64 - half_h, half_h)
+    .Some(LocalHit {
+        pos: p,
+        normal: n,
+        u: u,
+        v: v,
+        local_x: radius_m * theta_clamped,
+        local_y: y_clamped,
+        clamped: !inside,
+    })
+}
+
+priv fn intersect_cylindrical_arc(
+    orig: V3,
+    dir: V3,
+    radius_m: f64,
+    arc_rad: f64,
+    height_m: f64,
+    concave: bool,
+    allow_clamp: bool,
+) -> Option<LocalHit> {
+    let a = dir.x * dir.x + dir.z * dir.z
+    if a < DET_EPS {
+        if allow_clamp {
+            let theta = std.f64.clamp(std.f64.atan2(orig.x, 0.0f64 - orig.z), 0.0f64 - arc_rad * 0.5f64, arc_rad * 0.5f64)
+            let u = if concave { (theta + arc_rad * 0.5f64) / arc_rad } else { (arc_rad * 0.5f64 - theta) / arc_rad }
+            let v = std.f64.clamp((height_m * 0.5f64 - orig.y) / height_m, 0.0f64, 1.0f64)
+            let n = if concave {
+                v3_new(0.0f64 - std.f64.sin(theta), 0.0f64, std.f64.cos(theta))
+            } else {
+                v3_new(std.f64.sin(theta), 0.0f64, 0.0f64 - std.f64.cos(theta))
+            }
+            return .Some(LocalHit {
+                pos: v3_new(radius_m * std.f64.sin(theta), orig.y, 0.0f64 - radius_m * std.f64.cos(theta)),
+                normal: n,
+                u: std.f64.clamp(u, 0.0f64, 1.0f64),
+                v: v,
+                local_x: radius_m * theta,
+                local_y: (0.5f64 - v) * height_m,
+                clamped: true,
+            })
+        }
+        return .None
+    }
+    let b = 2.0f64 * (orig.x * dir.x + orig.z * dir.z)
+    let c = orig.x * orig.x + orig.z * orig.z - radius_m * radius_m
+    let disc = b * b - 4.0f64 * a * c
+    if disc < 0.0f64 {
+        if allow_clamp {
+            let t_closest = std.f64.max(MIN_T_WORLD, (0.0f64 - b) / (2.0f64 * a))
+            return cyl_candidate_hit(orig, dir, t_closest, radius_m, arc_rad, height_m, concave, true)
+        }
+        return .None
+    }
+    let s = std.f64.sqrt(disc)
+    let inv_2a = 0.5f64 / a
+    let t0 = (0.0f64 - b - s) * inv_2a
+    let t1 = (0.0f64 - b + s) * inv_2a
+    match cyl_candidate_hit(orig, dir, t0, radius_m, arc_rad, height_m, concave, false) {
+        .Some(h) => { return .Some(h) }
+        .None => {}
+    }
+    match cyl_candidate_hit(orig, dir, t1, radius_m, arc_rad, height_m, concave, false) {
+        .Some(h) => { return .Some(h) }
+        .None => {}
+    }
+    if allow_clamp {
+        let t_fb = if t1 > MIN_T_WORLD { t1 } else if t0 > MIN_T_WORLD { t0 } else { 0.0f64 }
+        if t_fb > MIN_T_WORLD {
+            return cyl_candidate_hit(orig, dir, t_fb, radius_m, arc_rad, height_m, concave, true)
+        }
+    }
+    .None
+}
+
+priv fn hit_single_panel(
+    orig_w: V3,
+    dir_w: V3,
+    panel: SpatialPanel,
+    allow_clamp: bool,
+) -> Option<(PanelHit, bool)> {
+    match PanelGeometry.validate(panel.geom) {
+        .Ok(_) => {}
+        .Err(_) => { return .None }
+    }
+    let inv = match invert_affine_f64(panel.transform) {
+        .Some(x) => x,
+        .None => { return .None }
+    }
+    let orig_l = transform_point_local(inv, orig_w)
+    let dir_l = transform_vec_local(inv, dir_w)
+    let local_hit = match panel.geom {
+        .PlanarQuad { width_m, height_m } => {
+            intersect_planar_quad(orig_l, dir_l, width_m.to_f64(), height_m.to_f64(), allow_clamp)
+        }
+        .CylindricalArc { radius_m, arc_rad, height_m, concave } => {
+            intersect_cylindrical_arc(
+                orig_l,
+                dir_l,
+                radius_m.to_f64(),
+                arc_rad.to_f64(),
+                height_m.to_f64(),
+                concave,
+                allow_clamp,
+            )
+        }
+    }
+    let lh = match local_hit {
+        .Some(h) => h,
+        .None => { return .None }
+    }
+    let world_normal = match transform_normal_world(inv, lh.normal) {
+        .Some(n) => n,
+        .None => { return .None }
+    }
+    let cos_inc = v3_dot(dir_w, world_normal)
+    if !allow_clamp {
+        if std.f64.abs(cos_inc) < GRAZING_EPS || cos_inc >= 0.0f64 {
+            return .None
+        }
+    }
+    let world_pos = transform_point_world(panel.transform, lh.pos)
+    let t_world = v3_len(v3_sub(world_pos, orig_w))
+    if !allow_clamp && (!std.f64.is_finite(t_world) || t_world <= MIN_T_WORLD) {
+        return .None
+    }
+    let hit = PanelHit {
+        panel_id: panel.id,
+        surface_id: panel.surface_id,
+        t_world: t_world.to_f32(),
+        world_pos: v3_to(world_pos),
+        world_normal: v3_to(world_normal),
+        u: lh.u.to_f32(),
+        v: lh.v.to_f32(),
+        local_x: lh.local_x.to_f32(),
+        local_y: lh.local_y.to_f32(),
+    }
+    .Some((hit, lh.clamped))
+}
+
+/// Casts a world-space ray against `panels` and returns the nearest front-facing hit.
+///
+/// Rejects backfaces (`dot(ray_dir, world_normal) >= 0`), grazing rays (`|dot| < 1e-6`),
+/// non-interactable panels, and invalid geometry. Ties within `1e-5` meters break by
+/// smallest `panel_id`.
+pub fn raycast_panels(
+    ray_origin: bm_scene3d.Vec3,
+    ray_dir: bm_scene3d.Vec3,
+    panels: [SpatialPanel],
+) -> Option<PanelHit> {
+    let orig_w = v3_from(ray_origin)
+    if !v3_is_finite(orig_w) {
+        return .None
+    }
+    let dir_w = match v3_normalize(v3_from(ray_dir)) {
+        .Some(d) => d,
+        .None => { return .None }
+    }
+    let best: Option<PanelHit> = .None
+    for i in 0u64..panels.len() {
+        let panel = panels[i]
+        if !panel.interactable {
+            continue
+        }
+        match hit_single_panel(orig_w, dir_w, panel, false) {
+            .Some((cand, _)) => {
+                best = match best {
+                    .None => .Some(cand),
+                    .Some(cur) => {
+                        let diff = cand.t_world.to_f64() - cur.t_world.to_f64()
+                        if diff < 0.0f64 - TIE_BREAK_EPS {
+                            .Some(cand)
+                        } else if std.f64.abs(diff) <= TIE_BREAK_EPS && cand.panel_id < cur.panel_id {
+                            .Some(cand)
+                        } else {
+                            .Some(cur)
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    best
+}
+
+/// Cursor glyph hint exposed for diegetic reticle rendering on hovered 3D monitors.
+@derive(Copy, Eq, Show)
+pub enum CursorKind {
+    Default,
+    Pointer,
+    Grab,
+    Grabbing,
+    Text,
+    Crosshair,
+    ResizeNS,
+    ResizeEW,
+}
+
+/// Hovered diegetic cursor state projected onto a panel surface.
+@derive(Copy, Show)
+pub struct HoverCursor {
+    pub panel_id: u32,
+    pub surface_id: u32,
+    pub u: f32,
+    pub v: f32,
+    pub logical_x: f32,
+    pub logical_y: f32,
+    pub cursor_kind: CursorKind,
+}
+
+/// Logical dimensions and interaction hints registered for a panel surface ID.
+@derive(Copy, Show)
+pub struct PanelSurfaceExtent {
+    pub surface_id: u32,
+    pub logical_w: f32,
+    pub logical_h: f32,
+    pub scrollable: bool,
+    pub cursor_kind: CursorKind,
+}
+
+/// Outcome of routing a pointer move/down/up ray through `SpatialInputRouter`.
+@derive(Copy, Show)
+pub enum PointerRouteResult {
+    PanelEvent {
+        panel_id: u32,
+        surface_id: u32,
+        u: f32,
+        v: f32,
+        logical_x: f32,
+        logical_y: f32,
+        captured: bool,
+        clamped: bool,
+    },
+    Miss,
+}
+
+/// Arbitration outcome for wheel/trackpad scroll input.
+@derive(Copy, Show)
+pub enum ScrollTarget {
+    PanelHovered {
+        panel_id: u32,
+        surface_id: u32,
+        logical_x: f32,
+        logical_y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    ConsoleCamera { dx: f32, dy: f32 },
+}
+
+/// Active keyboard/IME focus ownership mode.
+@derive(Copy, Eq, Show)
+pub enum KeyFocusMode {
+    ConsoleMode,
+    PanelFocused { panel_id: u32 },
+}
+
+/// Grouped keyboard/IME event metadata passed to `SpatialInputRouter.route_key`.
+@derive(Copy, Eq, Show)
+pub struct KeyRouteEvent {
+    pub key_code: u32,
+    pub is_esc: bool,
+    pub in_inspect_detent: bool,
+    pub is_text_or_ime: bool,
+}
+
+/// Arbitration outcome for a keyboard or IME text event.
+@derive(Copy, Eq, Show)
+pub enum KeyRouteResult {
+    ToPanel { panel_id: u32, key_code: u32, is_text: bool },
+    ReleasedPanelFocus { panel_id: u32 },
+    ExitInspectRequested,
+    ToConsole { key_code: u32 },
+    Ignored,
+}
+
+/// Stateful 3D-to-2D input virtualizer handling pointer capture, scroll, and key/IME arbitration.
+pub struct SpatialInputRouter {
+    captured_panel_id: Option<u32>,
+    last_captured_u: f32,
+    last_captured_v: f32,
+    hover: Option<HoverCursor>,
+    focus_mode: KeyFocusMode,
+    extents: Vec<PanelSurfaceExtent>,
+}
+
+/// Creates a new `SpatialInputRouter` in `ConsoleMode` with no active capture or hover.
+pub fn SpatialInputRouter.new() -> SpatialInputRouter {
+    SpatialInputRouter {
+        captured_panel_id: .None,
+        last_captured_u: 0.5f32,
+        last_captured_v: 0.5f32,
+        hover: .None,
+        focus_mode: .ConsoleMode,
+        extents: [],
+    }
+}
+
+/// Registers or replaces logical dimensions and scroll/cursor metadata for `ext.surface_id`.
+pub fn SpatialInputRouter.register_surface_extent(
+    mut router: SpatialInputRouter,
+    ext: PanelSurfaceExtent,
+) {
+    let lw = if std.f32.is_finite(ext.logical_w) && ext.logical_w > 0.0f32 { ext.logical_w } else { 1.0f32 }
+    let lh = if std.f32.is_finite(ext.logical_h) && ext.logical_h > 0.0f32 { ext.logical_h } else { 1.0f32 }
+    let clean = PanelSurfaceExtent {
+        surface_id: ext.surface_id,
+        logical_w: lw,
+        logical_h: lh,
+        scrollable: ext.scrollable,
+        cursor_kind: ext.cursor_kind,
+    }
+    for i in 0u64..router.extents.len() {
+        if router.extents[i].surface_id == clean.surface_id {
+            router.extents[i] = clean
+            return
+        }
+    }
+    router.extents.push(clean)
+}
+
+priv fn find_extent(router: SpatialInputRouter, surface_id: u32) -> PanelSurfaceExtent {
+    for i in 0u64..router.extents.len() {
+        if router.extents[i].surface_id == surface_id {
+            return router.extents[i]
+        }
+    }
+    PanelSurfaceExtent {
+        surface_id: surface_id,
+        logical_w: 1.0f32,
+        logical_h: 1.0f32,
+        scrollable: false,
+        cursor_kind: .Default,
+    }
+}
+
+priv fn find_panel_index(panels: [SpatialPanel], panel_id: u32) -> Option<u64> {
+    for i in 0u64..panels.len() {
+        if panels[i].id == panel_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn uv_to_logical(ext: PanelSurfaceExtent, u: f32, v: f32) -> (f32, f32) {
+    let uc = std.f32.clamp(u, 0.0f32, 1.0f32)
+    let vc = std.f32.clamp(v, 0.0f32, 1.0f32)
+    (uc * ext.logical_w, vc * ext.logical_h)
+}
+
+priv fn project_captured(
+    mut router: SpatialInputRouter,
+    panel_id: u32,
+    ray_origin: bm_scene3d.Vec3,
+    ray_dir: bm_scene3d.Vec3,
+    panels: [SpatialPanel],
+) -> Option<PointerRouteResult> {
+    let pidx = match find_panel_index(panels, panel_id) {
+        .Some(i) => i,
+        .None => { return .None }
+    }
+    let panel = panels[pidx]
+    let ext = find_extent(router, panel.surface_id)
+    let orig_w = v3_from(ray_origin)
+    let dir_opt = v3_normalize(v3_from(ray_dir))
+    let (u, v, clamped) = match dir_opt {
+        .Some(dir_w) => {
+            if !v3_is_finite(orig_w) {
+                (router.last_captured_u, router.last_captured_v, true)
+            } else {
+                match hit_single_panel(orig_w, dir_w, panel, true) {
+                    .Some((h, was_clamped)) => (h.u, h.v, was_clamped),
+                    .None => (router.last_captured_u, router.last_captured_v, true),
+                }
+            }
+        }
+        .None => (router.last_captured_u, router.last_captured_v, true),
+    }
+    router.last_captured_u = u
+    router.last_captured_v = v
+    let (lx, ly) = uv_to_logical(ext, u, v)
+    router.hover = .Some(HoverCursor {
+        panel_id: panel.id,
+        surface_id: panel.surface_id,
+        u: u,
+        v: v,
+        logical_x: lx,
+        logical_y: ly,
+        cursor_kind: .Grabbing,
+    })
+    .Some(.PanelEvent {
+        panel_id: panel.id,
+        surface_id: panel.surface_id,
+        u: u,
+        v: v,
+        logical_x: lx,
+        logical_y: ly,
+        captured: true,
+        clamped: clamped,
+    })
+}
+
+/// Routes a pointer move ray, maintaining clamped capture projection when a button drag is active.
+pub fn SpatialInputRouter.on_pointer_move(
+    mut router: SpatialInputRouter,
+    ray_origin: bm_scene3d.Vec3,
+    ray_dir: bm_scene3d.Vec3,
+    panels: [SpatialPanel],
+) -> PointerRouteResult {
+    match router.captured_panel_id {
+        .Some(pid) => {
+            match project_captured(mut router, pid, ray_origin, ray_dir, panels) {
+                .Some(ev) => { return ev }
+                .None => {
+                    router.captured_panel_id = .None
+                }
+            }
+        }
+        .None => {}
+    }
+    match raycast_panels(ray_origin, ray_dir, panels) {
+        .Some(h) => {
+            let ext = find_extent(router, h.surface_id)
+            let (lx, ly) = uv_to_logical(ext, h.u, h.v)
+            router.hover = .Some(HoverCursor {
+                panel_id: h.panel_id,
+                surface_id: h.surface_id,
+                u: h.u,
+                v: h.v,
+                logical_x: lx,
+                logical_y: ly,
+                cursor_kind: ext.cursor_kind,
+            })
+            .PanelEvent {
+                panel_id: h.panel_id,
+                surface_id: h.surface_id,
+                u: h.u,
+                v: h.v,
+                logical_x: lx,
+                logical_y: ly,
+                captured: false,
+                clamped: false,
+            }
+        }
+        .None => {
+            router.hover = .None
+            .Miss
+        }
+    }
+}
+
+/// Routes a pointer press, capturing the hit panel and switching keyboard focus to it.
+pub fn SpatialInputRouter.on_pointer_down(
+    mut router: SpatialInputRouter,
+    ray_origin: bm_scene3d.Vec3,
+    ray_dir: bm_scene3d.Vec3,
+    panels: [SpatialPanel],
+) -> PointerRouteResult {
+    match raycast_panels(ray_origin, ray_dir, panels) {
+        .Some(h) => {
+            let ext = find_extent(router, h.surface_id)
+            let (lx, ly) = uv_to_logical(ext, h.u, h.v)
+            router.captured_panel_id = .Some(h.panel_id)
+            router.last_captured_u = h.u
+            router.last_captured_v = h.v
+            router.focus_mode = .PanelFocused { panel_id: h.panel_id }
+            router.hover = .Some(HoverCursor {
+                panel_id: h.panel_id,
+                surface_id: h.surface_id,
+                u: h.u,
+                v: h.v,
+                logical_x: lx,
+                logical_y: ly,
+                cursor_kind: ext.cursor_kind,
+            })
+            .PanelEvent {
+                panel_id: h.panel_id,
+                surface_id: h.surface_id,
+                u: h.u,
+                v: h.v,
+                logical_x: lx,
+                logical_y: ly,
+                captured: true,
+                clamped: false,
+            }
+        }
+        .None => {
+            router.captured_panel_id = .None
+            router.hover = .None
+            router.focus_mode = .ConsoleMode
+            .Miss
+        }
+    }
+}
+
+/// Routes a pointer release, delivering final clamped coordinates before dropping capture.
+pub fn SpatialInputRouter.on_pointer_up(
+    mut router: SpatialInputRouter,
+    ray_origin: bm_scene3d.Vec3,
+    ray_dir: bm_scene3d.Vec3,
+    panels: [SpatialPanel],
+) -> PointerRouteResult {
+    match router.captured_panel_id {
+        .Some(pid) => {
+            let result = match project_captured(mut router, pid, ray_origin, ray_dir, panels) {
+                .Some(ev) => ev,
+                .None => .Miss,
+            }
+            router.captured_panel_id = .None
+            match raycast_panels(ray_origin, ray_dir, panels) {
+                .Some(h) => {
+                    let ext = find_extent(router, h.surface_id)
+                    let (lx, ly) = uv_to_logical(ext, h.u, h.v)
+                    router.hover = .Some(HoverCursor {
+                        panel_id: h.panel_id,
+                        surface_id: h.surface_id,
+                        u: h.u,
+                        v: h.v,
+                        logical_x: lx,
+                        logical_y: ly,
+                        cursor_kind: ext.cursor_kind,
+                    })
+                }
+                .None => {
+                    router.hover = .None
+                }
+            }
+            result
+        }
+        .None => router.on_pointer_move(ray_origin, ray_dir, panels),
+    }
+}
+
+/// Arbitrates scroll deltas between a hovered/captured scrollable panel and the console camera.
+pub fn SpatialInputRouter.route_scroll(
+    router: SpatialInputRouter,
+    dx: f32,
+    dy: f32,
+) -> ScrollTarget {
+    match router.hover {
+        .Some(h) => {
+            let ext = find_extent(router, h.surface_id)
+            if ext.scrollable {
+                .PanelHovered {
+                    panel_id: h.panel_id,
+                    surface_id: h.surface_id,
+                    logical_x: h.logical_x,
+                    logical_y: h.logical_y,
+                    dx: dx,
+                    dy: dy,
+                }
+            } else {
+                .ConsoleCamera { dx: dx, dy: dy }
+            }
+        }
+        .None => .ConsoleCamera { dx: dx, dy: dy },
+    }
+}
+
+/// Explicitly sets keyboard/IME focus to `panel_id`.
+pub fn SpatialInputRouter.set_panel_focus(mut router: SpatialInputRouter, panel_id: u32) {
+    router.focus_mode = .PanelFocused { panel_id: panel_id }
+}
+
+/// Releases keyboard/IME focus back to `ConsoleMode`.
+pub fn SpatialInputRouter.clear_panel_focus(mut router: SpatialInputRouter) {
+    router.focus_mode = .ConsoleMode
+}
+
+/// Arbitrates keyboard and IME events. `Esc` always releases `PanelFocused` before exiting inspect detent.
+pub fn SpatialInputRouter.route_key(
+    mut router: SpatialInputRouter,
+    ev: KeyRouteEvent,
+) -> KeyRouteResult {
+    match router.focus_mode {
+        .PanelFocused { panel_id } => {
+            if ev.is_esc && !ev.is_text_or_ime {
+                router.focus_mode = .ConsoleMode
+                .ReleasedPanelFocus { panel_id: panel_id }
+            } else {
+                .ToPanel { panel_id: panel_id, key_code: ev.key_code, is_text: ev.is_text_or_ime }
+            }
+        }
+        .ConsoleMode => {
+            if ev.is_esc && !ev.is_text_or_ime {
+                if ev.in_inspect_detent {
+                    .ExitInspectRequested
+                } else {
+                    .ToConsole { key_code: ev.key_code }
+                }
+            } else if ev.is_text_or_ime {
+                .Ignored
+            } else {
+                .ToConsole { key_code: ev.key_code }
+            }
+        }
+    }
+}
+
+/// Returns the currently hovered diegetic cursor state, if any.
+pub fn SpatialInputRouter.hovered_cursor(router: SpatialInputRouter) -> Option<HoverCursor> {
+    router.hover
+}
+
+/// Returns the panel ID holding active pointer capture, if any.
+pub fn SpatialInputRouter.captured_panel(router: SpatialInputRouter) -> Option<u32> {
+    router.captured_panel_id
+}
+
+/// Returns the current keyboard/IME focus ownership mode.
+pub fn SpatialInputRouter.focus_mode(router: SpatialInputRouter) -> KeyFocusMode {
+    router.focus_mode
+}
