@@ -1,0 +1,806 @@
+namespace bm_gpui_bridge
+
+pub const MAX_PANEL_SLOTS: u32 = 32u32
+pub const MAX_PANEL_DIM: u32 = 4096u32
+pub const MIN_PANEL_DPR: f32 = 0.5f32
+pub const MAX_PANEL_DPR: f32 = 4.0f32
+
+pub const PANEL_FMT_BGRA8: u32 = 0u32
+pub const PANEL_FMT_RGBA8: u32 = 1u32
+pub const PANEL_FMT_NV12: u32 = 2u32
+
+pub const PANEL_SRC_EXTERNAL_BYTES: u32 = 0u32
+pub const PANEL_SRC_IOSURFACE_ID: u32 = 1u32
+pub const PANEL_SRC_EXTERNAL_TEX_HANDLE: u32 = 2u32
+
+pub const RAY_EVENT_HOVER: u32 = 0u32
+pub const RAY_EVENT_DOWN: u32 = 1u32
+pub const RAY_EVENT_UP: u32 = 2u32
+pub const RAY_EVENT_SCROLL: u32 = 3u32
+pub const RAY_EVENT_KEY: u32 = 4u32
+pub const RAY_EVENT_TEXT: u32 = 5u32
+
+@derive(Copy, Eq, Show)
+pub enum PanelSurfaceSource {
+    ExternalBytes,
+    IoSurfaceId(u32),
+    ExternalTextureHandle(u64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelSlotState {
+    Empty,
+    Registered,
+    Rendering,
+    Ready,
+    Lost,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelTableError {
+    TableFull,
+    DuplicatePanel,
+    PanelNotFound,
+    InvalidPanelId,
+    InvalidDimensions,
+    InvalidDpr,
+    InvalidFormat,
+    InvalidSource,
+    InvalidIoSurface,
+    InvalidTransition,
+    FenceNotMonotonic,
+}
+
+@derive(Copy)
+pub struct PanelSlotDesc {
+    pub panel_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f32,
+    pub format: u32,
+    pub source_kind: u32,
+    pub iosurface_id: u32,
+    pub y_flipped: u32,
+    pub flags: u32,
+}
+
+pub struct PanelSlotEntry {
+    pub desc: PanelSlotDesc,
+    pub source: PanelSurfaceSource,
+    pub state: PanelSlotState,
+    pub dirty: bool,
+    pub frame_seq: u64,
+    pub fence_val: u64,
+    pub external_handle: u64,
+}
+
+pub struct MultiPanelTable {
+    pub slots: Vec<PanelSlotEntry>,
+    pub count: u32,
+    pub next_frame_seq: u64,
+}
+
+@derive(Copy)
+pub struct SpatialRayEvent {
+    pub seq: u64,
+    pub panel_id: u32,
+    pub ray_origin: [f32; 3],
+    pub ray_dir: [f32; 3],
+    pub hit_u: f32,
+    pub hit_v: f32,
+    pub event_kind: u32,
+    pub button_or_key: u32,
+    pub mods: u32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+pub struct SpatialRayRing {
+    pub buf: Vec<SpatialRayEvent>,
+    pub cap: u64,
+    pub mask: u64,
+    pub head: u64,
+    pub tail: u64,
+    pub dropped: u64,
+}
+
+pub struct SpatialIntentWire {
+    pub seq: u64,
+    pub source_panel: u32,
+    pub target_panel: u32,
+    pub kind: u32,
+    pub entity_id: str,
+    pub priority: u32,
+}
+
+pub struct SpatialIntentRing {
+    pub buf: Vec<SpatialIntentWire>,
+    pub cap: u64,
+    pub mask: u64,
+    pub head: u64,
+    pub tail: u64,
+    pub dropped: u64,
+}
+
+pub struct GpuiBridgeV6 {
+    pub base: GpuiBridge,
+    pub panels: MultiPanelTable,
+    pub ray_ring: SpatialRayRing,
+    pub intent_ring: SpatialIntentRing,
+    pub ray_events_total: u64,
+    pub intents_sent_total: u64,
+    pub next_ray_seq: u64,
+    pub next_intent_seq: u64,
+}
+
+pub fn PanelSurfaceSource.kind(s: PanelSurfaceSource) -> u32 {
+    match s {
+        .ExternalBytes => PANEL_SRC_EXTERNAL_BYTES,
+        .IoSurfaceId(_) => PANEL_SRC_IOSURFACE_ID,
+        .ExternalTextureHandle(_) => PANEL_SRC_EXTERNAL_TEX_HANDLE,
+    }
+}
+
+pub fn is_pow2_ring_cap(cap: u64) -> bool {
+    cap >= MIN_RING_CAPACITY && cap <= MAX_RING_CAPACITY && (cap & (cap - 1u64)) == 0u64
+}
+
+priv fn empty_panel_desc() -> PanelSlotDesc {
+    PanelSlotDesc {
+        panel_id: NO_ACTIVE_SLOT,
+        width: 0u32,
+        height: 0u32,
+        dpr: 1.0f32,
+        format: PANEL_FMT_BGRA8,
+        source_kind: PANEL_SRC_EXTERNAL_BYTES,
+        iosurface_id: 0u32,
+        y_flipped: 0u32,
+        flags: 0u32,
+    }
+}
+
+priv fn clone_panel_entry(e: PanelSlotEntry) -> PanelSlotEntry {
+    PanelSlotEntry {
+        desc: e.desc,
+        source: e.source,
+        state: e.state,
+        dirty: e.dirty,
+        frame_seq: e.frame_seq,
+        fence_val: e.fence_val,
+        external_handle: e.external_handle,
+    }
+}
+
+priv fn empty_panel_entry() -> PanelSlotEntry {
+    PanelSlotEntry {
+        desc: empty_panel_desc(),
+        source: .ExternalBytes,
+        state: .Empty,
+        dirty: false,
+        frame_seq: 0u64,
+        fence_val: 0u64,
+        external_handle: 0u64,
+    }
+}
+
+priv fn validate_panel_desc(desc: PanelSlotDesc) -> Result<(), PanelTableError> {
+    if desc.panel_id == NO_ACTIVE_SLOT {
+        return .Err(.InvalidPanelId)
+    }
+    if desc.width == 0u32 || desc.height == 0u32 || desc.width > MAX_PANEL_DIM || desc.height > MAX_PANEL_DIM {
+        return .Err(.InvalidDimensions)
+    }
+    if !(desc.dpr >= MIN_PANEL_DPR && desc.dpr <= MAX_PANEL_DPR) {
+        return .Err(.InvalidDpr)
+    }
+    if desc.format > PANEL_FMT_NV12 {
+        return .Err(.InvalidFormat)
+    }
+    if desc.source_kind > PANEL_SRC_EXTERNAL_TEX_HANDLE {
+        return .Err(.InvalidSource)
+    }
+    if desc.source_kind == PANEL_SRC_IOSURFACE_ID && desc.iosurface_id == 0u32 {
+        return .Err(.InvalidIoSurface)
+    }
+    .Ok(())
+}
+
+priv fn source_from_desc(desc: PanelSlotDesc) -> PanelSurfaceSource {
+    if desc.source_kind == PANEL_SRC_IOSURFACE_ID {
+        return .IoSurfaceId(desc.iosurface_id)
+    }
+    if desc.source_kind == PANEL_SRC_EXTERNAL_TEX_HANDLE {
+        return .ExternalTextureHandle(0u64)
+    }
+    .ExternalBytes
+}
+
+priv fn validate_source(source: PanelSurfaceSource) -> Result<(), PanelTableError> {
+    match source {
+        .IoSurfaceId(id) => {
+            if id == 0u32 {
+                return .Err(.InvalidIoSurface)
+            }
+        },
+        _ => {},
+    }
+    .Ok(())
+}
+
+priv fn apply_source_to_desc(desc: PanelSlotDesc, source: PanelSurfaceSource) -> PanelSlotDesc {
+    let iosurface_id = match source {
+        .IoSurfaceId(id) => id,
+        _ => 0u32,
+    }
+    PanelSlotDesc {
+        panel_id: desc.panel_id,
+        width: desc.width,
+        height: desc.height,
+        dpr: desc.dpr,
+        format: desc.format,
+        source_kind: source.kind(),
+        iosurface_id: iosurface_id,
+        y_flipped: desc.y_flipped,
+        flags: desc.flags,
+    }
+}
+
+priv fn empty_ray_event() -> SpatialRayEvent {
+    SpatialRayEvent {
+        seq: 0u64,
+        panel_id: NO_ACTIVE_SLOT,
+        ray_origin: [0.0f32; 3],
+        ray_dir: [0.0f32; 3],
+        hit_u: 0.0f32,
+        hit_v: 0.0f32,
+        event_kind: RAY_EVENT_HOVER,
+        button_or_key: 0u32,
+        mods: 0u32,
+        dx: 0.0f32,
+        dy: 0.0f32,
+    }
+}
+
+priv fn empty_spatial_intent() -> SpatialIntentWire {
+    SpatialIntentWire {
+        seq: 0u64,
+        source_panel: NO_ACTIVE_SLOT,
+        target_panel: NO_ACTIVE_SLOT,
+        kind: 0u32,
+        entity_id: "",
+        priority: 0u32,
+    }
+}
+
+pub fn MultiPanelTable.new() -> MultiPanelTable {
+    let slots: Vec<PanelSlotEntry> = []
+    for _i in 0u32..MAX_PANEL_SLOTS {
+        slots.push(empty_panel_entry())
+    }
+    MultiPanelTable {
+        slots: move slots,
+        count: 0u32,
+        next_frame_seq: 1u64,
+    }
+}
+
+pub fn MultiPanelTable.len(t: MultiPanelTable) -> u32 {
+    t.count
+}
+
+pub fn MultiPanelTable.is_empty(t: MultiPanelTable) -> bool {
+    t.count == 0u32
+}
+
+pub fn MultiPanelTable.is_full(t: MultiPanelTable) -> bool {
+    t.count >= MAX_PANEL_SLOTS
+}
+
+pub fn MultiPanelTable.find_index(t: MultiPanelTable, panel_id: u32) -> Option<u32> {
+    if panel_id == NO_ACTIVE_SLOT {
+        return .None
+    }
+    for i in 0u32..MAX_PANEL_SLOTS {
+        let entry = t.slots[i.to_u64()]
+        if entry.state != .Empty && entry.desc.panel_id == panel_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn MultiPanelTable.get(t: MultiPanelTable, panel_id: u32) -> Option<PanelSlotEntry> {
+    match t.find_index(panel_id) {
+        .Some(idx) => .Some(clone_panel_entry(t.slots[idx.to_u64()])),
+        .None => .None,
+    }
+}
+
+pub fn MultiPanelTable.slot_at(t: MultiPanelTable, slot_idx: u32) -> Option<PanelSlotEntry> {
+    if slot_idx >= MAX_PANEL_SLOTS {
+        return .None
+    }
+    .Some(clone_panel_entry(t.slots[slot_idx.to_u64()]))
+}
+
+pub fn MultiPanelTable.register(mut t: MultiPanelTable, desc: PanelSlotDesc) -> Result<u32, PanelTableError> {
+    match validate_panel_desc(desc) {
+        .Err(e) => { return .Err(e) },
+        .Ok(_) => {},
+    }
+    if t.find_index(desc.panel_id) != .None {
+        return .Err(.DuplicatePanel)
+    }
+    let free_idx: Option<u32> = .None
+    for i in 0u32..MAX_PANEL_SLOTS {
+        if t.slots[i.to_u64()].state == .Empty {
+            free_idx = .Some(i)
+            break
+        }
+    }
+    let slot_idx = match free_idx {
+        .Some(v) => v,
+        .None => { return .Err(.TableFull) },
+    }
+    t.slots[slot_idx.to_u64()] = PanelSlotEntry {
+        desc: desc,
+        source: source_from_desc(desc),
+        state: .Registered,
+        dirty: true,
+        frame_seq: 0u64,
+        fence_val: 0u64,
+        external_handle: 0u64,
+    }
+    t.count += 1u32
+    .Ok(slot_idx)
+}
+
+pub fn MultiPanelTable.attach_source(
+    mut t: MultiPanelTable,
+    panel_id: u32,
+    source: PanelSurfaceSource,
+) -> Result<u32, PanelTableError> {
+    match validate_source(source) {
+        .Err(e) => { return .Err(e) },
+        .Ok(_) => {},
+    }
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    let cur = t.slots[idx.to_u64()]
+    let next_state = if cur.state == .Lost { PanelSlotState.Registered } else { cur.state }
+    let ext_handle = match source {
+        .ExternalTextureHandle(h) => h,
+        _ => 0u64,
+    }
+    t.slots[idx.to_u64()] = PanelSlotEntry {
+        desc: apply_source_to_desc(cur.desc, source),
+        source: source,
+        state: next_state,
+        dirty: true,
+        frame_seq: cur.frame_seq,
+        fence_val: cur.fence_val,
+        external_handle: ext_handle,
+    }
+    .Ok(idx)
+}
+
+pub fn MultiPanelTable.attach_iosurface(
+    mut t: MultiPanelTable,
+    panel_id: u32,
+    iosurface_id: u32,
+) -> Result<u32, PanelTableError> {
+    t.attach_source(panel_id, .IoSurfaceId(iosurface_id))
+}
+
+pub fn MultiPanelTable.mark_dirty(mut t: MultiPanelTable, panel_id: u32) -> Result<(), PanelTableError> {
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    let cur = t.slots[idx.to_u64()]
+    t.slots[idx.to_u64()] = PanelSlotEntry {
+        desc: cur.desc,
+        source: cur.source,
+        state: cur.state,
+        dirty: true,
+        frame_seq: cur.frame_seq,
+        fence_val: cur.fence_val,
+        external_handle: cur.external_handle,
+    }
+    .Ok(())
+}
+
+pub fn MultiPanelTable.begin_render(mut t: MultiPanelTable, panel_id: u32) -> Result<u32, PanelTableError> {
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    let cur = t.slots[idx.to_u64()]
+    if cur.state != .Registered && cur.state != .Ready {
+        return .Err(.InvalidTransition)
+    }
+    t.slots[idx.to_u64()] = PanelSlotEntry {
+        desc: cur.desc,
+        source: cur.source,
+        state: .Rendering,
+        dirty: cur.dirty,
+        frame_seq: cur.frame_seq,
+        fence_val: cur.fence_val,
+        external_handle: cur.external_handle,
+    }
+    .Ok(idx)
+}
+
+pub fn MultiPanelTable.commit_frame(
+    mut t: MultiPanelTable,
+    panel_id: u32,
+    fence_val: u64,
+) -> Result<u64, PanelTableError> {
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    let cur = t.slots[idx.to_u64()]
+    if cur.state != .Rendering {
+        return .Err(.InvalidTransition)
+    }
+    if fence_val <= cur.fence_val {
+        return .Err(.FenceNotMonotonic)
+    }
+    let seq = t.next_frame_seq
+    t.next_frame_seq += 1u64
+    t.slots[idx.to_u64()] = PanelSlotEntry {
+        desc: cur.desc,
+        source: cur.source,
+        state: .Ready,
+        dirty: false,
+        frame_seq: seq,
+        fence_val: fence_val,
+        external_handle: cur.external_handle,
+    }
+    .Ok(seq)
+}
+
+pub fn MultiPanelTable.swap_source(
+    mut t: MultiPanelTable,
+    panel_id: u32,
+    source: PanelSurfaceSource,
+    fence_val: u64,
+) -> Result<u64, PanelTableError> {
+    match validate_source(source) {
+        .Err(e) => { return .Err(e) },
+        .Ok(_) => {},
+    }
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    let cur = t.slots[idx.to_u64()]
+    if fence_val <= cur.fence_val {
+        return .Err(.FenceNotMonotonic)
+    }
+    let seq = t.next_frame_seq
+    t.next_frame_seq += 1u64
+    let ext_handle = match source {
+        .ExternalTextureHandle(h) => h,
+        _ => 0u64,
+    }
+    t.slots[idx.to_u64()] = PanelSlotEntry {
+        desc: apply_source_to_desc(cur.desc, source),
+        source: source,
+        state: .Ready,
+        dirty: false,
+        frame_seq: seq,
+        fence_val: fence_val,
+        external_handle: ext_handle,
+    }
+    .Ok(seq)
+}
+
+pub fn MultiPanelTable.mark_lost(mut t: MultiPanelTable, panel_id: u32) -> Result<(), PanelTableError> {
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    let cur = t.slots[idx.to_u64()]
+    t.slots[idx.to_u64()] = PanelSlotEntry {
+        desc: cur.desc,
+        source: cur.source,
+        state: .Lost,
+        dirty: true,
+        frame_seq: cur.frame_seq,
+        fence_val: cur.fence_val,
+        external_handle: cur.external_handle,
+    }
+    .Ok(())
+}
+
+pub fn MultiPanelTable.release(mut t: MultiPanelTable, panel_id: u32) -> Result<u32, PanelTableError> {
+    let idx = match t.find_index(panel_id) {
+        .Some(v) => v,
+        .None => { return .Err(.PanelNotFound) },
+    }
+    t.slots[idx.to_u64()] = empty_panel_entry()
+    t.count -= 1u32
+    .Ok(idx)
+}
+
+pub fn MultiPanelTable.dirty_panel_ids(t: MultiPanelTable) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u32..MAX_PANEL_SLOTS {
+        let entry = t.slots[i.to_u64()]
+        if entry.state != .Empty && entry.dirty {
+            out.push(entry.desc.panel_id)
+        }
+    }
+    move out
+}
+
+pub fn SpatialRayRing.new(cap_pow2: u64) -> SpatialRayRing {
+    let cap = normalize_cap_pow2(cap_pow2)
+    let buf: Vec<SpatialRayEvent> = []
+    for _i in 0u64..cap {
+        buf.push(empty_ray_event())
+    }
+    SpatialRayRing {
+        buf: move buf,
+        cap: cap,
+        mask: cap - 1u64,
+        head: 0u64,
+        tail: 0u64,
+        dropped: 0u64,
+    }
+}
+
+pub fn SpatialRayRing.new_default() -> SpatialRayRing {
+    SpatialRayRing.new(DEFAULT_RING_CAPACITY)
+}
+
+pub fn SpatialRayRing.with_exact_pow2(cap_pow2: u64) -> Option<SpatialRayRing> {
+    if !is_pow2_ring_cap(cap_pow2) {
+        return .None
+    }
+    .Some(SpatialRayRing.new(cap_pow2))
+}
+
+pub fn SpatialRayRing.capacity(r: SpatialRayRing) -> u64 {
+    r.cap
+}
+
+pub fn SpatialRayRing.len(r: SpatialRayRing) -> u64 {
+    r.tail.wrapping_sub(r.head)
+}
+
+pub fn SpatialRayRing.is_empty(r: SpatialRayRing) -> bool {
+    r.head == r.tail
+}
+
+pub fn SpatialRayRing.is_full(r: SpatialRayRing) -> bool {
+    r.tail.wrapping_sub(r.head) >= r.cap
+}
+
+pub fn SpatialRayRing.dropped(r: SpatialRayRing) -> u64 {
+    r.dropped
+}
+
+pub fn SpatialRayRing.push(mut r: SpatialRayRing, ev: SpatialRayEvent) -> bool {
+    if ev.event_kind > RAY_EVENT_TEXT {
+        r.dropped += 1u64
+        return false
+    }
+    if r.tail.wrapping_sub(r.head) >= r.cap {
+        r.dropped += 1u64
+        return false
+    }
+    let idx = r.tail & r.mask
+    r.buf[idx] = ev
+    r.tail = r.tail.wrapping_add(1u64)
+    true
+}
+
+pub fn SpatialRayRing.pop(mut r: SpatialRayRing) -> Option<SpatialRayEvent> {
+    if r.head == r.tail {
+        return .None
+    }
+    let idx = r.head & r.mask
+    let ev = r.buf[idx]
+    r.head = r.head.wrapping_add(1u64)
+    .Some(ev)
+}
+
+pub fn SpatialRayRing.clear(mut r: SpatialRayRing) {
+    r.head = 0u64
+    r.tail = 0u64
+}
+
+pub fn SpatialIntentRing.new(cap_pow2: u64) -> SpatialIntentRing {
+    let cap = normalize_cap_pow2(cap_pow2)
+    let buf: Vec<SpatialIntentWire> = []
+    for _i in 0u64..cap {
+        buf.push(empty_spatial_intent())
+    }
+    SpatialIntentRing {
+        buf: move buf,
+        cap: cap,
+        mask: cap - 1u64,
+        head: 0u64,
+        tail: 0u64,
+        dropped: 0u64,
+    }
+}
+
+pub fn SpatialIntentRing.new_default() -> SpatialIntentRing {
+    SpatialIntentRing.new(DEFAULT_RING_CAPACITY)
+}
+
+pub fn SpatialIntentRing.with_exact_pow2(cap_pow2: u64) -> Option<SpatialIntentRing> {
+    if !is_pow2_ring_cap(cap_pow2) {
+        return .None
+    }
+    .Some(SpatialIntentRing.new(cap_pow2))
+}
+
+pub fn SpatialIntentRing.capacity(r: SpatialIntentRing) -> u64 {
+    r.cap
+}
+
+pub fn SpatialIntentRing.len(r: SpatialIntentRing) -> u64 {
+    r.tail.wrapping_sub(r.head)
+}
+
+pub fn SpatialIntentRing.is_empty(r: SpatialIntentRing) -> bool {
+    r.head == r.tail
+}
+
+pub fn SpatialIntentRing.is_full(r: SpatialIntentRing) -> bool {
+    r.tail.wrapping_sub(r.head) >= r.cap
+}
+
+pub fn SpatialIntentRing.dropped(r: SpatialIntentRing) -> u64 {
+    r.dropped
+}
+
+pub fn SpatialIntentRing.push(mut r: SpatialIntentRing, intent: SpatialIntentWire) -> bool {
+    if intent.entity_id.len() > MAX_COMMAND_TEXT_BYTES {
+        r.dropped += 1u64
+        return false
+    }
+    if r.tail.wrapping_sub(r.head) >= r.cap {
+        r.dropped += 1u64
+        return false
+    }
+    let idx = r.tail & r.mask
+    r.buf[idx] = SpatialIntentWire {
+        seq: intent.seq,
+        source_panel: intent.source_panel,
+        target_panel: intent.target_panel,
+        kind: intent.kind,
+        entity_id: intent.entity_id.clone(),
+        priority: intent.priority,
+    }
+    r.tail = r.tail.wrapping_add(1u64)
+    true
+}
+
+pub fn SpatialIntentRing.pop(mut r: SpatialIntentRing) -> Option<SpatialIntentWire> {
+    if r.head == r.tail {
+        return .None
+    }
+    let idx = r.head & r.mask
+    let out = SpatialIntentWire {
+        seq: r.buf[idx].seq,
+        source_panel: r.buf[idx].source_panel,
+        target_panel: r.buf[idx].target_panel,
+        kind: r.buf[idx].kind,
+        entity_id: r.buf[idx].entity_id.clone(),
+        priority: r.buf[idx].priority,
+    }
+    r.buf[idx] = empty_spatial_intent()
+    r.head = r.head.wrapping_add(1u64)
+    .Some(move out)
+}
+
+pub fn SpatialIntentRing.clear(mut r: SpatialIntentRing) {
+    let n = r.tail.wrapping_sub(r.head)
+    for i in 0u64..n {
+        let idx = r.head.wrapping_add(i) & r.mask
+        r.buf[idx] = empty_spatial_intent()
+    }
+    r.head = 0u64
+    r.tail = 0u64
+}
+
+pub fn GpuiBridgeV6.new(
+    input_cap_pow2: u64,
+    cmd_cap_pow2: u64,
+    ray_cap_pow2: u64,
+    intent_cap_pow2: u64,
+) -> GpuiBridgeV6 {
+    GpuiBridgeV6 {
+        base: GpuiBridge.new(input_cap_pow2, cmd_cap_pow2),
+        panels: MultiPanelTable.new(),
+        ray_ring: SpatialRayRing.new(ray_cap_pow2),
+        intent_ring: SpatialIntentRing.new(intent_cap_pow2),
+        ray_events_total: 0u64,
+        intents_sent_total: 0u64,
+        next_ray_seq: 1u64,
+        next_intent_seq: 1u64,
+    }
+}
+
+pub fn GpuiBridgeV6.push_ray(mut b: GpuiBridgeV6, ev: SpatialRayEvent) -> bool {
+    let seq = if ev.seq == 0u64 {
+        b.next_ray_seq
+    } else {
+        ev.seq
+    }
+    let tagged = SpatialRayEvent {
+        seq: seq,
+        panel_id: ev.panel_id,
+        ray_origin: ev.ray_origin,
+        ray_dir: ev.ray_dir,
+        hit_u: ev.hit_u,
+        hit_v: ev.hit_v,
+        event_kind: ev.event_kind,
+        button_or_key: ev.button_or_key,
+        mods: ev.mods,
+        dx: ev.dx,
+        dy: ev.dy,
+    }
+    let ok = b.ray_ring.push(tagged)
+    if ok {
+        if seq >= b.next_ray_seq {
+            b.next_ray_seq = seq + 1u64
+        }
+        b.ray_events_total += 1u64
+    }
+    ok
+}
+
+pub fn GpuiBridgeV6.drain_rays(mut b: GpuiBridgeV6) -> Vec<SpatialRayEvent> {
+    let out: Vec<SpatialRayEvent> = []
+    while true {
+        match b.ray_ring.pop() {
+            .Some(ev) => { out.push(ev) },
+            .None => { break },
+        }
+    }
+    move out
+}
+
+pub fn GpuiBridgeV6.push_intent(mut b: GpuiBridgeV6, intent: SpatialIntentWire) -> bool {
+    let seq = if intent.seq == 0u64 {
+        b.next_intent_seq
+    } else {
+        intent.seq
+    }
+    let tagged = SpatialIntentWire {
+        seq: seq,
+        source_panel: intent.source_panel,
+        target_panel: intent.target_panel,
+        kind: intent.kind,
+        entity_id: intent.entity_id.clone(),
+        priority: intent.priority,
+    }
+    let ok = b.intent_ring.push(tagged)
+    if ok {
+        if seq >= b.next_intent_seq {
+            b.next_intent_seq = seq + 1u64
+        }
+        b.intents_sent_total += 1u64
+    }
+    ok
+}
+
+pub fn GpuiBridgeV6.drain_intents(mut b: GpuiBridgeV6) -> Vec<SpatialIntentWire> {
+    let out: Vec<SpatialIntentWire> = []
+    while true {
+        match b.intent_ring.pop() {
+            .Some(it) => { out.push(move it) },
+            .None => { break },
+        }
+    }
+    move out
+}

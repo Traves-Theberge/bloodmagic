@@ -1,4 +1,4 @@
-/* MIT License - GPUI Host Interop Bridge Contract (bm_gpui_bridge, ABI v5) */
+/* MIT License - GPUI Host Interop Bridge Contract (bm_gpui_bridge, ABI v6) */
 #ifndef BM_GPUI_BRIDGE_H
 #define BM_GPUI_BRIDGE_H
 
@@ -9,8 +9,10 @@
 extern "C" {
 #endif
 
-#define BM_GPUI_BRIDGE_ABI_VERSION 5u
+#define BM_GPUI_BRIDGE_ABI_VERSION 6u
 
+#define BM_GPUI_MAX_PANEL_SLOTS      32u
+#define BM_GPUI_MAX_PANEL_DIM        4096u
 #define BM_GPUI_SWAPCHAIN_SLOT_COUNT 3u
 #define BM_GPUI_NO_ACTIVE_SLOT       0xffffffffu
 #define BM_GPUI_MAX_CMD_TEXT_BYTES   4096u
@@ -39,7 +41,16 @@ extern "C" {
 #define BM_GPUI_ERR_RING_FULL       -6
 #define BM_GPUI_ERR_NO_READY_SLOT   -7
 #define BM_GPUI_ERR_TEXT_TOO_LONG   -8
-#define BM_GPUI_ERR_NULL_OUT        -9
+#define BM_GPUI_ERR_NULL_OUT         -9
+#define BM_GPUI_ERR_TABLE_FULL       -10
+#define BM_GPUI_ERR_DUPLICATE_PANEL  -11
+#define BM_GPUI_ERR_PANEL_NOT_FOUND  -12
+#define BM_GPUI_ERR_INVALID_FORMAT   -13
+#define BM_GPUI_ERR_INVALID_SOURCE   -14
+#define BM_GPUI_ERR_INVALID_IOSURFACE -15
+#define BM_GPUI_ERR_INVALID_DPR      -16
+#define BM_GPUI_ERR_INVALID_EVENT_KIND -17
+#define BM_GPUI_ERR_INVALID_PANEL_ID -18
 
 typedef enum BmGpuiSlotState {
     BM_GPUI_SLOT_FREE       = 0u,
@@ -70,6 +81,35 @@ typedef enum BmGpuiCommandKind {
     BM_GPUI_CMD_COPY_TEXT     = 5u,
     BM_GPUI_CMD_ANNOUNCE      = 6u
 } BmGpuiCommandKind;
+
+typedef enum BmPanelFormat {
+    BM_GPUI_PANEL_FMT_BGRA8 = 0u,
+    BM_GPUI_PANEL_FMT_RGBA8 = 1u,
+    BM_GPUI_PANEL_FMT_NV12  = 2u
+} BmPanelFormat;
+
+typedef enum BmPanelSourceKind {
+    BM_GPUI_PANEL_SRC_EXTERNAL_BYTES      = 0u,
+    BM_GPUI_PANEL_SRC_IOSURFACE_ID        = 1u,
+    BM_GPUI_PANEL_SRC_EXTERNAL_TEX_HANDLE = 2u
+} BmPanelSourceKind;
+
+typedef enum BmPanelSlotState {
+    BM_GPUI_PANEL_EMPTY      = 0u,
+    BM_GPUI_PANEL_REGISTERED = 1u,
+    BM_GPUI_PANEL_RENDERING  = 2u,
+    BM_GPUI_PANEL_READY      = 3u,
+    BM_GPUI_PANEL_LOST       = 4u
+} BmPanelSlotState;
+
+typedef enum BmSpatialRayEventKind {
+    BM_GPUI_RAY_EVENT_HOVER  = 0u,
+    BM_GPUI_RAY_EVENT_DOWN   = 1u,
+    BM_GPUI_RAY_EVENT_UP     = 2u,
+    BM_GPUI_RAY_EVENT_SCROLL = 3u,
+    BM_GPUI_RAY_EVENT_KEY    = 4u,
+    BM_GPUI_RAY_EVENT_TEXT   = 5u
+} BmSpatialRayEventKind;
 
 typedef struct BmGpuiSwapSlot {
     uint32_t index;
@@ -139,6 +179,53 @@ typedef struct BmGpuiHealthStats {
     uint32_t reserved;
 } BmGpuiHealthStats;
 
+typedef struct BmPanelSlotDesc {
+    uint32_t panel_id;
+    uint32_t width;
+    uint32_t height;
+    float    dpr;
+    uint32_t format;
+    uint32_t source_kind;
+    uint32_t iosurface_id;
+    uint32_t y_flipped;
+    uint32_t flags;
+} BmPanelSlotDesc;
+
+typedef struct BmPanelSlotInfo {
+    BmPanelSlotDesc desc;
+    uint32_t        state;
+    uint32_t        dirty;
+    uint32_t        reserved;
+    uint64_t        frame_seq;
+    uint64_t        fence_val;
+    uint64_t        external_handle;
+} BmPanelSlotInfo;
+
+typedef struct BmSpatialRayEvent {
+    uint64_t seq;
+    uint32_t panel_id;
+    float    ray_origin[3];
+    float    ray_dir[3];
+    float    hit_u;
+    float    hit_v;
+    uint32_t event_kind;
+    uint32_t button_or_key;
+    uint32_t mods;
+    float    dx;
+    float    dy;
+} BmSpatialRayEvent;
+
+typedef struct BmSpatialIntentHeader {
+    uint64_t       seq;
+    uint32_t       source_panel;
+    uint32_t       target_panel;
+    uint32_t       kind;
+    uint32_t       priority;
+    uint32_t       entity_id_len;
+    uint32_t       reserved;
+    const uint8_t *entity_id_ptr;
+} BmSpatialIntentHeader;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(BmGpuiSwapSlot) == 56, "BmGpuiSwapSlot size must be 56 bytes");
 _Static_assert(offsetof(BmGpuiSwapSlot, index) == 0, "index offset");
@@ -185,6 +272,48 @@ _Static_assert(offsetof(BmGpuiThemeSync, ink_rgba) == 28, "ink_rgba offset");
 _Static_assert(sizeof(BmGpuiHealthStats) == 64, "BmGpuiHealthStats size must be 64 bytes");
 _Static_assert(offsetof(BmGpuiHealthStats, last_fence) == 48, "last_fence offset");
 _Static_assert(offsetof(BmGpuiHealthStats, active_slot) == 56, "active_slot offset");
+
+_Static_assert(sizeof(BmPanelSlotDesc) == 36, "BmPanelSlotDesc size must be 36 bytes");
+_Static_assert(offsetof(BmPanelSlotDesc, panel_id) == 0, "panel_id offset");
+_Static_assert(offsetof(BmPanelSlotDesc, width) == 4, "width offset");
+_Static_assert(offsetof(BmPanelSlotDesc, height) == 8, "height offset");
+_Static_assert(offsetof(BmPanelSlotDesc, dpr) == 12, "dpr offset");
+_Static_assert(offsetof(BmPanelSlotDesc, format) == 16, "format offset");
+_Static_assert(offsetof(BmPanelSlotDesc, source_kind) == 20, "source_kind offset");
+_Static_assert(offsetof(BmPanelSlotDesc, iosurface_id) == 24, "iosurface_id offset");
+_Static_assert(offsetof(BmPanelSlotDesc, y_flipped) == 28, "y_flipped offset");
+_Static_assert(offsetof(BmPanelSlotDesc, flags) == 32, "flags offset");
+
+_Static_assert(sizeof(BmPanelSlotInfo) == 72, "BmPanelSlotInfo size must be 72 bytes");
+_Static_assert(offsetof(BmPanelSlotInfo, desc) == 0, "desc offset");
+_Static_assert(offsetof(BmPanelSlotInfo, state) == 36, "state offset");
+_Static_assert(offsetof(BmPanelSlotInfo, dirty) == 40, "dirty offset");
+_Static_assert(offsetof(BmPanelSlotInfo, frame_seq) == 48, "frame_seq offset");
+_Static_assert(offsetof(BmPanelSlotInfo, fence_val) == 56, "fence_val offset");
+_Static_assert(offsetof(BmPanelSlotInfo, external_handle) == 64, "external_handle offset");
+
+_Static_assert(sizeof(BmSpatialRayEvent) == 64, "BmSpatialRayEvent size must be 64 bytes");
+_Static_assert(offsetof(BmSpatialRayEvent, seq) == 0, "seq offset");
+_Static_assert(offsetof(BmSpatialRayEvent, panel_id) == 8, "panel_id offset");
+_Static_assert(offsetof(BmSpatialRayEvent, ray_origin) == 12, "ray_origin offset");
+_Static_assert(offsetof(BmSpatialRayEvent, ray_dir) == 24, "ray_dir offset");
+_Static_assert(offsetof(BmSpatialRayEvent, hit_u) == 36, "hit_u offset");
+_Static_assert(offsetof(BmSpatialRayEvent, hit_v) == 40, "hit_v offset");
+_Static_assert(offsetof(BmSpatialRayEvent, event_kind) == 44, "event_kind offset");
+_Static_assert(offsetof(BmSpatialRayEvent, button_or_key) == 48, "button_or_key offset");
+_Static_assert(offsetof(BmSpatialRayEvent, mods) == 52, "mods offset");
+_Static_assert(offsetof(BmSpatialRayEvent, dx) == 56, "dx offset");
+_Static_assert(offsetof(BmSpatialRayEvent, dy) == 60, "dy offset");
+
+_Static_assert(sizeof(BmSpatialIntentHeader) == 40, "BmSpatialIntentHeader size must be 40 bytes");
+_Static_assert(offsetof(BmSpatialIntentHeader, seq) == 0, "seq offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, source_panel) == 8, "source_panel offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, target_panel) == 12, "target_panel offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, kind) == 16, "kind offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, priority) == 20, "priority offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, entity_id_len) == 24, "entity_id_len offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, reserved) == 28, "reserved offset");
+_Static_assert(offsetof(BmSpatialIntentHeader, entity_id_ptr) == 32, "entity_id_ptr offset");
 #endif
 
 uint32_t bm_gpui_bridge_abi_version(void);
@@ -199,6 +328,19 @@ int32_t  bm_gpui_bridge_pop_command(uint64_t handle, BmGpuiCommand *out_cmd);
 int32_t  bm_gpui_bridge_sync_theme(uint64_t handle, const BmGpuiThemeSync *theme, uint64_t *out_epoch);
 int32_t  bm_gpui_bridge_health_stats(uint64_t handle, BmGpuiHealthStats *out_stats);
 int32_t  bm_gpui_bridge_snapshot_json(uint64_t handle, uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len);
+
+int32_t  bm_gpui_bridge_panel_register(uint64_t handle, const BmPanelSlotDesc *desc, uint32_t *out_slot);
+int32_t  bm_gpui_bridge_panel_attach_iosurface(uint64_t handle, uint32_t panel_id, uint32_t iosurface_id);
+int32_t  bm_gpui_bridge_panel_mark_dirty(uint64_t handle, uint32_t panel_id);
+int32_t  bm_gpui_bridge_panel_begin_render(uint64_t handle, uint32_t panel_id, uint32_t *out_slot);
+int32_t  bm_gpui_bridge_panel_commit_frame(uint64_t handle, uint32_t panel_id, uint64_t fence_val, uint64_t *out_frame_seq);
+int32_t  bm_gpui_bridge_panel_mark_lost(uint64_t handle, uint32_t panel_id);
+int32_t  bm_gpui_bridge_panel_release(uint64_t handle, uint32_t panel_id);
+int32_t  bm_gpui_bridge_panel_get(uint64_t handle, uint32_t panel_id, BmPanelSlotInfo *out_info);
+int32_t  bm_gpui_bridge_push_ray(uint64_t handle, const BmSpatialRayEvent *ev);
+int32_t  bm_gpui_bridge_pop_ray(uint64_t handle, BmSpatialRayEvent *out_ev);
+int32_t  bm_gpui_bridge_push_intent(uint64_t handle, const BmSpatialIntentHeader *intent);
+int32_t  bm_gpui_bridge_pop_intent(uint64_t handle, BmSpatialIntentHeader *out_intent);
 
 #ifdef __cplusplus
 }
