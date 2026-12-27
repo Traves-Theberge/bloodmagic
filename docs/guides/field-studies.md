@@ -60,6 +60,25 @@ python3 -m http.server 8000 --directory docs
 
 Open [localhost](http://localhost:8000/web_field_studies/). Serve the files over HTTP so the browser can load the module and its nine local inputs. The module has no host imports. The [shared browser loader](../shared/blood_surface.js) passes bytes and input events to Blood, copies finished pixels to a canvas and hands completed files to the browser. The component libraries have no browser dependency.
 
+## Native Mac bundle
+
+To launch from Finder, package the native binary built above with its local snapshots and fonts. These commands create a locally signed app for the build machine. Keep the app in a writable folder. Folio saves next to the app, and the window title reports the saved path. The terminal flags `--assets` and `--output-dir` still take precedence.
+
+```sh
+bundle="$out/Field Studies.app"
+contents="$bundle/Contents"
+assets="$contents/Resources/docs"
+mkdir -p "$contents/MacOS" "$assets/web_field_studies"
+install -m 755 "$out/studies" "$contents/MacOS/field_studies"
+install -m 644 examples/field_studies/Info.plist "$contents/Info.plist"
+install -m 644 LICENSE "$contents/Resources/"
+cp -R docs/fonts "$assets/"
+cp -R docs/web_field_studies/data "$assets/web_field_studies/"
+codesign --force --sign - --timestamp=none "$bundle"
+codesign --verify --strict "$bundle"
+open "$bundle"
+```
+
 ## Reuse the parts
 
 | Blood package | Start with |
