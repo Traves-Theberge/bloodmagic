@@ -13,13 +13,13 @@ else
   trap 'find "$tmp" -depth -delete' EXIT
 fi
 mkdir -p "$tmp/docs/web_map_studio/data/globe"
-for name in libs/core/bm_orbit_sgp4 libs/gpu/bm_font libs/ui/bm_folio examples/web_physics_sim docs/web_physics_sim docs/fonts; do
+for name in libs/core/bm_orbit_sgp4 libs/gpu/bm_font libs/ui/bm_folio libs/ui/bm_surface examples/web_physics_sim docs/web_physics_sim docs/fonts; do
   mkdir -p "$tmp/$name"
   rsync -a --delete "$root/$name/" "$tmp/$name/"
 done
 cp docs/web_map_studio/data/globe/height.i16.gz docs/web_map_studio/data/globe/world.json "$tmp/docs/web_map_studio/data/globe/"
 cd "$tmp"
-echo 'Workspace { members: ["libs/core/bm_orbit_sgp4", "libs/gpu/bm_font", "libs/ui/bm_folio", "examples/web_physics_sim"], toolchain: "0.0.24" }' > workspace.blood
+echo 'Workspace { members: ["libs/core/bm_orbit_sgp4", "libs/gpu/bm_font", "libs/ui/bm_folio", "libs/ui/bm_surface", "examples/web_physics_sim"], toolchain: "0.0.24" }' > workspace.blood
 [ -f package.lock ] || blood pkg lock --offline
 if [ "${1:-}" = test ]; then
   exec blood --frozen test web_physics_sim bm_orbit_sgp4 --all-reaching --release --timeout 300
