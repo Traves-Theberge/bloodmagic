@@ -491,181 +491,233 @@ export async function loadGpuStudies(stage) {
       arr.push(x, y, rad, z, sDist, seed, kind, hue);
     };
 
-    // Asymmetric gothic crown radius: sweeping uneven plumes & sculpted lower cradle for the oculus.
+    // Shared exact horological geometry constants (synchronized with study_10_mycelial_dial.wgsl).
+    const R_COLLAR = 0.184;
+    const R_CAL_IN = 0.742;
+    const R_LUNAR = 0.828;
+    const R_CAL_OUT = 0.888;
+    const OC_X = 0.0;
+    const OC_Y = 0.556;
+    const OC_R = 0.146;
+    const uRadOf = (x, y) => Math.min(1.0, Math.max(0.0, (Math.hypot(x, y) - R_COLLAR) / (R_LUNAR - R_COLLAR)));
+
+    // Asymmetric crown radius breathing cleanly inside the outer calendar track, parting for the Oculus!
     const crownReach = (ang) => {
-      let base = 0.56;
-      base += 0.105 * Math.cos(ang + 1.50);
-      base += 0.075 * Math.cos(ang * 2.0 + 0.42);
-      base += 0.055 * Math.sin(ang * 3.0 - 0.75);
-      base += 0.032 * Math.cos(ang * 5.0 + 1.20);
-      const dRos = Math.sin((ang - 1.51) * 0.5);
-      base -= 0.155 * Math.exp(-(dRos * dRos) / 0.068);
-      return base;
+      let base = 0.63;
+      base += 0.065 * Math.cos(ang + 1.57);
+      base += 0.045 * Math.cos(ang * 2.0 + 0.35);
+      base += 0.025 * Math.sin(ang * 3.0 - 0.6);
+      const dRos = Math.sin((ang - Math.PI * 0.5) * 0.5);
+      base -= 0.245 * Math.exp(-(dRos * dRos) / 0.055);
+      return Math.min(R_CAL_IN - 0.032, base);
     };
 
-    const spawnCluster = (x, y, baseRad, sDist, zBase, count, kind, hueBias) => {
-      // Smaller, denser lacy micro-clusters eliminate chunky hydrangea pebbles!
-      const r0 = baseRad * (kind === 0 ? 0.66 : 0.90);
-      pushFloret(florets, x, y, r0, zBase, sDist, rnd(), kind, Math.min(1, Math.max(0, hueBias + (rnd() - 0.5) * 0.35)));
+    const spawnCluster = (x, y, baseRad, uRad, zBase, count, kind, hueBias) => {
+      const r0 = baseRad * (kind === 0 ? 0.64 : 0.88);
+      pushFloret(florets, x, y, r0, zBase, uRad, rnd(), kind, Math.min(1, Math.max(0, hueBias + (rnd() - 0.5) * 0.35)));
       for (let i = 0; i < count; i++) {
         const a = rnd() * Math.PI * 2;
         const d = r0 * (0.55 + rnd() * 1.25);
         const r = r0 * (0.36 + rnd() * 0.44);
-        pushFloret(florets, x + Math.cos(a) * d, y + Math.sin(a) * d, r, Math.max(0.06, zBase + (rnd() - 0.5) * 0.05), Math.min(1, sDist + 0.05), rnd(), kind, Math.min(1, Math.max(0, hueBias + (rnd() - 0.5) * 0.45)));
+        const fx = x + Math.cos(a) * d;
+        const fy = y + Math.sin(a) * d;
+        if (Math.hypot(fx - OC_X, fy - OC_Y) < OC_R + 0.015 || Math.hypot(fx, fy) > R_CAL_IN - 0.016) continue;
+        pushFloret(florets, fx, fy, r, Math.max(0.06, zBase + (rnd() - 0.5) * 0.05), Math.min(1, uRad + 0.04), rnd(), kind, Math.min(1, Math.max(0, hueBias + (rnd() - 0.5) * 0.45)));
       }
     };
 
-    // Recursive dichotomous coral-mycelium generator.
-    const growBranch = (x, y, ang, len, rad, sDist, depth, maxDepth, layer, reachLim, tipsOut) => {
-      const curl = (rnd() - 0.5) * (0.72 + depth * 0.10);
-      const nx = x + Math.cos(ang) * len;
-      const ny = y + Math.sin(ang) * len;
-      const mx = (x + nx) * 0.5 + Math.cos(ang + Math.PI * 0.5) * len * curl * 0.42;
-      const my = (y + ny) * 0.5 + Math.sin(ang + Math.PI * 0.5) * len * curl * 0.42;
-      const rNext = rad * (depth < 2 ? 0.80 : 0.72);
-      const sNext = Math.min(1, sDist + len / 0.48);
-      const z0 = layer === 0 ? 0.78 - sDist * 0.10 : layer === 1 ? 0.56 - sDist * 0.14 : 0.36 - sDist * 0.15;
-      const z1 = layer === 0 ? 0.78 - sNext * 0.10 : layer === 1 ? 0.56 - sNext * 0.14 : 0.36 - sNext * 0.15;
-      pushCurve(branches, x, y, mx, my, nx, ny, rad, rNext, z0 + (rnd() - 0.5) * 0.02, z1 + (rnd() - 0.5) * 0.02, sDist, sNext, layer, rnd(), depth < 2 ? 4 : 2);
+    // Helper: push a silky calligraphic arc ribbon gliding ALONG a calendar track (zero zig-zag steps!).
+    const pushArcFlow = (arr, rad, a0, a1, w0, w1, layer, segs, waveAmp = 0.0035, phase = 0.0) => {
+      const nSeg = Math.max(segs, 18);
+      let px = Math.cos(a0) * rad, py = Math.sin(a0) * rad;
+      const u0 = uRadOf(px, py);
+      for (let i = 1; i <= nSeg; i++) {
+        const f = i / nSeg;
+        const a = a0 + (a1 - a0) * f;
+        const rWob = rad + Math.sin(f * Math.PI * 2.0 + phase) * waveAmp;
+        const nx = Math.cos(a) * rWob, ny = Math.sin(a) * rWob;
+        pushSeg(arr, px, py, nx, ny, w0 + (w1 - w0) * ((i - 1) / nSeg), w0 + (w1 - w0) * f, 0.24, 0.24, u0, u0, layer, phase * 0.1 + 0.3);
+        px = nx; py = ny;
+      }
+    };
 
-      // Fine lacy lichen clusters tucked delicately along upper twig forks.
-      if (layer >= 1 && depth >= 2 && rnd() < (layer === 2 ? 0.88 : 0.54)) {
-        const budR = Math.max(0.0085, rad * (layer === 2 ? 2.10 : 1.55) * (0.75 + rnd() * 0.45));
-        spawnCluster(nx, ny, budR, sNext, Math.max(0.08, z1 - 0.04), layer === 2 ? 6 : 3, 0, rnd());
+    // Recursive dichotomous flowing mycelium (gently deflected around the Oculus & swept by unified spiral torsion!).
+    const growBranch = (x, y, ang, len, rad, depth, maxDepth, layer, reachLim, tipsOut) => {
+      const spiralTwist = 0.08; // unified subtle rotational current connecting organism to clockwork rotation
+      const curl = (rnd() - 0.5) * (0.64 + depth * 0.08) + spiralTwist;
+      let nx = x + Math.cos(ang) * len;
+      let ny = y + Math.sin(ang) * len;
+      // Gently steer branches AROUND the lower Oculus sub-dial bezel so they hug & frame it gracefully!
+      const dxO = nx - OC_X, dyO = ny - OC_Y, dO = Math.hypot(dxO, dyO);
+      if (dO < OC_R + 0.028) {
+        const pushR = OC_R + 0.032;
+        const oa = Math.atan2(dyO, dxO);
+        nx = OC_X + Math.cos(oa) * pushR;
+        ny = OC_Y + Math.sin(oa) * pushR;
+      }
+      const u0 = uRadOf(x, y);
+      const u1 = uRadOf(nx, ny);
+      const mx = (x + nx) * 0.5 + Math.cos(ang + Math.PI * 0.5) * len * curl * 0.40;
+      const my = (y + ny) * 0.5 + Math.sin(ang + Math.PI * 0.5) * len * curl * 0.40;
+      const rNext = rad * (depth < 2 ? 0.80 : 0.72);
+      const z0 = layer === 0 ? 0.78 - u0 * 0.10 : layer === 1 ? 0.56 - u0 * 0.14 : 0.36 - u0 * 0.15;
+      const z1 = layer === 0 ? 0.78 - u1 * 0.10 : layer === 1 ? 0.56 - u1 * 0.14 : 0.36 - u1 * 0.15;
+      pushCurve(branches, x, y, mx, my, nx, ny, rad, rNext, z0 + (rnd() - 0.5) * 0.02, z1 + (rnd() - 0.5) * 0.02, u0, u1, layer, rnd(), depth < 2 ? 4 : 2);
+
+      if (layer >= 1 && depth >= 2 && rnd() < (layer === 2 ? 0.86 : 0.52)) {
+        const budR = Math.max(0.008, rad * (layer === 2 ? 2.05 : 1.50) * (0.75 + rnd() * 0.45));
+        spawnCluster(nx, ny, budR, u1, Math.max(0.08, z1 - 0.04), layer === 2 ? 5 : 3, 0, rnd());
       }
 
       const nr = Math.hypot(nx, ny);
       if (depth >= maxDepth || nr > reachLim) {
         if (layer >= 1) {
-          spawnCluster(nx, ny, Math.max(0.010, 0.018 * (0.78 + rnd() * 0.58) * (layer === 2 ? 1.05 : 0.82)), Math.min(1, sNext + 0.08), Math.max(0.06, z1 - 0.06), layer === 2 ? 7 : 4, 0, rnd());
+          spawnCluster(nx, ny, Math.max(0.010, 0.018 * (0.78 + rnd() * 0.55) * (layer === 2 ? 1.05 : 0.80)), Math.min(1, u1 + 0.06), Math.max(0.06, z1 - 0.06), layer === 2 ? 6 : 3, 0, rnd());
         }
-        if (tipsOut && nr < 0.74) tipsOut.push([nx, ny, ang, sNext]);
-        if (layer >= 1 && rnd() < 0.72) {
-          const cnt = layer === 2 ? 3 : 2;
-          for (let k = 0; k < cnt; k++) {
+        if (tipsOut && nr < R_CAL_IN - 0.01) tipsOut.push([nx, ny, ang, u1]);
+        if (layer >= 1 && rnd() < 0.68) {
+          for (let k = 0; k < 2; k++) {
             const sa = ang + (rnd() - 0.5) * 1.1;
-            const sd = 0.02 + rnd() * 0.16;
-            const sx = nx + Math.cos(sa) * sd;
-            const sy = ny + Math.sin(sa) * sd;
-            if (Math.hypot(sx, sy) < 0.89) {
-              pushFloret(spores, sx, sy, 0.0028 + rnd() * 0.006, 0.14, Math.min(1, sNext + 0.2), rnd(), 2, rnd());
+            const sd = 0.02 + rnd() * 0.14;
+            const sx = nx + Math.cos(sa) * sd, sy = ny + Math.sin(sa) * sd;
+            if (Math.hypot(sx, sy) < R_CAL_IN - 0.018 && Math.hypot(sx - OC_X, sy - OC_Y) > OC_R + 0.02) {
+              pushFloret(spores, sx, sy, 0.0026 + rnd() * 0.0055, 0.14, Math.min(1, u1 + 0.15), rnd(), 2, rnd());
             }
           }
         }
         return;
       }
 
-      const forks = depth === 0 ? 2 : (rnd() < (layer === 2 ? 0.64 : 0.50) ? 2 : 3);
-      const spread = forks === 2 ? (0.36 + rnd() * 0.30) : (0.48 + rnd() * 0.32);
+      const forks = depth === 0 ? 2 : (rnd() < (layer === 2 ? 0.62 : 0.48) ? 2 : 3);
+      const spread = forks === 2 ? (0.34 + rnd() * 0.28) : (0.46 + rnd() * 0.30);
       for (let f = 0; f < forks; f++) {
         const uF = forks === 1 ? 0 : (f / (forks - 1)) * 2 - 1;
-        const fa = ang + uF * spread + (rnd() - 0.5) * 0.22;
+        const fa = ang + uF * spread + (rnd() - 0.5) * 0.20 + spiralTwist;
         const fl = len * (0.74 + rnd() * 0.22);
-        growBranch(nx, ny, fa, fl, rNext * 0.96, sNext, depth + 1, maxDepth, layer, reachLim, tipsOut);
+        growBranch(nx, ny, fa, fl, rNext * 0.96, depth + 1, maxDepth, layer, reachLim, tipsOut);
       }
     };
 
-    // 1. Primary anastomosing ossuary root trunks (11 asymmetric gothic bone pillars).
-    const N_TRUNKS = 11;
+    // 1. EXACTLY 12 primary ossuary trunks anchored squarely to the 12 Inner Calendar Collar sockets!
+    const N_HOUSES = 12;
     const collarInner = [];
     const collarMid = [];
     const tipsMain = [];
-    for (let k = 0; k < N_TRUNKS; k++) {
-      const a = (k / N_TRUNKS) * Math.PI * 2 - Math.PI * 0.5 + (rnd() - 0.5) * 0.18;
-      const rIn = 0.166 + (rnd() - 0.5) * 0.018;
-      const rM = 0.258 + (rnd() - 0.5) * 0.044;
-      const aM = a + (rnd() - 0.5) * 0.22;
+    for (let k = 0; k < N_HOUSES; k++) {
+      // Exact house meridian angle theta_k (k=0 = Zenith 12:00, k=6 = Nadir 6:00 Oculus meridian).
+      const a = (k / N_HOUSES) * Math.PI * 2 - Math.PI * 0.5;
+      const rIn = R_COLLAR;
       const x0 = Math.cos(a) * rIn, y0 = Math.sin(a) * rIn;
+
+      // Trunk k=6 splits symmetrically around the Oculus sub-dial instead of smashing straight through it!
+      const isOculusMeridian = k === 6;
+      const rM = isOculusMeridian ? 0.295 : (0.285 + (rnd() - 0.5) * 0.036);
+      const aM = a + 0.065 + (rnd() - 0.5) * 0.12;
       const x1 = Math.cos(aM) * rM, y1 = Math.sin(aM) * rM;
-      const cx = Math.cos((a + aM) * 0.5 + (rnd() - 0.5) * 0.12) * (rIn + rM) * 0.51;
-      const cy = Math.sin((a + aM) * 0.5 + (rnd() - 0.5) * 0.12) * (rIn + rM) * 0.51;
+      const cx = Math.cos(a + 0.032) * (rIn + rM) * 0.50;
+      const cy = Math.sin(a + 0.032) * (rIn + rM) * 0.50;
       collarInner.push([x0, y0, a]);
       collarMid.push([x1, y1, aM]);
 
-      pushCurve(branches, x0, y0, cx, cy, x1, y1, 0.022, 0.014, 0.34, 0.32, 0.0, 0.20, 2, rnd(), 4);
-      spawnCluster(x0 + Math.cos(a) * 0.016, y0 + Math.sin(a) * 0.016, 0.012, 0.06, 0.40, 2, 1, 0.10);
+      pushCurve(branches, x0, y0, cx, cy, x1, y1, 0.020, 0.013, 0.34, 0.32, 0.0, uRadOf(x1, y1), 2, rnd(), 4);
+      spawnCluster(x0 + Math.cos(a) * 0.012, y0 + Math.sin(a) * 0.012, 0.010, 0.02, 0.40, 2, 1, 0.10);
 
       const reach = crownReach(aM);
-      growBranch(x1, y1, aM + (rnd() - 0.5) * 0.14, 0.095 + rnd() * 0.032, 0.014, 0.20, 0, 5, 2, reach, tipsMain);
-      growBranch(x1, y1, aM + (rnd() - 0.5) * 0.48, 0.085 + rnd() * 0.028, 0.011, 0.20, 0, 4, 1, reach * 1.06, null);
+      if (isOculusMeridian) {
+        // Fork majestically LEFT & RIGHT hugging the Oculus sub-dial rim!
+        growBranch(x1, y1, a - 0.55, 0.095, 0.011, 0, 3, 2, 0.50, tipsMain);
+        growBranch(x1, y1, a + 0.55, 0.095, 0.011, 0, 3, 2, 0.50, tipsMain);
+        // Embrace Oculus with twin continuous gilded Art-Nouveau root-arms wrapping its bezel!
+        pushArcFlow(webs, OC_R + 0.005, -Math.PI * 0.5, Math.PI * 0.42, 0.0028, 0.0010, 5, 22, 0.0015, 0.0);
+        pushArcFlow(webs, OC_R + 0.005, -Math.PI * 0.5, -Math.PI * 1.42, 0.0028, 0.0010, 5, 22, 0.0015, 1.2);
+      } else {
+        growBranch(x1, y1, aM + 0.06, 0.092 + rnd() * 0.028, 0.013, 0, 5, 2, reach, tipsMain);
+        growBranch(x1, y1, aM + (rnd() - 0.5) * 0.42, 0.082 + rnd() * 0.024, 0.010, 0, 4, 1, reach * 1.03, null);
+      }
+
+      // 2. SIGNATURE UNITY: Flowing sinuous mycelial bridges curving gracefully from each house trunk
+      // INTO the outer calendar rail (R_CAL_IN), gliding smoothly along the ring arcs, and wrapping lunar bezels!
+      if (!isOculusMeridian) {
+        const dirSign = k % 2 === 0 ? 1 : -1;
+        const flankOculus = k === 5 || k === 7;
+        const entryA = a + (flankOculus ? (k === 5 ? -0.14 : 0.14) : dirSign * (0.14 + rnd() * 0.10));
+        const ex = Math.cos(entryA) * R_CAL_IN, ey = Math.sin(entryA) * R_CAL_IN;
+        // C1-smooth tangential merge into R_CAL_IN so veins flow like liquid into the circular canal (no hairpin knees!).
+        const tanDir = flankOculus ? (k === 5 ? 1 : -1) : dirSign;
+        const mxC = ex + (-Math.sin(entryA) * tanDir) * -0.18;
+        const myC = ey + (Math.cos(entryA) * tanDir) * -0.18;
+        pushCurve(webs, x1, y1, mxC, myC, ex, ey, 0.0029, 0.0018, 0.25, 0.25, uRadOf(x1, y1), 0.87, 4, rnd(), 14);
+        // Glide silkily along R_CAL_IN toward the lunar station!
+        pushArcFlow(webs, R_CAL_IN + 0.002, entryA, a + dirSign * 0.36, 0.0020, 0.0008, 4, 20, 0.0020, k * 0.9);
+        // Secondary sinuous tendril climbing out to embrace the lunar station bezel at (ka, R_LUNAR)!
+        const lx = Math.cos(a) * R_LUNAR, ly = Math.sin(a) * R_LUNAR;
+        const bx = Math.cos(a + dirSign * 0.11) * (R_CAL_IN + 0.044);
+        const by = Math.sin(a + dirSign * 0.11) * (R_CAL_IN + 0.044);
+        pushCurve(webs, Math.cos(a + dirSign * 0.06) * R_CAL_IN, Math.sin(a + dirSign * 0.06) * R_CAL_IN, bx, by, lx, ly, 0.0022, 0.0013, 0.24, 0.24, 0.87, 1.0, 5, rnd(), 8);
+        // Wrap smoothly around the lunar station's rim!
+        const mrad = k === 0 ? 0.029 : 0.023;
+        const aStart = a + Math.PI * 0.5;
+        let wx0 = lx + Math.cos(aStart) * mrad, wy0 = ly + Math.sin(aStart) * mrad;
+        for (let s = 1; s <= 12; s++) {
+          const wa = aStart + dirSign * (s / 12) * Math.PI * 1.18;
+          const wx1 = lx + Math.cos(wa) * mrad, wy1 = ly + Math.sin(wa) * mrad;
+          pushSeg(webs, wx0, wy0, wx1, wy1, 0.0016 * (1 - s / 15), 0.0016 * (1 - (s + 0.5) / 15), 0.24, 0.24, 1.0, 1.0, 5, k * 0.08);
+          wx0 = wx1; wy0 = wy1;
+        }
+      } else {
+        // Connect the bottom of the Oculus straight down into nadir lunar station k=6!
+        pushCurve(webs, OC_X, OC_Y + OC_R, OC_X + 0.016, 0.748, OC_X, R_LUNAR - 0.022, 0.0026, 0.0018, 0.24, 0.24, 0.82, 1.0, 5, rnd(), 6);
+      }
     }
 
-    // Deep under-canopy indigo-slate coral stratum (18 offset trunks).
+    // Offset deep under-canopy slate-indigo coral stratum (18 branches emerging cleanly from R_COLLAR).
     for (let k = 0; k < 18; k++) {
-      const a = (k / 18) * Math.PI * 2 + (rnd() - 0.5) * 0.24;
-      const rStart = 0.175 + rnd() * 0.03;
-      const reach = crownReach(a) * 1.06;
-      growBranch(Math.cos(a) * rStart, Math.sin(a) * rStart, a, 0.09 + rnd() * 0.03, 0.012, 0.08, 0, 3, 0, reach, null);
+      const a = (k / 18) * Math.PI * 2 + 0.14;
+      const reach = crownReach(a) * 1.02;
+      growBranch(Math.cos(a) * R_COLLAR, Math.sin(a) * R_COLLAR, a + 0.05, 0.088 + rnd() * 0.024, 0.011, 0, 3, 0, reach, null);
     }
 
-    // 2. Gothic pointed-arch anastomosing lacunae.
-    for (let k = 0; k < N_TRUNKS; k++) {
-      const n = (k + 1) % N_TRUNKS;
-      const [ix0, iy0, ia0] = collarInner[k];
-      const [ix1, iy1, ia1] = collarInner[n];
+    // 3. Gothic pointed-arch anastomosing vaults tying adjacent house trunks into cathedral tracery!
+    for (let k = 0; k < N_HOUSES; k++) {
+      const n = (k + 1) % N_HOUSES;
       const [mx0, my0, ma0] = collarMid[k];
       const [mx1, my1, ma1] = collarMid[n];
-      const midA = ia0 + ((ia1 - ia0 + Math.PI * 3) % (Math.PI * 2) - Math.PI) * 0.5;
-      pushCurve(branches, ix0, iy0, Math.cos(midA) * (0.158 + (rnd() - 0.5) * 0.014), Math.sin(midA) * (0.158 + (rnd() - 0.5) * 0.014), ix1, iy1, 0.013, 0.013, 0.36, 0.36, 0.03, 0.03, 2, rnd(), 4);
       const midM = ma0 + ((ma1 - ma0 + Math.PI * 3) % (Math.PI * 2) - Math.PI) * 0.5;
-      const apexR = 0.255 + rnd() * 0.125;
-      pushCurve(branches, mx0, my0, Math.cos(midM) * apexR, Math.sin(midM) * apexR, mx1, my1, 0.010, 0.010, 0.35, 0.35, 0.22, 0.22, 2, rnd(), 5);
-      if (rnd() < 0.72) {
-        const apexR2 = 0.34 + rnd() * 0.14;
-        pushCurve(branches, mx0 * 1.16, my0 * 1.16, Math.cos(midM) * apexR2, Math.sin(midM) * apexR2, mx1 * 1.16, my1 * 1.16, 0.008, 0.008, 0.50, 0.50, 0.34, 0.34, 1, rnd(), 4);
-      }
-      for (let w = 0; w < 3; w++) {
-        const wa = ia0 + (midA - ia0) * (rnd() * 1.9);
-        const reachIn = 0.088 + rnd() * 0.056;
-        const aTip = wa + (rnd() - 0.5) * 0.35;
-        pushCurve(webs, Math.cos(wa) * 0.165, Math.sin(wa) * 0.165, Math.cos(wa + 0.14) * 0.132, Math.sin(wa + 0.14) * 0.132, Math.cos(aTip) * reachIn, Math.sin(aTip) * reachIn, 0.0020, 0.0005, 0.30, 0.30, 0.10, 0.85, 4, rnd(), 3);
+      const apexR = 0.28 + rnd() * 0.095;
+      pushCurve(branches, mx0, my0, Math.cos(midM) * apexR, Math.sin(midM) * apexR, mx1, my1, 0.0095, 0.0095, 0.35, 0.35, uRadOf(mx0, my0), uRadOf(mx1, my1), 2, rnd(), 5);
+      if (k !== 5 && k !== 6) {
+        const apexR2 = 0.37 + rnd() * 0.11;
+        pushCurve(branches, mx0 * 1.15, my0 * 1.15, Math.cos(midM) * apexR2, Math.sin(midM) * apexR2, mx1 * 1.15, my1 * 1.15, 0.0075, 0.0075, 0.50, 0.50, 0.30, 0.30, 1, rnd(), 4);
       }
     }
 
-    // 3. Creeping eldritch veins clamped cleanly inside r <= 0.922!
-    const rosX = 0.032, rosY = 0.562, rosR = 0.170;
-    const growRhizo = (x, y, ang, stepLen, rad, sD, depth) => {
-      const curl = (rnd() - 0.5) * 0.72;
-      let nx = x + Math.cos(ang) * stepLen;
-      let ny = y + Math.sin(ang) * stepLen;
-      const nr = Math.hypot(nx, ny);
-      if (nr > 0.920) {
-        nx *= 0.920 / nr;
-        ny *= 0.920 / nr;
-      }
-      const mx = (x + nx) * 0.5 + Math.cos(ang + Math.PI * 0.5) * stepLen * curl * 0.42;
-      const my = (y + ny) * 0.5 + Math.sin(ang + Math.PI * 0.5) * stepLen * curl * 0.42;
-      const rN = rad * 0.78;
-      const sN = Math.min(1, sD + 0.16);
-      pushCurve(webs, x, y, mx, my, nx, ny, rad, rN, 0.25, 0.25, sD, sN, 4, rnd(), 3);
-      if (depth >= 4 || nr >= 0.918 || Math.hypot(nx - rosX, ny - rosY) < rosR + 0.018) return;
-      const forks = rnd() < 0.48 ? 2 : 1;
-      for (let f = 0; f < forks; f++) {
-        const fa = ang + (forks === 2 ? (f === 0 ? -1 : 1) * (0.28 + rnd() * 0.28) : (rnd() - 0.5) * 0.38);
-        growRhizo(nx, ny, fa, stepLen * (0.82 + rnd() * 0.22), rN, sN, depth + 1);
-      }
-    };
-
+    // 4. Delicate circumferential cross-webs weaving between neighboring branch tips & into the Oculus!
     for (let i = 0; i < tipsMain.length; i++) {
-      const [tx, ty, ta, ts] = tipsMain[i];
+      const [tx, ty, , tu] = tipsMain[i];
       for (let j = i + 1; j < Math.min(tipsMain.length, i + 7); j++) {
         const [ux, uy] = tipsMain[j];
         const d = Math.hypot(ux - tx, uy - ty);
-        if (d > 0.04 && d < 0.16 && rnd() < 0.36) {
-          pushCurve(webs, tx, ty, (tx + ux) * 0.5 + (rnd() - 0.5) * 0.04, (ty + uy) * 0.5 + (rnd() - 0.5) * 0.04, ux, uy, 0.0014, 0.0011, 0.30, 0.30, ts, ts, 3, rnd(), 3);
+        if (d > 0.04 && d < 0.15 && rnd() < 0.34) {
+          pushCurve(webs, tx, ty, (tx + ux) * 0.5 + (rnd() - 0.5) * 0.03, (ty + uy) * 0.5 + (rnd() - 0.5) * 0.03, ux, uy, 0.0013, 0.0010, 0.30, 0.30, tu, tu, 3, rnd(), 3);
         }
       }
-      const dRos = Math.hypot(tx - rosX, ty - rosY);
-      if (ty > 0.18 && dRos < 0.46 && rnd() < 0.65) {
-        const aTo = Math.atan2(ty - rosY, tx - rosX);
-        const rx = rosX + Math.cos(aTo) * rosR;
-        const ry = rosY + Math.sin(aTo) * rosR;
-        pushCurve(webs, tx, ty, (tx + rx) * 0.5 + (rnd() - 0.5) * 0.05, (ty + ry) * 0.5, rx, ry, 0.0017, 0.0010, 0.26, 0.26, ts, 0.9, 4, rnd(), 4);
-      }
-      if (rnd() < 0.22 && Math.hypot(tx, ty) < 0.86) {
-        growRhizo(tx, ty, ta + (rnd() - 0.5) * 0.5, 0.075 + rnd() * 0.045, 0.0028 + rnd() * 0.0012, ts * 0.5, 0);
+      const dRos = Math.hypot(tx - OC_X, ty - OC_Y);
+      if (ty > 0.24 && dRos < 0.38 && rnd() < 0.58) {
+        const aTo = Math.atan2(ty - OC_Y, tx - OC_X);
+        const rx = OC_X + Math.cos(aTo) * (OC_R + 0.004);
+        const ry = OC_Y + Math.sin(aTo) * (OC_R + 0.004);
+        pushCurve(webs, tx, ty, (tx + rx) * 0.5 + (rnd() - 0.5) * 0.03, (ty + ry) * 0.5, rx, ry, 0.0016, 0.0010, 0.26, 0.26, tu, 0.85, 5, rnd(), 4);
       }
     }
+
+    // Subtle secondary silky tendrils flowing along R_CAL_OUT golden rim!
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2 - Math.PI * 0.5 + 0.26;
+      pushArcFlow(webs, R_CAL_OUT - 0.003, a - 0.20, a + 0.20, 0.0016, 0.0007, 4, 18, 0.0025, k * 1.1);
+    }
+
+    // Fix unused collarInner reference cleanly while keeping symmetric structure.
+    void collarInner;
 
     const brCount = branches.length / 12;
     const webCount = webs.length / 12;
@@ -686,10 +738,10 @@ export async function loadGpuStudies(stage) {
       evalSize: [480, 480],
       postOverride: {
         selectiveBloom: true,
-        bloomStrength: 0.36,
-        bloomThreshold: 0.78,
-        caStrength: 0.00042,
-        grainStrength: 0.0028,
+        bloomStrength: 0.34,
+        bloomThreshold: 0.80,
+        caStrength: 0.00038,
+        grainStrength: 0.004,
         crtMask: 0.0,
         exposure: 1.06,
       },
