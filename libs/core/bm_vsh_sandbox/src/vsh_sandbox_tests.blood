@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MIT
+namespace bm_vsh_sandbox
+
+priv fn must_exec(mut sh: VshSession, script: str) -> ExecResult {
+    match sh.exec(script) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            ExecResult { exit_code: -1i32, stdout: "", stderr: "", steps_used: 0u64 }
+        },
+    }
+}
+
+test "1. Path canonicalization normalizes dots/slashes and rejects NUL and root traversal" {
+    assert canonicalize_path("/", "/") == .Ok("/")
+    assert canonicalize_path("/", "///a//./b/../c/") == .Ok("/a/c")
+    assert canonicalize_path("/work/sub", "../notes.txt") == .Ok("/work/notes.txt")
+    assert canonicalize_path("/work/sub", "././file") == .Ok("/work/sub/file")
+    assert canonicalize_path("/work", "/abs/path") == .Ok("/abs/path")
+
+    // Empty path rejected.
+    assert canonicalize_path("/", "") == .Err(.InvalidPath)
+
+    // Traversal outside root `/` rejected fail-closed.
+    assert canonicalize_path("/", "..") == .Err(.PathTraversal)
+    assert canonicalize_path("/", "/../etc/passwd") == .Err(.PathTraversal)
+    assert canonicalize_path("/", "/a/../../b") == .Err(.PathTraversal)
+    assert canonicalize_path("/a", "../../escape") == .Err(.PathTraversal)
+
+    // NUL byte rejected.
+    let nul_buf = std.bytes.Bytes.new()
+    nul_buf.push_str("/ok")
+    nul_buf.push_byte(0u8)
+    nul_buf.push_str("bad")
+    let nul_path = try { nul_buf.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert canonicalize_path("/", nul_path) == .Err(.InvalidPath)
+}
+
+test "2. VirtualFs CRUD, directory listing order, and remove semantics" {
+    let fs = VirtualFs.new()
+    assert fs.exists("/")
+    assert fs.is_dir("/")
+    assert !fs.is_file("/")
+    assert fs.entry_count() == 0u64
+    assert fs.total_bytes() == 0u64
+
+    assert fs.mkdir("/data").is_ok()
+    assert fs.mkdir("/data") == .Err(.AlreadyExists)
+    assert fs.mkdir("/missing/child") == .Err(.NotFound)
+    assert fs.mkdir_p("/a/b/c").is_ok()
+    assert fs.is_dir("/a/b/c")
+
+    assert fs.write_file("/data/zebra.txt", "z1\n").is_ok()
+    assert fs.write_file("/data/alpha.txt", "hello").is_ok()
+    assert fs.append_file("/data/alpha.txt", " world").is_ok()
+    assert fs.read_file("/data/alpha.txt") == .Ok("hello world")
+    assert fs.total_bytes() == 14u64
+    assert fs.file_count() == 2u64
+
+    // Deterministic sorted listing.
+    let listing = match fs.list_dir("/data") {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert listing.len() == 2u64
+    assert listing[0u64] == "alpha.txt"
+    assert listing[1u64] == "zebra.txt"
+
+    // Type errors & non-empty directory protection.
+    assert fs.read_file("/data") == .Err(.IsADirectory)
+    assert fs.write_file("/data", "nope") == .Err(.IsADirectory)
+    assert fs.list_dir("/data/alpha.txt") == .Err(.NotADirectory)
+    assert fs.remove("/data") == .Err(.DirectoryNotEmpty)
+    assert fs.remove("/") == .Err(.InvalidPath)
+
+    // File removal restores total_bytes cleanly.
+    assert fs.remove("/data/alpha.txt").is_ok()
+    assert !fs.exists("/data/alpha.txt")
+    assert fs.total_bytes() == 3u64
+    assert fs.remove_recursive("/data").is_ok()
+    assert !fs.exists("/data")
+    assert fs.total_bytes() == 0u64
+}
+
+test "3. VirtualFs quota exhaustion fails closed without mutating existing data" {
+    let limits = VfsLimits {
+        max_files: 2u64,
+        max_file_bytes: 8u64,
+        max_total_bytes: 12u64,
+        max_path_bytes: 64u64,
+    }
+    let fs = VirtualFs.with_limits(limits)
+
+    // Single-file byte limit.
+    assert fs.write_file("/big", "123456789") == .Err(.QuotaExceeded)
+    assert !fs.exists("/big")
+    assert fs.total_bytes() == 0u64
+
+    // Total byte limit on create and append.
+    assert fs.write_file("/f1", "12345678").is_ok()
+    assert fs.write_file("/f2", "12345") == .Err(.QuotaExceeded)
+    assert !fs.exists("/f2")
+    assert fs.write_file("/f2", "1234").is_ok()
+    assert fs.total_bytes() == 12u64
+
+    // Append exceeding total bytes leaves f2 unchanged.
+    assert fs.append_file("/f2", "x") == .Err(.QuotaExceeded)
+    assert fs.read_file("/f2") == .Ok("1234")
+    assert fs.total_bytes() == 12u64
+
+    // Max entry count limit.
+    assert fs.write_file("/f1", "a").is_ok()
+    assert fs.write_file("/f3", "b") == .Err(.QuotaExceeded)
+    assert !fs.exists("/f3")
+    assert fs.mkdir("/d1") == .Err(.QuotaExceeded)
+    assert !fs.exists("/d1")
+}
+
+test "4. Pipelines: echo | grep | wc -l and sort / head / tail / tr" {
+    let sh = VshSession.new()
+    let r1 = must_exec(mut sh, "echo 'alpha\nbeta\nalpine\ngamma' > /words.txt; cat /words.txt | grep al | wc -l")
+    assert r1.exit_code == 0i32
+    assert r1.stdout == "2\n"
+    assert r1.stderr == ""
+    assert r1.steps_used > 0u64
+
+    // Inverted grep (-v) and count (-c).
+    let r2 = must_exec(mut sh, "cat /words.txt | grep -vc al")
+    assert r2.exit_code == 0i32
+    assert r2.stdout == "2\n"
+
+    // Multi-stage pipeline with sort, head, tail, and tr.
+    let r3 = must_exec(mut sh, "cat /words.txt | sort -r | head -n 2 | tail -n 1 | tr a-z A-Z")
+    assert r3.exit_code == 0i32
+    assert r3.stdout == "BETA\n"
+
+    // wc -w and wc -c.
+    let r4 = must_exec(mut sh, "echo -n 'one two three' | wc -w")
+    assert r4.exit_code == 0i32
+    assert r4.stdout == "3\n"
+    let r5 = must_exec(mut sh, "echo -n 'abcde' | wc -c")
+    assert r5.exit_code == 0i32
+    assert r5.stdout == "5\n"
+}
+
+test "5. Output and input redirections: >, >>, and <" {
+    let sh = VshSession.new()
+    let r1 = must_exec(mut sh, "echo first > /log.txt && echo second >> /log.txt && echo third >> /log.txt")
+    assert r1.exit_code == 0i32
+    assert r1.stdout == ""
+    assert sh.fs.read_file("/log.txt") == .Ok("first\nsecond\nthird\n")
+
+    // Input redirection into wc and grep.
+    let r2 = must_exec(mut sh, "wc -l < /log.txt")
+    assert r2.exit_code == 0i32
+    assert r2.stdout == "3\n"
+
+    // Truncation with > replaces previous contents.
+    let r3 = must_exec(mut sh, "echo fresh > /log.txt; cat < /log.txt")
+    assert r3.exit_code == 0i32
+    assert r3.stdout == "fresh\n"
+
+    // Missing input file returns exit code 1 with diagnostic on stderr.
+    let r4 = must_exec(mut sh, "cat < /does_not_exist")
+    assert r4.exit_code == 1i32
+    assert r4.stderr.len() > 0u64
+}
+
+test "6. List operators ;, &&, || short-circuiting and exit codes" {
+    let sh = VshSession.new()
+    let r1 = must_exec(mut sh, "false && echo skipped; true && echo ran")
+    assert r1.exit_code == 0i32
+    assert r1.stdout == "ran\n"
+
+    let r2 = must_exec(mut sh, "true || echo skipped2; false || echo fallback")
+    assert r2.exit_code == 0i32
+    assert r2.stdout == "fallback\n"
+
+    let r3 = must_exec(mut sh, "false && echo no || echo recovered")
+    assert r3.exit_code == 0i32
+    assert r3.stdout == "recovered\n"
+
+    let r4 = must_exec(mut sh, "true && false; echo $$?")
+    assert r4.exit_code == 0i32
+    assert r4.stdout == "1\n"
+}
+
+test "7. Quoting, backslash escapes, comments, assignments, export, env, and $VAR / ${VAR}" {
+    let sh = VshSession.new()
+    let script = "NAME=vsh # inline comment\nexport MODE=sandbox\necho \"$$NAME:$${MODE}_ok\" '$$NAME' \\$$NAME \"a\\\"b\""
+    let r1 = must_exec(mut sh, script)
+    assert r1.exit_code == 0i32
+    assert r1.stdout == "vsh:sandbox_ok $$NAME $$NAME a\"b\n"
+
+    // Prefix assignment scopes to single command without clobbering session env.
+    let r2 = must_exec(mut sh, "TEMP=scoped env | grep TEMP; echo \"after=$$TEMP\"")
+    assert r2.exit_code == 0i32
+    assert r2.stdout == "TEMP=scoped\nafter=\n"
+
+    // Exported variable visible in env; non-exported NAME is not in env.
+    let r3 = must_exec(mut sh, "env | grep MODE")
+    assert r3.exit_code == 0i32
+    assert r3.stdout == "MODE=sandbox\n"
+    let r4 = must_exec(mut sh, "env | grep NAME")
+    assert r4.exit_code == 1i32
+    assert r4.stdout == ""
+}
+
+test "8. Navigation and filesystem builtins: mkdir, cd, pwd, touch, ls, rm" {
+    let sh = VshSession.new()
+    let r1 = must_exec(mut sh, "mkdir -p /proj/src && cd /proj/src && pwd")
+    assert r1.exit_code == 0i32
+    assert r1.stdout == "/proj/src\n"
+    assert sh.cwd() == "/proj/src"
+
+    let r2 = must_exec(mut sh, "touch b.txt a.txt .hidden && ls")
+    assert r2.exit_code == 0i32
+    assert r2.stdout == "a.txt\nb.txt\n"
+
+    let r3 = must_exec(mut sh, "ls -a")
+    assert r3.exit_code == 0i32
+    assert r3.stdout == ".hidden\na.txt\nb.txt\n"
+
+    let r4 = must_exec(mut sh, "rm a.txt && cd .. && rm -r src && ls")
+    assert r4.exit_code == 0i32
+    assert r4.stdout == ""
+
+    // Path traversal via cd is rejected fail-closed.
+    let r5 = must_exec(mut sh, "cd / && cd ..")
+    assert r5.exit_code == 1i32
+    assert sh.cwd() == "/"
+}
+
+test "9. Unknown command exits 127 and syntax errors fail cleanly" {
+    let sh = VshSession.new()
+    let r1 = must_exec(mut sh, "no_such_cmd arg1")
+    assert r1.exit_code == 127i32
+    assert r1.stdout == ""
+    assert r1.stderr == "vsh: no_such_cmd: command not found\n"
+    assert sh.last_exit_code() == 127i32
+
+    // Syntax errors return VshError.SyntaxError.
+    assert match sh.exec("echo 'unterminated") { .Err(.SyntaxError) => true, _ => false }
+    assert match sh.exec("echo hi |") { .Err(.SyntaxError) => true, _ => false }
+    assert match sh.exec("echo hi >") { .Err(.SyntaxError) => true, _ => false }
+    assert match sh.exec("echo $${}") { .Err(.SyntaxError) => true, _ => false }
+}
+
+test "10. Deterministic fuel and output limits fail closed" {
+    let tiny_fuel = VshLimits {
+        max_steps: 12u64,
+        max_output_bytes: 1024u64,
+        max_script_bytes: 4096u64,
+        max_env_vars: 32u64,
+    }
+    let sh = VshSession.with_limits(VfsLimits.default(), tiny_fuel)
+    let res = sh.exec("echo 1; echo 2; echo 3; echo 4; echo 5; echo 6")
+    assert match res { .Err(.FuelExhausted) => true, _ => false }
+
+    // Output byte budget enforcement.
+    let tiny_out = VshLimits {
+        max_steps: 4096u64,
+        max_output_bytes: 10u64,
+        max_script_bytes: 4096u64,
+        max_env_vars: 32u64,
+    }
+    let sh2 = VshSession.with_limits(VfsLimits.default(), tiny_out)
+    let res2 = sh2.exec("echo 0123456789abcdef")
+    assert match res2 { .Err(.OutputLimitExceeded) => true, _ => false }
+
+    // Script size budget enforcement.
+    let tiny_script = VshLimits {
+        max_steps: 4096u64,
+        max_output_bytes: 1024u64,
+        max_script_bytes: 5u64,
+        max_env_vars: 32u64,
+    }
+    let sh3 = VshSession.with_limits(VfsLimits.default(), tiny_script)
+    let res3 = sh3.exec("echo hello")
+    assert match res3 { .Err(.ScriptTooLarge) => true, _ => false }
+}
+
+test "11. Redirection quota fail-closed, with_fs, env limit, and error labels" {
+    let fs = VirtualFs.with_limits(VfsLimits {
+        max_files: 4u64,
+        max_file_bytes: 6u64,
+        max_total_bytes: 10u64,
+        max_path_bytes: 64u64,
+    })
+    assert fs.write_file("/keep", "ok").is_ok()
+    let sh = VshSession.with_fs(fs, VshLimits {
+        max_steps: 4096u64,
+        max_output_bytes: 1024u64,
+        max_script_bytes: 4096u64,
+        max_env_vars: 3u64,
+    })
+    let r1 = must_exec(mut sh, "echo 1234567 > /over")
+    assert r1.exit_code == 1i32
+    assert r1.stderr.len() > 0u64
+    assert sh.fs.read_file("/keep") == .Ok("ok")
+
+    assert sh.set_env("A", "1", true).is_ok()
+    assert sh.get_env("A") == .Some("1")
+    assert sh.set_env("B", "2", false) == .Err(.EnvLimitExceeded)
+    assert VshError.label(.FuelExhausted) == "fuel_exhausted"
+    assert VshError.label(.PathTraversal) == "path_traversal"
+    assert VshError.label(.QuotaExceeded) == "quota_exceeded"
+}
+
+test "12. Builtin flags: grep -i -n, sort -u, tr -d, and rm -f" {
+    let sh = VshSession.new()
+    let r1 = must_exec(mut sh, "echo 'Banana\napple\nbanana\nApple' | grep -in app")
+    assert r1.exit_code == 0i32
+    assert r1.stdout == "2:apple\n4:Apple\n"
+
+    let r2 = must_exec(mut sh, "echo 'b\na\nb\nc\na' | sort -u")
+    assert r2.exit_code == 0i32
+    assert r2.stdout == "a\nb\nc\n"
+
+    let r3 = must_exec(mut sh, "echo -n 'a1b2c3' | tr -d 0-9")
+    assert r3.exit_code == 0i32
+    assert r3.stdout == "abc"
+
+    let r4 = must_exec(mut sh, "rm -f /never_existed")
+    assert r4.exit_code == 0i32
+    assert r4.stderr == ""
+}
