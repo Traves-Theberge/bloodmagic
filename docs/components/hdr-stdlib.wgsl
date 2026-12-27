@@ -259,3 +259,170 @@ fn bm_ocean_ggx_bandlimited(rough: f32, n_dot_v: f32, n_dot_h: f32, footprint: f
   let g_v = nv / max(nv * (1.0 - k) + k, 1e-5);
   return min(d * g_v, 64.0);
 }
+
+fn bm_ridge3_spatial(p: vec3<f32>) -> f32 {
+  var q = p;
+  var acc = 0.0;
+  var amp = 0.55;
+  var norm = 0.0;
+  for (var i = 0; i < 3; i = i + 1) {
+    let r = 1.0 - abs(bm_vnoise3(q) * 2.0 - 1.0);
+    acc = acc + amp * (r * r);
+    norm = norm + amp;
+    q = vec3<f32>(
+      0.80 * q.x - 0.60 * q.y,
+      0.48 * q.x + 0.64 * q.y - 0.60 * q.z,
+      0.36 * q.x + 0.48 * q.y + 0.80 * q.z
+    ) * 2.03 + vec3<f32>(3.1, 7.7, 5.3);
+    amp = amp * 0.5;
+  }
+  return acc / max(norm, 1e-5);
+}
+
+fn bm_streak_ridge3(q: vec3<f32>) -> f32 {
+  var p = q;
+  var acc = 0.0;
+  var amp = 0.56;
+  var norm = 0.0;
+  for (var i = 0; i < 3; i = i + 1) {
+    let r = 1.0 - abs(bm_vnoise3(p) * 2.0 - 1.0);
+    acc = acc + amp * (r * r);
+    norm = norm + amp;
+    p = vec3<f32>(p.x * 1.95 + 3.7, p.y * 2.18 + 9.3, p.z * 1.65 + 2.1);
+    amp = amp * 0.48;
+  }
+  return acc / max(norm, 1e-5);
+}
+
+fn bm_micro_pits2(uv: vec2<f32>, scale: f32) -> f32 {
+  let cs = 0.86280707;
+  let sn = 0.50553334;
+  let rp = vec2<f32>(uv.x * cs - uv.y * sn, uv.x * sn + uv.y * cs) * max(scale, 1e-4);
+  let i = floor(rp);
+  let f = fract(rp);
+  var dmin = 1.0;
+  var hit_id = 0.0;
+  for (var dy = -1; dy <= 1; dy = dy + 1) {
+    for (var dx = -1; dx <= 1; dx = dx + 1) {
+      let g = vec2<f32>(f32(dx), f32(dy));
+      let rnd = bm_hash22(i + g + vec2<f32>(1.3, 2.21));
+      let d = length(g + 0.18 + 0.64 * rnd - f);
+      if (d < dmin) {
+        dmin = d;
+        hit_id = bm_hash21(i + g + vec2<f32>(4.03, 7.2));
+      }
+    }
+  }
+  let rad = mix(0.06, 0.24, hit_id * hit_id);
+  let pit_on = smoothstep(0.42, 0.68, hit_id);
+  return (1.0 - smoothstep(rad * 0.35, rad, dmin)) * pit_on;
+}
+
+fn bm_smin_poly(a: f32, b: f32, k: f32) -> f32 {
+  let kk = max(k, 1e-6);
+  let h = clamp(0.5 + 0.5 * (b - a) / kk, 0.0, 1.0);
+  return mix(b, a, h) - kk * h * (1.0 - h);
+}
+
+fn bm_smax_poly(a: f32, b: f32, k: f32) -> f32 {
+  return -bm_smin_poly(-a, -b, k);
+}
+
+fn bm_sd_round_cone(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, r1: f32, r2: f32) -> f32 {
+  let ba = b - a;
+  let l2 = dot(ba, ba);
+  if (l2 < 1e-10) {
+    return length(p - a) - max(r1, r2);
+  }
+  let rr = r1 - r2;
+  let a2 = l2 - rr * rr;
+  if (a2 <= 0.0) {
+    return select(length(p - b) - r2, length(p - a) - r1, rr > 0.0);
+  }
+  let il2 = 1.0 / l2;
+  let pa = p - a;
+  let y = dot(pa, ba);
+  let z = y - l2;
+  let x = pa * l2 - ba * y;
+  let x2 = dot(x, x);
+  let y2 = y * y * l2;
+  let z2 = z * z * l2;
+  let k = sign(rr) * rr * rr * x2;
+  if (sign(z) * a2 * z2 > k) {
+    return sqrt(x2 + z2) * il2 - r2;
+  }
+  if (sign(y) * a2 * y2 < k) {
+    return sqrt(x2 + y2) * il2 - r1;
+  }
+  return (sqrt(max(x2 * a2 * il2, 0.0)) + y * rr) * il2 - r1;
+}
+
+fn bm_sd_ellipsoid(p: vec3<f32>, r: vec3<f32>) -> f32 {
+  let rs = max(r, vec3<f32>(1e-5));
+  let k0 = length(p / rs);
+  let k1 = length(p / (rs * rs));
+  return k0 * (k0 - 1.0) / max(k1, 1e-6);
+}
+
+fn bm_sd_taper_qbez(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, r0: f32, r1: f32) -> vec3<f32> {
+  var dmin = 1e6;
+  var tmin = 0.0;
+  var across = 0.0;
+  var prev = p0;
+  for (var k = 1; k <= 8; k = k + 1) {
+    let s = f32(k) / 8.0;
+    let inv = 1.0 - s;
+    let curr = inv * inv * p0 + 2.0 * inv * s * p1 + s * s * p2;
+    let pa = p - prev;
+    let ba = curr - prev;
+    let ba2 = dot(ba, ba);
+    let h = clamp(dot(pa, ba) / max(ba2, 1e-6), 0.0, 1.0);
+    let diff = pa - ba * h;
+    let d = length(diff);
+    if (d < dmin) {
+      dmin = d;
+      tmin = (f32(k - 1) + h) / 8.0;
+      let side = ba.x * diff.y - ba.y * diff.x;
+      across = select(0.0, side * inverseSqrt(max(ba2, 1e-12)), ba2 > 1e-10);
+    }
+    prev = curr;
+  }
+  let rad = max(mix(r0, r1, tmin), 1e-5);
+  return vec3<f32>(dmin - rad, tmin, across / rad);
+}
+
+fn bm_crimson_ruby_ramp(t: f32) -> vec3<f32> {
+  let x = clamp(t, 0.0, 1.0);
+  let r = 2.15 * bm_pow_safe(x, 2.05);
+  let g = 0.018 * bm_pow_safe(smoothstep(0.78, 1.0, x), 2.0);
+  let b = 0.036 * smoothstep(0.18, 0.92, x) * (1.0 - 0.35 * smoothstep(0.85, 1.0, x));
+  return vec3<f32>(r, g, b);
+}
+
+fn bm_ink_qstroke(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, w0: f32, w1: f32, ink_noise: f32) -> f32 {
+  let res = bm_sd_taper_qbez(p, a, b, c, w0, w1);
+  let w = max(mix(w0, w1, res.y), 1e-5);
+  let aa = max(w * 0.28, 1e-4);
+  let rough = clamp(ink_noise, -1.0, 1.0) * w * 0.35;
+  let end_taper = smoothstep(0.0, 0.06, res.y) * smoothstep(1.0, 0.93, res.y);
+  let body = 1.0 - smoothstep(-aa, aa, res.x - rough);
+  let dry = 1.0 - smoothstep(0.45, 0.98, abs(res.z)) * max(ink_noise, 0.0) * 0.55;
+  return clamp(body * dry * (0.25 + 0.75 * end_taper), 0.0, 1.0);
+}
+
+fn bm_silk_sheen_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, t: vec3<f32>, rough: f32) -> f32 {
+  let nn = bm_safe_norm(n);
+  let nv = bm_safe_norm(v);
+  let nl = bm_safe_norm(l);
+  let tt = bm_safe_norm(t - nn * dot(t, nn));
+  let h = bm_safe_norm(nv + nl);
+  let r = clamp(rough, 0.05, 1.0);
+  let inv_r = 1.0 / (r * r);
+  let t_dot_h = dot(tt, h);
+  let sin_th = sqrt(max(1.0 - t_dot_h * t_dot_h, 0.0));
+  let d_sheen = (2.0 + inv_r) * bm_pow_safe(sin_th, inv_r) * (1.0 / BM_TAU);
+  let ndl = max(dot(nn, nl), 0.0);
+  let ndv = max(dot(nn, nv), 1e-4);
+  let graze = bm_pow_safe(1.0 - ndv, 2.2);
+  return min(d_sheen * (0.25 + 0.75 * graze) * ndl / max(4.0 * ndv * max(ndl, 0.15), 1e-3), 16.0);
+}

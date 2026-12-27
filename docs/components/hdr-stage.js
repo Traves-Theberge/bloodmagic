@@ -3,7 +3,129 @@
 
 const BLOOM_LEVELS = 5;
 const UNIFORM_BYTES = 64;
-const PASS_PARAM_BYTES = 16;
+const PASS_PARAM_BYTES = 32;
+const UNIFORM_RING_SLAB_BYTES = 65536;
+
+const BLUR_PYRAMID_WGSL = `
+struct BlurParams { dir_step: vec4<f32>, };
+@group(0) @binding(0) var u_samp: sampler;
+@group(0) @binding(1) var u_src: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> u_p: BlurParams;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, };
+@vertex fn vs_quad(@builtin(vertex_index) vid: u32) -> VsOut {
+  var o: VsOut;
+  let x = f32((vid << 1u) & 2u);
+  let y = f32(vid & 2u);
+  o.uv = vec2<f32>(x, 1.0 - y);
+  o.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+  return o;
+}
+@fragment fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
+  let step_uv = u_p.dir_step.xy * max(u_p.dir_step.z, 0.5);
+  var acc = textureSampleLevel(u_src, u_samp, in.uv, 0.0) * 0.22702703;
+  let w = array<f32, 4>(0.19459459, 0.12162162, 0.05405405, 0.01621622);
+  for (var i = 1; i <= 4; i = i + 1) {
+    let off = step_uv * f32(i);
+    acc = acc + (textureSampleLevel(u_src, u_samp, in.uv + off, 0.0)
+               + textureSampleLevel(u_src, u_samp, in.uv - off, 0.0)) * w[i - 1];
+  }
+  return acc;
+}
+`;
+
+function resolveMaskBlend(preset) {
+  if (!preset || preset === "replace") return undefined;
+  if (typeof preset === "object") return preset;
+  if (preset === "add" || preset === "additive") {
+    return {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    };
+  }
+  if (preset === "max") {
+    return {
+      color: { srcFactor: "one", dstFactor: "one", operation: "max" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "max" },
+    };
+  }
+  if (preset === "alpha") {
+    return {
+      color: { srcFactor: "one", dstFactor: "one-minus-src", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "zero", operation: "add" },
+    };
+  }
+  return undefined;
+}
+
+function generateBlueNoise64Rgba8(seed = 1337) {
+  const n = 64;
+  const total = n * n;
+  const hash = (x) => {
+    let h = (Math.imul(x, 747796405) + 2891336453) >>> 0;
+    let w = Math.imul(((h >>> ((h >>> 28) + 4)) ^ h) >>> 0, 277803737) >>> 0;
+    return ((w >>> 22) ^ w) >>> 0;
+  };
+  const makeChannel = (s) => {
+    const vals = new Float32Array(total);
+    const phase = (hash((s ^ 0x9e3779b9) >>> 0) & 0xffffff) / 16777216;
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        const idx = y * n + x;
+        const jitter = ((hash((idx ^ s) >>> 0) & 0xffffff) / 16777216 - 0.5) * 0.04;
+        const v = phase + x * 0.754877666 + y * 0.569840291 + (s & 0xffff) * 0.0013 + jitter;
+        vals[idx] = v - Math.floor(v);
+      }
+    }
+    const wt = new Float32Array(25);
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        wt[(dy + 2) * 5 + (dx + 2)] = (dx || dy) ? Math.exp(-(dx * dx + dy * dy) / 4.5) : 0;
+      }
+    }
+    for (let it = 0; it < 1536; it++) {
+      const ia = hash((s ^ Math.imul(it, 2654435761)) >>> 0) % total;
+      const ib = hash(((s + 17) ^ Math.imul(it, 2246822519)) >>> 0) % total;
+      if (ia === ib) continue;
+      const va = vals[ia], vb = vals[ib];
+      const ax = ia & 63, ay = ia >> 6, bx = ib & 63, by = ib >> 6;
+      let delta = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        const nay = ((ay + dy) & 63) << 6;
+        const nby = ((by + dy) & 63) << 6;
+        const wy = (dy + 2) * 5;
+        for (let dx = -2; dx <= 2; dx++) {
+          const w = wt[wy + dx + 2];
+          if (!w) continue;
+          const na = vals[nay | ((ax + dx) & 63)];
+          const nb = vals[nby | ((bx + dx) & 63)];
+          const doa = va - na, dna = vb - na, dob = vb - nb, dnb = va - nb;
+          delta += w * (doa * doa + dob * dob - dna * dna - dnb * dnb);
+        }
+      }
+      if (delta > 0) {
+        vals[ia] = vb;
+        vals[ib] = va;
+      }
+    }
+    const out = new Uint8Array(total);
+    for (let i = 0; i < total; i++) out[i] = Math.min(255, Math.max(0, Math.round(vals[i] * 255)));
+    return out;
+  };
+  const ch = [
+    makeChannel((seed ^ 0x13579bdf) >>> 0),
+    makeChannel((seed ^ 0x2468ace0) >>> 0),
+    makeChannel((seed ^ 0x7f4a7c15) >>> 0),
+    makeChannel((seed ^ 0x85ebca6b) >>> 0),
+  ];
+  const rgba = new Uint8Array(total * 4);
+  for (let i = 0; i < total; i++) {
+    rgba[i * 4] = ch[0][i];
+    rgba[i * 4 + 1] = ch[1][i];
+    rgba[i * 4 + 2] = ch[2][i];
+    rgba[i * 4 + 3] = ch[3][i];
+  }
+  return rgba;
+}
 
 function align256(n) {
   return Math.ceil(n / 256) * 256;
@@ -161,7 +283,12 @@ export async function createHdrStage(canvas, opts = {}) {
   let msaaDepthTex = null, msaaDepthView = null;
   let presentTex = null, presentView = null;
   let bloomTexs = [], bloomViews = [], bloomSizes = [];
-  let prefilterBG = null, prefilterMaskBG = null, downBGs = [], upBGs = [], glareBG = null, compBG = null;
+  let prefilterBG = null, prefilterMaskBG = null, downBGs = [], upBGs = [], glareBG = null, compBG = null, compMaskBG = null;
+  let blueNoise64 = null;
+  let blurPyramidPipe = null;
+  const ringSlabs = [];
+  let ringSlabIdx = 0;
+  let ringOffset = 0;
 
   function makeBG(srcV, bloomV, paramBuf, maskV = dummyView) {
     return device.createBindGroup({
@@ -197,6 +324,7 @@ export async function createHdrStage(canvas, opts = {}) {
     bloomViews = [];
     bloomSizes = [];
     prefilterMaskBG = null;
+    compMaskBG = null;
     glareBG = null;
   }
 
@@ -258,13 +386,13 @@ export async function createHdrStage(canvas, opts = {}) {
       mh = Math.max(1, Math.ceil(mh / 2));
     }
 
-    device.queue.writeBuffer(prefilterParamBuf, 0, new Float32Array([1 / width, 1 / height, 1.0, 1.0]));
+    device.queue.writeBuffer(prefilterParamBuf, 0, new Float32Array([1 / width, 1 / height, 1.0, 1.0, 0, 0, 0, 0]));
     prefilterBG = makeBG(sceneView, dummyView, prefilterParamBuf);
 
     downBGs = [];
     for (let i = 0; i < BLOOM_LEVELS - 1; i++) {
       const [sw, sh] = bloomSizes[i];
-      device.queue.writeBuffer(downParamBufs[i], 0, new Float32Array([1 / sw, 1 / sh, 1.0, 1.0]));
+      device.queue.writeBuffer(downParamBufs[i], 0, new Float32Array([1 / sw, 1 / sh, 1.0, 1.0, 0, 0, 0, 0]));
       downBGs.push(makeBG(bloomViews[i], dummyView, downParamBufs[i]));
     }
     upBGs = [];
@@ -272,13 +400,13 @@ export async function createHdrStage(canvas, opts = {}) {
     for (let i = 0; i < BLOOM_LEVELS - 1; i++) {
       const srcIdx = BLOOM_LEVELS - 1 - i;
       const [sw, sh] = bloomSizes[srcIdx];
-      device.queue.writeBuffer(upParamBufs[i], 0, new Float32Array([1 / sw, 1 / sh, 1.15, upWeights[i]]));
+      device.queue.writeBuffer(upParamBufs[i], 0, new Float32Array([1 / sw, 1 / sh, 1.15, upWeights[i], 0, 0, 0, 0]));
       upBGs.push(makeBG(bloomViews[srcIdx], dummyView, upParamBufs[i]));
     }
-    device.queue.writeBuffer(compParamBuf, 0, new Float32Array([1 / width, 1 / height, 1.0, 1.0]));
+    device.queue.writeBuffer(compParamBuf, 0, new Float32Array([1 / width, 1 / height, 1.0, 1.0, 0, 0, 0, 0]));
     compBG = makeBG(sceneView, bloomViews[0], compParamBuf);
     const [gsw, gsh] = bloomSizes[1];
-    device.queue.writeBuffer(glareParamBuf, 0, new Float32Array([1 / gsw, 1 / gsh, 1.0, 0.0]));
+    device.queue.writeBuffer(glareParamBuf, 0, new Float32Array([1 / gsw, 1 / gsh, 1.0, 0.0, 0, 0, 0, 0]));
     glareBG = makeBG(bloomViews[1], dummyView, glareParamBuf);
   }
 
@@ -325,6 +453,169 @@ export async function createHdrStage(canvas, opts = {}) {
     });
   }
 
+  function createMrtPipeline(wgslCode, desc = {}) {
+    const baseBlend = desc.additive
+      ? {
+          color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        }
+      : desc.blend;
+    const maskBlend = desc.maskBlend !== undefined
+      ? resolveMaskBlend(desc.maskBlend)
+      : (desc.additive ? baseBlend : undefined);
+    const targets = desc.targets || [
+      { format: desc.format || sceneFormat, blend: baseBlend },
+      { format: desc.maskFormat || "r8unorm", blend: maskBlend },
+    ];
+    return createMsaaPipeline(wgslCode, {
+      ...desc,
+      sampleCount: desc.sampleCount ?? 1,
+      depth: desc.depth ?? false,
+      targets,
+    });
+  }
+
+  function ensureBlurPyramidPipeline() {
+    if (!blurPyramidPipe) {
+      const mod = device.createShaderModule({ code: BLUR_PYRAMID_WGSL, label: "bm-hdr-blur-pyramid" });
+      blurPyramidPipe = device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module: mod, entryPoint: "vs_quad" },
+        fragment: { module: mod, entryPoint: "fs_blur", targets: [{ format: sceneFormat }] },
+        primitive: { topology: "triangle-list" },
+      });
+    }
+    return blurPyramidPipe;
+  }
+
+  function createDepthBlurPyramid(scaleLevels = [0.5, 0.25, 0.125]) {
+    const scales = Array.isArray(scaleLevels) && scaleLevels.length
+      ? scaleLevels.map((s) => Math.max(0.03125, Math.min(1.0, Number(s) || 0.5)))
+      : (typeof scaleLevels === "number" && scaleLevels >= 1
+          ? Array.from({ length: Math.min(5, Math.floor(scaleLevels)) }, (_, i) => Math.pow(0.5, i + 1))
+          : [0.5, 0.25, 0.125]);
+    const pipe = ensureBlurPyramidPipeline();
+    const bglBlur = pipe.getBindGroupLayout(0);
+    const paramBufs = scales.map(() => [
+      device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+    ]);
+    let levels = [];
+    let lastKey = "";
+    let lastSrcView = null;
+    const destroyLevels = () => {
+      for (const lv of levels) {
+        lv.hTex.destroy();
+        lv.outTex.destroy();
+      }
+      levels = [];
+    };
+    const ensureLevels = (srcW, srcH, radii) => {
+      let prevW = srcW;
+      let prevH = srcH;
+      const dims = scales.map((sc) => [
+        Math.max(8, Math.ceil(srcW * sc)),
+        Math.max(8, Math.ceil(srcH * sc)),
+      ]);
+      const key = `${srcW}x${srcH}:${dims.map((d) => `${d[0]}x${d[1]}`).join(",")}`;
+      if (key !== lastKey || !levels.length) {
+        destroyLevels();
+        lastKey = key;
+        lastSrcView = null;
+        levels = scales.map((sc, i) => {
+          const [lw, lh] = dims[i];
+          const hTex = device.createTexture({
+            size: [lw, lh],
+            format: sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            label: `bm-hdr-dblur-${i}-h`,
+          });
+          const outTex = device.createTexture({
+            size: [lw, lh],
+            format: sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            label: `bm-hdr-dblur-${i}`,
+          });
+          return {
+            scale: sc,
+            width: lw,
+            height: lh,
+            hTex,
+            hView: hTex.createView(),
+            outTex,
+            view: outTex.createView(),
+            bgH: null,
+            bgV: null,
+          };
+        });
+      }
+      for (let i = 0; i < levels.length; i++) {
+        const rad = Array.isArray(radii) && radii[i] !== undefined ? Number(radii[i]) : 1.35 + i * 0.25;
+        device.queue.writeBuffer(paramBufs[i][0], 0, new Float32Array([1 / Math.max(1, prevW), 0, rad, 0]));
+        device.queue.writeBuffer(paramBufs[i][1], 0, new Float32Array([0, 1 / Math.max(1, levels[i].height), rad, 0]));
+        prevW = levels[i].width;
+        prevH = levels[i].height;
+      }
+    };
+    return {
+      get levels() { return levels; },
+      get views() { return levels.map((lv) => lv.view); },
+      encode(enc, srcView, srcW = width, srcH = height, blurOpts = {}) {
+        const sw = Math.max(16, Math.round(srcW || width || 720));
+        const sh = Math.max(16, Math.round(srcH || height || 720));
+        ensureLevels(sw, sh, blurOpts.radii);
+        if (lastSrcView !== srcView) {
+          lastSrcView = srcView;
+          let prevV = srcView;
+          for (let i = 0; i < levels.length; i++) {
+            levels[i].bgH = device.createBindGroup({
+              layout: bglBlur,
+              entries: [
+                { binding: 0, resource: sampler },
+                { binding: 1, resource: prevV },
+                { binding: 2, resource: { buffer: paramBufs[i][0] } },
+              ],
+            });
+            levels[i].bgV = device.createBindGroup({
+              layout: bglBlur,
+              entries: [
+                { binding: 0, resource: sampler },
+                { binding: 1, resource: levels[i].hView },
+                { binding: 2, resource: { buffer: paramBufs[i][1] } },
+              ],
+            });
+            prevV = levels[i].view;
+          }
+        }
+        const clearVal = blurOpts.clearValue || { r: 0, g: 0, b: 0, a: 0 };
+        for (let i = 0; i < levels.length; i++) {
+          const ph = enc.beginRenderPass({
+            colorAttachments: [{ view: levels[i].hView, loadOp: "clear", storeOp: "store", clearValue: clearVal }],
+          });
+          ph.setPipeline(pipe);
+          ph.setBindGroup(0, levels[i].bgH);
+          ph.draw(3);
+          ph.end();
+          const pv = enc.beginRenderPass({
+            colorAttachments: [{ view: levels[i].view, loadOp: "clear", storeOp: "store", clearValue: clearVal }],
+          });
+          pv.setPipeline(pipe);
+          pv.setBindGroup(0, levels[i].bgV);
+          pv.draw(3);
+          pv.end();
+        }
+        return levels.map((lv) => lv.view);
+      },
+      destroy() {
+        destroyLevels();
+        for (const pair of paramBufs) {
+          pair[0].destroy();
+          pair[1].destroy();
+        }
+      },
+    };
+  }
+
   function ensureBloomMask() {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
     if (!bloomMaskTex) {
@@ -336,6 +627,7 @@ export async function createHdrStage(canvas, opts = {}) {
       });
       bloomMaskView = bloomMaskTex.createView();
       prefilterMaskBG = makeBG(sceneView, dummyView, prefilterParamBuf, bloomMaskView);
+      compMaskBG = makeBG(sceneView, bloomViews[0], compParamBuf, bloomMaskView);
     }
     return bloomMaskView;
   }
@@ -387,16 +679,28 @@ export async function createHdrStage(canvas, opts = {}) {
     return createPingPong(Math.max(16, Math.round(width * scale)), Math.max(16, Math.round(height * scale)));
   }
 
-  function createPingPong(pw, ph) {
+  function createPingPong(scaleOrW = 0.5, formatOrH = sceneFormat) {
+    let pw, ph, format;
+    if (typeof formatOrH === "number") {
+      pw = Math.max(16, Math.round(scaleOrW));
+      ph = Math.max(16, Math.round(formatOrH));
+      format = sceneFormat;
+    } else {
+      if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
+      const sc = Math.max(0.05, Math.min(2.0, Number(scaleOrW) || 0.5));
+      pw = Math.max(16, Math.round(width * sc));
+      ph = Math.max(16, Math.round(height * sc));
+      format = typeof formatOrH === "string" ? formatOrH : sceneFormat;
+    }
     const texA = device.createTexture({
       size: [pw, ph],
-      format: sceneFormat,
+      format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       label: "bm-hdr-pp-a",
     });
     const texB = device.createTexture({
       size: [pw, ph],
-      format: sceneFormat,
+      format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       label: "bm-hdr-pp-b",
     });
@@ -405,6 +709,7 @@ export async function createHdrStage(canvas, opts = {}) {
     return {
       width: pw,
       height: ph,
+      format,
       get readView() { return views[flip]; },
       get writeView() { return views[1 - flip]; },
       swap() { flip = 1 - flip; },
@@ -416,6 +721,57 @@ export async function createHdrStage(canvas, opts = {}) {
       },
       destroy() { texA.destroy(); texB.destroy(); },
     };
+  }
+
+  function getBlueNoise64() {
+    if (!blueNoise64) {
+      const data = generateBlueNoise64Rgba8(1337);
+      const tex = createTexture2D(64, 64, "rgba8unorm", data, { label: "bm-hdr-blue-noise-64" });
+      blueNoise64 = { tex, view: tex.createView(), sampler: repeatSampler, size: 64 };
+    }
+    return blueNoise64;
+  }
+
+  function allocUniform(bytes) {
+    const req = Math.max(16, Math.ceil(Number(bytes) || 16));
+    const aligned = align256(req);
+    while (ringSlabIdx < ringSlabs.length) {
+      const slab = ringSlabs[ringSlabIdx];
+      if (ringOffset + aligned <= slab.size) {
+        const offset = ringOffset;
+        ringOffset += aligned;
+        return { buffer: slab.buffer, offset, size: aligned, byteLength: req };
+      }
+      ringSlabIdx++;
+      ringOffset = 0;
+    }
+    const slabSize = Math.max(UNIFORM_RING_SLAB_BYTES, aligned);
+    const buffer = device.createBuffer({
+      size: slabSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      label: `bm-hdr-uniform-ring-${ringSlabs.length}`,
+    });
+    ringSlabs.push({ buffer, size: slabSize });
+    ringOffset = aligned;
+    return { buffer, offset: 0, size: aligned, byteLength: req };
+  }
+
+  function writeUniform(data) {
+    const isView = ArrayBuffer.isView(data);
+    const byteLength = isView ? data.byteLength : (data instanceof ArrayBuffer ? data.byteLength : 0);
+    if (!byteLength) throw new Error("writeUniform requires a non-empty ArrayBuffer or TypedArray");
+    const slot = allocUniform(byteLength);
+    if (isView) {
+      device.queue.writeBuffer(slot.buffer, slot.offset, data.buffer, data.byteOffset, data.byteLength);
+    } else {
+      device.queue.writeBuffer(slot.buffer, slot.offset, data);
+    }
+    return slot;
+  }
+
+  function resetUniformRing() {
+    ringSlabIdx = 0;
+    ringOffset = 0;
   }
 
   function createComputePipeline(wgslCode, entryPoint = "cs_main") {
@@ -476,7 +832,9 @@ export async function createHdrStage(canvas, opts = {}) {
     };
   }
 
-  function encodePost(enc, targetView, compPipe, useMaskMrt = false, glareWeight = 0) {
+  function encodePost(enc, targetView, compPipe, uFlags = 0, glareWeight = 0) {
+    const useMaskMrt = (uFlags & 2) !== 0;
+    const useRecvMaskTex = (uFlags & 4) !== 0 && (uFlags & 1) === 0;
     // Prefilter scene -> bloom[0]
     const pfBG = useMaskMrt ? (ensureBloomMask(), prefilterMaskBG) : prefilterBG;
     let p = enc.beginRenderPass({
@@ -521,11 +879,12 @@ export async function createHdrStage(canvas, opts = {}) {
     }
 
     // Final composite (CA + bloom + AgX + grain + CRT -> sRGB)
+    const cBG = useRecvMaskTex ? (ensureBloomMask(), compMaskBG) : compBG;
     p = enc.beginRenderPass({
       colorAttachments: [{ view: targetView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
     });
     p.setPipeline(compPipe);
-    p.setBindGroup(0, compBG);
+    p.setBindGroup(0, cBG);
     p.draw(3);
     p.end();
   }
@@ -540,15 +899,24 @@ export async function createHdrStage(canvas, opts = {}) {
     if (postOverride.grainStrength !== undefined) copy[12] = postOverride.grainStrength;
     if (postOverride.crtMask !== undefined) copy[13] = postOverride.crtMask;
     if (postOverride.agxEnabled !== undefined) copy[14] = postOverride.agxEnabled ? 1.0 : 0.0;
+    const origFlags = copy[15] >= 9.5 ? Math.floor((copy[15] + 0.5) * 0.1) : 0;
     if (postOverride.agxLook !== undefined) copy[15] = postOverride.agxLook;
-    const baseLook = ((copy[15] % 10.0) + 10.0) % 10.0;
+    const currFlags = copy[15] >= 9.5 ? Math.floor((copy[15] + 0.5) * 0.1) : origFlags;
+    const baseLook = copy[15] >= 9.5 ? copy[15] - Math.floor((copy[15] + 0.5) * 0.1) * 10.0 : copy[15];
+    let maskFlags = currFlags & 3;
+    let recvFlag = currFlags & 4;
     if (postOverride.bloomMaskMrt === true) {
-      copy[15] = baseLook + 20.0;
+      maskFlags = 2;
+    } else if (postOverride.bloomMaskMrt === false && maskFlags === 2) {
+      maskFlags = 0;
     } else if (postOverride.selectiveBloom === true) {
-      copy[15] = baseLook + 10.0;
-    } else if (postOverride.selectiveBloom === false && copy[15] >= 9.5) {
-      copy[15] = baseLook;
+      maskFlags = 1;
+    } else if (postOverride.selectiveBloom === false) {
+      maskFlags = 0;
     }
+    if (postOverride.receiverMask === true) recvFlag = 4;
+    else if (postOverride.receiverMask === false) recvFlag = 0;
+    copy[15] = baseLook + (maskFlags + recvFlag) * 10.0;
     return copy;
   }
 
@@ -556,7 +924,8 @@ export async function createHdrStage(canvas, opts = {}) {
     const glareWeight = Math.max(0, Number(optsFrame.postOverride?.anamorphicGlare) || 0);
     if (glareWeight > 0) {
       const [gsw, gsh] = bloomSizes[1];
-      device.queue.writeBuffer(glareParamBuf, 0, new Float32Array([1 / gsw, 1 / gsh, 1.0, glareWeight]));
+      const glareAngle = Number(optsFrame.postOverride?.glareAngle) || 0;
+      device.queue.writeBuffer(glareParamBuf, 0, new Float32Array([1 / gsw, 1 / gsh, 1.0, glareWeight, glareAngle, 0, 0, 0]));
     }
     return glareWeight;
   }
@@ -564,27 +933,28 @@ export async function createHdrStage(canvas, opts = {}) {
   function renderFrame(uniformF32, recordScenePassFn, optsFrame = {}) {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
     const uArr = applyPostOverrides(uniformF32, optsFrame.postOverride);
-    const useMaskMrt = uArr[15] >= 19.5;
+    const uFlags = uArr[15] >= 9.5 ? Math.floor((uArr[15] + 0.5) * 0.1) : 0;
     const glareWeight = writeGlareWeight(optsFrame);
     device.queue.writeBuffer(postUniformBuf, 0, uArr.buffer, uArr.byteOffset, UNIFORM_BYTES);
     const enc = device.createCommandEncoder();
     recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
-    encodePost(enc, ctx.getCurrentTexture().createView(), compCanvasPipe, useMaskMrt, glareWeight);
+    encodePost(enc, ctx.getCurrentTexture().createView(), compCanvasPipe, uFlags, glareWeight);
     if (optsFrame.alsoReadback) {
-      encodePost(enc, presentView, compReadbackPipe, useMaskMrt, glareWeight);
+      encodePost(enc, presentView, compReadbackPipe, uFlags, glareWeight);
     }
     device.queue.submit([enc.finish()]);
+    resetUniformRing();
   }
 
   async function readbackRgba(uniformF32, recordScenePassFn, optsFrame = {}) {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
     const uArr = applyPostOverrides(uniformF32, optsFrame.postOverride);
-    const useMaskMrt = uArr[15] >= 19.5;
+    const uFlags = uArr[15] >= 9.5 ? Math.floor((uArr[15] + 0.5) * 0.1) : 0;
     const glareWeight = writeGlareWeight(optsFrame);
     device.queue.writeBuffer(postUniformBuf, 0, uArr.buffer, uArr.byteOffset, UNIFORM_BYTES);
     const enc = device.createCommandEncoder();
     recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
-    encodePost(enc, presentView, compReadbackPipe, useMaskMrt, glareWeight);
+    encodePost(enc, presentView, compReadbackPipe, uFlags, glareWeight);
     const rowBytes = width * 4;
     const paddedBytes = align256(rowBytes);
     const readBuf = device.createBuffer({
@@ -597,6 +967,7 @@ export async function createHdrStage(canvas, opts = {}) {
       [width, height]
     );
     device.queue.submit([enc.finish()]);
+    resetUniformRing();
     await readBuf.mapAsync(GPUMapMode.READ);
     const mapped = new Uint8Array(readBuf.getMappedRange());
     const data = new Uint8ClampedArray(rowBytes * height);
@@ -619,6 +990,11 @@ export async function createHdrStage(canvas, opts = {}) {
     resize,
     createPipeline,
     createMsaaPipeline,
+    createMrtPipeline,
+    createDepthBlurPyramid,
+    getBlueNoise64,
+    allocUniform,
+    writeUniform,
     getBloomMaskView,
     getMsaaAttachments,
     getMsaaBloomMaskAttachments,
@@ -642,6 +1018,8 @@ export async function createHdrStage(canvas, opts = {}) {
       glareParamBuf.destroy();
       for (const b of downParamBufs) b.destroy();
       for (const b of upParamBufs) b.destroy();
+      for (const s of ringSlabs) s.buffer.destroy();
+      blueNoise64?.tex.destroy();
       device.destroy();
     },
   };
