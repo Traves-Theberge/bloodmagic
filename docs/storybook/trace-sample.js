@@ -18,7 +18,7 @@ export async function mount(stage,signal){
         <span role="status">Drag a marker or select a trace. Playback runs at 30×. Positions are scheduled estimates.</span>
         <div class="trace-links">
           <a class="ghost-btn" href="../route-pair.html" target="_blank" rel="noopener">Try linked clocks ↗</a>
-          <button class="ghost-btn" type="button" data-kit>Download starter ↓</button>
+          <a class="ghost-btn" data-kit download href="../components/bloodmagic-route-trace.zip">Download starter ↓</a>
         </div>
       </div>
     </div>`;
@@ -32,16 +32,6 @@ export async function mount(stage,signal){
     lastRun=state.run;lastTime=second;
     link.href=runLink(base,"midtown",state);
   }
-  const kit=stage.querySelector("[data-kit]"),status=stage.querySelector(".trace-note span");
-  kit.onclick=async()=>{
-    kit.disabled=true;
-    try{
-      const {downloadRoutes}=await import("../components/starter.js");
-      await downloadRoutes();
-      status.textContent="Starter saved. Open README.txt in the ZIP to run the example.";
-    }catch{status.textContent="The starter could not load. Try again or open the linked clocks example."}
-    finally{kit.disabled=false}
-  };
   const release=()=>trace.close();
   signal.addEventListener("abort",release,{once:true});
   if(!await trace.load(data,{time:29340,rate:30})||signal.aborted)return;

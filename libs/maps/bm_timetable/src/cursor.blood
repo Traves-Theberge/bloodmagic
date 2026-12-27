@@ -1,0 +1,187 @@
+namespace bm_timetable
+
+fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    std.f64.max(low,std.f64.min(high,x))
+}
+
+/// Position on a surveyed line. Distance is always measured from vertex zero.
+pub fn Line.point(line: Line, distance: f64) -> bm_geo.XY {
+    let a=0u64
+    let b=line.path.len()/3-1
+    while a+1<b {
+        let m=(a+b)/2
+        if line.path[m*3+2]<=distance {a=m} else {b=m}
+    }
+    let i=a*3
+    let p=line.path
+    let t=clamp((distance-p[i+2])/(p[i+5]-p[i+2]),0.0,1.0)
+    bm_geo.XY {x:p[i]+t*(p[i+3]-p[i]),y:p[i+1]+t*(p[i+4]-p[i+1])}
+}
+
+pub fn Run.count(r: Run) -> u64 {r.calls.len()/3}
+
+pub fn Run.stop(r: Run, call: u64) -> u64 requires call < r.count() {
+    if r.reverse {r.first_stop-call} else {r.first_stop+call}
+}
+
+pub fn Run.at(r: Run, time: f64) -> Option<bm_route_trace.TracePoint> {
+    bm_route_trace.at_time(r.calls,time)
+}
+
+pub fn Run.passage(r: Run, metres: f64) -> Option<bm_route_trace.Passage> {
+    bm_route_trace.at_distance(r.calls,metres)
+}
+
+/// A marker dragged onto a dwell retains its time if it is already there.
+pub fn Run.marker_time(r: Run, metres: f64, time: f64) -> Option<f64> {
+    if !std.f64.is_finite(metres) || !std.f64.is_finite(time) {return .None}
+    let a=r.calls[0]
+    let b=r.calls[r.calls.len()-3]
+    let d=clamp(metres,std.f64.min(a,b),std.f64.max(a,b))
+    let .Some(p)=r.passage(d) else {return .None}
+    .Some(clamp(time,p.arrival,p.departure))
+}
+
+/// Prefer an active trip, then the nearest trip midpoint. A requested
+/// distance excludes short trips which never reach that position.
+pub fn Schedule.nearest(s: Schedule, line: u64, time: f64, distance: Option<f64> = .None) -> Option<u64> {
+    if line>=s.lines.len() || !std.f64.is_finite(time) {return .None}
+    let best: Option<u64> = .None
+    let score=1.0e300f64
+    for i in s.lines[line].order {
+        let r=s.runs[i]
+        if distance is .Some(d) {
+            if r.passage(d).is_none() {continue}
+        }
+        let gap=std.f64.max(0.0,std.f64.max(r.start-time,time-r.end))
+        let duration=r.end-r.start
+        let v=gap+std.f64.abs(r.start-time+duration*0.5)/std.f64.max(1.0,duration)*0.01
+        if v<score {score=v;best=.Some(i)}
+    }
+    best
+}
+
+/// An independent selection and playback clock. Positions in the gaps
+/// between services stay unset instead of snapping to the line ends.
+@derive(Copy, Show)
+pub struct Cursor {
+    pub run: u64
+    pub time: f64
+    pub playing: bool
+    pub rate: f64
+    priv limit: f64
+}
+
+pub fn Cursor.new(s: Schedule, line: u64, time: f64, rate: f64 = 1.0) -> Option<Cursor> {
+    if !(rate>0.0 && rate<=1000.0) || !std.f64.is_finite(time) {return .None}
+    let t=clamp(time,s.earliest,s.latest)
+    let .Some(run)=s.nearest(line,t) else {return .None}
+    .Some(Cursor {run,time:t,rate,playing:false,limit:s.end})
+}
+
+pub fn Cursor.seek(mut c: Cursor, s: Schedule, time: f64, follow: bool = false) -> bool {
+    if !std.f64.is_finite(time) {return false}
+    c.time=clamp(time,s.earliest,s.latest)
+    c.playing=false
+    if follow {c.refresh(s)}
+    true
+}
+
+fn Cursor.refresh(mut c: Cursor, s: Schedule) {
+    let selected=s.runs[c.run]
+    if c.time<selected.start || c.time>selected.end {
+        if s.nearest(selected.line,c.time) is .Some(i) {c.run=i}
+    }
+}
+
+pub fn Cursor.select_line(mut c: Cursor, s: Schedule, line: u64) -> bool {
+    let .Some(index)=s.nearest(line,c.time) else {return false}
+    c.run=index
+    c.playing=false
+    true
+}
+
+pub fn Cursor.select_run(mut c: Cursor, s: Schedule, run: u64) -> bool {
+    if run>=s.runs.len() {return false}
+    c.run=run
+    c.seek(s,clamp(c.time,s.runs[run].start,s.runs[run].end))
+}
+
+pub fn Cursor.select_stop(mut c: Cursor, s: Schedule, line: u64, stop: u64) -> bool {
+    if line>=s.lines.len() || stop>=s.lines[line].stops.len() {return false}
+    let d=s.lines[line].stops[stop].distance
+    let i=c.run
+    if s.runs[i].line!=line || s.runs[i].passage(d).is_none() {
+        let .Some(next)=s.nearest(line,c.time,.Some(d)) else {return false}
+        i=next
+    }
+    let .Some(p)=s.runs[i].passage(d) else {return false}
+    c.run=i
+    c.seek(s,p.arrival)
+}
+
+pub fn Cursor.scrub(mut c: Cursor, s: Schedule, distance: f64) -> bool {
+    let .Some(time)=s.runs[c.run].marker_time(distance,c.time) else {return false}
+    c.seek(s,time)
+}
+
+pub fn Cursor.toggle(mut c: Cursor, s: Schedule) {
+    c.playing= !c.playing
+    if !c.playing {return}
+    c.limit=if c.time>=s.end {s.latest} else {std.f64.max(s.end,s.runs[c.run].end)}
+    if c.time>=c.limit {c.time=s.start;c.refresh(s)}
+}
+
+/// Limit a single tick after suspension. A service window may extend
+/// beyond midnight and a partial run may finish outside the main window.
+pub fn Cursor.tick(mut c: Cursor, s: Schedule, elapsed: f64) -> bool {
+    if !c.playing || !(elapsed>0.0) || !std.f64.is_finite(elapsed) {return false}
+    c.time+=std.f64.min(0.2,elapsed)*c.rate
+    if c.time>=c.limit {
+        let span=c.limit-s.start
+        let delta=c.time-c.limit
+        c.time=s.start+delta-std.f64.floor(delta/span)*span
+    }
+    c.refresh(s)
+    true
+}
+
+/// Two route selections over one validated network. Only the time is
+/// propagated. Explicit selections, direction and stop dwell remain local.
+pub struct Pair {
+    pub schedule: Schedule
+    pub cursors: [Cursor;2]
+    pub linked: bool
+    priv initial: [Cursor;2]
+}
+
+pub fn Pair.new(move schedule: Schedule, time: f64, rate: f64 = 5.0) -> Option<Pair> {
+    let .Some(a)=Cursor.new(schedule,0,time,rate) else {return .None}
+    let j=if schedule.lines.len()>1 {1u64} else {0u64}
+    let .Some(b)=Cursor.new(schedule,j,time,rate) else {return .None}
+    .Some(Pair {schedule,cursors:[a,b],initial:[a,b],linked:true})
+}
+
+pub fn Pair.reset(mut pair: Pair) {pair.cursors=pair.initial}
+
+pub fn Pair.link(mut pair: Pair, linked: bool) {
+    pair.linked=linked
+    if linked {pair.follow(0)}
+}
+
+pub fn Pair.follow(mut pair: Pair, leader: u64) {
+    if !pair.linked || leader>1 {return}
+    let time=pair.cursors[leader].time
+    let _=pair.cursors[1-leader].seek(pair.schedule,time,true)
+}
+
+pub fn Pair.tick(mut pair: Pair, elapsed: f64) -> bool {
+    let changed=false
+    for i in 0u64..2u64 {
+        if pair.cursors[i].tick(pair.schedule,elapsed) {
+            changed=true
+            if pair.linked {pair.follow(i);return true}
+        }
+    }
+    changed
+}

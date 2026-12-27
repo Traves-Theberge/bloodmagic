@@ -19,7 +19,35 @@ The bright point shows the current value. The white tick marks a reference such 
 
 [Open the signal inspector](../components/starter.html) and choose **Open data**. Supply one sequence of 2 to 1,000,000 evenly spaced values as CSV or plain text, up to 8 MiB. Use commas, spaces or new lines between numbers and leave out the header. The inspector reads the file locally as 32-bit floats. Drag the two handles to measure the selected minimum and maximum. Choose **Minimum** or **Maximum** to jump to the first occurrence in the interval. **Zoom to selection** keeps the original sample numbers. Move the dial to inspect individual values, drag the lower strip to move the window, or choose **Full series** to see the window in context.
 
-To start a project, select **Download starter** in [Storybook](../storybook/?story=bm_light_controls). Extract the ZIP and run `python3 -m http.server 8080 --bind 127.0.0.1` from its directory. Open `http://127.0.0.1:8080/` and change `bind(demo, "Synthetic sweep")` in `inspector.js` to use your own array. The six custom elements ship with TypeScript declarations. The extracted example works offline over the local server.
+[Download the signal inspector](../components/bloodmagic-light-controls.zip) or select **Download starter** in [Storybook](../storybook/?story=bm_light_controls). Extract the ZIP. Start a static server with `python3 -m http.server 8080 --bind 127.0.0.1` in the extracted directory and open `http://127.0.0.1:8080/`. The included WASM, fonts and browser loader work offline.
+
+The native example and browser use the same `bm_instruments.SignalView`. Try the arrow keys, Home, End and Page Up or Page Down. Press `[` and `]` to set the selection, `z` to zoom, `f` to restore, `m` to jump to the minimum or Shift+M to jump to the maximum. Press `q` for a quiet dial. Reduced motion starts with this setting on. Reset restores the synthetic sweep.
+
+### Bind your own samples
+
+Pass a uniformly spaced recording to `Inspector.new`. Sample indices are zero-based in Blood. The panel labels the first sample 1. The source file stays on the device. Invalid input leaves the last good recording and zoom state intact.
+
+```blood
+fn replace_series(mut view: bm_instruments.SignalView, move samples: Vec<f32>) -> bool {
+    let .Some(model)=bm_light_controls.Inspector.new(move samples) else {return false}
+    view.bind(move model,"Test stand")
+    true
+}
+```
+
+Edit `libs/ui/bm_instruments/src/signal_panel.blood` to change the layout. `LightDial.paint` and `SignalStrip.paint` also work independently on a `bm_surface.Board`. See the [native entry point](https://github.com/voidfab/bloodmagic/tree/main/examples/instruments/src) and [shared WASM entry point](https://github.com/voidfab/bloodmagic/tree/main/web/instruments_wasm/src).
+
+With Blood 0.0.24 installed, run these commands from the repo or the extracted directory.
+
+```sh
+blood pkg fetch
+blood run instruments.main -- --png inspector.png
+blood run instruments.main -- --open samples.csv
+blood test bm_instruments bm_light_controls instruments_wasm --timeout 180
+blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
+```
+
+The desktop picker uses macOS. The command-line path and the headless PNG export are also available without the picker. The examples below describe the existing browser custom elements still used by other studios. The downloadable starter uses the Blood types above.
 
 ## Bind a value in the browser
 

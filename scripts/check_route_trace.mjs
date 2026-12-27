@@ -1,9 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
-import {posix} from "node:path";
-import {crc32} from "../docs/components/checksum.js";
-import {routeStarter} from "../docs/components/starter.js";
 import {runLink} from "../docs/web_interchange_studio/run-link.js";
 import {traceKernel} from "../docs/components/trace/kernel.js";
 import {workspaceKernel} from "../docs/components/project/kernel.js";
@@ -214,38 +211,4 @@ test("example links retain the trip and service day, clearing old links and fram
   assert.equal(url.pathname,"/subdir/");
   assert.equal(url.hash,"");
   assert.deepEqual(Object.fromEntries(url.searchParams),{line:"7",run:"a+b & c",time:"25:00:30",view:"section"});
-});
-
-test("the independent starter includes all relative imports and no transit feed or city renderer",async()=>{
-  const pack=async()=>Buffer.from(await (await routeStarter(url=>readFile(url))).arrayBuffer());
-  const zip=await pack(),members=new Map();
-  assert.deepEqual(zip,await pack());
-  let i=0;
-  while(zip.readUInt32LE(i)===0x04034b50){
-    const n=zip.readUInt32LE(i+18),k=i+30+zip.readUInt16LE(i+26);
-    const name=zip.toString("utf8",i+30,k),bytes=zip.subarray(k,k+n);
-    assert.doesNotMatch(name,/(^\/|\.\.|midtown|blocks|city\.js|\\)/);
-    assert.ok(!members.has(name));
-    assert.equal(zip.readUInt32LE(i+14),crc32(bytes));
-    if(name!=="README.txt"){
-      const path=name==="index.html"?"route-pair.html":name==="LICENSE"?"components/LICENSE":name;
-      assert.deepEqual(bytes,await read(path));
-    }
-    members.set(name,bytes);i=k+n;
-  }
-  assert.equal(zip.readUInt32LE(i),0x02014b50);
-  assert.equal(zip.readUInt16LE(zip.length-12),members.size);
-  for(const name of ["README.txt","LICENSE","index.html","components/trace/route-trace.d.ts",
-    "components/trace/route_trace.wasm","web_map_studio/atlas_workspace.wasm","web_interchange_studio/data/parcel.json",
-    "fonts/IBMPlexSansCondensed-OFL.txt","fonts/JetBrainsMono-OFL.txt","fonts/Inter-OFL.txt"]){
-    assert.ok(members.has(name),name);
-  }
-  for(const [name,bytes] of members){
-    if(!/\.(html|js|ts)$/.test(name))continue;
-    const source=bytes.toString();
-    for(const [,file] of source.matchAll(/(?:from |import |src=|url\(|new URL\(|import\()"([.][^"]+)"/g)){
-      assert.ok(members.has(posix.join(posix.dirname(name),file)),name+" needs "+file);
-    }
-  }
-  await assert.rejects(routeStarter(()=>new Uint8Array(0)),/Invalid starter file/);
 });

@@ -1,0 +1,145 @@
+namespace bm_instruments
+
+/// Portable host state. Input is in physical pixels and elapsed seconds.
+/// The browser and the desktop shell supply identical assets.
+pub struct Workbench {
+    pub board: bm_surface.Board
+    pub signal: SignalView
+    pub routes: Option<PairView>
+    priv last: f64
+    priv hover: Option<bm_folio.Point>
+    priv dirty: bool
+    priv started: bool
+    priv describe: bool
+}
+
+pub fn Workbench.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Workbench> {
+    if files.len!=3 && files.len!=4 {return .None}
+    let routes: Option<PairView> = if files.len==4 {
+        let loaded=try {PairView.read(files[3],true)?} catch { _ => {return .None} }
+        .Some(move loaded)
+    } else {.None}
+    let .Some(canvas)=bm_folio.Canvas.new(w,h) else {return .None}
+    let fonts=try {bm_folio.Type.load(files[0],files[1],files[2])?} catch { _ => {return .None} }
+    .Some(Workbench {board:bm_surface.Board.new(move canvas,move fonts,density),
+        signal:SignalView.demo(),routes,last:0.0,hover:.None,dirty:true,started:false,describe:true})
+}
+
+pub fn Workbench.resize(mut a: Workbench, w: u64, h: u64, density: f64) -> bool {
+    if !a.board.resize(w,h,density) {return false}
+    a.hover=.None
+    a.dirty=true
+    a.signal.drag=.None
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {v.drag=.None;a.routes=.Some(move v)}
+    true
+}
+
+pub fn Workbench.pointer(mut a: Workbench, phase: u32, x: f64, y: f64, shift: bool = false) {
+    if phase>4u32 || !std.f64.is_finite(x) || !std.f64.is_finite(y) {return}
+    let p=bm_folio.pt(x,y)
+    let hover: Option<bm_folio.Point> = if phase>=3u32 {.None} else {.Some(p)}
+    let dragging=if a.routes is .Some(pair) {pair.drag.is_some()} else {a.signal.drag.is_some()}
+    if phase==0u32 && !dragging {
+        let prior: Option<bm_surface.Target> =if a.hover is .Some(old) {a.board.hit(old)} else {.None}
+        let same=match a.board.hit(p) {
+            .Some(target) => if prior is .Some(past) {target==past} else {false}
+            .None => prior.is_none()
+        }
+        if same {a.hover=hover;return}
+    }
+    a.hover=hover
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {
+        v.pointer(a.board,phase,p)
+        a.routes=.Some(move v)
+    } else {a.signal.pointer(a.board,phase,p,shift)}
+    a.dirty=true
+    if phase==2u32 {a.describe=true}
+}
+
+pub fn Workbench.key(mut a: Workbench, key: str) {
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {
+        v.key(key)
+        a.routes=.Some(move v)
+    } else {a.signal.key(key)}
+    a.dirty=true
+    a.describe=true
+}
+
+/// Returns a one-shot byte limit for a pending operating system file picker.
+pub fn Workbench.open_file(mut a: Workbench) -> u32 {
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {
+        let requested=v.opening
+        v.opening=false
+        a.routes=.Some(move v)
+        return if requested {8388608u32} else {0u32}
+    }
+    a.signal.open_file()
+}
+
+/// File errors are reported inside the active instrument.
+pub fn Workbench.upload(mut a: Workbench, name: str, data: [u8], failure: u32 = 0u32) -> bool {
+    a.dirty=true
+    a.describe=true
+    let error=if failure==1u32 {"Choose a file up to 8 MiB."} else {"The selected file could not be read."}
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {
+        let ok=if failure!=0u32 {v.problem=error.clone();false} else {v.upload(data)}
+        a.routes=.Some(move v)
+        return ok
+    }
+    if failure!=0u32 {
+        a.signal.reject(error)
+        return false
+    }
+    a.signal.upload(name,data)
+}
+
+pub fn Workbench.frame(mut a: Workbench, seconds: f64, reduced: bool = false) -> bool {
+    if !a.started {
+        a.started=true
+        if reduced {a.signal.quiet=true}
+    }
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {
+        let elapsed=seconds-a.last
+        a.last=seconds
+        let changed=v.pair.tick(elapsed) || a.dirty
+        if changed {
+            a.board.begin(a.hover)
+            v.draw(mut a.board)
+            a.dirty=false
+        }
+        a.routes=.Some(move v)
+        return changed
+    }
+    if !a.dirty {return false}
+    a.board.begin(a.hover)
+    a.signal.draw(mut a.board)
+    a.dirty=false
+    true
+}
+
+/// Announce user actions on demand without speaking every intermediate drag.
+pub fn Workbench.announcement(mut a: Workbench) -> str {
+    if !a.describe {return ""}
+    a.describe=false
+    if a.routes is .Some(v) {return v.describe()}
+    let s=a.signal
+    if s.message.len>0 {return s.message.clone()}
+    let i=s.model.index()+1
+    let value=number(s.model.reading())
+    let range=s.model.selected()
+    let first=range.first+1
+    let last=range.last+1
+    let level=if s.quiet {" Quiet."} else {""}
+    let window=if s.model.zoomed() {
+        let a=s.model.visible().first+1
+        let b=s.model.visible().last+1
+        " Visible ${a} to ${b}."
+    } else {" Full series."}
+    "Sample ${i} reads ${value}. Selection ${first} to ${last}.${window}${level}"
+}
+
+/// A visible, reversible action for a host's headless input check.
+pub fn Workbench.first_control(a: Workbench) -> Option<bm_folio.Rect> {
+    for h in a.board.targets() {if h.id==QUIET || h.id==LINK {return .Some(h.area)}}
+    .None
+}

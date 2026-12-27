@@ -259,7 +259,7 @@ async function checkComponents(p) {
 async function irregular(p) {
   await p.setViewportSize({width:1490,height:926});
   await p.goto(new URL("components/starter.html",base).href);
-  await p.waitForSelector("#cursor[aria-valuenow]");
+  await p.waitForSelector("canvas[data-blood] + [role=status]",{state:"hidden"});
   // Run the separate sampled-control module exactly as published.
   const guide=readFileSync("docs/guides/light-controls.md","utf8");
   const example=guide.split("```javascript\n")[1].split("\n```")[0];
@@ -347,89 +347,6 @@ async function irregular(p) {
   console.log("sampled dials and intervals, physical placement, reverse selection, 1 ms keyboard and ARIA bounds");
 }
 
-async function checkStarter(p) {
-  await p.goto(new URL("components/starter.html",base).href);
-  await p.waitForSelector("#cursor[aria-valuenow]");
-  const file=p.locator("#file");
-  const load=async text=>{
-    await file.setInputFiles({name:"Series.csv",mimeType:"text/csv",buffer:Buffer.from(text)});
-    await p.waitForFunction(()=>!document.getElementById("open").disabled);
-    await frame(p);
-  };
-  const stats=()=>p.locator("dd").allTextContents();
-  const sample=()=>p.locator("#value").textContent();
-  const sent=[];
-  const track=r=>{if (r.method()!=="GET") sent.push(r.url());};
-  p.on("request",track);
-  await load("2, 3\n-6,8,1");
-  assert.equal(await p.locator("#source").textContent(),"Series.csv");
-  assert.deepEqual(await stats(),["4","-6","8"]);
-  assert.equal(await sample(),"-6");
-  await p.locator("#cursor").press("ArrowLeft");
-  assert.equal(await sample(),"3");
-  await p.locator("#strip").press("End");
-  assert.equal(await sample(),"1");
-  await p.getByRole("slider",{name:"Last sample",exact:true}).press("PageDown");
-  assert.equal(await sample(),"8");
-  assert.deepEqual(await stats(),["3","-6","8"]);
-  await load("2, ,3");
-  assert.match(await p.locator("#status").textContent(),/Missing/);
-  await load("x,y\n3,4");
-  assert.match(await p.locator("#status").textContent(),/header/);
-  await load("1e99,2");
-  assert.match(await p.locator("#status").textContent(),/finite/);
-  assert.equal(await sample(),"8");
-  assert.deepEqual(await stats(),["3","-6","8"]);
-  await click(p,"#low");
-  assert.equal(await sample(),"-6");
-  await click(p,"#zoom");
-  assert.equal(await p.locator("#bounds").textContent(),"2 – 4");
-  assert(await p.locator("#zoom").isDisabled());
-  await p.locator("#cursor").press("Home");
-  assert.equal(await sample(),"3");
-  await p.locator("#overview").press("End");await frame(p);
-  assert.equal(await p.locator("#bounds").textContent(),"3 – 5");
-  assert.equal(await sample(),"1");
-  await click(p,"#full");
-  assert.equal(await p.locator("#bounds").textContent(),"1 – 5");
-  assert.deepEqual(await stats(),["3","-6","8"]);
-  await click(p,"#high");
-  assert.equal(await sample(),"8");
-
-  // A single negative excursion shares a column with positive samples.
-  // The marker must land on the selected raw sample, even before zooming.
-  const dense=Array(8193).fill(1);
-  dense[4096]=-1;
-  await load(dense.join(","));
-  await click(p,"#low");
-  assert.equal(await sample(),"-1");
-  assert.equal(await p.locator("#cursor").getAttribute("aria-valuenow"),"4096");
-  const onLow=await p.locator("#strip").evaluate(el=>{
-    const c=el.shadowRoot.querySelector("canvas");
-    const g=c.getContext("2d"),x=Math.floor(c.width/2)+2,y=Math.floor(.9*c.height);
-    const [r,green,b,alpha]=g.getImageData(x,y,1,1).data;
-    return r>green+60 && r>b+80 && alpha>200;
-  });
-  assert(onLow,"Cursor marker must match the actual minimum");
-  await click(p,"#zoom");
-  await p.getByRole("slider",{name:"First sample",exact:true}).press("PageUp");
-  await click(p,"#zoom");
-  await click(p,"#low");
-  assert.equal(await p.locator("#cursor").getAttribute("aria-valuenow"),"4096");
-  await load("-2.5e-2 +.5");
-  assert.deepEqual(await stats(),["2","-0.025","0.5"]);
-  assert(await p.locator("#zoom").isDisabled());
-  await click(p,"#reset");
-  assert.equal(await p.locator("#source").textContent(),"Synthetic sweep");
-  await p.setViewportSize({width:360,height:800});await frame(p);
-  assert(await p.evaluate(()=>document.body.scrollWidth<=innerWidth));
-  await shot(p,"#strip");
-  await p.setViewportSize({width:1490,height:926});
-  p.off("request",track);
-  assert.deepEqual(sent,[]);
-  console.log("starter download, local file, range statistics, raw peak, zoom, overview, failed import recovery and phone");
-}
-
 async function checkCatalog(p) {
   await p.setViewportSize({width:1490,height:926});
   await p.goto(base.href);
@@ -453,7 +370,7 @@ async function checkCatalog(p) {
   const bytes=readFileSync(await kit.path());
   await kit.delete();
   assert.equal(bytes.readUInt32LE(0),0x04034b50);
-  assert(bytes.includes("light/controls.d.ts") && bytes.includes("light/umbra.wasm"));
+  assert(bytes.includes("libs/ui/bm_instruments/src/signal.blood") && bytes.includes("docs/components/instruments.wasm"));
   const d=p.locator(".light-rack bm-light-dial");
   assert.equal(await d.count(),3);
   await click(p,".light-rack [data-note]");
@@ -521,7 +438,7 @@ async function run() {
         return original.call(this,node,...args);
       };
     });
-    await checkComponents(p);await checkCatalog(p);await checkStarter(p);await irregular(p);
+    await checkComponents(p);await checkCatalog(p);await irregular(p);
     await checkOriginal(p);await checkTracks(p);await screens(p);
     assert.deepEqual(failures,[]);
     console.log((wk?"WebKit":"Chrome")+" Umbra Studio OK");

@@ -72,7 +72,37 @@ For untimed trail or survey paths in GPX and GeoJSON, use [Project Workspace](..
 
 ## Embed the component
 
-Try [two linked clocks](../route-pair.html) or choose **Download starter** in [Storybook](../storybook/?story=bm_route_trace). The ZIP includes a runnable page, both Blood modules, JavaScript, TypeScript declarations, fonts, licenses and the parcel example. Extract it, run `python3 -m http.server 8080 --bind 127.0.0.1` there and open [the local page](http://127.0.0.1:8080/). Edit `components/trace/pair.js` to change how one strip follows the other. A guard prevents a seek event from sending the same time back to the first strip.
+Try [two linked clocks](../route-pair.html), [download the source and runnable example](../components/bloodmagic-route-trace.zip) or choose **Download starter** in [Storybook](../storybook/?story=bm_route_trace). Extract the ZIP, run `python3 -m http.server 8080 --bind 127.0.0.1` from that directory and open `http://127.0.0.1:8080/`. The starter includes the illustrative parcel schedule, the Blood sources, the compiled WASM, a small shared browser loader and the fonts with their licenses.
+
+Use **Open JSON** to load a version 1 schedule in local metres or WGS 84. Both charts change together after validation. Invalid input keeps the previous network. Reset restores the current schedule's starting selections. Reload the page to return to the parcel example.
+
+Choose a panel with 1 or 2. A opens the route list, T opens runs, arrows move through a list and Enter confirms. Escape closes the list. Use left and right to seek a second, Page Up and Page Down to move a minute, Space to play and L to link the clocks. Linked panels share time and retain their own routes.
+
+### Use the Blood components
+
+```blood
+fn compare_routes(bytes: [u8]) -> Option<bm_timetable.Pair> fails {bm_timetable.Issue} {
+    let schedule=bm_timetable.Schedule.read(bytes)?
+    let time=schedule.start
+    bm_timetable.Pair.new(move schedule,time,5.0)
+}
+```
+
+`Pair.tick` takes elapsed seconds. After changing one cursor directly, call `pair.follow(leader)` with 0 or 1. For an embedded chart use `bm_instruments.trace_panel` and retain its `TracePlot` for hit testing. The complete `PairView` also manages two selectors and an independent playback clock per panel. Read [the shared view](https://github.com/voidfab/bloodmagic/tree/main/libs/ui/bm_instruments/src) or [the timetable reader](https://github.com/voidfab/bloodmagic/tree/main/libs/maps/bm_timetable/src).
+
+With Blood 0.0.24, run these commands from the repo or the extracted directory.
+
+```sh
+blood pkg fetch
+blood run instruments.main -- --pair --png routes.png
+blood run instruments.main -- --pair --open schedule.json
+blood test bm_instruments bm_route_trace instruments_wasm --timeout 180
+blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
+```
+
+### Existing browser custom element
+
+The hosted catalog still provides this interface for existing integrations. The starter uses the Blood components above.
 
 This example runs from the root of the hosted docs. The component fetches its own Blood module. A WGS 84 schedule also loads the workspace distance module. It draws a draggable route strip and time chart in Canvas 2D without downloading the building renderer or city geometry.
 

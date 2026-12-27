@@ -1,0 +1,218 @@
+namespace bm_timetable
+
+/// Flat display coordinates in metres. Physical distance always follows
+/// the original coordinates and is independent of this optional transform.
+@derive(Copy, Show)
+pub struct Tangent {
+    pub lon: f64, pub lat: f64
+    pub rotation: f64
+    pub east: f64, pub north: f64
+}
+
+pub fn Tangent.at(lon: f64, lat: f64) -> Tangent {
+    Tangent {lon,lat,rotation:0.0,east:111320.0*std.f64.cos(lat*0.017453292519943295),north:111130.0}
+}
+
+pub fn Tangent.xy(t: Tangent, lon: f64, lat: f64) -> bm_geo.XY {
+    let e=bm_geo.longitude(lon-t.lon)*t.east
+    let n=(lat-t.lat)*t.north
+    let angle=t.rotation*0.017453292519943295
+    let u=std.f64.cos(angle)
+    let v=std.f64.sin(angle)
+    bm_geo.XY {x:e*u-n*v,y:e*v+n*u}
+}
+
+@derive(Copy)
+pub struct Bounds {pub min_x: f64, pub min_y: f64, pub max_x: f64, pub max_y: f64}
+
+pub struct Stop {
+    pub id: str
+    pub name: str
+    pub vertex: u64
+    pub distance: f64
+}
+
+pub struct Line {
+    pub id: str
+    /// Projected x, y, cumulative distance triples.
+    pub path: Vec<f64>
+    pub length: f64
+    pub stops: Vec<Stop>
+    /// Stable indices into Schedule.runs, sorted by service time.
+    pub order: Vec<u64>
+}
+
+pub struct Run {
+    pub id: str
+    pub line: u64
+    pub first_stop: u64
+    pub reverse: bool
+    /// Distance, arrival, departure triples in travel order.
+    pub calls: Vec<f64>
+    pub start: f64
+    pub end: f64
+}
+
+pub struct Schedule {
+    pub name: str
+    pub source: str
+    pub geographic: bool
+    pub bounds: Bounds
+    pub lines: Vec<Line>
+    pub runs: Vec<Run>
+    pub start: f64
+    pub end: f64
+    pub earliest: f64
+    pub latest: f64
+    /// Optional local display boxes, each containing x, y, width, depth and height.
+    pub fixtures: Vec<f64>
+}
+
+fn Bounds.extend(mut b: Bounds, p: bm_geo.XY) {
+    b.min_x=std.f64.min(b.min_x,p.x)
+    b.min_y=std.f64.min(b.min_y,p.y)
+    b.max_x=std.f64.max(b.max_x,p.x)
+    b.max_y=std.f64.max(b.max_y,p.y)
+}
+
+fn locations(points: [Vec<f64>], geographic: bool, mut origin: Option<Tangent>, mut bounds: Bounds)
+    -> Vec<f64> fails {Issue} {
+    let xy: Vec<f64> = Vec.with_capacity(2*points.len)
+    let path: Vec<f64> = Vec.with_capacity(3*points.len)
+    let dist: Vec<f64> = Vec.filled(points.len,0.0)
+    for i in 0u64..points.len {
+        let p=points[i]
+        if p.len()!=2 {fail Issue.Position}
+        let x=p[0]
+        let y=p[1]
+        let max_x=if geographic {180.0} else {1.0e7}
+        let max_y=if geographic {90.0} else {1.0e7}
+        if !(std.f64.abs(x)<=max_x && std.f64.abs(y)<=max_y) {fail Issue.Position}
+        xy.push(x)
+        xy.push(y)
+        if !geographic && i>0 {
+            let dx=x-points[i-1][0]
+            let dy=y-points[i-1][1]
+            dist[i]=dist[i-1]+std.f64.sqrt(dx*dx+dy*dy)
+        }
+    }
+    if geographic {
+        if !bm_geo.route_metres(xy,mut dist) {fail Issue.Distance}
+        if origin.is_none() {origin=.Some(Tangent.at(xy[0],xy[1]))}
+    }
+    for i in 0u64..points.len {
+        if i>0 && !(dist[i]>dist[i-1]) {fail Issue.Position}
+        let p=points[i]
+        let point=if geographic {
+            let .Some(t)=origin else {fail Issue.Position}
+            t.xy(p[0],p[1])
+        } else {bm_geo.XY {x:p[0],y:p[1]}}
+        if !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) {fail Issue.Position}
+        bounds.extend(point)
+        path.push(point.x)
+        path.push(point.y)
+        path.push(dist[i])
+    }
+    path
+}
+
+fn stations(input: [RawStop], path: [f64]) -> Vec<Stop> fails {Issue} {
+    if input.len<2 || input.len>512 {fail Issue.Count}
+    let stops: Vec<Stop> = []
+    let ids: Set<str> = Set.new()
+    let previous=0u64
+    for i in 0u64..input.len {
+        let s=input[i]
+        let v=s.vertex
+        if v>=path.len/3 || (i==0 && v!=0) || (i>0 && v<=previous) {fail Issue.Stops}
+        previous=v
+        stops.push(Stop {id:unique(mut ids,s.id,42)?,name:label(s.name)?,vertex:v,distance:path[v*3+2]})
+    }
+    if previous+1!=path.len/3 {fail Issue.Stops}
+    stops
+}
+
+fn trip(raw: RawTrip, stops: [Stop], mut ids: Set<str>, line: u64) -> Run fails {Issue} {
+    let n=raw.times.len()
+    let i=raw.first
+    if n<2 || n>stops.len {fail Issue.Count}
+    if i>=stops.len || (if raw.reverse {n>i+1} else {i+n>stops.len}) {fail Issue.Direction}
+    let calls: Vec<f64> = Vec.with_capacity(n*3)
+    for j in 0u64..n {
+        let times=raw.times[j]
+        if times.len()!=2 {fail Issue.Clock}
+        let index=if raw.reverse {i-j} else {i+j}
+        calls.push(stops[index].distance)
+        calls.push(seconds(times[0])?)
+        calls.push(seconds(times[1])?)
+    }
+    if !bm_route_trace.valid_run(calls) {fail Issue.Times}
+    let start=calls[1]
+    let end=calls[calls.len()-1]
+    Run {id:unique(mut ids,raw.id,200)?,line,first_stop:i,reverse:raw.reverse,calls,start,end}
+}
+
+fn fixtures(raw: RawFeed) -> Vec<f64> {
+    let boxes: Vec<f64> = []
+    if raw.fixtures is .Some(rows) {
+        if rows.len()>8192 {return []}
+        for row in rows {
+            if row.len()!=5 || row[2]<=0.0 || row[3]<=0.0 || row[4]<=0.0 {continue}
+            for v in row {if !(std.f64.abs(v)<=1.0e7) {return []}}
+            for v in row {boxes.push(v)}
+        }
+    }
+    boxes
+}
+
+/// Open a version 1 timetable once and validate every run before exposing it.
+/// Accepted coordinates are local metres and WGS 84 longitude/latitude pairs.
+pub fn Schedule.read(bytes: [u8], projection: Option<Tangent> = .None) -> Schedule fails {Issue} {
+    let raw=read(bytes)?
+    let geographic=raw.coordinates=="WGS84"
+    if raw.version!=1 || (!geographic && raw.coordinates!="metres") {fail Issue.Format}
+    if raw.window.len()!=2 {fail Issue.Window}
+    let start=seconds(raw.window[0])?
+    let end=seconds(raw.window[1])?
+    if end<=start {fail Issue.Window}
+    if raw.lines.is_empty() || raw.lines.len()>24 {fail Issue.Count}
+    let origin=projection
+    let bounds=Bounds {min_x:1.0e30,min_y:1.0e30,max_x: -1.0e30,max_y: -1.0e30}
+    let lines: Vec<Line> = []
+    let runs: Vec<Run> = []
+    let ids: Set<str> = Set.new()
+    let keys: Set<str> = Set.new()
+    let points=0u64
+    let count=0u64
+    let earliest=start
+    let latest=end
+    for src in raw.lines {
+        let id=unique(mut ids,src.id,14)?
+        points+=src.points.len()
+        if src.points.len()<2 || points>200000 || src.runs.is_empty() || runs.len()+src.runs.len()>8192 {fail Issue.Count}
+        let path=locations(src.points,geographic,mut origin,mut bounds)?
+        let length=path[path.len()-1]
+        let stops=stations(src.stops,path)?
+        let order: Vec<u64> = []
+        for input in src.runs {
+            count+=input.times.len()
+            if count>400000 {fail Issue.Count}
+            let run=trip(input,stops,mut keys,lines.len())?
+            if run.start>end || run.end<start {fail Issue.Window}
+            earliest=std.f64.min(earliest,run.start)
+            latest=std.f64.max(latest,run.end)
+            order.push(runs.len())
+            runs.push(move run)
+        }
+        order.sort_by(|a,b| {
+            let u=runs[a].start
+            let v=runs[b].start
+            if u<v || (u==v && a<b) {Ordering.Less} else if u==v && a==b {Ordering.Equal} else {Ordering.Greater}
+        })
+        lines.push(Line {id,path,length,stops,order})
+    }
+    let size=bounds.max_x-bounds.min_x+bounds.max_y-bounds.min_y
+    if size<=0.0 || !std.f64.is_finite(size) {fail Issue.Extent}
+    let source=if raw.source is .Some(name) {label(name,192)?} else {"Local file"}
+    Schedule {name:label(raw.name)?,source,geographic,bounds,lines,runs,start,end,earliest,latest,fixtures:fixtures(raw)}
+}

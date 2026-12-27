@@ -67,6 +67,26 @@ async function run() {
     } finally { api.blood_free(p, n + 256); }
   }
 
+  // Platform services are optional. The module decides when to request a file,
+  // the byte limit, how to interpret it and what to announce.
+  const picker = document.querySelector("input[data-blood-file]");
+  const live = document.querySelector("[data-blood-live]");
+  let limit;
+  function openFile() {
+    if (picker && (limit = api.open_file?.(id))) picker.click();
+  }
+  picker?.addEventListener("change", async () => {
+    const file = picker.files[0];
+    if (!file) return;
+    picker.value = "";
+    let data = new Uint8Array(), error = file.size > limit ? 1 : 0;
+    if (!error) {
+      try { data = new Uint8Array(await file.arrayBuffer()); }
+      catch { error = 2; }
+    }
+    send(encoder.encode(file.name), (p, n) => send(data, (q, m) => api.upload(id, p, n, q, m, error)));
+    focus();
+  });
   const input = document.querySelector("[data-blood-input]");
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
   function route() {
@@ -82,13 +102,14 @@ async function run() {
       if (event === "pointerdown") { e.preventDefault(); canvas.setPointerCapture(e.pointerId); }
       const rect = canvas.getBoundingClientRect();
       api.pointer(id, phase, (e.clientX - rect.left) * canvas.width / rect.width,
-        (e.clientY - rect.top) * canvas.height / rect.height);
-      if (event === "pointerup") focus();
+        (e.clientY - rect.top) * canvas.height / rect.height, e.shiftKey);
+      if (event === "pointerup") { focus(); openFile(); }
     });
   });
   function key(value, committed = false) {
     send(encoder.encode(value), (p, n) => api.key(id, p, n, committed));
     focus();
+    openFile();
   }
   for (const el of [canvas, input]) el?.addEventListener("keydown", e => {
     if (e.altKey || e.metaKey || e.ctrlKey || e.key === "Tab" || e.isComposing) return;
@@ -122,6 +143,10 @@ async function run() {
       context.putImageData(image, 0, 0);
       status.hidden = true;
       download();
+      if (live && api.announce) {
+        const n = api.announce(id, buffer, Math.min(length, 1024));
+        if (n) live.textContent = new TextDecoder().decode(bytes(buffer, n));
+      }
       const mode = api.mode?.(id);
       if (mode !== active) {
         active = mode;

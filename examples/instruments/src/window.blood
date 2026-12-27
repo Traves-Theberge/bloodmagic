@@ -1,0 +1,127 @@
+namespace instruments
+
+fn host_key(mut s: bm_instruments.Workbench, host: u64, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    if ev.kind==ui.engine.EV_COMMIT {
+        let value = ui.field_ime_text(host,ev)
+        if value.len==1u64 { s.key(value) }
+    } else if ev.kind==ui.engine.EV_TEXT && ev.b>=32 && ev.b<=126 {
+        s.key(std.text.from_scalar(ev.b.to_u32()))
+    } else if ev.kind==ui.engine.EV_KEY {
+        match ev.a {
+            ui.engine.HOST_KEY_LEFT => { s.key("ArrowLeft") }
+            ui.engine.HOST_KEY_RIGHT => { s.key("ArrowRight") }
+            ui.engine.HOST_KEY_UP => { s.key("ArrowUp") }
+            ui.engine.HOST_KEY_DOWN => { s.key("ArrowDown") }
+            ui.engine.HOST_KEY_HOME => { s.key("Home") }
+            ui.engine.HOST_KEY_END => { s.key("End") }
+            ui.engine.HOST_KEY_PAGE_UP => { s.key("PageUp") }
+            ui.engine.HOST_KEY_PAGE_DOWN => { s.key("PageDown") }
+            ui.engine.HOST_KEY_ENTER => { s.key("Enter") }
+            ui.engine.HOST_KEY_ESCAPE => { s.key("Escape") }
+            ui.engine.HOST_KEY_SPACE => { s.key(" ") }
+            ui.engine.HOST_KEY_BACKSPACE => { s.key("Backspace") }
+            _ => {}
+        }
+    }
+}
+
+fn present(mut window: ui.Window, app: bm_instruments.Workbench, old: ui.ImageId,
+           width: f32, height: f32, offscreen: bool) -> ui.ImageId needs { ui.WindowHost } {
+    let c = app.board.c
+    let image = window.replace_image(old,c.pixels,c.width,c.height)
+    if image.is_none() { return image }
+    let quad = ui.engine.image_inst(ui.Rect.new(0.0,0.0,width,height),ui.Rect.zero(),image,0u32,1.0)
+    // Active + paint, with a synchronous offscreen target for the host smoke test.
+    let flags = if offscreen { 3u64 | ui.PRESENT_OFFSCREEN } else { 3u64 }
+    let _ = ui.WindowHost.present_frame(window.host_handle(),[],[],[],[],[],[],[quad],[],flags,0u64)
+    image
+}
+
+fn pick(mut app: bm_instruments.Workbench) needs { std.sys.Process, std.sys.Fs } {
+    // Use the system chooser without passing user input to a shell.
+    let cmd=std.sys.Command {
+        program:"/usr/bin/osascript",
+        args:["-e","POSIX path of (choose file with prompt \"Open data in BloodMagic\")"],
+        cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:300_000_000_000u64
+    }
+    let result=try {std.sys.Process.run_status(cmd)?} catch {
+        _ => {let _=app.upload("","",2u32);return}
+    }
+    let path=result.stdout.trim()
+    if path.len>0 {let _=open_data(mut app,path)}
+}
+
+fn run(mut app: bm_instruments.Workbench, smoke: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let width = app.board.c.width.to_f32()
+    let height = app.board.c.height.to_f32()
+    let mode: ui.SurfaceMode = if smoke { .Headless { scale: .Scale1x } } else { .Standard }
+    let window = ui.Window.open(width,height,"BloodMagic / Instruments",.Dark,mode)
+    if !window.is_open() { std.sys.Stdio.eprintln("Cannot open a Blood window."); return 2u8 }
+    let id = ui.ImageId.none()
+    let blank = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let batch = Vec.filled(128u64,blank)
+    let start = ui.WindowHost.now_ns()
+    let status = 0u8
+    let open = true
+    let wait = 0u64
+    let stage = 0u64
+    let prior = 0u32
+    while open {
+        let n = window.poll(wait,mut batch)
+        for j in 0u64..n {
+            let ev = batch[j]
+            let x = ev.a.to_f64()/16.0
+            let y = ev.b.to_f64()/16.0
+            match ev.kind {
+                ui.engine.EV_QUIT => { open = false }
+                ui.engine.EV_RESIZE => {
+                    if x>=1.0 && y>=1.0 && app.resize(x.to_u64(),y.to_u64(),1.0) {
+                        width = x.to_f32()
+                        height = y.to_f32()
+                    }
+                }
+                ui.engine.EV_DOWN => { app.pointer(1u32,x,y,(ev.mods & 2u32)!=0u32) }
+                ui.engine.EV_UP => { app.pointer(2u32,x,y) }
+                ui.engine.EV_MOVE => { app.pointer(0u32,x,y) }
+                ui.engine.EV_BLUR => { app.pointer(3u32,x,y) }
+                _ => { host_key(mut app,window.host_handle(),ev) }
+            }
+        }
+        if !open { break }
+        let t = (ui.WindowHost.now_ns()-start).to_f64()*1.0e-9
+        let painted = app.frame(t)
+        if app.open_file()>0u32 {pick(mut app)}
+        wait = if painted { 12u64 } else { 40u64 }
+        if painted {
+            id = present(mut window,app,id,width,height,smoke)
+            if id.is_none() { status = 3u8; break }
+        }
+        if smoke {
+            if t>15.0 { status=4u8; break }
+            if !painted { continue }
+            let readback = Vec.filled(app.board.c.pixels.len(),0u8)
+            let count = window.read_pixels(mut readback)
+            let bright = 0u64
+            for i in 0u64..count/4u64 { if readback[i*4u64+1u64]>150u8 { bright+=1u64 } }
+            let crc = std.hash.crc32(readback)
+            std.sys.Stdio.eprintln("Host frame ${stage}, ${count} bytes, ${bright} bright pixels")
+            if count!=readback.len() || bright<100u64 || (stage>0u64 && crc==prior) { status=4u8; break }
+            prior=crc
+            if stage==0u64 {
+                if !window.post_event(ui.engine.EV_KEY,0u32,ui.engine.HOST_KEY_RIGHT,0) {status=5u8;break}
+            } else if stage==1u64 {
+                let .Some(box)=app.first_control() else {status=6u8;break}
+                let p=box.at(0.5,0.5)
+                let x=(16.0*p.x).to_i32()
+                let y=(16.0*p.y).to_i32()
+                if !window.post_event(ui.engine.EV_DOWN,0u32,x,y) ||
+                    !window.post_event(ui.engine.EV_UP,0u32,x,y) {status=7u8;break}
+            } else {break}
+            stage+=1u64
+        }
+    }
+    if smoke && status==0u8 && stage!=2u64 {status=9u8}
+    window.release_image(id)
+    window.close()
+    status
+}

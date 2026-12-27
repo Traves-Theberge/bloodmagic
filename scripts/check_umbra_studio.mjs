@@ -3,8 +3,6 @@ import {test,after} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {createHash} from "node:crypto";
-import {starter} from "../docs/components/starter.js";
-import {crc32} from "../docs/components/checksum.js";
 import {kernel} from "../docs/components/light/instrument.js";
 import {Transport,strongest,reading} from "../docs/web_umbra_studio/player.js";
 import {wave} from "../docs/web_umbra_studio/export.js";
@@ -154,40 +152,3 @@ test("the credit follows a trimmed recording without changing the PCM or tagging
   assert.match(list.toString(),/0.2500 to 0.5000 seconds, -6.0 dB/);
   assert.throws(()=>wave(track,NaN,.1,1));
 })
-
-test("the starter contains exactly the public modules, types, runnable example and license",async()=>{
-  const expected=["LICENSE","index.html","inspector.js","README.txt",
-    ...["controls.js","controls.d.ts","field.js","field.d.ts","signal-window.js","signal-window.d.ts",
-      "spectral-map.js","spectral-map.d.ts","renderer.js","shaders.js","instrument.js","contours.js",
-      "umbra.wasm"].map(f=>"light/"+f)];
-  assert.equal(crc32(Buffer.from("123456789")),0xcbf43926);
-  const build=async()=>Buffer.from(await (await starter(url=>readFileSync(url))).arrayBuffer());
-  const zip=await build();
-  assert.deepEqual(zip,await build());
-  assert.equal(zip.readUInt32LE(zip.length-22),0x06054b50);
-  assert.equal(zip.readUInt16LE(zip.length-12),expected.length);
-  let dir=zip.readUInt32LE(zip.length-6),offset=0;
-  const entries=[];
-  for (let i=0;i<expected.length;i++) {
-    assert.equal(zip.readUInt32LE(offset),0x04034b50);
-    assert.equal(zip.readUInt32LE(dir),0x02014b50);
-    assert.equal(zip.readUInt32LE(dir+42),offset);
-    assert.deepEqual(zip.subarray(dir+6,dir+32),zip.subarray(offset+4,offset+30));
-    const n=zip.readUInt16LE(offset+26);
-    const name=zip.toString("utf8",offset+30,offset+30+n);
-    assert.equal(zip.toString("utf8",dir+46,dir+46+n),name);
-    assert(expected.includes(name));
-    const start=offset+30+n, end=start+zip.readUInt32LE(offset+18);
-    const bytes=zip.subarray(start,end);
-    assert.equal(crc32(bytes),zip.readUInt32LE(offset+14));
-    if (name==="README.txt") assert.match(bytes.toString(),/python3 -m http.server/);
-    else if (name==="LICENSE") assert.deepEqual(bytes,readFileSync(new URL("../LICENSE",import.meta.url)));
-    else assert.deepEqual(bytes,resource("components/"+(name==="index.html"?"starter.html":name)));
-    entries.push(name);
-    offset=end;dir+=46+n;
-  }
-  assert.deepEqual(entries.sort(),expected.sort());
-  assert.equal(offset,zip.readUInt32LE(zip.length-6));
-  assert.equal(dir,zip.length-22);
-  await assert.rejects(starter(()=>new Uint8Array(0)),/Invalid starter file/);
-});

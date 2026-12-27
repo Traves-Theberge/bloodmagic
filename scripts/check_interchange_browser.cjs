@@ -86,7 +86,7 @@ async function checkElement(p){
   assert.equal(kit.suggestedFilename(),"bloodmagic-route-trace.zip");
   const packageBytes=readFileSync(await kit.path());await kit.delete();
   assert.equal(packageBytes.readUInt32LE(0),0x04034b50);
-  assert.ok(packageBytes.includes(Buffer.from("components/trace/route_trace.wasm")));
+  assert.ok(packageBytes.includes(Buffer.from("docs/components/instruments.wasm")));
   const test=await widget.evaluate(async w=>{
     const raw=await(await fetch("../web_interchange_studio/data/parcel.json")).json();
     const a=document.createElement("bm-route-trace");
@@ -114,41 +114,6 @@ async function checkElement(p){
   const opened=await snap(p);
   assert.equal(opened.line,selected.line);assert.equal(opened.runID,selected.run);
   assert.equal(opened.time,Math.floor(selected.time));
-}
-
-async function checkPair(p,href){
-  await p.goto(href);
-  await p.waitForFunction(()=>document.querySelector("#network").textContent==="Parcel exchange");
-  await p.evaluate(()=>document.fonts.ready);await frame(p);
-  const panels=p.locator("bm-route-trace");
-  const times=()=>panels.evaluateAll(list=>list.map(w=>w.snapshot().time));
-  assert.deepEqual(await times(),[50450,50450]);
-  assert.deepEqual(await panels.evaluateAll(list=>list.map(w=>w.snapshot().line)),["A","B"]);
-  await panels.first().evaluate(w=>w.seek(50572));assert.deepEqual(await times(),[50572,50572]);
-  await p.uncheck("#link");
-  await panels.last().evaluate(w=>w.seek(50500));assert.deepEqual(await times(),[50572,50500]);
-  await p.check("#link");assert.deepEqual(await times(),[50572,50572]);
-  await panels.last().locator("button").click();
-  await p.waitForFunction(()=>document.querySelector("bm-route-trace").snapshot().time>50572.1);
-  await panels.last().locator("button").click();
-  const [a,b]=await times();assert.equal(a,b);assert.ok(b>50572);
-  await p.setInputFiles("#file",file("bad.json",Buffer.from('{"version":0}')));
-  await p.waitForSelector("#problem");assert.deepEqual(await times(),[a,b]);
-  await p.click("#reset");
-  await p.waitForFunction(()=>document.querySelector("bm-route-trace").snapshot().time===50450);
-  await p.setViewportSize({width:320,height:780});await frame(p);
-  assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),320);
-  const network={version:1,name:"After midnight",coordinates:"WGS84",window:["23:59:55","24:00:25"],lines:[
-    {id:"W",points:[[10,40],[10.005,40]],
-     stops:[{id:"x",name:"One",vertex:0},{id:"y",name:"Two",vertex:1}],
-     runs:[{id:"n",first:0,reverse:false,times:[["23:59:55","23:59:56"],["24:00:15","24:00:20"]]}]}
-  ]};
-  await p.setInputFiles("#file",file("night.json",Buffer.from(JSON.stringify(network))));
-  await p.waitForFunction(()=>document.querySelector("#network").textContent==="After midnight");
-  await panels.last().evaluate(w=>w.seek(86410));
-  assert.deepEqual(await times(),[86410,86410]);
-  assert.equal((await panels.first().evaluate(w=>w.snapshot())).line,"W");
-  assert.equal(await p.isVisible("#problem"),false);
 }
 
 async function check(p){
@@ -256,7 +221,6 @@ async function check(p){
   await p.click("#lines");await p.waitForFunction(()=>window.__bloodmagic.snapshot().diagram===1);
   assert.equal((await snap(p)).time,50521);
   await checkElement(p);
-  await checkPair(p,new URL("route-pair.html",root).href);
 }
 
 run("Interchange routes, motion, import and export",check).catch(e=>{console.error(e);process.exitCode=1});

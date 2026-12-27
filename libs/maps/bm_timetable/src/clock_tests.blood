@@ -1,0 +1,110 @@
+namespace bm_timetable
+
+fn night() -> str {
+    r#"{"version":1,"name":"Night","coordinates":"WGS84","window":["23:59:50","24:02:00"],
+        "lines":[{"id":"L","points":[[179.99,0],[-179.99,0]],
+        "stops":[{"id":"a","name":"Dock","vertex":0},{"id":"b","name":"Lift","vertex":1}],
+        "runs":[{"id":"x","first":1,"reverse":true,"times":[["23:59:55","24:00:05"],["24:01:05","24:01:05"]]}]}]}"#
+}
+
+test "reverse trips preserve midnight dwell and cross the date line by the short path" {
+    let s=Schedule.read(std.bytes.of_str(night()))?
+    assert s.source=="Local file" && s.geographic
+    let length=s.lines[0].length
+    assert std.f64.abs(length-2226.38981587)<0.00001 && s.bounds.max_x-s.bounds.min_x<2300.0
+    let .Some(pt)=s.runs[0].at(86435.0) else {assert false;return}
+    assert std.f64.abs(pt.distance-length*0.5)<0.0001
+    let .Some(dwell)=s.runs[0].marker_time(length+300.0,86400.0) else {assert false;return}
+    assert dwell==86400.0 && s.runs[0].stop(0)==1
+    let local=night().replace("WGS84","metres").replace("[179.99,0],[-179.99,0]","[-2,4],[1,0]")
+    let plain=Schedule.read(std.bytes.of_str(local))?
+    assert !plain.geographic && plain.lines[0].length==5.0
+    let mid=plain.lines[0].point(2.5)
+    assert mid.x== -0.5 && mid.y==2.0
+}
+
+fn invalid(raw: str) -> bool {
+    try {let _=Schedule.read(std.bytes.of_str(raw))?;false} catch { _ => true }
+}
+
+test "reject bad service formats, positions, IDs, times and stop indices" {
+    assert invalid("not JSON")
+    assert invalid(night().replace("version\":1","version\":9"))
+    assert invalid(night().replace("Night","  "))
+    assert invalid(night().replace("WGS84","feet"))
+    assert invalid(night().replace("-179.99","179.99"))
+    assert invalid(night().replace("-179.99","-180.01"))
+    assert invalid(night().replace("179.99,0","179.99,0,1"))
+    assert invalid(night().replace("vertex\":1","vertex\":0"))
+    assert invalid(night().replace("vertex\":0","vertex\":1"))
+    assert invalid(night().replace("Lift","Lift\\n"))
+    assert invalid(night().replace("id\":\"b","id\":\"a"))
+    assert invalid(night().replace("23:59:55","24:01:05"))
+    assert invalid(night().replace("24:01:05","24:00:05"))
+    assert invalid(night().replace("first\":1","first\":0"))
+    assert invalid(night().replace("true","false"))
+    assert invalid(night().replace("true","\"yes\""))
+    assert invalid(night().replace("23:59:50","24:02:00"))
+    assert invalid(night().replace("24:02:00","23:59:52"))
+}
+
+test "Midtown preserves all service calls, directions, partial trips and station distances" {
+    provide {std.sys.Host} {
+        let net=Schedule.read(std.sys.Fs.read("docs/web_interchange_studio/data/midtown.json")?)?
+        let t=seconds("08:09:00")?
+        let stops=0u64
+        let short=0u64
+        let active=0u64
+        let ids=["7","1","E","F","R","6","GS"]
+        for i in 0u64..7u64 {
+            assert net.lines[i].id==ids[i]
+            stops+=net.lines[i].stops.len()
+        }
+        for r in net.runs {
+            let l=net.lines[r.line]
+            if r.count()<l.stops.len() {short+=1}
+            if r.at(t).is_some() {active+=1}
+            assert r.at(r.start-1.0).is_none() && r.at(r.end+1.0).is_none()
+            for i in 0u64..r.count() {
+                let index=r.stop(i)
+                let a=r.calls[i*3+1]
+                let b=r.calls[i*3+2]
+                let d=l.stops[index].distance
+                let .Some(p)=r.passage(d) else {assert false;return}
+                assert p.arrival==a && p.departure==b
+                let .Some(here)=r.at(a) else {assert false;return}
+                assert here.from_stop==i && here.to_stop==i && here.distance==d
+            }
+        }
+        assert stops==39 && net.runs.len()==124 && short==1 && active==25
+        let .Some(j)=net.nearest(0,t) else {assert false;return}
+        let selected=net.runs[j]
+        let .Some(pt)=selected.at(t) else {assert false;return}
+        assert net.lines[0].stops[selected.stop(pt.to_stop)].name=="Times Sq-42 St"
+        assert std.f64.abs(pt.distance-1530.149542)<0.00001
+    }
+}
+
+test "linked clocks share time without changing routes or reflecting playback" {
+    provide {std.sys.Host} {
+        let s=Schedule.read(std.sys.Fs.read("docs/web_interchange_studio/data/parcel.json")?)?
+        let .Some(p)=Pair.new(move s,50450.0) else {assert false;return}
+        let first=p.schedule.runs[p.cursors[0].run]
+        let second=p.schedule.runs[p.cursors[1].run]
+        assert first.line==0 && second.line==1
+        let .Some(m)=first.at(50450.0) else {assert false;return}
+        let .Some(n)=second.at(50450.0) else {assert false;return}
+        assert std.f64.abs(m.distance-36.2)<0.05 && std.f64.abs(n.distance-26.5)<0.05
+        p.cursors[1].toggle(p.schedule)
+        assert p.tick(0.1) && p.cursors[0].time==50450.5 && p.cursors[1].playing
+        assert !p.cursors[0].playing
+        p.link(false)
+        assert p.tick(0.2) && p.cursors[0].time==50450.5 && p.cursors[1].time==50451.5
+        assert p.cursors[0].select_stop(p.schedule,2,1)
+        p.link(true)
+        assert p.cursors[0].time==p.cursors[1].time && !p.cursors[1].playing
+        assert p.schedule.runs[p.cursors[1].run].line==1
+        p.reset()
+        assert p.cursors[0].time==50450.0 && p.cursors[1].time==50450.0
+    }
+}

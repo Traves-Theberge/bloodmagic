@@ -46,7 +46,7 @@ export function mount(stage,{tok,reduced},open,initial,setLaunch) {
         <a data-measure>Measure river flow ↗</a>
         <a href="../components/starter.html">Inspect a series ↗</a>
         <a href="../guides/?read=light-controls">Usage guide ↗</a>
-        <button data-kit type="button">Download starter ↓</button></div>
+        <a data-kit download href="../components/bloodmagic-light-controls.zip">Download starter ↓</a></div>
     </div>`;
   const root=stage.firstElementChild;
   const find=s=>root.querySelector(s);
@@ -149,16 +149,6 @@ export function mount(stage,{tok,reduced},open,initial,setLaunch) {
       status("Audio playback is unavailable.");
     }
   }
-  const kit=find("[data-kit]");
-  kit.onclick=async()=>{
-    kit.disabled=true;
-    try {
-      const {downloadStarter}=await import("../components/starter.js");
-      await downloadStarter();
-      status("Starter saved. See README.txt to run it locally.");
-    } catch {status("Could not prepare the starter. Try again or use the guide.");}
-    finally {kit.disabled=false;}
-  };
   async function bind() {
     controls=await loadControls();
     if (disposed) return;

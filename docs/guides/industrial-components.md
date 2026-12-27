@@ -199,9 +199,24 @@ NODE_PATH="$out/node_modules" node scripts/check_docs_browser.cjs http://localho
 
 The same script accepts `https://voidfab.github.io/bloodmagic/`. It checks symbol search, preview labels, missing studio explanations, shared studio links, phone layouts and single-frame stepping with reduced motion.
 
-For a new multi-mode studio, use the table of modes in `docs/web_terrain_audio/index.html` as a starting point. Load `components.css`, `workspace.css` and `solver.css` in that order. Load `studio.js` and `workspace.js` before the app. After WebAssembly initialization, call `StudioWorkspace.start` with the exports, a playback predicate, a render function and a control update function. It handles keyboard navigation, reduced motion, slider fills and the initial zero-based `?mode=` parameter. For a solver that ignores ticks while paused, use `StudioWorkspace.step(wasm, running, dt)` for the Step action. A driver that exposes `snapshot()` before WebAssembly is ready should return `{ ready: false }` until setup finishes.
+### Build one view for desktop and WebAssembly
 
-Register the studio in the Playground and Storybook galleries. For a package demonstrated by another studio, add its slug, mode number and visible mode name in `docs/storybook/availability.js`. Describe a native requirement only when the example actually depends on it. Cards list their modules until a custom diagram is added in `docs/previews.js`.
+Start a new surface with `bloodmagic new scope --wasm`. The view, state, input mapping and drawing live in Blood. Keep operating system services in the desktop host and use the shared [browser loader](../shared/blood_surface.js) on Pages. The loader hands pixels and platform events to the module. It can also forward a local file chosen by the user. The view validates the bytes before updating any state.
+
+For a complete example, compare [Signal inspector](../components/starter.html) and [Route pair](../route-pair.html). They use the same compiled module. The fourth input file in the route page is the public parcel schedule. The first three files on both pages contain the fonts. See `bm_surface.Board` for clipping, target registration and density, `bm_instruments.Workbench` for frame scheduling and `instruments_wasm` for the exported functions.
+
+After editing the controls or their public assets, rebuild the module and then both downloads from the repository root.
+
+```sh
+blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
+blood run bm_starter_pack.main
+blood run bm_starter_pack.main -- --check
+blood test bm_instruments instruments_wasm bm_timetable bm_starter_pack bm_browser_check --timeout 180
+```
+
+The starter manifest is explicit. Add new portable sources in `tools/bm_starter_pack/src/manifest.blood`. If dependencies change, extract a starter, run `blood pkg lock` there and copy its `package.lock` to `tools/bm_starter_pack/kit.lock` before rebuilding the downloads. To refresh the loader after changing `tools/bm_cli_scaffold/src/browser.blood`, run `blood run bm_cli_scaffold.main -- --print-loader > docs/shared/blood_surface.js` and verify the generator tests.
+
+Register studio links in the Playground and Storybook galleries. Give each listing an accurate description of its live example or its native requirements. Check the [hosted documentation](#check-the-hosted-docs) after registration.
 
 ## Try it locally
 

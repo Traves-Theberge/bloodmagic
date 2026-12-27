@@ -1,0 +1,189 @@
+namespace bm_caustics
+
+// A film back for software surfaces. Fold the optical lattice once, then
+// integrate its cells in parameter space. A fold concentrates light without
+// sorting translucent geometry or requiring floating-point GPU targets.
+@derive(Copy)
+struct Emulsion {
+    x: f32, y: f32
+    r: f32, g: f32, b: f32
+}
+
+@inline
+fn blend_light(a: Emulsion, b: Emulsion, t: f32) -> Emulsion {
+    Emulsion {x:a.x+t*(b.x-a.x), y:a.y+t*(b.y-a.y),
+        r:a.r+t*(b.r-a.r), g:a.g+t*(b.g-a.g), b:a.b+t*(b.b-a.b)}
+}
+
+@inline
+fn pigment(a: f32, b: f32, c: f32, t: f32, v: f32) -> f32 {
+    let d=a+t*(b-a)
+    d+v*(c-d)
+}
+
+fn expose_point(c: [f32], data: [f32], i: u64) -> Emulsion {
+    let t=c[12].to_f64()
+    let d=data[i+5u64].to_f64()
+    let k=c[13].to_f64()*(0.065+1.09*d)
+    let x=data[i].to_f64()+0.7
+    let y=data[i+1u64].to_f64()+0.1
+    let z=data[i+2u64].to_f64()-0.3
+    x+=0.181*k*sn(y*6.3+z*2.2-t*2.0)
+    y+=0.162*k*sn(z*7.6+x*2.1+t*3.0)
+    z+=0.087*k*sn(x*9.7+y*4.3-t*3.0)
+    let a=x+k*(0.046*sn(11.0*y+9.0*z+t*4.0)+0.018*cs(26.0*z-18.0*x+t*5.0)+0.0088*sn(58.0*y+23.0*x-t*4.0))-0.7
+    let b=y+k*(0.046*sn(11.0*z+9.0*x+t*4.0)+0.018*cs(26.0*x-18.0*y+t*5.0)+0.0088*sn(58.0*z+23.0*y-t*4.0))-0.1
+    let f=z+k*(0.046*sn(11.0*x+9.0*y+t*4.0)+0.018*cs(26.0*y-18.0*z+t*5.0)+0.0088*sn(58.0*x+23.0*z-t*4.0))+0.3
+    let yaw=c[0].to_f64()
+    let pitch=c[1].to_f64()
+    let roll=c[2].to_f64()
+    let u=a*cs(yaw)-f*sn(yaw)
+    let h=f*cs(yaw)+a*sn(yaw)
+    let v=b*cs(pitch)-h*sn(pitch)
+    let depth=1.0/std.f64.max(0.48,1.0-0.26*(h*cs(pitch)+b*sn(pitch)))
+    let factor=depth*c[6].to_f64()
+    let px=factor*(u*cs(roll)-v*sn(roll))
+    let py=factor*(u*sn(roll)+v*cs(roll))
+    let gain=data[i+3u64]*depth.to_f32()*depth.to_f32()
+    let e=data[i+4u64].to_f64()
+    let white=ease(e/0.56).to_f32()
+    let warm=ease((e-0.55)/0.58).to_f32()
+    Emulsion {x:0.5f32*(c[4]-1.0f32+c[5]*px.to_f32()),y:0.5f32*(c[5]-1.0f32-c[5]*py.to_f32()),
+        r:gain*pigment(c[20],c[24],c[28],white,warm),
+        g:gain*pigment(c[21],c[25],c[29],white,warm),
+        b:gain*pigment(c[22],c[26],c[30],white,warm)}
+}
+
+@inline
+fn stain(mut plane: [f32], i: u64, p: Emulsion, a: f32) {
+    plane[i]+=a*p.r
+    plane[i+1u64]+=a*p.g
+    plane[i+2u64]+=a*p.b
+}
+
+fn collect_light(mut plane: [f32], points: [Emulsion], p: Projector, energy: f32) {
+    let w=p.width.to_u64()
+    let h=p.height.to_u64()
+    let n=p.columns.to_u64()
+    let m=p.rows.to_u64()-1
+    let length=p.samples.to_u64()
+    let across=(3*h+n-1)/n
+    let steps=(length+across*n*m-1)/(across*n*m)
+    let power=energy*length.to_f32()/(across*steps*n*m).to_f32()
+    for row in 0u64..m {
+        for j in 0u64..steps {
+            let q=(j.to_f32()+0.5f32)/steps.to_f32()
+            let lane=(row.to_f64()+q.to_f64())/m.to_f64()
+            let ripple=cs(lane*TAU*68.0)
+            let v=q+(ripple*0.024).to_f32()
+            let weight=power*(0.82+0.48*sq(sq(ripple))).to_f32()
+            let start=row*n
+            let a=blend_light(points[start],points[start+n],v)
+            for col in 0u64..n {
+                let next=start+(col+1)%n
+                let b=blend_light(points[next],points[next+n],v)
+                let jitter=((col*37+row*17+j*43)%127).to_f32()/127.0f32
+                for k in 0u64..across {
+                    let s=blend_light(a,b,(k.to_f32()+jitter)/across.to_f32())
+                    if s.x>=0.0f32 && s.y>=0.0f32 && s.x<(w-1).to_f32() && s.y<(h-1).to_f32() {
+                        let x=s.x.to_u64()
+                        let y=s.y.to_u64()
+                        let i=(y*w+x)*3
+                        let u=s.x-x.to_f32()
+                        let t=s.y-y.to_f32()
+                        let near=weight*(1.0f32-t)
+                        let far=weight*t
+                        stain(mut plane,i,s,near*(1.0f32-u))
+                        stain(mut plane,i+3,s,near*u)
+                        stain(mut plane,i+w*3,s,far*(1.0f32-u))
+                        stain(mut plane,i+w*3+3,s,far*u)
+                    }
+                }
+                a=b
+            }
+        }
+    }
+}
+
+// Average 2x2 cells, extending the last texel for an odd image size.
+fn halve(source: [f32], w: u64, h: u64) -> Vec<f32> {
+    let small: Vec<f32> = Vec.with_capacity(3*((w+1)/2)*((h+1)/2))
+    for y in 0u64..((h+1)/2) {
+        let a=2*y*w*3
+        let b=if 2*y+1<h {a+w*3} else {a}
+        for x in 0u64..((w+1)/2) {
+            let i=x*6
+            let j=if 2*x+1<w {i+3} else {i}
+            for k in 0u64..3u64 {
+                small.push(0.25f32*(source[a+i+k]+source[b+i+k]+source[a+j+k]+source[b+j+k]))
+            }
+        }
+    }
+    small
+}
+
+fn glow(mut dest: [f32], small: [f32], w: u64, h: u64, amount: f32) {
+    let sh=(h+1)/2
+    let sw=(w+1)/2
+    for y in 0u64..h {
+        let y0=y/2
+        let y1=if y%2==0 {if y0>0 {y0-1} else {0u64}} else if y0+1<sh {y0+1} else {y0}
+        for x in 0u64..w {
+            let x0=x/2
+            let x1=if x%2==0 {if x0>0 {x0-1} else {0u64}} else if x0+1<sw {x0+1} else {x0}
+            let a=(y0*sw+x0)*3
+            let b=(y1*sw+x0)*3
+            let c=(y0*sw+x1)*3
+            let d=(y1*sw+x1)*3
+            let i=(y*w+x)*3
+            for k in 0u64..3u64 {
+                dest[i+k]+=amount*(9.0f32*small[a+k]+3.0f32*(small[b+k]+small[c+k])+small[d+k])
+            }
+        }
+    }
+}
+
+fn bloom(mut plane: [f32], w: u64, h: u64, stages: u32, intensity: f32) {
+    if stages==0u32 || intensity<=0.0f32 {return}
+    let half=halve(plane,w,h)
+    bloom(mut half,(w+1)/2,(h+1)/2,stages-1u32,0.84f32)
+    glow(mut plane,half,w,h,intensity/16.0f32)
+}
+
+@inline
+fn develop(e: f32) -> u8 {
+    let mapped=(e*(2.51f32*e+0.03f32))/(e*(2.43f32*e+0.59f32)+0.14f32)
+    if mapped>=1.0f32 {255u8} else if mapped>0.0f32 {(255.0f32*std.f32.sqrt(mapped)+0.5f32).to_u8()} else {0u8}
+}
+
+/// Expose an optical lattice as top-down opaque BGRA8, suitable for Marks
+/// and software window surfaces. The sample budget sets the integration
+/// density, with at least one row of rays per lattice cell.
+pub fn Projector.expose(p: Projector, controls: [f32], grid: [f32], mut bgra: [u8]) -> bool {
+    let w=p.width.to_u64()
+    let h=p.height.to_u64()
+    let n=p.columns.to_u64()*p.rows.to_u64()
+    if w<2 || h<2 || w>8192 || h>8192 || w*h>8000000 || n>1000000 ||
+       p.columns<2u32 || p.columns>4096u32 || p.rows<2u32 || p.rows>4096u32 || p.samples==0u32 || p.samples>16000000u32 ||
+       controls.len<44 || grid.len/8<n || bgra.len!=w*h*4 ||
+       controls[4]!=p.width.to_f32() || controls[5]!=p.height.to_f32() ||
+       controls[32]!=p.columns.to_f32() || controls[33]!=p.rows.to_f32() ||
+       controls[34]!=p.samples.to_f32() || controls[35]<0.0f32 {return false}
+    let columns=p.columns.to_u64()
+    if ((3*h+columns-1)/columns)*n>16000000 {return false}
+    for a in controls[0..44] {if !std.f32.is_finite(a) {return false}}
+    for a in grid[0..(n*8)] {if !std.f32.is_finite(a) {return false}}
+    let points: Vec<Emulsion> = Vec.with_capacity(n)
+    for i in 0u64..n {points.push(expose_point(controls,grid,i*8))}
+    let plane: Vec<f32> = Vec.filled(w*h*3,0.0f32)
+    let energy=controls[7]*controls[10]*controls[10]*0.15f32
+    collect_light(mut plane,points,p,energy)
+    bloom(mut plane,w,h,5u32,0.33f32*controls[11])
+    for i in 0u64..(w*h) {
+        bgra[i*4]=develop(plane[i*3+2])
+        bgra[i*4+1]=develop(plane[i*3+1])
+        bgra[i*4+2]=develop(plane[i*3])
+        bgra[i*4+3]=255u8
+    }
+    true
+}

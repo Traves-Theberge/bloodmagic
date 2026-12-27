@@ -1,0 +1,169 @@
+namespace bm_light_controls
+
+/// Inclusive sample indices. Positions always refer to the full recording.
+@derive(Copy, Eq, Show)
+pub struct Interval { pub first: u64, pub last: u64 }
+
+pub fn Interval.count(r: Interval) -> u64 {r.last-r.first+1}
+
+/// A waveform, a probe and a selection. Endpoints and the probe survive zoom.
+pub struct Inspector {
+    priv values: Vec<f32>
+    priv window: Interval
+    priv range: Interval
+    priv cursor: u64
+    priv low: u64
+    priv high: u64
+}
+
+pub fn Inspector.new(move values: Vec<f32>) -> Option<Inspector> {
+    let n=values.len()
+    if n<2 || n>1000000 {return .None}
+    for v in values { if !std.f32.is_finite(v) {return .None} }
+    .Some(initial_signal(move values))
+}
+
+fn initial_signal(move values: Vec<f32>) -> Inspector {
+    let last=values.len()-1
+    let range=Interval {first:last*27/100,last:(last*76+99)/100}
+    let s=Inspector {values,window:Interval {first:0,last},range,cursor:(last*62+50)/100,low:0,high:0}
+    s.measure()
+    s
+}
+
+/// The sample is generated deterministically, even without an audio device.
+pub fn Inspector.sweep() -> Inspector {
+    let values: Vec<f32> =Vec.with_capacity(1024)
+    for i in 0u64..1024u64 {
+        let t=i.to_f64()/1023.0
+        let a=t-0.62
+        let b=t-0.26
+        let v=std.f64.sin(t*12.0)*0.14+std.f64.cos(t*91.0)*0.05+
+              std.f64.sin(272.0*t*t)*std.f64.exp(-90.0*a*a)+0.7*std.f64.exp(-430.0*b*b)
+        values.push(v.to_f32())
+    }
+    initial_signal(move values)
+}
+
+pub fn Inspector.samples(s: Inspector) -> [f32] {s.values.view_of()}
+pub fn Inspector.visible(s: Inspector) -> Interval {s.window}
+pub fn Inspector.selected(s: Inspector) -> Interval {s.range}
+pub fn Inspector.index(s: Inspector) -> u64 {s.cursor}
+pub fn Inspector.minimum(s: Inspector) -> u64 {s.low}
+pub fn Inspector.maximum(s: Inspector) -> u64 {s.high}
+pub fn Inspector.reading(s: Inspector) -> f32 {s.values[s.cursor]}
+pub fn Inspector.zoomed(s: Inspector) -> bool {s.window.count()!=s.values.len()}
+
+pub fn Interval.scale(r: Interval) -> Scale {
+    Scale {low:r.first.to_f64(),high:r.last.to_f64(),step:1.0}
+}
+
+fn Inspector.measure(mut s: Inspector) {
+    let low=s.range.first
+    let high=low
+    for i in low..(s.range.last+1) {
+        if s.values[i]<s.values[low] {low=i}
+        if s.values[i]>s.values[high] {high=i}
+    }
+    s.low=low
+    s.high=high
+}
+
+pub fn Inspector.seek(mut s: Inspector, i: u64) {
+    s.cursor=if i<s.window.first {s.window.first} else if i>s.window.last {s.window.last} else {i}
+}
+
+/// Select at least two samples. Ties always report the first extremum.
+pub fn Inspector.select(mut s: Inspector, a: u64, b: u64) -> bool {
+    if a<s.window.first || b>s.window.last || a>=b {return false}
+    s.range=Interval {first:a,last:b}
+    s.measure()
+    true
+}
+
+pub fn Inspector.zoom(mut s: Inspector) -> bool {
+    if s.window==s.range {return false}
+    s.window=s.range
+    s.seek(s.cursor)
+    true
+}
+
+/// Keep the previous viewport as the selection after zooming out.
+pub fn Inspector.restore(mut s: Inspector) {
+    if !s.zoomed() {return}
+    s.range=s.window
+    s.window=Interval {first:0,last:s.values.len()-1}
+    s.measure()
+}
+
+/// Pan the visible window without changing its span.
+pub fn Inspector.pan(mut s: Inspector, at: u64) {
+    let span=s.window.last-s.window.first
+    let bound=s.values.len()-1-span
+    let center=if at>span/2 {at-span/2} else {0u64}
+    let first=if center>bound {bound} else {center}
+    s.window=Interval {first,last:first+span}
+    s.range=s.window
+    s.seek(at)
+    s.measure()
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeriesError {TooLarge,Missing,Invalid,Count}
+
+priv fn blank(b: u8) -> bool { b==' ' || (b>=9 && b<=13) }
+priv fn digit(b: u8) -> bool { b>='0' && b<='9' }
+
+fn number(text: str) -> f32 fails {SeriesError} {
+    let i=0u64
+    if text.len==0 {fail SeriesError.Missing}
+    if text.byte(0)=='+' || text.byte(0)=='-' {i+=1}
+    let start=i
+    while i<text.len && digit(text.byte(i)) {i+=1}
+    let any=i>start
+    if i<text.len && text.byte(i)=='.' {
+        i+=1
+        let decimals=i
+        while i<text.len && digit(text.byte(i)) {i+=1}
+        any=any || i>decimals
+    }
+    if !any {fail SeriesError.Invalid}
+    if i<text.len && (text.byte(i)=='E' || text.byte(i)=='e') {
+        i+=1
+        if i<text.len && (text.byte(i)=='+' || text.byte(i)=='-') {i+=1}
+        let exp=i
+        while i<text.len && digit(text.byte(i)) {i+=1}
+        if i==exp {fail SeriesError.Invalid}
+    }
+    if i!=text.len {fail SeriesError.Invalid}
+    let value=try {std.num.parse_f64(text)?} catch { _ => {fail SeriesError.Invalid} }
+    if !std.f64.is_finite(value) || std.f64.abs(value)>3.4028234663852886e38 {fail SeriesError.Invalid}
+    value.to_f32()
+}
+
+/// Read a bounded series in one pass. A comma requires a value on both sides.
+/// Whitespace, including CRLF, may also separate adjacent numbers.
+pub fn Inspector.from_text(source: [u8]) -> Inspector fails {SeriesError} {
+    if source.len>8388608 {fail SeriesError.TooLarge}
+    let text=try {std.text.from_utf8_slice(source)?} catch { _ => {fail SeriesError.Invalid} }
+    let i=if source.len>=3 && source[0]==239 && source[1]==187 && source[2]==191 {3u64} else {0u64}
+    let values: Vec<f32> =[]
+    let comma=false
+    while i<text.len {
+        if blank(text.byte(i)) {i+=1;continue}
+        if text.byte(i)==',' {
+            if comma || values.is_empty() {fail SeriesError.Missing}
+            comma=true
+            i+=1
+            continue
+        }
+        if values.len()>=1000000 {fail SeriesError.Count}
+        let from=i
+        while i<text.len && text.byte(i)!=',' && !blank(text.byte(i)) {i+=1}
+        values.push(number(text[from..i])?)
+        comma=false
+    }
+    if comma || values.is_empty() {fail SeriesError.Missing}
+    let .Some(model)=Inspector.new(move values) else {fail SeriesError.Count}
+    model
+}

@@ -1,0 +1,233 @@
+namespace bm_instruments
+
+priv const ROTATE: u32=1u32
+priv const GRAPH: u32=2u32
+priv const PAN: u32=3u32
+priv const RANGE: u32=4u32
+priv const FULL: u32=5u32
+priv const MIN: u32=6u32
+priv const MAX: u32=7u32
+priv const QUIET: u32=8u32
+priv const RESET: u32=9u32
+priv const OPEN: u32=10u32
+
+fn triple(i: u64) -> str {
+    if i<10 {"00${i}"} else if i<100 {"0${i}"} else {"${i}"}
+}
+
+fn count(i: u64) -> str {
+    if i<1000 {return "${i}"}
+    let end=triple(i%1000)
+    let mid=i/1000
+    if mid<1000 {return "${mid},${end}"}
+    let head=count(mid)
+    "${head},${end}"
+}
+
+// Five significant figures, including subnormal and very large readings.
+fn number(sample: f32) -> str {
+    if sample==0.0f32 {return "0"}
+    let x=sample.to_f64()
+    let m=std.f64.abs(x)
+    let e=0i32
+    while m>=10.0 {m*=0.1;e+=1}
+    while m<1.0 {m*=10.0;e-=1}
+    let scientific=e < -4 || e>6
+    let digits=if scientific {4u64} else if e<4 {(4-e).to_u64()} else {0u64}
+    let value=if scientific {if x<0.0 {-m} else {m}} else {x}
+    let raw=std.text.fmt_f64_fixed(value,digits)
+    let size=raw.len
+    if digits>0 {
+        while size>0 && raw.byte(size-1)=='0' {size-=1}
+        if size>0 && raw.byte(size-1)=='.' {size-=1}
+    }
+    let text=raw[0..size]
+    if scientific {"${text}e${e}"} else {text.clone()}
+}
+
+@derive(Copy, Eq)
+enum Edit { Scrub, Dial, First, Last, Span, Overview, Button }
+
+@derive(Copy)
+struct Drag {
+    target: bm_surface.Target
+    edit: Edit
+    anchor: u64
+}
+
+/// An embeddable signal inspector. Uploads are validated before replacing
+/// the active recording, including the selection and the zoom state.
+pub struct SignalView {
+    pub model: bm_light_controls.Inspector
+    pub name: str
+    pub message: str
+    pub quiet: bool
+    priv dial: LightDial
+    priv detail: SignalStrip
+    priv overview: SignalStrip
+    priv drag: Option<Drag>
+    priv opening: bool
+    priv error: bool
+}
+
+pub fn SignalView.new(move model: bm_light_controls.Inspector, name: str) -> SignalView {
+    SignalView {model,name:name.clone(),message:"",quiet:false,dial:LightDial.new(),
+        detail:SignalStrip.new(),overview:SignalStrip.new(),drag:.None,opening:false,error:false}
+}
+
+pub fn SignalView.demo() -> SignalView {
+    SignalView.new(bm_light_controls.Inspector.sweep(),"Synthetic sweep")
+}
+
+pub fn SignalView.bind(mut s: SignalView, move model: bm_light_controls.Inspector, name: str) {
+    s.name=name.clone()
+    s.model=move model
+    s.detail.invalidate()
+    s.overview.invalidate()
+    s.drag=.None
+    s.message=""
+    s.error=false
+    s.opening=false
+}
+
+pub fn SignalView.reject(mut s: SignalView, message: str) {
+    s.error=true
+    s.opening=false
+    s.message=message.clone()
+}
+
+pub fn SignalView.upload(mut s: SignalView, name: str, data: [u8]) -> bool {
+    let model=try {bm_light_controls.Inspector.from_text(data)?} catch {
+        e => {
+            s.reject(match e {
+                .TooLarge => "Choose a file up to 8 MiB."
+                .Missing => "A sample is missing. Check the commas."
+                .Invalid => "Use one finite numeric series without a header."
+                .Count => "Choose between 2 and 1,000,000 samples."
+            })
+            return false
+        }
+    }
+    s.bind(move model,name)
+    true
+}
+
+pub fn SignalView.open_file(mut s: SignalView) -> u32 {
+    if !s.opening {return 0u32}
+    s.opening=false
+    8388608u32
+}
+
+fn SignalView.command(mut s: SignalView, id: u32) {
+    s.message=""
+    s.error=false
+    if id==RESET {s.bind(bm_light_controls.Inspector.sweep(),"Synthetic sweep")}
+    if id==OPEN {
+        s.message="Separate numbers with commas, spaces or new lines."
+        s.opening=true
+    }
+    if id==QUIET {s.quiet= !s.quiet}
+    if id==MIN {let i=s.model.minimum();s.model.seek(i)}
+    if id==MAX {let i=s.model.maximum();s.model.seek(i)}
+    if id==RANGE {let _=s.model.zoom()}
+    if id==FULL {s.model.restore()}
+}
+
+/// Keyboard equivalents use the same physical scale as the two pointers.
+pub fn SignalView.key(mut s: SignalView, key: str) {
+    s.message=""
+    s.error=false
+    let w=s.model.visible()
+    let i=s.model.index()
+    let r=s.model.selected()
+    let step=match key {
+        "ArrowRight" => 1i32
+        "ArrowUp" => 1i32
+        "ArrowLeft" => -1i32
+        "ArrowDown" => -1i32
+        "PageUp" => 10i32
+        "PageDown" => -10i32
+        _ => 0i32
+    }
+    if step!=0 {
+        s.model.seek(w.scale().move_by(i.to_f64(),step).to_u64())
+        return
+    }
+    match key {
+        "Home" => s.model.seek(w.first)
+        "End" => s.model.seek(w.last)
+        "[" => {let _=s.model.select(i,r.last)}
+        "]" => {let _=s.model.select(r.first,i)}
+        "m" => s.command(MIN)
+        "M" => s.command(MAX)
+        "q" => s.command(QUIET)
+        "r" => s.command(RESET)
+        "z" => s.command(RANGE)
+        "Enter" => s.command(RANGE)
+        "f" => s.command(FULL)
+        "Escape" => s.command(FULL)
+        "o" => s.command(OPEN)
+        _ => {}
+    }
+}
+
+fn SignalView.move_drag(mut s: SignalView, drag: Drag, p: bm_folio.Point) {
+    let t=drag.target.fraction(p)
+    let scale=s.model.visible().scale()
+    let i=scale.at(t).to_u64()
+    let r=s.model.selected()
+    match drag.edit {
+        .Overview => {
+            let last=s.model.samples().len-1
+            s.model.pan((last.to_f64()*t+0.5).to_u64())
+        }
+        .Dial => {
+            let at=turn(scale,s.model.index().to_f64(),drag.target,p)
+            s.model.seek(at.to_u64())
+        }
+        .First => {
+            let a=if i<r.last {i} else {r.last-1}
+            let _=s.model.select(a,r.last)
+            s.model.seek(a)
+        }
+        .Last => {
+            let b=if i>r.first {i} else {r.first+1}
+            let _=s.model.select(r.first,b)
+            s.model.seek(b)
+        }
+        .Span => {
+            if i<drag.anchor {let _=s.model.select(i,drag.anchor)}
+            if i>drag.anchor {let _=s.model.select(drag.anchor,i)}
+            s.model.seek(i)
+        }
+        .Scrub => s.model.seek(i)
+        .Button => {}
+    }
+}
+
+pub fn SignalView.pointer(mut s: SignalView, d: bm_surface.Board, phase: u32,
+                          p: bm_folio.Point, shift: bool = false) {
+    if phase==3u32 {s.drag=.None;return}
+    if phase==4u32 {return}
+    if phase==1u32 {
+        s.drag=.None
+        let .Some(h)=d.hit(p) else {return}
+        let t=h.fraction(p)
+        let scale=s.model.visible().scale()
+        let r=s.model.selected()
+        let a=std.f64.abs(t-scale.fraction(r.first.to_f64()))*h.area.w
+        let b=std.f64.abs(t-scale.fraction(r.last.to_f64()))*h.area.w
+        let close=std.f64.min(a,b)<12.0*d.density
+        let side=if a==b {p.y<h.area.at(0.5,0.5).y} else {a<b}
+        let edit: Edit=if h.id==ROTATE {Edit.Dial} else if h.id==PAN {.Overview} else if h.id!=GRAPH {.Button}
+            else if shift {.Span} else if !close {.Scrub} else if side {.First} else {.Last}
+        s.drag=.Some(Drag {target:h,edit,anchor:scale.at(t).to_u64()})
+        s.message=""
+        s.error=false
+    }
+    let .Some(g)=s.drag else {return}
+    if g.edit==.Button {
+        if phase==2u32 && g.target.has(p) {s.command(g.target.id)}
+    } else {s.move_drag(g,p)}
+    if phase==2u32 {s.drag=.None}
+}
