@@ -1,0 +1,138 @@
+namespace bm_umbra
+
+pub const RATE: u64 = 48000u64
+pub const MAX_BYTES: u32 = 67108864u32
+pub const BIN_HZ: f64 = 23.4375
+pub const BINS: u64 = 1025u64
+pub const LOOP_MIN: u64 = 4800u64
+
+@derive(Copy, Eq, Show)
+pub enum Source {Score, Cassini, Local}
+
+@derive(Copy, Eq, Show)
+pub enum AudioError {Size, Format, Length, Data, Analysis}
+
+pub fn AudioError.message(e: AudioError) -> str {
+    match e {
+        .Size => "Choose a file up to 64 MiB."
+        .Format => "Cannot decode this audio. Try PCM WAV, AIFF or FLAC."
+        .Length => "Use mono or stereo audio from 0.25 seconds to five minutes."
+        .Data => "Invalid recording. Check the source samples and rate."
+        .Analysis => "Cannot analyze this recording."
+    }
+}
+
+@derive(Copy, Show)
+pub struct Meter {
+    pub left: f64
+    pub right: f64
+    pub response: bm_caustics.Response
+}
+
+/// Display and sound share one stereo time base. Peak blocks, spectral
+/// columns and the waveform always describe the unscaled recording.
+pub struct Track {
+    pub source: Source
+    pub name: str
+    priv samples: Vec<f32>
+    priv meters: Vec<f32>
+    priv pairs: Vec<f32>
+    priv spectrum: Vec<f32>
+    pub peak: f64
+    pub strongest: u64
+}
+
+pub fn Track.frames(t: Track) -> u64 {t.samples.len()/2}
+pub fn Track.duration(t: Track) -> f64 {t.frames().to_f64()/48000.0}
+pub fn Track.pcm(t: Track) -> [f32] {t.samples.view_of()}
+pub fn Track.waveform(t: Track) -> [f32] {t.pairs.view_of()}
+pub fn Track.columns(t: Track) -> u64 {t.spectrum.len()/BINS}
+pub fn Track.amplitudes(t: Track) -> [f32] {t.spectrum.view_of()}
+
+pub fn Track.meter(t: Track, frame: u64) -> Meter {
+    let i=if frame>=t.frames() {t.meters.len()-6} else {frame/800*6}
+    Meter {left:t.meters[i].to_f64(),right:t.meters[i+1].to_f64(),
+        response:bm_caustics.Response {rms:t.meters[i+2].to_f64(),balance:t.meters[i+3].to_f64(),
+            correlation:t.meters[i+4].to_f64(),transient:t.meters[i+5].to_f64()}}
+}
+
+/// Defer the FFT until a consumer opens the spectrum. Each cell retains
+/// the highest Hann-window amplitude over its entire time interval.
+pub fn Track.resolve(mut t: Track) -> bool {
+    if t.columns()>0 {return true}
+    let windows=(t.frames()+1023)/1024+1
+    let cols=if windows>1536 {1536u64} else {windows}
+    let peaks: Vec<f32> = Vec.filled(cols*BINS,0.0f32)
+    if !bm_audio_dsp_pro.spectral_peaks(t.samples,cols.to_u32(),mut peaks) {return false}
+    t.spectrum=move peaks
+    true
+}
+
+pub fn Track.stereo(move pcm: Vec<f32>, source: Source, name: str) -> Track fails {AudioError} {
+    let n=pcm.len()/2
+    if pcm.len()%2!=0 || n<RATE/4 || n>300*RATE {fail AudioError.Length}
+    let bins=if n>16384 {16384u64} else {n}
+    let meters: Vec<f32> = Vec.filled(bm_caustics.track_size(n),0.0f32)
+    let pairs: Vec<f32> = Vec.filled(2*bins,0.0f32)
+    if !bm_caustics.analyze(pcm,mut meters) || !bm_light_controls.envelope(pcm,mut pairs) {
+        fail AudioError.Data
+    }
+    let peak=0.0
+    let strongest=0u64
+    for i in 0u64..(meters.len()/6) {
+        let v=std.f64.max(meters[6*i].to_f64(),meters[6*i+1].to_f64())
+        if v>peak {peak=v;strongest=i*800}
+    }
+    Track {source,name:name.clone(),samples:move pcm,meters:move meters,pairs:move pairs,spectrum:[],peak,strongest}
+}
+
+pub fn Track.score() -> Track fails {AudioError} {
+    let pcm: Vec<f32> = Vec.filled(bm_caustics.SCORE_FRAMES*2,0.0f32)
+    if !bm_caustics.music(mut pcm) {fail AudioError.Analysis}
+    Track.stereo(move pcm,.Score,"Original score")?
+}
+
+fn valid(rate: u32, channels: u16, frames: u64) -> bool {
+    let hz=rate.to_u64()
+    rate>=8000u32 && rate<=192000u32 && (channels==1u16 || channels==2u16) &&
+        frames<=(hz*300) && frames*4>=hz
+}
+
+pub fn Track.recording(move audio: bm_audio_io.AudioBuffer, source: Source, name: str) -> Track fails {AudioError} {
+    let channels=audio.channels
+    if !valid(audio.sample_rate,channels,audio.frames) {fail AudioError.Length}
+    if audio.samples.len()!=audio.frames*channels.to_u64() {fail AudioError.Data}
+    let pcm: Vec<f32> = if audio.sample_rate==48000u32 {std.mem.replace(mut audio.samples,[])} else {
+        let .Ok(sinc)=bm_audio_io.SincResampler.new(audio.sample_rate,48000u32,41u64,7.5) else {fail AudioError.Data}
+        let .Ok(result)=sinc.process_interleaved(audio.samples,channels) else {fail AudioError.Data}
+        result
+    }
+    if channels==2u16 {return Track.stereo(move pcm,source,name)?}
+    let stereo: Vec<f32> = Vec.with_capacity(pcm.len()*2)
+    for sample in pcm {stereo.push(sample);stereo.push(sample)}
+    Track.stereo(move stereo,source,name)?
+}
+
+pub fn Track.read(data: [u8], source: Source, name: str) -> Track fails {AudioError} {
+    if data.len==0 || data.len>MAX_BYTES.to_u64() {fail AudioError.Size}
+    let .Ok(meta)=bm_audio_io.probe_audio_bytes(data) else {fail AudioError.Format}
+    if meta.format==.Unknown || meta.format==.Mp3 || meta.format==.Ogg || meta.format==.Opus ||
+       meta.format==.M4a || meta.format==.Alac {fail AudioError.Format}
+    if !valid(meta.sample_rate,meta.channels,meta.total_frames) {fail AudioError.Length}
+    let buffer: bm_audio_io.AudioBuffer = match meta.format {
+        .Wav | .Rf64 | .Bwf => {
+            let .Ok((buf,_,_))=bm_audio_io.decode_wav(data) else {fail AudioError.Format}
+            buf
+        }
+        .Aiff | .AiffC => {
+            let .Ok(buf)=bm_audio_io.decode_aiff(data) else {fail AudioError.Format}
+            buf
+        }
+        .Flac => {
+            let .Ok(buf)=bm_audio_io.decode_flac(data) else {fail AudioError.Format}
+            buf
+        }
+        _ => {fail AudioError.Format}
+    }
+    Track.recording(move buffer,source,name)?
+}

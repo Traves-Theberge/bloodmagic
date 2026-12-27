@@ -1,0 +1,98 @@
+namespace bm_umbra
+
+@derive(Copy)
+struct Weight {i:u64, f:u32}
+
+fn weights(n: u64, src: u64) -> Vec<Weight> {
+    let table: Vec<Weight> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let q=i*256*(src-1)/(n-1)
+        if q/256>=src-1 {table.push(Weight {i:src-2,f:256u32})}
+        else {table.push(Weight {i:q/256,f:(q%256).to_u32()})}
+    }
+    table
+}
+
+@inline
+fn interpolate(data: [u8], j: u64, stride: u64, u: u32, v: u32) -> u8 {
+    let a=data[j].to_u32()*(256u32-u)+data[j+4].to_u32()*u
+    let b=data[j+stride].to_u32()*(256u32-u)+data[j+stride+4].to_u32()*u
+    let value=((a*(256u32-v)+b*v+32768u32)>>16u32)
+    if value>=252u32 {255u8} else {(value+4u32).to_u8()}
+}
+
+/// A film cache is owned by one surface. Paused views can redraw the
+/// inspector and menus without re-integrating the optical lattice.
+pub struct LightSheet {
+    priv width: u64
+    priv height: u64
+    priv data: Vec<u8>
+    pub samples: u32
+}
+
+pub fn LightSheet.new() -> LightSheet {LightSheet {width:0,height:0,data:[],samples:0u32}}
+pub fn LightSheet.invalidate(mut s: LightSheet) {s.samples=0u32}
+
+fn LightSheet.paint(s: LightSheet, mut c: bm_folio.Canvas, box: bm_folio.Rect) {
+    let x=std.f64.max(0.0,box.x+0.5).to_u64()
+    let y=std.f64.max(0.0,box.y+0.5).to_u64()
+    let w=std.f64.max(0.0,std.f64.min(c.width.to_f64(),box.x+box.w+0.5)-x.to_f64()).to_u64()
+    let h=std.f64.max(0.0,std.f64.min(c.height.to_f64(),box.y+box.h+0.5)-y.to_f64()).to_u64()
+    if s.samples==0u32 || w<2 || h<2 {return}
+    let horizontal=weights(w,s.width)
+    let vertical=weights(h,s.height)
+    let data=s.data.view_of()
+    let stride=s.width*4
+    for j in 0u64..h {
+        let dy=vertical[j]
+        let base=dy.i*stride
+        let write=((y+j)*c.width+x)*4
+        for i in 0u64..w {
+            let dx=horizontal[i]
+            let src=base+dx.i*4
+            let dst=write+4*i
+            c.pixels[dst]=interpolate(data,src+2,stride,dx.f,dy.f)
+            c.pixels[dst+1]=interpolate(data,src+1,stride,dx.f,dy.f)
+            c.pixels[dst+2]=interpolate(data,src,stride,dx.f,dy.f)
+            c.pixels[dst+3]=255u8
+        }
+    }
+}
+
+/// Positive budgets cap motion. A zero budget develops a still. A negative
+/// budget prints at the requested pixel size for an offline export.
+pub fn LightSheet.draw(mut s: LightSheet, mut c: bm_folio.Canvas, area: bm_folio.Rect, d: Deck,
+                       o: Optics, budget: f64) -> bool {
+    let pixels=area.w*area.h
+    if area.w<2.0 || area.h<2.0 || !std.f64.is_finite(pixels) {return false}
+    let printing=budget<0.0
+    let live=budget>0.0
+    let scale=if printing {1.0} else if !live {
+        if o.quality==.Draft {0.8} else {std.f64.min(1.2,std.f64.sqrt(2700000.0/pixels))}
+    } else {
+        let cap=match o.quality {.Draft=>164000.0,.Fine=>1060000.0,.Adaptive=>budget}
+        std.f64.min(1.05,std.f64.sqrt(cap/pixels))
+    }
+    let w=bounded(area.w*scale+0.5,2.0,8192.0).to_u64()
+    let h=bounded(area.h*scale+0.5,2.0,8192.0).to_u64()
+    if w*h>14745600 {return false}
+    let count=(w*h).to_f64()
+    let rays=if printing {bounded(count*1.3,1200000.0,15500000.0)}
+        else if live {bounded(count*1.18,112000.0,1350000.0)}
+        else {bounded(count*2.1,440000.0,5100000.0)}
+    let lens=bm_caustics.Projector {width:w.to_u32(),height:h.to_u32(),
+        columns:if !live {512u32} else if count>=410000.0 {256u32} else {128u32},
+        rows:if !live {192u32} else if count>=410000.0 {96u32} else {68u32},samples:rays.to_u32()}
+    if s.samples==0u32 || s.width!=w || s.height!=h || s.samples!=lens.samples {
+        if s.data.len()!=w*h*4 {s.data=Vec.filled(w*h*4,0u8)}
+        s.width=w
+        s.height=h
+        if !o.expose(lens,d.phase(),d.track.meter(d.cursor),d.gain(),mut s.data) {
+            s.samples=0u32
+            return false
+        }
+        s.samples=lens.samples
+    }
+    s.paint(mut c,area)
+    true
+}

@@ -12,7 +12,7 @@ The bright point shows the current value. The white tick marks a reference such 
 | Plot samples and scrub | `bm_light_controls.envelope` and `Marks.waveform` | `bm-signal-strip` |
 | Trim a time interval | `Scale` or `SampleScale` | `bm-signal-window` |
 | Select a discrete event | `bm_light_controls.event_index` | `bm-event-rail` |
-| Inspect a frequency history | `bm_audio_dsp_pro.spectral_peaks` and `bm_light_controls.Relief` | `bm-spectral-map` |
+| Inspect a frequency history | `bm_umbra.Track` and `SpectralPlot` | [Umbra](../web_umbra_studio/?source=cassini&view=spectrum&still=1) |
 | Draw light from measured data | `bm_caustics.Projector` and `Response` | `bm-light-field` |
 
 ## Try your own series
@@ -208,7 +208,7 @@ On macOS the example displays a silent visualization. It reads mono or stereo WA
 
 ## Inspect a recording in Umbra
 
-[Open Cassini’s spectrum](../web_umbra_studio/?source=cassini&view=spectrum&time=23.90&still=1) or [play the original score](../web_umbra_studio/). The studio opens muted. Press M to enable sound and Space to play or pause. Drop a local file or choose **Open audio**. The browser decodes and analyzes it locally. Supported codecs depend on the browser. Use a mono or stereo recording from 0.25 to 300 seconds, up to 64 MiB.
+[Open Cassini’s spectrum](../web_umbra_studio/?source=cassini&view=spectrum&time=23.90&still=1) or [play the original score](../web_umbra_studio/). The studio opens muted. Press M to enable sound and Space to play or pause. Drop a local file or choose **Open audio**. Blood reads PCM WAV, AIFF and FLAC locally, then resamples to 48 kHz. For additional encodings such as MP3, the browser can provide a decoder. Use a mono or stereo recording from 0.25 to 300 seconds, up to 64 MiB.
 
 1. Select **Spectrum**. In **Relief**, drag vertically through time and move across the highlighted trace to inspect frequency. In **Map**, time runs left to right and frequency increases upward. Choose a narrower frequency range or lower the floor to reveal quieter bands. The inspector button opens these settings on small screens.
 2. Choose **Stereo** to check channel balance and phase. A narrow vertical trace indicates similar channels. A horizontal trace indicates opposite polarities. **Split** keeps the light and stereo views together.
@@ -216,14 +216,52 @@ On macOS the example displays a silent visualization. It reads mono or stereo WA
 4. Scrub the waveform. Shift-drag to select a loop. Drag the top handle to adjust the start or the bottom handle to adjust the end. On a phone you can also use **In** and **Out**. The bracket keys set these boundaries. Leave at least 100 ms between the two marks. **Clear** restores the entire track. The sample peak button jumps to the loudest analysis block.
 5. Export a PNG with a 3,840-pixel long edge or a 48 kHz, stereo, 16-bit PCM WAV. The WAV uses the chosen interval and gain. Reduce gain if the peak exceeds full scale. Live notes are excluded from the meters and file.
 
-The original 96-second score and four movements share one clock. With a different source, Umbra maps the movements across its duration. The light responds to measured RMS level, channel balance, phase correlation and changes between consecutive samples. Lower **Audio response** to zero to see the underlying choreography. **Quiet** removes light from the dial. Reduced motion starts paused. If floating-point WebGL 2 is unavailable, the browser draws contours and vector controls.
+The original 96-second score and four movements share one clock. With a different source, Umbra maps the movements across its duration. The light responds to measured RMS level, channel balance, phase correlation and changes between consecutive samples. Lower **Audio response** to zero to see the underlying choreography. **Quiet** removes light from the dial. Reduced motion starts paused. The studio renders to a software surface and runs without WebGL. Press **?** to see shortcuts, **W** to focus the waveform and **G** to focus gain. Arrow keys step by 10 ms or 0.1 dB respectively. Hold Shift for 1 second or 1 dB.
+
+### Embed Umbra or build your own instrument
+
+The [Blood studio](../api/bm_umbra.html) draws the controls, projected light, stereo phase trace, spectrum and timing marks. The same package handles pointer gestures, keyboard focus, playback, analysis, loop selection and file output on both hosts. The browser supplies a canvas, file selection, Web Audio and an optional system decoder through the shared Blood loader.
+
+```html
+<iframe title="Cassini spectrum in Umbra"
+  src="https://voidfab.github.io/bloodmagic/web_umbra_studio/?source=cassini&amp;view=spectrum&amp;time=23.90&amp;still=1"
+  width="100%" height="640" loading="lazy"></iframe>
+```
+
+| Parameter | Effect |
+| --- | --- |
+| `source=cassini` | Load the bundled RPWS clip. Omit this parameter to load the original score. |
+| `view=field`, `split`, `scope` or `spectrum` | Choose the initial instrument. Add `plot=map` for the flat time-frequency view. |
+| `mode=0` through `3` | Cue Corona, Wave, Orbit or Iris. A nonnegative `time` in seconds overrides the cue. |
+| `gain=-7` | Start at the requested gain in dB. Sound remains off until enabled. |
+| `still=1`, `quiet=1`, `panel=0`, `clean=1` | Pause, simplify the dial, close the inspector or hide all controls. |
+
+The `<bm-spectral-map>` custom element and its JavaScript methods have retired. The iframe exposes the studio through its URL. Use the [last implementation in Git history](https://github.com/voidfab/bloodmagic/tree/a41a9613/docs/components/light) to check an older integration. Local files stay on the device and never appear in share URLs.
+
+For programmatic control, read encoded bytes with `bm_umbra.Track.read` or pass a 48 kHz interleaved stereo buffer to `Track.stereo`. Call `track.resolve()` once before drawing. Then use `track.probe(seconds / track.duration(), hz)` for a linear amplitude, column, bin and exact bin frequency. A probe describes the maximum in its time column. It cannot identify the exact instant of a peak.
+
+Set `Spectrum {flat:true,top:256,floor:-84.0}` for a 0–6 kHz map. Pass the track, settings and playhead in stereo frames to `SpectralPlot.draw` on a Blood surface. Call `plot.invalidate()` when replacing the recording. The plot caches its static image between cursor moves.
+
+### Run the desktop studio
+
+From the repository root on macOS, build the shared surface with the native window, file dialogs and OpenAL device. Launch without arguments for the interactive window. The PNG command captures the full interface. The in-app export prints the selected view at a 3,840-pixel long edge.
+
+```sh
+blood build umbra_desktop.main --release --opt 3 -o /tmp/umbra-desktop
+/tmp/umbra-desktop
+/tmp/umbra-desktop --query '?source=cassini&time=23.90&still=1' --png cassini.png
+/tmp/umbra-desktop --open recording.flac --wav recording.wav
+/tmp/umbra-desktop --smoke
+/tmp/umbra-desktop --audio-smoke
+```
+
+The window check reads back three frames. The device check queues digital silence and verifies consumption. Use `--assets path/to/docs` to run from another directory.
 
 ### Measurement details
 
 - `bm_caustics.MeterPlan` accepts mono or interleaved stereo. Allocate `plan.size(samples.len())` floats. Each six-float reading holds left and right sample peak, RMS, smoothed balance, phase correlation and RMS first difference. The block interval is `plan.hop() / rate` seconds. At 48 kHz the hop is 800 samples. The sample peak is measured at the recorded samples and does not estimate intersample peaks.
 - `bm_audio_dsp_pro.spectral_peaks` takes interleaved stereo and writes a time-major array of linear amplitudes. A 2,048-point periodic Hann window advances 1,024 samples. Each column retains the maximum for each of 1,025 bins. The two channel powers have equal weight, so opposite polarities remain visible. The spectrum shows the source before gain. The live meters show the track after gain.
-- Import `spectral-map.js` to register `bm-spectral-map`. Give the element a height, then call `map.setData({spectrum,columns,bins:1025,nyquist:24000,duration})` for a 48 kHz analysis. Use `map.show({projection:"map",limit:6000,floor:-84})` for a flat 0–6 kHz view. `map.sample(seconds,hertz)` returns the nearest bin, its frequency and the maximum amplitude for that time column. The pointer gives a position within the column. It cannot identify the exact instant of a peak.
-- At 48 kHz the bin spacing is 23.4375 Hz. The browser resamples decoded sources to that rate. Frequencies above a source’s original Nyquist limit contain no additional recorded information.
+- At 48 kHz the bin spacing is 23.4375 Hz. Both hosts use that rate for analysis. Frequencies above a source’s original Nyquist limit contain no additional recorded information.
 
 ### Cassini attribution
 
@@ -234,12 +272,14 @@ Umbra reports elapsed time, frequency and amplitude in the distributed audio. Th
 ## Build and check
 
 ```sh
+blood build umbra_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_umbra_studio/umbra.wasm
+blood test bm_umbra bm_audio_io umbra_wasm bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
+# Shared optical kernel used by the other embedded instruments
 ./scripts/build_umbra_wasm.sh
-blood test bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
 node --test scripts/check_umbra_studio.mjs
 python3 -m http.server 8769 --directory docs
 ```
 
 The browser check uses Playwright Core and a local Chrome installation. With the server running, use `node scripts/check_umbra_browser.cjs http://127.0.0.1:8769/`. For WebKit set `ATLAS_WEBKIT=1` and `ATLAS_WEBKIT_BIN` to the Playwright WebKit launcher.
 
-[Light controls API](../api/bm_light_controls.html) · [Projector API](../api/bm_caustics.html) · [Signal processing API](../api/bm_audio_dsp_pro.html) · [Schematic drawings](./schematic.md)
+[Umbra API](../api/bm_umbra.html) · [Light controls API](../api/bm_light_controls.html) · [Projector API](../api/bm_caustics.html) · [Signal processing API](../api/bm_audio_dsp_pro.html) · [Schematic drawings](./schematic.md)

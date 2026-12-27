@@ -193,14 +193,8 @@ async function main() {
         if (pathname.includes("/web_schematic_studio/") && ["2", "3"].includes(mode)) {
           await page.waitForSelector('#console #dial[data-render="vector"][aria-valuenow]', { timeout: transferTime });
         }
-        if (pathname.includes("/web_signals_studio/") || pathname.includes("/web_project_studio/") || pathname.includes("/web_interchange_studio/")) {
+        if (pathname.includes("/web_signals_studio/") || pathname.includes("/web_project_studio/") || pathname.includes("/web_interchange_studio/") || pathname.includes("/web_umbra_studio/")) {
           await page.waitForSelector("body[data-ready]", { timeout: transferTime });
-        }
-        if (pathname.includes("/web_umbra_studio/")) {
-          await page.waitForFunction(() => {
-            const state = window.__bloodmagic?.snapshot();
-            return state?.ready && !state.loading && state.peak > 0;
-          }, undefined, { timeout: transferTime });
         }
         if (await page.locator('script[src$="/workspace.js"]').count()) {
           await checkWorkspace(page);

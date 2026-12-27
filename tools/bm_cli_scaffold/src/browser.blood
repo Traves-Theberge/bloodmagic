@@ -54,7 +54,8 @@ async function run() {
     if (!send(file, (p, n) => api.append(files, p, n))) throw new Error("Asset upload failed");
   }
   resize();
-  id = api.start(files, canvas.width, canvas.height, density);
+  id = send(encoder.encode(location.search + location.hash), (p, n) =>
+    api.start(files, canvas.width, canvas.height, density, p, n));
   if (!id) throw new Error("Invalid application data");
 
   function download() {
@@ -72,12 +73,62 @@ async function run() {
     } finally { api.blood_free(p, n + 256); }
   }
 
+  // Optional audio device. Buffer scheduling stays here. The module
+  // supplies two 48 kHz planes and changes its stream ID to flush them.
+  const framesPerBlock = 2048;
+  let device, stream, next, pcm;
+  const queued = new Set();
+  function flush() {
+    for (const source of queued) { source.stop(); source.disconnect(); }
+    queued.clear();
+    next = 0;
+  }
+  function failed() {
+    flush();
+    api.audio_fail(id);
+    stream = undefined;
+  }
+  function sound() {
+    if (!api.audio) return;
+    const requested = api.audio(id);
+    if (requested === stream) return;
+    flush();
+    stream = requested;
+    if (!stream) { device?.suspend().catch(() => {}); return; }
+    try {
+      device ??= new AudioContext({ sampleRate: 48000 });
+      device.resume().catch(failed);
+    } catch { failed(); }
+  }
+  function fill(clock) {
+    if (!(stream > 0) || device?.state !== "running") return;
+    const count = framesPerBlock;
+    pcm ??= alloc(count * 8);
+    const now = device.currentTime;
+    if (clock < 0) clock = now;
+    next = Math.max(next, now + .008);
+    while (next < now + .096) {
+      if (!api.mix(id, next - clock, pcm, count * 2)) return failed();
+      const node = device.createBufferSource();
+      node.buffer = device.createBuffer(2, count, 48000);
+      for (let i = 0; i < 2; i++) {
+        node.buffer.copyToChannel(new Float32Array(api.memory.buffer, pcm + i * count * 4, count), i);
+      }
+      node.connect(device.destination);
+      node.onended = () => { queued.delete(node); node.disconnect(); };
+      queued.add(node);
+      node.start(next);
+      next += node.buffer.duration;
+    }
+  }
+
   // Platform services are optional. The module decides when to request a file,
   // the byte limit, how to interpret it and what to announce.
   const picker = document.querySelector("input[data-blood-file]");
   const live = document.querySelector("[data-blood-live]");
   let limit;
   function actions() {
+    sound();
     if (picker && (limit = api.open_file?.(id))) picker.click();
     if (api.navigate && length >= 2048) {
       const n = api.navigate(id, buffer, 2048);
@@ -87,18 +138,40 @@ async function run() {
       }
     }
   }
-  picker?.addEventListener("change", async () => {
-    const file = picker.files[0];
+  let ticket = 0;
+  async function upload(file, limit) {
     if (!file) return;
-    picker.value = "";
+    const current = ++ticket, name = encoder.encode(file.name);
     let data = new Uint8Array(), error = file.size > limit ? 1 : 0;
     if (!error) {
       try { data = new Uint8Array(await file.arrayBuffer()); }
       catch { error = 2; }
     }
-    send(encoder.encode(file.name), (p, n) => send(data, (q, m) => api.upload(id, p, n, q, m, error)));
+    if (ticket !== current) return;
+    const accepted = send(name, (p, n) => send(data, (q, m) => api.upload(id, p, n, q, m, error)));
+    const rate = !accepted && !error && data.length && api.decode_rate?.(id);
+    if (rate) {
+      // Only ask the platform for a codec when the module cannot read the file.
+      try {
+        const audio = await new OfflineAudioContext(2, 1, rate).decodeAudioData(data.buffer);
+        const { numberOfChannels: c, length: frames } = audio;
+        if (ticket !== current || !api.channels(id, c, frames)) return;
+        const size = c * frames * 4, q = alloc(size);
+        try {
+          for (let i = 0; i < c; i++) {
+            new Float32Array(api.memory.buffer, q + i * frames * 4, frames).set(audio.getChannelData(i));
+          }
+          send(name, (p, n) => api.decoded(id, p, n, q, frames * c, c));
+        } finally { api.blood_free(q, size); }
+      } catch { /* The module has already reported the failed upload. */ }
+    }
     focus();
-  });
+  }
+  picker?.addEventListener("change", () => { upload(picker.files[0], limit); picker.value = ""; });
+  if (api.file_limit) {
+    addEventListener("dragover", e => e.preventDefault());
+    addEventListener("drop", e => { e.preventDefault(); upload(e.dataTransfer.files[0], api.file_limit()); });
+  }
   const input = document.querySelector("[data-blood-input]");
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
   function route() {
@@ -115,6 +188,7 @@ async function run() {
       const rect = canvas.getBoundingClientRect();
       (api.contact ?? api.pointer)(id, phase, (e.clientX - rect.left) * canvas.width / rect.width,
         (e.clientY - rect.top) * canvas.height / rect.height, e.shiftKey, e.pointerId, e.pointerType === "touch");
+      if (event === "pointerdown") sound();
       if (event === "pointerup") { focus(); actions(); }
     });
   });
@@ -154,7 +228,10 @@ async function run() {
   const links = document.querySelectorAll("[data-mode]");
   let active;
   function paint(time) {
-    if (api.frame(id, time / 1000, reduced.matches, buffer, length)) {
+    const clock = stream && device?.state === "running" ? device.currentTime : -1;
+    const changed = api.frame(id, time / 1000, reduced.matches, buffer, length, clock);
+    if (device) { sound(); fill(clock); }
+    if (changed) {
       // A growing WASM memory detaches the previous pixel view.
       if (image?.data.buffer !== api.memory.buffer) {
         image = new ImageData(new Uint8ClampedArray(api.memory.buffer, buffer, length), canvas.width, canvas.height);
@@ -178,7 +255,16 @@ async function run() {
     requestAnimationFrame(paint);
   }
   paint(performance.now());
+  if (api.hidden) document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { api.hidden(id); sound(); }
+  });
   addEventListener("pagehide", e => {
+    ++ticket;
+    if (!e.persisted && device) {
+      flush();
+      device.close();
+      if (pcm) api.blood_free(pcm, framesPerBlock * 8);
+    }
     if (!e.persisted) { api.stop(id); api.blood_free(buffer, length); }
   });
 }

@@ -1,0 +1,163 @@
+namespace bm_umbra
+
+fn target_time(t: bm_surface.Target, p: bm_folio.Point, count:u64) -> u64 {
+    let value=t.fraction(p)*count.to_f64()
+    let frame=(value/480.0+0.5).to_u64()*480
+    if frame>count || value>=count.to_f64() {count} else {frame}
+}
+
+fn normalized(area: bm_folio.Rect, p:bm_folio.Point) -> bm_folio.Point {
+    let x=2.0*bm_folio.clamp((p.x-area.x)/area.w)-1.0
+    let y=1.0-2.0*bm_folio.clamp((p.y-area.y)/area.h)
+    bm_folio.pt(x*area.w/area.h,y)
+}
+
+fn degree(y:f64) -> u32 {bounded((1.0+y)*2.5,0.0,4.0).to_u32()}
+
+fn Session.probe(mut s: Session, target:bm_surface.Target, p:bm_folio.Point, scale:f64, drag:bool) {
+    let axis=axes(bm_folio.Panel.in_rect(target.area,scale),s.spectrum.flat)
+    let f=s.deck.cursor.to_f64()/s.deck.track.frames().to_f64()
+    let spot=axis.locate(p,f,drag,s.spectrum.limit())
+    s.ui.probe=.Some(spot)
+    if drag {s.seek(spot.time*s.deck.track.duration())}
+}
+
+fn Session.trim(mut s: Session, drag: Drag, p: bm_folio.Point) {
+    let all=s.deck.track.frames()
+    let frame=target_time(drag.on,p,all)
+    s.seek(frame.to_f64()/48000.0)
+    if drag.shift {
+        let a=if frame<drag.begin {frame} else {drag.begin}
+        let z=if frame<drag.begin {drag.begin} else {frame}
+        if z-a>=LOOP_MIN {let _=s.deck.loop_range(a,z)}
+    } else if drag.on.index==1 {
+        let at=if frame+LOOP_MIN>drag.end {drag.end-LOOP_MIN} else {frame}
+        let _=s.deck.loop_range(at,drag.end)
+        s.deck.cursor=at
+    } else if drag.on.index==2 {
+        let at=if frame<drag.start+LOOP_MIN {drag.start+LOOP_MIN} else {frame}
+        let _=s.deck.loop_range(drag.start,at)
+        s.deck.cursor=at
+    }
+}
+
+fn Session.update_drag(mut s: Session, mut drag: Drag, p:bm_folio.Point, scale:f64, first:bool) {
+    if p.distance(drag.origin)>3.0*scale {drag.moved=true}
+    let on=drag.on
+    if on.id==WAVE {s.trim(drag,p)}
+    else if on.id==PLOT {s.probe(on,p,scale,true)}
+    else if on.id==SLIDE {s.change(on.index,slider_scale(on.index).at(on.fraction(p)))}
+    else if on.id==GAIN {
+        s.deck.level(bm_instruments.turn(gain_scale(),s.deck.db,on,p))
+        s.sheet.invalidate()
+    } else if on.id==FIELD {
+        let point=normalized(on.area,p)
+        let prev=normalized(on.area,drag.point)
+        let start=normalized(on.area,drag.origin)
+        if drag.shift {
+            s.optics.yaw=drag.yaw+1.75*(point.x-start.x)
+            s.optics.pitch=drag.pitch+1.75*(point.y-start.y)
+        } else {
+            let twist=0.30+bounded(point.x-prev.x,-0.36,0.36)
+            s.optics.touch=[point.x.to_f32(),point.y.to_f32(),1.0f32,twist.to_f32()]
+            let note=degree(point.y)
+            if first || note!=drag.note {s.strike(note,2.0*on.fraction(p)-1.0)}
+            drag.note=note
+        }
+        s.sheet.invalidate()
+    }
+    drag.point=p
+    s.ui.dirty=true
+}
+
+fn Session.down(mut s: Session, mut on:bm_surface.Target, p:bm_folio.Point, shift:bool, scale:f64, touch:bool) {
+    s.ui.message=""
+    s.ui.focus=.Some(on)
+    s.ui.outline=false
+    let count=s.deck.track.frames()
+    if on.id==WAVE && !shift {
+        let range=if touch {20.0} else {12.0}
+        let v=(p.y-on.area.y)/on.area.h
+        let x=on.fraction(p)
+        let dx=on.area.w/scale
+        if v<=0.5 && std.f64.abs(x-s.deck.first.to_f64()/count.to_f64())*dx<range {on.index=1}
+        else if v>0.5 && std.f64.abs(x-s.deck.last.to_f64()/count.to_f64())*dx<range {on.index=2}
+    }
+    if on.id==FIELD {s.ui.release= -1.0;s.optics.wake=[0.0f32;4]}
+    let drag=Drag {on,origin:p,point:p,begin:target_time(on,p,count),start:s.deck.first,end:s.deck.last,
+                   yaw:s.optics.yaw,pitch:s.optics.pitch,shift,moved:false,note:6u32}
+    s.update_drag(mut drag,p,scale,true)
+    s.ui.drag=.Some(drag)
+}
+
+fn Session.release(mut s: Session, drag: Drag, cancelled:bool) {
+    let on=drag.on
+    if on.id==FIELD {
+        if !drag.shift && !cancelled && !s.ui.reduced {
+            s.optics.wake=[s.optics.touch[0],s.optics.touch[1],0.0f32,0.95f32]
+            s.ui.release=0.0
+        }
+        s.optics.touch=[0.0f32;4]
+    } else if on.id==WAVE {
+        if cancelled {
+            let _=s.deck.loop_range(drag.start,drag.end)
+        } else if on.index!=0 {
+            let focus=on
+            focus.id=if on.index==1 {IN} else {OUT}
+            focus.index=0
+            s.ui.focus=.Some(focus)
+        }
+    } else if on.id!=PLOT && on.id!=GAIN && on.id!=SLIDE && !cancelled && on.has(drag.point) {
+        s.command(on.id,on.index)
+    }
+    s.sheet.invalidate()
+    s.ui.describe=true
+    s.ui.dirty=true
+}
+
+pub fn Studio.pointer(mut a: Studio, phase:u32, x:f64, y:f64, shift:bool = false, touch:bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {return}
+    let p=bm_folio.pt(x,y)
+    let hit=a.board.hit(p)
+    let l=layout(a.board,a.session.ui.clean,a.session.ui.panel)
+    let scale=l.page.scale
+    let over=if phase>=3u32 {false} else {true}
+    a.session.ui.hover=if over {.Some(p)} else {.None}
+    a.session.ui.wake=1.4
+    a.session.ui.dirty=true
+    if phase==1u32 {
+        if hit is .Some(h) {
+            let on=h
+            a.session.down(mut on,p,shift,scale,touch)
+        } else {a.session.ui.focus=.None}
+        return
+    }
+    if a.session.ui.drag is .Some(active) {
+        if phase==4u32 {return}
+        let drag=active
+        if phase!=3u32 {a.session.update_drag(mut drag,p,scale,false)}
+        if phase==2u32 || phase==3u32 {
+            a.session.ui.drag=.None
+            a.session.release(drag,phase==3u32)
+        } else {a.session.ui.drag=.Some(drag)}
+        return
+    }
+    a.session.ui.probe=.None
+    if over && hit is .Some(target) && target.id==PLOT {a.session.probe(target,p,scale,false)}
+}
+
+pub fn Studio.wheel(mut a: Studio, x:f64, y:f64, dy:f64, mode:u32 = 0u32) {
+    if !std.f64.is_finite(dy) || dy==0.0 {return}
+    let .Some(hit)=a.board.hit(bm_folio.pt(x,y)) else {return}
+    if hit.id==FIELD {
+        let factor=if mode==0u32 {1.0} else if mode==1u32 {16.0} else {240.0}
+        let dz=bounded(-dy*factor*0.0015,-2.0,2.0)
+        a.session.change(3,100.0*a.session.optics.zoom*std.f64.exp(dz))
+    } else if hit.id==GAIN || hit.id==SLIDE || hit.id==WAVE {
+        a.session.ui.focus=.Some(hit)
+        let _=a.session.step(if dy<0.0 {1} else {-1},false,false)
+        a.session.sheet.invalidate()
+        a.session.ui.dirty=true
+        a.session.ui.describe=true
+    }
+}

@@ -4,8 +4,6 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {createHash} from "node:crypto";
 import {kernel} from "../docs/components/light/instrument.js";
-import {Transport,strongest,reading} from "../docs/web_umbra_studio/player.js";
-import {wave} from "../docs/web_umbra_studio/export.js";
 
 const resource=file=>readFileSync(new URL("../docs/"+file,import.meta.url));
 const mod=new WebAssembly.Module(resource("components/light/umbra.wasm"));
@@ -87,9 +85,6 @@ test("the score is finite, below full scale and agrees with its meter track",()=
   assert(Math.abs(pcm[0]-pcm[samples-2])<.015);
   assert(Math.sqrt(energy/samples)>.05);
   const track={meters:new Float32Array(api.memory.buffer,p+samples*4,count)};
-  const at=strongest(track);
-  close(at.peak,peak);
-  close(Math.max(reading(track,at.time).l,reading(track,at.time).r),peak);
   assert(track.meters.every(Number.isFinite));
   const note=lens.strike(40,3,-.45);
   assert(note.length===384000 && note.some(v=>Math.abs(v)>.05));
@@ -98,57 +93,9 @@ test("the score is finite, below full scale and agrees with its meter track",()=
   api.blood_free(p,4*(samples+count));
 });
 
-test("loop and gain survive PCM export and saturate at signed 16-bit endpoints",async()=>{
-  const track={left:[0,.25,-1,1,0],right:[0,-.25,1,-1,0]};
-  const data=Buffer.from(await wave(track,1/48000,4/48000,2).arrayBuffer());
-  assert.equal(data.toString("ascii",0,4),"RIFF");
-  assert.equal(data.readUInt32LE(4),data.length-8);
-  assert.equal(data.toString("ascii",8,12),"WAVE");
-  assert.equal(data.readUInt32LE(24),48000);
-  assert.equal(data.readUInt32LE(40),12);
-  assert.deepEqual(Array.from({length:6},(_,i)=>data.readInt16LE(44+2*i)),
-    [16384,-16384,-32768,32767,32767,-32768]);
-  assert.throws(()=>wave(track,.1,.1,1));
-});
-
-test("a changed loop wraps on the transport clock and a pause freezes it",()=>{
-  let t=100;
-  const p=new Transport();
-  Object.defineProperty(p,"clock",{get:()=>t});
-  p.start=2;p.end=5;
-  p.seek(2.5);p.play();
-  t+=5;close(p.now(),4.5);
-  t+=2;close(p.now(),3.5);
-  p.pause();t+=12;close(p.now(),3.5);
-  p.seek(85);p.play();close(p.now(),2);
-});
-
 test("the attributed RPWS example is byte-identical to the University of Iowa source",()=>{
   const clip=resource("web_umbra_studio/data/rev271.wav");
   assert.equal(createHash("sha256").update(clip).digest("hex"),"ee89e5bcfe0ca49ffd148caedd15a73c902da91ebe1d597fdd71a2b57fd722e3");
   assert.equal(clip.readUInt32LE(24),27778);
   assert.equal(clip.readUInt16LE(22),1);
 });
-
-test("the credit follows a trimmed recording without changing the PCM or tagging user recordings",async()=>{
-  const samples=new Float32Array(24000).fill(.5);
-  const track={left:samples,right:samples};
-  const raw=Buffer.from(await wave(track,.25,.5,.5).arrayBuffer());
-  const credited=Buffer.from(await wave(track,.25,.5,.5,true).arrayBuffer());
-  assert.equal(raw.length,44+48000);
-  assert.equal(credited.readUInt32LE(4),credited.length-8);
-  assert.equal(credited.readUInt32LE(40),48000);
-  assert.deepEqual(credited.subarray(44,raw.length),raw.subarray(44));
-  const list=credited.subarray(raw.length);
-  assert.equal(list.readUInt32LE(4),list.length-8);
-  assert.equal(list.toString("ascii",0,4),"LIST");
-  assert.equal(list.toString("ascii",8,12),"INFO");
-  for (let i=12;i<list.length;) {
-    const n=list.readUInt32LE(i+4);
-    assert.equal(list[i+8+n-1],0);i+=8+n+(n%2);
-    assert(i<=list.length);
-  }
-  assert.match(list.toString(),/CC BY 3.0/);
-  assert.match(list.toString(),/0.2500 to 0.5000 seconds, -6.0 dB/);
-  assert.throws(()=>wave(track,NaN,.1,1));
-})

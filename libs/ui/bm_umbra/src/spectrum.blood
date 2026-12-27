@@ -1,0 +1,150 @@
+namespace bm_umbra
+
+@derive(Copy, Show)
+pub struct Bin {
+    pub column: u64
+    pub index: u64
+    pub hz: f64
+    pub amplitude: f64
+}
+
+/// Look up the original bin even when a display floor masks the peak.
+pub fn Track.probe(t: Track, fraction: f64, hz: f64) -> Option<Bin> {
+    let n=t.columns()
+    if n==0 || !std.f64.is_finite(fraction) || !std.f64.is_finite(hz) {return .None}
+    let column=bounded(fraction*n.to_f64(),0.0,(n-1).to_f64()).to_u64()
+    let index=bounded(hz/BIN_HZ+0.5,0.0,1024.0).to_u64()
+    .Some(Bin {column,index,hz:index.to_f64()*BIN_HZ,amplitude:t.amplitudes()[column*BINS+index].to_f64()})
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spectrum {
+    pub flat: bool
+    pub top: u64
+    pub floor: f64
+}
+
+pub fn Spectrum.new() -> Spectrum {Spectrum {flat:false,top:1024,floor:-90.0}}
+pub fn Spectrum.for_source(source: Source) -> Spectrum {
+    match source {
+        .Score => Spectrum {flat:false,top:128,floor:-90.0}
+        .Cassini => Spectrum {flat:false,top:512,floor:-84.0}
+        .Local => Spectrum.new()
+    }
+}
+
+pub fn Spectrum.limit(s: Spectrum) -> f64 {s.top.to_f64()*BIN_HZ}
+
+@derive(Copy)
+struct Axes {area:bm_folio.Rect, skew:f64, lift:f64, flat:bool}
+
+fn axes(p: bm_folio.Panel, flat: bool) -> Axes {
+    let narrow=p.w<620.0
+    let left=if narrow {47.0} else {67.0}
+    let y=if flat {14.0} else {0.269*p.h}
+    let gap=if narrow {18.0} else {33.0}
+    let skew=if flat {0.0} else {p.w*0.135}
+    let area=p.box(left,y,std.f64.max(1.0,p.w-skew-left-gap),std.f64.max(1.0,p.h-y-37.0))
+    Axes {area,skew:skew*p.scale,lift:p.h*0.22*p.scale,flat}
+}
+
+fn Axes.point(a: Axes, time: f64, frequency: f64, height: f64) -> bm_folio.Point {
+    if a.flat {return a.area.at(time,1.0-frequency)}
+    bm_folio.pt(a.area.x+(1.0-time)*a.skew+frequency*a.area.w,a.area.y+time*a.area.h-a.lift*height)
+}
+
+@derive(Copy, Show)
+pub struct Probe {pub time: f64,pub hz: f64}
+
+fn Axes.locate(a: Axes, p: bm_folio.Point, held: f64, scrub: bool, limit: f64) -> Probe {
+    let x=p.x-a.area.x
+    let y=p.y-a.area.y
+    let f=bm_folio.clamp(y/a.area.h)
+    if a.flat {return Probe {time:bm_folio.clamp(x/a.area.w),hz:(1.0-f)*limit}}
+    let time=if scrub {f} else {held}
+    Probe {time,hz:bm_folio.clamp((x-(1.0-time)*a.skew)/a.area.w)*limit}
+}
+
+fn blend(a: u32, b: u32, k: f64) -> u32 {
+    let rgb=0u32
+    for shift in [0u32,8u32,16u32] {
+        let x=((a>>shift)&255u32).to_f64()
+        let y=((b>>shift)&255u32).to_f64()
+        rgb|=(x+k*(y-x)+0.5).to_u32()<<shift
+    }
+    rgb
+}
+
+fn heat(k:f64) -> u32 {
+    let colors=[0x03060au32,0x0d1e2eu32,0x254a6fu32,0x698496u32,0xcb6134u32,0xff802fu32,0xffd286u32,0xf8fdf7u32]
+    let v=bm_folio.clamp(k)
+    let x=7.0*v*(0.45+0.55*v)
+    let i=std.f64.min(6.0,x).to_u64()
+    blend(colors[i],colors[i+1],x-i.to_f64())
+}
+
+@inline
+fn Spectrum.intensity(s: Spectrum, value:f64) -> f64 {
+    if value<=0.0 {return 0.0}
+    bm_folio.clamp((20.0*std.f64.log10(value)-s.floor)/(-18.0-s.floor))
+}
+
+fn hz_label(v:f64) -> str {
+    if v<1000.0 {return "${(v+0.5).to_u64()} Hz"}
+    let n=(v/10.0+0.5).to_u64()
+    if n%100==0 {return "${n/100} kHz"}
+    if n%10==0 {return "${n/100}.${n/10%10} kHz"}
+    "${n/100}.${two(n%100)} kHz"
+}
+
+fn Spectrum.heatmap(s: Spectrum, mut c: bm_folio.Canvas, t: Track, a: Axes) {
+    let palette=[0u32;256]
+    for i in 0u64..256u64 {palette[i]=heat(i.to_f64()/255.0)}
+    let data=t.amplitudes()
+    let w=t.columns()
+    let xs=a.area.w/w.to_f64()
+    let ys=a.area.h/(s.top+1).to_f64()
+    // Max-pool coincident bins. A narrow transient can occupy less than a
+    // pixel in either dimension and must still survive the downsample.
+    let width=std.f64.max(1.0,std.f64.min(a.area.w,w.to_f64())).to_u64()
+    let height=std.f64.max(1.0,std.f64.min(a.area.h,(s.top+1).to_f64())).to_u64()
+    for x in 0u64..width {
+        let start=x*w/width
+        let stop=(x+1)*w/width
+        for y in 0u64..height {
+            let lo=y*(s.top+1)/height
+            let hi=(y+1)*(s.top+1)/height
+            let peak=0.0f32
+            for i in start..stop {
+                for j in lo..hi {let q=data[i*BINS+j];if q>peak {peak=q}}
+            }
+            let rgb=palette[(s.intensity(peak.to_f64())*255.0+0.5).to_u64()]
+            let u=a.area.x+start.to_f64()*xs
+            let v=a.area.y+(s.top+1-hi).to_f64()*ys
+            c.fill(bm_folio.rect(u,v,xs*(stop-start).to_f64(),ys*(hi-lo).to_f64()),rgb)
+        }
+    }
+}
+
+fn Spectrum.ridge(s: Spectrum, mut b: bm_surface.Board, a: Axes, t: Track, f:f64,
+                  ink:u32, weight:f64, alpha:f64, luminous:bool) {
+    let i=std.f64.min((t.columns()-1).to_f64(),t.columns().to_f64()*f).to_u64()*BINS
+    let prev=a.point(f,0.0,0.0)
+    let samples=t.amplitudes()
+    for bin in 0u64..(s.top+1) {
+        let amplitude=s.intensity(samples[i+bin].to_f64())
+        let q=a.point(f,bin.to_f64()/s.top.to_f64(),0.98*amplitude*amplitude)
+        if bin>0 {b.c.line(prev,q,ink,weight,alpha*(0.28+0.72*amplitude),luminous)}
+        prev=q
+    }
+}
+
+fn Spectrum.relief(s: Spectrum, mut b: bm_surface.Board, p: bm_folio.Panel, t: Track, a: Axes) {
+    let rows=std.f64.min(t.columns().to_f64(),bounded(p.h*0.20,40.0,126.0)).to_u64()
+    for j in 0u64..rows {
+        let f=j.to_f64()/(rows-1).to_f64()
+        let ink=if f<0.68 {blend(0x254781u32,0x86bdd8u32,f/0.68)} else {blend(0x86bdd8u32,0xd7e8e8u32,(f-0.68)/0.32)}
+        s.ridge(mut b,a,t,f,ink,p.scale*2.9,0.013,true)
+        s.ridge(mut b,a,t,f,ink,p.scale*0.84,0.172,true)
+    }
+}

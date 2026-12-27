@@ -1,0 +1,147 @@
+namespace bm_umbra
+
+pub fn gain_scale() -> bm_light_controls.Scale {
+    bm_light_controls.Scale {low:-36.0,high:6.0,step:0.1}
+}
+
+fn bounded(x: f64, a: f64, b: f64) -> f64 {std.f64.max(a,std.f64.min(b,x))}
+fn ticks(seconds: f64) -> u64 {(48000.0*seconds+0.5).to_u64()}
+
+struct Voice {
+    age: u64
+    data: Vec<f32>
+}
+
+/// All offsets are stereo frame numbers. The end of a loop is exclusive.
+/// The sample clock and the output device can advance independently of paint.
+pub struct Deck {
+    pub track: Track
+    pub first: u64
+    pub last: u64
+    pub cursor: u64
+    pub db: f64
+    pub playing: bool
+    pub sound: bool
+    priv voices: Vec<Voice>
+    priv revision: u32
+    priv fraction: f64
+}
+
+pub fn Deck.new(move recording: Track) -> Deck {
+    let last=recording.frames()
+    Deck {track:move recording,first:0,last,cursor:0,db:-6.0,playing:false,
+          sound:false,voices:[],revision:1u32,fraction:0.0}
+}
+
+pub fn Deck.gain(d: Deck) -> f64 {std.f64.pow(10.0,d.db/20.0)}
+pub fn Deck.seconds(d: Deck) -> f64 {d.cursor.to_f64()/48000.0}
+pub fn Deck.phase(d: Deck) -> f64 {
+    std.f64.min(95.999999,96.0*d.cursor.to_f64()/d.track.frames().to_f64())
+}
+pub fn Deck.movement(d: Deck) -> u64 {(d.phase()/24.0).to_u64()}
+pub fn Deck.marked(d: Deck) -> bool {d.first>0 || d.last<d.track.frames()}
+
+fn Deck.restart(mut d: Deck) {
+    if d.playing && (d.cursor<d.first || d.cursor>=d.last) {d.cursor=d.first}
+    d.revision=if d.revision>=2147483647u32 {1u32} else {d.revision+1u32}
+    d.fraction=0.0
+}
+
+/// Zero means no audio device is needed. Flush queued samples when a
+/// discontinuity changes the stream number, including an explicit mute.
+pub fn Deck.stream(d: Deck) -> u32 {
+    if d.sound && (d.playing || d.voices.len()>0) {d.revision} else {0u32}
+}
+
+pub fn Deck.listen(mut d: Deck, enabled: bool) {
+    d.sound=enabled
+    if !enabled {d.voices.clear()}
+    d.restart()
+}
+
+pub fn Deck.level(mut d: Deck, db: f64) {
+    if std.f64.is_finite(db) {d.db=gain_scale().snap(db)}
+}
+
+pub fn Deck.play(mut d: Deck, active: bool) {
+    d.playing=active
+    d.restart()
+}
+
+pub fn Deck.seek(mut d: Deck, t: f64, pause: bool = true) {
+    if !std.f64.is_finite(t) {return}
+    if pause {d.playing=false}
+    d.cursor=ticks(bounded(t,0.0,d.track.duration()))
+    d.restart()
+}
+
+pub fn Deck.loop_range(mut d: Deck, a: u64, b: u64) -> bool {
+    if a>=b || b>d.track.frames() || b-a<LOOP_MIN {return false}
+    d.first=a
+    d.last=b
+    d.restart()
+    true
+}
+
+pub fn Deck.cue(mut d: Deck, index: u64) {
+    if index>=4 {return}
+    let points=[1.8f64,35.0,51.0,81.0]
+    d.first=0
+    d.last=d.track.frames()
+    d.seek(points[index]*d.track.duration()/96.0,false)
+}
+
+pub fn Deck.strike(mut d: Deck, degree: u32, pan: f64) -> bool {
+    if !d.sound || degree>4u32 || !std.f64.is_finite(pan) {return false}
+    if d.voices.len()>0 && d.voices[d.voices.len()-1].age<3360 {return false}
+    let samples: Vec<f32> = Vec.filled(RATE*8,0.0f32)
+    if !bm_caustics.strike(d.phase(),degree,bounded(pan,-1.0,1.0),mut samples) {return false}
+    if d.voices.len()>=12 {try {let _=d.voices.remove(0)?} catch { _ => {} }}
+    d.voices.push(Voice {age:0,data:move samples})
+    d.restart()
+    true
+}
+
+fn Deck.offset(d: Deck, delta: u64) -> u64 {
+    d.first+(d.cursor-d.first+delta)%(d.last-d.first)
+}
+
+pub fn Deck.advance(mut d: Deck, seconds: f64) {
+    if !std.f64.is_finite(seconds) || seconds<=0.0 {return}
+    let samples=std.f64.min(seconds,86400.0)*48000.0+d.fraction
+    let n=samples.to_u64()
+    d.fraction=samples-n.to_f64()
+    if d.playing {d.cursor=d.offset(n)}
+    for voice in mut d.voices {voice.age+=n}
+    while d.voices.len()>0 && d.voices[0].age>=4*RATE {try {let _=d.voices.remove(0)?} catch { _ => {} }}
+}
+
+/// Render a future interval without advancing the transport. The device
+/// asks for audio ahead of its audible cursor. Voices and gain are applied
+/// only to the mix. Neither changes the original analyzer data.
+pub fn Deck.mix(d: Deck, delay: f64, mut stereo: [f32]) -> bool {
+    if stereo.len%2!=0 || delay<0.0 || delay>10.0 || !std.f64.is_finite(delay) {return false}
+    for v in mut stereo {v=0.0f32}
+    if d.stream()==0u32 {return true}
+    let ahead=ticks(delay)
+    let gain=d.gain().to_f32()
+    if d.playing {
+        let frames=d.track.pcm()
+        let head=d.offset(ahead)
+        for k in 0u64..(stereo.len/2) {
+            stereo[2*k]=frames[2*head]
+            stereo[2*k+1]=frames[2*head+1]
+            head+=1
+            if head==d.last {head=d.first}
+        }
+    }
+    for voice in d.voices {
+        let start=(voice.age+ahead)*2
+        if start>=voice.data.len() {continue}
+        let count=voice.data.len()-start
+        if count>stereo.len {count=stereo.len}
+        for i in 0u64..count {stereo[i]+=voice.data[i+start]}
+    }
+    for x in mut stereo {x*=gain}
+    true
+}

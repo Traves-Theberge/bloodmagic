@@ -5,13 +5,14 @@ namespace bm_caustics
 // sorting translucent geometry or requiring floating-point GPU targets.
 @derive(Copy)
 struct Emulsion {
-    x: f32, y: f32
+    x: f32, y: f32, radius: f32
     r: f32, g: f32, b: f32
 }
 
 @inline
 fn blend_light(a: Emulsion, b: Emulsion, t: f32) -> Emulsion {
     Emulsion {x:a.x+t*(b.x-a.x), y:a.y+t*(b.y-a.y),
+        radius:a.radius+t*(b.radius-a.radius),
         r:a.r+t*(b.r-a.r), g:a.g+t*(b.g-a.g), b:a.b+t*(b.b-a.b)}
 }
 
@@ -21,7 +22,7 @@ fn pigment(a: f32, b: f32, c: f32, t: f32, v: f32) -> f32 {
     d+v*(c-d)
 }
 
-fn expose_point(c: [f32], data: [f32], i: u64) -> Emulsion {
+fn expose_point(c: [f32], data: [f32], i: u64, optical: bool) -> Emulsion {
     let t=c[12].to_f64()
     let d=data[i+5u64].to_f64()
     let k=c[13].to_f64()*(0.065+1.09*d)
@@ -40,16 +41,42 @@ fn expose_point(c: [f32], data: [f32], i: u64) -> Emulsion {
     let u=a*cs(yaw)-f*sn(yaw)
     let h=f*cs(yaw)+a*sn(yaw)
     let v=b*cs(pitch)-h*sn(pitch)
-    let depth=1.0/std.f64.max(0.48,1.0-0.26*(h*cs(pitch)+b*sn(pitch)))
+    let height=h*cs(pitch)+b*sn(pitch)
+    let depth=1.0/std.f64.max(0.48,1.0-0.26*height)
     let factor=depth*c[6].to_f64()
     let px=factor*(u*cs(roll)-v*sn(roll))
     let py=factor*(u*sn(roll)+v*cs(roll))
     let gain=data[i+3u64]*depth.to_f32()*depth.to_f32()
+    let radius=0.0f32
+    if optical {
+        // Evaluate the sheet in aspect-correct screen coordinates. On release
+        // a radial wave carries energy out from the contact point.
+        let blur=(height-c[3].to_f64())*c[8].to_f64()
+        radius=(factor*c[5].to_f64()*0.57*blur*blur).to_f32()
+        if c[38]>0.0f32 {
+            let dx=c[36].to_f64()-px
+            let dy=c[37].to_f64()-py
+            let pull=c[38].to_f64()*std.f64.exp(-1.46*(dx*dx+dy*dy))
+            px+=factor*pull*(0.36*dx-c[39].to_f64()*dy)
+            py+=factor*pull*(0.36*dy+c[39].to_f64()*dx)
+            gain*=(1.0+0.48*pull).to_f32()
+        }
+        if c[43]>0.0f32 {
+            let dx=px-c[40].to_f64()
+            let dy=py-c[41].to_f64()
+            let r=std.f64.sqrt(dx*dx+dy*dy)-c[42].to_f64()
+            let crest=c[43].to_f64()*std.f64.exp(-42.0*r*r)
+            let release=factor*0.18*crest*cs(r*21.0)
+            px+=release*dx
+            py+=release*dy
+            gain*=(1.0+1.5*crest).to_f32()
+        }
+    }
     let e=data[i+4u64].to_f64()
     let white=ease(e/0.56).to_f32()
     let warm=ease((e-0.55)/0.58).to_f32()
     Emulsion {x:0.5f32*(c[4]-1.0f32+c[5]*px.to_f32()),y:0.5f32*(c[5]-1.0f32-c[5]*py.to_f32()),
-        r:gain*pigment(c[20],c[24],c[28],white,warm),
+        radius,r:gain*pigment(c[20],c[24],c[28],white,warm),
         g:gain*pigment(c[21],c[25],c[29],white,warm),
         b:gain*pigment(c[22],c[26],c[30],white,warm)}
 }
@@ -61,7 +88,36 @@ fn stain(mut plane: [f32], i: u64, p: Emulsion, a: f32) {
     plane[i+2u64]+=a*p.b
 }
 
-fn collect_light(mut plane: [f32], points: [Emulsion], p: Projector, energy: f32) {
+// Stable sample IDs keep bokeh, scattering and the dust fringe coherent
+// when the sheet turns or the listener drags a finger through the image.
+@inline
+fn ray_seed(v: u32) -> u32 {
+    let x=(v^(v>>16u32)).wrapping_mul(0x7feb352du32)
+    x=(x^(x>>15u32)).wrapping_mul(0x846ca68bu32)
+    x^(x>>16u32)
+}
+
+@inline
+fn scatter(mut s: Emulsion, seed: u32, rough: f32, dust: f32) {
+    let r=ray_seed(seed)
+    let u=(r&1023u32).to_f32()/511.5f32-1.0f32
+    let v=((r>>10u32)&1023u32).to_f32()/511.5f32-1.0f32
+    let q=(r>>20u32).to_f32()/4096.0f32
+    let radius=s.radius+rough*q*q*q*q
+    if q<0.021f32 {
+        // Sparse rays scatter further, with inverse energy compensation.
+        radius+=dust*q*46.0f32
+        let gain=if (r&63u32)==31u32 {3.5f32} else {0.12f32}
+        s.r*=gain
+        s.g*=gain
+        s.b*=gain
+    }
+    s.x+=u*radius
+    s.y+=v*radius
+}
+
+fn collect_light(mut plane: [f32], points: [Emulsion], p: Projector, energy: f32,
+                 optical: bool, rough: f32, dust: f32) {
     let w=p.width.to_u64()
     let h=p.height.to_u64()
     let n=p.columns.to_u64()
@@ -76,6 +132,11 @@ fn collect_light(mut plane: [f32], points: [Emulsion], p: Projector, energy: f32
             let lane=(row.to_f64()+q.to_f64())/m.to_f64()
             let ripple=cs(lane*TAU*68.0)
             let v=q+(ripple*0.024).to_f32()
+            if optical {
+                let turns=lane*68.0
+                let band=turns-std.f64.floor(turns)-0.5
+                v-=std.f64.max(-0.35,std.f64.min(0.35,band*m.to_f64()/68.0*0.63)).to_f32()
+            }
             let weight=power*(0.82+0.48*sq(sq(ripple))).to_f32()
             let start=row*n
             let a=blend_light(points[start],points[start+n],v)
@@ -85,6 +146,7 @@ fn collect_light(mut plane: [f32], points: [Emulsion], p: Projector, energy: f32
                 let jitter=((col*37+row*17+j*43)%127).to_f32()/127.0f32
                 for k in 0u64..across {
                     let s=blend_light(a,b,(k.to_f32()+jitter)/across.to_f32())
+                    if optical {scatter(mut s,(((row*steps+j)*n+col)*across+k).to_u32(),rough,dust)}
                     if s.x>=0.0f32 && s.y>=0.0f32 && s.x<(w-1).to_f32() && s.y<(h-1).to_f32() {
                         let x=s.x.to_u64()
                         let y=s.y.to_u64()
@@ -159,11 +221,13 @@ fn develop(e: f32) -> u8 {
 /// Expose an optical lattice as top-down opaque BGRA8, suitable for Marks
 /// and software window surfaces. The sample budget sets the integration
 /// density, with at least one row of rays per lattice cell.
-pub fn Projector.expose(p: Projector, controls: [f32], grid: [f32], mut bgra: [u8]) -> bool {
+/// Enable optical sampling for focus, contact, wake and diffuse light.
+/// The default preserves the calibrated linework used in small controls.
+pub fn Projector.expose(p: Projector, controls: [f32], grid: [f32], mut bgra: [u8], optical: bool = false) -> bool {
     let w=p.width.to_u64()
     let h=p.height.to_u64()
     let n=p.columns.to_u64()*p.rows.to_u64()
-    if w<2 || h<2 || w>8192 || h>8192 || w*h>8000000 || n>1000000 ||
+    if w<2 || h<2 || w>8192 || h>8192 || w*h>14745600 || (!optical && w*h>8000000) || n>1000000 ||
        p.columns<2u32 || p.columns>4096u32 || p.rows<2u32 || p.rows>4096u32 || p.samples==0u32 || p.samples>16000000u32 ||
        controls.len<44 || grid.len/8<n || bgra.len!=w*h*4 ||
        controls[4]!=p.width.to_f32() || controls[5]!=p.height.to_f32() ||
@@ -174,10 +238,12 @@ pub fn Projector.expose(p: Projector, controls: [f32], grid: [f32], mut bgra: [u
     for a in controls[0..44] {if !std.f32.is_finite(a) {return false}}
     for a in grid[0..(n*8)] {if !std.f32.is_finite(a) {return false}}
     let points: Vec<Emulsion> = Vec.with_capacity(n)
-    for i in 0u64..n {points.push(expose_point(controls,grid,i*8))}
+    for i in 0u64..n {points.push(expose_point(controls,grid,i*8,optical))}
     let plane: Vec<f32> = Vec.filled(w*h*3,0.0f32)
     let energy=controls[7]*controls[10]*controls[10]*0.15f32
-    collect_light(mut plane,points,p,energy)
+    let rough=controls[9]*controls[5]*0.45f32
+    let dust=controls[5]*(0.07f32+0.14f32*controls[16])
+    collect_light(mut plane,points,p,energy,optical,rough,dust)
     bloom(mut plane,w,h,5u32,0.33f32*controls[11])
     for i in 0u64..(w*h) {
         bgra[i*4]=develop(plane[i*3+2])
