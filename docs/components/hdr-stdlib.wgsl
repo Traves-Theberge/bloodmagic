@@ -591,3 +591,51 @@ fn bm_volumetric_cloud_layer(uv: vec2<f32>, light_pos: vec2<f32>, density: f32, 
   let rim = clamp(trans * powder * (0.45 + silver_edge) * phase, 0.0, 4.0);
   return vec2<f32>(d, rim);
 }
+
+// Init-time baked micro-detail dual-atlas sampling & tangent-space normal perturbation.
+struct BmMicroDetailSample {
+  height: f32,
+  ao: f32,
+  curvature: f32,
+  roughness: f32,
+  normal_xy: vec2<f32>,
+  aniso_angle: f32,
+  grain_mask: f32,
+}
+
+fn bm_sample_micro_detail(
+  height_ao_curv_rough: texture_2d<f32>,
+  normal_aniso: texture_2d<f32>,
+  samp: sampler,
+  uv: vec2<f32>,
+  tiling: f32,
+) -> BmMicroDetailSample {
+  let t_uv = uv * max(tiling, 1e-4);
+  let m0 = textureSampleLevel(height_ao_curv_rough, samp, t_uv, 0.0);
+  let m1 = textureSampleLevel(normal_aniso, samp, t_uv, 0.0);
+  return BmMicroDetailSample(
+    m0.r,
+    m0.g,
+    m0.b,
+    m0.a,
+    m1.rg * 2.0 - vec2<f32>(1.0),
+    m1.b,
+    m1.a
+  );
+}
+
+fn bm_perturb_normal_micro(
+  base_normal: vec3<f32>,
+  tangent: vec3<f32>,
+  micro_normal_xy: vec2<f32>,
+  strength: f32,
+) -> vec3<f32> {
+  let n = bm_safe_norm(base_normal);
+  let t_raw = tangent - n * dot(tangent, n);
+  let t_alt = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.9);
+  let t = bm_safe_norm(select(t_raw, t_alt - n * dot(t_alt, n), dot(t_raw, t_raw) < 1e-8));
+  let b = bm_safe_norm(cross(n, t));
+  let xy = micro_normal_xy * clamp(strength, 0.0, 4.0);
+  let z = sqrt(max(1.0 - min(dot(xy, xy), 0.9999), 1e-4));
+  return bm_safe_norm(t * xy.x + b * xy.y + n * z);
+}

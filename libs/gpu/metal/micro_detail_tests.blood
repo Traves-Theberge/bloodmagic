@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+@overflow(wrap)
+priv fn md_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn md_bake_and_read(
+    dev: Device,
+    q: Queue,
+    p_base: Pipeline,
+    p_fin: Pipeline,
+    params: bm_postfx.MicroDetailBakeParams,
+    mut out0: [u8],
+    mut out1: [u8],
+) needs { MetalSys } fails { Error } {
+    let packed = try { bm_postfx.pack_micro_detail_params(params)? } catch {
+        err => {
+            fail Error { message: err.code() }
+        }
+    }
+    let sz = params.size.to_u64()
+    let rw_priv = TextureUsage { shader_read: true, shader_write: true, render_target: false }
+    let base_tex = dev.new_texture_2d_ex(sz, sz, 1, 1, .Rgba16Float, rw_priv, .Private)?
+    defer base_tex.close()
+    let map0 = dev.new_texture_2d_ex(sz, sz, 1, 1, .Rgba8Unorm, rw_priv, .Shared)?
+    defer map0.close()
+    let map1 = dev.new_texture_2d_ex(sz, sz, 1, 1, .Rgba8Unorm, rw_priv, .Shared)?
+    defer map1.close()
+
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+
+    enc.set_pipeline(p_base)?
+    enc.set_bytes(0, packed)?
+    enc.set_texture(0, base_tex)?
+    enc.dispatch_threads(sz, sz, 1, 8, 8, 1)?
+
+    enc.memory_barrier(.Textures)?
+
+    enc.set_pipeline(p_fin)?
+    enc.set_bytes(0, packed)?
+    enc.set_texture(0, base_tex)?
+    enc.set_texture(1, map0)?
+    enc.set_texture(2, map1)?
+    enc.dispatch_threads(sz, sz, 1, 8, 8, 1)?
+
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    map0.read(mut out0)?
+    map1.read(mut out1)?
+}
+
+priv fn md_grad_energy(map1: [u8]) -> u64 {
+    let n = map1.len() / 4u64
+    let e: u64 = 0u64
+    for i in 0u64..n {
+        let nx = map1[i * 4u64].to_i32() - 128i32
+        let ny = map1[i * 4u64 + 1u64].to_i32() - 128i32
+        let ax = if nx < 0i32 { -nx } else { nx }
+        let ay = if ny < 0i32 { -ny } else { ny }
+        e = e + ax.to_u64() + ay.to_u64()
+    }
+    e
+}
+
+priv fn md_seam_ratio_ok(map0: [u8], sz: u64) -> bool {
+    let seam_x: u64 = 0u64
+    let mid_x: u64 = 0u64
+    let seam_y: u64 = 0u64
+    let mid_y: u64 = 0u64
+    let half = sz / 2u64
+    for y in 0u64..sz {
+        let a = map0[(y * sz) * 4u64].to_i32()
+        let b = map0[(y * sz + sz - 1u64) * 4u64].to_i32()
+        let c = map0[(y * sz + half) * 4u64].to_i32()
+        let d = map0[(y * sz + half + 1u64) * 4u64].to_i32()
+        seam_x = seam_x + (if a > b { a - b } else { b - a }).to_u64()
+        mid_x = mid_x + (if c > d { c - d } else { d - c }).to_u64()
+    }
+    for x in 0u64..sz {
+        let a = map0[x * 4u64].to_i32()
+        let b = map0[((sz - 1u64) * sz + x) * 4u64].to_i32()
+        let c = map0[(half * sz + x) * 4u64].to_i32()
+        let d = map0[((half + 1u64) * sz + x) * 4u64].to_i32()
+        seam_y = seam_y + (if a > b { a - b } else { b - a }).to_u64()
+        mid_y = mid_y + (if c > d { c - d } else { d - c }).to_u64()
+    }
+    seam_x <= mid_x * 2u64 + sz * 2u64 && seam_y <= mid_y * 2u64 + sz * 2u64
+}
+
+priv fn md_channel_span(tex: [u8], ch: u64) -> i32 {
+    let n = tex.len() / 4u64
+    let lo: i32 = 255i32
+    let hi: i32 = 0i32
+    for i in 0u64..n {
+        let v = tex[i * 4u64 + ch].to_i32()
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    hi - lo
+}
+
+test "bm_postfx MSL micro-detail bake is deterministic, distinct across presets, and seamless" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_MICRO_DETAIL_LIB)?
+        defer lib.close()
+        let f_base = lib.new_function("micro_detail_bake_base")?
+        defer f_base.close()
+        let f_fin = lib.new_function("micro_detail_bake_finalize")?
+        defer f_fin.close()
+        let p_base = dev.new_pipeline(f_base)?
+        defer p_base.close()
+        let p_fin = dev.new_pipeline(f_fin)?
+        defer p_fin.close()
+
+        let sz: u64 = 128u64
+        let nbytes = sz * sz * 4u64
+        let b0 = std.bytes.Bytes.zeroed(nbytes)
+        let b1 = std.bytes.Bytes.zeroed(nbytes)
+        let c0 = std.bytes.Bytes.zeroed(nbytes)
+        let c1 = std.bytes.Bytes.zeroed(nbytes)
+
+        let presets: [bm_postfx.MicroDetailPreset; 5] = [
+            bm_postfx.MicroDetailPreset.ObsidianStone,
+            bm_postfx.MicroDetailPreset.BrushedGunmetal,
+            bm_postfx.MicroDetailPreset.FineEngraving,
+            bm_postfx.MicroDetailPreset.WovenSilk,
+            bm_postfx.MicroDetailPreset.FracturedPorcelain,
+        ]
+        let h0s: [u64; 5] = [0u64; 5]
+        let h1s: [u64; 5] = [0u64; 5]
+
+        for i in 0u64..5u64 {
+            let params = bm_postfx.MicroDetailBakeParams {
+                preset: presets[i],
+                seed: 7u32,
+                scale: 8.0f32,
+                octaves: 5u32,
+                relief_strength: 1.25f32,
+                size: 128u32,
+            }
+            md_bake_and_read(dev, q, p_base, p_fin, params, mut b0.slice_mut(0u64, nbytes), mut b1.slice_mut(0u64, nbytes))?
+            md_bake_and_read(dev, q, p_base, p_fin, params, mut c0.slice_mut(0u64, nbytes), mut c1.slice_mut(0u64, nbytes))?
+            let s0 = b0.slice_mut(0u64, nbytes)
+            let s1 = b1.slice_mut(0u64, nbytes)
+            let h0 = md_fnv1a_bytes(s0)
+            let h1 = md_fnv1a_bytes(s1)
+            assert h0 == md_fnv1a_bytes(c0.slice_mut(0u64, nbytes))
+            assert h1 == md_fnv1a_bytes(c1.slice_mut(0u64, nbytes))
+            assert md_grad_energy(s1) > 10000u64
+            assert md_channel_span(s0, 0u64) > 20i32
+            assert md_channel_span(s0, 2u64) > 10i32
+            assert md_channel_span(s0, 3u64) > 10i32
+            assert md_seam_ratio_ok(s0, sz)
+            h0s[i] = h0
+            h1s[i] = h1
+        }
+        for i in 0u64..5u64 {
+            for j in (i + 1u64)..5u64 {
+                assert h0s[i] != h0s[j]
+                assert h1s[i] != h1s[j]
+            }
+        }
+
+        // Seed sensitivity & zero-relief flattening check.
+        let p_seed_a = bm_postfx.MicroDetailBakeParams { preset: .ObsidianStone, seed: 11u32, scale: 8.0f32, octaves: 5u32, relief_strength: 1.0f32, size: 128u32 }
+        let p_seed_b = bm_postfx.MicroDetailBakeParams { preset: .ObsidianStone, seed: 42u32, scale: 8.0f32, octaves: 5u32, relief_strength: 1.0f32, size: 128u32 }
+        md_bake_and_read(dev, q, p_base, p_fin, p_seed_a, mut b0.slice_mut(0u64, nbytes), mut b1.slice_mut(0u64, nbytes))?
+        md_bake_and_read(dev, q, p_base, p_fin, p_seed_b, mut c0.slice_mut(0u64, nbytes), mut c1.slice_mut(0u64, nbytes))?
+        assert md_fnv1a_bytes(b0.slice_mut(0u64, nbytes)) != md_fnv1a_bytes(c0.slice_mut(0u64, nbytes))
+
+        let p_flat = bm_postfx.MicroDetailBakeParams { preset: .ObsidianStone, seed: 11u32, scale: 8.0f32, octaves: 5u32, relief_strength: 0.0f32, size: 128u32 }
+        md_bake_and_read(dev, q, p_base, p_fin, p_flat, mut b0.slice_mut(0u64, nbytes), mut b1.slice_mut(0u64, nbytes))?
+        let flat1 = b1.slice_mut(0u64, nbytes)
+        for i in 0u64..(sz * sz) {
+            let nx = flat1[i * 4u64].to_i32()
+            let ny = flat1[i * 4u64 + 1u64].to_i32()
+            assert nx >= 127i32 && nx <= 128i32
+            assert ny >= 127i32 && ny <= 128i32
+        }
+
+        // Full 1024x1024 init-time bake executes cleanly under MTL_DEBUG_LAYER=1.
+        let full_bytes: u64 = 1024u64 * 1024u64 * 4u64
+        let f0 = std.bytes.Bytes.zeroed(full_bytes)
+        let f1 = std.bytes.Bytes.zeroed(full_bytes)
+        let p_full = bm_postfx.MicroDetailBakeParams.for_preset(.ObsidianStone)
+        md_bake_and_read(dev, q, p_base, p_fin, p_full, mut f0.slice_mut(0u64, full_bytes), mut f1.slice_mut(0u64, full_bytes))?
+        assert md_grad_energy(f1.slice_mut(0u64, full_bytes)) > 1000000u64
+        ()
+    }
+}
+
+test "bm_postfx MSL micro-detail rejects invalid params before GPU dispatch and perturbs normals cleanly" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_MICRO_DETAIL_LIB)?
+        defer lib.close()
+        let f_base = lib.new_function("micro_detail_bake_base")?
+        defer f_base.close()
+        let f_fin = lib.new_function("micro_detail_bake_finalize")?
+        defer f_fin.close()
+        let p_base = dev.new_pipeline(f_base)?
+        defer p_base.close()
+        let p_fin = dev.new_pipeline(f_fin)?
+        defer p_fin.close()
+
+        let dummy_b0 = std.bytes.Bytes.zeroed(64u64)
+        let dummy_b1 = std.bytes.Bytes.zeroed(64u64)
+        let bad = bm_postfx.MicroDetailBakeParams { preset: .ObsidianStone, seed: 1u32, scale: 8.0f32, octaves: 5u32, relief_strength: 1.0f32, size: 96u32 }
+        let rejected = try {
+            md_bake_and_read(dev, q, p_base, p_fin, bad, mut dummy_b0.slice_mut(0u64, 64u64), mut dummy_b1.slice_mut(0u64, 64u64))?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected
+
+        let src = std.bytes.Bytes.with_capacity(bm_postfx.MSL_MICRO_DETAIL_LIB.len() + 1024u64)
+        src.push_str(bm_postfx.MSL_MICRO_DETAIL_LIB)
+        src.push_str("""
+
+kernel void test_micro_detail_sample(
+    texture2d<float> map0 [[texture(0)]],
+    texture2d<float> map1 [[texture(1)]],
+    sampler samp [[sampler(0)]],
+    device float4* out [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x != 0u || gid.y != 0u) return;
+    BmMicroDetailSample s = bm_sample_micro_detail(map0, map1, samp, float2(0.35f, 0.72f), 3.0f);
+    float3 n = bm_perturb_normal_micro(float3(0.0f, 0.0f, 1.0f), float3(1.0f, 0.0f, 0.0f), s.normal_xy, 1.0f);
+    float3 n0 = bm_perturb_normal_micro(float3(0.0f, 0.0f, 1.0f), float3(0.0f, 0.0f, 1.0f), float2(0.0f, 0.0f), 1.0f);
+    out[0] = float4(n, s.height);
+    out[1] = float4(n0, s.ao);
+}
+""")
+        let src_str = match (try { src.into_str()? }) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        let slib = dev.new_library(src_str)?
+        defer slib.close()
+        let f_s = slib.new_function("test_micro_detail_sample")?
+        defer f_s.close()
+        let p_s = dev.new_pipeline(f_s)?
+        defer p_s.close()
+
+        let rw_priv = TextureUsage { shader_read: true, shader_write: true, render_target: false }
+        let base_t = dev.new_texture_2d_ex(64u64, 64u64, 1, 1, .Rgba16Float, rw_priv, .Private)?
+        defer base_t.close()
+        let m0 = dev.new_texture_2d_ex(64u64, 64u64, 1, 1, .Rgba8Unorm, rw_priv, .Private)?
+        defer m0.close()
+        let m1 = dev.new_texture_2d_ex(64u64, 64u64, 1, 1, .Rgba8Unorm, rw_priv, .Private)?
+        defer m1.close()
+        let samp = dev.new_sampler(.Linear, .Repeat)?
+        defer samp.close()
+        let out_buf = dev.new_buffer(32u64)?
+        defer out_buf.close()
+
+        let p_ok = try {
+            bm_postfx.pack_micro_detail_params(bm_postfx.MicroDetailBakeParams {
+                preset: .WovenSilk,
+                seed: 3u32,
+                scale: 8.0f32,
+                octaves: 4u32,
+                relief_strength: 1.0f32,
+                size: 64u32,
+            })?
+        } catch {
+            _ => {
+                assert false
+                Vec.new<u8>()
+            }
+        }
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(p_base)?
+        enc.set_bytes(0, p_ok)?
+        enc.set_texture(0, base_t)?
+        enc.dispatch_threads(64u64, 64u64, 1u64, 8u64, 8u64, 1u64)?
+        enc.memory_barrier(.Textures)?
+        enc.set_pipeline(p_fin)?
+        enc.set_bytes(0, p_ok)?
+        enc.set_texture(0, base_t)?
+        enc.set_texture(1, m0)?
+        enc.set_texture(2, m1)?
+        enc.dispatch_threads(64u64, 64u64, 1u64, 8u64, 8u64, 1u64)?
+        enc.memory_barrier(.Textures)?
+        enc.set_pipeline(p_s)?
+        enc.set_texture(0, m0)?
+        enc.set_texture(1, m1)?
+        enc.set_sampler(0, samp)?
+        enc.set_buffer(0, out_buf, 0u64)?
+        enc.dispatch_threads(1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let res: [f32; 8] = [0.0f32; 8]
+        out_buf.read_f32(0u64, mut res)?
+        let nlen = std.f32.sqrt(res[0] * res[0] + res[1] * res[1] + res[2] * res[2])
+        assert std.f32.is_finite(nlen) && nlen > 0.999f32 && nlen < 1.001f32 && res[2] > 0.0f32
+        assert res[3] >= 0.0f32 && res[3] <= 1.0f32
+        assert res[4] == 0.0f32 && res[5] == 0.0f32 && res[6] > 0.999f32
+        assert res[7] >= 0.08f32 && res[7] <= 1.0f32
+        ()
+    }
+}
