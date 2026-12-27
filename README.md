@@ -1,647 +1,822 @@
-# bloodmagic
+<div align="center">
 
-**`v2.0.0`** · [Playground](https://voidfab.github.io/bloodmagic/) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
+# BloodMagic
 
-BloodMagic is a modular UI, graphics and audio toolkit written in **Blood 0.0.24**. It includes native Metal components, portable WGSL shaders, a Rust/GPUI host and freestanding browser studios.
+**Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
-[Field Studies](https://voidfab.github.io/bloodmagic/web_field_studies/) runs the same Blood UI in a native window and in WebAssembly. [Build it locally](docs/guides/field-studies.md) to explore a building network, slice an earthquake catalog, compare ocean tracks or trace a package dependency. Folio saves the drawings and measurements as A3 pages.
+433 libraries for UI, graphics, audio, maps and science.<br>
+Native on macOS with Metal. Small WebAssembly modules in the browser.
 
-## Industrial components
+[**Playground**](https://voidfab.github.io/bloodmagic/) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
 
-The default PostIndustrial theme pairs a near-black canvas with square graphite panels. Choose square, chamfered or rounded edges independently of motion settings. Headings and large readings use IBM Plex Sans Condensed SemiBold. Controls use Inter, and code and measurements use JetBrains Mono.
+</div>
 
-Try `--edges square`, `--edges chamfered` or `--edges rounded` in the [native studio examples](docs/guides/industrial-components.md#try-it-locally). Add `--reduced-motion` for instant transitions or a paused start in the simulation studios. The browser studios also follow the system motion preference.
+| | |
+| :---: | :---: |
+| [![Weather radar volume drawn as a 3D point field](docs/web_signals_studio/cover.png)](https://voidfab.github.io/bloodmagic/web_signals_studio/)<br>**Field Signals** · slice weather radar | [![Building network traced through an exploded wireframe](docs/web_field_studies/cover.png)](https://voidfab.github.io/bloodmagic/web_field_studies/)<br>**Field Studies** · trace a building network |
+| [![Six-storey building with layer and device panels](docs/web_layer_inspector/cover.png)](https://voidfab.github.io/bloodmagic/web_layer_inspector/)<br>**Layer Inspector** · isolate a floor | [![Mount St. Helens trails with an elevation profile](docs/web_trail_inspector/cover.png)](https://voidfab.github.io/bloodmagic/web_trail_inspector/)<br>**Trail Survey** · measure a climb |
 
-- [Start with a panel or a node graph](docs/guides/industrial-components.md) and see how to switch edge profiles, load the heading face and respect reduced motion.
-- [Try the Nodegraph design preview](https://voidfab.github.io/bloodmagic/storybook/?story=bm_nodegraph) or [compare the native reference panels](https://voidfab.github.io/bloodmagic/storybook/?story=bm_ui_draw&view=diff).
-- [Generate a starter project](tools/bm_cli_scaffold/README.md) for desktop, GPUI or the web.
-- [Embed a Metal surface in GPUI](docs/guides/gpui-embedding.md) or [build the portable shaders](docs/guides/single-source-wgsl-bnaga.md).
+Select a picture to open it. There's nothing to install.
 
-## Live Blood WASM + WebGPU Browser Playground (`docs/`)
+> [!NOTE]
+> Blood is pre-alpha and changes often. This repo pins **Blood 0.0.24**. Its cryptography is unaudited, and so are the crypto packages here. Don't use them to protect real data.
 
-Open the [Playground](https://voidfab.github.io/bloodmagic/) or run `python3 -m http.server 8080 --directory docs` locally. Use the command palette to find a studio by name or package. **View code** shows its Blood example. **Run here** starts the WebAssembly module on the page.
+## Pick your path
 
-[Storybook](https://voidfab.github.io/bloodmagic/storybook/) labels each example **Design preview** or **Code preview**. **Live studio** opens the demo, links to the relevant mode in a shared studio or explains what the component requires. The [API reference](https://voidfab.github.io/bloodmagic/api/) links declarations to their source lines. See [Check the hosted docs](docs/guides/industrial-components.md#check-the-hosted-docs) for regeneration and validation commands.
+| I want to… | Go to |
+| --- | --- |
+| See what it can do | [Live studios](#live-studios) |
+| Run it on my Mac | [Quick start](#quick-start) |
+| Start my own app | [Project generator](tools/bm_cli_scaffold/README.md) |
+| Find a package | [Package catalog](#package-catalog) |
+| Put a Blood surface in a Rust app | [GPUI guide](docs/guides/gpui-embedding.md) |
+| Ship to the browser | [WebAssembly guide](docs/guides/zero-import-wasm.md) |
+| Work on BloodMagic | [Contributing](#contributing) |
 
-| App | Path | Primitive | WASM Core (0 Imports) | Highlights |
-| --- | --- | --- | --- | --- |
-| **KineticBoard** | `docs/web_kinetic_board/` | `bm_splitflap` | `19.1 KB` | 144-drum gravity-hinged Solari split-flap board, Futaba 14-seg VFD & 6-tube Nixie array (`splitflap.wgsl`) |
-| **PatchBay** | `docs/web_patch_bay/` | `bm_patchbay` | `19.6 KB` | Industrial patch matrix, switchable 1968 panel, touch routing, Verlet cables and Web Audio |
-| **LidarScan** | `docs/web_lidar_scan/` | `bm_lidar` | `11.9 KB` | Real-time volumetric point-cloud radar sweep & acoustic ping decay (`lidar.wgsl`) |
-| **NodeGraph Studio** | `docs/web_nodegraph_studio/` | `bm_nodegraph` | `27.0 KB` | Interactive 9-node spatial DAG with magnetic Bezier wires, cycle rejection, marquee select & minimap (`nodegraph.wgsl`) |
-| **Chart Studio** | `docs/web_chart_studio/` | `bm_charts` | `17.4 KB` | 4-pane GPU data-viz workbench: 256-pt streaming splines + EMA, 64-bar OHLCV candles, 8×3 spring bars & 32×16 heatmap (`charts.wgsl`) |
-| **Optics Glass** | `docs/web_optics_glass/` | `bm_optics` | `13.6 KB` | Single-source WGSL liquid-glass refraction, Snell chromatic dispersion & Fresnel caustics (`bm_optics.wgsl`) |
-| **Code Canvas 100K** | `docs/web_code_canvas/` | `bm_richtext` | `46.3 KB` | 100,000-line `O(1)` virtualized code & log editor with 11-kind tokenizer, spring caret, `Cmd+F` & minimap |
-| **DataGrid Studio 100K** | `docs/web_datagrid_studio/` | `bm_table` | `21.8 KB` | 100,000-row virtualized sortable/filterable data grid & hierarchical tree-table with spring scroll |
-| **Dock Studio** | `docs/web_dock_studio/` | `bm_dock` | `20.9 KB` | Multi-pane binary split-tree window manager with 5-zone tab drag/merge, gutter resize, zoom, pin/dirty & workspace presets |
-| **Form Studio** | `docs/web_form_studio/` | `bm_forms` | `21.3 KB` | Validated inputs, Blender/Figma numeric scrubbers, multi-tag searchable combobox, OKLCH/HSV color picker with WCAG AAA readout & spring check/radio groups |
-| **Overlay Studio** | `docs/web_overlay_studio/` | `bm_overlay` | `17.2 KB` | Cascading context menus, collision-aware popovers, focus-trapped modals & drawers, and hover-delay rich tooltips |
-| **Timeline Studio** | `docs/web_timeline_studio/` | `bm_timeline` | `20.9 KB` | Multi-track keyframe sequencer, playhead scrubbing, cubic Bezier easing curve editor & clip timeline |
-| **Vector Studio** | `docs/web_vector_studio/` | `bm_vector` | `12.2 KB` | Pure-Blood 2D vector paths, MIT `bleeding-earcut` triangulation with holes, stroke joins/caps, gradients & 33-icon UI library |
-| **DevTools Inspector** | `docs/web_devtools_studio/` | `bm_devtools` | `13.5 KB` | `Cmd+Shift+I` UI inspector, box-model overlay, `FocusTree` tab-order graph, WCAG AA audit & 120-frame GPU budget waterfall |
-| **Aetheria Optics Compositor** | `docs/web_signature_showcase/` | `bm_optics` + `bm_nodegraph` + `bm_timeline` | `11.2 KB` | Flagship multi-primitive compositor: Snell RGB liquid glass, 6-node Bezier DAG, 4-track keyframe sequencer, 4 live plugins & 3 themes (`signature.wgsl`) |
-| **Effects Studio** | `docs/web_effects_studio/` | `bm_effects` + `bm_parallel` + `bm_verify` | `8.9 KB` | Live `provide` layer stack & middleware toggles, `linear` guard lifecycle simulator, SoA+SIMD `f32x4` bars & formal proof cards |
-| **Canvas Pro** | `docs/web_canvas_pro/` | `bm_canvas_pro` | `19.1 KB` | Infinite pan/zoom 2D canvas, zoom-to-cursor, `@derive(std.SoA)` SIMD `f32x4` frustum culling, snap guides & 8-handle resize |
-| **Markdown Studio** | `docs/web_markdown_studio/` | `bm_markdown` | `17.7 KB` | Incremental streaming `O(tail)` CommonMark/GFM parser & virtualized viewport (`854 ns/chunk`, `32.5 ns` slice) |
-| **Tree Explorer 100K** | `docs/web_tree_studio/` | `bm_tree` | `14.9 KB` | 100K-node virtualized outliner with ancestor-preserving fuzzy filter, multi-select & cycle-safe drop reorder (`2.71 ns` slice) |
-| **Toast & Sheet Studio** | `docs/web_toast_studio/` | `bm_toast_sheet` | `15.5 KB` | Physics-stacked swipe-to-dismiss toasts, `CancelToken` progress queue, 4-edge snap-detent drawers/sheets & `linear` guards |
-| **Prism Canvas** | `docs/web_prism_canvas/` | 10 core libraries | `8.3 KB` | Flagship spatial workspace: `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_effects`, `bm_devtools`, `bm_charts` |
-| **Collab Studio** | `docs/web_collab_studio/` | `bm_crdt_text` + RGA/LWW | `23.4 KB` | Offline-first 2-peer RGA collaborative text & LWW whiteboard with latency, out-of-order, duplicate & partition toggles (200-op chaos verified) |
-| **Magic Page** | `docs/web_magic_page/` | `libs/magic/*` (5 crates) | `26.0 KB` | 4-page kinetic console: plain-to-lit `ARM` wavefront, 2,000-dot `Swarm`, `Iris`, `Meridian Island` bathymetry/isolines/A*, `1+6 FeedWall` & `HALFTONE` `FanDial` |
-| **Map Atlas Studio** | `docs/web_map_studio/` | `libs/maps/*` (5 packages) | `63.6 KB` | [Field surveys](docs/guides/field-survey.md) with USGS terrain, imagery and LiDAR. [Survey control](docs/guides/survey-control.md) compares reference frames, geoid models and elevations. Import GeoTIFF, world files, PMTiles v3, LAS, LAZ or CSV. [Cartography](docs/guides/cartography.md) covers street routing, offline vector archives, regional plans and 3D scenes. Optional modules load on demand. |
-| **Field Studies** | `docs/web_field_studies/` | `bm_field_studies` | `1.2 MB` | [Riser](https://voidfab.github.io/bloodmagic/web_field_studies/#riser), [Swarm](https://voidfab.github.io/bloodmagic/web_field_studies/#swarm), [Drift](https://voidfab.github.io/bloodmagic/web_field_studies/#drift), [Loom](https://voidfab.github.io/bloodmagic/web_field_studies/#loom) and [Folio](https://voidfab.github.io/bloodmagic/web_field_studies/#folio) share a zero-import Blood module. [Data sources](docs/web_field_studies/data/README.md) |
-| **Interchange** | `docs/web_interchange_studio/` | `bm_route_trace` | `1.15 MB` | [Follow a Midtown train](https://voidfab.github.io/bloodmagic/web_interchange_studio/) or [inspect a parcel conveyor](https://voidfab.github.io/bloodmagic/web_interchange_studio/?sample=parcel) with linked schedules. |
-| **Cloud Section** | `docs/web_cloud_inspector/` | `bm_cloud_section`, `bm_point_view` | `1.93 MB` shared | [Face the Bedretto tunnel](https://voidfab.github.io/bloodmagic/web_cloud_inspector/?bookmark=4), sweep a cutting plane through a local scan and export a section with its source coordinates. [Native and web controls](docs/guides/workspace.md#cloud-section). |
-| **Trail Survey** | `docs/web_trail_inspector/` | `bm_route_profile`, `bm_section_view` | `1.93 MB` shared | [Follow Monitor Ridge](https://voidfab.github.io/bloodmagic/web_trail_inspector/?section=4&distance=3000), sample a local track against a GeoTIFF, then export a profile or a portable survey. [Native and web controls](docs/guides/workspace.md#trail-survey). |
-| **Layer inspector** | `docs/web_layer_inspector/` | `bm_workspace` | `1.93 MB` shared | [Explore Cascade 17](https://voidfab.github.io/bloodmagic/web_layer_inspector/) or [inspect a camera in plan](https://voidfab.github.io/bloodmagic/web_layer_inspector/?tag=PTZ-203&view=plan). Filter 256 placements across six floors. [Use the native app or embed the inspector](docs/guides/workspace.md#embed-a-layer-tree). |
-| **Project Workspace** | `docs/web_project_studio/` | `bm_map_workspace` | `13.7 KB` layers, projection and stationing | [Trace a trail](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=trails), [section a tunnel](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=bedretto), [annotate a building](https://voidfab.github.io/bloodmagic/web_project_studio/), [pin a LiDAR return](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=rim) or [save a recording view](https://voidfab.github.io/bloodmagic/web_project_studio/?dataset=bench). [Share a portable project](docs/guides/workspace.md) with named views, selected originals and review images. |
-| **Field Signals** | `docs/web_signals_studio/` | `bm_field_signals`, `bm_field_data`, `bm_geotiff` | `1.48 MB` studio, `1.56 MB` recorder | [Replay USGS LiDAR](https://voidfab.github.io/bloodmagic/web_signals_studio/recorder/), [inspect a device recording](https://voidfab.github.io/bloodmagic/web_signals_studio/recorder/?view=bench), [slice the Colorado storm](https://voidfab.github.io/bloodmagic/web_signals_studio/?event=boulder&view=volume), [follow the Toutle River gauges](https://voidfab.github.io/bloodmagic/web_signals_studio/?mode=1) or [read a public station](https://voidfab.github.io/bloodmagic/web_signals_studio/?mode=2). [Bring sensor logs and Level II radar](docs/guides/signals.md) and export 4K plates, observations and radial sections. |
-| **Survey History** | `docs/web_history_studio/` | `bm_map_time`, `bm_map_topo` | `7.4 KB` comparison module | [Measure 27 St. Helens surveys](https://voidfab.github.io/bloodmagic/web_history_studio/), [compare Sentinel snow classes](https://voidfab.github.io/bloodmagic/web_history_studio/?mode=1&view=change&band=snow&a=2024-06-25&b=2024-11-07) or [follow a station build](https://voidfab.github.io/bloodmagic/web_history_studio/?mode=2). [Register dated GeoTIFFs or Blueprint Studio revisions](docs/guides/history.md) and save changes as maps, profiles and tables. |
-| **Umbra Studio** | `docs/web_umbra_studio/` | `bm_light_controls`, `bm_caustics`, `bm_audio_dsp_pro` | `1.12 MB` | [Try the shared dials](https://voidfab.github.io/bloodmagic/storybook/?story=bm_light_controls), [inspect Cassini’s radio recording](https://voidfab.github.io/bloodmagic/web_umbra_studio/?source=cassini&still=1) or use a local file. [Build the native and web controls](docs/guides/light-controls.md). |
-| **Schematic Studio** | `docs/web_schematic_studio/` | `bm_schematic` | `20.2 KB` | [Measure an assembly](https://voidfab.github.io/bloodmagic/web_schematic_studio/), [follow Cassini](https://voidfab.github.io/bloodmagic/web_schematic_studio/?mode=3) or [turn a local OBJ or STL into a technical drawing](docs/guides/schematic.md). Export a portrait PNG, vector section, crossing table or MP4 motion study. |
-| **Strata Studio** | `docs/web_strata_studio/` | `bm_strata`, `bm_plot` | `91.6 KB` | [Five spatial plates](https://voidfab.github.io/bloodmagic/web_strata_studio/) span a point forest, a city skyline, equipment flow, the crater rim and a globe of night lights. [Open a local GeoTIFF](https://voidfab.github.io/bloodmagic/web_strata_studio/?mode=5) or [publish a vector section](docs/guides/strata.md) in the browser or in native Blood. |
-| **Blueprint Studio** | `docs/web_blueprint_studio/` | `bm_map_plans`, `bm_map_topo` | `17.3 KB` + `12.7 KB` on demand for analysis | [Cascade 17](https://voidfab.github.io/bloodmagic/web_blueprint_studio/?site=campus) combines six levels and 256 placements. [Inspect a survey window](https://voidfab.github.io/bloodmagic/web_blueprint_studio/?site=campus&view=window) with elevation, an orthophoto and LiDAR. [Analyze terrain](https://voidfab.github.io/bloodmagic/web_blueprint_studio/?site=campus&view=analysis) for cut and fill, slope, elevation change, camera viewsheds and clearance. [Trace drawings](docs/guides/blueprints.md), take the [guided walk](https://voidfab.github.io/bloodmagic/web_blueprint_studio/?site=campus&view=walk), [preview a camera](https://voidfab.github.io/bloodmagic/web_blueprint_studio/?site=campus&view=lens&tag=CAM-202) and print A1 plans. |
-| **Cinema Studio** | `docs/web_cinema_studio/` | `libs/cinema/*` + `bm_pathtrace` | `27.0 KB` | 5-shot PBR/wireframe cinema rig, rational `FrameRate`/`Timecode`, `BeatGrid`, SRT cues, progressive 64×64 Cornell Box path tracer & OKLCH WCAG audit (`1.14 ms` native Metal) |
-| **Fluid + SDF Studio** | `docs/web_fluid_sdf/` | `bm_fluid_fx` + `bm_sdf3d` + `bm_layout_grid` | `20.3 KB` | Interactive 2D Eulerian Stable Fluids (vorticity/curl/Jacobi), CSG 3D SDF sphere-trace raymarcher & 2D CSS-Grid auto-fit/dense/RTL solver (`0.65 ms` native Metal) |
-| **Materials & VFX Studio** | `docs/web_vfx_icons/` | `bm_materials` + `bm_particles_gpu` + `bm_gestures` + `bm_icon_pack` | `24.0 KB` | Tileable procedural PBR materials, swirl/curl particle & ribbon VFX, iOS rubber-band spring physics & analytical SDF R8 vector icons (`0.73 ms` native Metal) |
-| **Agent Driver Studio** | `docs/web_agent_driver/` | `bm_ui_driver` | `15.6 KB` | AI-native app control console: `@eN` semantic tree, NDJSON click/type/navigate/assert, replay trace, MCP manifest & `window.__bloodmagic` API |
-| **Synth & Rig Studio** | `docs/web_synth_rig/` | `bm_synth_dsp` + `bm_postfx` + `bm_rig_ik` + `bm_lsystem` | `20.5 KB` | FABRIK IK puppet w/ spring tail, PolyBLEP/FFT synth (WebAudio on click), 3D L-System growth & `window.__bloodmagic` (`0.59 ms` native Metal) |
-| **Physics & Motion Studio** | `docs/web_xpbd_motion/` | `bm_xpbd` + `bm_motion_machine` + `bm_spatial_audio` + `bm_reaction_fx` | `20.2 KB` | XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion brush, binaural 3D AAC & `window.__bloodmagic` (`0.63 ms` native Metal) |
-| **Avatar & Voxel GI Studio** | `docs/web_avatar_voxel/` | `bm_voxel_gi` + `bm_avatar_director` + `bm_shader_graph` + `bm_driver_suite` | `21.9 KB` | 3D DDA voxel room w/ AO & lanterns, gaze/viseme avatar, shader graph sphere, E2E suite dashboard & `window.__bloodmagic` (`0.67 ms` native Metal) |
-| **Ocean & Volumetric Studio** | `docs/web_ocean_vol/` | `bm_water_fft` + `bm_mesh_ops` + `bm_volumetrics` + `bm_mcp_server` | `17.1 KB` | FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch, live MCP `2024-11-05` console & `window.__bloodmagic` (`1.01 ms` native Metal) |
-| **Terrain & Audio Studio** | `docs/web_terrain_audio/` | `bm_terrain_erosion` + `bm_bvh_accel` + `bm_audio_graph` + `bm_layout_flex` | `23.7 KB` | Hydraulic/thermal alpine terrain, SAH BVH raycast, modular DSP audio graph (WebAudio on click), live CSS Flexbox solver & `window.__bloodmagic` (`0.81 ms` native Metal) |
-| **CSG & NavMesh Studio** | `docs/web_csg_nav/` | `bm_csg_solid` + `bm_navmesh` + `bm_svg_dom` + `bm_color_lut` | `27.1 KB` | BSP CSG booleans, clickable NavMesh A*+Funnel, SVG Bezier flattener, 3D LUT + ASC CDL grading & `window.__bloodmagic` (`0.80 ms` native Metal) |
-| **Atmos & Cmd Studio** | `docs/web_atmos_cmd/` | `bm_sky_atmos` + `bm_decals` + `bm_command_palette` + `bm_undo_tree` | `26.8 KB` | Rayleigh/Mie/Ozone sky dome, 3D OBB decal projector, live DP fuzzy command palette, branching undo/redo DAG & `window.__bloodmagic` (`0.63 ms` native Metal) |
-| **Cine & LOD Studio** | `docs/web_cine_lod/` | `bm_camera_rig` + `bm_lod_mesh` + `bm_color_harmony` + `bm_task_graph` | `24.0 KB` | Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab, DAG task critical-path Gantt & `window.__bloodmagic` (`1.15 ms` native Metal) |
-| **Strand & HSM Studio** | `docs/web_strand_hsm/` | `bm_spline_mesh` + `bm_cloth_hair` + `bm_table_pivot` + `bm_state_machine` | `25.6 KB` | Bishop spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator, hierarchical statechart & `window.__bloodmagic` (`0.73 ms` native Metal) |
-| **Shadow & MIDI Studio** | `docs/web_shadow_midi/` | `bm_soft_shadows` + `bm_sdf_font_fx` + `bm_rich_editor` + `bm_midi_seq` | `27.7 KB` | CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor, 16-step MIDI sequencer/arpeggiator & `window.__bloodmagic` (`0.68 ms` native Metal) |
-| **Probe & Graph Studio** | `docs/web_probe_graph/` | `bm_gi_probes` + `bm_chart_network` + `bm_hotkey_router` + `bm_binary_pack` | `27.5 KB` | L2 SH9 GI probes w/ Chebyshev leak guard, Barnes-Hut/DAG graph, scoped modal hotkey router, TLV/CRC32C inspector & `window.__bloodmagic` (`0.68 ms` native Metal) |
-| **Fluid & Sheet Studio** | `docs/web_fluid_sheet/` | `bm_fluid_3d` + `bm_procedural_tex` + `bm_spreadsheet_eval` + `bm_regex_lite` | `31.7 KB` | 3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive formula DAG w/ cycle guard, Thompson NFA regex & `window.__bloodmagic` (`0.64 ms` native Metal) |
-| **SIGINT Feed Studio** | `docs/web_sigint_feed/` | `bm_media_ingest` + `bm_video_surface` + `bm_sensor_bus` + `bm_device_discovery` | `31.3 KB` | 1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus, XXE-proof UPnP/DB discovery w/ URI redaction & `window.__bloodmagic` (`0.63 ms` native Metal) |
-| **Voice VQE Lab** | `docs/web_voice_vqe/` | `bm_audio_vqe` + `bm_audio_spectral` + `bm_audio_ab_compare` + `bm_audio_capture_ui` | `22.9 KB` | NLMS AEC w/ double-talk freeze, GCC-PHAT DOA, Mel/F0/formant waterfall, MCD/SI-SDR/ABX, routing DAG, latency budget & `window.__bloodmagic` (`0.71 ms` native Metal) |
-| **Motion Comp Studio** | `docs/web_motion_comp/` | `bm_compositor_nodes` + `bm_kinetic_type` + `bm_optical_flow` + `bm_video_scopes` | `27.4 KB` | Node DAG compositor, CbCr chroma key + spill, 6 kinetic type presets, Harris/LK/RANSAC flow, broadcast scopes & `window.__bloodmagic` (`0.79 ms` native Metal) |
-| **GPUI Agent Studio** | `docs/web_gpui_agent/` | `bm_gpui_bridge` + `bm_ui_inspector_mcp` + `bm_dock_layout_v2` + `bm_perf_profiler` | `17.7 KB` | ABI v5 swapchain/rings, semantic tree diff + NDJSON replay, tear-off Dock v2, CPU/GPU flamegraph & `window.__bloodmagic` (`0.83 ms` native Metal) |
-| **Sync Telemetry Studio** | `docs/web_sync_telemetry/` | `bm_wire_rpc` + `bm_crdt_state` + `bm_timeseries_db` + `bm_event_replay` | `25.4 KB` | 19B CRC32C wire RPC w/ backpressure, 3-node CRDT convergence, Gorilla DoD+XOR LTTB TSDB, branching event replay DAG & `window.__bloodmagic` (`0.69 ms` native Metal) |
-| **Vault CAS Studio** | `docs/web_vault_cas/` | `bm_crypto_hash` + `bm_compress_lz` + `bm_merkle_cas` + `bm_patch_diff` | `23.9 KB` | SHA-256/BLAKE2s/HKDF ladder, LZ4F/Delta/Huffman codecs w/ entropy, domain-separated Merkle CAS proofs & GC, BPD1 delta & 3-way merge & `window.__bloodmagic` (`0.81 ms` native Metal) |
-| **Net Proto Studio** | `docs/web_net_proto/` | `bm_http_codec` + `bm_dns_wire` + `bm_pcap_inspect` + `bm_net_sim` | `25.6 KB` | HTTP/1.1 & RFC 6455 WS framing w/ smuggling guards, DNS/mDNS compression DoS guards, PCAP/BPF-lite flows, 3-hop AIMD/Gilbert-Elliott net sim & `window.__bloodmagic` (`0.78 ms` native Metal) |
-| **Transport Raft Studio** | `docs/web_transport_raft/` | `bm_raft_core` + `bm_quic_frame` + `bm_tls_record` + `bm_sdp_rtp` | `24.8 KB` | 5-node Raft consensus w/ split-brain safety, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto), SDP/RTP/RTCP jitter & `window.__bloodmagic` (`0.79 ms` native Metal) |
-| **AI Sandbox Studio** | `docs/web_ai_sandbox/` | `bm_tensor_ops` + `bm_bpe_token` + `bm_vector_ann` + `bm_expr_vm` | `27.8 KB` | F32/int8 tensor ops & RoPE, lossless byte-level BPE w/ UTF-8 & CRC32C, IVF-Flat vector ANN w/ recall@5, fuel-bounded BXVM v1 bytecode VM & `window.__bloodmagic` (`0.82 ms` native Metal) |
-| **Robotics SLAM Studio** | `docs/web_robotics_slam/` | `bm_pid_mpc` + `bm_astar_grid` + `bm_kinematics_6dof` + `bm_lidar_slam` | `29.0 KB` | Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK manipulator, 2D ICP/LogOdds/pose-graph SLAM & `window.__bloodmagic` (`1.01 ms` native Metal) |
-| **Spatial Master Studio** | `docs/web_spatial_master/` | `bm_spatial_hrtf` + `bm_dynamics_master` + `bm_pitch_time` + `bm_granular_synth` | `23.6 KB` | Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, phase-vocoder/WSOLA pitch-time, granular shimmer synth & `window.__bloodmagic` (`0.94 ms` native Metal) |
-| **Policy Mesh Studio** | `docs/web_policy_mesh/` | `bm_policy_eval` + `bm_token_claims` + `bm_rate_governor` + `bm_circuit_mesh` | `25.3 KB` | Explicit-deny RBAC/ABAC w/ CIDR & BMPE v1, wire-only JWS claims audit (redacted, caller supplies crypto), 4 rate limiters + Vegas AIMD, circuit-breaker mesh & `window.__bloodmagic` (`0.83 ms` native Metal) |
-| **Sci Compute Studio** | `docs/web_sci_compute/` | `bm_stats_prob` + `bm_linalg_dense` + `bm_opt_solver` + `bm_ode_sim` | `26.9 KB` | Statistical inference/OLS/bootstrap, LU/Cholesky/QR/Eig/SVD/pinv, BFGS/Nelder-Mead/2-phase Simplex LP, Lorenz/Kepler RK45/Verlet/stiff ODEs & `window.__bloodmagic` (`0.89 ms` native Metal) |
-| **Reach Mesh & Doors Studio** | `docs/web_reach_mesh/` | `bm_reach_core` + `bm_reach_kit` + `bm_reach_media` + `bm_reach_client` + `bm_reach_pairing` + `bm_reach_doors` + `bm_reach_wake` + `bm_reach_blobs` | `15.1 KB` | Carrier-neutral Reach wire contract (13 ALPNs, AcceptGate `4001..4009`, stand-alone Door, framing-only), 7-rule conformance kit, AES67/video RTP, ConnectRace, pairing custody, DoorSeatPool, WoL/Presence & Merkle blobs (`0.66 ms` native Metal) |
-| **Film Render Studio** | `docs/web_film_render/` | `bm_film_timeline` + `bm_motion_spring` + `bm_frame_render` + `bm_subtitle_caption` | `24.8 KB` | Programmable motion-film NLE (29.97 DF/60fps, precomps, CMX EDL/OTIO), closed-form springs & Catmull-Rom stagger, live 160x100 RGBA8 SDF rasterizer w/ FNV-1a locks, SRT/VTT karaoke captions & `window.__bloodmagic` (`0.72 ms` native Metal) |
-| **Broadcast Show Studio** | `docs/web_broadcast_show/` | `bm_mp4_isobmff` + `bm_mpeg_ts` + `bm_dash_hls` + `bm_osc_dmx` | `24.8 KB` | ISO BMFF/CMAF box muxer & seek, 188B MPEG-2 TS PAT/PMT/PES & 33-bit PTS wrap, BOLA+EWMA HLS/DASH ABR (`<!DOCTYPE` XXE guard), framing-only OSC/DMX512/Art-Net 4/sACN & `window.__bloodmagic` (`0.77 ms` native Metal) |
-| **Pipeline Ops Studio** | `docs/web_pipeline_ops/` | `bm_build_dag` + `bm_workflow_fsm` + `bm_config_toml` + `bm_template_ast` | `26.6 KB` | Content-addressed SHA-256 Kahn build DAG & critical path, durable CRC32C LIFO Saga FSM, 3-layer TOML/.env provenance (`[REDACTED]` secrets), XSS-safe sandboxed template AST & `window.__bloodmagic` (`0.69 ms` native Metal) |
-| **Industrial Bus Studio** | `docs/web_industrial_bus/` | `bm_modbus_wire` + `bm_nmea_gnss` + `bm_syslog_cef` + `bm_gcode_cnc` | `31.8 KB` | Framing-only Modbus RTU/TCP FC01..16 bank, NMEA-0183/UBX GNSS polar sky-plot (redacted coords), W3C `traceparent` waterfall & 5-class CEF PII redactor, CNC G-code arc-bulge lookahead & `window.__bloodmagic` (`0.78 ms` native Metal) |
-| **Audio Pro & Mastering Studio** | `docs/web_audio_master/` | `bm_audio_lufs` + `bm_audio_denoise` + `bm_audio_reverb` + `bm_audio_codec_pcm` + `bm_audio_input` + `bm_audio_io` + `bm_audio_meter` + `bm_audio_dsp_pro` | `30.7 KB` | ITU-R BS.1770-4/EBU R128 loudness & 4x true-peak normalizer, STFT Wiener/MMSE denoiser + 5-9 kHz de-esser + Hermite de-clicker, 8x8 Hadamard FDN reverb, BWF/RF64/Fixed-LPC lossless, PeakCache capture & 6-band RBJ EQ (`0.78 ms` native Metal) |
-| **Quant Ledger Studio** | `docs/web_quant_ledger/` | `bm_ledger_double` + `bm_orderbook_lob` + `bm_quant_risk` + `bm_fix_wire` | `29.0 KB` | Exact Int128 SHA-256 hash-chained double-entry ledger & FX residual sweep, FIFO L2 matching engine, BSM Greeks/IV/VaR/CVaR/MaxDD, redacted FIX 4.4 framing (`framing_only:true`) & `window.__bloodmagic` (`0.77 ms` native Metal) |
-| **Storage Engine Studio** | `docs/web_storage_engine/` | `bm_lsm_memtable` + `bm_prob_sketch` + `bm_consistent_ring` + `bm_wal_frames` | `31.2 KB` | LSM-Tree SSTable CRC32C & leveled compaction w/ tombstone GC, Blocked Bloom/HLL++/Count-Min/Quantile/MinHash, zone-aware Hash Ring + Maglev O(1) & 4KB slotted-page S3-FIFO cache (`0.70 ms` native Metal) |
-| **SIGINT SDR & RF Bus Studio** | `docs/web_sigint_sdr/` | `bm_sdr_iq` + `bm_rf_demod` + `bm_adsb_ais` + `bm_rf_channel` + `bm_rf_dsp` + `bm_fec_codec` + `bm_ble_gatt` + `bm_can_bus` | `30.4 KB` | Complex I/Q DDC/CIC/IRR/Welch waterfall, BPSK/QPSK/16-QAM/CPFSK + Costas CFO lock, Mode-S ADS-B CRC-24 1-bit repair & AIS `!AIVDM` (`framing_only:true`, redacted), Friis/Two-Ray/Fresnel/ITU-R link budget, RS/Viterbi FEC, BLE GATT & CAN-FD/DBC (`0.79 ms` native Metal) |
-| **Flight Control Studio** | `docs/web_flight_control/` | `bm_ekf_fusion` + `bm_lqr_dare` + `bm_mavlink_wire` + `bm_motion_traj` | `31.2 KB` | 250+ Primitives Milestone (`253/71`): Mahony AHRS + 9-state Joseph EKF w/ Mahalanobis GPS spoof gate, SDA DARE/LQR/LQG stabilization, MAVLink v2 (`framing_only:true`, redacted), 6-word Dubins + 7-seg S-curve (`0.75 ms` native Metal) |
-| **Crypto Wire Studio** | `docs/web_crypto_wire/` | `bm_asn1_x509` + `bm_cbor_cose` + `bm_aead_hkdf` + `bm_ssh_wire` | `31.3 KB` | Strict ASN.1 DER/X.509v3 (`framing_only:true`, redacted), RFC 8949 CDE CBOR & COSE_Sign1/Mac0, RFC 8439 ChaCha20-Poly1305 + HKDF-SHA256 (`secrets_redacted:true`), OpenSSH `SSHSIG` & `cert-v01` (`0.76 ms` native Metal) |
-| **Physics Sim Studio** | `docs/web_physics_sim/` | `bm_orbit_sgp4` + `bm_fdtd_wave` + `bm_spice_mna` + `bm_thermal_fem` | `30.2 KB` | NORAD TLE RK4+J2 ground-track & pass radar (redacted observer), 2D Yee FDTD Maxwell double-slit & dielectric waves, SPICE MNA AC Bode + Shockley diode transient, 2D Triangular P1 Thermal FEM (`0.76 ms` native Metal) |
-| **Formal Verify Studio** | `docs/web_formal_verify/` | `bm_sat_cdcl` + `bm_datalog_fixpoint` + `bm_smt_simplex` + `bm_wasm_validate` | `30.7 KB` | CDCL SAT 8-Queens/Petersen/PHP(5,4) w/ RUP proofs, stratified Datalog semi-naive fixpoint & provenance, exact-rational Simplex/Diff-Logic w/ Farkas UNSAT, zero-import WASM 1.0 validator + fuel VM (`0.60 ms` native Metal) |
-| **Genomics Bio Studio** | `docs/web_genomics_bio/` | `bm_seq_align` + `bm_phylo_tree` + `bm_rna_fold` + `bm_protein_chem` | `32.0 KB` | Studio #75 Milestone: Gotoh affine SW/NW + BLOSUM62 & FM-Index BWT, JC69/K2P NJ & UPGMA phylogeny w/ RF distance, Zuker MFE + McCaskill BPP RNA arcs/mountain, 6-frame ORFs + Kyte-Doolittle TM + Henderson-Hasselbalch pI (`0.77 ms` native Metal) |
-| **Mech Aero Studio** | `docs/web_mech_aero/` | `bm_truss_fea` + `bm_airfoil_panel` + `bm_lbm_cfd` + `bm_gjk_epa` | `32.0 KB` | 300+ API Packages Milestone (`302` pkgs): 2D Pratt/Warren/Cantilever FEA w/ Euler buckling, NACA 4-digit Hess-Smith panel Cp & RK2 streamlines, D2Q9 LBM CFD Karman wake & lid cavity, 2D/3D GJK/EPA/TOI (`1.22 ms` native Metal) |
-| **Algebra Compute Studio** | `docs/web_algebra_compute/` | `bm_bigint_nt` + `bm_poly_ntt` + `bm_sym_diff` + `bm_interval_arith` | `30.1 KB` | 8192-bit Karatsuba/Knuth-D/Miller-Rabin/Pollard-Rho/CRT/Tonelli-Shanks, exact radix-2 NTT over Z/998244353Z & redacted Shamir, symbolic AST diff/Taylor/Hessian, Interval Newton & 2D Moore-Skelboe B&B (`0.67 ms` native Metal) |
-| **Quantum Sim Studio** | `docs/web_quantum_sim/` | `bm_qubit_sim` + `bm_quantum_algos` + `bm_stabilizer_qec` + `bm_density_matrix` | `26.1 KB` | 12Q OpenQASM 2.0 statevector & CHSH `2*sqrt(2)`, Grover (`99.66%`)/QPE/Teleportation (`F=1.0`), 256Q CHP stabilizer & `d=5` Surface Code MWPM + Steane/Laflamme QEC, RK4 Lindblad Bloch sphere (`0.84 ms` native Metal) |
-| **Terminal 3D & GlyphFit Studio** | `docs/web_glyphfit/` | `bm_glyphfit_core` + `bm_glyphfit_charsets` + `bm_glyphfit_color` + `bm_glyphfit_sticky` + `bm_term_3d` + `bm_term_mesh_gen` + `bm_term_chart` + `bm_term_diff` | `30.6 KB` | Direction-aware 2x3 6D ShapeVector vs 1D density (`7.1–9.8x` edge sharpness gain, `752–897 FPS`, `4.58 MiB` RSS), 11 analytical charsets (`Sextant64` `64/64`, `Braille256`), 2-cluster K-Means RGBA + 8 palettes, `9 B/cell` sticky anti-flicker, zero-alloc terminal 3D, Braille charts & ANSI diff (`0.71 ms` Metal + `examples/glyphfit_bench` + `examples/term_gfx_bench`) |
-| **Edge ML Studio** | `docs/web_edge_ml/` | `bm_tensor_quant` + `bm_attn_kv` + `bm_mel_vad` + `bm_lora_adapt` | `22.4 KB` | Zero-alloc `Q8_0`/`Q4_0`/`Q4_K` quantization & RMSNorm/SwiGLU, Standard/NTK/YaRN RoPE + 8:2 GQA SlidingWindow KV-cache, `63.2 KiB` streaming 80-bin Log-Mel/MFCC/VAD, and hot-swap `r=4..16` LoRA bank + Temperature Scaling ECE & Recall@PrecisionFloor (`0.60 ms` Metal) |
-| **CAD & NURBS Geometry Studio** | `docs/web_cad_geom/` | `bm_halfedge_mesh` + `bm_delaunay_voronoi` + `bm_csg_bsp` + `bm_nurbs_cad` + `bm_nurbs_surf` + `bm_vector_path` + `bm_cad_constraints` + `bm_mesh_io` | `31.5 KB` | Half-edge Loop/Catmull-Clark/QEM/Taubin (Gauss-Bonnet `<1e-10`), Shewchuk exact Delaunay/CDT + clipped Voronoi CVT (`100%` PoU), 3D BSP CSG booleans + SAH BVH (`13.4x`), rational NURBS curves/surfaces, 2D vector booleans, LM sketch constraints & OBJ/STL/PLY I/O (`1.15 ms` Metal) |
-| **Compiler, SSA & Graph Studio** | `docs/web_compiler_ssa/` | `bm_cfg_ssa` + `bm_ssa_opt` + `bm_regalloc_ls` + `bm_bytecode_jit` + `bm_peg_parser` + `bm_graph_algos` + `bm_cron_sched` + `bm_schema_valid` | `29.7 KB` | CHK dominators & Cytron-Ferrante SSA, SCCP/GVN/ADCE/LICM passes w/ 100% equivalence proof, Linear Scan vs Chaitin-Briggs regalloc + `2.0x` DAG scheduler, `4.5 KiB` fixed-slab metered VM w/ `O(1)` 10k-deep `TailCall`, packrat PEG parser, Tarjan/Dinic graphs, cron & JSON Schema (`0.85 ms` Metal) |
-| **Vision, CV & Document Studio** | `docs/web_vision_cv/` | `bm_cv_edges` + `bm_cv_morph` + `bm_cv_homography` + `bm_cv_color_hdr` + `bm_image_cv` + `bm_qr_barcode` + `bm_pdf_mini` + `bm_color_profile` | `31.7 KB` | Zero-alloc Canny/Harris/Shi-Tomasi/FAST-9, Otsu/Sauvola/Morph/Union-Find CCL & bit-exact Meijster EDT, Hartley-DLT RANSAC + 2D FFT Phase Correlation, 5-op HDR/CLAHE/Bilateral/CIEDE2000, ISO QR/1D barcodes & `%PDF-1.4` xref (`1.74 ms` Metal) |
-| **SQL & Columnar DB Studio** | `docs/web_db_engine/` | `bm_sql_parse` + `bm_rel_plan` + `bm_mvcc_txn` + `bm_columnar_vec` + `bm_fulltext_index` + `bm_btree_kv` + `bm_sql_lite` + `bm_json_query` | `23.8 KB` | Pratt SQL parser/type-checker w/ exact spans & roundtrip parity, System-R bitmask DP join optimizer & equi-depth histograms, PostgreSQL-style MVCC/SSI catching Write Skew & Phantom anomalies, zero-alloc `1024`-row vectorized HashAgg/RadixJoin w/ RLE/Dict/Delta codecs, BM25F full-text, B+Tree KV & JSONPath (`0.59 ms` Metal) |
-| **Codec Lab Studio** | `docs/web_codec_lab/` | `bm_lz_match` + `bm_ans_entropy` + `bm_bwt_mtf` + `bm_wavelet_codec` | `28.3 KB` | Zero-alloc Greedy/Lazy/Optimal-DP LZ77 w/ pre-trained dict boost (`>2x`), 32-bit `rANS4`/`tANS`/Order-1 within `<0.05 b/sym` of Shannon `H(X)` (`>2x–3x` vs Huffman), `O(n)` SA-IS BWT+MTF+RLE0 (Fibonacci 2-run theorem, `>85–90%` MTF zeros), and 2D Mallat CDF 5/3 (`0`-err lossless) & CDF 9/7 prefix-truncatable progressive bitplane wavelet codec (`1.18 ms` Metal) |
-| **Sparse PDE Studio** | `docs/web_sparse_pde/` | `bm_sparse_csr` + `bm_krylov_solve` + `bm_spectral_graph` + `bm_multigrid_pde` | `31.8 KB` | Zero-alloc sparse CSR/RCM (`15.6x` bandwidth collapse) & exact `IC(0)`/`ILU(0)`, preconditioned CG/BiCGSTAB/GMRES(m) (`6.2x–12.4x` to `<1e-12`), Lanczos Fiedler + Cheeger bounds + Chebyshev heat-kernel `exp(-tL)`, and 5-level `O(N)` Geometric Multigrid V/W/FMG (`rho < 0.08`, `235x` over RBGS, `O(h^2)`, `0.94 ms` Metal) |
-| **Bayes + Causal Studio** | `docs/web_bayes_causal/` | `bm_kalman_pf` + `bm_changepoint` + `bm_mcmc_hmc` + `bm_causal_dag` | `31.3 KB` | Zero-alloc Merwe UKF / RTS backward smoother (`>=2.2x` MSE cut) / Kitagawa-Gordon SIR Particle Filter, Adams-MacKay BOCPD (`<=4` steps) + bit-exact PELT + `>=90%` split conformal bands, Symplectic Leapfrog HMC/NUTS (`|dH|<1e-3`, Split-Rhat `<1.05`), and Pearl 64-node Bayes-Ball d-separation resolving Simpson's Paradox via Backdoor/Frontdoor/Doubly-Robust AIPW (`0.77 ms` Metal) |
-| **Sim + Reliability Studio** | `docs/web_sim_reliability/` | `bm_des_sim` + `bm_queue_net` + `bm_petri_net` + `bm_reliability_ft` | `27.8 KB` | Zero-alloc deterministic DES min-heap FEL & 95% Student-t batch-means CIs, overflow-free Erlang-B/C + Jackson Open & exact Closed Gordon-Newell MVA w/ ABA/BJB bounds, GSPN vanishing-state elimination + CTMC uniformization & P-invariants, and exact 5-component bridge Fault Tree MOCUS MCS, Birnbaum/FV/RAW importance, median-rank Weibull fit & repairable Markov 2-of-3 availability (`0.45 ms` Metal) |
-| **Channel Code Studio** | `docs/web_channel_code/` | `bm_ldpc_bp` + `bm_polar_code` + `bm_turbo_bcjr` + `bm_rateless_lt` | `31.5 KB` | Zero-alloc QC-LDPC Tanner Layered/SPA/NMS Belief Propagation (`0` 4-cycles), Arikan `N=256` Bhattacharyya channel polarization & CRC-11 CA-SCL (`L=8`), 3GPP LTE 8-state RSC Turbo BCJR Log-MAP w/ live EXIT Chart tunnel staircase, and Raptor-Lite Robust Soliton peeling + GF(2) inactivation recovering `42%` burst erasures at `+0%` overhead (`0.53 ms` Metal) |
-| **Manifold Opt Studio** | `docs/web_manifold_opt/` | `bm_ipm_qp` + `bm_admm_cone` + `bm_mip_bnb` + `bm_mincost_flow` | `31.8 KB` | Full-bleed 3D raymarched optical instrument (WebGL2 GLSL ES 3.00 + Metal bloom/ACES) with live `Shift+Drag` 3D sculpting: Mehrotra IPM QP central path in glass paraboloid (`gap 5.9e-10`), refractive Lorentz cone ADMM Moreau beams (`1.4e-17` ortho), Gomory laser-cut MILP crystal polytope (`0%` gap) & Johnson-potential min-cost flow + Hungarian loom (`2.17 ms` Metal) |
+## Quick start
 
-## Repository Layout
-
-```text
-bloodmagic/
-├── libs/
-│   ├── core/          21 foundational crates (bm_core, bm_theme, bm_layout, bm_plugin, bm_effects, bm_signals, bm_anim, bm_a11y, bm_verify, bm_parallel, bm_app, bm_storybook, bm_perf_lab, bm_tokens, ...)
-│   ├── gpu/           54 GPU, WGSL, font, optics, vector & 3D crates (metal, bm_gpu, bm_platform_gpu, bm_render_graph, bm_atlas_pack, bm_wgsl*, bm_optics, bm_font, bm_type, bm_text_shaper, bm_text_gpu, bm_ui_draw, bm_typeset, bm_stage_fx, ...)
-│   ├── ui/            40 interactive UI, data-viz, editor & local-first crates (bm_studio, bm_chrome, bm_dock, bm_forms, bm_charts, bm_nodegraph, bm_table, bm_richtext, bm_crdt_text, bm_query, ...)
-│   ├── ffi/            2 host ABI & sandbox crates (bm_cabi v4, bm_plugin_wasm)
-│   ├── audio/          8 real-time DSP & sound crates (bm_audio, bm_sound, bm_drone, bm_voice_fx, ...)
-│   ├── instruments/   15 tactile hardware & anthology crates (bm_splitflap, bm_patchbay, bm_lidar, bm_controls, bm_terminal, ...)
-│   ├── magic/          5 kinetic Magic Page crates (bm_magic_motion, bm_magic_instruments, bm_magic_looks, bm_magic_map, bm_magic_world)
-│   ├── maps/           Coordinates, tiles, terrain, change detection, field observations, star fields and plans (bm_geo, bm_map_tiles, bm_map_vector, bm_map_topo, bm_map_time, bm_map_signals, bm_field_data, bm_geotiff, bm_map_galaxy, bm_map_plans, bm_map_workspace)
-│   └── cinema/         3 programmatic video, motion-design & 3D cinema crates (bm_cinema_core, bm_motion_script, bm_scene_dsl)
-├── tools/             Project scaffolding, shader compilation, Storybook and API generation
-├── examples/          58 Blood examples + gpui_host_demo (Rust/GPUI)
-├── rust/              bloodmagic-gpui safe Rust & GPUI integration crate
-├── docs/              Browser studios, Storybook, generated API reference and guides
-├── scripts/           compile_wgsl.sh, package_app.sh, bake_entity.py
-└── web/               freestanding WASM build harness
-```
-
-## Workspace packages
-
-### 163 libraries and 4 tools
-
-#### UI components, typography, portable shaders and host integration
-
-| Package | Role | Dependencies |
-| --- | --- | --- |
-| `bm_theme/` | **Theme tokens and motion** for PostIndustrial, Dark Aero, Obsidian Dark, Paper Light, Swiss Minimal and High Contrast. Includes edge profiles, contrast checks and critically damped motion. | Pure Blood (`caps: []`) |
-| `bm_plugin/` | Zero-alloc (`caps: []`) **typed capability-scoped plugin registry**, deterministic lifecycle hook dispatcher & theme-aware extension contracts | `bm_theme` (`caps: []`) |
-| `bm_layout/` | Zero-alloc (`caps: []`) **single-pass flexbox, split-pane & constraint geometry solver** over flat `f32` rect arenas | Pure Blood (`caps: []`) |
-| `bm_chrome/` | Zero-alloc **window chrome, dockable tab strips, status bars & `Cmd+K` boundary-aware fuzzy command palette** with Apple Silicon Metal GPU renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_gpu`, `bm_type`, `bm_layout` |
-| `libs/ui/bm_studio/` | **Shared studio panels and typography** for Metal canvases. Includes headers, animated tabs, fixed-point readings and packed draw commands. | `bm_theme`, `bm_ui_draw`, `bm_text_gpu` |
-| `bm_charts/` | Persistent zero-realloc **4-pane GPU data-viz & telemetry charting engine**: 256-pt streaming area/spline + EMA, 1-2-5 Wilkinson ticks, 64-bar OHLCV candles, 8×3 spring latency bars & 32×16 bilinear thermal heatmap | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_gpu`, `bm_type` |
-| `bm_nodegraph/` | Pure-Blood (`caps: []`) **spatial DAG node-graph core** (cubic Bezier routing, magnetic port snapping, BFS cycle rejection, marquee select, undo/redo, minimap) + Apple Silicon Metal GPU compute renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_gpu`, `bm_type` |
-| `bm_richtext/` | Pure-Blood (`caps: []`) **100,000-line `O(1)` virtualized rich-text / code & structured log editor core** (11-kind syntax tokenizer, critically-damped spring caret, `Cmd+F` search, undo/redo) + single-pass Metal GPU renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_type` |
-| `bm_table/` | Pure-Blood (`caps: []`) **100,000-row virtualized sortable, filterable, column-resizable data grid & hierarchical tree-table core** + single-pass Metal GPU compute renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_type` |
-| `bm_font/` | Cross-platform **zero-CoreText, zero-FFI (`caps: []`) pure-Blood TrueType/WOFF2 font loader, shaper, analytic Bezier R8 rasterizer & shelf atlas packer** feeding `bm_type` GPU JFA SDF (`OpenMono` OFL fonts bundled in `bm_font/assets/`) | `font_raster` (`woff`, `shape`, `font`, `brotli`) |
-| `bm_optics/` | **Single-source WGSL (`shaders/bm_optics.wgsl`) physical edge-refraction, Snell chromatic dispersion & Fresnel liquid-glass material engine** with in-process pure-Blood `bnaga` 4-target cross-compilation (Metal 2.4 MSL, Vulkan SPIR-V `0x07230203`, DX12 HLSL SM 5.1, WebGPU WGSL), checked-in `generated/bm_optics.{metal,spv,hlsl}`, `scripts/compile_wgsl.sh` & zero-alloc Metal compute renderer | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
-| `bm_dock/` | Pure-Blood docking / tiling **multi-pane binary split-tree window manager & tab-strip primitive** (`src/dock.blood`, WASM-ready) + single-pass Apple Silicon Metal GPU compute renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_type` |
-| `bm_forms/` | Pure-Blood **accessible form controls**: validated text inputs, OKLCH/HSV perceptual color picker, numeric scrubbers, searchable multi-tag combobox, spring check/radio groups + Metal GPU compute renderer | `bm_ui_draw`, `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin` |
-| `bm_overlay/` | Pure-Blood **cascading context menus, collision-aware popovers, focus-trapped modal dialogs & slide-over drawers, and hover-delay rich tooltips** + Metal GPU renderer | `bm_ui_draw`, `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
-| `bm_timeline/` | Pure-Blood **multi-track keyframe, playhead scrubbing, cubic Bezier easing curve & clip sequencer** + single-pass Metal GPU compute renderer | `bm_ui_draw`, `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
-| `bm_app/` | **Unified declarative application shell & extensible plugin runtime** composing `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock` & `bm_forms` (zero Metal/ObjC imports in `src/`) | `bm_theme`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_forms` |
-| `bm_vector/` | Pure-Blood **2D vector paths, polygon triangulation with holes** (vendored MIT `bleeding-earcut` v0.1.0, `LICENSE.bleeding_earcut`), stroke expansion, linear/radial gradients, 33-icon UI library + Metal tiled compute triangle renderer | `math`, `metal` |
-| `bm_wgsl/` | **4-shader single-source WGSL core primitive pipeline** (`surface_card`, `chart_primitives`, `node_wire`, `table_cell`) compiled via pure-Blood `bnaga` to Metal `.metallib`, Vulkan SPIR-V (`0x07230203`), DX12 HLSL & WebGPU WGSL | `bm_theme`, `metal`, `bm_core`, `bm_gpu`, `bnaga` |
-| `bm_devtools/` | Pure-Blood **`Cmd+Shift+I` UI inspector core** (`caps: []`): box-model overlay, `FocusTree` tab-order visualizer & modal focus trap, WCAG AA/overlap/clip audit & 120-frame GPU waterfall profiler + Metal overlay renderer | `bm_ui_draw`, `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
-| `bm_cabi/` | Stable MIT **C-ABI v4 host bridge** (`libbm_cabi.dylib`, `include/bm_gpui.h`, `BM_ABI_VERSION=4`): **10 live Metal widgets** with four host themes, **`bm_surface_get_mtl_texture` / `bm_surface_get_iosurface_ref` zero-copy handles** (`10/10` active) & **bidirectional `bm_signals` event bridge** (`bm_surface_sync_signal`/`get_signal`/`poll_signal_events`) | `metal`, `bm_core`, `bm_gpu`, `bm_theme`, `bm_layout`, `bm_plugin`, `bm_type`, `bm_charts`, `bm_nodegraph`, `bm_optics`, `bm_dock`, `bm_timeline`, `bm_devtools`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_effects`, `bm_signals` |
-| `rust/bloodmagic-gpui/` | Standalone MIT **safe Rust + optional GPUI `Render` crate for ABI v4** (`BloodSurface`, `SurfaceHost`/`HeadlessHost`, `SignalBinding`/`SignalEvent`, `BloodMagicView`) wrapping `libbm_cabi.dylib` | Rust (`gpui` optional) |
-| `bm_effects/` | Pure-Blood (`caps: []`) **UI `service` + composable `layer`/middleware/`bundle` context**, true **`linear struct` compile-time safety guards** (`FocusTrapGuard`, `UndoTxGuard`, `FrameScopeGuard`), `requires`/`ensures` contracts & scoped `std.mem.Arena` scratch helpers (`2.09 ns` linear guard) | `bm_theme`, `bm_plugin` |
-| `bm_verify/` | **Formal verification, property fuzzing & `blood bench` gate** (`pkg/verify`): `verify.property` across `bm_theme`/`bm_layout`/`bm_vector`/`bm_dock`, exhaustive `bm_dock` `Model` + `sp.conform` proofs & `verify.breaks` mutation checks | `bm_theme`, `bm_layout`, `bm_dock`, `bm_vector`, `verify` |
-| `bm_parallel/` | **`@derive(std.SoA)` columnar UI arenas, portable `std.simd` (`f32x4`) batch hit-test (`2.60×`) & sRGB luma (`4.24×`), structured concurrency** (`scope`/`fork`/`par_for_chunks_mut`/`par_map_dynamic`/`with_timeout`/`race`, **`6.58×`** 100K-row filter) & `PoolTasks` / `Tasks.Deterministic` + `SimClock` replay parity | `bm_theme`, `bm_layout` |
-| `bm_signals/` | Pure-Blood (`caps: []`) **glitch-free depth-bucketed reactive DAG** (`SignalId`, `DerivedId`, `90.94 ns` diamond flush, `@budget(max_heap_allocs: 0)` propagation), **`linear` `SubscriptionGuard`/`BatchTxGuard`**, `requires`/`ensures` contracts & `pkg/verify` proofs | `verify` |
-| `bm_anim/` | **Interruptible critically-damped springs, FLIP rect morphs & scroll momentum/rubberband** in `@derive(Copy, std.SoA)`, portable `std.simd` `f32x4` (**`5.45×`** speedup at 16K springs), `bm_effects` `WithReducedMotion` snap & `SimClock` replay tests | `bm_theme`, `bm_layout`, `bm_effects` |
-| `bm_a11y/` | Pure-Blood (`caps: []`) **ARIA semantic accessibility tree** (28 roles, roving tabindex, modal trap, WCAG contrast audit, `1.1 µs` 256-node hit-test), **`bm_effects` `FocusService`/`AnnouncerService` + `linear` `LiveRegionGuard`**, C11 `include/bm_a11y.h` header & `verify.property` proofs | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
-| `bm_canvas_pro/` | Pure-Blood (`caps: []`) **infinite pan/zoom 2D spatial canvas** (`Camera2D`, exact zoom-to-cursor, `@derive(std.SoA)` + SIMD `f32x4` frustum culling `16K` in `6.2 µs`, snap guides, 8-handle resize & `verify.property` proofs) | `bm_theme`, `bm_layout`, `verify` |
-| `bm_markdown/` | Pure-Blood (`caps: []`) **incremental streaming CommonMark/GFM parser & virtualized rich-doc engine** (`O(tail)` `append_chunk` `854 ns`, `32.5 ns` viewport slice, 160-trial `verify.property` stream equivalence) | `bm_theme`, `bm_layout`, `verify` |
-| `bm_tree/` | Pure-Blood (`caps: []`) **100K-node virtualized outliner / file explorer** (`40B` nodes, ancestor-preserving fuzzy filter, multi-select, cycle-safe `Before`/`Inside`/`After` move, `2.71 ns` slice, `Model` + `verify.breaks` proofs) | `bm_theme`, `bm_layout`, `verify` |
-| `bm_toast_sheet/` | **Physics-stacked swipe-to-dismiss toast manager, `CancelToken` task progress queue & 4-edge snap-detent drawers/sheets** (`6.48 ns` snap, `bm_anim` springs, `WithReducedMotion`, `linear` `ToastGuard`/`SheetOpenGuard` & `SimClock` tests) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_anim` |
-| `bm_wgsl_suite/` | **5-shader single-source WGSL core primitive suite** (`dock_pane`, `form_control`, `overlay_surface`, `timeline_track`, `devtools_overlay`) compiled in-process via pure-Blood `bnaga` (`36.6 µs`) -> Metal `.metallib` (`41–301 µs`), Vulkan SPIR-V, DX12 HLSL & WebGPU WGSL | `bm_theme`, `metal`, `bm_core`, `bm_gpu`, `bnaga` |
-| `bm_text_shaper/` | Pure-Blood (`caps: []`) **zero-CoreText UTF-8 grapheme cluster segmenter, UAX #14 line breaker, kerning/ligatures & dynamic LRU shelf glyph atlas** (`15.07 ns` hit, 4 `verify.property` fuzz proofs) over `bm_font` | `bm_font`, `bm_theme`, `bm_layout`, `verify` |
-| `libs/gpu/bm_text_gpu/` | **Shaped text for Metal and WGSL** with an R8 glyph atlas, 16×16 tile binning, Inter, JetBrains Mono and optional IBM Plex Sans Condensed. `push_readout_top` reuses cached digits for changing values. | `bm_font`, `font_raster`, `metal`, `bm_core`, `bm_gpu`, `bnaga`, `verify` |
-| `libs/gpu/bm_ui_draw/` | Pure-Blood (`caps: []`) **unified single-WGSL UI renderer** (square, chamfered and rounded panels, `Quad` with analytic `erf()` shadows, `Tri`, cubic `Stroke`, `Picture`, `Glyph`, linear premul alpha) compiled via `bnaga` to MSL/SPIR-V/HLSL/WGSL (`425.4 ns` 256-quad encode; inspired by CC0 `angiogram`) | `bm_theme`, `bnaga`, `abi`, `verify` |
-| `libs/gpu/bm_typeset/` | Pure-Blood (`caps: []`) **multi-run styled paragraph typesetter** with bidi levels, tabular-figure locking, hanging indents, orphan fill & role slicing feeding `bm_text_gpu` (`11/11`, `9.49 µs` 1KB; inspired by CC0 `blood-note`) | `verify` |
-| `libs/gpu/bm_stage_fx/` | Pure-Blood (`caps: []`) **auto-zoom camera, spring pointer trail, callout bubbles & astronomical sky/sun/moon-phase parallax shader prelude** (`8/8`, `126.8 ns` zoom, `747.9 ns` sky; inspired by MIT `bloodshot` + `lull`) | `math`, `motion`, `color`, `verify` |
-| `bm_storybook/` | Pure-Blood (`caps: []`) **component story registry, edge previews, live `provide` theme and motion audit & RGBA visual diff gate** (FNV-1a hash, max channel delta, `verify.property` proofs) + static zero-CDN `docs/storybook/` | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `verify` |
-| `bm_ime_input/` | Pure-Blood (`caps: []`) **IME composition state machine, dead keys, multi-touch gestures & chorded keymap trie** (`27.3 ns` chord lookup, `29.9 ns` gesture step, 2 `verify.property` proofs) | `bm_layout`, `bm_text_shaper`, `verify` |
-| `bm_clipboard_dnd/` | Pure-Blood (`caps: []`) **typed MIME clipboard (`ClipboardService` + layers), spring drag ghosts & `linear` `DragSessionGuard`**, C11 `include/bm_clipboard_dnd.h` header (`2.05 ns` negotiate, `88.3 ns` 64-target drag step) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_anim`, `verify` |
-| `bm_multiwindow/` | **DPI-aware multi-monitor topology, ProMotion pacing, tear-off `bm_dock` pane -> OS window -> re-dock & FNV-1a session restore** (`579.3 ns` tear-off/re-dock, `Model` + `verify.breaks` proofs) | `bm_theme`, `bm_layout`, `bm_dock`, `verify` |
-| `bm_platform_gpu/` | Pure-Blood (`caps: []`) **cross-platform GPU backend contract & 4-target shader validator/reflector** (binary SPIR-V `0x07230203`, DX12 HLSL, Metal MSL, WebGPU WGSL over all 10 `bnaga` shaders, `15.0 µs` check) + C11 vtable `include/bm_platform_gpu.h` | `verify` |
-| `bm_chat_stream/` | Pure-Blood (`caps: []`) **AI streaming conversation surface over native `md` + `mermaid` + `math.tex`**: collapsible reasoning, `CancelToken` tool calls, `10K`-turn virtual slice (`134 ns`), `bm_effects.AnnouncerService` & `verify.property` | `bm_theme`, `bm_layout`, `bm_effects`, `bm_anim`, `md`, `mermaid`, `math.tex`, `verify` |
-| `bm_diff_viewer/` | **Code diff & review viewer over native `diff` + `syntax` + `fuzzy`**: unified/side-by-side hunks, staging, patch roundtrip, inline comments & `3.47 ns` virtual slice | `bm_theme`, `bm_layout`, `diff`, `syntax`, `fuzzy`, `verify` |
-| `bm_data_inspector/` | Pure-Blood (`caps: []`) **structured data & binary header inspector over native `std.json` + `toml` + `yaml` + `binfmt` + `fuzzy`**: breadcrumbs, Mach-O/ELF/PE summaries, hex dump (`282 ns/row`) & 180-trial `verify.property` | `bm_theme`, `bm_layout`, `toml`, `yaml`, `binfmt`, `fuzzy`, `verify` |
-| `bm_agent_canvas/` | **Multi-agent workflow DAG & Gantt trace board over native `graph` + `fuzzy` + `bm_signals`**: toposort, cycle rejection, Tarjan SCC, critical-path ms (`1.32 µs`), token/cost rollups & `verify.property` | `bm_theme`, `bm_layout`, `bm_signals`, `graph`, `fuzzy`, `verify` |
-| `bm_grid_sheet/` | Pure-Blood (`caps: []`) **formula spreadsheet & pivot grid over native `decimal` + `csv` + `graph` + `bm_signals`**: A1 refs, `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`IF`, cycle rejection, fill handle, freeze panes (`5.0 µs` 64-cell recalc) | `bm_theme`, `bm_layout`, `bm_signals`, `decimal`, `csv`, `graph`, `verify` |
-| `bm_calendar_gantt/` | **Resource scheduler & Gantt dependency planner over native `graph` + `time`**: FS/SS CPM slack & critical path (`2.14 µs`), conflict scan (`4.32 µs`), recurrences & TZif v3 DST day snapping | `bm_theme`, `bm_layout`, `graph`, `time`, `verify` |
-| `bm_chart_3d_geo/` | **Data-viz v2 over native `math` + `color` (Oklab/P3) + `kmeans`**: axial hexbin (`154.6 µs`/16K), 3D orbit projection, clustering & Viridis/Plasma/Turbo choropleth ramps | `bm_theme`, `bm_layout`, `math`, `color`, `kmeans`, `verify` |
-| `bm_scene3d_gltf/` | Pure-Blood (`caps: []`) **ready-asset glTF 2.0 / GLB viewer core over native `math` + `materials` (OpenPBR) + `color` + `std.json`**: world transforms (`5.87 µs`/64 nodes), clips & ray-AABB pick (`364 ns`) | `bm_theme`, `bm_layout`, `math`, `materials`, `color`, `verify` |
-| `bm_crdt_text/` | Pure-Blood (`caps: []`) **RGA collaborative text & LWW-register map CRDT** with out-of-order causal buffering, remote cursors, tombstone GC checks & 200-trial 3-peer `verify.property` SEC convergence proof (`7.79 µs` delta merge) | `bm_theme`, `bm_layout`, `verify` |
-| `bm_state_persist/` | Pure-Blood (`caps: []`) **local-first snapshot & WAL engine over native `cbor` RFC 8949 + `verify`**: deterministic envelopes, framed WAL recovery, branching `HistoryTree`, schema migrations & `MemFs` crash-recovery tests (`553 ns` branch walk) | `bm_theme`, `bm_effects`, `cbor`, `verify` |
-| `bm_query/` | **Reactive async data-fetching & cache invalidation engine over native `cache` + `schedule` + `bm_effects` + `bm_signals`**: SWR windows, tag/prefix invalidation, in-flight dedupe, optimistic `UndoTxGuard`, `CancelToken`/`with_timeout` & `SimClock` (`5.81 ns` cache hit) | `bm_effects`, `bm_signals`, `cache`, `schedule` |
-| `bm_render_graph/` | Pure-Blood (`caps: []`) **declarative frame render-graph compiler over native `gpu` + `graph` + `ui.render_plan` + `verify`**: RAW/WAW/WAR hazard edges, dead-pass culling, barrier insertion, transient aliasing, `linear PassEncoderGuard` & `PassTiming` (`2.17 µs` 16-pass compile) | `gpu`, `graph`, `ui.render_plan`, `verify` |
-| `bm_atlas_pack/` | Pure-Blood (`caps: []`) **multi-page GPU texture & 33-icon SDF atlas manager over native `gpu.LruIndex` + `verify`**: Skyline & Guillotine packing, mip-chain budgets, `linear AtlasPageGuard` dirty-rect uploads & non-overlap proof (`7.96 ns` hit fastpath) | `gpu`, `verify` |
-| `bm_plugin_wasm/` | Pure-Blood (`caps: []`) **capability-gated WASM plugin host contract & fuel/step-budget ABI over native `abi` (`@derive(abi.C)`) + `bm_plugin` + `bm_effects`**: 0-import enforcement, cap ceiling, trap quarantine, hot-reload rollback, `linear WasmInvokeGuard` & C11 header (`1.75 ns` cap check) | `bm_theme`, `bm_plugin`, `bm_effects`, `abi`, `verify` |
-| `bm_perf_lab/` | Pure-Blood (`caps: []`) **automated regression & quality gate suite over `bm_storybook` + `std.simd` `f32x4`**: WASM 0-import & tier-size validator, frame/memory micro-budgets, SIMD RMSE/PSNR visual diff, noise-floor hysteresis & coverage checker (`19.88 ns` WASM audit) | `bm_theme`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_storybook`, `verify` |
-| `bm_cli_scaffold/` | [Starter generator](tools/bm_cli_scaffold/README.md) for desktop, native + WASM, and GPUI projects. Use `--out` with a fresh directory. | Pure Blood (`caps: [.Env, .Fs, .Stdio]`) |
-| `bm_browser_check/` | [Browser migration check](tools/bm_browser_check/README.md) for shared Blood views. Run `blood test bm_browser_check` before shipping a studio. | Pure Blood (`caps: [.Env, .Fs, .Stdio]`) |
-| `bm_docgen_cli/` | Generates the searchable [API reference](https://voidfab.github.io/bloodmagic/api/) from the libraries in `libs/`. | `bm_docgen`, `bm_storybook` |
-| `bm_wgsl_codegen/` | Compiles nine registry shaders to WGSL, Metal, SPIR-V and HLSL. Run `./scripts/compile_wgsl.sh` before the full native suite. | `bm_wgsl`, `bm_wgsl_suite` |
-| `bm_storybook_codegen/` | [Build or check the browser catalog](docs/guides/industrial-components.md#check-the-hosted-docs), the SVG sprite sheet and 18 reference panels from the Blood libraries. | `bm_storybook`, `bm_theme`, `bm_ui_draw`, `bm_font`, `bm_wm`, `bm_icon_pack` |
-| `libs/magic/bm_magic_motion/` | Pure-Blood (`caps: []`) **Magic Page motion primitives over native `motion` + `verify`**: CRT `Boot`, circular `Arm` wavefront skin-flip w/ continuous mid-flight reversal, `FlingDeck`/`Coast`, 4-corner `FocusBracket`/`ValueKeys` & `.cues` `CueSheet`/`Flow` (`10/10`, `373.6 ns` wavefront) | `motion`, `verify` |
-| `libs/magic/bm_magic_instruments/` | Pure-Blood (`caps: []`) **Magic Page kinetic instruments over native `math` + `motion` + `std.simd`**: `RingInstrument`/`RingStack`, `TrackPlot`/`Callout`, woven `Iris`, **2,000-dot SoA+SIMD `f32x4` `Swarm` (`7.15 µs`)**, `Skein`, 7-piece `Reticle`, `WireRoute`, `Well`, `ReadingBand`, `WaitingLine` & `Alarm` (`9/9`) | `math`, `motion`, `verify` |
-| `libs/magic/bm_magic_looks/` | Pure-Blood (`caps: []`) **Magic Page visual looks & hand-overs over native `color` + `math`**: dual `Skins`/`Crossing`, `FanDial`, `Bone` & `Halftone` dot screens, 5×7 `DotType` & `SliceCut`, `LayerTilt`, `MacroCam` 3×3 homography (`484.5 ns`), `Relief`/`GlassSlab`, `RainMask`, `SwitchOff`/`Shatter` & `RiseChart` (`9/9`) | `color`, `math`, `verify` |
-| `libs/magic/bm_magic_map/` | Pure-Blood (`caps: []`) **Meridian Island procedural map & multi-feed wall over native `noise` + `graph` + `color` + `math`**: `IslandField`/`Bathymetry`, `Survey`, `Isolines`/`TerrainLift`, `LabelDodger`, `Zones`/`Targets`, A* `Route`, `Footprint`, 1→7 `HexSplit` & 1+6 `FeedWall`/`FeedLooks` (`8/8`) | `noise`, `graph`, `color`, `math`, `verify` |
-| `libs/magic/bm_magic_world/` | A `world.toml` loader, layout checks and deterministic data for the four Magic Console pages. Includes `industrial_bench`, `obsidian_bench` and `foundry_bay`. | `bm_theme`, `bm_layout`, `toml`, `color`, `verify` |
-| `libs/maps/bm_geo/` | WGS 84, NAD83(2011), ITRF, Web Mercator, UTM, ECEF and local ENU. Coordinate epochs, NGS geoid grids, height checks, affine rasters, station and offset, LAS 1.2–1.4 records. | Pure Blood (`caps: []`) |
-| `libs/maps/bm_map_tiles/` | PMTiles v3 header, Hilbert index, bounded byte ranges, gzip and Zstandard archives, tile raster extents, projections, wrapped viewport culling and LRU cache. | `bm_geo`, `gpu`, `math`, `verify` |
-| `libs/maps/bm_map_vector/` | Bounded MVT geometry and attribute decoding. Geographic A* routing from source junctions and directed or two-way links. | `bm_geo`, `graph` |
-| `libs/maps/bm_map_plans/` | Calibrated drawings, metric fixture mounts, floor elevations, clipped sections, orthographic and perspective wireframes. | — |
-| `libs/maps/bm_map_topo/` | Terrain profiles, triangulated sightlines, cut and fill integrals, Horn gradients on oriented grids, Terrarium and Terrain RGB, procedural heightfields, hillshade, contours, band composites and Metal helpers. | `bm_geo`, `noise`, `color`, `math`, `verify` |
-| `libs/ui/bm_field_studies/` | [Shared interactive views](docs/guides/field-studies.md) over `bm_riser`, `bm_swarm`, `bm_drift` and `bm_lineage`. `bm_folio` handles portable drawing, type, PNG and lossless multipage PDF. |
-| `libs/ui/bm_route_trace/` | [Interchange](docs/guides/interchange.md) links a draggable marker, time-distance chart and space-time section. [Embed the route strip](https://voidfab.github.io/bloodmagic/storybook/?story=bm_route_trace) with a WGS 84 or local metre schedule. |
-| `libs/core/bm_stored_zip/` | Bounded reader and deterministic writer for stored ZIP32 files with checksums and reusable output storage. | None |
-| `libs/maps/bm_blueprint/` | [Registered vector drawings](docs/guides/workspace.md#embed-a-layer-tree), storeys, zones and mounted equipment. | `bm_map_plans` |
-| `libs/ui/bm_blueprint_view/` | Project and pick a placement in an exploded building or recover its registered position. | `bm_blueprint`, `bm_folio`, `bm_project` |
-| `libs/ui/bm_layer_tree/` | Choose, fold, move, hide and fade project layers with keyboard or pointer input. | `bm_project`, `bm_surface` |
-| `libs/maps/bm_cloud_section/` | [Measure a cross section](docs/guides/workspace.md#section-a-cloud-in-blood) in the local frame of a LAS or LAZ scan. | `bm_point_cloud`, `bm_geo` |
-| `libs/maps/bm_route_profile/` | Read GPX and GeoJSON, locate positions along the ellipsoid and [measure elevations in a raster window](docs/guides/workspace.md#read-a-route-in-a-component). | `bm_geo`, `bm_geotiff`, `xml` |
-| `libs/ui/bm_section_view/` | Draw terrain, paths and point cloud sections with linked profiles. | `bm_route_profile`, `bm_cloud_section`, `bm_point_view`, `bm_folio`, `bm_geo`, `bm_surface` |
-| `libs/ui/bm_workspace/` | Share native and browser controls for building plans, trails and point clouds. | `bm_blueprint_view`, `bm_section_view`, `bm_layer_tree`, `bm_project` |
-| `libs/maps/bm_project/` | [Portable field projects](docs/guides/workspace.md#read-and-save-projects-in-blood), source verification, layer editing, annotation history and review archives. | `bm_map_workspace`, `bm_stored_zip` |
-| `libs/maps/bm_map_workspace/` | [Project Workspace](docs/guides/workspace.md) with ordered layers, inherited visibility and opacity, local XYZ projection and picking a point on a known plane. | None |
-| `libs/maps/bm_map_signals/` | [Field Signals](docs/guides/signals.md) with gap-aware time windows, peak preservation, measurement freshness, WGS 84 station bearings, polar LiDAR returns and radar beam geometry. | None |
-| `libs/maps/bm_geotiff/` | Read georeferenced elevation windows from strips or tiles, including nodata and validity masks. | `bm_geo` |
-| `libs/maps/bm_field_data/` | Load radar volumes and observations, index series, attach terrain and pair radar rays with station clocks. | `bm_geo`, `bm_geotiff`, `bm_map_signals`, `bm_recording` |
-| `libs/ui/bm_field_signals/` | [Field Signals](docs/guides/signals.md) draws the same radar, terrain probe, chart, gauge and interval controls in native Blood and WASM. | `bm_field_data`, `bm_surface`, `bm_folio`, `bm_instruments`, `bm_light_controls`, `bm_map_signals`, `bm_recording` |
-| `libs/maps/bm_map_time/` | [Survey history](docs/guides/history.md) with calendar precision, common survey area, signed terrain change and masked RGB comparisons. | `bm_map_topo` |
-| `libs/maps/bm_map_galaxy/` | Pure-Blood (`caps: []`) **100K-star SoA+SIMD spiral galaxy & hyperlane engine**: `@derive(Copy, std.SoA)` barred 4-arm spiral catalog, `SpectralClass`/blackbody, nebulae/dust, `std.simd.f32x4` projection, Voronoi `SectorMap`, `graph.DiGraph` A* `HyperlaneNetwork`, star systems & `MSL_MAP_GALAXY_LIB` (`9/9`) | `graph`, `color`, `math`, `noise`, `verify` |
-| `libs/cinema/bm_cinema_core/` | Pure-Blood (`caps: []`) **deterministic frame-exact video timeline engine**: rational `FrameRate` (`23.976`–`120` fps), `Timecode` round-trip, multi-track `Composition` w/ speed ramps & transitions, `BeatGrid` onset envelope, linear `RenderSessionGuard` & SRT/WebVTT export (`8/8`) | `timeline`, `motion`, `verify` |
-| `libs/cinema/bm_motion_script/` | Pure-Blood (`caps: []`) **agent-writable shot-choreography & motion-design TOML DSL**: `CameraMove` rigs, `TitleCard`/`LowerThird`/`CalloutSpec`, pre-render `validate_script` diagnostics (safe-area, WCAG contrast, cadence, cues) & deterministic `eval_script_frame` (`8/8`, `173.8 ns`) | `toml`, `motion`, `math`, `color`, `verify` |
-| `libs/cinema/bm_scene_dsl/` | Pure-Blood (`caps: []`) **agentic procedural 3D modeling, lighting & shot self-check DSL**: 7 indexed `MeshSoA` primitives, TRS scene graph, PBR `MaterialSpec`, 3-point `LightRig`, `CameraRig`, `audit_scene_frame` & `MSL_CINEMA_3D_LIB` (`7/7`) | `math`, `color`, `toml`, `verify` |
-| `libs/gpu/bm_pathtrace/` | Pure-Blood (`caps: []`) **progressive Monte Carlo PBR path-tracer core**: 8-bin SAH BVH (`BvhNodeRow` SoA), Diffuse/Metallic/DielectricGlass/Emissive/Clearcoat GGX materials, Owen-Halton sampler, Russian roulette, Cornell Box & Glass Monolith scenes, `AccumBuffer`, ACES tonemap & `MSL_PATHTRACE_LIB` (`10/10`, `212 ns` BVH hit) | `math`, `color`, `verify` |
-| `libs/core/bm_tokens/` | **Semantic design tokens** with Oklab ramps, alias validation and contrast checks. `post_industrial_tokens_styled` exports the selected edges and motion settings to Blood, CSS, WGSL and DTCG JSON. | `bm_theme`, `color`, `toml`, `verify` |
-| `libs/ui/bm_plot/` | Pure-Blood (`caps: []`) **publication-grade scientific & statistical plot engine**: Wilkinson nice ticks (`Linear`/`Log10`/`SymLog`), 5 perceptual colormaps, `BoxStats`/IQR, Gaussian KDE, RK4 streamlines, marching-squares contours, radar, Sankey & escaped SVG export (`12/12`, `53 µs` contour) | `math`, `color`, `verify` |
-| `libs/gpu/bm_fluid_fx/` | Pure-Blood (`caps: []`) **2D/2.5D Eulerian Stable Fluids Navier-Stokes solver**: semi-Lagrangian advection, curl-noise (`noise.Noise.simplex3`), vorticity confinement, buoyancy, Jacobi pressure projection, `std.simd.f32x4` & `MSL_FLUID_LIB` iridescent kernels (`8/8`, `15.7 µs` project) | `math`, `noise`, `color`, `verify` |
-| `libs/gpu/bm_sdf3d/` | Pure-Blood (`caps: []`) **procedural CSG 3D SDF modeling & raymarch library**: sphere/box/round-box/torus/capsule/octahedron/gyroid/plane, smooth CSG, domain warps, tetrahedral normals, soft penumbra shadows, 5-tap AO, SSS, triplanar blend & `MSL_SDF3D_LIB` (`10/10`, `78 ns` eval) | `math`, `color`, `noise`, `verify` |
-| `libs/ui/bm_layout_grid/` | Pure-Blood (`caps: []`) **CSS-Grid 2D track-sizing layout engine**: `Px`/`Fr`/`MinMax`/`Auto`/`FitContent`/`RepeatAutoFill`/`RepeatAutoFit`, named template areas, sparse/dense bin-packing, RTL mirroring, subgrid inheritance & hit-testing (`7/7`, `965 ns` auto-fit) | `verify` |
-| `libs/core/bm_docgen/` | Pure-Blood (`caps: []`) **zero-dependency API doc extractor & zero-CDN HTML/Markdown generator**: `namespace`/`///`/`pub *` parser, ranked search index, strict XSS-safe `escape_html`, Markdown/HTML/JSON emitters (`6/6`, `2.04 µs` parse) | `verify` |
-| `libs/gpu/bm_materials/` | Pure-Blood (`caps: []`) **seamless procedural PBR texture synthesis**: 7 tileable generators (brushed metal, ceramic tile, wood, concrete, fabric, basalt, carbon), wrapping Sobel normal/AO, height blend, UV warp & `MSL_MATERIALS_LIB` (`6/6`, `METAL_OK`) | `math`, `color`, `noise`, `verify` |
-| `libs/gpu/bm_particles_gpu/` | Pure-Blood (`caps: []`) **SoA+SIMD particle, curl-turbulence & ribbon-trail VFX engine**: 5 emitter shapes, 6 force fields (`noise.Noise.curl3`), `std.simd.f32x4` stepper (`1.96×` speedup), `RibbonTrail` strip & `MSL_PARTICLES_LIB` (`8/8`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
-| `libs/ui/bm_gestures/` | Pure-Blood (`caps: []`) **multi-pointer gesture recognizer & momentum engine**: slop/arena contention, Theil-Sen/Tukey `VelocityTracker`, iOS rubber-band overscroll, snap detents & `motion` spring settling (`9/9`, `16 ns` physics) | `motion`, `verify` |
-| `libs/ui/bm_icon_pack/` | 48 stroke icons on a 24×24 grid with matching square, chamfered and rounded profiles. Includes an SVG path parser, vector and sprite exports, and antialiased R8 atlases. | `bm_theme`, `verify` |
-| `libs/core/bm_ui_driver/` | Pure-Blood (`caps: []`) **AI-native app control, introspection & automation engine**: 23 semantic roles, deterministic `@eN` refs, compact LLM/JSON snapshots, selectors/hit-test, NDJSON/JSON-RPC command dispatcher, replay trace & MCP tool manifest (`11/11`, `2.96 µs` dispatch; C-ABI v4 + `--driver-stdio`/`--driver-script`/`--mcp-tools`) | `verify` |
-| `libs/audio/bm_synth_dsp/` | Pure-Blood (`caps: []`) **polyphonic modular synth, FFT spectrum & WAV encoder**: PolyBLEP oscillators, ADSR, ZDF SVF, 8–16v `PolySynth` SoA, ping-pong delay, 4-ch FDN reverb, `std.simd.f32x4` soft-clip, 256/512-pt radix-2 FFT, loudness meter & WAV PCM16 (`11/11`, `30.8 µs` FFT) | `math`, `verify` |
-| `libs/gpu/bm_postfx/` | Pure-Blood (`caps: []`) **HDR post-processing & grading pipeline**: dual-Kawase bloom, `ACES`/`AgX`/`KhronosPbrNeutral` tonemappers, tetrahedral 3D LUT, lift/gamma/gain grading, chromatic aberration, vignette, film grain, FXAA luma & `MSL_POSTFX_LIB` (`7/7`, `METAL_OK`, `10.9 ns` LUT) | `math`, `color`, `verify` |
-| `libs/gpu/bm_rig_ik/` | Pure-Blood (`caps: []`) **skeletal FK, analytic 2-bone IK & FABRIK chain rig**: hierarchical `Skeleton`/palette matrices, pole-vector 2-bone IK (`117 ns`), cone-limited FABRIK (`3.59 µs`), `motion.Spring` `SpringChain`, pose slerp blend & biped gait (`11/11`) | `math`, `motion`, `verify` |
-| `libs/gpu/bm_lsystem/` | Pure-Blood (`caps: []`) **stochastic/parametric 3D L-System & tubular mesh generator**: capped Lindenmayer rewrite, 3D turtle outputting `MeshSoA` + `LeafCloud`, tropism/curl sway & 5 presets (`Conifer`/`Willow`/`Coral`/`Truss`/`Lightning`) (`8/8`, `9.5–53 µs`) | `math`, `noise`, `color`, `verify` |
-| `libs/gpu/bm_xpbd/` | Pure-Blood (`caps: []`) **XPBD 2D/3D cloth, rope & soft-body solver**: SoA+SIMD `f32x4` exact `alpha/dt²` compliance constraints, dihedral/cross bend, pins, sphere/floor colliders, wind/drag & normals (`7/7`, `211 µs` 16×16 cloth) | `math`, `verify` |
-| `libs/ui/bm_motion_machine/` | Pure-Blood (`caps: []`) **Rive-style interactive animation state machine**: typed `Bool`/`Number`/`Trigger` inputs, interruptible crossfades, 1D blend trees, event log, cycle guard & `bm_ui_driver` `snapshot_json()` (`8/8`, `22 ns` blend tree) | `motion`, `verify` |
-| `libs/audio/bm_spatial_audio/` | Pure-Blood (`caps: []`) **binaural 3D spatial audio & room acoustics engine**: Woodworth ITD/ILD HRTF, inverse-square attenuation, Doppler shift, 6-wall shoebox early reflections, occlusion LPF & zero-alloc mixer (`11/11`, `106 ns` HRTF) | `math`, `verify` |
-| `libs/gpu/bm_reaction_fx/` | Pure-Blood (`caps: []`) **GPU Gray-Scott reaction-diffusion, CA & Voronoi growth**: double-buffered 9-point Laplacian stencil, 6 presets (`Coral`..`Solitons`), 4 palettes (incl. `DarkAeroAbyssal`) & `MSL_REACTION_LIB` (`5/5`, `METAL_OK`) | `math`, `color`, `noise`, `verify` |
-| `libs/gpu/bm_voxel_gi/` | Pure-Blood (`caps: []`) **3D Amanatides-Woo DDA voxel raycaster, greedy quad mesher & 6-cone GI**: `Chunk32` cathedral/terrain/arch generators, corner AO & `MSL_VOXEL_GI_LIB` (`9/9`, `METAL_OK`, `101.9 ns` DDA) | `math`, `noise`, `color`, `verify` |
-| `libs/gpu/bm_avatar_director/` | Pure-Blood (`caps: []`) **52-channel ARKit blendshape, viseme lip-sync & saccadic gaze director**: spring-damped `AvatarDirector`, 7 emotion presets, idle blink/breath & atomic JSON puppet parser (`8/8`, `830 ns` step) | `math`, `motion`, `verify` |
-| `libs/ui/bm_shader_graph/` | Pure-Blood (`caps: []`) **visual DAG PBR/VFX shader node-graph compiler**: 22 typed nodes over `pkg/graph`, cycle/type rejection, dead-node pruning & deterministic WGSL + Metal MSL codegen (`8/8`, `METAL_OK`, `3.25 µs` WGSL) | `graph`, `verify` |
-| `libs/core/bm_driver_suite/` | Pure-Blood (`caps: []`) **automated AI-driven E2E test runner & MCP workspace bundler**: NDJSON scenarios, flaky-hash detector, escaped JUnit XML/Markdown reports & MCP manifest JSON (`8/8`, `218 ns` bundle) | `verify` |
-| `libs/gpu/bm_water_fft/` | Pure-Blood (`caps: []`) **Tessendorf Phillips/JONSWAP FFT ocean heightfield & Jacobian foam**: Cooley-Tukey 1D/2D IFFT (`SIMD f32x4`), choppy displacement, Schlick Fresnel, Beer-Lambert absorption & `MSL_WATER_LIB` (`9/9`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
-| `libs/gpu/bm_mesh_ops/` | Pure-Blood (`caps: []`) **procedural TriMesh/QuadMesh geometry ops**: Loop & Catmull-Clark subdivision, Laplacian/Taubin smoothing, QEM spatial-grid decimation, manifold/Euler check & tangents (`10/10`) | `math`, `verify` |
-| `libs/gpu/bm_volumetrics/` | Pure-Blood (`caps: []`) **participating media & volumetric twilight clouds**: Beer-Lambert transmittance, dual-lobe HG phase, powder effect, radial god-rays, IGN blue-noise dither & `MSL_VOLUMETRICS_LIB` (`10/10`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
-| `libs/core/bm_mcp_server/` | Pure-Blood (`caps: []`) **MCP `2024-11-05` JSON-RPC 2.0 protocol server core**: fuzz-safe line parser, capability/URI traversal guards, progress notifications & NDJSON/Content-Length framing (`14/14`) | `verify` |
-| `libs/gpu/bm_bvh_accel/` | Pure-Blood (`caps: []`) **8-bucket binned SAH binary BVH accelerator**: slab ray-AABB, Möller-Trumbore hit, shadow any-hit, box overlap & dynamic refit (`10/10`) | `math`, `verify` |
-| `libs/gpu/bm_terrain_erosion/` | Pure-Blood (`caps: []`) **hydraulic droplet & thermal talus terrain erosion**: FBM/ridged gen, normals/AO/flow/sediment/biome splats & `MSL_TERRAIN_LIB` (`11/11`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
-| `libs/audio/bm_audio_graph/` | Pure-Blood (`caps: []`) **modular real-time DSP audio graph over `pkg/graph`**: cycle detection, toposort, zero-alloc block mix, soft limiter & metering (`10/10`) | `math`, `graph`, `verify` |
-| `libs/ui/bm_layout_flex/` | Pure-Blood (`caps: []`) **full CSS Flexbox layout solver**: row/col/reverse, multi-line wrap, justify/align, gap, min/max clamping & margins (`11/11`) | `verify` |
-| `libs/gpu/bm_csg_solid/` | Pure-Blood (`caps: []`) **BSP-tree CSG solid booleans**: union, subtract, intersect, invert, depth cap, triangulation, signed volume & centroid (`10/10`) | `math`, `verify` |
-| `libs/gpu/bm_navmesh/` | Pure-Blood (`caps: []`) **2D/2.5D polygon NavMesh & pathfinder**: portal edges, obstacle inflation, A* corridor & Simple Stupid Funnel smoother (`13/13`) | `math`, `verify` |
-| `libs/ui/bm_svg_dom/` | Pure-Blood (`caps: []`) **SVG path & lightweight DOM parser/serializer**: `M/L/H/V/C/Q/Z`, `Mat2D` transform stack, Bezier flattening & tight bbox (`12/12`) | `verify` |
-| `libs/gpu/bm_color_lut/` | Pure-Blood (`caps: []`) **3D/1D cinema color grading LUT**: `.cube` parser/writer, trilinear/tetrahedral, ASC CDL, presets & `MSL_COLOR_LUT_LIB` (`12/12`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/gpu/bm_sky_atmos/` | Pure-Blood (`caps: []`) **physical Rayleigh + Mie + Ozone sky scattering**: transmittance integration, sun disk limb darkening, aerial fog & `MSL_SKY_ATMOS_LIB` (`10/10`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/gpu/bm_decals/` | Pure-Blood (`caps: []`) **3D OBB decal projector**: normal-angle fade, edge feather, atlas UV remap, priority batch & `MSL_DECALS_LIB` (`10/10`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/ui/bm_command_palette/` | Pure-Blood (`caps: []`) **optimal DP fuzzy command palette**: word-boundary/camelCase bonuses, 2-stroke chord parser, MRU ranker & JSON snapshot (`12/12`) | `verify` |
-| `libs/core/bm_undo_tree/` | Pure-Blood (`caps: []`) **branching non-linear undo/redo DAG tree**: coalescing, checkpoints, `diff_transition`, bounded pruning & JSON snapshot (`11/11`) | `verify` |
-| `libs/gpu/bm_camera_rig/` | Pure-Blood (`caps: []`) **cinematic 3D camera rig**: orbit/fly/follow, Catmull-Rom spline rail, trauma² shake, view-proj & 6-plane frustum culling (`12/12`) | `math`, `motion`, `verify` |
-| `libs/gpu/bm_lod_mesh/` | Pure-Blood (`caps: []`) **discrete & geomorphing LOD chain**: vertex-weld simplification, projected pixel error, hysteresis deadband & batch cull (`11/11`) | `math`, `verify` |
-| `libs/ui/bm_color_harmony/` | Pure-Blood (`caps: []`) **OKLCH/Oklab harmony & accessibility workbench**: 5 harmonies, WCAG/APCA auto-fixer, Machado CVD sim & tonal ramps (`11/11`) | `math`, `color`, `verify` |
-| `libs/core/bm_task_graph/` | Pure-Blood (`caps: []`) **deterministic DAG task scheduler over `pkg/graph`**: CPM slack, wave levels, N-worker lanes & Chrome Trace JSON (`13/13`) | `graph`, `verify` |
-| `libs/gpu/bm_spline_mesh/` | Pure-Blood (`caps: []`) **3D spline & swept mesh extrusion**: Bezier/Catmull-Rom, arc-length LUT, Bishop vs Frenet frames, tube/ribbon/profile (`11/11`) | `math`, `verify` |
-| `libs/gpu/bm_cloth_hair/` | Pure-Blood (`caps: []`) **XPBD hair/strand solver & shader**: curl wind, sphere/capsule collision, ribbon mesh & Kajiya-Kay/Marschner `MSL_HAIR_LIB` (`11/11`, `METAL_OK`) | `math`, `noise`, `color`, `verify` |
-| `libs/ui/bm_table_pivot/` | Pure-Blood (`caps: []`) **RFC 4180 CSV/TSV & analytical pivot engine**: multi-key grouping, 8 aggs (`sum`/`mean`/`min`/`max`/`p50`/`p95`/`count`/`distinct`), stable sort & slice (`12/12`) | `verify` |
-| `libs/core/bm_state_machine/` | Pure-Blood (`caps: []`) **hierarchical statecharts (HSM)**: nested substates, LCA exit/entry, shallow history, deferred queue & Mermaid v2 (`12/12`) | `verify` |
-| `libs/gpu/bm_soft_shadows/` | Pure-Blood (`caps: []`) **CSM/PSSM soft shadow engine**: texel-snapped ortho bounds, 16-tap Poisson PCF, PCSS penumbra, VSM Chebyshev & `MSL_SHADOWS_LIB` (`10/10`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/gpu/bm_sdf_font_fx/` | Pure-Blood (`caps: []`) **SDF emblem/banner FX**: bevel lighting, multi-stop glow, contour rings, metallic sheen & `MSL_SDF_FX_LIB` (`11/11`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/ui/bm_rich_editor/` | Pure-Blood (`caps: []`) **structured block rich-text editor**: inline spans, checklists, XSS link guard, escaped HTML/MD/JSON export (`11/11`) | `verify` |
-| `libs/audio/bm_midi_seq/` | Pure-Blood (`caps: []`) **MIDI sequencer & arpeggiator**: BPM tempo map, swing/groove, 4 arp modes & fuzz-safe SMF Format 0 codec (`12/12`) | `math`, `verify` |
-| `libs/gpu/bm_gi_probes/` | Pure-Blood (`caps: []`) **L2 SH9 diffuse irradiance GI probes**: basis/projection/eval, trilinear probe grid, Chebyshev leak guard & `MSL_SH_PROBES_LIB` (`9/9`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/ui/bm_chart_network/` | Pure-Blood (`caps: []`) **force-directed & layered DAG network layout**: Barnes-Hut quadtree, springs, barycenter sweeps, pick & fit (`11/11`) | `math`, `graph`, `verify` |
-| `libs/ui/bm_hotkey_router/` | Pure-Blood (`caps: []`) **scoped modal keymap & Vim leader router**: scope stack, 1–3 stroke sequences, conflict audit & JSON snapshot (`11/11`) | `verify` |
-| `libs/core/bm_binary_pack/` | Pure-Blood (`caps: []`) **deterministic binary codec & TLV framer**: ULEB128/ZigZag varints, CRC32C Castagnoli, EOF/depth guards (`11/11`) | `verify` |
-| `libs/gpu/bm_fluid_3d/` | Pure-Blood (`caps: []`) **3D Eulerian smoke/velocity solver**: buoyancy, vorticity confinement, Jacobi projection, raymarch slice & `MSL_FLUID_3D_LIB` (`12/12`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/gpu/bm_procedural_tex/` | Pure-Blood (`caps: []`) **seamless procedural PBR texture baker**: Worley, DomainWarpFbm, Hex, Brick, WovenCarbon, Sobel normals & `MSL_PROC_TEX_LIB` (`13/13`, `METAL_OK`) | `math`, `color`, `noise`, `verify` |
-| `libs/ui/bm_spreadsheet_eval/` | Pure-Blood (`caps: []`) **reactive formula spreadsheet DAG**: `SUM`/`AVG`/`MIN`/`MAX`/`IF`/`ABS`/`ROUND`/`COUNT`, dirty recalc & `#CYCLE!` guard (`14/14`) | `graph`, `verify` |
-| `libs/core/bm_regex_lite/` | Pure-Blood (`caps: []`) **linear-time Thompson NFA regex engine**: classes, anchors, escapes, bounded state caps, ReDoS-proof (`12/12`) | `verify` |
-| `libs/core/bm_media_ingest/` | Pure-Blood (`caps: []`) **pluggable live video ingest contract**: NDI/SRT/SRTLA/HLS/RTSP/WebRTC/MP4/MKV/MOV, HLS parser, SRTLA bonding, jitter ring & URI redaction (`13/13`) | `verify` |
-| `libs/gpu/bm_video_surface/` | Pure-Blood (`caps: []`) **GPU video converter & multiview mosaic**: NV12/UYVY/P010 BT.601/709/2020, tally borders & `MSL_VIDEO_SURFACE_LIB` (`13/13`, `METAL_OK`) | `math`, `color`, `verify` |
-| `libs/core/bm_sensor_bus/` | Pure-Blood (`caps: []`) **SIGINT sensor, RF & IoT pub-sub bus**: MQTT `+`/`#` wildcards, NMEA GGA/KV/JSON decoders, EMA windows & alerts (`15/15`) | `verify` |
-| `libs/core/bm_device_discovery/` | Pure-Blood (`caps: []`) **pluggable device/camera/UPnP/DB discovery registry**: SSDP parser, XXE-proof XML, mDNS TXT & strict URI secret redaction (`13/13`) | `verify` |
-| `libs/audio/bm_audio_io/` | Pure-Blood (`caps: []`) **lossless audio codec & prober**: WAV/RF64/BWF, AIFF 80-bit, FLAC CRC-8/16 + Rice, Ogg/Opus/MP3/M4A, Kaiser sinc SRC & TPDF dither (`13/13`) | `verify` |
-| `libs/audio/bm_audio_input/` | Pure-Blood (`caps: []`) **live audio capture engine**: backend registry, SPSC ring, PID drift, DC/gate strip, VAD & `PeakCache` mipmap (`13/13`) | `verify` |
-| `libs/audio/bm_audio_meter/` | Pure-Blood (`caps: []`) **ITU-R BS.1770-4 / EBU R128 loudness meter**: M/S/I/LRA, 4x True Peak dBTP, M/S goniometer, 30-band RTA & audit (`15/15`) | `verify` |
-| `libs/audio/bm_audio_dsp_pro/` | Pure-Blood (`caps: []`) **mastering spectral DSP**: radix-2 FFT/STFT, Wiener denoiser, 6-band RBJ EQ, bus comp, lookahead limiter & onset/BPM (`12/12`) | `verify` |
-| `libs/audio/bm_audio_vqe/` | Pure-Blood (`caps: []`) **voice & room VQE engine**: NLMS AEC w/ double-talk freeze, mic-array beamformer, GCC-PHAT DOA, AGC2, de-esser & dereverb (`15/15`) | `verify` |
-| `libs/audio/bm_audio_spectral/` | Pure-Blood (`caps: []`) **voice/acoustic spectral analysis**: Slaney/HTK Mel/MFCC, YIN F0/HNR/jitter/shimmer, LPC formants & `MSL_SPECTRAL_LIB` (`13/13`, `METAL_OK`) | `verify` |
-| `libs/audio/bm_audio_ab_compare/` | Pure-Blood (`caps: []`) **objective A/B audio quality & defect suite**: lag align, SI-SDR, SegSNR, LSD, MCD, click/truncation detector, ABX & JSON/MD receipts (`13/13`) | `verify` |
-| `libs/audio/bm_audio_capture_ui/` | Pure-Blood (`caps: []`) **capture & mastering UI models**: zoom/pan viewport, zero-crossing snap, marker tiers, routing matrix, latency waterfall & EQ nodes (`14/14`) | `verify` |
-| `libs/gpu/bm_compositor_nodes/` | Pure-Blood (`caps: []`) **multi-pass node compositor over `pkg/graph`**: 7 blend modes, CbCr chroma key + spill, track mattes, blur/glow & `MSL_COMPOSITOR_LIB` (`16/16`, `METAL_OK`) | `graph`, `verify` |
-| `libs/ui/bm_kinetic_type/` | Pure-Blood (`caps: []`) **per-glyph kinetic typography**: char/word/line split, 6 presets, `CubicBezier2D` path-tangent placement & `reduced_motion` snap (`18/18`) | `verify` |
-| `libs/gpu/bm_optical_flow/` | Pure-Blood (`caps: []`) **2D optical flow & stabilization**: Harris corners, pyramidal Lucas-Kanade, dense SAD block-match, RANSAC fit & path smoothing (`13/13`) | `verify` |
-| `libs/gpu/bm_video_scopes/` | Pure-Blood (`caps: []`) **broadcast grading scopes**: luma waveform, RGB parade, Rec.709 CbCr vectorscope, false-color IRE, CDL/LGG & `MSL_SCOPES_LIB` (`14/14`, `METAL_OK`) | `verify` |
-| `libs/gpu/bm_nurbs_surf/` | Pure-Blood (`caps: []`) **parametric NURBS curves & surfaces**: Cox-de Boor, Boehm knot insertion, Gaussian/mean curvature, tessellation & `MSL_NURBS_LIB` (`14/14`, `METAL_OK`) | `verify` |
-| `libs/gpu/bm_vector_path/` | Pure-Blood (`caps: []`) **precision 2D vector path engine**: adaptive cubic flatten, polygon Booleans (U/I/D/X), miter/bevel/round offsets & strokes (`13/13`) | `verify` |
-| `libs/ui/bm_cad_constraints/` | Pure-Blood (`caps: []`) **2D parametric sketch constraint solver**: damped Levenberg-Marquardt over 9 constraint kinds + DOF report (`14/14`) | `verify` |
-| `libs/core/bm_mesh_io/` | Pure-Blood (`caps: []`) **zero-dep 3D/2D geometry interchange codecs**: fuzz-safe OBJ, binary/ASCII STL (overflow guard), PLY, volume/area & XSS-safe SVG (`14/14`) | `verify` |
-| `libs/ffi/bm_gpui_bridge/` | Pure-Blood (`caps: []`) **GPUI ABI v5 interop protocol**: triple-buffer swapchain w/ monotonic fences, SPSC input/command rings, `ThemeSyncPacket` & C11 header (`16/16`, `C11 OK`) | `verify` |
-| `libs/core/bm_ui_inspector_mcp/` | Pure-Blood (`caps: []`) **AI semantic widget-tree differ & MCP**: locator queries, `diff_trees`, NDJSON `ActionScript` replay & tool manifest (`14/14`) | `verify` |
-| `libs/ui/bm_dock_layout_v2/` | Pure-Blood (`caps: []`) **binary split-tree & tabbed leaf workspace**: 5-zone snap hit-test, tear-off/redock floating wins & lossless `DOCKV2 1` codec (`14/14`) | `verify` |
-| `libs/core/bm_perf_profiler/` | Pure-Blood (`caps: []`) **multi-track CPU/GPU flamegraph profiler**: p50/p95/p99 stats, budget audit, regression verdicts & Chrome Trace/CSV export (`14/14`) | `verify` |
-| `libs/core/bm_wire_rpc/` | Pure-Blood (`caps: []`) **hardened 19B framed wire RPC & JSON-RPC 2.0 mux**: Castagnoli CRC32C, sequence correlation, RTT EWMA & backpressure watermarks (`15/15`) | `verify` |
-| `libs/core/bm_crdt_state/` | Pure-Blood (`caps: []`) **convergent replicated state primitives**: `VectorClock`, PN-Counter, add-wins OR-Set & LWW-Map w/ tombstones & JSON snapshot (`15/15`) | `verify` |
-| `libs/core/bm_timeseries_db/` | Pure-Blood (`caps: []`) **time-series store & anomaly engine**: Gorilla DoD+XOR bit-exact f64 codec, LTTB downsampling, buckets & Welford z-score anomalies (`15/15`) | `verify` |
-| `libs/core/bm_event_replay/` | Pure-Blood (`caps: []`) **branching time-travel event replay DAG**: periodic checkpoints, ADD/MOD/DEL diff, EVRP v1 codec & CRC32C tamper guards (`14/14`) | `verify` |
-| `libs/core/bm_fulltext_index/` | Pure-Blood (`caps: []`) **BM25F inverted full-text search index**: UTF-8 tokenizer w/ byte spans, Porter-lite stemmer, phrase/boolean/prefix queries & XSS-safe snippets (`17/17`) | `verify` |
-| `libs/core/bm_btree_kv/` | Pure-Blood (`caps: []`) **deterministic ordered B+Tree KV store**: leaf sibling range/prefix scans, MVCC snapshots + GC & `BTKV v1` CRC32C codec (`15/15`) | `verify` |
-| `libs/core/bm_sql_lite/` | Pure-Blood (`caps: []`) **embedded relational SQL engine**: `SELECT`/`JOIN`/`GROUP BY`/`HAVING`/`ORDER`/`LIMIT`, 3-valued NULL logic, linear `LIKE`, `explain()` & CSV/JSON export (`16/16`) | `verify` |
-| `libs/core/bm_json_query/` | Pure-Blood (`caps: []`) **bounded JSONPath & jq-lite query engine**: RFC 8259 codec, pipes/`map`/`select`/`del`, sensitive-key redaction & structural `diff_json` (`16/16`) | `verify` |
-| `libs/core/bm_crypto_hash/` | Pure-Blood (`caps: []`) **cryptographic digest & KDF suite**: FIPS-180-4 SHA-256, RFC 7693 BLAKE2s-256, HMAC-SHA256, HKDF-SHA256, `ct_eq` & Base64/Hex codecs (`18/18`) | `verify` |
-| `libs/core/bm_compress_lz/` | Pure-Blood (`caps: []`) **lossless compression & entropy suite**: LZ4 block/`LZ4F` frame w/ xxHash32 + zip-bomb cap, Delta+ZigZag+Varint `i64` & canonical Huffman (`17/17`) | `verify` |
-| `libs/core/bm_merkle_cas/` | Pure-Blood (`caps: []`) **content-addressed store & Merkle tree**: domain-separated SHA-256 proofs, two-tree sync diff & pin/unpin mark-sweep GC (`17/17`) | `verify` |
-| `libs/core/bm_patch_diff/` | Pure-Blood (`caps: []`) **binary delta, unified patch & 3-way merge**: `BPD1` rolling-hash delta w/ pre/post CRC32C, Myers diff & conflict markers (`20/20`) | `verify` |
-
-#### GPU Compute, Typography, Tactile Controls, Optics, VFX, LIDAR, Physics & Anthology Libraries (`32` Packages)
-
-| Package | Role | Dependencies |
-| --- | --- | --- |
-| `metal/` | Typed Apple Silicon Metal compute layer (`Device`, `Queue`, `Library`, `PipelineCache`, `Buffer`, `Encoder`, `BarrierScope`) | macOS `Metal` + `Foundation` |
-| `bm_core/` | Paced frame runtime & telemetry: `FramePacer` (real OS sleep via `std.sys.Clock.sleep`), `FrameStats` (rolling EMA, mean/max GPU `µs`, FPS headroom), `DirtyLatch` (zero GPU work when paused & static) | Pure Blood (`std.sys.Clock`) |
-| `bm_gpu/` | Persistent zero-realloc `ComputeSurface` (unified-memory BGRA8 output + uniform buffers + single reusable CPU staging buffer, strict reverse-order `close()`, `HardwareInfo`) | `metal`, `bm_core` |
-| `bm_looks/` | Composable MSL GPU post-process look library (`StudioHdr`, `LiveAscii`, `BayerDither`, `PhosphorCrt`, `LedMatrix`) exporting `MSL_LOOKS_LIB` (`aces_filmic`, `bayer4x4`, `ascii_glyph_8x8`, `crt_aperture_grille`, `led_dot_matrix`, `bm_apply_look`) | Pure Blood |
-| `bm_glass/` | Native panels and overlays for `ui.Window`. `PanelOptions` selects industrial panels or classic glass. `GlassPalette` supplies fonts, surfaces and controls. `WindowFrame.capture` reads the complete window at its backing resolution. | `bm_theme`, `ui 0.1.0` |
-| `bm_canvas/` | Oscilloscopes, sparklines, gauges, meters and spectrum bars for `ui.canvas.Ctx`. Pass `.Industrial` for flat strokes and square ends. Each canvas has room for 128 triangles and 256 strokes. | `bm_theme`, `ui 0.1.0` |
-| `bm_export/` | Reusable zero-PNG-disk 60 fps H.264 MP4 streamer (`Mp4Pipe`, `Mp4Config`, `build_ffmpeg_args`, `build_ffmpeg_args_with_audio`, `Mp4Pipe.open_with_audio`) + paced zero-alloc memory/CPU soak harness (`SoakReport`, `run_soak`, `read_self_rss_kb`) | `metal`, `bm_core`, `bm_gpu` |
-| `bm_audio/` | Zero-alloc real-time procedural DSP & 8-band harmonic spectrum envelope generator (`Spectrum8`, 4 `AudioMode` drives: `VoiceCadence`, `AmbientPulse`, `TransientBurst`, `HarmonicSweep`, `step_spectrum`, `fill_waveform`, 24 kHz `synth_pcm16_chunk`) | Pure Blood |
-| `bm_scene/` | Composable MSL 3D Raymarch & Optics Prelude (`OrbitCamera`, `MSL_SCENE_LIB`: `sd_sphere`, `sd_box`, `sd_torus`, `sd_octahedron`, `smin_poly`, `rot2`, `thin_film_iridescence`, `fresnel_schlick`, `studio_bokeh_field`, `bm_orbit_ray`) | Pure Blood |
-| `bm_physics/` | Persistent multi-pass ping-pong Apple Silicon Metal GPU PDE engine (`PingPongField`: dual RGBA32F `state_a`/`state_b` ping-pong buffers, multi-substep single-command-buffer `step_and_shade()` with `BarrierScope.Buffers`, `reset_field()`, `inject_impulse()`, `read_state_f32()`, zero per-frame heap allocs, strict reverse-order `close()`) | `metal`, `bm_core` |
-| `bm_wm/` | `SpatialWorkspace` manages dragging, focus, viewport motion and spatial, tiled or cascade layouts. Critically damped transitions support an immediate reduced-motion path. | `bm_theme` |
-| `bm_tactile/` | Zero-alloc physical hardware control kinematics (`ConsoleHardware`, `RotaryDial`, ballistic analog VU meters, 10.5" NAB reel-to-reel tape pack radius conservation, Bakelite toggle & degauss state machines, physical hit-testing) | Pure Blood |
-| `bm_episode/` | Zero-alloc interactive story-beat director (`eval_director`, 4-act 24 s timeline `Calibration`/`Carrier`/`Breach`/`TapeEnd`, branching choices `BoostCarrier`/`CutBreaker`, diegetic CRT broadcast captions, progressively typed thermal field logs) | Pure Blood |
-| `bm_sound/` | Deterministic 48 kHz stereo 16-bit PCM procedural analog-horror soundtrack synthesizer (`synthesize_soundtrack`, RIFF/WAVE writer `write_wav_file`, frame-locked 60 Hz `EnvelopeTable` for exact audio-visual VU & shader coupling) | Pure Blood (`std.sys.Fs`) |
-| `bm_scene3d/` | Zero-alloc 3D linear algebra, camera & flight-instrument math (`Vec3`, `Vec4`, `Quat`, `Mat4`, `PerspectiveCamera`, `project_point`, `project_segment`, `FdaiGimbal` 3-axis quaternion flight director attitude indicator) | Pure Blood |
-| `bm_camcorder/` | Zero-alloc handheld camcorder kinematics, optics & NightShot shader library (`CamcorderRig` gait/breathing/startle/flashlight springs, `AutoIris` exposure & highlight bloom, `FocusRing` AF hunting & CoC, `CassetteDeck` + `format_timecode_hhmmssff`, composable `MSL_CAMCORDER_LIB`: `bm_cam_barrel_uv`, `bm_cam_nightshot`, `bm_cam_flashlight_cone`, `bm_cam_vhs_glitch`, `bm_cam_osd_frame`) | Pure Blood |
-| `bm_bathysphere/` | Zero-alloc deep-sea marine instrumentation & P7 sonar kinematics (`BathysphereHardware`, `BrassDial`, damped `MarineGauge`, ballast/floodlight toggle state machines, pointer hit-testing) | Pure Blood |
-| `bm_terminal/` | Zero-alloc 64×24 character-cell CRT terminal, DEC front-panel & acoustic modem library (`TerminalGrid`, `FrontPanel` sense switches & bus LEDs, `PhosphorPalette`, Bell-103 `FskModulator` + teletype/flyback/core-hum DSP, composable `MSL_TERMINAL_LIB`: `bm_term_glyph`, `bm_term_glyph_halo`, `bm_term_barrel_uv`, `bm_term_eval_pixel`, `bm_term_draw_led_row`) | Pure Blood |
-| `bm_stripchart/` | Zero-alloc 4-channel galvanometer strip-chart recorder & glowing Nixie tube bank (`StripChart`, damped `PenArm`, 256-sample packed rings `pack_traces_f32`, `NixieBank` multi-digit cathode glow decay, composable `MSL_STRIPCHART_LIB`: `bm_strip_paper_bg`, `bm_strip_eval_trace`, `bm_nixie_glyph_sdf`, `bm_nixie_digit`) | Pure Blood |
-| `bm_tilering/` | Zero-alloc curved 3D CRT monitor carousel, analytical raycast & spatial stereo panning (`TileRing`, `RingTile`, `TilePose`, `raycast_ring_hit`, `spatial_audio_pan`, `ring_default_camera`, composable `MSL_TILERING_LIB`: `bm_ring_intersect_panel`, `bm_ring_bezel_frame`) | `bm_scene3d` |
-| `bm_type/` | Apple Silicon **dual-backend Jump-Flood GPU Signed-Distance-Field (SDF) 6-material typography engine** supporting both zero-CoreText pure-Blood `bm_font` (`TypeFontMode.PureBlood`, `rasterize_text_rect_with_font`, `rasterize_with_face`) and backwards-compatible macOS CoreText (`TypeFontMode.CoreText`) | `metal`, `bm_core`, `bm_font`, macOS `CoreText` / `CoreGraphics` |
-| `bm_controls/` | Zero-alloc **3D PBR sculpted mechanical & optical hardware control library** (`SculptedKeycap`, `OpticalFlipGuard` two-step 0–115° safety interlock, `CncEncoder` 24-LED collar & detents, `PrecisionFader`, `ToggleBreaker`, `StudioLight`, 48 kHz procedural mechanical foley synth `FoleyWavBundle`, composable `MSL_CONTROLS_LIB`: `bm_shade_keycap`, `bm_shade_cnc_encoder`, `bm_shade_precision_fader`, `bm_shade_toggle_breaker`, `bm_shade_optical_flip_guard`) | Pure Blood |
-| `bm_footage/` | Zero-alloc **4-camera found-footage, CCTV, FLIR thermal & Betacam optics engine** (`FootageSwitcher`, `Viewpoint`: Bodycam / CCTV / Thermal / Broadcast + quad-view split, `BodycamMotion`, `CctvTrackBox`, `quantize_cctv_time`, `thermal_norm`, composable `MSL_FOOTAGE_LIB`: `bm_ftg_fisheye_uv`, `bm_ftg_bodycam_grade`, `bm_ftg_cctv_grade`, `bm_ftg_thermal_ironbow`, `bm_ftg_thermal_grade`, `bm_ftg_betacam_grade`, `bm_ftg_apply_cut_static`) | Pure Blood |
-| `bm_drone/` | Zero-alloc **48 kHz stereo 16-bit PCM dark-ambient horror soundscape engine** (`DroneRig`, `sample_sub_drone`, `sample_bowed_metal`, `sample_phantom_choir`, 4-viewpoint `sample_perspective_bed`, `sample_cut_burst`, `sample_drone_mix`, `write_wav_header`, `write_pcm16_stereo`) | Pure Blood |
-| `bm_dossier/` | Zero-alloc **1974 archival microfiche, cotton-paper dossier & UV inspection optics library** (`MicroficheCarriage` critically damped pan/zoom/focus & tungsten lamp warmth, `InspectionLoupe` UV reveal beam, `RedactionMask` 8-bar fluorescence decay, composable `MSL_DOSSIER_LIB`: `bm_dos_microfiche_optics`, `bm_dos_cotton_paper`, `bm_dos_redaction_bar`, `bm_dos_optical_loupe`, `bm_dos_loupe_refract_uv`, `bm_dos_rubber_stamp`) | Pure Blood |
-| `bm_voice_fx/` | Zero-alloc **48 kHz stereo speech-formant, PA intercom, analog tape, binaural ITD/ILD & shortwave Morse DSP library** (`PhonemeVoice`, `sample_whisper_phrase`, `PaIntercom`, `TapeProcessor` wow/flutter/hiss/saturation, `BinauralPanner` azimuth/elevation ITD+head-shadowing, `MorseKeyer` / `encode_morse_timings` / `sample_shortwave_morse`) | Pure Blood |
-| `bm_entity/` | Zero-alloc **multi-sensor photographic/sprite entity actor & `.bment` atlas library** + **`scripts/bake_entity.py`** prep tool (`EntityActor`, `SensorProfile` Bodycam/CCTV/Thermal/NightShot-IR gating, `step_blink_stalker`, `project_entity_screen`, `pose_atlas_tile`, composable `MSL_ENTITY_LIB`: `bm_ent_composite_visible_anim`, `bm_ent_composite_thermal`, `bm_ent_composite_ir_eyeshine`) | Pure Blood (+ Python `scripts/bake_entity.py`) |
-| `bm_vfx/` | Persistent zero-realloc **16,384-particle Apple Silicon Metal GPU VFX & atmospheric shader engine** (`ParticleSystem` 4-mode `AshGodRays`/`FrostStorm`/`VoronoiShatter`/`ElectroSwarm` curl-noise advection + volumetric scatter + anamorphic streaks, composable `MSL_VFX_LIB`: `bmx_curl_noise_2d`/`3d`, `bmx_voronoi_fracture`, `bmx_volumetric_godrays`, `bmx_glass_raindrop_trail`, `bmx_electro_arc`, `bmx_aces_filmic`) | `metal`, `bm_core` |
-| `bm_lidar/` | Persistent zero-realloc **65,536-point real-time 3D volumetric LIDAR & acoustic echo mapper** on Apple Silicon Metal compute (`LidarRenderer`, `LidarRig`, `SweepMode` `HorizontalFan`/`VerticalSlice`/`RadialPing`/`SpiralBurst`, `LidarPalette`, `ScenePreset`, `query_anomaly_alert`, `query_center_ray`, `project_point_3d`, composable `MSL_LIDAR_LIB` + `bm_lidar.metal`) | `metal`, `bm_core`, `bm_gpu` |
-| `bm_lighting/` | Persistent zero-realloc **2D raymarched SDF shadow-casting lightmap, soft penumbra & volumetric dust-beam engine** on Apple Silicon Metal compute (`ShadowRenderer`, `LightRig`, `OccluderDesc` up to `64` occluders, `LightDesc` up to `16` lights — flashlight/beacon/fluorescent/anomaly, composable `MSL_LIGHTING_LIB` + `bm_lighting.metal`) | `metal`, `bm_core` |
-| `bm_patchbay/` | Persistent zero-realloc **Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), modular signal routing graph & Apple Silicon Metal GPU cable/TRS jack renderer** (`PatchBay`, `PatchRenderer`, `JackDesc`, `CableState`, `CableStyle`, `HitTarget`, composable `MSL_PATCHBAY_LIB` + `src/bm_patchbay.metal`) | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_gpu` |
-| `bm_splitflap/` | Persistent zero-realloc **3D gravity-hinged Solari split-flap mechanical departure board (`6×24` = `144` drums, 48-char wheel), 14-segment Futaba VFD phosphor grid & stacked-cathode IN-18 Nixie tube bank** on Apple Silicon Metal compute (`SplitFlapBoard`, `SplitFlapRenderer`, `FlapColor`, `VfdStrip`, `NixieBank`, composable `MSL_SPLITFLAP_LIB`) | `metal`, `bm_core`, `bm_gpu`, `bm_type` |
-
-### 58 Blood examples and the Rust GPUI demo
-
-#### Core UI components, cross-platform typography and data visualization
-
-| Example | Role | Packages Used |
-| --- | --- | --- |
-| `examples/chrome_workbench/` | **`CHROME WORKBENCH // WORKSPACE SHELL & CMD+K PALETTE`** — Interactive Apple Silicon Metal GPU desktop workbench showcasing `bm_layout` constraint splits, `bm_chrome` dockable tabs, status bar, fuzzy `Cmd+K` palette & JFA SDF chrome typography | `bm_theme`, `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_drone`, `bm_layout`, `bm_chrome`, `ui` |
-| `examples/chart_studio/` | **`CHART STUDIO // 4-PANE GPU DATA-VIZ WORKBENCH`** — Full-bleed Apple Silicon Metal GPU charting studio on `bm_charts` (streaming splines + EMA, OHLCV candlesticks, spring bar groups, bilinear thermal heatmap, cursor-anchored zoom) | `bm_theme`, `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_charts`, `ui` |
-| `examples/nodegraph_studio/` | **`NODEGRAPH STUDIO // SPATIAL SHADER & AUDIO DAG`** — Interactive Metal GPU node-graph editor on `bm_nodegraph` (magnetic cubic Bezier wiring, typed port validation, cycle rejection, marquee selection, minimap & undo/redo) | `bm_theme`, `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_nodegraph`, `ui` |
-| `examples/code_canvas/` | **`CODE CANVAS // 100,000-LINE GPU CODE & LOG INSPECTOR`** — Interactive Metal GPU virtualized code/log editor on `bm_richtext` (100K lines at 60 fps, 11-kind syntax highlighting, spring caret, `Cmd+F` search & minimap scrubber) | `bm_theme`, `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_richtext`, `ui` |
-| `examples/portable_type_demo/` | **`PORTABLE TYPE DEMO // ZERO-CORETEXT PURE-BLOOD WOFF2 -> GPU JFA SDF`** — Cross-platform `bm_font` (`OpenMono` WOFF2/Brotli + analytic R8 rasterization, zero CoreText FFI) feeding `bm_type` 11-pass GPU JFA SDF 6-material Retina 2x typography | `metal`, `bm_font`, `bm_type` |
-| `examples/datagrid_studio/` | **`DATAGRID STUDIO // 100,000-ROW GPU DATA GRID & TREE INSPECTOR`** — Interactive Apple Silicon Metal GPU virtualized 100K-row fleet/process telemetry table & hierarchical tree-table on `bm_table` (sorting, live filtering, resizable columns) | `bm_theme`, `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_table`, `ui` |
-| `examples/dock_studio/` | **`DOCK STUDIO // MULTI-PANE BINARY SPLIT-TREE WORKBENCH`** — Interactive Metal GPU docking/tiling window manager & tab-strip studio on `bm_dock` (5-zone drag/merge, gutter resize, zoom, presets and a rolling GPU and host timing plot) | `bm_theme`, `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_dock`, `ui` |
-| `examples/form_studio/` | **`FORM STUDIO // ACCESSIBLE CONTROLS & OKLCH PICKER`** — Interactive Metal GPU forms studio on `bm_forms` (validated inputs, numeric scrubbers, multi-tag combobox, OKLCH/HSV color picker, spring check/radio groups) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_forms`, `ui` |
-| `examples/overlay_studio/` | **`OVERLAY STUDIO // MENUS, POPOVERS, MODALS & TOOLTIPS`** — Interactive Metal GPU overlay studio on `bm_overlay` (cascading context menus, collision-aware popovers, focus-trapped modals/drawers, rich tooltips) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_overlay`, `ui` |
-| `examples/timeline_studio/` | **`TIMELINE STUDIO // MULTI-TRACK KEYFRAME & CURVE SEQUENCER`** — Interactive Metal GPU animation timeline studio on `bm_timeline` (keyframes, playhead scrubbing, cubic Bezier easing curves, clips) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_timeline`, `ui` |
-| `examples/vector_studio/` | **Vector Studio** renders paths, strokes, gradients, icon sheets and triangulated shapes with holes. It supports 1× and 2× text and geometry. | `metal`, `bm_core`, `bm_export`, `bm_vector`, `bm_theme`, `bm_studio`, `bm_text_gpu` |
-| `examples/devtools_studio/` | **`DEVTOOLS STUDIO // CMD+SHIFT+I INSPECTOR & PROFILER`** — Interactive Metal GPU UI inspector showcasing `bm_devtools` (box-model overlay, `FocusTree` tab-order graph, modal focus trap, WCAG AA audit & 120-frame waterfall) | `metal`, `bm_core`, `bm_export`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout`, `bm_devtools`, `ui` |
-| `examples/blood_workbench/` | **Blood Workbench** combines a code editor, telemetry, a 100,000-row grid and an inspector. It charts GPU time and throughput from the last 128 completed Metal dispatches. | `metal`, `bm_core`, `bm_export`, `bm_text_gpu`, `bm_theme`, `bm_ui_draw`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_richtext`, `bm_charts`, `bm_table`, `bm_forms`, `bm_overlay`, `bm_app`, `bm_vector`, `ui` |
-| `examples/signature_showcase/` | **Aetheria** combines an optics deck, six-node graph and four-track timeline. Choose Industrial, Obsidian Prism, Paper Optics or Nord Glass. | `metal`, `bm_core`, `bm_export`, `bm_text_gpu`, `bm_theme`, `bm_ui_draw`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_nodegraph`, `bm_timeline`, `bm_optics`, `bm_vector`, `bm_charts`, `bm_overlay`, `bm_app`, `ui` |
-| `examples/gpui_host_demo/` | [GPUI host demo](examples/gpui_host_demo/) with ten selectable Metal widgets, four themes, live signal sync and a 2× `--headless-proof` contact sheet | `rust/bloodmagic-gpui`, `bm_cabi`, `gpui` |
-| `examples/effects_studio/` | **Effects Studio** shows theme and motion middleware, linear guards, parallel benchmarks and verification results. Press `M` to toggle reduced motion. | `metal`, `bm_core`, `bm_export`, `bm_text_gpu`, `bm_theme`, `bm_studio`, `bm_plugin`, `bm_layout`, `bm_dock`, `bm_vector`, `bm_effects`, `bm_parallel`, `bm_verify`, `verify`, `ui` |
-| `examples/prism_canvas/` | **Prism Canvas** combines a spatial canvas, Markdown, a tree, sheets, charts, accessibility and developer tools. Its theme switcher covers all six native presets. | `metal`, `bm_core`, `bm_text_gpu`, `bm_theme`, `bm_studio`, `bm_export`, `bm_layout`, `bm_plugin`, `bm_effects`, `bm_signals`, `bm_anim`, `bm_a11y`, `bm_canvas_pro`, `bm_markdown`, `bm_tree`, `bm_toast_sheet`, `bm_devtools`, `bm_charts` |
-
-#### Graphics, instruments and film
-
-| Example | Role | Packages used |
-| --- | --- | --- |
-| `examples/magic_page/` | **Magic Console** with Pulse, Sky, Fleet and Signal views, a procedural island and a multichannel feed wall. | `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_theme`, `bm_studio`, `bm_layout`, `bm_magic_motion`, `bm_magic_instruments`, `bm_magic_looks`, `bm_magic_map`, `bm_magic_world`, `math`, `color` |
-| `examples/field_survey/` | [Field survey](docs/guides/field-survey.md) exports profiles and LiDAR class counts. [Control examples](docs/guides/survey-control.md) transform frames and convert ellipsoid and NAVD88 heights offline. | `bm_geo`, `bm_map_tiles`, `bm_map_topo`, `image` |
-| `examples/map_atlas_studio/` | **Map Atlas Studio** with tile indexing, terrain, projections and galaxy views. | `bm_studio`, `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_theme`, `bm_layout`, `bm_map_tiles`, `bm_map_topo`, `bm_map_galaxy`, `bm_ui_driver`, `math`, `color`, `graph` |
-| `examples/pathtrace_studio/` | **Pathtrace Studio** with a progressive renderer, a design token inspector and scientific plots. | `bm_studio`, `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_pathtrace`, `bm_tokens`, `bm_plot`, `bm_theme`, `bm_layout`, `math`, `color` |
-| `examples/fluid_sdf_studio/` | **Fluid + SDF Studio** with dye advection, signed distance fields, grid layout and API documentation. | `bm_studio`, `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_fluid_fx`, `bm_sdf3d`, `bm_layout_grid`, `bm_docgen`, `bm_theme`, `bm_layout`, `math`, `color` |
-| `examples/materials_vfx_studio/` | **Materials & VFX Studio** with procedural textures, particles, gesture inspection and a vector icon library. Use `--export-icons PATH` to save the SVG sheet with the active edges. | `bm_studio`, `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_materials`, `bm_particles_gpu`, `bm_gestures`, `bm_icon_pack`, `bm_theme`, `bm_layout`, `bm_ui_driver`, `math`, `color`, `noise`, `motion` |
-| `examples/synth_rig_studio/` | **Synth & Rig Studio** with synthesis, post-processing, inverse kinematics and procedural growth. | `bm_studio`, `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_synth_dsp`, `bm_postfx`, `bm_rig_ik`, `bm_lsystem`, `bm_theme`, `bm_layout`, `bm_ui_driver`, `math`, `color`, `noise`, `motion` |
-| `examples/cinema_reel/` | **Cinema Reel** composes five shots and exports subtitles and video. Use `--proof` for a still from each shot. | `metal`, `bm_core`, `bm_gpu`, `bm_text_gpu`, `bm_export`, `bm_cinema_core`, `bm_motion_script`, `bm_scene_dsl`, `bm_theme`, `bm_layout`, `math`, `color`, `motion`, `timeline`, `toml` |
-
-#### Frontier Split-Flap Boards, Typography, 3D PBR Controls, Metal VFX, Volumetric LIDAR, 2D SDF Lighting, Switchboard Physics & SCP Containment (`14` Apps)
-
-| Example | Role | Packages Used |
-| --- | --- | --- |
-| `examples/type_foundry/` | **`TYPE FOUNDRY // SDF MATERIAL STUDIO`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) real-time **CoreText + 11-pass Jump-Flood GPU SDF** 6-material typography studio (`Embossed Brass`, `Liquid Glass`, `Neon Tube`, `Letterpress Ink`, `Phosphor CRT`, `Corroded Stencil` + 6-plate architectural gallery, 4 live kinetic SDF VFX, 6 CoreText families, 18 s choreographed tour, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `ui` |
-| `examples/tactile_deck/` | **`TACTILE DECK // 3D PBR HARDWARE STUDIO`** — Full-bleed `1280×760` interactive **3D PBR sculpted mechanical & optical control studio** (`SculptedKeycap` bank, `OpticalFlipGuard` safety-interlock arming bay, `CncEncoder` 24-LED detented dials, `PrecisionFader` channels, `ToggleBreaker` switches, dynamic `StudioLight` specular tracking, `--edges` and `--reduced-motion`, 16 s choreographed demo, 48 kHz stereo mechanical foley WAV, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_controls`, `bm_ui_draw`, `bm_theme`, `ui` |
-| `examples/vfx_stage/` | **`VFX STAGE // 16,384-PARTICLE METAL VFX SHOWCASE`** — Full-bleed `1280×760` real-time **GPU particle & atmospheric VFX stage** on `bm_vfx.ParticleSystem` (`AshGodRays`, `FrostStorm`, `VoronoiShatter`, `ElectroSwarm`, interactive cursor vortex/shatter/arc emitters, 16 s 4-act choreographed reel, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_vfx`, `ui` |
-| `examples/blindspot/` | **`BLIND SPOT // MULTI-CAMERA FOUND-FOOTAGE CONSOLE`** — Full-bleed `1280×760` 40-second 5-act interactive **found-footage surveillance & broadcast console** composing `bm_type`, `bm_controls`, `bm_footage`, and `bm_drone` (4 camera viewpoints + 2×2 quad-view matrix, live JFA SDF title cards, 3D PBR mechanical deck controls, automatic procedural 960×540 BGRA8 plate fallback when external `plates/` are absent, 48 kHz stereo dark-ambient soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_footage`, `bm_drone`, `ui` |
-| `examples/lidar_scan/` | **`LIDAR SCAN // 65,536-POINT VOLUMETRIC ECHO CONSOLE`** — Full-bleed `1280×720` 16-second interactive **905 nm 3D point-cloud LIDAR & acoustic echo console** on `bm_lidar.LidarRenderer` (`HorizontalFan`/`VerticalSlice`/`RadialPing`/`SpiralBurst` sweep modes, 3D PBR tactile bezel keycaps, palette encoder & pulse safety guard, JFA SDF header badge, 48 kHz stereo drone & ping soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_lidar`, `ui` |
-| `examples/microfiche1974/` | **`MICROFICHE 1974 // PLATE 000 ARCHIVAL READER`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) 36-second 4-act interactive **1974 archival microfiche & UV dossier inspection console** composing `bm_dossier`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (backlit optical carriage, negative inversion, 365 nm UV redaction breach loupe, cotton-rag dossier panel, automatic procedural 960×540 plate fallback when `plates/` is absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_dossier`, `bm_voice_fx`, `ui` |
-| `examples/specimen119/` | **`SPECIMEN 119 // MULTI-SENSOR BLINK-STALKER CONTAINMENT`** — Full-bleed `1280×760` (`2560×1520` Retina 2x) 36-second 4-act interactive **multi-sensor corridor containment console** composing `bm_entity`, `bm_footage`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`Flashlight`/`NightShot IR`/`FLIR Thermal`/`CCTV` sensor switching, `-38.5 °C` blink-stalker kinematics, automatic procedural corridor & `.bment` entity fallback when `assets/` is absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_footage`, `bm_drone`, `bm_entity`, `bm_voice_fx`, `ui` |
-| `examples/glass_garden/` | **`GLASS GARDEN // BIO-CRYSTALLINE OBSERVATORY`** — Full-bleed `1280×720` (`2560×1440` Retina 2x) 36-second 4-act interactive **conservatory VFX & entity resonance console** composing `bm_vfx`, `bm_entity`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`16,384`-particle Metal VFX, `380–1920 Hz` acoustic damper tuning, FLIR/freeze/shatter containment controls, automatic procedural conservatory & `.bment` specimen fallback when `plates/`/`entities/` are absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_vfx`, `bm_entity`, `bm_voice_fx`, `ui` |
-| `examples/shadow_lab/` | **`SHADOW LAB // 2D SDF LIGHTING & PENUMBRA STUDIO`** — Full-bleed `1280×720` 16-second 4-act interactive **2D raymarched SDF shadow-casting & volumetric dust-beam console** on `bm_lighting.ShadowRenderer` (flashlight, failing fluorescent ballast, rotating crimson breach beacon & blackout anomaly regimes, 3D PBR lighting desk, JFA SDF header badge, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_lighting`, `ui` |
-| `examples/patch_bay/` | **Patch Matrix** has 24 jacks, draggable cords, an encoder and a guarded overload switch. Use `--reduced-motion` for static cable geometry or `--theme classic` for the 1968 panel. | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_patchbay`, `ui` |
-| `examples/invisible_wing/` | **`SECTOR-09 // THE INVISIBLE WING`** — Full-bleed `1280×720` 36-second 4-act interactive **3D volumetric LIDAR analog-horror episode** composing `bm_lidar`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (`PillarHall` 905 nm point-cloud sweep from `0.00 LUX` first sweep through acoustic contact, `09-E` breach & `1.4m` overdrive, polycarbonate guard & tactile scanner deck, 48 kHz stereo horror soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_voice_fx`, `bm_lidar`, `ui` |
-| `examples/kinetic_board/` | **`KINETIC BOARD // GATE 04-B`** — Full-bleed `1280×720` 16-second 4-act interactive **Solari split-flap mechanical transit board, Futaba VFD & IN-18 Nixie console** on `bm_splitflap` (144 gravity-hinged drums, 3D PBR keycaps, CNC flip-rate encoder, guarded `SEAL GATE` bulkhead interlock, JFA SDF header badge, 48 kHz stereo Solari foley soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_splitflap`, `ui` |
-| `examples/exchange093/` | **`EXCHANGE-093 // THE DEAD SWITCHBOARD`** — Full-bleed `1280×720` 36-second 4-act interactive **1962 Bell switchboard & corridor surveillance convergence episode** composing `bm_patchbay`, `bm_entity`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (live Verlet catenary TRS patch cords, guarded `CUT TRUNK` interlock, automatic procedural vault plate & `.bment` fallback when `plates/`/`entities/` are absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_voice_fx`, `bm_entity`, `bm_patchbay`, `ui` |
-| `examples/platform04b/` | **`PLATFORM-04B // THE MIDNIGHT CARRIAGE`** — Full-bleed `1280×720` 36-second 4-act interactive **subterranean split-flap platform & entity containment convergence episode** composing `bm_splitflap`, `bm_entity`, `bm_type`, `bm_controls`, `bm_drone`, and `bm_voice_fx` (live 6×24 Solari departure board + VFD + Nixie depth counter, automatic procedural platform plate & `.bment` fallback when `plates/`/`entities/` are absent, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_export`, `bm_type`, `bm_controls`, `bm_drone`, `bm_voice_fx`, `bm_entity`, `bm_splitflap`, `ui` |
-
-### Standalone Blood WASM + WebGPU Browser Showcase (`web/`)
-
-| Path | Role | Stack |
-| --- | --- | --- |
-| `web/kinetic_board/` | **`KINETIC BOARD // BLOOD WASM + WEBGPU`** — Zero-build static browser showcase (~98 KB total) running a **19.1 KB** freestanding Blood `wasm32-unknown-unknown` physics engine (`kinetic_board.wasm`) driving a real-time **WebGPU WGSL** split-flap / VFD / Nixie shader (`splitflap.wgsl`), automatic Canvas 2D fallback, live custom text input, and procedural Web Audio Solari flap acoustics. See [`web/README.md`](web/README.md). | Blood WASM (`19.1 KB`), WebGPU WGSL, Web Audio |
-| `web/bm_splitflap_wasm/` | Standalone Blood `wasm32-unknown-unknown` package (`package.blood`, `state_slot.c`, `src/bm_splitflap_wasm.blood`) compiling the 144-drum split-flap, VFD & Nixie engine into a zero-alloc 16 KB linear-memory slab (kept outside root `workspace.blood` so native `blood test` stays 100% macOS Metal clean) | Freestanding Blood `0.0.24` (`wasm32-unknown-unknown`) |
-
-#### Studio, Fluid Physics & Spatial Desktop (`6` Apps)
-
-| Example | Role | Packages Used |
-| --- | --- | --- |
-| `examples/prism_studio/` | A `960×600` refractive prism with caustics, five render modes, four optical media, live GPU timing and a pause control. | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_export`, `ui` |
-| `examples/avatar_studio/` | A raymarched fox with four expressions, five render modes, a voice waveform and a frame budget meter. | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `ui` |
-| `examples/hyperfluid_console/` | An audio-reactive ferrofluid with a floating toolbar, an eight-band spectrum and a waveform display. | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_scene`, `ui` |
-| `examples/aetherium_os/` | An orbital light field with a reticle and live measurements for Singularity, Synapse, Horizon and Quantum. | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_export`, `ui` |
-| `examples/photonic_fluid_os/` | A `480×285` RGBA32F simulation on `bm_physics.PingPongField` with vortex, wave and reaction-diffusion modes, a spectrum, waveform and `1280×760` video export. | `metal`, `bm_core`, `bm_physics`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_scene`, `ui` |
-| `examples/nexus_desktop/` | A two-pass Metal desktop with draggable refractive windows, a command palette, three backdrops and five GPU looks. The dashboard reads local process and Git data by default. Use `--sample-data` to capture it offline. | `metal`, `bm_core`, `bm_gpu`, `bm_looks`, `bm_glass`, `bm_canvas`, `bm_export`, `bm_audio`, `bm_wm`, `ui` |
-
-#### The Meridian Archive Anthology (`7` Interactive Hardware Console Episodes)
-
-| Example | Archive File & Console | Packages Used |
-| --- | --- | --- |
-| `examples/signal09/` | **`STATION 09 // THE DEAD CARRIER`** — 1983 subterranean analog-horror interactive hardware console (`780×540` RGBA16F ping-pong phosphor-persistence tunnel raymarch, curved Trinitron CRT + VHS head-switch tear, spinning 10.5" NAB reels, backlit VU meters, knurled dials, Bakelite toggles, branching 4-act narrative, 48 kHz stereo WAV + AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_tactile`, `bm_episode`, `bm_sound`, `ui` |
-| `examples/orbital12/` | **`ORBITAL 12 // CUPOLA FLIGHT DECK`** — Two-pass orbital cupola & 3-axis `FdaiGimbal` attitude flight-deck simulator (`bm_scene3d` 3D perspective projection, 4-act terminator/occultation/breach/recovery director, 48 kHz stereo aerospace soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `ui` |
-| `examples/frequency04/` | **`FREQUENCY 04 // TRIESTE-IV`** — 1979 Mariana Trench bathysphere & P7 sonar console (`760×540` abyssal porthole + `280×280` RGBA16F ping-pong P7 sonar persistence, `bm_bathysphere` brass dials & damped pressure gauges, 4-act branching descent director, 48 kHz stereo sonar soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_bathysphere`, `ui` |
-| `examples/stairwell087/` | **`CONTAINMENT FILE 087-B // THE ENDLESS STAIRWELL`** — 1985 Hi8 NightShot camcorder & field-deck episode (`780×540` RGBA16F ping-pong 3D brutalist concrete stairwell raymarch composing `bm_camcorder.MSL_CAMCORDER_LIB`, `CamcorderRig`/`AutoIris`/`FocusRing`/`CassetteDeck`, transparent Hi8 mini-cassette window, `bm_canvas` 142.850 MHz lapel-radio oscilloscope, 48 kHz stereo horror soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `bm_camcorder`, `ui` |
-| `examples/mainframe079/` | **`CONTAINMENT FILE 079-M // THE FARADAY MAINFRAME`** — 1978 DEC PDP-11/70 × Faraday Vault B-04 mainframe console (`780×500` RGBA16F ping-pong P39 long-persistence phosphor CRT composing `bm_terminal.MSL_TERMINAL_LIB`, 64×24 `TerminalGrid` with memory corruption & deflection collapse, `FrontPanel` toggle register & bus LEDs, Bell-103 FSK modem + teletype/flyback/core-hum 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_terminal`, `ui` |
-| `examples/siteecho/` | **`CONTAINMENT FILE 312-R // RADAR SITE ECHO`** — 1984 Cold-War Arctic OTH ionospheric backscatter bunker console (`780×380` RGBA16F periscope & sky-mirror radar viewport + live 4-channel `bm_stripchart.StripChart` paper recorder & glowing `NixieBank` digital readouts, 4-act threshold/blast-shutter director, 48 kHz stereo Arctic OTH soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4) | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_stripchart`, `ui` |
-| `examples/meridian_vault/` | **`THE MERIDIAN VAULT // CONVERGENCE`** — Anthology finale composing **6** domain libraries (`bm_tilering`, `bm_scene3d`, `bm_camcorder`, `bm_tactile`, `bm_terminal`, `bm_stripchart`) into a `1280×540` RGBA16F curved 5-monitor 3D CRT vault ring (`hover` to lift, `click` or `1–5` to fly forward) with live stripchart telemetry, terminal ticker, spatial stereo panning, riveted `MERIDIAN-MASTER · KVK-88` deck, 48 kHz stereo soundtrack, 60 Hz soak & AAC-muxed 60 fps MP4 | `metal`, `bm_core`, `bm_gpu`, `bm_canvas`, `bm_export`, `bm_scene3d`, `bm_camcorder`, `bm_tactile`, `bm_terminal`, `bm_stripchart`, `bm_tilering`, `ui` |
-
-## Composing Stateful GPU Physics, Optics & Looks
-
-Concatenate `bm_looks.MSL_LOOKS_LIB` and `bm_scene.MSL_SCENE_LIB` ahead of your ping-pong PDE step + shade kernels:
-
-```blood
-let msl = "${bm_looks.MSL_LOOKS_LIB}\n${bm_scene.MSL_SCENE_LIB}\n${MY_PDE_MSL}"
-let field = bm_physics.PingPongField.create(
-    msl,
-    "step_pde",
-    "shade_pde",
-    480u64,
-    285u64,
-    1280u64,
-    760u64,
-    28u64,
-)?
-defer field.close()
-
-// Multi-substep GPU ping-pong dispatch + full-res shading in one MTLCommandBuffer (0 heap allocs)
-let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
-```
-
-## Quick Start
-
-The native demos use macOS and Metal. Install Blood 0.0.24, the Xcode Metal tools and Python 3. The capture examples also use FFmpeg. Run these commands from the repository root.
+You need an Apple silicon Mac with macOS 15 or later, the Xcode command line tools and [Blood 0.0.24](https://github.com/anomalyco/blood#get-started).
 
 ```sh
-# Resolve the native workspace and generate local Metal libraries before testing.
-blood check
-./scripts/compile_wgsl.sh
-BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --show-output
+git clone https://github.com/voidfab/bloodmagic && cd bloodmagic
+export PATH="$HOME/.blood/bin:$PATH"
 
-# Serve the playground, Storybook and browser studios. Stop the server with Ctrl+C.
-python3 -m http.server 8080 --directory docs
-
-# Build selected native examples.
-blood build form_studio.main -o bloodmagic-form-studio
-blood build blood_workbench.main -o bloodmagic-workbench
-blood build chrome_workbench.main -o bloodmagic-chrome-workbench
-blood build chart_studio.main -o bloodmagic-chart-studio
-blood build nodegraph_studio.main -o bloodmagic-nodegraph-studio
-blood build code_canvas.main -o bloodmagic-code-canvas
-blood build portable_type_demo.main -o bloodmagic-portable-type-demo
-blood build datagrid_studio.main -o bloodmagic-datagrid-studio
-blood build prism_studio.main -o bloodmagic-prism
-blood build avatar_studio.main -o bloodmagic-avatar
-blood build hyperfluid_console.main -o bloodmagic-hyperfluid
-blood build aetherium_os.main -o bloodmagic-aetherium
-blood build photonic_fluid_os.main -o bloodmagic-fluid
-blood build nexus_desktop.main -o bloodmagic-nexus
-blood build signal09.main -o bloodmagic-signal09
-blood build orbital12.main -o bloodmagic-orbital12
-blood build frequency04.main -o bloodmagic-frequency04
-blood build stairwell087.main -o bloodmagic-stairwell087
-blood build mainframe079.main -o bloodmagic-mainframe079
-blood build siteecho.main -o bloodmagic-siteecho
-blood build meridian_vault.main -o bloodmagic-meridian-vault
-blood build type_foundry.main -o bloodmagic-type-foundry
-blood build tactile_deck.main -o bloodmagic-tactile-deck
-blood build vfx_stage.main -o bloodmagic-vfx-stage
-blood build blindspot.main -o bloodmagic-blindspot
-blood build lidar_scan.main -o bloodmagic-lidar-scan
-blood build microfiche1974.main -o bloodmagic-microfiche1974
-blood build specimen119.main -o bloodmagic-specimen119
-blood build glass_garden.main -o bloodmagic-glass-garden
-blood build shadow_lab.main -o bloodmagic-shadow-lab
-blood build patch_bay.main -o bloodmagic-patch-bay
-blood build invisible_wing.main -o bloodmagic-invisible-wing
-blood build kinetic_board.main -o bloodmagic-kinetic-board
-blood build exchange093.main -o bloodmagic-exchange093
-blood build platform04b.main -o bloodmagic-platform04b
-
-# Interactive launch (set NEXUS_REPO_DIR to monitor any git repo in nexus_desktop; defaults to ".")
-./bloodmagic-type-foundry
-./bloodmagic-tactile-deck
-./bloodmagic-vfx-stage
-./bloodmagic-blindspot
-./bloodmagic-prism
-./bloodmagic-avatar
-./bloodmagic-hyperfluid
-./bloodmagic-aetherium
-./bloodmagic-fluid
-NEXUS_REPO_DIR=. ./bloodmagic-nexus
-./bloodmagic-signal09
-./bloodmagic-mainframe079
-./bloodmagic-siteecho
-./bloodmagic-meridian-vault
-
-# Headless 120-frame 60 Hz soak telemetry (real OS sleep + RSS + GPU timing)
-./bloodmagic-type-foundry --soak-frames 120
-./bloodmagic-tactile-deck --soak-frames 120
-./bloodmagic-vfx-stage --soak-frames 120
-./bloodmagic-blindspot --soak-frames 120
-./bloodmagic-fluid --sim vortex --look hdr --soak-frames 120
-./bloodmagic-nexus --soak-frames 120
-./bloodmagic-signal09 --soak-frames 120
-./bloodmagic-stairwell087 --soak-frames 120
-./bloodmagic-mainframe079 --soak-frames 120
-./bloodmagic-siteecho --soak-frames 120
-./bloodmagic-meridian-vault --soak-frames 120
-
-# Zero-PNG-disk 60 fps H.264 MP4 stream via bm_export.Mp4Pipe (with 48 kHz AAC audio where scored)
-./bloodmagic-type-foundry --export-mp4 bloodmagic-type-foundry.mp4 --frames 1080
-./bloodmagic-tactile-deck --export-mp4 bloodmagic-tactile-deck.mp4 --frames 960
-./bloodmagic-vfx-stage --export-mp4 bloodmagic-vfx-stage.mp4 --frames 960
-./bloodmagic-blindspot --export-mp4 bloodmagic-blindspot.mp4 --frames 2400
-./bloodmagic-fluid --sim vortex --look hdr --export-mp4 bloodmagic-fluid.mp4 --frames 120
-./bloodmagic-nexus --sample-data --export-mp4 bloodmagic-nexus.mp4 --frames 180
-./bloodmagic-signal09 --export-mp4 bloodmagic-signal09.mp4 --frames 1440
-./bloodmagic-stairwell087 --export-mp4 file-087b-stairwell.mp4 --frames 1440
-./bloodmagic-mainframe079 --export-mp4 file-079m-mainframe.mp4 --frames 1440
-./bloodmagic-siteecho --export-mp4 file-312r-siteecho.mp4 --frames 1440
-./bloodmagic-meridian-vault --export-mp4 meridian-vault.mp4 --frames 1440
-
-# Headless Retina 2x PNG captures
-./bloodmagic-type-foundry --mode gallery --time 1.5 --screenshot type-foundry-gallery.png
-./bloodmagic-tactile-deck --preset active --screenshot tactile-deck-active.png
-./bloodmagic-vfx-stage --mode shatter --screenshot vfx-stage-shatter.png
-./bloodmagic-blindspot --time 20.0 --screenshot blindspot-act3.png
-./bloodmagic-fluid --sim vortex --look hdr --frames 60 --screenshot bloodmagic-fluid-vortex.png
-./bloodmagic-nexus --sample-data --layout spatial --backdrop grid --screenshot bloodmagic-nexus-spatial.png
-./bloodmagic-signal09 --time 8.4 --screenshot signal09-act2-carrier.png
-./bloodmagic-stairwell087 --time 14.8 --screenshot stairwell087-act3.png
-./bloodmagic-mainframe079 --time 11.2 --screenshot mainframe079-act2.png
-./bloodmagic-siteecho --time 14.5 --screenshot siteecho-act3.png
-./bloodmagic-meridian-vault --time 12.0 --screenshot meridian-vault-convergence.png
-
-# Wrap any built binary into a double-clickable, ad-hoc signed macOS .app bundle
-./scripts/package_app.sh ./bloodmagic-type-foundry TypeFoundry.app dev.voidfab.bloodmagic.typefoundry "Type Foundry"
-./scripts/package_app.sh ./bloodmagic-tactile-deck TactileDeck.app dev.voidfab.bloodmagic.tactiledeck "Tactile Deck"
-./scripts/package_app.sh ./bloodmagic-signal09 Signal09.app dev.voidfab.bloodmagic.signal09 "Signal 09"
-./scripts/package_app.sh ./bloodmagic-stairwell087 Stairwell087.app dev.voidfab.bloodmagic.stairwell087 "Stairwell 087"
-./scripts/package_app.sh ./bloodmagic-mainframe079 Mainframe079.app dev.voidfab.bloodmagic.mainframe079 "Mainframe 079"
-./scripts/package_app.sh ./bloodmagic-siteecho SiteEcho.app dev.voidfab.bloodmagic.siteecho "Site Echo"
-./scripts/package_app.sh ./bloodmagic-meridian-vault MeridianVault.app dev.voidfab.bloodmagic.meridianvault "Meridian Vault"
-./scripts/package_app.sh ./bloodmagic-nexus NexusDesktop.app dev.voidfab.bloodmagic.nexus "Nexus Desktop"
+blood run chart_studio.main
 ```
 
-## Historical Apple Silicon results
+Swap `chart_studio` for any name under [Native examples](#native-examples). To browse the web studios from your checkout instead:
 
-These measurements describe earlier releases. The package counts and timings below refer to the builds tested at the time. See [Quick Start](#quick-start) to run the current suite.
+```sh
+python3 -m http.server 8080 --directory docs
+```
 
-- **Workspace checks (`86` members: `48` core MIT libraries + `38` examples)**: `blood check` PASS, `blood lint` **0 findings** across all checked packages (including `bm_type`, `bm_font`, `bm_dock`, `bm_forms`, `bm_overlay`, `bm_timeline`, `bm_app`, `bm_vector`, and all 5 new `*_studio` examples), **`427 / 427`** native tests PASS (`0` failed, `0` skipped, `0` refused; `platform04b` and `specimen119` 36s audio tests re-verified cleanly with `--timeout=...=60` after 30s load timeout during full-workspace execution).
-- **Wave A–B UI/UX Primitives, Cross-Platform Fonts (`bm_font` / `bm_type` `PureBlood`), Single-Source WGSL (`bm_optics`/`bnaga`) & 13-App Live Playground (`docs/`)**:
-  - Native test suite proves binary split-tree docking & tab strips (`bm_dock`, `examples/dock_studio`), accessible forms/scrubbers/combobox/OKLCH picker (`bm_forms`, `examples/form_studio`), cascading menus/collision-aware popovers/focus-trapped modals/rich tooltips (`bm_overlay`, `examples/overlay_studio`), multi-track keyframes & cubic Bezier easing (`bm_timeline`, `examples/timeline_studio`), unified plugin-extensible app shell (`bm_app`), pure-Blood 2D vector paths + vendored MIT `bleeding-earcut` v0.1.0 triangulation with holes (`bm_vector`, `examples/vector_studio`), WCAG 2.1 theme contrast & spring morphing (`bm_theme`), capability-scoped plugin dispatch (`bm_plugin`), flat-arena constraint layout (`bm_layout`), dockable tab chrome & fuzzy command palette (`bm_chrome`, `examples/chrome_workbench`), 4-pane GPU charting (`bm_charts`, `examples/chart_studio`), spatial DAG node graph with cycle rejection & undo/redo (`bm_nodegraph`, `examples/nodegraph_studio`), 100K-line virtualized rich-text code/log editor (`bm_richtext`, `examples/code_canvas`), 100K-row sortable/filterable data grid & tree-table (`bm_table`, `examples/datagrid_studio`), zero-CoreText pure-Blood WOFF2/Brotli -> analytic R8 -> GPU JFA SDF typography (`bm_font`, `bm_type` `TypeFontMode.PureBlood`, `examples/portable_type_demo`), and in-process `bnaga` single-source WGSL -> Metal 2.4 MSL / SPIR-V `0x07230203` / HLSL SM 5.1 compilation + 60-frame zero-alloc Metal GPU execution (`bm_optics`).
-  - `docs/` serves the zero-import Blood WASM playground (`22.1 KB`) and all **13** live Blood WASM + WebGPU apps (`web_kinetic_board`, `web_patch_bay`, `web_lidar_scan`, `web_nodegraph_studio`, `web_chart_studio`, `web_optics_glass`, `web_code_canvas`, `web_datagrid_studio`, `web_dock_studio`, `web_form_studio`, `web_overlay_studio`, `web_timeline_studio`, `web_vector_studio`) at `https://voidfab.github.io/bloodmagic/` with HTTP `200 OK` verified on every HTML, JS, and `.wasm` asset (`29/29`, valid `\0asm` magic, zero `../`).
-- **`bm_splitflap`, `examples/kinetic_board`, `examples/exchange093`, `examples/platform04b` & `web/kinetic_board` (19.1 KB Blood WASM + WebGPU)**:
-  - Native test suite proves persistent 6×24 (`144`-drum) gravity-hinged Solari split-flap kinematics, 14-segment VFD phosphor grid & stacked-cathode Nixie bank Metal compute rendering (`bm_splitflap`, `examples/kinetic_board`), plus convergence SCP episodes `examples/exchange093` and `examples/platform04b` running clean procedural fallbacks on a fresh clone with `0` lint findings and `0` steady-state heap allocs; `web/kinetic_board/` ships the prebuilt **19.1 KB** freestanding Blood WASM + WebGPU WGSL showcase alongside its `web/bm_splitflap_wasm/` source.
-- **`bm_lighting`, `bm_patchbay` & 3 flagship showcases/episodes (`examples/shadow_lab`, `examples/patch_bay`, `examples/invisible_wing`)**:
-  - Native test suite proves persistent 2D raymarched SDF shadow-casting lightmap & volumetric dust-beam Metal compute dispatch (`bm_lighting`, `examples/shadow_lab`), Verlet catenary patch-cord physics (`16` cables × `16` nodes, `32` TRS jacks), signal routing & GPU switchboard renderer (`bm_patchbay`, `examples/patch_bay`), and `examples/invisible_wing` 36-second 4-act 3D volumetric LIDAR horror console with `0` lint findings and `0` steady-state heap allocs.
-- **`bm_lidar` & 4 flagship showcases (`examples/lidar_scan`, `examples/microfiche1974`, `examples/specimen119`, `examples/glass_garden`)**:
-  - Native test suite proves persistent 65,536-point Metal GPU LIDAR ring-buffer sweeps, anomaly alerts, center-ray queries & zero-alloc console dispatch (`bm_lidar`, `examples/lidar_scan`), plus all 3 archival/containment flagship consoles (`examples/microfiche1974`, `examples/specimen119`, `examples/glass_garden`) running clean deterministic procedural fallbacks on a fresh clone with `0` lint findings and `0` steady-state heap allocs.
-- **`bm_dossier`, `bm_voice_fx`, `bm_entity` (+ `scripts/bake_entity.py`), `bm_vfx` & flagship showcases (`examples/vfx_stage`, `examples/blindspot`)**:
-  - Native test suite proves zero-alloc `MicroficheCarriage` / `InspectionLoupe` / `RedactionMask` UV fluorescence & `MSL_DOSSIER_LIB`; 48 kHz stereo `PhonemeVoice` / `PaIntercom` / `TapeProcessor` / `BinauralPanner` / `MorseKeyer` DSP; multi-sensor `EntityActor` blink-stalker kinematics, screen projection & `MSL_ENTITY_LIB`; 16,384-particle Metal GPU `ParticleSystem` across all 4 VFX modes (`AshGodRays`, `FrostStorm`, `VoronoiShatter`, `ElectroSwarm`) with `0` steady-state heap allocs; and `examples/blindspot` 40 s 5-act director, JFA SDF title cards, 4-camera + quad-view GPU pipeline with automatic procedural plate fallback, and 48 kHz dark-ambient soundtrack.
-- **`examples/type_foundry` (`1280×760` CoreText + 11-pass Jump-Flood GPU SDF + 6-material studio on `bm_type`) — 120-frame 60 Hz soak (`--soak-frames 120`)**:
-  - `wall_ms=2498`, OS CPU **`~1.6%`**, 11-pass GPU JFA SDF bake **`1.14 ms`**, real-time material shade **`0.62 ms`** mean (`1.22 ms` max, `>1,600 FPS` shade headroom), **`0`** steady-state heap allocs, RSS `31,888 KB` -> `31,984 KB` (`+96 KB` flat).
-- **`examples/tactile_deck` (`1280×760` 3D PBR mechanical/optical hardware control deck on `bm_controls`) — 120-frame 60 Hz soak (`--soak-frames 120`)**:
-  - `wall_ms=2543`, OS CPU **`~1.6%`**, **`1.21 ms`** mean GPU (`1.68 ms` max, `>820 FPS` headroom), **`0`** steady-state heap allocs, RSS `26,144 KB` -> `26,272 KB` (`+128 KB` flat).
-- **`bm_footage` & `bm_drone` (4-camera found-footage/CCTV/FLIR thermal/Betacam optics + 48 kHz dark-ambient horror soundscape)**:
-  - Native test suite proves zero-alloc `FootageSwitcher` transitions & quad-view mapping, `MSL_FOOTAGE_LIB` optics symbols, zero-alloc 48 kHz stereo RIFF/WAVE encoding, dread dynamic range, and 4 distinct viewpoint perspective beds.
-- **`examples/meridian_vault` (`1280×540` RGBA16F 5-CRT 3D vault ring + `1280×760` two-pass master console composing 6 domain libraries)**:
-  - Native test suite proves 5-monitor curved CRT ring raycasting, spatial stereo panning, act shifts across all 4 acts, 48 kHz stereo soundtrack WAV synthesis, and **`0`** steady-state heap allocs across consecutive two-pass Metal GPU frames.
-- **`examples/mainframe079` (`780×500` RGBA16F ping-pong P39 phosphor CRT + `1280×760` 1978 PDP-11/70 console)** & **`examples/siteecho` (`780×380` RGBA16F Arctic OTH periscope + live 4-channel `bm_stripchart` & `NixieBank`)**:
-  - Native test suite proves live P39 phosphor persistence, Bell-103 FSK modem / Arctic OTH 48 kHz stereo WAV synthesis, live 4-channel stripchart & Nixie cathode glow, 4-act director transitions, and **`0`** steady-state heap allocs across consecutive two-pass Metal GPU frames.
-- **`examples/stairwell087` (`780×540` RGBA16F ping-pong 3D stairwell + NightShot IR + `1280×760` two-pass 1985 Hi8 field-deck chassis)**:
-  - 120-frame 60 Hz soak (`--soak-frames 120`): `wall_ms=2303`, OS CPU **`~2.6%`**, **`1.61 ms`** Pass-1 mean + **`0.60 ms`** Pass-2 mean (**`2.22 ms`** total GPU mean), **`0`** steady-state heap allocs, RSS `27,568 KB` -> `27,696 KB` (`+128 KB` flat)
-  - 24-second `1280×760@60fps` H.264 + `48 kHz` stereo AAC MP4 export (`1,440` frames, `107 MB`): `1.74 ms` Pass-1 mean + `0.63 ms` Pass-2 mean (`25.87 s` wall), ad-hoc signed `Stairwell087.app` (`codesign --verify --deep --strict` PASS).
-- **`examples/signal09` (`780×540` RGBA16F phosphor-persistence raymarch + `1280×760` two-pass machined 1983 console)**:
-  - Act II headless Retina 2x capture (`--time 8.4`): **`1.10 ms`** Pass-1 GPU + **`0.38 ms`** Pass-2 GPU (**`1.48 ms`** total GPU, `>670 FPS` headroom)
-  - 48 kHz stereo 16-bit PCM WAV (`24 s`, `4.6 MB`) + frame-locked 60 Hz `EnvelopeTable` (`1,440` frames), verified `0` steady-state heap allocs across 12 consecutive two-pass GPU frames.
-- **`examples/nexus_desktop` (`1280×760` two-pass Liquid Glass spatial desktop compositor)**:
-  - Proven optical refraction bezel delta + `0` steady-state heap allocs across 12 consecutive two-pass GPU frames in native tests.
-- **`examples/photonic_fluid_os` (`480×285` RGBA32F ping-pong PDE -> `1280×760`, `972k px`) — 120-frame 60 Hz soak (`--sim vortex --soak-frames 120`, `8` incompressible `ω-ψ` Navier-Stokes GPU substeps/frame, `968` total PDE steps)**:
-  - Real wall loop: `2363 ms` (`2.87 s` total process), OS CPU: `~4.9%`, GPU kernel time: **`1.53 ms`** mean (`3.27 ms` max), **`0`** per-frame heap allocs, RSS `29,856 KB` -> `29,968 KB` (`+112 KB` flat)
-  - Zero-PNG-disk `1280×760@60fps` H.264 MP4 stream (`120` frames, `2.1 MB`): **`1.35 ms`** mean GPU, `0` steady-state heap allocs.
-- **`examples/hyperfluid_console` (`1280×760`) — 120-frame 60 Hz soak**: `2.50 ms` mean GPU, `~4.1%` CPU, `0` heap allocs, `+144 KB` RSS; `1280×760@60fps` H.264 `2.34 MB`.
-- **`examples/prism_studio` (`960×600`) — 120-frame 60 Hz soak**: `1.84 ms` mean GPU, `~2.7%` CPU, `0` heap allocs, `+144 KB` RSS.
-- **`examples/avatar_studio` (`960×600`) — 120-frame 60 Hz soak & MP4**: `7.50 ms` mean GPU, `~3.3%` CPU, `0` heap allocs, `+144 KB` RSS; `960×600@60fps` H.264 `1.1 MB`.
+Then open `http://localhost:8080`.
+
+## A taste of the code
+
+Signals recompute only what changed, in dependency order:
+
+```blood
+test "total follows its inputs" {
+    let g = bm_signals.ReactiveGraph.new()
+    let price = g.create_signal(40)?
+    let tax = g.create_signal(2)?
+    let total = g.create_derived_sum(price.raw, tax.raw)?
+
+    let _ = g.set_signal(price, 100)
+    let _ = g.flush()
+    assert g.get_derived(total) == 102
+}
+```
+
+## What makes it different
+
+- **Logic is separate from drawing.** Most libraries declare `caps: []`, so they can't open files, sockets or clocks themselves. You can test them without a window and run them natively or in the browser.
+- **One language on both sides.** Shared studios such as Field Studies use the same Blood code for the native window and the web page.
+- **Small browser modules.** The typical studio is about 27 KB of WebAssembly. Studios that carry fonts and field data are larger.
+- **One shader source.** Core UI shaders are written once in WGSL and [compiled for Metal, SPIR-V and HLSL](docs/guides/single-source-wgsl-bnaga.md).
+- **A consistent look.** Six themes and [square, chamfered or rounded edges](docs/guides/industrial-components.md), with reduced-motion support.
+
+Need live sockets, cameras, MIDI or databases? Those adapters live in the companion repo, [bloodstream](https://github.com/voidfab/bloodstream).
+
+## Live studios
+
+96 studios run in the browser.
+
+| Theme | Studios |
+| --- | --- |
+| **Maps, field work and engineering** | [Field Signals](https://voidfab.github.io/bloodmagic/web_signals_studio/) · [Field Studies](https://voidfab.github.io/bloodmagic/web_field_studies/) · [Layer Inspector](https://voidfab.github.io/bloodmagic/web_layer_inspector/) · [Trail Survey](https://voidfab.github.io/bloodmagic/web_trail_inspector/) · [Cloud Section](https://voidfab.github.io/bloodmagic/web_cloud_inspector/) · [Map Atlas Studio](https://voidfab.github.io/bloodmagic/web_map_studio/) · [Blueprint Studio](https://voidfab.github.io/bloodmagic/web_blueprint_studio/) · [Survey History](https://voidfab.github.io/bloodmagic/web_history_studio/) · [Interchange](https://voidfab.github.io/bloodmagic/web_interchange_studio/) · [Project Workspace](https://voidfab.github.io/bloodmagic/web_project_studio/) · [Schematic Studio](https://voidfab.github.io/bloodmagic/web_schematic_studio/) · [Strata Studio](https://voidfab.github.io/bloodmagic/web_strata_studio/) · [Spatial Console](https://voidfab.github.io/bloodmagic/web_spatial_console/) |
+| **Interface components** | [Prism Canvas](https://voidfab.github.io/bloodmagic/web_prism_canvas/) · [Canvas Pro](https://voidfab.github.io/bloodmagic/web_canvas_pro/) · [NodeGraph Studio](https://voidfab.github.io/bloodmagic/web_nodegraph_studio/) · [Chart Studio](https://voidfab.github.io/bloodmagic/web_chart_studio/) · [Code Canvas](https://voidfab.github.io/bloodmagic/web_code_canvas/) · [DataGrid Studio](https://voidfab.github.io/bloodmagic/web_datagrid_studio/) · [Tree Studio](https://voidfab.github.io/bloodmagic/web_tree_studio/) · [Dock Studio](https://voidfab.github.io/bloodmagic/web_dock_studio/) · [Form Studio](https://voidfab.github.io/bloodmagic/web_form_studio/) · [Overlay Studio](https://voidfab.github.io/bloodmagic/web_overlay_studio/) · [Toast & Sheet Studio](https://voidfab.github.io/bloodmagic/web_toast_studio/) · [Timeline Studio](https://voidfab.github.io/bloodmagic/web_timeline_studio/) · [Markdown Studio](https://voidfab.github.io/bloodmagic/web_markdown_studio/) · [Collab Studio](https://voidfab.github.io/bloodmagic/web_collab_studio/) · [DevTools Studio](https://voidfab.github.io/bloodmagic/web_devtools_studio/) · [Effects Studio](https://voidfab.github.io/bloodmagic/web_effects_studio/) · [Agent Driver Studio](https://voidfab.github.io/bloodmagic/web_agent_driver/) · [GPUI Agent Studio](https://voidfab.github.io/bloodmagic/web_gpui_agent/) |
+| **Graphics and motion** | [Visual Craft Studio](https://voidfab.github.io/bloodmagic/web_visual_craft/) · [Optics Glass](https://voidfab.github.io/bloodmagic/web_optics_glass/) · [Vector Studio](https://voidfab.github.io/bloodmagic/web_vector_studio/) · [Materials & VFX Studio](https://voidfab.github.io/bloodmagic/web_vfx_icons/) · [Fluid + SDF Studio](https://voidfab.github.io/bloodmagic/web_fluid_sdf/) · [Fluid & Sheet Studio](https://voidfab.github.io/bloodmagic/web_fluid_sheet/) · [Ocean & Volumetric Studio](https://voidfab.github.io/bloodmagic/web_ocean_vol/) · [Atmos & Cmd Studio](https://voidfab.github.io/bloodmagic/web_atmos_cmd/) · [Terrain & Audio Studio](https://voidfab.github.io/bloodmagic/web_terrain_audio/) · [Avatar & Voxel GI Studio](https://voidfab.github.io/bloodmagic/web_avatar_voxel/) · [Strand & HSM Studio](https://voidfab.github.io/bloodmagic/web_strand_hsm/) · [Shadow & MIDI Studio](https://voidfab.github.io/bloodmagic/web_shadow_midi/) · [Probe & Graph Studio](https://voidfab.github.io/bloodmagic/web_probe_graph/) · [CSG & NavMesh Studio](https://voidfab.github.io/bloodmagic/web_csg_nav/) · [Cine & LOD Studio](https://voidfab.github.io/bloodmagic/web_cine_lod/) · [Physics & Motion Studio](https://voidfab.github.io/bloodmagic/web_xpbd_motion/) · [Cinema Studio](https://voidfab.github.io/bloodmagic/web_cinema_studio/) · [Film Render Studio](https://voidfab.github.io/bloodmagic/web_film_render/) · [Motion Comp Studio](https://voidfab.github.io/bloodmagic/web_motion_comp/) · [Signature Showcase](https://voidfab.github.io/bloodmagic/web_signature_showcase/) |
+| **Instruments and audio** | [Kinetic Board](https://voidfab.github.io/bloodmagic/web_kinetic_board/) · [Patch Bay](https://voidfab.github.io/bloodmagic/web_patch_bay/) · [LIDAR Scan](https://voidfab.github.io/bloodmagic/web_lidar_scan/) · [Magic Page](https://voidfab.github.io/bloodmagic/web_magic_page/) · [Umbra Studio](https://voidfab.github.io/bloodmagic/web_umbra_studio/) · [Synth & Rig Studio](https://voidfab.github.io/bloodmagic/web_synth_rig/) · [Audio Pro & Mastering Studio](https://voidfab.github.io/bloodmagic/web_audio_master/) · [Spatial Master Studio](https://voidfab.github.io/bloodmagic/web_spatial_master/) · [Voice VQE Lab](https://voidfab.github.io/bloodmagic/web_voice_vqe/) · [Broadcast Show Studio](https://voidfab.github.io/bloodmagic/web_broadcast_show/) · [Terminal 3D & GlyphFit Studio](https://voidfab.github.io/bloodmagic/web_glyphfit/) |
+| **Data, systems and protocols** | [SQL & Columnar DB Studio](https://voidfab.github.io/bloodmagic/web_db_engine/) · [Storage Engine Studio](https://voidfab.github.io/bloodmagic/web_storage_engine/) · [Vault CAS Studio](https://voidfab.github.io/bloodmagic/web_vault_cas/) · [Codec Lab Studio](https://voidfab.github.io/bloodmagic/web_codec_lab/) · [Sync Telemetry Studio](https://voidfab.github.io/bloodmagic/web_sync_telemetry/) · [Net Proto Studio](https://voidfab.github.io/bloodmagic/web_net_proto/) · [Transport Raft Studio](https://voidfab.github.io/bloodmagic/web_transport_raft/) · [Reach Mesh & Doors Studio](https://voidfab.github.io/bloodmagic/web_reach_mesh/) · [Policy Mesh Studio](https://voidfab.github.io/bloodmagic/web_policy_mesh/) · [Crypto Wire Studio](https://voidfab.github.io/bloodmagic/web_crypto_wire/) · [Pipeline Ops Studio](https://voidfab.github.io/bloodmagic/web_pipeline_ops/) · [Compiler, SSA & Graph Studio](https://voidfab.github.io/bloodmagic/web_compiler_ssa/) · [Formal Verify Studio](https://voidfab.github.io/bloodmagic/web_formal_verify/) · [Quant Ledger Studio](https://voidfab.github.io/bloodmagic/web_quant_ledger/) · [Industrial Bus Studio](https://voidfab.github.io/bloodmagic/web_industrial_bus/) · [SIGINT Feed Studio](https://voidfab.github.io/bloodmagic/web_sigint_feed/) · [SIGINT SDR & RF Bus Studio](https://voidfab.github.io/bloodmagic/web_sigint_sdr/) · [Channel Code Studio](https://voidfab.github.io/bloodmagic/web_channel_code/) |
+| **Science, maths and machine learning** | [Sci Compute Studio](https://voidfab.github.io/bloodmagic/web_sci_compute/) · [Sparse PDE Studio](https://voidfab.github.io/bloodmagic/web_sparse_pde/) · [Manifold Opt Studio](https://voidfab.github.io/bloodmagic/web_manifold_opt/) · [Bayes + Causal Studio](https://voidfab.github.io/bloodmagic/web_bayes_causal/) · [Sim + Reliability Studio](https://voidfab.github.io/bloodmagic/web_sim_reliability/) · [Algebra Compute Studio](https://voidfab.github.io/bloodmagic/web_algebra_compute/) · [Quantum Sim Studio](https://voidfab.github.io/bloodmagic/web_quantum_sim/) · [Physics Sim Studio](https://voidfab.github.io/bloodmagic/web_physics_sim/) · [Mech Aero Studio](https://voidfab.github.io/bloodmagic/web_mech_aero/) · [Genomics Bio Studio](https://voidfab.github.io/bloodmagic/web_genomics_bio/) · [Robotics SLAM Studio](https://voidfab.github.io/bloodmagic/web_robotics_slam/) · [Flight Control Studio](https://voidfab.github.io/bloodmagic/web_flight_control/) · [CAD & NURBS Geometry Studio](https://voidfab.github.io/bloodmagic/web_cad_geom/) · [Vision, CV & Document Studio](https://voidfab.github.io/bloodmagic/web_vision_cv/) · [Edge ML Studio](https://voidfab.github.io/bloodmagic/web_edge_ml/) · [AI Sandbox Studio](https://voidfab.github.io/bloodmagic/web_ai_sandbox/) |
+
+## Package catalog
+
+433 libraries and 9 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
+
+<details>
+<summary><b>Core logic</b> · 208 packages · app plumbing, protocols, storage, maths and simulation</summary>
+
+In `libs/core`.
+
+#### App foundations
+
+| Package | What it does |
+| --- | --- |
+| [`bm_core`](libs/core/bm_core/) | Frame pacing, frame statistics and dirty tracking |
+| [`bm_app`](libs/core/bm_app/) | Application shell that combines theme, layout, docking, forms and plugins |
+| [`bm_theme`](libs/core/bm_theme/) | Six themes, edge profiles, contrast checks and spring motion |
+| [`bm_tokens`](libs/core/bm_tokens/) | Design tokens with Oklab ramps, exported to Blood, CSS, WGSL and JSON |
+| [`bm_layout`](libs/core/bm_layout/) | Single-pass flexbox, split-pane and constraint layout |
+| [`bm_plugin`](libs/core/bm_plugin/) | Capability-scoped plugin registry and lifecycle hooks |
+| [`bm_effects`](libs/core/bm_effects/) | UI services, middleware layers and linear guards |
+| [`bm_signals`](libs/core/bm_signals/) | Glitch-free reactive signals with batching and undo |
+| [`bm_anim`](libs/core/bm_anim/) | Interruptible springs, FLIP transitions and scroll momentum |
+| [`bm_state_machine`](libs/core/bm_state_machine/) | Hierarchical statecharts with history and Mermaid export |
+| [`bm_undo_tree`](libs/core/bm_undo_tree/) | Branching undo and redo with checkpoints |
+| [`bm_a11y`](libs/core/bm_a11y/) | Accessibility tree, focus management and live announcements |
+| [`bm_parallel`](libs/core/bm_parallel/) | Columnar UI data, SIMD hit testing and structured parallelism |
+| [`bm_task_graph`](libs/core/bm_task_graph/) | Deterministic task scheduling with critical path and trace export |
+| [`bm_storybook`](libs/core/bm_storybook/) | Component stories, edge previews and visual diffs |
+| [`bm_docgen`](libs/core/bm_docgen/) | API documentation extractor and search index |
+| [`bm_perf_lab`](libs/core/bm_perf_lab/) | WASM size budgets, frame budgets and visual regression gates |
+| [`bm_perf_profiler`](libs/core/bm_perf_profiler/) | CPU and GPU flamegraphs, percentiles and Chrome Trace export |
+| [`bm_verify`](libs/core/bm_verify/) | Property tests and model checks across the core UI packages |
+
+#### Agents and automation
+
+| Package | What it does |
+| --- | --- |
+| [`bm_ui_driver`](libs/core/bm_ui_driver/) | Lets an agent inspect and drive an app through stable element references |
+| [`bm_ui_inspector_mcp`](libs/core/bm_ui_inspector_mcp/) | Semantic UI tree diffs, locators and action replay over MCP |
+| [`bm_mcp_server`](libs/core/bm_mcp_server/) | MCP server core with JSON-RPC framing and capability guards |
+| [`bm_driver_suite`](libs/core/bm_driver_suite/) | Scenario runner with flake detection and JUnit reports |
+| [`bm_scene_script`](libs/core/bm_scene_script/) | Text format for 3D scenes, with overlap and layout audits |
+| [`bm_vsh_sandbox`](libs/core/bm_vsh_sandbox/) | In-memory shell and file system with strict limits |
+| [`bm_wasm_fuel`](libs/core/bm_wasm_fuel/) | WebAssembly interpreter with fuel limits |
+| [`bm_expr_vm`](libs/core/bm_expr_vm/) | Fuel-limited expression compiler and virtual machine |
+| [`bm_oath_proofs`](libs/core/bm_oath_proofs/) | Sorting and search routines that return checkable proofs |
+
+#### Data, documents and storage
+
+| Package | What it does |
+| --- | --- |
+| [`bm_json_query`](libs/core/bm_json_query/) | JSONPath and jq-style queries with redaction and structural diffs |
+| [`bm_schema_valid`](libs/core/bm_schema_valid/) | JSON parsing and schema validation |
+| [`bm_config_toml`](libs/core/bm_config_toml/) | Layered TOML and .env configuration with provenance |
+| [`bm_template_ast`](libs/core/bm_template_ast/) | Sandboxed templates with safe escaping |
+| [`bm_stream_md`](libs/core/bm_stream_md/) | Incremental Markdown parser that emits block patches |
+| [`bm_regex_lite`](libs/core/bm_regex_lite/) | Linear-time regular expressions |
+| [`bm_peg_parser`](libs/core/bm_peg_parser/) | Packrat PEG parser with bounded memory |
+| [`bm_pdf_mini`](libs/core/bm_pdf_mini/) | Small PDF writer and verifier |
+| [`bm_qr_barcode`](libs/core/bm_qr_barcode/) | QR codes and 1D barcodes |
+| [`bm_stored_zip`](libs/core/bm_stored_zip/) | Reader and deterministic writer for stored ZIP files |
+| [`bm_binary_pack`](libs/core/bm_binary_pack/) | Varints, checksums and tagged binary frames |
+| [`bm_sql_parse`](libs/core/bm_sql_parse/) | SQL parser and type checker |
+| [`bm_sql_lite`](libs/core/bm_sql_lite/) | Small embedded SQL engine |
+| [`bm_rel_plan`](libs/core/bm_rel_plan/) | Join optimizer with histograms |
+| [`bm_columnar_vec`](libs/core/bm_columnar_vec/) | Vectorized columnar query execution |
+| [`bm_mvcc_txn`](libs/core/bm_mvcc_txn/) | Snapshot and serializable transactions |
+| [`bm_btree_kv`](libs/core/bm_btree_kv/) | Ordered B+Tree key-value store with snapshots |
+| [`bm_lsm_memtable`](libs/core/bm_lsm_memtable/) | LSM tree with SSTables and compaction |
+| [`bm_wal_frames`](libs/core/bm_wal_frames/) | Write-ahead log frames and a slotted-page cache |
+| [`bm_fulltext_index`](libs/core/bm_fulltext_index/) | Full-text search with BM25F ranking |
+| [`bm_timeseries_db`](libs/core/bm_timeseries_db/) | Compressed time series, downsampling and anomaly detection |
+| [`bm_prob_sketch`](libs/core/bm_prob_sketch/) | Bloom, HyperLogLog, Count-Min, quantile and MinHash sketches |
+| [`bm_consistent_ring`](libs/core/bm_consistent_ring/) | Consistent hashing and Maglev tables |
+| [`bm_event_replay`](libs/core/bm_event_replay/) | Branching event log with checkpoints and time travel |
+| [`bm_crdt_state`](libs/core/bm_crdt_state/) | Convergent counters, sets and maps |
+| [`bm_merkle_cas`](libs/core/bm_merkle_cas/) | Content-addressed store with Merkle proofs |
+| [`bm_patch_diff`](libs/core/bm_patch_diff/) | Binary deltas, unified patches and three-way merge |
+
+#### Compression and coding
+
+| Package | What it does |
+| --- | --- |
+| [`bm_compress_lz`](libs/core/bm_compress_lz/) | LZ4, delta and Huffman codecs |
+| [`bm_lz_match`](libs/core/bm_lz_match/) | LZ77 match finding with greedy, lazy and optimal parsing |
+| [`bm_ans_entropy`](libs/core/bm_ans_entropy/) | rANS, tANS and Huffman entropy coding |
+| [`bm_bwt_mtf`](libs/core/bm_bwt_mtf/) | Burrows-Wheeler and move-to-front transforms |
+| [`bm_wavelet_codec`](libs/core/bm_wavelet_codec/) | Lossless and progressive wavelet image coding |
+| [`bm_fec_codec`](libs/core/bm_fec_codec/) | Reed-Solomon, Hamming and Viterbi error correction |
+| [`bm_ldpc_bp`](libs/core/bm_ldpc_bp/) | LDPC codes with belief propagation |
+| [`bm_polar_code`](libs/core/bm_polar_code/) | Polar codes with list decoding |
+| [`bm_turbo_bcjr`](libs/core/bm_turbo_bcjr/) | Turbo codes with BCJR decoding |
+| [`bm_rateless_lt`](libs/core/bm_rateless_lt/) | Fountain codes for recovering lost packets |
+
+#### Networking and protocols
+
+| Package | What it does |
+| --- | --- |
+| [`bm_wire_rpc`](libs/core/bm_wire_rpc/) | Framed RPC with checksums and backpressure |
+| [`bm_http_codec`](libs/core/bm_http_codec/) | HTTP/1.1 and WebSocket framing |
+| [`bm_dns_wire`](libs/core/bm_dns_wire/) | DNS and mDNS messages |
+| [`bm_quic_frame`](libs/core/bm_quic_frame/) | QUIC packet headers and frames |
+| [`bm_tls_record`](libs/core/bm_tls_record/) | TLS 1.3 record framing and inspection, without cryptography |
+| [`bm_sdp_rtp`](libs/core/bm_sdp_rtp/) | SDP, RTP and RTCP |
+| [`bm_ssh_wire`](libs/core/bm_ssh_wire/) | SSH keys, signatures and certificates on the wire |
+| [`bm_pcap_inspect`](libs/core/bm_pcap_inspect/) | Packet capture parsing, filters and flows |
+| [`bm_net_sim`](libs/core/bm_net_sim/) | Network simulator with loss, latency and congestion control |
+| [`bm_raft_core`](libs/core/bm_raft_core/) | Raft consensus state machine |
+| [`bm_rate_governor`](libs/core/bm_rate_governor/) | Token bucket, sliding window, GCRA and adaptive limits |
+| [`bm_circuit_mesh`](libs/core/bm_circuit_mesh/) | Circuit breakers and bulkheads |
+| [`bm_syslog_cef`](libs/core/bm_syslog_cef/) | Syslog, CEF and trace context with redaction |
+| [`bm_media_ingest`](libs/core/bm_media_ingest/) | Video ingest contracts for NDI, SRT, HLS, RTSP and WebRTC |
+| [`bm_device_discovery`](libs/core/bm_device_discovery/) | UPnP, SSDP, mDNS and database discovery |
+| [`bm_sensor_bus`](libs/core/bm_sensor_bus/) | Sensor pub-sub with MQTT wildcards and alerts |
+| [`bm_reach_core`](libs/core/bm_reach_core/) | Reach wire contract and connection admission |
+| [`bm_reach_kit`](libs/core/bm_reach_kit/) | Reach conformance rules and fault injection |
+| [`bm_reach_client`](libs/core/bm_reach_client/) | Route racing, reconnects and route memory |
+| [`bm_reach_media`](libs/core/bm_reach_media/) | Audio and video over RTP for Reach |
+| [`bm_reach_pairing`](libs/core/bm_reach_pairing/) | Device pairing, invites and approvals |
+| [`bm_reach_doors`](libs/core/bm_reach_doors/) | Door seats, WebTransport and SCTP channels |
+| [`bm_reach_wake`](libs/core/bm_reach_wake/) | Wake-on-LAN and presence |
+| [`bm_reach_blobs`](libs/core/bm_reach_blobs/) | Content-addressed asset transfer |
+
+#### Security and policy
+
+| Package | What it does |
+| --- | --- |
+| [`bm_crypto_hash`](libs/core/bm_crypto_hash/) | SHA-256, BLAKE2s, HMAC and HKDF |
+| [`bm_aead_hkdf`](libs/core/bm_aead_hkdf/) | ChaCha20-Poly1305 and HKDF |
+| [`bm_asn1_x509`](libs/core/bm_asn1_x509/) | ASN.1 DER and X.509 inspection |
+| [`bm_cbor_cose`](libs/core/bm_cbor_cose/) | CBOR and COSE messages |
+| [`bm_policy_eval`](libs/core/bm_policy_eval/) | Role and attribute access rules with explicit deny |
+| [`bm_token_claims`](libs/core/bm_token_claims/) | JWT and JWS parsing and claim checks |
+
+#### Media, vision and codecs
+
+| Package | What it does |
+| --- | --- |
+| [`bm_mp4_isobmff`](libs/core/bm_mp4_isobmff/) | MP4 and CMAF boxes, muxing and seeking |
+| [`bm_mpeg_ts`](libs/core/bm_mpeg_ts/) | MPEG transport streams |
+| [`bm_dash_hls`](libs/core/bm_dash_hls/) | DASH and HLS playlists with adaptive bitrate |
+| [`bm_osc_dmx`](libs/core/bm_osc_dmx/) | OSC, DMX512, Art-Net and sACN show control |
+| [`bm_image_cv`](libs/core/bm_image_cv/) | Blur, gradients, thresholds, components and corners |
+| [`bm_cv_edges`](libs/core/bm_cv_edges/) | Canny edges and corner detectors |
+| [`bm_cv_morph`](libs/core/bm_cv_morph/) | Morphology, labelling and distance transforms |
+| [`bm_cv_homography`](libs/core/bm_cv_homography/) | Homography fitting, warping and phase correlation |
+| [`bm_cv_color_hdr`](libs/core/bm_cv_color_hdr/) | Tone mapping, CLAHE, bilateral filtering and color difference |
+| [`bm_color_profile`](libs/core/bm_color_profile/) | Color spaces, conversions, contrast and tone mapping |
+| [`bm_vtracer`](libs/core/bm_vtracer/) | Trace bitmaps into SVG and DXF |
+| [`bm_gaussian_splat`](libs/core/bm_gaussian_splat/) | Gaussian splat scenes, projection and rendering |
+| [`bm_spatial_pose`](libs/core/bm_spatial_pose/) | Camera poses, rays, triangulation and reprojection |
+| [`bm_patina_pbr`](libs/core/bm_patina_pbr/) | Tileable PBR material maps |
+| [`bm_mesh_io`](libs/core/bm_mesh_io/) | OBJ, STL, PLY and SVG import and export |
+| [`bm_granular_synth`](libs/core/bm_granular_synth/) | Granular synthesis |
+| [`bm_pitch_time`](libs/core/bm_pitch_time/) | Pitch shifting and time stretching |
+| [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Compression, multiband dynamics and limiting |
+| [`bm_spatial_hrtf`](libs/core/bm_spatial_hrtf/) | Binaural panning and ambisonics |
+
+#### Terminal graphics
+
+| Package | What it does |
+| --- | --- |
+| [`bm_term_3d`](libs/core/bm_term_3d/) | Shaded 3D meshes in the terminal |
+| [`bm_term_mesh_gen`](libs/core/bm_term_mesh_gen/) | Procedural meshes for terminal scenes |
+| [`bm_term_chart`](libs/core/bm_term_chart/) | Braille line, candle and heatmap charts |
+| [`bm_term_diff`](libs/core/bm_term_diff/) | Minimal ANSI screen updates |
+| [`bm_glyphfit_core`](libs/core/bm_glyphfit_core/) | Match image regions to glyph shapes |
+| [`bm_glyphfit_charsets`](libs/core/bm_glyphfit_charsets/) | Eleven glyph sets, including sextants and Braille |
+| [`bm_glyphfit_color`](libs/core/bm_glyphfit_color/) | Two-color cells and palettes |
+| [`bm_glyphfit_sticky`](libs/core/bm_glyphfit_sticky/) | Reduce flicker between frames |
+
+#### Mathematics and statistics
+
+| Package | What it does |
+| --- | --- |
+| [`bm_linalg_dense`](libs/core/bm_linalg_dense/) | LU, Cholesky, QR, eigenvalues and SVD |
+| [`bm_sparse_csr`](libs/core/bm_sparse_csr/) | Sparse matrices, reordering and incomplete factorization |
+| [`bm_krylov_solve`](libs/core/bm_krylov_solve/) | CG, BiCGSTAB and GMRES solvers |
+| [`bm_multigrid_pde`](libs/core/bm_multigrid_pde/) | Geometric multigrid for grid PDEs |
+| [`bm_spectral_graph`](libs/core/bm_spectral_graph/) | Graph Laplacians, partitioning and diffusion |
+| [`bm_graph_algos`](libs/core/bm_graph_algos/) | Shortest paths, components, spanning trees and flow |
+| [`bm_opt_solver`](libs/core/bm_opt_solver/) | Root finding, BFGS, Nelder-Mead and linear programs |
+| [`bm_ipm_qp`](libs/core/bm_ipm_qp/) | Interior-point quadratic programs |
+| [`bm_admm_cone`](libs/core/bm_admm_cone/) | ADMM over cones |
+| [`bm_mip_bnb`](libs/core/bm_mip_bnb/) | Mixed-integer programs with branch and bound |
+| [`bm_mincost_flow`](libs/core/bm_mincost_flow/) | Minimum-cost flow and assignment |
+| [`bm_ode_sim`](libs/core/bm_ode_sim/) | Adaptive, symplectic and stiff ODE solvers |
+| [`bm_stats_prob`](libs/core/bm_stats_prob/) | Distributions, inference, regression and bootstrap |
+| [`bm_kalman_pf`](libs/core/bm_kalman_pf/) | Unscented Kalman filters, smoothing and particle filters |
+| [`bm_changepoint`](libs/core/bm_changepoint/) | Changepoints, forecasting and conformal intervals |
+| [`bm_mcmc_hmc`](libs/core/bm_mcmc_hmc/) | Hamiltonian Monte Carlo and NUTS |
+| [`bm_causal_dag`](libs/core/bm_causal_dag/) | Causal graphs, identification and effect estimates |
+| [`bm_bigint_nt`](libs/core/bm_bigint_nt/) | Big integers and number theory |
+| [`bm_poly_ntt`](libs/core/bm_poly_ntt/) | Polynomials, NTT and secret sharing |
+| [`bm_sym_diff`](libs/core/bm_sym_diff/) | Symbolic differentiation and simplification |
+| [`bm_interval_arith`](libs/core/bm_interval_arith/) | Interval arithmetic with certified roots |
+| [`bm_quant_risk`](libs/core/bm_quant_risk/) | Option pricing, Greeks and portfolio risk |
+| [`bm_ledger_double`](libs/core/bm_ledger_double/) | Hash-chained double-entry ledger |
+| [`bm_orderbook_lob`](libs/core/bm_orderbook_lob/) | Limit order book and matching engine |
+| [`bm_fix_wire`](libs/core/bm_fix_wire/) | FIX 4.4 message framing |
+
+#### Machine learning
+
+| Package | What it does |
+| --- | --- |
+| [`bm_tensor_ops`](libs/core/bm_tensor_ops/) | Float and int8 tensor operations |
+| [`bm_tensor_quant`](libs/core/bm_tensor_quant/) | Eight-bit and four-bit weight quantization |
+| [`bm_attn_kv`](libs/core/bm_attn_kv/) | Attention, rotary embeddings and KV cache |
+| [`bm_lora_adapt`](libs/core/bm_lora_adapt/) | LoRA adapters and probability calibration |
+| [`bm_bpe_token`](libs/core/bm_bpe_token/) | Byte-level BPE tokenizer and trainer |
+| [`bm_vector_ann`](libs/core/bm_vector_ann/) | Approximate nearest-neighbor search |
+| [`bm_mel_vad`](libs/core/bm_mel_vad/) | Streaming mel features and voice activity detection |
+
+#### Simulation and physical science
+
+| Package | What it does |
+| --- | --- |
+| [`bm_fdtd_wave`](libs/core/bm_fdtd_wave/) | Electromagnetic waves in 2D |
+| [`bm_lbm_cfd`](libs/core/bm_lbm_cfd/) | Lattice Boltzmann fluid flow |
+| [`bm_thermal_fem`](libs/core/bm_thermal_fem/) | Finite-element heat transfer |
+| [`bm_truss_fea`](libs/core/bm_truss_fea/) | Truss and beam analysis with buckling |
+| [`bm_airfoil_panel`](libs/core/bm_airfoil_panel/) | Airfoil pressure and streamlines |
+| [`bm_spice_mna`](libs/core/bm_spice_mna/) | Circuit simulation in AC, DC and transient modes |
+| [`bm_orbit_sgp4`](libs/core/bm_orbit_sgp4/) | Satellite tracks and passes from TLE data |
+| [`bm_gjk_epa`](libs/core/bm_gjk_epa/) | Convex collision, penetration and time of impact |
+| [`bm_des_sim`](libs/core/bm_des_sim/) | Discrete-event simulation |
+| [`bm_queue_net`](libs/core/bm_queue_net/) | Queueing formulas and networks |
+| [`bm_petri_net`](libs/core/bm_petri_net/) | Stochastic Petri nets |
+| [`bm_reliability_ft`](libs/core/bm_reliability_ft/) | Fault trees, Weibull fits and availability |
+| [`bm_qubit_sim`](libs/core/bm_qubit_sim/) | Statevector circuits and OpenQASM |
+| [`bm_quantum_algos`](libs/core/bm_quantum_algos/) | Grover, phase estimation and teleportation |
+| [`bm_stabilizer_qec`](libs/core/bm_stabilizer_qec/) | Stabilizer circuits and error correction |
+| [`bm_density_matrix`](libs/core/bm_density_matrix/) | Open quantum systems and the Bloch sphere |
+| [`bm_seq_align`](libs/core/bm_seq_align/) | Sequence alignment and FM-index search |
+| [`bm_phylo_tree`](libs/core/bm_phylo_tree/) | Phylogenetic distances and trees |
+| [`bm_rna_fold`](libs/core/bm_rna_fold/) | RNA folding and base-pair probabilities |
+| [`bm_protein_chem`](libs/core/bm_protein_chem/) | Protein properties, digestion and reading frames |
+
+#### Geometry and CAD
+
+| Package | What it does |
+| --- | --- |
+| [`bm_halfedge_mesh`](libs/core/bm_halfedge_mesh/) | Half-edge meshes, subdivision and smoothing |
+| [`bm_delaunay_voronoi`](libs/core/bm_delaunay_voronoi/) | Exact Delaunay triangulation and Voronoi cells |
+| [`bm_csg_bsp`](libs/core/bm_csg_bsp/) | Solid booleans with BSP trees |
+| [`bm_nurbs_cad`](libs/core/bm_nurbs_cad/) | NURBS curves and surfaces for CAD |
+| [`bm_hex_grid`](libs/core/bm_hex_grid/) | Hexagonal geographic grid |
+| [`bm_gcode_cnc`](libs/core/bm_gcode_cnc/) | G-code parsing and toolpath planning |
+
+#### Robotics, radio and industrial
+
+| Package | What it does |
+| --- | --- |
+| [`bm_pid_mpc`](libs/core/bm_pid_mpc/) | PID, Kalman and model-predictive control |
+| [`bm_lqr_dare`](libs/core/bm_lqr_dare/) | LQR and LQG control |
+| [`bm_ekf_fusion`](libs/core/bm_ekf_fusion/) | Attitude and position fusion with GPS checks |
+| [`bm_motion_traj`](libs/core/bm_motion_traj/) | S-curve, minimum-jerk and Dubins trajectories |
+| [`bm_kinematics_6dof`](libs/core/bm_kinematics_6dof/) | Arm kinematics and inverse kinematics |
+| [`bm_astar_grid`](libs/core/bm_astar_grid/) | Grid path planning |
+| [`bm_lidar_slam`](libs/core/bm_lidar_slam/) | Scan matching, occupancy maps and pose graphs |
+| [`bm_mavlink_wire`](libs/core/bm_mavlink_wire/) | MAVLink v2 framing |
+| [`bm_modbus_wire`](libs/core/bm_modbus_wire/) | Modbus RTU and TCP framing |
+| [`bm_can_bus`](libs/core/bm_can_bus/) | CAN, CAN FD, DBC signals and ISO-TP |
+| [`bm_ble_gatt`](libs/core/bm_ble_gatt/) | Bluetooth LE advertising and GATT |
+| [`bm_nmea_gnss`](libs/core/bm_nmea_gnss/) | NMEA and UBX positioning messages |
+| [`bm_adsb_ais`](libs/core/bm_adsb_ais/) | Aircraft and vessel message decoding |
+| [`bm_sdr_iq`](libs/core/bm_sdr_iq/) | Complex baseband processing |
+| [`bm_rf_demod`](libs/core/bm_rf_demod/) | AM, FM, PSK, QAM and FSK demodulation |
+| [`bm_rf_dsp`](libs/core/bm_rf_dsp/) | Filters, mixing and spectrum analysis |
+| [`bm_rf_channel`](libs/core/bm_rf_channel/) | Link budgets, fading and multipath |
+
+#### Compilers, logic and builds
+
+| Package | What it does |
+| --- | --- |
+| [`bm_cfg_ssa`](libs/core/bm_cfg_ssa/) | Control-flow graphs, dominators and SSA |
+| [`bm_ssa_opt`](libs/core/bm_ssa_opt/) | SSA optimization passes with equivalence checks |
+| [`bm_regalloc_ls`](libs/core/bm_regalloc_ls/) | Register allocation and scheduling |
+| [`bm_bytecode_jit`](libs/core/bm_bytecode_jit/) | Metered bytecode virtual machine |
+| [`bm_wasm_validate`](libs/core/bm_wasm_validate/) | WebAssembly validator and small interpreter |
+| [`bm_sat_cdcl`](libs/core/bm_sat_cdcl/) | SAT solver with checkable proofs |
+| [`bm_smt_simplex`](libs/core/bm_smt_simplex/) | Exact linear arithmetic solver |
+| [`bm_datalog_fixpoint`](libs/core/bm_datalog_fixpoint/) | Datalog with provenance |
+| [`bm_build_dag`](libs/core/bm_build_dag/) | Content-addressed build graph |
+| [`bm_workflow_fsm`](libs/core/bm_workflow_fsm/) | Durable workflows with retries and compensation |
+| [`bm_cron_sched`](libs/core/bm_cron_sched/) | Cron expressions, jitter and maintenance windows |
+
+</details>
+
+<details>
+<summary><b>Interface</b> · 82 packages · components, editors, charts and complete workspaces</summary>
+
+In `libs/ui`.
+
+#### Components and editors
+
+| Package | What it does |
+| --- | --- |
+| [`bm_studio`](libs/ui/bm_studio/) | Shared panels, headers, tabs and readouts |
+| [`bm_chrome`](libs/ui/bm_chrome/) | Window chrome, tab strips and status bars |
+| [`bm_surface`](libs/ui/bm_surface/) | Industrial controls and hit testing for portable surfaces |
+| [`bm_forms`](libs/ui/bm_forms/) | Text inputs, scrubbers, comboboxes and color picker |
+| [`bm_overlay`](libs/ui/bm_overlay/) | Menus, popovers, dialogs, drawers and tooltips |
+| [`bm_toast_sheet`](libs/ui/bm_toast_sheet/) | Stacked toasts and snapping sheets |
+| [`bm_table`](libs/ui/bm_table/) | Virtualized 100,000-row data grid and tree table |
+| [`bm_table_pivot`](libs/ui/bm_table_pivot/) | CSV import and pivot tables |
+| [`bm_tree`](libs/ui/bm_tree/) | Virtualized 100,000-node outliner |
+| [`bm_layer_tree`](libs/ui/bm_layer_tree/) | Layer list with folding, reordering and opacity |
+| [`bm_richtext`](libs/ui/bm_richtext/) | Virtualized 100,000-line code and log viewer |
+| [`bm_rich_editor`](libs/ui/bm_rich_editor/) | Block editor with safe HTML and Markdown export |
+| [`bm_markdown`](libs/ui/bm_markdown/) | Streaming Markdown documents |
+| [`bm_chat_stream`](libs/ui/bm_chat_stream/) | Streaming AI conversations with reasoning and tool calls |
+| [`bm_diff_viewer`](libs/ui/bm_diff_viewer/) | Code diffs, staging and inline comments |
+| [`bm_data_inspector`](libs/ui/bm_data_inspector/) | JSON, TOML, YAML and binary inspector |
+| [`bm_grid_sheet`](libs/ui/bm_grid_sheet/) | Spreadsheet grid with formulas |
+| [`bm_spreadsheet_eval`](libs/ui/bm_spreadsheet_eval/) | Reactive formula engine |
+| [`bm_calendar_gantt`](libs/ui/bm_calendar_gantt/) | Calendars, schedules and critical paths |
+| [`bm_command_palette`](libs/ui/bm_command_palette/) | Fuzzy command palette |
+| [`bm_hotkey_router`](libs/ui/bm_hotkey_router/) | Scoped shortcuts and key sequences |
+| [`bm_icon_pack`](libs/ui/bm_icon_pack/) | 48 icons in three edge profiles |
+| [`bm_light_controls`](libs/ui/bm_light_controls/) | Light dials, direct manipulation and signal strips |
+| [`bm_tactile_deck`](libs/ui/bm_tactile_deck/) | Studio-instrument knobs, faders and switches |
+| [`bm_kinetic_readout`](libs/ui/bm_kinetic_readout/) | Rolling numbers with sparklines |
+| [`bm_devtools`](libs/ui/bm_devtools/) | Element inspector, focus order and frame profiler |
+
+#### Layout, input and app state
+
+| Package | What it does |
+| --- | --- |
+| [`bm_layout_flex`](libs/ui/bm_layout_flex/) | Full CSS flexbox solver |
+| [`bm_layout_grid`](libs/ui/bm_layout_grid/) | CSS grid solver with subgrid |
+| [`bm_dock`](libs/ui/bm_dock/) | Split-tree docking and tab strips |
+| [`bm_dock_layout_v2`](libs/ui/bm_dock_layout_v2/) | Docking with tear-off windows and saved layouts |
+| [`bm_multiwindow`](libs/ui/bm_multiwindow/) | Multi-monitor windows and session restore |
+| [`bm_retained_ui`](libs/ui/bm_retained_ui/) | Keyed UI tree, reconciler, focus and routing |
+| [`bm_ime_input`](libs/ui/bm_ime_input/) | IME composition, dead keys and chords |
+| [`bm_gestures`](libs/ui/bm_gestures/) | Multi-pointer gestures and momentum |
+| [`bm_clipboard_dnd`](libs/ui/bm_clipboard_dnd/) | Typed clipboard and drag and drop |
+| [`bm_state_persist`](libs/ui/bm_state_persist/) | Snapshots, write-ahead log and migrations |
+| [`bm_query`](libs/ui/bm_query/) | Data fetching, caching and optimistic updates |
+| [`bm_crdt_text`](libs/ui/bm_crdt_text/) | Collaborative text editing |
+
+#### Charts, graphs and canvases
+
+| Package | What it does |
+| --- | --- |
+| [`bm_charts`](libs/ui/bm_charts/) | Streaming lines, candles, bars and heatmaps |
+| [`bm_plot`](libs/ui/bm_plot/) | Scientific and statistical plots |
+| [`bm_chart_3d_geo`](libs/ui/bm_chart_3d_geo/) | Hexbins, 3D projections and choropleths |
+| [`bm_chart_network`](libs/ui/bm_chart_network/) | Force-directed and layered networks |
+| [`bm_phosphor_scope`](libs/ui/bm_phosphor_scope/) | Oscilloscope and spectral waterfall |
+| [`bm_canvas_pro`](libs/ui/bm_canvas_pro/) | Infinite canvas with snapping and culling |
+| [`bm_nodegraph`](libs/ui/bm_nodegraph/) | Node editor with typed ports and undo |
+| [`bm_flow_canvas`](libs/ui/bm_flow_canvas/) | Layered graphs and swimlane timelines |
+| [`bm_shader_graph`](libs/ui/bm_shader_graph/) | Visual shader graph that writes WGSL and Metal |
+| [`bm_agent_canvas`](libs/ui/bm_agent_canvas/) | Agent workflows, traces and costs |
+| [`bm_svg_dom`](libs/ui/bm_svg_dom/) | SVG path and document parser |
+| [`bm_cad_constraints`](libs/ui/bm_cad_constraints/) | 2D sketch constraint solver |
+
+#### Motion and visual effects
+
+| Package | What it does |
+| --- | --- |
+| [`bm_timeline`](libs/ui/bm_timeline/) | Keyframes, easing curves and clips |
+| [`bm_motion_machine`](libs/ui/bm_motion_machine/) | Interactive animation state machines |
+| [`bm_motion_choreo`](libs/ui/bm_motion_choreo/) | Shared-element motion and staggered cascades |
+| [`bm_kinetic_type`](libs/ui/bm_kinetic_type/) | Animated typography |
+| [`bm_optical_stage`](libs/ui/bm_optical_stage/) | 3D stage, orbital camera and picking |
+| [`bm_lumen_hud`](libs/ui/bm_lumen_hud/) | Glass HUD and anchored callouts |
+| [`bm_filament_fx`](libs/ui/bm_filament_fx/) | Light filaments, sparks and conduits |
+| [`bm_surface_fx`](libs/ui/bm_surface_fx/) | Surface materials, sheen and transitions |
+| [`bm_visual_craft`](libs/ui/bm_visual_craft/) | Procedural art studies and image comparison |
+| [`bm_color_harmony`](libs/ui/bm_color_harmony/) | Color harmonies, contrast fixes and vision simulation |
+| [`bm_tactile_audio`](libs/ui/bm_tactile_audio/) | Procedural sounds for controls |
+
+#### Spatial, field and engineering views
+
+| Package | What it does |
+| --- | --- |
+| [`bm_spatial_console`](libs/ui/bm_spatial_console/) | UI panels in 3D: picking, camera rig and cross-panel events |
+| [`bm_security_console_app`](libs/ui/bm_security_console_app/) | Five-panel security operator workstation |
+| [`bm_agent_control`](libs/ui/bm_agent_control/) | Control registry and command protocol for agents |
+| [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | Isometric technical drawings and exploded views |
+| [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Assembly checks and print sheets |
+| [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | Place devices in an exploded building |
+| [`bm_schematic`](libs/ui/bm_schematic/) | Sections, leaders and motion for engineering drawings |
+| [`bm_strata`](libs/ui/bm_strata/) | Geometry for interactive terrain plates |
+| [`bm_section_view`](libs/ui/bm_section_view/) | Terrain, path and point-cloud sections |
+| [`bm_point_view`](libs/ui/bm_point_view/) | Point-cloud drawing and picking |
+| [`bm_workspace`](libs/ui/bm_workspace/) | Building plans, trails and point clouds in one workspace |
+| [`bm_field_studies`](libs/ui/bm_field_studies/) | Shared views for the Field Studies app |
+| [`bm_field_recorder`](libs/ui/bm_field_recorder/) | Survey playback and recorder controls |
+| [`bm_field_signals`](libs/ui/bm_field_signals/) | Radar, terrain, gauge and interval views |
+| [`bm_riser`](libs/ui/bm_riser/) | Building network risers and isolation studies |
+| [`bm_lineage`](libs/ui/bm_lineage/) | Dependency reachability and shortest paths |
+| [`bm_folio`](libs/ui/bm_folio/) | Print layout with PNG and PDF output |
+| [`bm_instruments`](libs/ui/bm_instruments/) | Signal and timetable instruments |
+| [`bm_interchange`](libs/ui/bm_interchange/) | Transit maps, sections and journey sheets |
+| [`bm_route_trace`](libs/ui/bm_route_trace/) | Draggable route strip with time and distance |
+| [`bm_umbra`](libs/ui/bm_umbra/) | Audio-reactive optics and spectral instruments |
+
+</details>
+
+<details>
+<summary><b>Graphics</b> · 69 packages · Metal, shaders, type, materials, 3D and simulation</summary>
+
+In `libs/gpu`.
+
+#### GPU foundations
+
+| Package | What it does |
+| --- | --- |
+| [`metal`](libs/gpu/metal/) | Typed Metal bindings for compute, raster and shared surfaces |
+| [`bm_gpu`](libs/gpu/bm_gpu/) | Reusable compute surfaces and staging buffers |
+| [`bm_platform_gpu`](libs/gpu/bm_platform_gpu/) | Cross-platform backend contract and shader validation |
+| [`bm_wgsl`](libs/gpu/bm_wgsl/) | Four core UI shaders from one WGSL source |
+| [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Five more UI shaders from one WGSL source |
+| [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | The main UI renderer: panels, shadows, strokes and glyphs |
+| [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Offscreen panel drawing with dirty-tile tracking |
+| [`bm_render_graph`](libs/gpu/bm_render_graph/) | Frame graph with barriers, culling and aliasing |
+| [`bm_atlas_pack`](libs/gpu/bm_atlas_pack/) | Texture atlas packing and uploads |
+| [`bm_canvas`](libs/gpu/bm_canvas/) | Gauges, meters and scopes for native UI |
+| [`bm_glass`](libs/gpu/bm_glass/) | Panels and overlays for native windows |
+| [`bm_export`](libs/gpu/bm_export/) | MP4 video export and soak tests |
+
+#### Type and vector drawing
+
+| Package | What it does |
+| --- | --- |
+| [`bm_font`](libs/gpu/bm_font/) | TrueType and WOFF2 loading, shaping and rasterizing |
+| [`bm_type`](libs/gpu/bm_type/) | GPU signed-distance type in six materials |
+| [`bm_text_shaper`](libs/gpu/bm_text_shaper/) | Grapheme clusters, line breaks and glyph caching |
+| [`bm_text_gpu`](libs/gpu/bm_text_gpu/) | Shaped text rendering for Metal and WGSL |
+| [`bm_typeset`](libs/gpu/bm_typeset/) | Styled paragraphs with bidirectional text |
+| [`bm_sdf_font_fx`](libs/gpu/bm_sdf_font_fx/) | Bevels, glows and metallic lettering |
+| [`bm_vector`](libs/gpu/bm_vector/) | Paths, strokes, gradients and triangulation |
+| [`bm_vector_path`](libs/gpu/bm_vector_path/) | Path booleans, offsets and flattening |
+
+#### Light, materials and post-processing
+
+| Package | What it does |
+| --- | --- |
+| [`bm_optics`](libs/gpu/bm_optics/) | Refraction, dispersion and liquid glass |
+| [`bm_caustics`](libs/gpu/bm_caustics/) | Animated light field for native and web |
+| [`bm_light_metal`](libs/gpu/bm_light_metal/) | Native surface for caustics and light controls |
+| [`bm_optical_lut`](libs/gpu/bm_optical_lut/) | Spectral, blackbody, thin-film and blue-noise tables |
+| [`bm_materials`](libs/gpu/bm_materials/) | Seven tileable PBR materials |
+| [`bm_procedural_tex`](libs/gpu/bm_procedural_tex/) | Procedural texture baker |
+| [`bm_looks`](libs/gpu/bm_looks/) | HDR, ASCII, dither, CRT and LED looks |
+| [`bm_postfx`](libs/gpu/bm_postfx/) | Bloom, tone mapping, grading and film effects |
+| [`bm_color_lut`](libs/gpu/bm_color_lut/) | Color lookup tables and CDL grading |
+| [`bm_compositor_nodes`](libs/gpu/bm_compositor_nodes/) | Node compositor with keying and mattes |
+| [`bm_video_surface`](libs/gpu/bm_video_surface/) | Video color conversion and multiview |
+| [`bm_video_scopes`](libs/gpu/bm_video_scopes/) | Waveform, parade and vectorscope |
+| [`bm_optical_flow`](libs/gpu/bm_optical_flow/) | Motion tracking and stabilization |
+| [`bm_lighting`](libs/gpu/bm_lighting/) | 2D shadows and volumetric beams |
+| [`bm_soft_shadows`](libs/gpu/bm_soft_shadows/) | Cascaded soft shadows |
+| [`bm_gi_probes`](libs/gpu/bm_gi_probes/) | Diffuse light probes |
+| [`bm_voxel_gi`](libs/gpu/bm_voxel_gi/) | Voxel raycasting and global illumination |
+| [`bm_pathtrace`](libs/gpu/bm_pathtrace/) | Progressive path tracer |
+
+#### 3D scenes and geometry
+
+| Package | What it does |
+| --- | --- |
+| [`bm_scene`](libs/gpu/bm_scene/) | Raymarching shader prelude and camera |
+| [`bm_scene3d`](libs/gpu/bm_scene3d/) | 3D math, cameras and flight instruments |
+| [`bm_scene3d_gltf`](libs/gpu/bm_scene3d_gltf/) | glTF and GLB scenes |
+| [`bm_camera_rig`](libs/gpu/bm_camera_rig/) | Orbit, fly, follow and rail cameras |
+| [`bm_mesh_ops`](libs/gpu/bm_mesh_ops/) | Subdivision, smoothing and decimation |
+| [`bm_lod_mesh`](libs/gpu/bm_lod_mesh/) | Level-of-detail chains |
+| [`bm_bvh_accel`](libs/gpu/bm_bvh_accel/) | Bounding-volume hierarchy for ray queries |
+| [`bm_csg_solid`](libs/gpu/bm_csg_solid/) | Solid booleans on meshes |
+| [`bm_sdf3d`](libs/gpu/bm_sdf3d/) | Signed-distance modeling and raymarching |
+| [`bm_nurbs_surf`](libs/gpu/bm_nurbs_surf/) | NURBS surfaces and tessellation |
+| [`bm_spline_mesh`](libs/gpu/bm_spline_mesh/) | Tubes, ribbons and swept profiles |
+| [`bm_curve_mesh`](libs/gpu/bm_curve_mesh/) | Torus knots, ribbons and geodesic wireframes |
+| [`bm_field_ops`](libs/gpu/bm_field_ops/) | Jump-flood distance fields, normals and pixel sorting |
+| [`bm_navmesh`](libs/gpu/bm_navmesh/) | Navigation meshes and path smoothing |
+| [`bm_decals`](libs/gpu/bm_decals/) | Projected decals |
+| [`bm_rig_ik`](libs/gpu/bm_rig_ik/) | Skeletons and inverse kinematics |
+| [`bm_avatar_director`](libs/gpu/bm_avatar_director/) | Facial expression, lip sync and gaze |
+| [`bm_lsystem`](libs/gpu/bm_lsystem/) | Procedural plants and structures |
+
+#### Simulation and effects
+
+| Package | What it does |
+| --- | --- |
+| [`bm_physics`](libs/gpu/bm_physics/) | Multi-pass GPU field solver |
+| [`bm_xpbd`](libs/gpu/bm_xpbd/) | Cloth, rope and soft bodies |
+| [`bm_cloth_hair`](libs/gpu/bm_cloth_hair/) | Hair simulation and shading |
+| [`bm_fluid_fx`](libs/gpu/bm_fluid_fx/) | 2D fluids with vorticity |
+| [`bm_fluid_3d`](libs/gpu/bm_fluid_3d/) | 3D smoke |
+| [`bm_water_fft`](libs/gpu/bm_water_fft/) | FFT ocean and foam |
+| [`bm_reaction_fx`](libs/gpu/bm_reaction_fx/) | Reaction-diffusion and cellular growth |
+| [`bm_terrain_erosion`](libs/gpu/bm_terrain_erosion/) | Hydraulic and thermal erosion |
+| [`bm_sky_atmos`](libs/gpu/bm_sky_atmos/) | Physical sky and aerial fog |
+| [`bm_volumetrics`](libs/gpu/bm_volumetrics/) | Clouds and light shafts |
+| [`bm_particles_gpu`](libs/gpu/bm_particles_gpu/) | Particles, force fields and ribbons |
+| [`bm_vfx`](libs/gpu/bm_vfx/) | Embers, frost, shatter and swarm effects |
+| [`bm_stage_fx`](libs/gpu/bm_stage_fx/) | Presentation zooms, pointer trails and skies |
+
+</details>
+
+<details>
+<summary><b>Audio</b> · 21 packages · capture, processing, metering and synthesis</summary>
+
+In `libs/audio`.
+
+| Package | What it does |
+| --- | --- |
+| [`bm_audio`](libs/audio/bm_audio/) | Spectrum envelopes for audio-reactive visuals |
+| [`bm_audio_io`](libs/audio/bm_audio_io/) | WAV, AIFF, FLAC and compressed-audio probing |
+| [`bm_audio_codec_pcm`](libs/audio/bm_audio_codec_pcm/) | Broadcast WAV, RF64, ADPCM and lossless coding |
+| [`bm_audio_input`](libs/audio/bm_audio_input/) | Capture engine with ring buffer and drift correction |
+| [`bm_audio_graph`](libs/audio/bm_audio_graph/) | Audio processing graph |
+| [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | EQ, compression, limiting and onset detection |
+| [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Loudness, true peak and stereo metering |
+| [`bm_audio_lufs`](libs/audio/bm_audio_lufs/) | Loudness measurement and normalization |
+| [`bm_audio_denoise`](libs/audio/bm_audio_denoise/) | Noise reduction, de-essing and click removal |
+| [`bm_audio_reverb`](libs/audio/bm_audio_reverb/) | Feedback-delay-network reverb |
+| [`bm_audio_vqe`](libs/audio/bm_audio_vqe/) | Echo cancellation, beamforming and voice enhancement |
+| [`bm_audio_spectral`](libs/audio/bm_audio_spectral/) | Mel features, pitch and formants |
+| [`bm_audio_ab_compare`](libs/audio/bm_audio_ab_compare/) | Objective A/B quality tests |
+| [`bm_audio_capture_ui`](libs/audio/bm_audio_capture_ui/) | Models for capture and mastering screens |
+| [`bm_synth_dsp`](libs/audio/bm_synth_dsp/) | Polyphonic synthesizer and FFT |
+| [`bm_midi_seq`](libs/audio/bm_midi_seq/) | MIDI sequencing and arpeggios |
+| [`bm_spatial_audio`](libs/audio/bm_spatial_audio/) | Binaural audio and room acoustics |
+| [`bm_sound`](libs/audio/bm_sound/) | Procedural soundtrack synthesis |
+| [`bm_drone`](libs/audio/bm_drone/) | Dark ambient soundscapes |
+| [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Formants, intercoms, tape and Morse |
+| [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Short interface sounds |
+
+</details>
+
+<details>
+<summary><b>Instruments</b> · 15 packages · physical-looking controls and displays</summary>
+
+In `libs/instruments`.
+
+| Package | What it does |
+| --- | --- |
+| [`bm_controls`](libs/instruments/bm_controls/) | Sculpted keycaps, guards, encoders and faders |
+| [`bm_tactile`](libs/instruments/bm_tactile/) | Dials, VU meters, tape reels and toggles |
+| [`bm_patchbay`](libs/instruments/bm_patchbay/) | Patch cables, jacks and signal routing |
+| [`bm_splitflap`](libs/instruments/bm_splitflap/) | Split-flap board, VFD and Nixie displays |
+| [`bm_stripchart`](libs/instruments/bm_stripchart/) | Chart recorder and Nixie bank |
+| [`bm_terminal`](libs/instruments/bm_terminal/) | CRT terminal, front panel and modem |
+| [`bm_tilering`](libs/instruments/bm_tilering/) | Curved ring of CRT monitors |
+| [`bm_wm`](libs/instruments/bm_wm/) | Spatial window manager |
+| [`bm_lidar`](libs/instruments/bm_lidar/) | 65,536-point LiDAR renderer |
+| [`bm_bathysphere`](libs/instruments/bm_bathysphere/) | Brass dials, pressure gauges and sonar |
+| [`bm_camcorder`](libs/instruments/bm_camcorder/) | Handheld camera motion and night vision |
+| [`bm_footage`](libs/instruments/bm_footage/) | Bodycam, CCTV, thermal and broadcast optics |
+| [`bm_dossier`](libs/instruments/bm_dossier/) | Microfiche, paper and UV inspection |
+| [`bm_entity`](libs/instruments/bm_entity/) | Multi-sensor sprite actors |
+| [`bm_episode`](libs/instruments/bm_episode/) | Story-beat director for interactive episodes |
+
+</details>
+
+<details>
+<summary><b>Maps</b> · 22 packages · coordinates, terrain, surveys, transit and point clouds</summary>
+
+In `libs/maps`.
+
+| Package | What it does |
+| --- | --- |
+| [`bm_geo`](libs/maps/bm_geo/) | Datums, projections, geoid heights and LAS records |
+| [`bm_map_tiles`](libs/maps/bm_map_tiles/) | PMTiles archives, tile math and caching |
+| [`bm_map_vector`](libs/maps/bm_map_vector/) | Vector tiles and street routing |
+| [`bm_map_topo`](libs/maps/bm_map_topo/) | Terrain profiles, sightlines, hillshade and contours |
+| [`bm_geotiff`](libs/maps/bm_geotiff/) | Elevation windows from GeoTIFF |
+| [`bm_map_city`](libs/maps/bm_map_city/) | Building footprints and city views |
+| [`bm_map_plans`](libs/maps/bm_map_plans/) | Calibrated plans, fixtures and sections |
+| [`bm_blueprint`](libs/maps/bm_blueprint/) | Registered drawings, storeys and equipment |
+| [`bm_map_time`](libs/maps/bm_map_time/) | Survey history and terrain change |
+| [`bm_map_signals`](libs/maps/bm_map_signals/) | Station series, LiDAR and radar geometry |
+| [`bm_field_data`](libs/maps/bm_field_data/) | Radar volumes and station observations |
+| [`bm_laz`](libs/maps/bm_laz/) | Compressed LAZ point clouds |
+| [`bm_point_cloud`](libs/maps/bm_point_cloud/) | LAS and LAZ sampling, selection and export |
+| [`bm_cloud_section`](libs/maps/bm_cloud_section/) | Cross sections through point clouds |
+| [`bm_route_profile`](libs/maps/bm_route_profile/) | GPX and GeoJSON routes with elevation |
+| [`bm_timetable`](libs/maps/bm_timetable/) | Transit schedules, paths and clocks |
+| [`bm_drift`](libs/maps/bm_drift/) | Compare geographic tracks over time |
+| [`bm_swarm`](libs/maps/bm_swarm/) | Sections and depth distributions of point events |
+| [`bm_recording`](libs/maps/bm_recording/) | Field recordings for capture and playback |
+| [`bm_project`](libs/maps/bm_project/) | Portable field projects and review archives |
+| [`bm_map_workspace`](libs/maps/bm_map_workspace/) | Ordered layers, visibility and picking |
+| [`bm_map_galaxy`](libs/maps/bm_map_galaxy/) | 100,000-star galaxy |
+
+</details>
+
+<details>
+<summary><b>Cinema</b> · 8 packages · film and motion design written as code</summary>
+
+In `libs/cinema`.
+
+| Package | What it does |
+| --- | --- |
+| [`bm_cinema_core`](libs/cinema/bm_cinema_core/) | Frame-exact timelines, timecode and transitions |
+| [`bm_film_timeline`](libs/cinema/bm_film_timeline/) | Film editing timeline with EDL and OTIO |
+| [`bm_motion_script`](libs/cinema/bm_motion_script/) | Shot scripts with camera moves and titles |
+| [`bm_code_video`](libs/cinema/bm_code_video/) | Storyboards in code with preflight checks |
+| [`bm_scene_dsl`](libs/cinema/bm_scene_dsl/) | 3D scenes, lighting and shot checks |
+| [`bm_motion_spring`](libs/cinema/bm_motion_spring/) | Springs, splines, stagger and camera shake |
+| [`bm_frame_render`](libs/cinema/bm_frame_render/) | Deterministic video frame renderer |
+| [`bm_subtitle_caption`](libs/cinema/bm_subtitle_caption/) | SRT and VTT captions with word timing |
+
+</details>
+
+<details>
+<summary><b>Magic Page</b> · 5 packages · the kinetic console and its building blocks</summary>
+
+In `libs/magic`.
+
+| Package | What it does |
+| --- | --- |
+| [`bm_magic_motion`](libs/magic/bm_magic_motion/) | Boot, wavefront, fling and focus motion |
+| [`bm_magic_instruments`](libs/magic/bm_magic_instruments/) | Rings, tracks, irises and swarms |
+| [`bm_magic_looks`](libs/magic/bm_magic_looks/) | Skins, halftones, dot type and tilts |
+| [`bm_magic_map`](libs/magic/bm_magic_map/) | Procedural island and feed wall |
+| [`bm_magic_world`](libs/magic/bm_magic_world/) | World files and data for the console pages |
+
+</details>
+
+<details>
+<summary><b>Integration and tools</b> · 12 packages · host bridges, generators and checks</summary>
+
+In `libs/ffi` and `tools`.
+
+#### Host integration
+
+| Package | What it does |
+| --- | --- |
+| [`bm_cabi`](libs/ffi/bm_cabi/) | C ABI v4 with ten live Metal widgets, used by the Rust crate |
+| [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
+| [`bm_plugin_wasm`](libs/ffi/bm_plugin_wasm/) | Host contract for sandboxed WebAssembly plugins |
+
+#### Developer tools
+
+| Package | What it does |
+| --- | --- |
+| [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Generate a desktop, GPUI or web starter |
+| [`bm_starter_pack`](tools/bm_starter_pack/) | Build the downloadable starter archives |
+| [`bm_browser_check`](tools/bm_browser_check/) | Check shared browser views before shipping |
+| [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Build or check the Storybook catalog |
+| [`bm_docgen_cli`](tools/bm_docgen_cli/) | Build or check the API reference |
+| [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Compile WGSL to Metal, SPIR-V and HLSL |
+| [`bm_benchmark`](tools/bm_benchmark/) | Shared workloads for native and WASM comparisons |
+| [`bm_measure`](tools/bm_measure/) | Native timing runner for those workloads |
+| [`bm_study_data`](tools/bm_study_data/) | Compile public datasets into small archives |
+
+</details>
+
+Packages described as "framing" read and write message formats. They don't open connections.
+
+## Native examples
+
+115 programs in `examples/`. Run one with `blood run NAME.main`.
+
+<details>
+<summary><b>Show all examples</b></summary>
+
+| Group | Programs |
+| --- | --- |
+| **Start here** | [`form_studio`](examples/form_studio/) · [`chart_studio`](examples/chart_studio/) · [`nodegraph_studio`](examples/nodegraph_studio/) · [`blood_workbench`](examples/blood_workbench/) · [`prism_canvas`](examples/prism_canvas/) · [`field_studies`](examples/field_studies/) |
+| **Interface** | [`chrome_workbench`](examples/chrome_workbench/) · [`code_canvas`](examples/code_canvas/) · [`datagrid_studio`](examples/datagrid_studio/) · [`dock_studio`](examples/dock_studio/) · [`overlay_studio`](examples/overlay_studio/) · [`timeline_studio`](examples/timeline_studio/) · [`devtools_studio`](examples/devtools_studio/) · [`effects_studio`](examples/effects_studio/) · [`signature_showcase`](examples/signature_showcase/) · [`vector_studio`](examples/vector_studio/) · [`portable_type_demo`](examples/portable_type_demo/) · [`gpui_agent_studio`](examples/gpui_agent_studio/) |
+| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`strata_print`](examples/strata_print/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
+| **Graphics and film** | [`prism_studio`](examples/prism_studio/) · [`avatar_studio`](examples/avatar_studio/) · [`hyperfluid_console`](examples/hyperfluid_console/) · [`aetherium_os`](examples/aetherium_os/) · [`photonic_fluid_os`](examples/photonic_fluid_os/) · [`nexus_desktop`](examples/nexus_desktop/) · [`magic_page`](examples/magic_page/) · [`cinema_reel`](examples/cinema_reel/) · [`type_foundry`](examples/type_foundry/) · [`tactile_deck`](examples/tactile_deck/) · [`vfx_stage`](examples/vfx_stage/) · [`shadow_lab`](examples/shadow_lab/) · [`lidar_scan`](examples/lidar_scan/) · [`patch_bay`](examples/patch_bay/) · [`kinetic_board`](examples/kinetic_board/) |
+| **Meridian Archive episodes** | [`signal09`](examples/signal09/) · [`orbital12`](examples/orbital12/) · [`frequency04`](examples/frequency04/) · [`stairwell087`](examples/stairwell087/) · [`mainframe079`](examples/mainframe079/) · [`siteecho`](examples/siteecho/) · [`meridian_vault`](examples/meridian_vault/) · [`blindspot`](examples/blindspot/) · [`microfiche1974`](examples/microfiche1974/) · [`specimen119`](examples/specimen119/) · [`glass_garden`](examples/glass_garden/) · [`invisible_wing`](examples/invisible_wing/) · [`exchange093`](examples/exchange093/) · [`platform04b`](examples/platform04b/) |
+| **Terminal** | [`term_gfx_bench`](examples/term_gfx_bench/) · [`glyphfit_bench`](examples/glyphfit_bench/) · [`glyphfit_studio`](examples/glyphfit_studio/) |
+| **Topic studios** | [`ai_sandbox_studio`](examples/ai_sandbox_studio/) · [`algebra_compute_studio`](examples/algebra_compute_studio/) · [`atmos_cmd_studio`](examples/atmos_cmd_studio/) · [`audio_master_studio`](examples/audio_master_studio/) · [`avatar_voxel_studio`](examples/avatar_voxel_studio/) · [`bayes_causal_studio`](examples/bayes_causal_studio/) · [`broadcast_show_studio`](examples/broadcast_show_studio/) · [`cad_geom_studio`](examples/cad_geom_studio/) · [`channel_code_studio`](examples/channel_code_studio/) · [`cine_lod_studio`](examples/cine_lod_studio/) · [`codec_lab_studio`](examples/codec_lab_studio/) · [`compiler_ssa_studio`](examples/compiler_ssa_studio/) · [`crypto_wire_studio`](examples/crypto_wire_studio/) · [`csg_nav_studio`](examples/csg_nav_studio/) · [`db_engine_studio`](examples/db_engine_studio/) · [`edge_ml_studio`](examples/edge_ml_studio/) · [`film_render_studio`](examples/film_render_studio/) · [`flight_control_studio`](examples/flight_control_studio/) · [`fluid_sdf_studio`](examples/fluid_sdf_studio/) · [`fluid_sheet_studio`](examples/fluid_sheet_studio/) · [`formal_verify_studio`](examples/formal_verify_studio/) · [`genomics_bio_studio`](examples/genomics_bio_studio/) · [`industrial_bus_studio`](examples/industrial_bus_studio/) · [`manifold_opt_studio`](examples/manifold_opt_studio/) · [`materials_vfx_studio`](examples/materials_vfx_studio/) · [`mech_aero_studio`](examples/mech_aero_studio/) · [`motion_comp_studio`](examples/motion_comp_studio/) · [`net_proto_studio`](examples/net_proto_studio/) · [`ocean_vol_studio`](examples/ocean_vol_studio/) · [`pathtrace_studio`](examples/pathtrace_studio/) · [`physics_motion_studio`](examples/physics_motion_studio/) · [`physics_sim_studio`](examples/physics_sim_studio/) · [`pipeline_ops_studio`](examples/pipeline_ops_studio/) · [`policy_mesh_studio`](examples/policy_mesh_studio/) · [`probe_graph_studio`](examples/probe_graph_studio/) · [`quant_ledger_studio`](examples/quant_ledger_studio/) · [`quantum_sim_studio`](examples/quantum_sim_studio/) · [`reach_mesh_studio`](examples/reach_mesh_studio/) · [`robotics_slam_studio`](examples/robotics_slam_studio/) · [`sci_compute_studio`](examples/sci_compute_studio/) · [`shadow_midi_studio`](examples/shadow_midi_studio/) · [`sigint_feed_studio`](examples/sigint_feed_studio/) · [`sigint_sdr_studio`](examples/sigint_sdr_studio/) · [`sim_reliability_studio`](examples/sim_reliability_studio/) · [`sparse_pde_studio`](examples/sparse_pde_studio/) · [`spatial_master_studio`](examples/spatial_master_studio/) · [`storage_engine_studio`](examples/storage_engine_studio/) · [`strand_hsm_studio`](examples/strand_hsm_studio/) · [`sync_telemetry_studio`](examples/sync_telemetry_studio/) · [`synth_rig_studio`](examples/synth_rig_studio/) · [`terrain_audio_studio`](examples/terrain_audio_studio/) · [`transport_raft_studio`](examples/transport_raft_studio/) · [`vault_cas_studio`](examples/vault_cas_studio/) · [`vision_cv_studio`](examples/vision_cv_studio/) · [`voice_vqe_lab`](examples/voice_vqe_lab/) |
+
+</details>
+
+There's also a [Rust and GPUI host](examples/gpui_host_demo/README.md) that shows ten live Metal widgets. For screenshots, video export and app bundles, see the [native example commands](NOTES.md#native-example-commands).
+
+## Guides
+
+| Topic | Guides |
+| --- | --- |
+| **Interface** | [Industrial components](docs/guides/industrial-components.md) · [Light controls](docs/guides/light-controls.md) · [Effects and linear guards](docs/guides/effects-and-linear-guards.md) · [Spatial console](docs/guides/spatial-console.md) |
+| **Platforms** | [GPUI embedding](docs/guides/gpui-embedding.md) · [WebAssembly](docs/guides/zero-import-wasm.md) · [Shaders](docs/guides/single-source-wgsl-bnaga.md) · [HDR rendering](docs/guides/visual-craft-hdr-pipeline.md) |
+| **Maps and surveys** | [Cartography](docs/guides/cartography.md) · [Project Workspace](docs/guides/workspace.md) · [Field surveys](docs/guides/field-survey.md) · [Survey control](docs/guides/survey-control.md) · [Survey history](docs/guides/history.md) · [Field Signals](docs/guides/signals.md) |
+| **Drawings** | [Blueprints](docs/guides/blueprints.md) · [Schematics](docs/guides/schematic.md) · [Strata](docs/guides/strata.md) · [Field Studies](docs/guides/field-studies.md) · [Interchange](docs/guides/interchange.md) |
+
+## How the repo fits together
+
+```text
+libs/       Reusable Blood packages, grouped by area
+examples/   Native programs, plus the WebAssembly source for some studios
+web/        WebAssembly source for the other studios
+docs/       The published site: studios, Storybook, API reference and guides
+rust/       Rust crate for embedding Blood surfaces in GPUI
+tools/      Project generator, shader compiler, docs generators and checks
+scripts/    Studio builds and browser checks
+```
+
+`workspace.blood` lists 565 packages. Eight of them are shared WebAssembly entry points: [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
+
+## Contributing
+
+Several people and agents may be working at once, so use a worktree for each change:
+
+```sh
+git worktree add -b feat/my-change ../bloodmagic-my-change origin/main
+cd ../bloodmagic-my-change
+```
+
+While you work, test the packages you touch. Before you merge, check the whole workspace:
+
+```sh
+blood test bm_forms form_studio      # the packages you changed
+
+blood check
+blood lint
+./scripts/compile_wgsl.sh            # needed once before the full suite
+blood test --all-reaching --timeout 180
+python3 scripts/check_docs.py
+```
+
+When you add a package, list it in `workspace.blood` and in the [catalog](#package-catalog). If you change a public API or a story, [regenerate the hosted docs](docs/guides/industrial-components.md#check-the-hosted-docs).
+
+[NOTES.md](NOTES.md) keeps the longer package notes and past benchmark results.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The [Interchange data notes](docs/web_interchange_studio/data/README.md) cover the MTA schedule and NYC Open Data building footprints. The [field samples](docs/web_project_studio/data/README.md) carry their own credits and terms, including the Bedretto scan by Pooya Hamdi under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+MIT. See [LICENSE](LICENSE). The sample data has its own terms: see the [Interchange](docs/web_interchange_studio/data/README.md) and [field sample](docs/web_project_studio/data/README.md) notes, including the Bedretto scan by Pooya Hamdi under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
