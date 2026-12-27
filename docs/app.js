@@ -1714,13 +1714,13 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
     name: "Visual Craft Studio",
     tag: "CONTOUR / TORUS / LATTICE / VORTEX / OP-ART / SINGULARITY / ARMILLARY / KNOT",
     primitive: "bm_visual_craft",
-    wasmSize: "71.0 KB",
-    wasmBytes: "72,663 B",
+    wasmSize: "74.6 KB",
+    wasmBytes: "76,353 B",
     gpuMs: "Pure WASM",
     wgslLines: "8 animated pure-Blood procedural studies (radar sweep, waterfall ripples, traveling rune wave, banking corridor, relativistic shock-flares, Z-buf wireframe, RGB knot) + 2.4x diff evaluator",
     href: "./web_visual_craft/",
     tagline: "Eight pure zero-import Blood procedural craft studies (Thermal Topographic Bezel, Chromatic Filament Torus, Gravity Dot Field, Crimson Vortex Astrolabe, Op-Art Perspective Corridor, Singularity Plume, Gyro Armillary, Chromatic Caustic Knot) with live kinetic optical effects plus an in-kernel quantitative pixel-diff evaluator and 2.4x thermal diff heatmap.",
-    guarantees: "caps: [] · 0 WASM imports · 11 exports · 71.0 KB · 8 live studies + diff heatmap",
+    guarantees: "caps: [] · 0 WASM imports · 11 exports · 74.6 KB · 8 live studies + diff heatmap",
     code: `// web_visual_craft — 8 pure Blood studies + live diff heatmap
 vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }
