@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -1230,6 +1230,36 @@ export async function loadGpuStudies(stage) {
       });
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
+
+  // Study 19 (id=18): Crimson Ripple Drop (bounded raymarched liquid ruby & abyssal mirror pool, tuned optical bloom)
+  try {
+    const code = await fetchWgsl("./study_19_crimson_ripple_drop.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label: "s19-ripple" });
+    let cached = null, bg = null;
+    registry.set(18, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0022,
+        selectiveBloom: true,
+        bloomThreshold: 0.88,
+        bloomStrength: 0.30,
+        caStrength: 0.00034,
+        exposure: 1.02,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00022, g: 0.00016, b: 0.00028, a: 0 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 19 GPU load failed:", e); }
 
   // Study 16 (id=15): Reliquary of the Bleeding Hour (3-pass HDR: volumetric smoke + 14,336 ruby grains + glass refraction + 3D wrought-iron SDF)
   try {
