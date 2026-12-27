@@ -1592,6 +1592,245 @@ function align256(n) {
   return Math.ceil(n / 256) * 256;
 }
 
+const STUDIO_ENV_UNIFORM_BYTES = 144;
+
+export const STUDIO_ENV_PRESETS = Object.freeze({
+  darkroom_softbox: Object.freeze({
+    id: 0,
+    keyDir: [0.42, 0.72, 0.55],
+    keyAngularRadius: 0.24,
+    keyIntensity: 5.4,
+    keyColor: [1.0, 0.96, 0.92],
+    fillDir: [-0.70, 0.25, 0.67],
+    fillAngularRadius: 0.46,
+    fillIntensity: 1.6,
+    fillColor: [0.62, 0.76, 0.98],
+    rimIntensity: 2.8,
+    rimElevation: 0.28,
+    rimWidth: 0.14,
+    rimColor: [0.86, 0.92, 1.0],
+    floorBounce: 0.32,
+    roughness: 0.14,
+    ior: 1.52,
+    dispersion: 0.045,
+    domeRadius: 0.88,
+    domeHeight: 0.42,
+    extinction: [0.45, 2.65, 3.15],
+    baseAlbedo: [0.92, 0.90, 0.92],
+  }),
+  cathedral_rim: Object.freeze({
+    id: 1,
+    keyDir: [0.22, 0.86, 0.46],
+    keyAngularRadius: 0.19,
+    keyIntensity: 4.8,
+    keyColor: [0.82, 0.92, 1.0],
+    fillDir: [-0.62, 0.42, 0.66],
+    fillAngularRadius: 0.52,
+    fillIntensity: 1.35,
+    fillColor: [0.56, 0.58, 0.92],
+    rimIntensity: 4.4,
+    rimElevation: 0.42,
+    rimWidth: 0.11,
+    rimColor: [0.78, 0.94, 1.0],
+    floorBounce: 0.22,
+    roughness: 0.10,
+    ior: 1.56,
+    dispersion: 0.06,
+    domeRadius: 0.86,
+    domeHeight: 0.48,
+    extinction: [2.45, 0.65, 1.35],
+    baseAlbedo: [0.86, 0.94, 0.92],
+  }),
+  amber_crt_lab: Object.freeze({
+    id: 2,
+    keyDir: [-0.38, 0.58, 0.72],
+    keyAngularRadius: 0.34,
+    keyIntensity: 4.6,
+    keyColor: [1.0, 0.76, 0.42],
+    fillDir: [0.76, 0.22, 0.61],
+    fillAngularRadius: 0.42,
+    fillIntensity: 1.45,
+    fillColor: [0.42, 0.78, 0.82],
+    rimIntensity: 2.2,
+    rimElevation: -0.05,
+    rimWidth: 0.18,
+    rimColor: [1.0, 0.68, 0.30],
+    floorBounce: 0.45,
+    roughness: 0.22,
+    ior: 1.49,
+    dispersion: 0.035,
+    domeRadius: 0.94,
+    domeHeight: 0.32,
+    extinction: [0.38, 1.45, 3.60],
+    baseAlbedo: [0.96, 0.88, 0.72],
+  }),
+  obsidian_vault: Object.freeze({
+    id: 3,
+    keyDir: [0.56, 0.62, 0.55],
+    keyAngularRadius: 0.14,
+    keyIntensity: 6.8,
+    keyColor: [0.96, 0.90, 0.94],
+    fillDir: [-0.58, -0.10, 0.81],
+    fillAngularRadius: 0.36,
+    fillIntensity: 0.75,
+    fillColor: [0.38, 0.42, 0.68],
+    rimIntensity: 1.9,
+    rimElevation: 0.18,
+    rimWidth: 0.08,
+    rimColor: [0.74, 0.78, 0.86],
+    floorBounce: 0.12,
+    roughness: 0.08,
+    ior: 1.62,
+    dispersion: 0.08,
+    domeRadius: 0.84,
+    domeHeight: 0.52,
+    extinction: [3.20, 4.10, 4.60],
+    baseAlbedo: [0.76, 0.72, 0.78],
+  }),
+});
+
+function resolveStudioEnvPreset(preset) {
+  if (typeof preset === "number" && Number.isInteger(preset) && preset >= 0 && preset <= 3) {
+    const entry = Object.entries(STUDIO_ENV_PRESETS).find(([, v]) => v.id === preset);
+    return [entry[0], entry[1]];
+  }
+  const key = String(preset ?? "darkroom_softbox")
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+  const spec = STUDIO_ENV_PRESETS[key];
+  if (!spec) throw new RangeError(`Unknown studio-env preset: ${preset}`);
+  return [key, spec];
+}
+
+function seVec3(v, fallback, label) {
+  if (v === undefined) return fallback;
+  if (!Array.isArray(v) && !ArrayBuffer.isView(v)) {
+    throw new RangeError(`studio-env ${label} must be a 3-element vector`);
+  }
+  if (v.length !== 3) {
+    throw new RangeError(`studio-env ${label} must have length 3 (got ${v.length})`);
+  }
+  return [Number(v[0]), Number(v[1]), Number(v[2])];
+}
+
+export function packStudioEnvUniforms(presetOrOpts = "darkroom_softbox") {
+  const inRange = (x, lo, hi) => Number.isFinite(x) && x >= lo && x <= hi;
+  const opts = (presetOrOpts !== null && typeof presetOrOpts === "object")
+    ? presetOrOpts
+    : { preset: presetOrOpts };
+  const [preset, spec] = resolveStudioEnvPreset(opts.preset ?? "darkroom_softbox");
+  const keyDirRaw = seVec3(opts.keyDir, spec.keyDir, "keyDir");
+  const fillDirRaw = seVec3(opts.fillDir, spec.fillDir, "fillDir");
+  const keyColor = seVec3(opts.keyColor, spec.keyColor, "keyColor");
+  const fillColor = seVec3(opts.fillColor, spec.fillColor, "fillColor");
+  const rimColor = seVec3(opts.rimColor, spec.rimColor, "rimColor");
+  const extinction = seVec3(opts.extinction, spec.extinction, "extinction");
+  const baseAlbedo = seVec3(opts.baseAlbedo, spec.baseAlbedo, "baseAlbedo");
+
+  const kl2 = keyDirRaw[0] * keyDirRaw[0] + keyDirRaw[1] * keyDirRaw[1] + keyDirRaw[2] * keyDirRaw[2];
+  const fl2 = fillDirRaw[0] * fillDirRaw[0] + fillDirRaw[1] * fillDirRaw[1] + fillDirRaw[2] * fillDirRaw[2];
+  if (!Number.isFinite(kl2) || !Number.isFinite(fl2) || kl2 <= 1e-6 || fl2 <= 1e-6) {
+    throw new RangeError("studio-env softbox directions must be finite and non-zero");
+  }
+  const keyAngularRadius = opts.keyAngularRadius === undefined ? spec.keyAngularRadius : Number(opts.keyAngularRadius);
+  const fillAngularRadius = opts.fillAngularRadius === undefined ? spec.fillAngularRadius : Number(opts.fillAngularRadius);
+  if (!inRange(keyAngularRadius, 0.04, 1.2) || !inRange(fillAngularRadius, 0.04, 1.2)) {
+    throw new RangeError("studio-env softbox angular radius must be in 0.04..=1.2");
+  }
+  const keyIntensity = opts.keyIntensity === undefined ? spec.keyIntensity : Number(opts.keyIntensity);
+  const fillIntensity = opts.fillIntensity === undefined ? spec.fillIntensity : Number(opts.fillIntensity);
+  if (!inRange(keyIntensity, 0, 64) || !inRange(fillIntensity, 0, 64)) {
+    throw new RangeError("studio-env softbox intensity must be in 0..=64");
+  }
+  if (!keyColor.every((c) => inRange(c, 0, 4)) || !fillColor.every((c) => inRange(c, 0, 4))) {
+    throw new RangeError("studio-env softbox color channels must be in 0..=4");
+  }
+  const rimIntensity = opts.rimIntensity === undefined ? spec.rimIntensity : Number(opts.rimIntensity);
+  const rimElevation = opts.rimElevation === undefined ? spec.rimElevation : Number(opts.rimElevation);
+  const rimWidth = opts.rimWidth === undefined ? spec.rimWidth : Number(opts.rimWidth);
+  if (!inRange(rimIntensity, 0, 64) || !inRange(rimElevation, -1, 1) || !inRange(rimWidth, 0.02, 0.8)
+      || !rimColor.every((c) => inRange(c, 0, 4))) {
+    throw new RangeError("studio-env rim strip parameters out of bounds");
+  }
+  const floorBounce = opts.floorBounce === undefined ? spec.floorBounce : Number(opts.floorBounce);
+  if (!inRange(floorBounce, 0, 16)) {
+    throw new RangeError(`studio-env floorBounce must be in 0..=16 (got ${opts.floorBounce})`);
+  }
+  const roughness = opts.roughness === undefined ? spec.roughness : Number(opts.roughness);
+  if (!inRange(roughness, 0.02, 1.0)) {
+    throw new RangeError(`studio-env roughness must be in 0.02..=1.0 (got ${opts.roughness})`);
+  }
+  const ior = opts.ior === undefined ? spec.ior : Number(opts.ior);
+  if (!inRange(ior, 1.0, 2.5)) {
+    throw new RangeError(`studio-env ior must be in 1.0..=2.5 (got ${opts.ior})`);
+  }
+  const dispersion = opts.dispersion === undefined ? spec.dispersion : Number(opts.dispersion);
+  if (!inRange(dispersion, 0.0, 0.2)) {
+    throw new RangeError(`studio-env dispersion must be in 0.0..=0.2 (got ${opts.dispersion})`);
+  }
+  if (!extinction.every((c) => inRange(c, 0, 32))) {
+    throw new RangeError("studio-env extinction channels must be finite and in 0..=32");
+  }
+  if (!baseAlbedo.every((c) => inRange(c, 0, 1))) {
+    throw new RangeError("studio-env baseAlbedo channels must be in 0..=1");
+  }
+  const domeRadius = opts.domeRadius === undefined ? spec.domeRadius : Number(opts.domeRadius);
+  const domeHeight = opts.domeHeight === undefined ? spec.domeHeight : Number(opts.domeHeight);
+  if (!inRange(domeRadius, 0.05, 4.0) || !inRange(domeHeight, 0.01, 4.0)) {
+    throw new RangeError("studio-env dome geometry must satisfy radius in 0.05..=4.0 and height in 0.01..=4.0");
+  }
+
+  const keyInv = 1 / Math.sqrt(kl2);
+  const fillInv = 1 / Math.sqrt(fl2);
+  const keyDir = [keyDirRaw[0] * keyInv, keyDirRaw[1] * keyInv, keyDirRaw[2] * keyInv];
+  const fillDir = [fillDirRaw[0] * fillInv, fillDirRaw[1] * fillInv, fillDirRaw[2] * fillInv];
+  const buffer = new ArrayBuffer(STUDIO_ENV_UNIFORM_BYTES);
+  const dv = new DataView(buffer);
+  const floats = [
+    keyDir[0], keyDir[1], keyDir[2], keyAngularRadius,
+    keyColor[0], keyColor[1], keyColor[2], keyIntensity,
+    fillDir[0], fillDir[1], fillDir[2], fillAngularRadius,
+    fillColor[0], fillColor[1], fillColor[2], fillIntensity,
+    rimColor[0], rimColor[1], rimColor[2], rimIntensity,
+    rimElevation, rimWidth, floorBounce, roughness,
+    ior, dispersion, domeRadius, domeHeight,
+    extinction[0], extinction[1], extinction[2], spec.id,
+    baseAlbedo[0], baseAlbedo[1], baseAlbedo[2], 0,
+  ];
+  for (let i = 0; i < floats.length; i++) dv.setFloat32(i * 4, floats[i], true);
+  const data = new Float32Array(buffer);
+  return {
+    preset,
+    presetId: spec.id,
+    byteLength: STUDIO_ENV_UNIFORM_BYTES,
+    data,
+    buffer,
+    params: {
+      preset,
+      keyDir,
+      keyAngularRadius,
+      keyIntensity,
+      keyColor,
+      fillDir,
+      fillAngularRadius,
+      fillIntensity,
+      fillColor,
+      rimIntensity,
+      rimElevation,
+      rimWidth,
+      rimColor,
+      floorBounce,
+      roughness,
+      ior,
+      dispersion,
+      domeRadius,
+      domeHeight,
+      extinction,
+      baseAlbedo,
+    },
+  };
+}
+
 export async function createHdrStage(canvas, opts = {}) {
   if (!navigator.gpu) return null;
   let adapter;
@@ -3072,6 +3311,38 @@ export async function createHdrStage(canvas, opts = {}) {
     };
   }
 
+  function createStudioEnvUniforms(presetOrOpts = "darkroom_softbox") {
+    let packed = packStudioEnvUniforms(presetOrOpts);
+    const gpuBuffer = device.createBuffer({
+      size: STUDIO_ENV_UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      label: `bm-studio-env-${packed.preset}`,
+    });
+    device.queue.writeBuffer(gpuBuffer, 0, packed.buffer);
+    let destroyed = false;
+    return {
+      get preset() { return packed.preset; },
+      get presetId() { return packed.presetId; },
+      get params() { return packed.params; },
+      get data() { return packed.data; },
+      get buffer() { return packed.buffer; },
+      byteLength: STUDIO_ENV_UNIFORM_BYTES,
+      gpuBuffer,
+      presets: STUDIO_ENV_PRESETS,
+      update(nextPresetOrOpts) {
+        if (destroyed) throw new Error("studio-env uniforms have been destroyed");
+        packed = packStudioEnvUniforms(nextPresetOrOpts);
+        device.queue.writeBuffer(gpuBuffer, 0, packed.buffer);
+        return packed;
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        gpuBuffer.destroy();
+      },
+    };
+  }
+
   function encodePost(enc, targetView, compPipe, uFlags = 0, glareWeight = 0) {
     const useMaskMrt = (uFlags & 2) !== 0;
     const useRecvMaskTex = (uFlags & 4) !== 0 && (uFlags & 1) === 0;
@@ -3254,6 +3525,8 @@ export async function createHdrStage(canvas, opts = {}) {
     createMeshRenderPass,
     createStrandHairSystem,
     loadCompactMesh,
+    studioEnvPresets: STUDIO_ENV_PRESETS,
+    createStudioEnvUniforms,
     renderFrame,
     readbackRgba,
     destroy() {

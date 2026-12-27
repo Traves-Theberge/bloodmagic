@@ -836,3 +836,129 @@ fn bm_kajiya_kay_hair(
 
   return max((diff_term + spec_term) * shadow + rim_term + sss_term + amb_term + em_term, vec3<f32>(0.0));
 }
+
+// Studio env-map reflection, dielectric optical dome refraction & Beer-Lambert volume absorption (parity with MSL_STUDIO_ENV_LIB).
+struct BmStudioEnvParams {
+  key_dir_radius: vec4<f32>,
+  key_col_intensity: vec4<f32>,
+  fill_dir_radius: vec4<f32>,
+  fill_col_intensity: vec4<f32>,
+  rim_col_intensity: vec4<f32>,
+  rim_floor_rough: vec4<f32>,
+  dome_optics: vec4<f32>,
+  extinction_preset: vec4<f32>,
+  base_albedo_pad: vec4<f32>,
+}
+
+struct BmOpticalDomeSample {
+  normal: vec3<f32>,
+  fresnel: f32,
+  refract_r_uv: vec2<f32>,
+  refract_g_uv: vec2<f32>,
+  refract_b_uv: vec2<f32>,
+  optical_depth: f32,
+  inside_mask: f32,
+}
+
+fn bm_se_softbox_lobe(d: vec3<f32>, light_dir: vec3<f32>, angular_radius: f32, roughness: f32) -> f32 {
+  let l = bm_safe_norm(light_dir);
+  let a_s = clamp(angular_radius, 0.04, 1.2);
+  let a_r = roughness * roughness;
+  let s2 = a_s * a_s + a_r * a_r * 1.65;
+  let cos_t = clamp(dot(d, l), -1.0, 1.0);
+  let d2 = 2.0 * max(1.0 - cos_t, 0.0);
+  let u2 = d2 / max(s2, 1e-5);
+  let w_diff = clamp(roughness * 1.35, 0.0, 1.0);
+  let tight = exp(-u2 * u2 * 0.85);
+  let wide = exp(-u2 * 0.65);
+  let energy_norm = (a_s * a_s) / max(s2, 1e-5);
+  return mix(tight * 0.72 + wide * 0.28, wide, w_diff) * energy_norm;
+}
+
+fn bm_eval_studio_env(reflected_dir: vec3<f32>, roughness: f32, params: BmStudioEnvParams) -> vec3<f32> {
+  let d = bm_safe_norm(reflected_dir);
+  let r = clamp(roughness, 0.02, 1.0);
+  let a_r = r * r;
+
+  let key_lobe = bm_se_softbox_lobe(d, params.key_dir_radius.xyz, params.key_dir_radius.w, r);
+  let fill_lobe = bm_se_softbox_lobe(d, params.fill_dir_radius.xyz, params.fill_dir_radius.w, r);
+
+  let key_rad = max(params.key_col_intensity.xyz, vec3<f32>(0.0)) * max(params.key_col_intensity.w, 0.0) * key_lobe;
+  let fill_rad = max(params.fill_col_intensity.xyz, vec3<f32>(0.0)) * max(params.fill_col_intensity.w, 0.0) * fill_lobe;
+
+  let rim_elev = clamp(params.rim_floor_rough.x, -1.0, 1.0);
+  let rim_w = clamp(params.rim_floor_rough.y, 0.02, 0.8);
+  let rw = sqrt(rim_w * rim_w + a_r * a_r * 0.45);
+  let rim_dy = (d.y - rim_elev) / max(rw, 1e-4);
+  let rim_az = smoothstep(-0.35, 0.55, -d.z * 0.75 + abs(d.x) * 0.65);
+  let rim_lobe = exp(-rim_dy * rim_dy * 1.6) * (rim_w / max(rw, 1e-4)) * rim_az;
+  let rim_rad = max(params.rim_col_intensity.xyz, vec3<f32>(0.0)) * max(params.rim_col_intensity.w, 0.0) * rim_lobe;
+
+  let floor_gain = max(params.rim_floor_rough.z, 0.0);
+  let floor_mask = smoothstep(0.18, -0.55, d.y);
+  let floor_soft = 0.65 + 0.35 * exp(-(d.y + 0.55) * (d.y + 0.55) * 3.0);
+  let bounce_tint = mix(max(params.key_col_intensity.xyz, vec3<f32>(0.0)), max(params.fill_col_intensity.xyz, vec3<f32>(0.0)), 0.35) * 0.14
+    + vec3<f32>(0.012, 0.013, 0.017);
+  let floor_rad = bounce_tint * floor_gain * floor_mask * floor_soft;
+
+  let cyc_rad = mix(vec3<f32>(0.008, 0.009, 0.013), vec3<f32>(0.032, 0.036, 0.048), smoothstep(-0.4, 0.85, d.y)) * (0.4 + 0.6 * floor_gain);
+  return max(cyc_rad + floor_rad + key_rad + fill_rad + rim_rad, vec3<f32>(0.0));
+}
+
+fn bm_se_refract_ray(inc: vec3<f32>, n: vec3<f32>, eta: f32) -> vec3<f32> {
+  let inv_eta = 1.0 / max(eta, 1.0);
+  let ndv = clamp(-dot(inc, n), 0.0, 1.0);
+  let k = 1.0 - inv_eta * inv_eta * max(1.0 - ndv * ndv, 0.0);
+  return inv_eta * inc + (inv_eta * ndv - sqrt(max(k, 0.0))) * n;
+}
+
+fn bm_optical_dome_refract(
+  uv: vec2<f32>,
+  dome_radius: f32,
+  dome_height: f32,
+  ior: f32,
+  dispersion: f32,
+) -> BmOpticalDomeSample {
+  let p = (uv - vec2<f32>(0.5)) * 2.0;
+  let rad = max(dome_radius, 0.05);
+  let h_dome = max(dome_height, 0.01);
+  let q = p / rad;
+  let r2 = dot(q, q);
+  let r_len = sqrt(max(r2, 0.0));
+  let inside = 1.0 - smoothstep(0.995, 1.005, r_len);
+  let z_norm = sqrt(max(1.0 - min(r2, 0.9999), 0.0));
+  let z = h_dome * z_norm;
+  let n = bm_safe_norm(vec3<f32>(q.x * (h_dome / rad), q.y * (h_dome / rad), z_norm));
+  let inc = vec3<f32>(0.0, 0.0, -1.0);
+  let cos_t = clamp(n.z, 0.0, 1.0);
+  let eta = clamp(ior, 1.0, 2.5);
+  let f0_s = (eta - 1.0) / (eta + 1.0);
+  let f0 = f0_s * f0_s;
+  let fresnel = clamp(f0 + (1.0 - f0) * bm_pow_safe(1.0 - cos_t, 5.0), 0.0, 1.0);
+  let disp = clamp(dispersion, 0.0, 0.2);
+  let t_r = bm_se_refract_ray(inc, n, max(eta - disp * 0.5, 1.0));
+  let t_g = bm_se_refract_ray(inc, n, eta);
+  let t_b = bm_se_refract_ray(inc, n, eta + disp * 0.5);
+  let d_r = z / max(-t_r.z, 0.15);
+  let d_g = z / max(-t_g.z, 0.15);
+  let d_b = z / max(-t_b.z, 0.15);
+  let uv_r = clamp((p + t_r.xy * d_r) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_g = clamp((p + t_g.xy * d_g) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let uv_b = clamp((p + t_b.xy * d_b) * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  return BmOpticalDomeSample(
+    select(vec3<f32>(0.0, 0.0, 1.0), n, inside > 0.0),
+    select(0.0, fresnel, inside > 0.0),
+    mix(uv, uv_r, inside),
+    mix(uv, uv_g, inside),
+    mix(uv, uv_b, inside),
+    d_g * inside,
+    inside,
+  );
+}
+
+fn bm_beer_lambert_absorb(depth: f32, extinction_rgb: vec3<f32>, base_albedo: vec3<f32>) -> vec3<f32> {
+  let d = max(depth, 0.0);
+  let sigma = max(extinction_rgb, vec3<f32>(0.0));
+  let albedo = max(base_albedo, vec3<f32>(0.0));
+  return albedo * exp(-sigma * d);
+}
