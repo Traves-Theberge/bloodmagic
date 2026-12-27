@@ -32,13 +32,13 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 | `07` Gyro Armillary | Hardware `4× MSAA` + `depth24plus` hidden-line wireframe sphere + 4 nested gimbal torus rings (`2.4 ms` @ `1024×768`) | **Shipped** (`study_07_gyro_armillary.wgsl`) |
 | `03` Gravity Dot Field | 28,224 instanced perspective HDR glowing spheres with normal-slope caustic rim (`2.9 ms` @ `1080×1080`) | **Shipped** (`study_03_gravity_dot_field.wgsl`) |
 | `05` Op-Art Perspective Corridor | `4× RGSS` supersampled box-filtered perspective corridor with corner AO creases (`2.3 ms` @ `720×1280`) | **Shipped** (`study_05_op_art_corridor.wgsl`) |
-| `09` Radial Check Vortex | `4× RGSS` scalloped polar-wave checkerboard optical illusion, AgX B&W (`14.0 ms` @ `720×1280`) | **Shipped** (`study_09_radial_check_vortex.wgsl`) |
-| `10` Mycelial Dial | Organic frosted-coral Voronoi lace reef + hairline chronometer bezel + rosette sub-dial (`7.7 ms` @ `1024×1024`) | **Shipped** (`study_10_mycelial_dial.wgsl`) |
-| `11` Glyph Matrix | `17×17` connected `5×5` structural phosphor runes on obsidian with subtle CRT mask (`2.2 ms` @ `1024×1024`) | **Shipped** (`study_11_glyph_matrix.wgsl`) |
-| `12` Crimson Void Eye | Storm-violet nebula rift, tapered obsidian web spires, crimson eclipse ring, volcanic magma chasm (`3.1 ms` @ `768×1144`) | **Shipped** (`study_12_crimson_void_eye.wgsl`) |
-| `13` Relic Compass | Bloodstone-crimson copperplate astrolabe tablet, dark slate basin, rune rings, solar burst core (`3.2 ms` @ `756×1344`) | **Shipped** (`study_13_relic_compass.wgsl`) |
-| `14` Crimson Crest | Original pure-geometric crimson telemetry emblem sheet (split-ring crest, spire, drip glyph blocks) (`2.1 ms` @ `768×1076`) | **Shipped** (`study_14_crimson_crest.wgsl`) |
-| `15` Hypnotic Spiral | `4× RGSS` brushed-chrome 2-arm logarithmic spiral tunnel with core antialiasing (`2.3 ms` @ `1000×1000`) | **Shipped** (`study_15_hypnotic_spiral.wgsl`) |
+| `09` Radial Check Vortex | `4× RGSS` dual-torsion scalloped optical funnel with sculpted porcelain/obsidian micro-bevels & core convergence (`9.5 ms` @ `720×1280`) | **Shipped** (`study_09_radial_check_vortex.wgsl`) |
+| `10` Mycelial Dial | 3-stratum parallax bio-reef, neural pulse trunks, crisp obsidian aperture, ticking chronometer & spirograph sub-dial (`15.5 ms` @ `1024×1024`) | **Shipped** (`study_10_mycelial_dial.wgsl`) |
+| `11` Glyph Matrix | `17×17` phosphor cipher monolith with amber/cyan decode cascades, etched glass pixel bevels & micro-guides (`2.5 ms` @ `1024×1024`) | **Shipped** (`study_11_glyph_matrix.wgsl`) |
+| `12` Crimson Void Eye | Volumetric storm lightning, concave catenary Bezier obsidian sinews, 3D wet-specular canopy & rim-lit magma crags (`8.5 ms` @ `768×1144`) | **Shipped** (`study_12_crimson_void_eye.wgsl`) |
+| `13` Relic Compass | 3D relief-lit bloodstone copperplate astrolabe, orbiting key-light, counter-rotating Vernier rings & baroque scrolls (`4.9 ms` @ `756×1344`) | **Shipped** (`study_13_relic_compass.wgsl`) |
+| `14` Crimson Crest | Original obsidian-and-ruby telemetry sheet, metallic bevels, counter-rotating halos, arch filigree & molten drips (`2.6 ms` @ `768×1076`) | **Shipped** (`study_14_crimson_crest.wgsl`) |
+| `15` Hypnotic Spiral | `8× N-Rooks` liquid-mercury brushed-chrome 2-arm tunnel with anisotropic dual-lobe sheen & core AA (`3.5 ms` @ `1000×1000`) | **Shipped** (`study_15_hypnotic_spiral.wgsl`) |
 
 ## Tier 3 — Lower-Level Blood & Engine Capability Roadmap
 

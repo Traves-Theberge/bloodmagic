@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Study 10 — Mycelial Dial v2 (Organic branching frosted-coral reef + delicate hairline chronometer bezel).
+// Study 10 — Mycelial Dial v4 (3-stratum parallax bio-reef, neural pulse trunks & kinetic Vernier chronometer).
 
 struct StageUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
@@ -63,33 +63,29 @@ fn voro_ridge(p: vec2<f32>, t: f32) -> f32 {
       else if (d < f2) { f2 = d; }
     }
   }
-  return 1.0 - smoothstep(0.0, 0.30, f2 - f1);
+  return 1.0 - smoothstep(0.0, 0.28, f2 - f1);
 }
 
-fn coral_height(p: vec2<f32>, t: f32, warp_d: f32) -> f32 {
+fn coral_layer(p: vec2<f32>, t: f32, warp_d: f32, freq_mul: f32, seed_off: vec2<f32>, rad_scale: f32) -> vec2<f32> {
+  // Returns (height, trunk_mask) for a single parallax bio-reef stratum.
   let r = length(p);
   let ang = atan2(p.y, p.x);
-  // Organic circular cauliflower silhouette (zero pentagram lobes!).
   let warp = vec2<f32>(
-    fbm(p * 3.4 + vec2<f32>(2.1, t * 0.02)),
-    fbm(p * 3.4 + vec2<f32>(7.4, -t * 0.02))
+    fbm(p * 3.2 + seed_off + vec2<f32>(2.1, t * 0.025)),
+    fbm(p * 3.2 + seed_off + vec2<f32>(7.4, -t * 0.02))
   ) - vec2<f32>(0.5);
   let pw = p + warp * 0.16 * warp_d;
-  let edge_n = fbm(vec2<f32>(cos(ang) * 2.4 + 3.1, sin(ang) * 2.4 + 1.7));
-  let reef_rad = 0.52 + 0.18 * edge_n + 0.06 * sin(ang * 2.0 + 0.9) - 0.08 * smoothstep(-0.2, 0.9, sin(ang - 0.4));
-  // Slight opening toward bottom for the nested rosette sub-dial.
-  let env = smoothstep(0.145, 0.225, r) * smoothstep(reef_rad + 0.14, reef_rad - 0.09, r);
+  let edge_n = fbm(vec2<f32>(cos(ang) * 2.5 + seed_off.x, sin(ang) * 2.5 + seed_off.y));
+  let reef_rad = (0.52 + 0.17 * edge_n + 0.055 * sin(ang * 2.0 + 0.9) - 0.075 * smoothstep(-0.2, 0.9, sin(ang - 0.4))) * rad_scale;
+  let env = smoothstep(0.140, 0.225, r) * smoothstep(reef_rad + 0.14, reef_rad - 0.08, r);
 
-  // Branching trunks fanning radially outward into dense frothy cauliflower clusters.
-  let trunk_ang = ang + 0.35 * (fbm(p * 3.5) - 0.5);
-  let trunks = pow(abs(cos(trunk_ang * 5.5 + r * 3.2)), 1.6) * smoothstep(0.16, 0.26, r) * smoothstep(0.48, 0.26, r);
-  let v1 = voro_ridge(pw * 7.4, t);
-  let v2 = voro_ridge(pw * 15.8 + vec2<f32>(3.1, 1.7), t * 0.7);
-  let v3 = voro_ridge(pw * 31.0 - vec2<f32>(2.4, 5.2), t * 0.4);
-  let lace = max(v1 * 0.85, max(v2 * 0.74, v3 * 0.54));
-  let clusters = smoothstep(0.28, 0.82, fbm(pw * 12.5)) * smoothstep(0.28, 0.52, r);
-  let fine = smoothstep(0.35, 0.90, fbm(pw * 28.0)) * 0.42;
-  return (trunks * 0.65 + lace * 0.78 + clusters * 0.58 + fine) * env;
+  let trunk_ang = ang + 0.38 * (fbm(p * 3.6 + seed_off) - 0.5);
+  let trunks = pow(abs(cos(trunk_ang * 6.0 + r * 3.4)), 2.2) * smoothstep(0.15, 0.24, r) * smoothstep(0.50 * rad_scale, 0.24, r);
+  let v1 = voro_ridge((pw + seed_off * 0.2) * 7.6 * freq_mul, t);
+  let v2 = voro_ridge((pw + seed_off * 0.35) * 16.5 * freq_mul + vec2<f32>(3.1, 1.7), t * 0.65);
+  let clusters = smoothstep(0.28, 0.84, fbm(pw * 12.8 * freq_mul)) * smoothstep(0.25, 0.50, r);
+  let h = (trunks * 0.68 + max(v1 * 0.88, v2 * 0.72) * 0.82 + clusters * 0.54) * env;
+  return vec2<f32>(h, trunks * env);
 }
 
 struct VsOut {
@@ -119,61 +115,84 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let r = length(p);
   let ang = atan2(p.y, p.x);
 
-  // Finite-difference surface normal for crisp sunlit frosted coral relief.
-  let e = 0.0045;
-  let h = coral_height(p, t, warp_d);
-  let hx = coral_height(p + vec2<f32>(e, 0.0), t, warp_d);
-  let hy = coral_height(p + vec2<f32>(0.0, e), t, warp_d);
-  let n_w = normalize(vec3<f32>((h - hx) * 18.0, (h - hy) * 18.0, 1.0));
-  let key_l = max(dot(n_w, normalize(vec3<f32>(0.38, -0.58, 0.72))), 0.0);
-  let rim_l = max(dot(n_w, normalize(vec3<f32>(-0.55, 0.35, 0.75))), 0.0);
-
-  // Pure obsidian void background.
+  // Parallax orbit offset drifts strata subtly relative to each other.
+  let par = vec2<f32>(cos(t * 0.22), sin(t * 0.19)) * 0.018;
   var col = vec3<f32>(0.0005, 0.0008, 0.0014);
 
-  // Deep teal recesses -> glacial sky blue mid -> blazing pearl-white frosted tips (HDR 3.2 under AgX).
-  let body = smoothstep(0.18, 0.56, h);
-  let ice_c = mix(vec3<f32>(0.025, 0.10, 0.15), vec3<f32>(0.24, 0.52, 0.66), smoothstep(0.24, 0.76, h));
-  let crest = vec3<f32>(2.4, 2.55, 2.75) * pow(smoothstep(0.38, 1.05, h), 1.6) * (0.38 + 0.85 * key_l);
-  let rim = vec3<f32>(0.16, 0.44, 0.62) * rim_l * 0.45;
-  let spore_glow = exp(-pow((r - 0.17) / 0.08, 2.0)) * vec3<f32>(0.24, 0.20, 0.14) * body * 0.45;
-  col = col + (ice_c * (0.20 + 0.85 * key_l) + crest + rim + spore_glow) * body * glow;
+  // Stratum 1: deep abyssal blue-teal under-canopy (soft shadow foundation).
+  let s_deep = coral_layer(p - par * 1.4, t * 0.6, warp_d, 0.85, vec2<f32>(5.2, 1.9), 1.08);
+  let deep_b = smoothstep(0.16, 0.62, s_deep.x);
+  col = col + vec3<f32>(0.012, 0.055, 0.095) * deep_b * (0.65 + 0.55 * s_deep.x) * glow;
 
-  // Pitch-black abyssal core aperture.
-  col = col * smoothstep(0.135, 0.185, r);
+  // Stratum 2: dense branching mid-trunks with ambient crevice occlusion.
+  let s_mid = coral_layer(p - par * 0.5, t * 0.85, warp_d, 1.0, vec2<f32>(1.1, 4.3), 1.02);
+  let mid_ao = smoothstep(0.08, 0.58, s_mid.x);
+  let mid_b = smoothstep(0.18, 0.54, s_mid.x);
+  col = mix(col, col * (0.35 + 0.65 * mid_ao), mid_b * 0.82);
+  col = col + vec3<f32>(0.06, 0.24, 0.36) * mid_b * glow;
 
-  // Ultra-delicate hairline chronometer bezel rings (refined, not chunky neon!).
+  // Stratum 3: frosted sunlit pearl-white Voronoi lace tips with finite-difference 3D relief normals.
+  let e = 0.0045;
+  let top_r = coral_layer(p + par * 0.4, t, warp_d, 1.18, vec2<f32>(0.0, 0.0), 0.98);
+  let hx = coral_layer(p + par * 0.4 + vec2<f32>(e, 0.0), t, warp_d, 1.18, vec2<f32>(0.0, 0.0), 0.98).x;
+  let hy = coral_layer(p + par * 0.4 + vec2<f32>(0.0, e), t, warp_d, 1.18, vec2<f32>(0.0, 0.0), 0.98).x;
+  let n_w = normalize(vec3<f32>((top_r.x - hx) * 20.0, (top_r.x - hy) * 20.0, 1.0));
+  let key_l = max(dot(n_w, normalize(vec3<f32>(0.36, -0.58, 0.72))), 0.0);
+  let rim_l = max(dot(n_w, normalize(vec3<f32>(-0.62, 0.38, 0.68))), 0.0);
+
+  let top_b = smoothstep(0.20, 0.58, top_r.x);
+  let crevice_ao = clamp(0.25 + 0.85 * top_r.x - 0.15 * s_mid.x, 0.15, 1.0);
+  let ice_c = mix(vec3<f32>(0.03, 0.14, 0.22), vec3<f32>(0.34, 0.68, 0.82), smoothstep(0.24, 0.78, top_r.x));
+  let crest = vec3<f32>(3.8, 4.0, 4.25) * pow(smoothstep(0.42, 1.04, top_r.x), 1.50) * (0.38 + 0.98 * key_l);
+  let rim = vec3<f32>(0.18, 0.54, 0.78) * rim_l * 0.55;
+  col = col + (ice_c * (0.22 + 0.85 * key_l) + crest + rim) * top_b * crevice_ao * glow;
+
+  // Bioluminescent cyan-amber neural signal pulses propagating outward along branching trunks!
+  let pulse_r = fract(t * 0.42 + hash21(vec2<f32>(floor((ang + PI) / TAU * 6.0), 1.7)) * 0.6);
+  let wave_ring = exp(-pow((r - (0.16 + pulse_r * 0.48)) / 0.038, 2.0));
+  let sig_mask = max(top_r.y, s_mid.y * 0.75) * wave_ring;
+  let sig_col = mix(vec3<f32>(0.18, 1.65, 2.10), vec3<f32>(1.85, 1.15, 0.28), pulse_r);
+  col = col + sig_col * sig_mask * 0.95 * glow;
+
+  // Pitch-black abyssal core aperture with crisp razor edge.
+  let inner_rim = exp(-pow((r - 0.172) / 0.008, 2.0)) * vec3<f32>(0.16, 0.34, 0.44) * 0.26 * glow;
+  col = col * smoothstep(0.145, 0.188, r) + inner_rim * smoothstep(0.14, 0.175, r);
+
+  // Kinetic precision Vernier chronometer bezel.
   var dial = 0.0;
-  dial = max(dial, exp(-pow((r - 0.945) / 0.0018, 2.0)) * 0.46);
-  dial = max(dial, exp(-pow((r - 0.865) / 0.0012, 2.0)) * 0.26);
-  dial = max(dial, exp(-pow((r - 0.790) / 0.0012, 2.0)) * 0.28);
-  dial = max(dial, exp(-pow((r - 0.735) / 0.0010, 2.0)) * 0.18);
+  dial = max(dial, exp(-pow((r - 0.948) / 0.0018, 2.0)) * 0.48);
+  dial = max(dial, exp(-pow((r - 0.872) / 0.0012, 2.0)) * 0.28);
+  dial = max(dial, exp(-pow((r - 0.790) / 0.0012, 2.0)) * 0.30);
+  dial = max(dial, exp(-pow((r - 0.735) / 0.0010, 2.0)) * 0.20);
 
-  // Asymmetric delicate arc brackets and ultra-fine degree ticks.
-  let seg_m = step(0.45, hash21(vec2<f32>(floor((ang + PI) / TAU * 24.0), 5.0)));
-  let t1 = step(0.90, fract((ang + PI) / TAU * 180.0)) * smoothstep(0.022, 0.002, abs(r - 0.762)) * 0.28;
-  let t2 = step(0.94, fract((ang + PI) / TAU * 72.0)) * smoothstep(0.032, 0.002, abs(r - 0.835)) * seg_m * 0.34;
-  let rot_a = fract((ang + PI + t * 0.06) / TAU);
-  let sweep_arc = exp(-pow((r - 0.91) / 0.0014, 2.0)) * step(0.62, fract(rot_a * 6.0)) * 0.36;
-  dial = max(dial, max(max(t1, t2), sweep_arc));
-  col = col + vec3<f32>(0.68, 0.74, 0.78) * dial * dial_b;
+  let rot_cw = (ang + PI + t * 0.065) / TAU;
+  let rot_ccw = (ang + PI - t * 0.042) / TAU;
+  let t1 = step(0.90, fract(rot_cw * 180.0)) * smoothstep(0.022, 0.002, abs(r - 0.762)) * 0.30;
+  let vernier = step(0.92, fract(rot_ccw * 108.0)) * smoothstep(0.032, 0.002, abs(r - 0.835)) * step(0.45, sin(ang * 3.0 + t * 0.2) * 0.5 + 0.5) * 0.40;
+  let sec_ang = floor(t * 2.0) * (TAU / 60.0) - PI * 0.5;
+  let d_sec = abs(sin((ang - sec_ang) * 0.5));
+  let sec_tick = exp(-pow(d_sec / 0.006, 2.0)) * step(0.872, r) * step(r, 0.948) * 1.6;
+  let sweep_arc = exp(-pow((r - 0.912) / 0.0015, 2.0)) * step(0.64, fract(rot_cw * 6.0)) * 0.42;
+  dial = max(dial, max(max(t1, vernier), sweep_arc));
+  col = col + vec3<f32>(0.70, 0.76, 0.82) * dial * dial_b + vec3<f32>(1.85, 0.95, 0.28) * sec_tick * dial_b * 0.45;
 
-  // Delicate warm brass-gold micro-bar histograms along bottom-left/bottom-right bezel skirts.
+  // Delicate brass-gold micro-bar histograms along lower bezel skirts.
   let bar_zone = smoothstep(0.69, 0.72, r) * smoothstep(0.89, 0.84, r) * smoothstep(0.18, 0.62, p.y);
   let bars = step(0.76, fract((ang + PI) / TAU * 120.0)) * step(0.42, hash21(vec2<f32>(floor((ang + PI) / TAU * 120.0), 9.0)));
-  col = col + vec3<f32>(0.44, 0.32, 0.18) * bar_zone * bars * 0.32 * dial_b;
+  col = col + vec3<f32>(0.52, 0.36, 0.18) * bar_zone * bars * 0.38 * dial_b;
 
-  // Delicate lower nested rosette sub-dial centered at (0.03, 0.56).
+  // Lower nested rosette sub-dial with counter-rotating spirograph filigree rings!
   let sp = p - vec2<f32>(0.03, 0.56);
   let sr = length(sp);
-  let sang = atan2(sp.y, sp.x) + t * 0.10;
+  let sang = atan2(sp.y, sp.x);
   if (sr < 0.22) {
-    let dark_pad = smoothstep(0.165, 0.12, sr);
-    col = mix(col, vec3<f32>(0.004, 0.007, 0.011), dark_pad * 0.72);
-    let sub_ring = exp(-pow((sr - 0.165) / 0.0022, 2.0)) * 0.55 + exp(-pow((sr - 0.095) / 0.0018, 2.0)) * 0.38;
-    let petal = pow(abs(cos(sang * 12.0 + sr * 26.0)), 8.0) * smoothstep(0.19, 0.025, sr) * 0.42;
-    let spokes = pow(abs(sin(sang * 6.0)), 24.0) * smoothstep(0.165, 0.04, sr) * 0.30;
-    col = col + vec3<f32>(0.85, 0.90, 0.94) * (sub_ring + petal + spokes) * dial_b;
+    let dark_pad = smoothstep(0.168, 0.122, sr);
+    col = mix(col, vec3<f32>(0.003, 0.006, 0.010), dark_pad * 0.80);
+    let sub_ring = exp(-pow((sr - 0.165) / 0.0022, 2.0)) * 0.60 + exp(-pow((sr - 0.095) / 0.0018, 2.0)) * 0.42 + exp(-pow((sr - 0.042) / 0.0015, 2.0)) * 0.35;
+    let petal_a = pow(abs(cos((sang + t * 0.12) * 12.0 + sr * 28.0)), 8.0) * smoothstep(0.185, 0.025, sr) * 0.44;
+    let petal_b = pow(abs(sin((sang - t * 0.18) * 10.0 - sr * 22.0)), 10.0) * smoothstep(0.165, 0.035, sr) * 0.36;
+    let center_gem = exp(-pow(sr / 0.016, 2.0)) * 0.85;
+    col = col + vec3<f32>(0.85, 0.92, 0.98) * (sub_ring + petal_a) * dial_b + vec3<f32>(0.42, 0.78, 0.95) * (petal_b + center_gem) * dial_b;
   }
 
   return vec4<f32>(col, 1.0);
