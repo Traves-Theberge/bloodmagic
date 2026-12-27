@@ -153,7 +153,7 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 07 GPU load failed:", e); }
 
-  // Study 02 (id=1): Chromatic Filament Torus (2-pass offscreen HDR torus + 57,344 AA micro-filaments + live pixel-sort waterfall)
+  // Study 02 (id=1): Relic Eclipse — 4-Tier Layered Gothic Filament Torus (2-pass HDR + 72,000 counter-rotating AA micro-filaments + multi-depth spires/curtains)
   try {
     const code = await fetchWgsl("./study_02_filament_torus.wgsl");
     const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_torus_bg", label: "s02-torus-bg" });
@@ -176,6 +176,7 @@ export async function loadGpuStudies(stage) {
       gpu: [480, 854],
       gpuHi: [768, 1366],
       evalSize: [360, 640],
+      postOverride: { crtMask: 0, grainStrength: 0.004, selectiveBloom: true, bloomThreshold: 0.85, bloomStrength: 0.36 },
       record(enc, sceneView, uBuf, w, h) {
         const rw = w || stage.width;
         const rh = h || stage.height;
@@ -212,11 +213,11 @@ export async function loadGpuStudies(stage) {
           colorAttachments: [{ view: torusView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
         });
         p1.setPipeline(bgPipe); p1.setBindGroup(0, bgBG); p1.draw(3);
-        p1.setPipeline(hairPipe); p1.setBindGroup(0, hairBG); p1.draw(6, 57344);
+        p1.setPipeline(hairPipe); p1.setBindGroup(0, hairBG); p1.draw(6, 72000);
         p1.end();
 
         const p2 = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0006, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0003, g: 0.0002, b: 0.0005, a: 0 } }],
         });
         p2.setPipeline(sortPipe); p2.setBindGroup(0, sortBG); p2.draw(3);
         p2.end();
