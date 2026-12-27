@@ -1,0 +1,192 @@
+namespace bm_audio_meter
+
+priv fn gain_from_db(db: f64) -> f64 {
+    std.f64.pow(10.0f64, db / 20.0f64)
+}
+
+/// Computes a deterministic `NormalizationPlan` from `report` for `target`.
+pub fn plan_normalization(
+    report: LoudnessReport,
+    target: LoudnessTarget,
+    soft_peak_trim: bool
+) -> Result<NormalizationPlan, LufsError> {
+    if report.gated_empty || report.true_peak_dbtp <= MIN_DB {
+        return .Err(.SilentInput)
+    }
+    let tgt_lufs = target.target_lufs()
+    let max_tp = target.max_true_peak_dbtp()
+    let requested_gain = tgt_lufs - report.integrated_lufs
+    let max_lin_gain = max_tp - report.true_peak_dbtp
+    let peak_limited = requested_gain > max_lin_gain
+    let shortfall = if peak_limited { requested_gain - max_lin_gain } else { 0.0f64 }
+    let applied_gain = if peak_limited && !soft_peak_trim { max_lin_gain } else { requested_gain }
+    let pred_lufs = report.integrated_lufs + applied_gain
+    let pred_tp = if peak_limited { max_tp } else { report.true_peak_dbtp + applied_gain }
+    .Ok(NormalizationPlan {
+        target: target
+        source_integrated_lufs: report.integrated_lufs
+        source_true_peak_dbtp: report.true_peak_dbtp
+        target_lufs: tgt_lufs
+        max_true_peak_dbtp: max_tp
+        requested_gain_db: requested_gain
+        max_linear_gain_db: max_lin_gain
+        applied_gain_db: applied_gain
+        peak_limited: peak_limited
+        headroom_shortfall_db: shortfall
+        predicted_integrated_lufs: pred_lufs
+        predicted_true_peak_dbtp: pred_tp
+        soft_peak_trim: soft_peak_trim
+    })
+}
+
+priv fn tanh_safe(u: f64) -> f64 {
+    if u >= 20.0f64 { return 1.0f64 }
+    if u <= -20.0f64 { return -1.0f64 }
+    let e2 = std.f64.exp(2.0f64 * u)
+    (e2 - 1.0f64) / (e2 + 1.0f64)
+}
+
+priv fn soft_trim_sample(x: f64, ceiling_lin: f64) -> f64 {
+    let ax = abs_f64(x)
+    let knee = ceiling_lin * 0.85f64
+    if ax <= knee {
+        return x
+    }
+    let cap = ceiling_lin * 0.995f64
+    let margin = cap - knee
+    let shaped = knee + margin * tanh_safe((ax - knee) / margin)
+    if x < 0.0f64 { -shaped } else { shaped }
+}
+
+priv fn measure_peak_linear_interleaved(samples: Vec<f64>, channels: u64) -> f64 {
+    let frames = samples.len() / channels
+    let meters: Vec<TruePeakMeter> = Vec.with_capacity<TruePeakMeter>(channels)
+    for _ch in 0u64..channels {
+        meters.push(TruePeakMeter.new())
+    }
+    for f in 0u64..frames {
+        let base = f * channels
+        for ch in 0u64..channels {
+            let _ = meters[ch].process_sample_f64(samples[base + ch])
+        }
+    }
+    let best = 0.0f64
+    for ch in 0u64..channels {
+        let p = meters[ch].max_true_peak
+        if p > best { best = p }
+    }
+    best
+}
+
+/// Normalizes interleaved `samples` to `target` with true-peak ceiling enforcement and optional soft peak trim.
+pub fn normalize_to_target(
+    samples: [f64],
+    sample_rate: u64,
+    channels: u64,
+    target: LoudnessTarget,
+    soft_peak_trim: bool
+) -> Result<NormalizationResult, LufsError> {
+    let before = LoudnessMeter.measure_buffer(sample_rate, channels, samples)?
+    let plan = plan_normalization(before, target, soft_peak_trim)?
+    let gain_lin = gain_from_db(plan.applied_gain_db)
+    let ceiling_lin = gain_from_db(plan.max_true_peak_dbtp)
+    let n = samples.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    if plan.peak_limited && soft_peak_trim {
+        for i in 0u64..n {
+            out.push(soft_trim_sample(samples[i] * gain_lin, ceiling_lin))
+        }
+    } else {
+        for i in 0u64..n {
+            out.push(samples[i] * gain_lin)
+        }
+    }
+    // Enforce exact oversampled true-peak ceiling against inter-sample overshoots or rounding.
+    let tp_lin = measure_peak_linear_interleaved(out, channels)
+    if tp_lin > ceiling_lin {
+        let scale = (ceiling_lin / tp_lin) * 0.999999f64
+        for i in 0u64..n {
+            out[i] = out[i] * scale
+        }
+    }
+    let after = LoudnessMeter.measure_buffer(sample_rate, channels, out)?
+    .Ok(NormalizationResult {
+        samples: out
+        plan: plan
+        before: before
+        after: after
+    })
+}
+
+/// Appends `val` rounded to four decimals, without trailing zeros.
+priv fn push_json_f64(mut out: str, val: f64) {
+    let scaled = std.f64.round(abs_f64(val) * 1.0e4f64).to_u64()
+    if val < 0.0f64 && scaled > 0u64 { out.push("-") }
+    std.text.push_u64(mut out, scaled / 10000u64)
+    let frac = scaled % 10000u64
+    if frac == 0u64 { return }
+    out.push(".")
+    let unit = 1000u64
+    while frac > 0u64 {
+        std.text.push_u64(mut out, frac / unit)
+        frac = frac % unit
+        unit = unit / 10u64
+    }
+}
+
+/// A level in dB, or null where there was nothing to measure.
+priv fn push_json_level(mut out: str, db: f64) {
+    if db <= MIN_DB {
+        out.push("null")
+    } else {
+        push_json_f64(mut out, db)
+    }
+}
+
+/// Formats `report` and its compliance against `target` as deterministic canonical JSON.
+pub fn snapshot_json(report: LoudnessReport, target: LoudnessTarget) -> str {
+    let comp = report.check_compliance(target)
+    let out = ""
+    out.push("{\"sample_rate\":")
+    std.text.push_u64(mut out, report.sample_rate)
+    out.push(",\"channels\":")
+    std.text.push_u64(mut out, report.channels)
+    out.push(",\"frame_count\":")
+    std.text.push_u64(mut out, report.frame_count)
+    out.push(",\"gated_empty\":")
+    out.push(if report.gated_empty { "true" } else { "false" })
+    out.push(",\"integrated_lufs\":")
+    push_json_level(mut out, report.integrated_lufs)
+    out.push(",\"momentary_max_lufs\":")
+    push_json_level(mut out, report.momentary_max_lufs)
+    out.push(",\"short_term_max_lufs\":")
+    push_json_level(mut out, report.short_term_max_lufs)
+    out.push(",\"lra_lu\":")
+    push_json_f64(mut out, report.lra_lu)
+    out.push(",\"sample_peak_dbfs\":")
+    push_json_level(mut out, report.sample_peak_dbfs)
+    out.push(",\"true_peak_dbtp\":")
+    push_json_level(mut out, report.true_peak_dbtp)
+    out.push(",\"plr_lu\":")
+    push_json_f64(mut out, report.plr_lu)
+    out.push(",\"target\":{\"name\":\"")
+    out.push(target.as_str())
+    out.push("\",\"target_lufs\":")
+    push_json_f64(mut out, target.target_lufs())
+    out.push(",\"max_true_peak_dbtp\":")
+    push_json_f64(mut out, target.max_true_peak_dbtp())
+    out.push(",\"delta_lu\":")
+    if report.gated_empty {
+        out.push("null")
+    } else {
+        push_json_f64(mut out, comp.delta_lu)
+    }
+    out.push(",\"loudness_ok\":")
+    out.push(if comp.loudness_ok { "true" } else { "false" })
+    out.push(",\"peak_ok\":")
+    out.push(if comp.peak_ok { "true" } else { "false" })
+    out.push(",\"compliant\":")
+    out.push(if comp.compliant { "true" } else { "false" })
+    out.push("}}")
+    out
+}

@@ -138,7 +138,7 @@ pub struct GuardProbe {
 }
 
 // =========================================================================
-// Tab 0 types: bm_audio_lufs
+// Tab 0 types: bm_audio_meter
 // =========================================================================
 @derive(Copy)
 pub struct KWeightPoint {
@@ -439,7 +439,7 @@ priv fn tone_energy_db(samples: Vec<f64>, start: u64, end: u64, freq_hz: f64, sr
 }
 
 // =========================================================================
-// Tab 0 Builder: bm_audio_lufs
+// Tab 0 Builder: bm_audio_meter
 // =========================================================================
 priv fn build_lufs_demo() -> LufsData {
     let sr: u64 = 48000u64
@@ -449,12 +449,12 @@ priv fn build_lufs_demo() -> LufsData {
     let total_frames: u64 = hop_frames * num_hops
     let full_buf: Vec<f64> = Vec.with_capacity<f64>(total_frames * ch)
 
-    let meter = match bm_audio_lufs.LoudnessMeter.new(sr, ch) {
+    let meter = match bm_audio_meter.LoudnessMeter.new_checked(sr, ch) {
         .Ok(m) => m
         .Err(_) => return empty_lufs_data()
     }
-    let tp_l = bm_audio_lufs.TruePeakMeter.new()
-    let tp_r = bm_audio_lufs.TruePeakMeter.new()
+    let tp_l = bm_audio_meter.TruePeakMeter.new()
+    let tp_r = bm_audio_meter.TruePeakMeter.new()
 
     let hop_momentary: Vec<f32> = Vec.with_capacity<f32>(num_hops)
     let hop_short_term: Vec<f32> = Vec.with_capacity<f32>(num_hops)
@@ -487,30 +487,28 @@ priv fn build_lufs_demo() -> LufsData {
                 sl = isp
                 sr_v = isp * 0.92f64
             }
-            let _ = tp_l.process_sample(sl)
-            let _ = tp_r.process_sample(sr_v)
+            let _ = tp_l.process_sample_f64(sl)
+            let _ = tp_r.process_sample_f64(sr_v)
             hop_buf.push(sl)
             hop_buf.push(sr_v)
             full_buf.push(sl)
             full_buf.push(sr_v)
         }
-        let _ = meter.process_interleaved(hop_buf.view_of())
+        if meter.process_interleaved_f64(hop_buf.view_of()).is_err() { return empty_lufs_data() }
         let m_val = meter.momentary_lufs()
         let s_val = meter.short_term_lufs()
-        hop_momentary.push(if std.f64.is_finite(m_val) { bm_layout.clampf(m_val.to_f32(), -60.0, 0.0) } else { -60.0 })
-        hop_short_term.push(if std.f64.is_finite(s_val) { bm_layout.clampf(s_val.to_f32(), -60.0, 0.0) } else { -60.0 })
+        // The meter reads partial windows; the trace starts once a full 400 ms or 3 s has arrived
+        hop_momentary.push(if h + 1u64 >= bm_audio_meter.MOMENTARY_HOPS { bm_layout.clampf(m_val.to_f32(), -60.0, 0.0) } else { -60.0 })
+        hop_short_term.push(if h + 1u64 >= bm_audio_meter.SHORT_TERM_HOPS { bm_layout.clampf(s_val.to_f32(), -60.0, 0.0) } else { -60.0 })
     }
 
     let rep = meter.report()
-    let tp_l_db = tp_l.true_peak_dbtp()
-    let tp_r_db = tp_r.true_peak_dbtp()
+    let tp_l_db = tp_l.max_true_peak_dbtp()
+    let tp_r_db = tp_r.max_true_peak_dbtp()
     let isp_overshoot = rep.true_peak_dbtp - rep.sample_peak_dbfs
 
     // K-weighting frequency response curve (20 Hz .. 20 kHz log spaced)
-    let kw = match bm_audio_lufs.KWeightFilter.new(sr) {
-        .Ok(f) => f
-        .Err(_) => return empty_lufs_data()
-    }
+    let kw = bm_audio_meter.KWeightFilter.new(sr.to_f64())
     let kw_38 = kw.magnitude_db_at(38.0f64)
     let kw_1k = kw.magnitude_db_at(1000.0f64)
     let kw_10k = kw.magnitude_db_at(10000.0f64)
@@ -530,7 +528,7 @@ priv fn build_lufs_demo() -> LufsData {
     }
 
     // Target compliance matrix (all 5 ITU/EBU/ATSC/Streaming/Podcast/Voice targets)
-    let target_list: [bm_audio_lufs.LoudnessTarget; 5] = [
+    let target_list: [bm_audio_meter.LoudnessTarget; 5] = [
         .EbuR128, .AtscA85, .Streaming, .Podcast, .VoiceAssistant,
     ]
     let target_names: [str; 5] = [
@@ -542,7 +540,7 @@ priv fn build_lufs_demo() -> LufsData {
         let cs = rep.check_compliance(tgt)
         let pgain: f32 = 0.0
         let plim = false
-        match bm_audio_lufs.plan_normalization(rep, tgt, true) {
+        match bm_audio_meter.plan_normalization(rep, tgt, true) {
             .Ok(plan) => {
                 pgain = plan.applied_gain_db.to_f32()
                 plim = plan.peak_limited
@@ -551,8 +549,8 @@ priv fn build_lufs_demo() -> LufsData {
         }
         targets.push(LufsTargetRow {
             name: target_names[ti].clone(),
-            target_lufs: cs.target_lufs.to_f32(),
-            max_tp_dbtp: cs.max_true_peak_dbtp.to_f32(),
+            target_lufs: tgt.target_lufs().to_f32(),
+            max_tp_dbtp: tgt.max_true_peak_dbtp().to_f32(),
             delta_lu: cs.delta_lu.to_f32(),
             planned_gain_db: pgain,
             peak_limited: plim,
@@ -566,7 +564,7 @@ priv fn build_lufs_demo() -> LufsData {
     let norm_after_tp = rep.true_peak_dbtp
     let norm_gain = 0.0f64
     let norm_compliant = false
-    match bm_audio_lufs.normalize_to_target(full_buf.view_of(), sr, ch, .EbuR128, true) {
+    match bm_audio_meter.normalize_to_target(full_buf.view_of(), sr, ch, .EbuR128, true) {
         .Ok(nr) => {
             norm_before = nr.before.integrated_lufs
             norm_after = nr.after.integrated_lufs
@@ -577,38 +575,38 @@ priv fn build_lufs_demo() -> LufsData {
         .Err(_) => {}
     }
 
-    let snap_json = bm_audio_lufs.snapshot_json(rep, .EbuR128)
+    let snap_json = bm_audio_meter.snapshot_json(rep, .EbuR128)
 
     // 5 Calibration & Bounds Guards
     let guards: Vec<GuardProbe> = []
-    let g1 = match bm_audio_lufs.LoudnessMeter.new(12345u64, 2u64) {
+    let g1 = match bm_audio_meter.LoudnessMeter.new_checked(4000u64, 2u64) {
         .Err(e) => e == .InvalidSampleRate
         .Ok(_) => false
     }
-    guards.push(GuardProbe { name: "SampleRateGuard", detail: "12345 Hz -> InvalidSampleRate", blocked: g1 })
+    guards.push(GuardProbe { name: "SampleRateGuard", detail: "4000 Hz -> InvalidSampleRate", blocked: g1 })
 
-    let g2 = match bm_audio_lufs.LoudnessMeter.new(48000u64, 8u64) {
+    let g2 = match bm_audio_meter.LoudnessMeter.new_checked(48000u64, 8u64) {
         .Err(e) => e == .InvalidChannelCount
         .Ok(_) => false
     }
     guards.push(GuardProbe { name: "ChannelBoundsGuard", detail: "8 ch > 5.1 -> InvalidChannels", blocked: g2 })
 
     let odd_buf: Vec<f64> = [0.1f64, 0.2f64, 0.3f64]
-    let g3 = match bm_audio_lufs.LoudnessMeter.measure_buffer(48000u64, 2u64, odd_buf.view_of()) {
+    let g3 = match bm_audio_meter.LoudnessMeter.measure_buffer(48000u64, 2u64, odd_buf.view_of()) {
         .Err(e) => e == .MisalignedBuffer
         .Ok(_) => false
     }
     guards.push(GuardProbe { name: "InterleaveAlignGuard", detail: "3 samples / 2 ch -> Misaligned", blocked: g3 })
 
     let nan_buf: Vec<f64> = [std.f64.NAN, 0.0f64]
-    let g4 = match bm_audio_lufs.LoudnessMeter.measure_buffer(48000u64, 2u64, nan_buf.view_of()) {
+    let g4 = match bm_audio_meter.LoudnessMeter.measure_buffer(48000u64, 2u64, nan_buf.view_of()) {
         .Err(e) => e == .NonFiniteInput
         .Ok(_) => false
     }
     guards.push(GuardProbe { name: "NonFiniteSampleGuard", detail: "NaN sample -> NonFiniteInput", blocked: g4 })
 
     let zero_buf: Vec<f64> = Vec.filled<f64>(4800u64, 0.0f64)
-    let g5 = match bm_audio_lufs.normalize_to_target(zero_buf.view_of(), 48000u64, 1u64, .EbuR128, true) {
+    let g5 = match bm_audio_meter.normalize_to_target(zero_buf.view_of(), 48000u64, 1u64, .EbuR128, true) {
         .Err(e) => e == .SilentInput
         .Ok(_) => false
     }

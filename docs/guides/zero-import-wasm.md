@@ -48,7 +48,6 @@ Open `http://localhost:8080/`. Use `?edges=chamfered&reduced=1` on a studio URL 
 | `docs/web_tree_studio/` | `tree_studio.wasm` | `15,242` |
 | `docs/web_toast_studio/` | `toast_studio.wasm` | `15,848` |
 | `docs/web_agent_driver/` | `agent_driver_studio.wasm` | `15,959` |
-| `docs/web_ocean_vol/` | `ocean_vol_studio.wasm` | `17,499` |
 | `docs/web_overlay_studio/` | `overlay_studio.wasm` | `17,648` |
 | `docs/web_chart_studio/` | `chart_studio.wasm` | `17,866` |
 | `docs/web_markdown_studio/` | `markdown_studio.wasm` | `18,150` |
@@ -75,6 +74,7 @@ Open `http://localhost:8080/`. Use `?edges=chamfered&reduced=1` on a studio URL 
 | `docs/web_csg_nav/` | `csg_nav_studio.wasm` | `27,704` |
 | `docs/web_map_studio/` | `map_atlas_studio.wasm` | `31,753` |
 | `docs/web_code_canvas/` | `code_canvas.wasm` | `47,428` |
+| `docs/web_ocean_vol/` | `ocean_vol_studio.wasm` | `980,234` |
 
 The root playground shell (`docs/playground_core.wasm`) is `22,635` bytes.
 

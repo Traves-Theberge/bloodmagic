@@ -1,0 +1,271 @@
+namespace bm_sky_atmos
+
+// A sky that can follow a moving sun. The view rays and the light paths depend
+// only on the air, so they are integrated once. Aiming at a new sun elevation
+// then reads the light paths back from a table instead of marching them again.
+//
+// Same model as integrate_sky_luminance: single Rayleigh and Mie scattering,
+// ozone absorption and the isotropic second-order term. The samples along each
+// ray are spaced quadratically, because most of the air is near the viewer.
+
+priv const LIGHT_H: u64 = 32u64
+priv const LIGHT_MU: u64 = 64u64
+priv const VIEW_EL: u64 = 48u64
+priv const VIEW_AZ: u64 = 25u64
+priv const VIEW_STEPS: u64 = 32u64
+/// Mean angular radius of the solar disk, in radians.
+pub const SUN_RADIUS: f32 = 0.00465f32
+
+pub struct SkyTable {
+    pub air: AtmosphereParams
+    pub sun_elevation: f32
+    /// Height above a point, in metres, whose sunlight feeds the second-order
+    /// term. Scattered light comes from all of the sky, mostly from thinner air
+    /// above, so a few kilometres keep the zenith blue at a low sun. Zero gives
+    /// the same value as integrate_sky_luminance. Call aim after a change.
+    pub lift: f32
+    // Transmittance from height h towards the sun, rgb plus padding.
+    priv light: Vec<f32>
+    // For each view elevation and step: x, height, then the view
+    // transmittance times the Rayleigh and Mie column of the step.
+    priv path: Vec<f32>
+    // Isotropic bounce, rgb per view elevation.
+    priv bounce: Vec<f32>
+    // Rayleigh and Mie radiance without their phase functions.
+    priv rayleigh: Vec<f32>
+    priv mie: Vec<f32>
+    priv second: Vec<f32>
+}
+
+/// Integrate the air once. The solar elevation starts at ten degrees.
+pub fn SkyTable.new(params: AtmosphereParams) -> SkyTable {
+    let air = AtmosphereParams.sanitized(params)
+    let cells = VIEW_EL * VIEW_AZ * 4u64
+    let sky = SkyTable {
+        light: light_table(air),
+        path: [],
+        bounce: [],
+        rayleigh: Vec.filled(cells, 0.0f32),
+        mie: Vec.filled(cells, 0.0f32),
+        second: Vec.filled(cells, 0.0f32),
+        lift: 0.0f32,
+        air,
+        sun_elevation: 0.0f32,
+    }
+    sky.trace()
+    sky.aim(0.1745f32)
+    sky
+}
+
+priv fn light_table(p: AtmosphereParams) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(LIGHT_H * LIGHT_MU * 4u64)
+    let top = p.atmosphere_radius - p.planet_radius
+    for j in 0u64..LIGHT_H {
+        let v = j.to_f32() / (LIGHT_H - 1u64).to_f32()
+        let h = min_f32(v * v * top, top - 1.0f32)
+        let horizon = horizon_mu(h, p.planet_radius)
+        for i in 0u64..LIGHT_MU {
+            let u = i.to_f32() / (LIGHT_MU - 1u64).to_f32()
+            let mu = min_f32(horizon + (1.0f32 - horizon) * u * u, 1.0f32)
+            let r = p.planet_radius + h
+            let dir = math.Vec3.new(std.f32.sqrt(max_f32(1.0f32 - mu * mu, 0.0f32)), mu, 0.0f32)
+            // Length to the top of the air, written to stay exact in f32.
+            let b = r * mu
+            let c = (h - top) * (r + p.atmosphere_radius)
+            let dist = std.f32.sqrt(max_f32(b * b - c, 0.0f32)) - b
+            let od = integrate_optical_depth(math.Vec3.new(0.0f32, r, 0.0f32), dir, dist, p, 48u64)
+            let t = transmittance_from_optical_depth(od, p)
+            out.push(t.r)
+            out.push(t.g)
+            out.push(t.b)
+            out.push(1.0f32)
+        }
+    }
+    out
+}
+
+/// Cosine of the zenith angle of the geometric horizon seen from height h.
+priv fn horizon_mu(h: f32, planet: f32) -> f32 {
+    let s = planet / (planet + max_f32(h, 0.0f32))
+    -std.f32.sqrt(max_f32(1.0f32 - s * s, 0.0f32))
+}
+
+priv fn view_elevation(i: u64) -> f32 {
+    let v = i.to_f32() / (VIEW_EL - 1u64).to_f32()
+    v * v * 0.5f32 * PI
+}
+
+priv fn SkyTable.trace(mut s: SkyTable) {
+    let p = s.air
+    let top = p.atmosphere_radius - p.planet_radius
+    let r = p.planet_radius
+    for i in 0u64..VIEW_EL {
+        let el = max_f32(view_elevation(i), 0.0005f32)
+        let sy = std.f32.sin(el)
+        let sx = std.f32.cos(el)
+        let b = r * sy
+        let dist = std.f32.sqrt(b * b + top * (r + p.atmosphere_radius)) - b
+        let od = OpticalDepth { rayleigh: 0.0f32, mie: 0.0f32, ozone: 0.0f32 }
+        let bounce = math.Vec3.ZERO
+        for k in 0u64..VIEW_STEPS {
+            let a = k.to_f32() / VIEW_STEPS.to_f32()
+            let z = (k + 1u64).to_f32() / VIEW_STEPS.to_f32()
+            let t0 = a * a * dist
+            let t1 = z * z * dist
+            let t = 0.5f32 * (t0 + t1)
+            let x = sx * t
+            let y = sy * t
+            // Height above the sphere without losing metres in f32.
+            let h = y + (x * x + y * y) / (2.0f32 * r + y)
+            let dr = rayleigh_density(h, p) * (t1 - t0)
+            let dm = mie_density(h, p) * (t1 - t0)
+            let half = OpticalDepth {
+                rayleigh: od.rayleigh + 0.5f32 * dr,
+                mie: od.mie + 0.5f32 * dm,
+                ozone: od.ozone + 0.5f32 * ozone_density(h, p) * (t1 - t0),
+            }
+            let view = transmittance_from_optical_depth(half, p)
+            od = OpticalDepth {
+                rayleigh: od.rayleigh + dr,
+                mie: od.mie + dm,
+                ozone: od.ozone + ozone_density(h, p) * (t1 - t0),
+            }
+            s.path.push(x)
+            s.path.push(r + y)
+            s.path.push(h)
+            s.path.push(0.0f32)
+            for c in 0u64..3u64 {
+                let tv = channel(view, c)
+                let ray = tv * axis(p.rayleigh_scattering, c) * dr
+                let mie = tv * axis(p.mie_scattering, c) * dm
+                s.path.push(ray)
+                s.path.push(mie)
+                if c == 0u64 { bounce.x += ray + mie }
+                else if c == 1u64 { bounce.y += ray + mie }
+                else { bounce.z += ray + mie }
+            }
+        }
+        let k = p.multi_scatter_strength / (4.0f32 * PI) * 0.25f32
+        s.bounce.push(bounce.x * p.ground_albedo.x * k)
+        s.bounce.push(bounce.y * p.ground_albedo.y * k)
+        s.bounce.push(bounce.z * p.ground_albedo.z * k)
+    }
+}
+
+priv fn channel(c: color.Rgb, i: u64) -> f32 { if i == 0u64 { c.r } else if i == 1u64 { c.g } else { c.b } }
+priv fn axis(v: math.Vec3, i: u64) -> f32 { if i == 0u64 { v.x } else if i == 1u64 { v.y } else { v.z } }
+
+/// Fraction of sunlight that reaches a point at height_m when the sun stands
+/// at the given cosine from the local zenith. The solar disk sets gradually.
+pub fn SkyTable.sunlight(s: SkyTable, height_m: f32, cos_zenith: f32) -> color.Rgb {
+    let p = s.air
+    let h = max_f32(height_m, 0.0f32)
+    let horizon = horizon_mu(h, p.planet_radius)
+    let lit = clamp01((cos_zenith - horizon) / (2.0f32 * SUN_RADIUS) + 0.5f32)
+    if lit <= 0.0f32 { return color.Rgb.new(0.0f32, 0.0f32, 0.0f32) }
+    let top = p.atmosphere_radius - p.planet_radius
+    let v = std.f32.sqrt(clamp01(h / top)) * (LIGHT_H - 1u64).to_f32()
+    let u = std.f32.sqrt(clamp01((cos_zenith - horizon) / (1.0f32 - horizon))) * (LIGHT_MU - 1u64).to_f32()
+    let j = std.num.min(v.to_u64(), LIGHT_H - 2u64)
+    let i = std.num.min(u.to_u64(), LIGHT_MU - 2u64)
+    let fy = v - j.to_f32()
+    let fx = u - i.to_f32()
+    let at = (j * LIGHT_MU + i) * 4u64
+    let t: [f32] = s.light
+    let a = std.simd.f32x4.load_slice(t, at)
+    let b = std.simd.f32x4.load_slice(t, at + 4u64)
+    let c = std.simd.f32x4.load_slice(t, at + LIGHT_MU * 4u64)
+    let d = std.simd.f32x4.load_slice(t, at + LIGHT_MU * 4u64 + 4u64)
+    let low = a + (b - a) * std.simd.f32x4.splat(fx)
+    let high = c + (d - c) * std.simd.f32x4.splat(fx)
+    let o = (low + (high - low) * std.simd.f32x4.splat(fy)) * std.simd.f32x4.splat(lit)
+    color.Rgb.new(std.simd.f32x4.lane(o, 0u64), std.simd.f32x4.lane(o, 1u64), std.simd.f32x4.lane(o, 2u64))
+}
+
+/// Refill the sky for a sun at this elevation, in radians.
+pub fn SkyTable.aim(mut s: SkyTable, elevation: f32) {
+    let el = clamp_f32(elevation, -0.35f32, 0.5f32 * PI)
+    s.sun_elevation = el
+    let up = std.f32.sin(el)
+    let side = std.f32.cos(el)
+    // Once the sun has set, second-order light starts above the shadow of the
+    // earth, and thins out with the air up there.
+    let shadow = if s.lift > 0.0f32 && el < 0.0f32 { s.air.planet_radius * (1.0f32 / side - 1.0f32) } else { 0.0f32 }
+    let left = std.f32.exp(-shadow / (2.0f32 * s.air.rayleigh_scale_height))
+    for i in 0u64..VIEW_EL {
+        for a in 0u64..VIEW_AZ {
+            let across = side * std.f32.cos(a.to_f32() / (VIEW_AZ - 1u64).to_f32() * PI)
+            let r = [0.0f32; 3]
+            let m = [0.0f32; 3]
+            let q = [0.0f32; 3]
+            for k in 0u64..VIEW_STEPS {
+                let at = (i * VIEW_STEPS + k) * 10u64
+                let x = s.path[at]
+                let y = s.path[at + 1u64]
+                let h = s.path[at + 2u64]
+                let mu = (x * across + y * up) / (s.air.planet_radius + h)
+                let t = s.sunlight(h, mu)
+                r[0] += s.path[at + 4u64] * t.r
+                m[0] += s.path[at + 5u64] * t.r
+                r[1] += s.path[at + 6u64] * t.g
+                m[1] += s.path[at + 7u64] * t.g
+                r[2] += s.path[at + 8u64] * t.b
+                m[2] += s.path[at + 9u64] * t.b
+                let w = if s.lift > 0.0f32 { s.sunlight(h + s.lift + shadow, mu) } else { t }
+                q[0] += (s.path[at + 4u64] + s.path[at + 5u64]) * w.r
+                q[1] += (s.path[at + 6u64] + s.path[at + 7u64]) * w.g
+                q[2] += (s.path[at + 8u64] + s.path[at + 9u64]) * w.b
+            }
+            let at = (i * VIEW_AZ + a) * 4u64
+            for c in 0u64..3u64 {
+                s.rayleigh[at + c] = r[c]
+                s.mie[at + c] = m[c]
+                s.second[at + c] = q[c] * left
+            }
+        }
+    }
+}
+
+/// Sky radiance towards view_dir with the sun in the +z half plane at the
+/// aimed elevation. Directions below the horizon read the horizon.
+pub fn SkyTable.radiance(s: SkyTable, view_dir: math.Vec3) -> color.Rgb {
+    let p = s.air
+    let flat = std.f32.sqrt(max_f32(view_dir.x * view_dir.x + view_dir.z * view_dir.z, 1.0e-12f32))
+    let el = std.f32.atan2(max_f32(view_dir.y, 0.0f32), flat)
+    let az = std.f32.acos(clamp_f32(view_dir.z / flat, -1.0f32, 1.0f32))
+    let v = std.f32.sqrt(el / (0.5f32 * PI)) * (VIEW_EL - 1u64).to_f32()
+    let u = az / PI * (VIEW_AZ - 1u64).to_f32()
+    let j = std.num.min(v.to_u64(), VIEW_EL - 2u64)
+    let i = std.num.min(u.to_u64(), VIEW_AZ - 2u64)
+    let fy = std.simd.f32x4.splat(v - j.to_f32())
+    let fx = std.simd.f32x4.splat(u - i.to_f32())
+    let at = (j * VIEW_AZ + i) * 4u64
+    let r = patch(s.rayleigh, at, fx, fy)
+    let m = patch(s.mie, at, fx, fy)
+    let c = clamp_f32(view_dir.z * std.f32.cos(s.sun_elevation) + view_dir.y * std.f32.sin(s.sun_elevation), -1.0f32, 1.0f32)
+    let iso = p.multi_scatter_strength / (4.0f32 * PI)
+    let sum = r * std.simd.f32x4.splat(phase_rayleigh(c))
+        + m * std.simd.f32x4.splat(phase_mie_cornette_shanks(c, p.mie_g))
+        + patch(s.second, at, fx, fy) * std.simd.f32x4.splat(iso)
+    let above = clamp01(std.f32.sin(s.sun_elevation) * 4.0f32 + 0.35f32)
+    let k = p.sun_intensity
+    let lift = 1.0f32 + 0.65f32 * (1.0f32 - clamp01(view_dir.y))
+    let b0 = s.bounce[j * 3u64] * above
+    let b1 = s.bounce[j * 3u64 + 1u64] * above
+    let b2 = s.bounce[j * 3u64 + 2u64] * above
+    color.Rgb.new(
+        (std.simd.f32x4.lane(sum, 0u64) + b0) * k + p.ambient_floor.x * lift,
+        (std.simd.f32x4.lane(sum, 1u64) + b1) * k + p.ambient_floor.y * lift,
+        (std.simd.f32x4.lane(sum, 2u64) + b2) * k + p.ambient_floor.z * lift,
+    )
+}
+
+priv fn patch(t: [f32], at: u64, fx: simd<f32, 4>, fy: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.load_slice(t, at)
+    let b = std.simd.f32x4.load_slice(t, at + 4u64)
+    let c = std.simd.f32x4.load_slice(t, at + VIEW_AZ * 4u64)
+    let d = std.simd.f32x4.load_slice(t, at + VIEW_AZ * 4u64 + 4u64)
+    let low = a + (b - a) * fx
+    let high = c + (d - c) * fx
+    low + (high - low) * fy
+}
