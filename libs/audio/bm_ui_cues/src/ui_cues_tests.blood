@@ -1,0 +1,387 @@
+namespace bm_ui_cues
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    for i in 0u64..(hn - nn + 1u64) {
+        let ok = true
+        for j in 0u64..nn {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn read_u16_le(buf: Vec<u8>, off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(buf: Vec<u8>, off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@derive(Copy)
+priv struct CueFingerprint {
+    frames: u64,
+    zcr: f32,
+    early_ratio: f32,
+    late_ratio: f32,
+    rms: f32,
+}
+
+priv fn compute_fingerprint(audio: CueAudio) -> CueFingerprint {
+    let mono = audio.to_mono()
+    let n = mono.len()
+    let crossings = 0u64
+    let total_e = 0.0f64
+    let early_e = 0.0f64
+    let late_e = 0.0f64
+    let third = n / 3u64
+    let two_thirds = (n * 2u64) / 3u64
+    for i in 0u64..n {
+        let x = mono[i]
+        let sq = x.to_f64() * x.to_f64()
+        total_e = total_e + sq
+        if i < third { early_e = early_e + sq }
+        if i >= two_thirds { late_e = late_e + sq }
+        if i > 0u64 {
+            let prev = mono[i - 1u64]
+            if (prev < 0.0f32 && x >= 0.0f32) || (prev >= 0.0f32 && x < 0.0f32) {
+                crossings = crossings + 1u64
+            }
+        }
+    }
+    let denom = if total_e > 1.0e-12f64 { total_e } else { 1.0f64 }
+    CueFingerprint {
+        frames: n,
+        zcr: crossings.to_f32() / n.to_f32(),
+        early_ratio: (early_e / denom).to_f32(),
+        late_ratio: (late_e / denom).to_f32(),
+        rms: std.f32.sqrt((total_e / n.to_f64()).to_f32()),
+    }
+}
+
+priv fn fingerprint_distance(a: CueFingerprint, b: CueFingerprint) -> f32 {
+    let df = std.f32.abs(a.frames.to_f32() - b.frames.to_f32()) / 480.0f32
+    let dz = std.f32.abs(a.zcr - b.zcr) * 18.0f32
+    let de = std.f32.abs(a.early_ratio - b.early_ratio) * 3.0f32
+    let dl = std.f32.abs(a.late_ratio - b.late_ratio) * 3.0f32
+    let dr = std.f32.abs(a.rms - b.rms) * 4.0f32
+    df + dz + de + dl + dr
+}
+
+test "all 15 cues synthesize cleanly with finite samples, bounded peak, and click-free endpoints" {
+    let kinds = all_cue_kinds()
+    assert kinds.len() == CUE_COUNT
+    let spec = CueSpec.default()
+    let fps: Vec<CueFingerprint> = Vec.with_capacity<CueFingerprint>(CUE_COUNT)
+
+    for idx in 0u64..kinds.len() {
+        let kind = kinds[idx]
+        let audio = match synthesize_cue(kind, spec) {
+            .Ok(a) => a,
+            .Err(_) => {
+                assert false
+                CueAudio {
+                    kind: kind,
+                    sample_rate_hz: 48000u32,
+                    channels: 2u16,
+                    frames: 0u64,
+                    samples: [],
+                    peak_abs: 0.0f32,
+                    rms_db: -120.0f32,
+                }
+            },
+        }
+        assert audio.kind == kind
+        assert audio.sample_rate_hz == 48000u32
+        assert audio.channels == 2u16
+        assert audio.frames >= 16u64
+        assert audio.samples.len() == audio.frames * 2u64
+        assert std.f32.is_finite(audio.peak_abs)
+        assert audio.peak_abs > 0.05f32 && audio.peak_abs <= 1.0f32
+        assert std.f32.is_finite(audio.rms_db)
+        assert audio.rms_db > -60.0f32 && audio.rms_db <= 0.0f32
+
+        let n = audio.samples.len()
+        assert std.f32.abs(audio.samples[0u64]) < 0.05f32
+        assert std.f32.abs(audio.samples[1u64]) < 0.05f32
+        assert std.f32.abs(audio.samples[n - 2u64]) < 0.05f32
+        assert std.f32.abs(audio.samples[n - 1u64]) < 0.05f32
+
+        for i in 0u64..n {
+            let s = audio.samples[i]
+            assert std.f32.is_finite(s)
+            assert std.f32.abs(s) <= 1.0f32
+        }
+
+        fps.push(compute_fingerprint(audio))
+    }
+
+    // Verify all 15x14/2 cue pairs have distinct acoustic fingerprints.
+    for i in 0u64..fps.len() {
+        for j in (i + 1u64)..fps.len() {
+            let dist = fingerprint_distance(fps[i], fps[j])
+            assert dist > 0.12f32
+        }
+    }
+}
+
+test "exact determinism across repeated PCM and WAV synthesis runs" {
+    let kinds = all_cue_kinds()
+    let spec = CueSpec.new(44100u32, 0.8f32, 0.65f32, -0.25f32)
+    for idx in 0u64..kinds.len() {
+        let kind = kinds[idx]
+        let a1 = match synthesize_cue(kind, spec) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        let a2 = match synthesize_cue(kind, spec) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert a1.frames == a2.frames
+        assert a1.samples.len() == a2.samples.len()
+        assert a1.peak_abs == a2.peak_abs
+        assert a1.rms_db == a2.rms_db
+        for i in 0u64..a1.samples.len() {
+            assert a1.samples[i] == a2.samples[i]
+        }
+
+        let w1 = match encode_wav_pcm16(a1) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        let w2 = match encode_wav_pcm16(a2) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; return },
+        }
+        assert w1.len() == w2.len()
+        for i in 0u64..w1.len() {
+            assert w1[i] == w2[i]
+        }
+    }
+}
+
+test "stereo panning monotonicity from hard left to center to hard right" {
+    let pans: [f32; 5] = [-1.0f32, -0.5f32, 0.0f32, 0.5f32, 1.0f32]
+    let left_e: Vec<f64> = Vec.with_capacity<f64>(5u64)
+    let right_e: Vec<f64> = Vec.with_capacity<f64>(5u64)
+
+    for p in 0u64..5u64 {
+        let spec = CueSpec.new(48000u32, 0.8f32, 0.5f32, pans[p])
+        let audio = match synthesize_cue(.Confirm, spec) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        let le = 0.0f64
+        let re = 0.0f64
+        for f in 0u64..audio.frames {
+            let l = audio.samples[f * 2u64].to_f64()
+            let r = audio.samples[f * 2u64 + 1u64].to_f64()
+            le = le + l * l
+            re = re + r * r
+        }
+        left_e.push(le)
+        right_e.push(re)
+    }
+
+    // Hard left: all energy in L, zero in R.
+    assert left_e[0u64] > 1.0f64
+    assert right_e[0u64] == 0.0f64
+    // Center: equal L and R energy.
+    assert std.f32.abs((left_e[2u64] - right_e[2u64]).to_f32()) < 1.0e-3f32
+    // Hard right: zero in L, all energy in R.
+    assert left_e[4u64] == 0.0f64
+    assert right_e[4u64] > 1.0f64
+
+    // Strictly monotonic as pan sweeps from -1.0 to +1.0.
+    for i in 0u64..4u64 {
+        assert left_e[i] > left_e[i + 1u64]
+        assert right_e[i] < right_e[i + 1u64]
+    }
+}
+
+test "RIFF/WAVE PCM16 header and chunk sizes are exact" {
+    let spec = CueSpec.new(48000u32, 0.75f32, 0.5f32, 0.0f32)
+    let audio = match synthesize_cue(.Unlock, spec) {
+        .Ok(a) => a,
+        .Err(_) => { assert false; return },
+    }
+    let expected_data_bytes = audio.frames * 2u64 * 2u64
+    let wav = match encode_wav_pcm16(audio) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    assert wav.len() == WAV_HEADER_BYTES + expected_data_bytes
+    // "RIFF"
+    assert wav[0u64] == 0x52u8 && wav[1u64] == 0x49u8 && wav[2u64] == 0x46u8 && wav[3u64] == 0x46u8
+    assert read_u32_le(wav, 4u64) == 36u32 + expected_data_bytes.to_u32()
+    // "WAVE"
+    assert wav[8u64] == 0x57u8 && wav[9u64] == 0x41u8 && wav[10u64] == 0x56u8 && wav[11u64] == 0x45u8
+    // "fmt "
+    assert wav[12u64] == 0x66u8 && wav[13u64] == 0x6du8 && wav[14u64] == 0x74u8 && wav[15u64] == 0x20u8
+    assert read_u32_le(wav, 16u64) == 16u32
+    assert read_u16_le(wav, 20u64) == 1u16
+    assert read_u16_le(wav, 22u64) == 2u16
+    assert read_u32_le(wav, 24u64) == 48000u32
+    assert read_u32_le(wav, 28u64) == 48000u32 * 4u32
+    assert read_u16_le(wav, 32u64) == 4u16
+    assert read_u16_le(wav, 34u64) == 16u16
+    // "data"
+    assert wav[36u64] == 0x64u8 && wav[37u64] == 0x61u8 && wav[38u64] == 0x74u8 && wav[39u64] == 0x61u8
+    assert read_u32_le(wav, 40u64) == expected_data_bytes.to_u32()
+}
+
+test "fail-closed validation rejects invalid sample rate, NaN/Inf/out-of-range parameters, and malformed audio" {
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let inf = std.f32.from_bits(0x7f800000u32)
+
+    assert match synthesize_cue(.Click, CueSpec.new(7999u32, 0.75f32, 0.5f32, 0.0f32)) {
+        .Err(.InvalidSampleRate) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(96001u32, 0.75f32, 0.5f32, 0.0f32)) {
+        .Err(.InvalidSampleRate) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, nan, 0.5f32, 0.0f32)) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, inf, 0.5f32, 0.0f32)) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, -0.01f32, 0.5f32, 0.0f32)) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, 1.01f32, 0.5f32, 0.0f32)) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, 0.75f32, nan, 0.0f32)) {
+        .Err(.InvalidBrightness) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, 0.75f32, 1.2f32, 0.0f32)) {
+        .Err(.InvalidBrightness) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, 0.75f32, 0.5f32, nan)) {
+        .Err(.InvalidPan) => true,
+        _ => false,
+    }
+    assert match synthesize_cue(.Click, CueSpec.new(48000u32, 0.75f32, 0.5f32, 1.5f32)) {
+        .Err(.InvalidPan) => true,
+        _ => false,
+    }
+
+    // Malformed audio rejected by WAV encoder.
+    let bad_audio = CueAudio {
+        kind: .Click,
+        sample_rate_hz: 48000u32,
+        channels: 2u16,
+        frames: 2u64,
+        samples: [0.0f32, nan, 0.0f32, 0.0f32],
+        peak_abs: 0.0f32,
+        rms_db: -120.0f32,
+    }
+    assert match encode_wav_pcm16(bad_audio) {
+        .Err(.InvalidAudio) => true,
+        _ => false,
+    }
+
+    let bad_ch = CueAudio {
+        kind: .Click,
+        sample_rate_hz: 48000u32,
+        channels: 3u16,
+        frames: 1u64,
+        samples: [0.0f32, 0.0f32, 0.0f32],
+        peak_abs: 0.0f32,
+        rms_db: -120.0f32,
+    }
+    assert match encode_wav_pcm16(bad_ch) {
+        .Err(.InvalidChannels) => true,
+        _ => false,
+    }
+}
+
+test "cue_catalog_json lists all 15 cues with names, durations, and roles" {
+    let json = cue_catalog_json()
+    assert str_contains(json, "\"count\":15")
+    let kinds = all_cue_kinds()
+    for i in 0u64..kinds.len() {
+        let k = kinds[i]
+        assert str_contains(json, k.name())
+        assert str_contains(json, k.role())
+    }
+    assert str_contains(json, "\"duration_ms\":28")
+    assert str_contains(json, "\"duration_ms\":310")
+}
+
+test "mono synthesis matches boundedness and sample rate edges (8kHz and 96kHz)" {
+    let rates: [u32; 2] = [8000u32, 96000u32]
+    for r in 0u64..2u64 {
+        let spec = CueSpec.new(rates[r], 1.0f32, 1.0f32, 0.0f32)
+        let mono = match synthesize_cue_mono(.Notify, spec) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        assert mono.len() >= 16u64
+        assert std.f32.abs(mono[0u64]) < 0.05f32
+        assert std.f32.abs(mono[mono.len() - 1u64]) < 0.05f32
+        let peak = 0.0f32
+        for i in 0u64..mono.len() {
+            assert std.f32.is_finite(mono[i])
+            let a = std.f32.abs(mono[i])
+            assert a <= 1.0f32
+            if a > peak { peak = a }
+        }
+        assert peak > 0.2f32
+    }
+}
+
+test "property: randomized valid CueSpec synthesis is finite, peak-bounded, and click-free" {
+    let kinds = all_cue_kinds()
+    verify.property(seed: 20261227u64, trials: 45u64, name: "ui_cues_bounded_finite") { mut t =>
+        let kind = kinds[t.uint_span(0u64, 14u64)]
+        let sr = (8000u64 + t.uint_span(0u64, 88u64) * 1000u64).to_u32()
+        let gain = t.uint_span(1u64, 100u64).to_f32() * 0.01f32
+        let bright = t.uint_span(0u64, 100u64).to_f32() * 0.01f32
+        let pan = (t.uint_span(0u64, 200u64).to_f32() * 0.01f32) - 1.0f32
+        let spec = CueSpec.new(sr, gain, bright, pan)
+        match synthesize_cue(kind, spec) {
+            .Err(_) => false,
+            .Ok(audio) => {
+                let n = audio.samples.len()
+                let ok = n == audio.frames * 2u64
+                    && std.f32.is_finite(audio.peak_abs)
+                    && audio.peak_abs <= 1.0f32
+                    && std.f32.is_finite(audio.rms_db)
+                    && std.f32.abs(audio.samples[0u64]) < 0.05f32
+                    && std.f32.abs(audio.samples[1u64]) < 0.05f32
+                    && std.f32.abs(audio.samples[n - 2u64]) < 0.05f32
+                    && std.f32.abs(audio.samples[n - 1u64]) < 0.05f32
+                for i in 0u64..n {
+                    let s = audio.samples[i]
+                    if !std.f32.is_finite(s) || std.f32.abs(s) > 1.0f32 {
+                        ok = false
+                        break
+                    }
+                }
+                ok
+            },
+        }
+    }
+}
