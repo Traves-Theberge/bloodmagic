@@ -1,0 +1,176 @@
+namespace bm_field_recorder
+
+/// The host can offer zero or more optional services. Only explicit input
+/// changes the requested set. A stopped source cannot deliver late samples.
+pub const WATCH:u32=1
+pub const LOCATION:u32=2
+pub const CAMERA:u32=4
+
+pub struct Devices {
+    pub supported:u32 = 0
+    pub ready:u32 = 0
+    pub take:bool = false
+    pub unsaved:bool = false
+    pub reader:bm_recording.Follower
+    preview:Option<image.Image> = .None
+    selected:Option<image.Image> = .None
+    decoded:Option<u64> = .None
+    shot:bool = false
+    next_frame:f64 = 0.0
+}
+
+pub fn Devices.new() -> Devices { Devices {reader:bm_recording.Follower.new()} }
+
+pub fn Studio.services(mut a:Studio,available:u32) {
+    a.session.devices.supported=available & 7u32
+    a.invalidate()
+}
+
+pub fn Studio.active(a:Studio) -> u32 {a.session.cursor.active}
+
+pub fn Studio.stop(mut a:Studio,mask:u32=7u32) {
+    let keep=7u32-(mask & 7u32)
+    a.session.cursor.active=a.session.cursor.active & keep
+    a.session.devices.ready=a.session.devices.ready & keep
+    if mask & CAMERA!=0 {
+        a.session.devices.preview=.None
+        a.session.devices.shot=false
+    }
+    if a.active()==0 {a.session.cursor.following=false}
+    a.invalidate()
+}
+
+pub fn Studio.device_error(mut a:Studio,source:u32,message:str) {
+    if a.active() & source==0 {return}
+    a.stop(source)
+    a.notice=message.clone()
+}
+
+fn Studio.reached(mut a:Studio,e:bm_recording.Issue) {
+    a.stop()
+    a.notice=e.message()
+}
+
+fn Studio.ready(mut a:Studio,k:u32) {
+    if a.session.devices.ready & k==0 {
+        a.session.devices.ready=a.session.devices.ready | k
+        if a.modal==.Connect {a.dialog(.None)}
+        if k==CAMERA {
+            a.session.cursor.view=.Lens
+            a.session.cursor.following=true
+        }
+        if k==LOCATION {
+            a.session.cursor.use_location=true
+            if a.session.take.scans.is_empty() {a.session.cursor.view=.Track}
+        }
+        a.invalidate()
+    }
+    if a.session.cursor.following {a.session.cursor.ms=a.session.take.last}
+    a.dirty=true
+}
+
+/// Start at the overlap offset so file replacement or
+/// shortening cannot splice a new take onto the previous one.
+pub fn Studio.offset(a:Studio) -> u64 {a.session.devices.reader.start()}
+
+pub fn Studio.append(mut a:Studio,file_size:u64,bytes:[u8]) {
+    if a.active() & WATCH==0 {return}
+    let prior=a.session.take.rejected
+    let empty=a.session.take.rows.is_empty()
+    try {a.session.devices.reader.update(mut a.session.take,file_size,bytes)?} catch {
+        e=>{a.session.take.order();a.reached(e);return}
+    }
+    a.ready(WATCH)
+    if prior!=a.session.take.rejected {a.notice=a.session.take.reason.clone()}
+    if empty && a.session.take.scans.is_empty() && !a.session.take.channels.is_empty() {a.session.cursor.view=.Trace}
+}
+
+pub fn Studio.position(mut a:Studio,ms:u64,lat:f64,lon:f64,accuracy:f64,altitude:Option<f64>) {
+    if a.active() & LOCATION==0 {return}
+    let ok=try {a.session.take.locate(ms,lat,lon,accuracy,altitude)?} catch {e=>{a.reached(e);return}}
+    if !ok {a.device_error(LOCATION,"Invalid position");return}
+    a.session.devices.unsaved=true
+    a.ready(LOCATION)
+}
+
+/// Request a modest preview only when it is visible, or a larger frame for
+/// an explicit still. Time uses the host's monotonic presentation clock.
+pub fn Studio.video_size(mut a:Studio,seconds:f64) -> u32 {
+    if a.active() & CAMERA==0 {return 0}
+    if a.session.devices.shot {return 1600}
+    if a.session.devices.ready & CAMERA!=0 && (a.session.cursor.view!=.Lens || !a.session.cursor.following ||
+        a.modal!=.None || seconds<a.session.devices.next_frame) {return 0}
+    a.session.devices.next_frame=seconds+0.08
+    720u32
+}
+
+pub fn Studio.video(mut a:Studio,ms:u64,w:u32,h:u32,pixels:[u8]) {
+    if a.active() & CAMERA==0 {return}
+    if w<1 || h<1 || w>1600 || h>1600 || pixels.len()!=4*w.to_u64()*h.to_u64() {
+        a.device_error(CAMERA,"Invalid camera frame")
+        return
+    }
+    let frame=image.Image {w,h,pixels:pixels.to_vec()}
+    a.ready(CAMERA)
+    if a.session.devices.shot {
+        a.session.devices.shot=false
+        let jpeg=try {image.jpeg_encode_420(frame,82u32)?} catch {_=>{a.notice="Could not encode still";return}}
+        let ok=try {a.session.take.capture(ms,jpeg)?} catch {e=>{a.reached(e);return}}
+        if ok {
+            a.session.devices.unsaved=true
+            a.session.cursor.ms=a.session.take.last
+            a.notice="Still recorded locally."
+        } else {a.notice="Could not save this frame."}
+        a.describe=true
+    }
+    a.session.devices.preview=.Some(move frame)
+}
+
+pub fn Studio.hidden(mut a:Studio) {
+    a.pause()
+    if a.active() & (CAMERA|LOCATION)!=0 {
+        a.stop(CAMERA|LOCATION)
+        a.notice="Camera and location access stopped while hidden."
+    }
+    a.held=.None
+}
+
+fn blit(mut d:bm_surface.Board,p:bm_folio.Panel,frame:image.Image) {
+    let w=frame.w.to_u64()
+    let h=frame.h.to_u64()
+    let scale=std.f64.min(p.w*p.scale/w.to_f64(),p.h*p.scale/h.to_f64())
+    let width=(w.to_f64()*scale).to_u64()
+    let height=(h.to_f64()*scale).to_u64()
+    let x0=(p.x+(p.w*p.scale-width.to_f64())*0.5).to_u64()
+    let y0=(p.y+(p.h*p.scale-height.to_f64())*0.5).to_u64()
+    if x0+width>d.c.width || y0+height>d.c.height {return}
+    for y in 0u64..height {
+        let row=(y*h/height)*w
+        let dst=4*((y0+y)*d.c.width+x0)
+        for x in 0u64..width {
+            let src=4*(row+x*w/width)
+            let i=dst+x*4
+            d.c.pixels[i]=frame.pixels[src]
+            d.c.pixels[i+1]=frame.pixels[src+1]
+            d.c.pixels[i+2]=frame.pixels[src+2]
+        }
+    }
+}
+
+fn Session.camera(mut a:Session,mut d:bm_surface.Board,p:bm_folio.Panel) {
+    if a.cursor.following && a.devices.preview is .Some(frame) {
+        blit(mut d,p,frame)
+        d.button(p,p.w-114.0,p.h-40.0,106.0,32.0,"Take still",SNAP,.Strong)
+        return
+    }
+    let .Some(e)=a.take.camera.at(a.cursor.ms) else {missing(mut d,p,"No still at this time");return}
+    if a.devices.decoded!=.Some(e.index) {
+        a.devices.selected=try {
+            let src=image.jpeg_decode(a.take.frames[e.index].jpeg,image.Caps {max_pixels:8000000},8u32)?
+            .Some(move src)
+        } catch {_=>.None}
+        a.devices.decoded=.Some(e.index)
+    }
+    if a.devices.selected is .Some(image1) {blit(mut d,p,image1)}
+    else {missing(mut d,p,"Preview unavailable. The original JPEG can be exported.")}
+}

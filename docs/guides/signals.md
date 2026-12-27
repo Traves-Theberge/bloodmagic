@@ -1,6 +1,6 @@
 # Field Signals
 
-[Replay the survey](../web_signals_studio/recorder/) · [Try the device recorder](../web_signals_studio/recorder/?view=bench) · [Open the radar](../web_signals_studio/) · [Orbit the storm](../web_signals_studio/?view=volume) · [Boulder Creek](../web_signals_studio/?event=boulder&view=volume) · [Inspect the river](../web_signals_studio/?mode=1&time=1701874800000) · [Add data](../web_signals_studio/?mode=2)
+[Replay the survey](../web_signals_studio/recorder/) · [Try the device recorder](../web_signals_studio/recorder/bench.html) · [Open the radar](../web_signals_studio/) · [Orbit the storm](../web_signals_studio/?view=volume) · [Boulder Creek](../web_signals_studio/?event=boulder&view=volume) · [Inspect the river](../web_signals_studio/?mode=1&time=1701874800000) · [Add data](../web_signals_studio/?mode=2)
 
 Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose **Peak**, then **Open channels**. At 15:00 UTC on 6 December 2023 the [USGS Toutle River station](https://waterdata.usgs.gov/monitoring-location/USGS-14242580/) recorded 20,500 ft³/s, a gauge height of 131.23 ft and turbidity of 2,640 FNU. **Scan time** selects the observation nearest the radar ray through Tower Road.
 
@@ -64,11 +64,11 @@ Use **Open** for timed LAS 1.2–1.4 or LAZ. Formats 0 and 2 lack GPS times. Use
 
 ## Record devices
 
-[Try the loopback recording](../web_signals_studio/recorder/?view=bench) before connecting a source. This sample uses generated readings sent through a real pseudo-terminal and local UDP sockets. Each of 160 scans has 360 rays. Select a dot in **History** to inspect that ray and time in **Sweep**. X and Y are sensor-local metres. Height in History represents elapsed time. Each sweep retains the scanner frame in which it was measured. No georeferencing or pose alignment is inferred from a nearby GPS fix.
+[Try the loopback recording](../web_signals_studio/recorder/bench.html) before connecting a source. This sample uses generated readings sent through a real pseudo-terminal and local UDP sockets. Each of 160 scans has 360 rays. Select a dot in **History** to inspect that ray and time in **Sweep**. X and Y are sensor-local metres. Height in History represents elapsed time. Each sweep retains the scanner frame in which it was measured. No georeferencing or pose alignment is inferred from a nearby GPS fix.
 
 **Connect** offers three independent inputs. Access begins only when you choose a source. The browser can use device permissions on HTTPS or localhost.
 
-- **Bloodstream** follows an append-only NDJSON recording. Run the [robotics CLI](https://github.com/voidfab/bloodstream/tree/main/examples/bs_robotics_cli) in a private directory. To test the connection with no hardware, start the command below and choose **Follow file** while it runs. For real serial input replace `--loopback` with `--serial /dev/ttyUSB0 --baud 9600` and substitute your device. Add `--lidar` to receive BLDR v1 scans on the loopback port printed by the CLI. If file follow is unavailable, choose **Open** once the take finishes.
+- **Bloodstream** follows an append-only NDJSON recording. Run the [robotics CLI](https://github.com/voidfab/bloodstream/tree/main/examples/bs_robotics_cli) in a private directory. To test the connection with no hardware, start the command below and choose **Follow a growing file** while it runs. For real serial input replace `--loopback` with `--serial /dev/ttyUSB0 --baud 9600` and substitute your device. Add `--lidar` to receive BLDR v1 scans on the loopback port printed by the CLI. If file follow is unavailable, choose **Open** once the take finishes.
 - **Location** requests the device's location, including the accuracy estimate. **Track** shows a local east/north plot relative to the first valid position, limited to 150 km. Browser altitude uses an ellipsoid reference. GGA altitude uses the receiver's mean sea level reference. A missing fix leaves the current position blank.
 - **Camera** requests a local video preview with audio disabled. **Take still** adds a JPEG to this take, up to 1,600 pixels on the longer side. Camera and location access stop when the tab becomes hidden. A pending camera permission can be cancelled. Reopening a recording never requests device permissions.
 
@@ -79,19 +79,48 @@ umask 077
 ./bs_robotics_cli capture --loopback --seconds 60 > bench.ndjson
 ```
 
-**Sources** lets you stop a single input. **Stop all** disconnects the browser. The CLI runs independently until its duration expires or you stop it. **Clear** starts another take. Scrubbing pauses follow while recording continues. Choose **Latest** to return. A cursor reads the last value at or before that instant on each channel, preserving arrival order for ties. Use the horizontal arrows to step between timestamps.
+Open **Connect** or the active source button to stop a single input. **Stop all** disconnects the browser. The CLI runs independently until its duration expires or you stop it. **Clear** starts another take. Scrubbing pauses follow while recording continues. Choose **Latest** to return. A cursor reads the last value at or before that instant on each channel, preserving arrival order for ties. Use the horizontal arrows to step between timestamps.
 
 | Label | Meaning |
 | --- | --- |
 | Sample | A simulated row, even if it just arrived. |
 | Recorded | An opened file, initial contents of a followed file, a stopped source or a previous instant. |
-| Current | An incoming observation within its age threshold. The header says Live while following a current row. |
+| Live | An incoming observation within its age threshold. |
 | Stale | More than 2.5 seconds for scans, 5 seconds for telemetry or 15 seconds for position. |
-| Future | The timestamp is later than the browser clock. Check the device and system clocks. |
+| Ahead | The timestamp is later than the browser clock. Check the device and system clocks. |
 
 Native rows carry `ts_ms` as UTC receipt time in Unix milliseconds. GGA time of day, RMC fields, scalar measurement timestamps and BLDR device microseconds stay separate. The reader also accepts [scalar sensor messages](#bring-a-recording). The original NDJSON lines preserve sequence numbers, observation metadata and sample labels. The reader checks NMEA checksums and BLDR CRC32C, skips rejected lines with a count, and stops following if the file shrinks or the read boundary changes. A trailing partial line waits for a newline.
 
 Takes stay in memory up to 32 MiB, 100,000 lines, 250,000 observations and 128 channels. Open `.ndjson`, `.jsonl` or their gzipped equivalents. Split larger takes before import. **Export** excludes position sentences and camera stills until you select them. Review the remaining sensor fields for sensitive information before sharing. The selected channel CSV can be opened in **Channels → + Data**. The original NDJSON retains the timing and provenance needed for replay.
+
+### Run the device recorder in Blood
+
+[Open the recorder](../web_signals_studio/recorder/bench.html) or [start at 8.5 seconds](../web_signals_studio/recorder/bench.html?at=8.5). The macOS window and the browser both run [bm_field_recorder](../api/bm_field_recorder.html). Blood handles drawing, hit testing, permission requests, packet validation, timestamps and exports. The shared web host passes through the browser's file, camera and location services. The native host reads devices through a local recording. The browser and the desktop never need access to a raw serial port.
+
+```sh
+blood build field_recorder.main --release -o ./field_recorder
+./field_recorder
+./field_recorder --follow bench.ndjson
+./field_recorder --open bench.ndjson --png review.png
+./field_recorder --query '?at=8.5' --png loopback.png
+```
+
+Run from the repository root or pass `--assets` with the path to the docs directory. A growing log must end each new row with a newline. Use **Open** for a completed file including gzip. Location and camera controls are available only on a supported browser. The preview contains no audio. A still is added only when you request it. If a device permission is pending, close **Local inputs** to cancel.
+
+Use **1–5** for History, Sweep, Track, Trace and Camera. Drag the scan history to orbit, Shift-drag to pan and scroll to zoom. **R** resets the view. With keyboard focus on the recorder, press **Space** to play or pause, **Home** or **End** to seek and **L** to loop. Press **T** to choose a channel, **C** for inputs, **O** to open and **E** to export. Use Tab and Enter for a specific control. **Export → Open selected rows** sends those rows to a new Project Workspace tab on the same site. Local observations stay out of the URL. For a PNG, include all rows and close camera preview first.
+
+[bm_recording](../api/bm_recording.html) also works without any UI or host capabilities. The following function returns the most recent valid hit for the selected ray on the last sweep at or before the cursor. A missing return or an earlier cursor produces `.None`.
+
+```blood
+fn range_at(bytes: [u8], ms: u64, ray: u64) -> Option<f64> fails {bm_recording.Issue} {
+    let take = bm_recording.read(bytes)?
+    let .Some(entry) = take.lidar.at(ms) else {return .None}
+    let .Some(hit) = take.ray(entry, ray) else {return .None}
+    .Some(hit.metres)
+}
+```
+
+For a retained take, call `read` once and keep it across queries. To stream, retain a `Lines` decoder across chunks or use `Follower` with the byte offset from `start()`. For direct calls to `Recording.accept`, call `order()` at the end of the batch. A late arrival can move a timeline key without invalidating the original row or ray index. `take.lines(bm_recording.Selection {})` exports accepted rows in stable time order and omits position and camera rows. The original sensor payloads may contain other private fields. Review them before sharing.
 
 ## Embed a scan view
 
@@ -203,7 +232,8 @@ The second query covers two readings and one break. Keep the index with the exac
 ```sh
 sh scripts/build_map_wasm.sh map_atlas_studio atlas_signals
 sh scripts/build_map_laz.sh
-blood test bm_geo bm_map_signals --timeout 180
+blood test bm_geo bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
+sh scripts/build_field_recorder.sh
 node --test scripts/check_signals_studio.mjs scripts/check_recorder.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```

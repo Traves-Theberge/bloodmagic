@@ -1,0 +1,172 @@
+namespace bm_recording
+
+pub const MAX_BYTES: u64 = 33554432
+pub const MAX_LINE: u64 = 2097152
+pub const LAST_MS: u64 = 253402300799999
+pub const MAX_ROWS: u64 = 100000
+pub const MAX_READINGS: u64 = 250000
+
+@derive(Copy, Eq, Show)
+pub enum Origin { File, Stream, Location, Camera }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Channels, Scanner, Gnss, Location, Frame }
+
+/// Raw NDJSON stays byte-for-byte intact, excluding CR and LF. Receipt time
+/// drives playback, distinct from the optional time on the sender's clock.
+pub struct Row {
+    pub text: str
+    pub ms: u64
+    pub sample: bool
+    pub origin: Origin
+    pub kind: Kind
+}
+
+@derive(Copy, Show)
+pub struct Entry {
+    pub ms: u64
+    pub row: u64
+    pub index: u64
+}
+
+/// Keys ordered by receipt time, then input order. Indices stay valid across
+/// late arrivals so pinned rays and camera stills keep the same identity.
+pub struct Timeline {
+    pub keys: Vec<Entry>
+    priv dirty: bool
+}
+
+pub fn Timeline.new() -> Timeline { Timeline {keys:[],dirty:false} }
+
+fn Timeline.add(mut t: Timeline, ms: u64, row: u64, index: u64) {
+    if !t.keys.is_empty() && ms<t.keys[t.keys.len()-1].ms {t.dirty=true}
+    t.keys.push(Entry {ms,row,index})
+}
+
+fn Timeline.order(mut t: Timeline) {
+    if !t.dirty {return}
+    t.keys.sort_by(|a,b| {
+        if a.ms<b.ms || (a.ms==b.ms && a.index<b.index) {Ordering.Less}
+        else if a.index==b.index {Ordering.Equal} else {Ordering.Greater}
+    })
+    t.dirty=false
+}
+
+/// Number of observations through and including the requested millisecond.
+pub fn Timeline.through(t: Timeline, ms: u64) -> u64 {
+    let a=0u64
+    let b=t.keys.len()
+    while a<b {
+        let m=a+(b-a)/2
+        if t.keys[m].ms<=ms {a=m+1} else {b=m}
+    }
+    a
+}
+
+pub fn Timeline.at(t: Timeline, ms: u64) -> Option<Entry> {
+    let n=t.through(ms)
+    if n==0 {.None} else {.Some(t.keys[n-1])}
+}
+
+pub struct Scan {
+    pub packet: bm_map_signals.PolarScan
+    pub xy: Vec<f64>
+}
+
+@derive(Copy, Show)
+pub struct Fix {
+    pub valid: bool
+    pub lat: f64
+    pub lon: f64
+    /// Orthometric height for GGA, ellipsoid height for Location.
+    pub altitude: Option<f64> = .None
+    pub accuracy: Option<f64> = .None
+    pub satellites: u8 = 0
+    pub quality: u8 = 0
+    pub hdop: Option<f64> = .None
+    pub knots: Option<f64> = .None
+    pub course: Option<f64> = .None
+}
+
+pub struct Still {
+    pub width: u64
+    pub height: u64
+    pub jpeg: Vec<u8>
+}
+
+pub struct Reading {
+    pub value: f64
+    pub unit: str
+    pub measured: Option<u64> = .None
+    pub sequence: Option<u64> = .None
+    pub quality: Option<f64> = .None
+}
+
+pub struct Channel {
+    pub topic: str
+    pub readings: Vec<Reading>
+    pub timeline: Timeline
+}
+
+pub struct Recording {
+    pub rows: Vec<Row>
+    pub timeline: Timeline
+    pub scans: Vec<Scan>
+    pub lidar: Timeline
+    pub frames: Vec<Still>
+    pub camera: Timeline
+    pub fixes: Vec<Fix>
+    pub gnss: Timeline
+    pub location: Timeline
+    pub channels: Vec<Channel>
+    pub first: u64 = 0
+    pub last: u64 = 0
+    pub rejected: u64 = 0
+    pub samples: u64 = 0
+    pub bytes: u64 = 0
+    pub observations: u64 = 0
+    pub reason: str = ""
+}
+
+pub fn Recording.new() -> Recording {
+    Recording {
+        rows:[],scans:[],frames:[],fixes:[],channels:[],
+        timeline:Timeline.new(),lidar:Timeline.new(),camera:Timeline.new(),
+        gnss:Timeline.new(),location:Timeline.new()
+    }
+}
+
+pub fn Recording.is_sample(r: Recording) -> bool {
+    r.samples>0 && r.samples==r.rows.len()
+}
+
+pub fn Recording.channel(r: Recording, topic: str) -> Option<u64> {
+    for i in 0u64..r.channels.len() {
+        if r.channels[i].topic==topic {return .Some(i)}
+    }
+    .None
+}
+
+/// The default export omits complete position and camera rows, including
+/// raw wire sentences with inactive fixes. Ranges include both endpoints.
+@derive(Copy)
+pub struct Selection {
+    pub start: u64 = 0
+    pub end: u64 = LAST_MS
+    pub positions: bool = false
+    pub frames: bool = false
+}
+
+pub fn Recording.lines(r: Recording, range: Selection) -> Vec<u8> {
+    let out=std.bytes.Bytes.new()
+    for k in r.timeline.keys {
+        if k.ms<range.start {continue}
+        if k.ms>range.end {break}
+        let kind=r.rows[k.row].kind
+        if !range.positions && (kind==.Gnss || kind==.Location) {continue}
+        if !range.frames && kind==.Frame {continue}
+        out.push_str(r.rows[k.row].text)
+        out.push_byte(10u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,122 @@
+namespace bm_recording
+
+fn channels(mut r: Recording, move samples: Vec<Sample>, ms: u64, row: u64) fails {Issue} {
+    let n=samples.len()
+    if n==0 {fail Issue.Receiver}
+    if r.observations+n>MAX_READINGS {fail Issue.Capacity}
+    // Decide whether the entire row fits before publishing any of its keys.
+    if r.channels.len()+n>128 {
+        let extra: Set<str> = Set.new()
+        for s in samples {
+            if r.channel(s.key) is .None {let _=extra.insert(s.key.clone())}
+        }
+        if r.channels.len()+extra.len()>128 {fail Issue.Channels}
+    }
+    for s in move samples {
+        let Sample {key,reading}=move s
+        let i=match r.channel(key) {
+            .Some(index)=>index,
+            .None=>{
+                let next=r.channels.len()
+                r.channels.push(Channel {topic:key,readings:[],timeline:Timeline.new()})
+                next
+            }
+        }
+        let ordinal=r.channels[i].readings.len()
+        r.channels[i].timeline.add(ms,row,ordinal)
+        r.channels[i].readings.push(move reading)
+    }
+    r.observations+=n
+}
+
+fn append(mut r: Recording, f: Fields, ms: u64, row: u64) -> Kind fails {Issue} {
+    match f.kind {
+        "bldr"=>{
+            let data=scan(f.hex)?
+            r.lidar.add(ms,row,r.scans.len())
+            r.scans.push(move data)
+            r.observations+=1
+            .Scanner
+        },
+        "frame"=>{
+            let data=camera(f.jpeg)?
+            r.camera.add(ms,row,r.frames.len())
+            r.frames.push(move data)
+            r.observations+=1
+            .Frame
+        },
+        "fix"=>{
+            let fix=position(f)?
+            r.location.add(ms,row,r.fixes.len())
+            r.fixes.push(fix)
+            r.observations+=1
+            .Location
+        },
+        "serial"=>{
+            if f.line.len()==0 || f.line.len()>2048 {fail Issue.Receiver}
+            for i in 0u64..f.line.len() {
+                let c=f.line.byte(i)
+                if c<32 || c>126 {fail Issue.Receiver}
+            }
+            if f.line.byte(0)=='$' {
+                let fix=receiver(f.line)?
+                r.gnss.add(ms,row,r.fixes.len())
+                r.fixes.push(fix)
+                r.observations+=1
+                .Gnss
+            } else {
+                let samples=serial(f.line)?
+                channels(mut r,move samples,ms,row)?
+                .Channels
+            }
+        },
+        "scalar"=>{
+            let samples: Vec<Sample> = []
+            samples.push(scalar(f)?)
+            channels(mut r,move samples,ms,row)?
+            .Channels
+        },
+        _=>{fail Issue.Type}
+    }
+}
+
+fn accept_row(mut r: Recording, text: str, origin: Origin) fails {Issue} {
+    let row=r.rows.len()
+    let size=text.len()+1
+    if row>=MAX_ROWS || r.bytes+size>MAX_BYTES || r.observations>=MAX_READINGS {fail Issue.Capacity}
+    let f=object(text)?
+    let .Some(ms)=f.timestamp else {fail Issue.Clock}
+    let kind=append(mut r,f,ms,row)?
+    if row==0 || ms<r.first {r.first=ms}
+    if ms>r.last {r.last=ms}
+    if f.sample {r.samples+=1}
+    r.bytes+=size
+    r.rows.push(Row {text:text.clone(),ms,sample:f.sample,origin,kind})
+    r.timeline.add(ms,row,row)
+}
+
+/// Append one complete line. Bad rows are counted and leave no partial
+/// readings. A hard limit stops input so that a live take can still be saved.
+/// Call order once at the end of a batch before querying its timelines.
+pub fn Recording.accept(mut r: Recording, text: str, origin: Origin = .File) -> bool fails {Issue} {
+    if text.len()>MAX_LINE {fail Issue.RowSize}
+    if text.trim().len()==0 {return false}
+    try {accept_row(mut r,text,origin)?} catch {
+        Issue.Capacity=>{fail Issue.Capacity},
+        e=>{
+            r.rejected+=1
+            r.reason=e.message()
+            return false
+        }
+    }
+    true
+}
+
+pub fn Recording.order(mut r: Recording) {
+    r.timeline.order()
+    r.lidar.order()
+    r.camera.order()
+    r.gnss.order()
+    r.location.order()
+    for i in 0u64..r.channels.len() {r.channels[i].timeline.order()}
+}

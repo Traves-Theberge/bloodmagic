@@ -1,0 +1,139 @@
+namespace bm_field_recorder
+
+/// Angles in degrees. Translation is a fraction of the viewport, independent
+/// of screen density. The same transform drives grid, points and picking.
+@derive(Copy)
+pub struct Orbit {
+    pub yaw: f64 = 24.0
+    pub tilt: f64 = 25.0
+    pub zoom: f64 = 1.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+}
+
+@derive(Copy)
+struct Lens {
+    center: bm_folio.Point
+    size: f64
+    co: f64
+    si: f64
+    up: f64
+    forward: f64
+}
+
+fn Lens.new(p:bm_folio.Panel,o:Orbit,r:f64) -> Lens {
+    let a=o.yaw*0.017453292519943295
+    let b=o.tilt*0.017453292519943295
+    let size=p.scale*std.f64.min(p.w*0.372,p.h*0.403)*cap(o.zoom,0.1,16.0)
+    Lens {size:size/r,center:p.pt(p.w*(0.51+o.dx),p.h*(0.514+o.dy)),
+        co:std.f64.cos(a),si:std.f64.sin(a),up:std.f64.sin(b),forward:std.f64.cos(b)}
+}
+
+@inline
+fn Lens.project(v:Lens,x:f64,y:f64,z:f64) -> bm_folio.Point {
+    bm_folio.pt(v.center.x+(x*v.co+y*v.si)*v.size,
+        v.center.y+((x*v.si-y*v.co)*v.up-z*v.forward)*v.size)
+}
+
+fn Lens.grid(v:Lens,mut c:bm_folio.Canvas,r:f64,height:f64) {
+    for i in 0u64..25u64 {
+        let delta=(i.to_f64()-12.0)/4.0*r
+        let ink=if i==12 {0x25414eu32} else {0x19272fu32}
+        let a=if i%4==0 {0.48} else {0.29}
+        c.line(v.project(-3.0*r,delta,height),v.project(3.0*r,delta,height),ink,0.88,a)
+        c.line(v.project(delta,-3.0*r,height),v.project(delta,3.0*r,height),ink,0.88,a)
+    }
+}
+
+@derive(Copy)
+struct Mark {x:f32,y:f32,id:u64}
+
+/// Screen-space lookup buffer in physical pixels, rebuilt with each view.
+pub struct Scene {priv marks:Vec<Mark>}
+
+pub fn Scene.new() -> Scene {Scene {marks:[]}}
+
+/// Closest visible return wins. For equal distances pick the newest sweep.
+pub fn Scene.pick(s:Scene,r:bm_recording.Recording,p:bm_folio.Point,radius:f64) -> Option<bm_recording.Ray> {
+    let dist=radius*radius
+    let best:Option<u64> = .None
+    for m in s.marks {
+        let dx=m.x.to_f64()-p.x
+        let dy=m.y.to_f64()-p.y
+        let d=dx*dx+dy*dy
+        if d<=dist {dist=d;best=.Some(m.id)}
+    }
+    let .Some(id)=best else {return .None}
+    if id/1024>=r.lidar.keys.len() {return .None}
+    r.ray(r.lidar.keys[id/1024],id%1024)
+}
+
+// A subpixel footprint for distant returns prevents snapping when orbiting.
+// A brighter core and a wider skirt mark the active sweep.
+fn dot(mut c:bm_folio.Canvas,q:bm_folio.Point,color:u32,opacity:f64) {
+    let i=std.f64.floor(q.x)
+    let j=std.f64.floor(q.y)
+    let u=q.x-i
+    let v=q.y-j
+    let x=i.to_i64()
+    let y=j.to_i64()
+    c.pixel(x,y,color,(1.0-u)*(1.0-v)*opacity)
+    c.pixel(x+1,y,color,u*(1.0-v)*opacity)
+    c.pixel(x,y+1,color,(1.0-u)*v*opacity)
+    c.pixel(x+1,y+1,color,u*v*opacity)
+}
+
+fn point(mut d:bm_surface.Board,q:bm_folio.Point,scale:f64,r:f64,ink:u32) {
+    d.c.disk(q,r*scale*3.2,ink,0.26,true)
+    d.c.disk(q,r*scale,ink,0.95)
+    d.c.disk(q,scale*r*0.44,0xfff0bfu32)
+}
+
+pub fn Scene.history(mut s:Scene,mut d:bm_surface.Board,p:bm_folio.Panel,r:bm_recording.Recording,t:Cursor) {
+    s.marks.clear()
+    let .Some(h)=r.history(t.ms) else {return}
+    let old=d.c.clip(p.bounds())
+    defer {let _=d.c.clip(old)}
+    let duration=(h.end_ms-h.start_ms).to_f64()*0.001
+    let tall=h.radius*std.f64.min(1.58,duration*0.24)
+    let lens=Lens.new(p,t.orbit,h.radius)
+    lens.grid(mut d.c,h.radius,-0.5*tall)
+    let x0=p.x-3.0
+    let x1=p.x+p.w*p.scale+3.0
+    let y0=p.y-3.0
+    let y1=p.y+p.h*p.scale+3.0
+    let glow=std.f64.min(2.4,p.scale)*cap(p.w/780.0,0.56,1.0)
+    let radius=std.f64.min(2.1,0.74*glow)
+    for i in h.first..h.end {
+        let entry=r.lidar.keys[i]
+        let j=entry.index
+        let fraction=if duration>0.0 {(entry.ms-h.start_ms).to_f64()*0.001/duration} else {1.0}
+        let height=(fraction-0.5)*tall
+        let age=(h.end_ms-entry.ms).to_f64()
+        let heat=cap(1.0-age/760.0)
+        let color=if i==h.end-1 {0xffde92u32} else if heat>0.0 {
+            bm_folio.rgb(151.0+130.0*heat,151.0-60.0*heat+48.0*heat*heat,169.0-118.0*heat)
+        } else {bm_folio.rgb(81.0+84.0*fraction,139.0+57.0*fraction,177.0+38.0*fraction)}
+        for k in 0u64..r.scans[j].packet.rays {
+            let x=r.scans[j].xy[2*k]
+            let y=r.scans[j].xy[2*k+1]
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) {continue}
+            let q=lens.project(x,y,height)
+            if !(q.x>x0 && q.x<x1 && q.y>y0 && q.y<y1) {continue}
+            s.marks.push(Mark {x:q.x.to_f32(),y:q.y.to_f32(),id:i*1024+k})
+            let depth=cap(0.5+0.42*((x/h.radius)*lens.si-(y/h.radius)*lens.co))
+            let alpha=(0.65+0.68*depth)*(0.73+0.41*fraction)
+            if i==h.end-1 {
+                d.c.disk(q,glow*3.7,0xff5715u32,0.17,true)
+                d.c.disk(q,glow*1.36,color,0.98)
+            } else if radius>0.97 || heat>0.0 {
+                d.c.disk(q,radius*(1.0+heat*0.51),color,cap(alpha+heat*0.6))
+            } else {dot(mut d.c,q,color,alpha*1.78*glow)}
+        }
+    }
+    if t.pinned is .Some(e) && r.ray(e,t.ray) is .Some(ray) && e.ms>=h.start_ms && e.ms<=h.end_ms {
+        let f=if duration>0.0 {(e.ms-h.start_ms).to_f64()*0.001/duration} else {1.0}
+        let q=lens.project(ray.x,ray.y,(f-0.5)*tall)
+        point(mut d,q,p.scale,3.5,d.colors.hot)
+    }
+}

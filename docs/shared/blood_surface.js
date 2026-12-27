@@ -53,15 +53,39 @@ async function run() {
     api.start(files, canvas.width, canvas.height, density, p, n));
   if (!id) throw new Error("Invalid application data");
 
+  // A module may send a file over a one-shot, same-origin MessagePort.
+  // File contents and the associated view never enter navigation history.
+  function handoff(spec, file) {
+    const url = new URL(spec.url, location.href);
+    const fail = () => report(0, {});
+    if (url.origin !== location.origin) return fail();
+    const child = window.open(url.href, "_blank");
+    if (!child) return fail();
+    const cancel = () => { clearTimeout(timer); removeEventListener("message", deliver); removeEventListener("pagehide", cancel); };
+    function deliver(e) {
+      if (e.source !== child || e.origin !== url.origin || e.data !== spec.protocol || e.ports.length !== 1) return;
+      try {
+        if (child.location.pathname !== url.pathname) return fail();
+        e.ports[0].postMessage({ ...spec.body, file });
+      } catch { fail(); }
+      finally { e.ports[0].close(); cancel(); }
+    }
+    const timer = setTimeout(() => { cancel(); fail(); }, 60000);
+    addEventListener("message", deliver);
+    addEventListener("pagehide", cancel);
+  }
   function download() {
     const n = api.size?.(id);
     if (!n) return;
+    const transfer = api.transfer?.(id, buffer, Math.min(length, 4096));
+    const spec = transfer && JSON.parse(new TextDecoder().decode(bytes(buffer, transfer)));
     const p = alloc(n + 256);
     try {
       const size = api.take(id, p, 256, p + 256, n);
       if (!size) throw new Error("File transfer failed");
       const link = document.createElement("a");
       link.download = new TextDecoder().decode(bytes(p, size));
+      if (spec) return handoff(spec, new File([bytes(p + 256, n)], link.download, { lastModified: 0 }));
       link.href = URL.createObjectURL(new Blob([bytes(p + 256, n)]));
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 30000);
@@ -117,14 +141,99 @@ async function run() {
     }
   }
 
+  // Optional OS services. The module requests access, consumes raw events
+  // and chooses the resolution and cadence for any video frames it needs.
+  const devices = new Map();
+  if (api.services) {
+    api.services(id, !isSecureContext ? 0 : (window.showOpenFilePicker ? 1 : 0) |
+      (navigator.geolocation ? 2 : 0) | (navigator.mediaDevices?.getUserMedia ? 4 : 0));
+    addEventListener("beforeunload", e => {
+      if (api.dirty(id)) { e.preventDefault(); e.returnValue = ""; }
+    });
+  }
+  const report = (key, error) => send(encoder.encode(error.name || ""),
+    (p, n) => api.error(id, key, error.code || 0, p, n));
+  function release(key) {
+    const item = devices.get(key);
+    devices.delete(key);
+    item?.stop?.();
+  }
+  async function acquire(key) {
+    const item = {};
+    devices.set(key, item);
+    const live = () => devices.get(key) === item;
+    const fail = error => { if (live()) { release(key); report(key, error); } };
+    try {
+      if (key === 1) {
+        const [handle] = await window.showOpenFilePicker();
+        let prev, retry = 0;
+        while (live()) {
+          try {
+            const file = await handle.getFile();
+            if (!live()) return;
+            if (!prev || prev.lastModified !== file.lastModified || prev.size !== file.size) {
+              const view = file.size > api.watch_limit(id) ? new Uint8Array()
+                : new Uint8Array(await file.slice(api.offset(id)).arrayBuffer());
+              if (!live()) return;
+              send(view, (p, n) => api.update(id, file.size, p, n));
+              prev = file;
+            }
+            retry = 0;
+          } catch (e) { if (e.name !== "NotReadableError" || ++retry > 4) throw e; }
+          await new Promise(resolve => setTimeout(resolve, 350));
+        }
+      } else if (key === 2) {
+        const geo = navigator.geolocation;
+        const watch = geo.watchPosition(({ coords: c, timestamp }) => {
+          if (live()) api.position(id, timestamp, c.latitude, c.longitude, c.accuracy, c.altitude ?? NaN);
+        }, fail, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+        item.stop = () => geo.clearWatch(watch);
+        if (!live()) item.stop();
+      } else {
+        const media = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+        const video = document.createElement("video");
+        item.stop = () => { media.getTracks().forEach(t => t.stop()); video.srcObject = null; };
+        if (!live() || document.hidden) { item.stop(); return; }
+        media.getVideoTracks().forEach(t => t.addEventListener("ended", () => fail({ name: "Ended" }), { once: true }));
+        video.playsInline = video.muted = true;
+        video.srcObject = media;
+        await video.play();
+        const frame = document.createElement("canvas");
+        const ctx = frame.getContext("2d", { willReadFrequently: true });
+        item.read = time => {
+          if (!video.videoWidth || video.readyState < 2) return;
+          const size = api.video_size(id, time);
+          if (!size) return;
+          const scale = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
+          const w = Math.max(1, Math.round(video.videoWidth * scale));
+          const h = Math.max(1, Math.round(video.videoHeight * scale));
+          if (frame.width !== w || frame.height !== h) { frame.width = w; frame.height = h; }
+          try {
+            ctx.drawImage(video, 0, 0, w, h);
+            send(ctx.getImageData(0, 0, w, h).data, (p, n) => api.video(id, Date.now(), w, h, p, n));
+          } catch (e) { fail(e); }
+        };
+      }
+    } catch (e) { fail(e); }
+  }
+  function syncDevices(start = false) {
+    if (!api.active) return;
+    const wanted = api.active(id);
+    for (const key of devices.keys()) if (!(wanted & key)) release(key);
+    if (start) for (const key of [1, 2, 4]) if ((wanted & key) && !devices.has(key)) acquire(key);
+  }
+
   // Platform services are optional. The module decides when to request a file,
   // the byte limit, how to interpret it and what to announce.
   const picker = document.querySelector("input[data-blood-file]");
   const live = document.querySelector("[data-blood-live]");
-  let limit;
+  let limit = api.file_limit?.() ?? 0;
   function actions() {
     sound();
-    if (picker && (limit = api.open_file?.(id))) picker.click();
+    syncDevices(true);
+    if (api.transfer) download();
+    const requested = picker && api.open_file?.(id);
+    if (requested) { limit = requested; picker.click(); }
     if (api.navigate && length >= 2048) {
       const n = api.navigate(id, buffer, 2048);
       if (n) {
@@ -224,7 +333,8 @@ async function run() {
   let active;
   function paint(time) {
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
-    const changed = api.frame(id, time / 1000, reduced.matches, buffer, length, clock);
+    if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
+    const changed = api.frame(id, time / 1000, reduced.matches, buffer, length, clock, Date.now());
     if (device) { sound(); fill(clock); }
     if (changed) {
       // A growing WASM memory detaches the previous pixel view.
@@ -251,10 +361,13 @@ async function run() {
   }
   paint(performance.now());
   if (api.hidden) document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { api.hidden(id); sound(); }
+    if (document.hidden) { api.hidden(id); syncDevices(); sound(); }
   });
   addEventListener("pagehide", e => {
     ++ticket;
+    api.hidden?.(id);
+    api.disconnect?.(id);
+    for (const key of devices.keys()) release(key);
     if (!e.persisted && device) {
       flush();
       device.close();

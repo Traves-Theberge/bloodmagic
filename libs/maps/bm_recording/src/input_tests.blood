@@ -1,0 +1,168 @@
+namespace bm_recording
+
+test "the receiver restores CRLF for validation only" {
+    let src=r#"{"type":"serial","ts_ms":1798301880375,"clock":"receipt","sample":true,"line":"$GPGGA,120000.000,4611.1000,N,12211.2000,W,1,08,0.9,12.5,M,0.0,M,,*4A"}"#
+    let r=Recording.new()
+    accept_row(mut r,src,.Stream)?
+    assert r.fixes.len()==1
+    assert r.fixes[0].valid
+    assert r.rows[0].text==src
+}
+
+test "every chunk boundary including UTF-8, CRLF and nested 64 bit sequences" {
+    let payload=r#"{"type":"serial","ts_ms":1000,"line":"{\"topic\":\"bench/x\",\"ts_ms\":23,\"value\":7,\"quality\":0.5,\"seq\":18446744073709551615}"}"#
+    let input=std.bytes.Bytes.new()
+    input.push_str(payload)
+    input.push_str("\r\n")
+    input.push_str(r#"{"type":"serial","ts_ms":1001,"line":"a=2,b=-9"}"#)
+    input.push_str("\n")
+    input.push_str(r#"{"ts_ms":1002,"topic":"bench/y","value":7.5,"unit":"°C","seq":"9007199254740993"}"#)
+    input.push_str("\n{")
+    let stream=Lines.new()
+    let r=Recording.new()
+    for i in 0u64..input.len() {
+        stream.push(mut r,input.view_of()[i..i+1],.Stream)?
+    }
+    assert r.rows.len()==3
+    assert r.observations==4
+    assert r.rejected==0
+    stream.push(mut r,input.view_of()[0..0],.Stream,true)?
+    assert r.rejected==1
+    assert r.rows[0].text==payload
+    assert r.rows[0].ms==1000
+    assert r.rows[0].origin==.Stream
+    assert r.channels[0].readings[0].measured==.Some(23u64)
+    assert r.channels[0].readings[0].sequence==.Some(18446744073709551615u64)
+    assert r.channels[0].readings[0].quality==.Some(0.5)
+    assert r.channels[2].readings[0].value== -9.0
+    assert r.channels[3].readings[0].sequence==.Some(9007199254740993u64)
+    assert r.channels[3].readings[0].unit=="°C"
+}
+
+test "late arrivals preserve ties and do not leak future values" {
+    let r=Recording.new()
+    for ms in [30u64,50u64,30u64,10u64] {
+        let value=r.rows.len()
+        let ok=r.accept("{\"ts_ms\":${ms},\"topic\":\"a/b\",\"value\":${value}}")?
+        assert ok
+    }
+    r.order()
+    let t=r.channels[0].timeline
+    assert t.at(9) is .None
+    assert t.at(30) is .Some(k) && k.index==2
+    for ms in 0u64..55 {
+        let index=bm_map_signals.as_of([10u64,30u64,30u64,50u64],ms)
+        if index is .Some(j) {assert t.through(ms)==j+1}
+        else {assert t.through(ms)==0}
+    }
+    let selected=read(r.lines(Selection {start:30,end:30}))?
+    assert selected.rows.len()==2
+    assert selected.channels[0].readings[0].value==0.0
+    assert selected.channels[0].readings[1].value==2.0
+}
+
+test "inactive fixes and valid RMC speed stay off the default export" {
+    let r=Recording.new()
+    assert r.accept(r#"{"type":"serial","ts_ms":10,"line":"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A"}"#)?
+    assert r.accept(r#"{"type":"serial","ts_ms":20,"line":"$GPGGA,120000.000,4611.1000,N,12211.2000,W,0,00,0.9,12.5,M,0.0,M,,*43"}"#)?
+    assert r.accept(r#"{"type":"fix","ts_ms":30,"lat":0,"lon":0,"accuracy":3,"altitude":null}"#)?
+    assert std.f64.abs(r.fixes[0].lat-48.1173)<0.000001
+    assert r.fixes[0].knots==.Some(22.4)
+    assert !r.fixes[1].valid
+    assert r.fixes[2].altitude is .None
+    assert r.lines(Selection {}).len()==0
+    assert r.lines(Selection {positions:true}).len()==r.bytes
+}
+
+test "invalid rows leave no partial channels and never follow image URLs" {
+    let r=Recording.new()
+    for bad in [
+        r#"{"type":"fix","ts_ms":1,"lat":91,"lon":30,"accuracy":1}"#,
+        r#"{"type":"fix","ts_ms":1,"lat":0,"lon":0,"accuracy":-1}"#,
+        r#"{"type":"frame","ts_ms":1,"jpeg":"https://example.org/img.jpg"}"#,
+        r#"{"type":"frame","ts_ms":1,"jpeg":"/9j/aabb"}"#,
+        r#"{"type":"mystery","ts_ms":1,"topic":"a","value":456}"#,
+        r#"{"type":"serial","ts_ms":1,"line":"new=42,bad"}"#,
+        r#"{"type":"serial","ts_ms":1,"line":"new=42,b=1e309"}"#,
+        r#"{"type":"serial","ts_ms":1,"line":"new=1","sample":"live"}"#,
+        r#"{"type":"serial","ts_ms":1,"line":"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*BB"}"#,
+        r#"{"ts_ms":0,"topic":"bad#","value":1}"#,
+        r#"{"ts_ms":0,"topic":"new","value":1,"quality":1.1}"#,
+        r#"{"ts_ms":0,"topic":"new","value":1,"seq":18446744073709551616}"#,
+        r#"{"ts_ms":0,"topic":"new","value":1,"seq":"-1"}"#,
+        r#"{"ts_ms":-1,"topic":"new","value":1}"#,
+        r#"{"ts_ms":253402300800000,"topic":"new","value":1}"#,
+        r#"{"ts_ms":0,"ts_ms":1,"topic":"new","value":1}"#
+    ] {
+        assert !r.accept(bad)?
+    }
+    assert r.channels.is_empty()
+    assert r.rows.is_empty()
+    assert r.rejected==16
+}
+
+test "independent BLDR sender keeps its full clock and rejects damage" {
+    let s="424c445201000300feffffffffffffff0100000000000080000000000000e0bf000000000000e03f9a9999999999b93f0000000000002240333333333333c33f00000000008010400000000000002440fb18a158"
+    let data=scan(s)?
+    assert data.packet.sequence==18446744073709551614u64
+    assert data.packet.device_us==9223372036854775809u64
+    assert data.packet.hits==2
+    assert data.xy[2]==4.125 && data.xy[3]==0.0
+    assert !std.f64.is_finite(data.xy[4]) && !std.f64.is_finite(data.xy[5])
+    let bytes=std.bytes.of_str(s)
+    for i in 0u64..bytes.len() {
+        let c=bytes[i]
+        bytes[i]=if c=='0' {'1'} else {'0'}
+        let damaged=std.text.from_utf8_slice(bytes)?
+        assert (try scan(damaged)) is .Err
+        bytes[i]=c
+    }
+}
+
+test "following a file defers fragments and rejects a rewrite or truncation before append" {
+    let r=Recording.new()
+    let f=Follower.new()
+    let b=std.bytes.Bytes.new()
+    b.push_str(r#"{"topic":"a","ts_ms":1000,"value":1}"#)
+    b.push_str("\n{\"top")
+    f.update(mut r,b.len(),b.view_of())?
+    assert r.rows.len()==1 && r.rows[0].origin==.File
+    b.push_str("ic\":\"a\",\"ts_ms\":1100,\"value\":2}\n")
+    f.update(mut r,b.len(),b.view_of())?
+    assert r.rows.len()==2 && r.rows[1].origin==.Stream
+    assert (try f.update(mut r,0,b.view_of()[0..0])) is .Err
+    let bytes=std.bytes.Bytes.into_vec(move b)
+    let n=bytes.len()
+    bytes[n-3]='5'
+    assert (try f.update(mut r,n,bytes)) is .Err
+    assert r.rows.len()==2
+}
+
+test "reserved fields never cross privacy filters, even inside serial JSON or metadata" {
+    let r=Recording.new()
+    for bad in [
+        r#"{"lat":1,"lon":2,"ts_ms":1,"topic":"a","value":7}"#,
+        r#"{"type":"serial","ts_ms":1,"line":"x=3","jpeg":"extra"}"#,
+        r#"{"type":"serial","ts_ms":1,"line":"{\"topic\":\"x\",\"value\":1,\"lat\":3}"}"#,
+        r#"{"ts_ms":1,"topic":"a","value":7,"line":"$GPGGA,..."}"#,
+        r#"{"ts_ms":1,"topic":"a","value":7,"info":[{"\u006cat":2,"lon":5}]}"#,
+        r#"{"ts_ms":1,"topic":"a","value":7,"info":{"\u006apeg":"extra"}}"#,
+        r#"{"ts_ms":1,"lat":0,"lon":0,"accuracy":3,"type":"fix","jpeg":"extra"}"#
+    ] {assert !r.accept(bad)?}
+    assert r.lines(Selection {positions:true,frames:true}).is_empty()
+    let safe=r#"{"ts_ms":1,"topic":"bench/x","value":7,"info":[{"ok":"{[\\\"]","gain":1.3}]}"#
+    assert r.accept(safe)?
+    assert r.lines(Selection {}).len()==safe.len()+1
+    assert std.text.from_utf8_slice(r.csv(0))?.contains("Recorder,bench/x,,7")
+}
+
+test "a line with excessive nesting is rejected before decoding and does not block the next row" {
+    let r=Recording.new()
+    let src=r#"{"ts_ms":1,"topic":"x","value":1,"info":"#
+    for i in 0u64..1024 {src.push("[")}
+    for i in 0u64..1024 {src.push("]")}
+    src.push("}")
+    assert !r.accept(src)?
+    assert r.accept(r#"{"topic":"ok","value":1,"ts_ms":2}"#)?
+    assert r.channels.len()==1
+}

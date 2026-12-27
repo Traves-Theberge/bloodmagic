@@ -1,0 +1,249 @@
+namespace bm_recording
+
+@derive(Copy, Eq, Show)
+pub enum Issue {
+    Empty, Compressed, Capacity, RowSize, Encoding, Json, Clock, Topic, Channels,
+    Value, Sequence, Receiver, Sentence, Location, Packet, Camera, Type, Rewritten
+}
+
+pub fn Issue.message(e: Issue) -> str {
+    match e {
+        .Empty=>"No complete observations.",
+        .Compressed=>"Invalid or oversized gzip recording.",
+        .Capacity=>"Recording full. Export before starting another take.",
+        .RowSize=>"A recording line exceeds 2 MiB.",
+        .Encoding=>"Expected a UTF-8 recording.",
+        .Json=>"Expected one recording object per line.",
+        .Clock=>"Invalid receipt time or sample flag.",
+        .Topic=>"Invalid sensor topic.",
+        .Channels=>"Use up to 128 channels and 64 readings per line.",
+        .Value=>"Invalid sensor value, unit or quality.",
+        .Sequence=>"Expected an unsigned 64-bit sequence.",
+        .Receiver=>"Expected a receiver sentence or numeric key=value pairs.",
+        .Sentence=>"Invalid GGA or RMC sentence.",
+        .Location=>"Invalid location or accuracy.",
+        .Packet=>"Invalid BLDR scan or checksum.",
+        .Camera=>"Expected an embedded JPEG up to 8 megapixels.",
+        .Type=>"Unknown record type.",
+        .Rewritten=>"The file changed behind the reader. Reopen it to continue."
+    }
+}
+
+struct Fields {
+    kind: str = "scalar"
+    sample: bool = false
+    timestamp: Option<u64> = .None
+    topic: str = ""
+    unit: str = ""
+    scalar: Option<f64> = .None
+    quality: Option<f64> = .None
+    sequence: Option<u64> = .None
+    line: str = ""
+    hex: str = ""
+    jpeg: str = ""
+    lat: Option<f64> = .None
+    lon: Option<f64> = .None
+    accuracy: Option<f64> = .None
+    altitude: Option<f64> = .None
+}
+
+fn digits(s: str) -> u64 fails {Issue} {
+    if s.len()==0 || s.len()>20 {fail Issue.Sequence}
+    for i in 0u64..s.len() {
+        if s.byte(i)<'0' || s.byte(i)>'9' {fail Issue.Sequence}
+    }
+    try {std.num.parse_u64(s)?} catch {_=>{fail Issue.Sequence}}
+}
+
+fn number(s: str) -> f64 fails {Issue} {
+    let n=try {std.num.parse_f64(s)?} catch {_=>{fail Issue.Value}}
+    if !std.f64.is_finite(n) {fail Issue.Value}
+    n
+}
+
+fn real(v: std.json.Value) -> f64 fails {Issue} {
+    let .Number {value} = v else {fail Issue.Value}
+    number(value.text)?
+}
+
+fn string_field(v: std.json.Value) -> str fails {Issue} {
+    let .Str {value} = v else {fail Issue.Json}
+    value.clone()
+}
+
+// Check the structural budget before letting a recursive decoder allocate a
+// tree. Strings include arbitrary base64, serial JSON and escaped delimiters.
+fn budget(s:str) fails {Issue} {
+    let depth=0u64
+    let nodes=0u64
+    let quoted=false
+    let escape=false
+    for i in 0u64..s.len() {
+        let c=s.byte(i)
+        if quoted {
+            if escape {escape=false}
+            else if c==92 {escape=true}
+            else if c=='"' {quoted=false}
+        } else if c=='"' {quoted=true}
+        else if c=='{' || c=='[' {
+            depth+=1
+            nodes+=1
+            if depth>24 {fail Issue.Json}
+        } else if c=='}' || c==']' {
+            if depth==0 {fail Issue.Json}
+            depth-=1
+        } else if c==',' {nodes+=1}
+        if nodes>4096 {fail Issue.Json}
+    }
+    if depth!=0 || quoted {fail Issue.Json}
+}
+
+fn reserved(key:str,kind:str) -> bool {
+    match key {
+        "line"=>kind!="serial",
+        "jpeg"=>kind!="frame",
+        "lat" | "lon" | "accuracy" | "altitude"=>kind!="fix",
+        _=>false
+    }
+}
+
+fn metadata(v:std.json.Value) fails {Issue} {
+    match v {
+        .Object {keys,values}=>{
+            for i in 0u64..keys.len() {
+                if reserved(keys.get(i),"") {fail Issue.Type}
+                metadata(values.get(i))?
+            }
+        },
+        .List {items}=>{for i in 0u64..items.len() {metadata(items.get(i))?}},
+        _=>{}
+    }
+}
+
+// Preserve integer tokens all the way to u64. The clock and sequence on the
+// wire are independent and a device sequence may exceed 2^53.
+fn object(s: str) -> Fields fails {Issue} {
+    budget(s)?
+    let obj=try {std.json.decode<std.json.Value>(s)?} catch {_=>{fail Issue.Json}}
+    let .Object {keys,values} = obj else {fail Issue.Json}
+    let seen: Set<str> = Set.new()
+    let f=Fields {}
+    for i in 0u64..keys.len() {
+        let key=keys.get(i).clone()
+        if !seen.insert(key.clone()) {fail Issue.Json}
+        match key {
+            "type"=>{f.kind=string_field(values.get(i))?},
+            "ts_ms"=>{
+                let .Number {value} = values.get(i) else {fail Issue.Clock}
+                let t=try {digits(value.text)?} catch {_=>{fail Issue.Clock}}
+                if t>LAST_MS {fail Issue.Clock}
+                f.timestamp=.Some(t)
+            },
+            "sample"=>{
+                let .Bool {value} = values.get(i) else {fail Issue.Clock}
+                f.sample=value
+            },
+            "seq"=>{
+                f.sequence=.Some(match values.get(i) {
+                    .Str {value}=>digits(value)?,
+                    .Number {value}=>digits(value.text)?,
+                    _=>{fail Issue.Sequence}
+                })
+            },
+            "topic"=>{f.topic=string_field(values.get(i))?},
+            "unit"=>{f.unit=string_field(values.get(i))?},
+            "value"=>{f.scalar=.Some(real(values.get(i))?)},
+            "quality"=>{f.quality=.Some(real(values.get(i))?)},
+            "line"=>{f.line=string_field(values.get(i))?},
+            "hex"=>{f.hex=string_field(values.get(i))?},
+            "jpeg"=>{f.jpeg=string_field(values.get(i))?},
+            "lat"=>{f.lat=.Some(real(values.get(i))?)},
+            "lon"=>{f.lon=.Some(real(values.get(i))?)},
+            "accuracy"=>{f.accuracy=.Some(real(values.get(i))?)},
+            "altitude"=>{if !(values.get(i) is .Null) {f.altitude=.Some(real(values.get(i))?)}},
+            _=>{metadata(values.get(i))?}
+        }
+    }
+    // A row can only belong to one export category. Check after seeing
+    // all keys, as the discriminator may appear at the end of the object.
+    for i in 0u64..keys.len() {
+        if reserved(keys.get(i),f.kind) {fail Issue.Type}
+    }
+    f
+}
+
+fn label(s: str, max_bytes: u64) -> bool {
+    if s.len()>max_bytes {return false}
+    for i in 0u64..s.len() {
+        if s.byte(i)<32 || s.byte(i)==127 {return false}
+    }
+    true
+}
+
+fn topic(s: str) -> str fails {Issue} {
+    if s.len()==0 || !label(s,128) {fail Issue.Topic}
+    let depth=1u64
+    for i in 0u64..s.len() {
+        let c=s.byte(i)
+        if c==' ' || c=='+' || c=='#' {fail Issue.Topic}
+        if c=='/' {depth+=1}
+    }
+    if depth>16 {fail Issue.Topic}
+    s.clone()
+}
+
+struct Sample {key: str, reading: Reading}
+
+fn scalar(f: Fields) -> Sample fails {Issue} {
+    let .Some(value)=f.scalar else {fail Issue.Value}
+    if !label(f.unit,48) {fail Issue.Value}
+    if f.quality is .Some(q) {if q<0.0 || q>1.0 {fail Issue.Value}}
+    Sample {key:topic(f.topic)?,reading:Reading {
+        value,unit:f.unit.clone(),quality:f.quality,sequence:f.sequence,measured:f.timestamp
+    }}
+}
+
+fn serial(line: str) -> Vec<Sample> fails {Issue} {
+    let samples: Vec<Sample> = []
+    if line.byte(0)=='{' {
+        let f=object(line)?
+        if f.kind!="scalar" {fail Issue.Type}
+        samples.push(scalar(f)?)
+        return move samples
+    }
+    let pairs=std.text.split(line,",")
+    if pairs.len()>64 {fail Issue.Channels}
+    for pair in pairs {
+        let parts=std.text.split(pair,"=")
+        if parts.len()!=2 {fail Issue.Receiver}
+        let key=topic(parts[0].trim())?
+        let value=number(parts[1].trim())?
+        samples.push(Sample {key,reading:Reading {value,unit:""}})
+    }
+    move samples
+}
+
+fn receiver(line: str) -> Fix fails {Issue} {
+    if line.len()<8 || line.len()>254 {fail Issue.Sentence}
+    // A serial record strips the terminator. Restore it only for the wire parser.
+    let wire="${line}\r\n"
+    if line.byte(3)=='G' {
+        let .Ok(g)=bm_nmea_gnss.GgaFix.parse(wire) else {fail Issue.Sentence}
+        if !g.has_position || g.fix_quality==0 {return Fix {valid:false,lat:0.0,lon:0.0}}
+        return Fix {valid:true,lat:g.lat_deg,lon:g.lon_deg,altitude:.Some(g.altitude_m),
+            quality:g.fix_quality,satellites:g.satellites_used,hdop:.Some(g.hdop)}
+    }
+    let .Ok(r)=bm_nmea_gnss.RmcFix.parse(wire) else {fail Issue.Sentence}
+    if !r.active || !r.has_position {return Fix {valid:false,lat:0.0,lon:0.0}}
+    Fix {valid:true,lat:r.lat_deg,lon:r.lon_deg,knots:.Some(r.speed_knots),
+        course:if r.has_course {.Some(r.course_deg)} else {.None}}
+}
+
+fn position(f: Fields) -> Fix fails {Issue} {
+    let .Some(lat)=f.lat else {fail Issue.Location}
+    let .Some(lon)=f.lon else {fail Issue.Location}
+    let .Some(acc)=f.accuracy else {fail Issue.Location}
+    if std.f64.abs(lat)>90.0 || std.f64.abs(lon)>180.0 || acc<0.0 || acc>1.0e9 {fail Issue.Location}
+    if f.altitude is .Some(a) {if std.f64.abs(a)>1.0e9 {fail Issue.Location}}
+    Fix {valid:true,lat,lon,accuracy:.Some(acc),altitude:f.altitude}
+}

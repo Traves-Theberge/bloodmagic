@@ -1,0 +1,87 @@
+namespace bm_recording
+
+/// Streaming UTF-8, including split code points. Only a closed file accepts
+/// a final row without a newline. Count discarded bytes toward the size cap.
+pub struct Lines {
+    priv tail: std.bytes.Bytes
+    priv seen: u64 = 0
+}
+
+pub fn Lines.new() -> Lines { Lines {tail:std.bytes.Bytes.new()} }
+
+fn emit(mut r: Recording, bytes: [u8], origin: Origin) fails {Issue} {
+    let n=bytes.len()
+    let end=if n>0 && bytes[n-1]==13 {n-1} else {n}
+    let start=if end>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191 {3u64} else {0u64}
+    let .Ok(line)=try std.text.from_utf8_slice(bytes[start..end]) else {fail Issue.Encoding}
+    let _=r.accept(line,origin)?
+}
+
+pub fn Lines.push(mut l: Lines, mut r: Recording, bytes: [u8], origin: Origin, done: bool = false) fails {Issue} {
+    if bytes.len()>MAX_BYTES-l.seen {fail Issue.Capacity}
+    l.seen+=bytes.len()
+    let start=0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i]!=10 {continue}
+        if l.tail.len()+i-start>MAX_LINE {fail Issue.RowSize}
+        if l.tail.is_empty() {emit(mut r,bytes[start..i],origin)?}
+        else {
+            l.tail.push_bytes(bytes[start..i])
+            emit(mut r,l.tail.view_of(),origin)?
+            l.tail.clear()
+        }
+        start=i+1
+    }
+    if l.tail.len()+bytes.len()-start>MAX_LINE {fail Issue.RowSize}
+    l.tail.push_bytes(bytes[start..bytes.len()])
+    if done && !l.tail.is_empty() {
+        emit(mut r,l.tail.view_of(),origin)?
+        l.tail.clear()
+    }
+    r.order()
+}
+
+/// Reads from offset minus the overlap window. The file service supplies
+/// only that slice. Detect truncation and replacement at the last boundary
+/// before issuing any new observations.
+pub struct Follower {
+    pub offset: u64 = 0
+    priv initial: bool = true
+    priv boundary: Vec<u8>
+    priv lines: Lines
+}
+
+pub fn Follower.new() -> Follower {Follower {boundary:[],lines:Lines.new()}}
+pub fn Follower.start(f: Follower) -> u64 {f.offset-f.boundary.len()}
+
+pub fn Follower.update(mut f: Follower, mut r: Recording, file_size: u64, bytes: [u8]) fails {Issue} {
+    if file_size>MAX_BYTES {fail Issue.Capacity}
+    if file_size<f.offset || bytes.len()!=file_size-f.start() {fail Issue.Rewritten}
+    let n=f.boundary.len()
+    for i in 0u64..n {if bytes[i]!=f.boundary[i] {fail Issue.Rewritten}}
+    let origin: Origin = if f.initial {.File} else {.Stream}
+    f.lines.push(mut r,bytes[n..bytes.len()],origin)?
+    let p=if bytes.len()>192 {bytes.len()-192} else {0u64}
+    f.boundary=bytes[p..bytes.len()].to_vec()
+    f.offset=file_size
+    f.initial=false
+}
+
+fn parse(bytes: [u8]) -> Recording fails {Issue} {
+    let r=Recording.new()
+    let l=Lines.new()
+    l.push(mut r,bytes,.File,true)?
+    if r.rows.is_empty() {fail Issue.Empty}
+    move r
+}
+
+/// Open a bounded recording. Detect gzip by content so archived .bin assets
+/// and user-supplied files follow the same path on native and WASM.
+pub fn read(bytes: [u8]) -> Recording fails {Issue} {
+    if bytes.len()>MAX_BYTES {fail Issue.Capacity}
+    if bytes.len()>=2 && bytes[0]==31 && bytes[1]==139 {
+        let b=try {std.compress.gzip.decompress(bytes,MAX_BYTES)?} catch {_=>{fail Issue.Compressed}}
+        return parse(b)?
+    }
+    parse(bytes)?
+}
