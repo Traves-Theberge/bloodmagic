@@ -6,12 +6,11 @@ namespace bm_xpbd
 
 priv const HASH_SIZE: u64 = 16384u64
 
+/// Cells that follow each other along x have following slots, so a search can
+/// read three of them as one run.
 @inline
 @overflow(wrap)
-priv fn hash_cell(x: i32, y: i32, z: i32) -> u64 {
-    let h = (x * 73856093i32) ^ (y * 19349663i32) ^ (z * 83492791i32)
-    (h & 16383i32).to_u64()
-}
+priv fn hash_cell(x: i32, y: i32, z: i32) -> u64 { ((x + y * 157i32 + z * 5441i32) & 16383i32).to_u64() }
 
 priv fn find_contacts(mut s: Sheet) {
     let n = s.count()
@@ -48,23 +47,34 @@ priv fn find_contacts(mut s: Sheet) {
         let cx = std.f32.floor(x * inv).to_i32()
         let cy = std.f32.floor(y * inv).to_i32()
         let cz = std.f32.floor(z * inv).to_i32()
-        // Half of the 27 cells, so each pair is met once.
-        for k in 13i32..27i32 {
-            let h = hash_cell(cx + k % 3i32 - 1i32, cy + (k / 3i32) % 3i32 - 1i32, cz + k / 9i32 - 1i32)
-            let a = s.head[h].to_u64()
-            let b = s.head[h + 1u64].to_u64()
-            for q in a..b {
-                let j = s.order[q].to_u64()
-                if k == 13i32 && j <= i { continue }
-                let dx = s.x[j] - x
-                let dy = s.y[j] - y
-                let dz = s.z[j] - z
-                if dx * dx + dy * dy + dz * dz > r2 { continue }
-                let du = s.ru[j] - s.ru[i]
-                let dv = s.rv[j] - s.rv[i]
-                if du * du + dv * dv < near2 { continue }
-                s.pairs.push(i.to_u32())
-                s.pairs.push(j.to_u32())
+        // Half of the 27 cells, so each pair is met once: this cell and the next,
+        // then four rows of three.
+        for k in 0i32..5i32 {
+            let from = match k {
+                0i32 => hash_cell(cx, cy, cz)
+                1i32 => hash_cell(cx - 1i32, cy + 1i32, cz)
+                _ => hash_cell(cx - 1i32, cy + k - 3i32, cz + 1i32)
+            }
+            let wide = if k == 0i32 { 2u64 } else { 3u64 }
+            // A run can pass the end of the table and go on from its start.
+            let to = std.num.min(from + wide, HASH_SIZE)
+            let rest = from + wide - to
+            for part in 0u64..(if rest > 0u64 { 2u64 } else { 1u64 }) {
+                let a = if part == 0u64 { s.head[from].to_u64() } else { 0u64 }
+                let b = if part == 0u64 { s.head[to].to_u64() } else { s.head[rest].to_u64() }
+                for q in a..b {
+                    let j = s.order[q].to_u64()
+                    if k == 0i32 && j <= i && s.cell[j] == s.cell[i] { continue }
+                    let dx = s.x[j] - x
+                    let dy = s.y[j] - y
+                    let dz = s.z[j] - z
+                    if dx * dx + dy * dy + dz * dz > r2 { continue }
+                    let du = s.ru[j] - s.ru[i]
+                    let dv = s.rv[j] - s.rv[i]
+                    if du * du + dv * dv < near2 { continue }
+                    s.pairs.push(i.to_u32())
+                    s.pairs.push(j.to_u32())
+                }
             }
         }
     }
@@ -120,4 +130,101 @@ pub fn Sheet.min_gap(s: Sheet) -> f32 {
         }
     }
     std.f32.sqrt(best)
+}
+
+@inline
+priv fn cell_at(v: f32, inv: f32) -> i32 { std.f32.floor(v * inv).to_i32() }
+
+/// Does the edge p-q pass through the triangle a-b-c?
+priv fn pierces(p: math.Vec3, q: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> bool {
+    let d = q.sub(p)
+    let e = b.sub(a)
+    let f = c.sub(a)
+    let h = d.cross(f)
+    let det = e.dot(h)
+    if std.f32.abs(det) < 1.0e-14f32 { return false }
+    let inv = 1.0f32 / det
+    let s = p.sub(a)
+    let u = s.dot(h) * inv
+    if u < 0.0f32 || u > 1.0f32 { return false }
+    let k = s.cross(e)
+    let v = d.dot(k) * inv
+    if v < 0.0f32 || u + v > 1.0f32 { return false }
+    let t = f.dot(k) * inv
+    t >= 0.0f32 && t <= 1.0f32
+}
+
+/// Count the places where one part of the sheet passes through another: edges of
+/// the drawn triangles that cut a triangle at least `apart` cells away in the
+/// weave. For tests and diagnosis. It allocates and takes a few milliseconds.
+pub fn Sheet.crossings(s: Sheet, apart: u64 = 2u64) -> u64 {
+    // Triangles go into a hashed grid, in every cell that their box touches.
+    let size = s.spacing * 1.5f32
+    let inv = 1.0f32 / size
+    let buckets: Vec<Vec<u32>> = []
+    for _ in 0u64..HASH_SIZE { buckets.push([]) }
+    for r in 0u64..(s.rows - 1u64) {
+        for c in 0u64..(s.cols - 1u64) {
+            for half in 0u64..2u64 {
+                let (a, b, d) = s.corners(r, c, half)
+                let lo = a.min(b).min(d)
+                let hi = a.max(b).max(d)
+                let id = ((r * s.cols + c) * 2u64 + half).to_u32()
+                for z in cell_at(lo.z, inv)..(cell_at(hi.z, inv) + 1i32) {
+                    for y in cell_at(lo.y, inv)..(cell_at(hi.y, inv) + 1i32) {
+                        for x in cell_at(lo.x, inv)..(cell_at(hi.x, inv) + 1i32) { buckets[hash_cell(x, y, z)].push(id) }
+                    }
+                }
+            }
+        }
+    }
+    let total = 0u64
+    let seen: Vec<u32> = []
+    for r in 0u64..s.rows {
+        for c in 0u64..s.cols {
+            let p = s.position(r, c)
+            // The three edges that start here: along the row, down, and the diagonal.
+            for k in 0u64..3u64 {
+                let r2 = if k == 0u64 { r } else { r + 1u64 }
+                if r2 >= s.rows || (k == 0u64 && c + 1u64 >= s.cols) || (k == 2u64 && c == 0u64) { continue }
+                let c2 = if k == 0u64 { c + 1u64 } else if k == 1u64 { c } else { c - 1u64 }
+                let q = s.position(r2, c2)
+                let lo = p.min(q)
+                let hi = p.max(q)
+                seen.clear()
+                for z in cell_at(lo.z, inv)..(cell_at(hi.z, inv) + 1i32) {
+                    for y in cell_at(lo.y, inv)..(cell_at(hi.y, inv) + 1i32) {
+                        for x in cell_at(lo.x, inv)..(cell_at(hi.x, inv) + 1i32) {
+                            for id in buckets[hash_cell(x, y, z)] {
+                                let half = (id & 1u32).to_u64()
+                                let tr = (id / 2u32).to_u64() / s.cols
+                                let tc = (id / 2u32).to_u64() % s.cols
+                                // Cells between the edge and the triangle in the weave.
+                                let dr = if tr > r2 { tr - r2 } else { r.saturating_sub(tr + 1u64) }
+                                let left = std.num.min(c, c2)
+                                let right = std.num.max(c, c2)
+                                let dc = if tc > right { tc - right } else { left.saturating_sub(tc + 1u64) }
+                                if std.num.max(dr, dc) < apart { continue }
+                                let known = false
+                                for old in seen { if old == id { known = true } }
+                                if known { continue }
+                                let (a, b, d) = s.corners(tr, tc, half)
+                                if !pierces(p, q, a, b, d) { continue }
+                                seen.push(id)
+                                total += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// The corners of a drawn triangle: the upper left or lower right half of a cell.
+priv fn Sheet.corners(s: Sheet, r: u64, c: u64, half: u64) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let b = s.position(r, c + 1u64)
+    let d = s.position(r + 1u64, c)
+    if half == 0u64 { (s.position(r, c), b, d) } else { (b, s.position(r + 1u64, c + 1u64), d) }
 }
