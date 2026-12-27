@@ -1075,15 +1075,15 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 12 GPU load failed:", e); }
 
-  // Study 13 (id=12): Relic Compass (Obsidian-Bronze Reliquary Astrolabe Compass, selective bloom)
+  // Study 13 (id=12): Relic Compass (Standalone Obsidian-Bronze Reliquary Astrolabe in void)
   try {
     const code = await fetchWgsl("./study_13_relic_compass.wgsl");
     const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label: "s13-compass" });
     let cached = null, bg = null;
     registry.set(12, {
-      gpu: [504, 896],
-      gpuHi: [756, 1344],
-      evalSize: [360, 640],
+      gpu: [720, 720],
+      gpuHi: [960, 960],
+      evalSize: [480, 480],
       postOverride: {
         crtMask: 0,
         grainStrength: 0.004,
@@ -1099,7 +1099,7 @@ export async function loadGpuStudies(stage) {
           cached = uBuf;
           bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0006, a: 0.0 } }] });
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0003, g: 0.0003, b: 0.0005, a: 0.0 } }] });
         p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
       },
     });
