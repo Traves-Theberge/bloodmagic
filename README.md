@@ -4,7 +4,7 @@
 
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
-434 libraries for UI, graphics, audio, maps and science.<br>
+436 libraries for UI, graphics, audio, maps and science.<br>
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
 [**Playground**](https://voidfab.github.io/bloodmagic/) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
@@ -94,7 +94,7 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 
 ## Package catalog
 
-434 libraries and 10 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
+436 libraries and 10 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
 
 <details>
 <summary><b>Core logic</b> · 208 packages · app plumbing, protocols, storage, maths and simulation</summary>
@@ -382,7 +382,7 @@ In `libs/core`.
 </details>
 
 <details>
-<summary><b>Interface</b> · 82 packages · components, editors, charts and complete workspaces</summary>
+<summary><b>Interface</b> · 84 packages · components, editors, charts and complete workspaces</summary>
 
 In `libs/ui`.
 
@@ -479,6 +479,8 @@ In `libs/ui`.
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | Place devices in an exploded building |
 | [`bm_schematic`](libs/ui/bm_schematic/) | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | Geometry for interactive terrain plates |
+| [`bm_relief`](libs/ui/bm_relief/) | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
+| [`bm_strata_view`](libs/ui/bm_strata_view/) | Orbit a survey, follow equipment and print spatial sections |
 | [`bm_section_view`](libs/ui/bm_section_view/) | Terrain, path and point-cloud sections |
 | [`bm_point_view`](libs/ui/bm_point_view/) | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
@@ -752,7 +754,7 @@ Packages described as "framing" read and write message formats. They don't open 
 
 ## Native examples
 
-115 programs in `examples/`. Run one with `blood run NAME.main`.
+116 programs in `examples/`. Run one with `blood run NAME.main`.
 
 <details>
 <summary><b>Show all examples</b></summary>
@@ -761,7 +763,7 @@ Packages described as "framing" read and write message formats. They don't open 
 | --- | --- |
 | **Start here** | [`form_studio`](examples/form_studio/) · [`chart_studio`](examples/chart_studio/) · [`nodegraph_studio`](examples/nodegraph_studio/) · [`blood_workbench`](examples/blood_workbench/) · [`prism_canvas`](examples/prism_canvas/) · [`field_studies`](examples/field_studies/) |
 | **Interface** | [`chrome_workbench`](examples/chrome_workbench/) · [`code_canvas`](examples/code_canvas/) · [`datagrid_studio`](examples/datagrid_studio/) · [`dock_studio`](examples/dock_studio/) · [`overlay_studio`](examples/overlay_studio/) · [`timeline_studio`](examples/timeline_studio/) · [`devtools_studio`](examples/devtools_studio/) · [`effects_studio`](examples/effects_studio/) · [`signature_showcase`](examples/signature_showcase/) · [`vector_studio`](examples/vector_studio/) · [`portable_type_demo`](examples/portable_type_demo/) · [`gpui_agent_studio`](examples/gpui_agent_studio/) |
-| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`strata_print`](examples/strata_print/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
+| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`strata_print`](examples/strata_print/) · [`spatial_plates`](examples/spatial_plates/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
 | **Graphics and film** | [`prism_studio`](examples/prism_studio/) · [`avatar_studio`](examples/avatar_studio/) · [`hyperfluid_console`](examples/hyperfluid_console/) · [`aetherium_os`](examples/aetherium_os/) · [`photonic_fluid_os`](examples/photonic_fluid_os/) · [`nexus_desktop`](examples/nexus_desktop/) · [`magic_page`](examples/magic_page/) · [`cinema_reel`](examples/cinema_reel/) · [`type_foundry`](examples/type_foundry/) · [`tactile_deck`](examples/tactile_deck/) · [`vfx_stage`](examples/vfx_stage/) · [`shadow_lab`](examples/shadow_lab/) · [`lidar_scan`](examples/lidar_scan/) · [`patch_bay`](examples/patch_bay/) · [`kinetic_board`](examples/kinetic_board/) |
 | **Meridian Archive episodes** | [`signal09`](examples/signal09/) · [`orbital12`](examples/orbital12/) · [`frequency04`](examples/frequency04/) · [`stairwell087`](examples/stairwell087/) · [`mainframe079`](examples/mainframe079/) · [`siteecho`](examples/siteecho/) · [`meridian_vault`](examples/meridian_vault/) · [`blindspot`](examples/blindspot/) · [`microfiche1974`](examples/microfiche1974/) · [`specimen119`](examples/specimen119/) · [`glass_garden`](examples/glass_garden/) · [`invisible_wing`](examples/invisible_wing/) · [`exchange093`](examples/exchange093/) · [`platform04b`](examples/platform04b/) |
 | **Terminal** | [`term_gfx_bench`](examples/term_gfx_bench/) · [`glyphfit_bench`](examples/glyphfit_bench/) · [`glyphfit_studio`](examples/glyphfit_studio/) |
@@ -792,7 +794,7 @@ tools/      Project generator, shader compiler, docs generators and checks
 scripts/    Studio builds and browser checks
 ```
 
-`workspace.blood` lists 568 packages. Nine of them are WebAssembly entry points including the [map decoder](web/map_laz/), [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
+`workspace.blood` lists 573 packages. Eleven of them are WebAssembly entry points including the [map decoder](web/map_laz/), [`field_studies_wasm`](web/field_studies_wasm/), [`instruments_wasm`](web/instruments_wasm/), [`interchange_wasm`](web/interchange_wasm/), [`umbra_wasm`](web/umbra_wasm/), [`field_recorder`](web/field_recorder/), [`field_signals`](web/field_signals/), [`project_workspace`](web/project_workspace/), [`project_workspace_surface`](web/project_workspace_surface/), [`spatial_plates_wasm`](web/spatial_plates/) and [`spatial_plates_surface`](web/spatial_plates_surface/). The other browser packages build on their own, so a root `blood check` doesn't cover them.
 
 ## Contributing
 

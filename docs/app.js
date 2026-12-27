@@ -1455,20 +1455,20 @@ let segments = bm_schematic.section(
     id: "strata_studio",
     cmdId: 74,
     name: "Strata Studio",
-    primitive: "bm_strata + bm_plot",
-    wasmSize: "91.6 KB",
-    wasmBytes: "93,787 B",
+    primitive: "bm_strata_view + bm_relief",
+    preview: "./web_strata_studio/cover.png",
+    wasmSize: "1.55 MB",
+    wasmBytes: "1,550,730 B",
     summary: "Spatial plates · Terrain · Flow",
     metrics: [["Plates", "5"], ["Export", "PNG + SVG"]],
     wgslLines: "Relief · Sections · Halftone",
     href: "./web_strata_studio/",
     tagline: "Orbit a forest of points, cut a section through a city or follow a device through six floors. Open a local GeoTIFF and print a section.",
-    guarantees: "0 WASM imports · WebGL 2 + Canvas",
-    code: `let camera = bm_strata.orbit(-0.58f32, 0.665f32)
-let point = bm_strata.Point {
-    x: 0.2f32, y: 0.1f32, z: 0.3f32
-}
-let screen = camera.project(point)`
+    guarantees: "Blood renderer · Native + WASM",
+    code: `let stage = bm_strata_view.Stage.blackpine(.Layers)
+let _ = stage.move_to(0.30f32, 0.45f32)
+let metres = stage.height()
+let print = stage.svg(true)`
   },
   {
     id: "vision_cv",

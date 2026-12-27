@@ -8,10 +8,10 @@ Start with [Blackpine in layers](../web_strata_studio/?mode=0&view=layers). The 
 
 1. Drag to orbit, Shift-drag to pan and scroll to zoom toward the pointer. On a touch screen, use one finger to orbit and two to pan and pinch. **F** frames the current projection.
 2. Tap the surface or focus the drawing and use the arrow keys. The horizontal trace crosses the ground from west to east. Drag in the profile to inspect a point on that trace. Hold Shift with an arrow key to step ten grid intervals.
-3. Choose **Plan** to look straight down. **Halftone** starts with up to 96 × 96 cells. Each dot encodes a mean. Change the cells per side in the footer or try the [128-cell spectrum](../web_strata_studio/?mode=0&view=matrix&screen=spectrum&cells=128). Select an ink to return to a single color family. The probe and profile still use the original grid. Meridian uses logarithmic contrast to keep low buildings visible.
+3. Choose **Plan** to look straight down. **Halftone** starts with up to 96 × 96 cells. Each dot encodes a mean. Use the minus and plus controls to change the cells per side in the footer or try the [128-cell spectrum](../web_strata_studio/?mode=0&view=matrix&screen=spectrum&cells=128). Select an ink to return to a single color family. The probe and profile still use the original grid. Meridian uses logarithmic contrast to keep low buildings visible.
 4. Select a two-tone swatch to change ink. **H** toggles the annotations. **Save PNG** renders the current composition with a 3,840 px long edge. Use **Prints** or **P** for a separate vector drawing in graphite or warm paper. An SVG has a fixed viewpoint, your ink and section, and its own scale and credits.
 
-Use **1** through **4** to switch projections, **Space** to toggle orbit and **?** for details. Reduced motion removes automatic orbit and goes straight to each projection. A link retains the plate, view, ink, screen settings, annotations and selected station tag or route. Camera gestures are local to the session.
+Use **1** through **4** to switch projections, **Space** to toggle orbit and **?** for details. Reduced motion removes automatic orbit and goes straight to each projection. The system preference and [reduced motion in a shared link](../web_strata_studio/?mode=1&reduced=1) both apply. A link retains the plate, view, ink, screen settings, annotations and selected station tag or route. Camera gestures are local to the session.
 
 ## Choose what to measure
 
@@ -21,7 +21,7 @@ Use **1** through **4** to switch projections, **Space** to toggle orbit and **?
 
 ## Make a plate from a local survey
 
-Open [Local terrain](../web_strata_studio/?mode=5) with the **+** control or **O**. Try the crater sample, drop a file on the drawing or choose **Open GeoTIFF**. The browser reads your file in this tab. The title, coordinates and file contents stay out of the URL. PNG and SVG files you download can include the title, grid information and measurements.
+Open [Local terrain](../web_strata_studio/?mode=5) with the **+** control or **O**. Try the crater sample, drop a file on the drawing or choose **Open GeoTIFF**. The browser reads your file in this tab. The input limit is 256 MiB. An invalid replacement leaves the last usable grid available. The title, coordinates and file contents stay out of the URL. PNG and SVG files you download can include the title, grid information and measurements.
 
 1. Choose a single elevation band with square pixels, north up and a metric UTM grid. The reader accepts WGS 84, NAD83 and NAD83(2011) UTM zones supported by the field tools. The original projection is preserved. The sheet measures distances on the grid.
 2. Confirm the height unit. The reader honors tagged metres, feet or US survey feet. Choose the unit when the file omits it. The plate reports metres with the source vertical reference.
@@ -59,47 +59,75 @@ let world = camera.unproject(screen)
 
 For a sampled plate, center the horizontal grid on the origin with side length one and divide heights by the same physical span. Store samples in row order from north to south. Use `Plate.pick` to find the nearest visible triangle, or `Plate.on_layer` for a horizontal plane. `surface` accepts coordinates from zero to one, including both outer edges. `section` writes alternating coordinate and height pairs into a buffer of `4 * width - 2` floats. The extra samples preserve the break across each triangle diagonal.
 
-The native example and the browser call the same `relief_svg` function. The command below places the probe 190 m east and 185 m south of the northwest corner.
+The desktop viewer, the browser and the small print example all call `relief_svg`. The command below places the probe 190 m east and 185 m south of the northwest corner.
 
 ```sh
 blood build strata_print.main --dev -o /tmp/strata_print
 /tmp/strata_print --paper --probe 190 185 > /tmp/blackpine.svg
 ```
 
-## Embed a plate
+## Use the shared viewer
 
-The browser host separates the geometry canvas from the annotation canvas. Both should fill the same positioned container, with the annotation canvas on top. From a sibling studio under `docs`, the following module draws a static plate and keeps it fitted to that container.
+The [plate viewer](../api/bm_strata_view.html) owns the scene, camera, controls, hit testing and exports on both platforms. Use a `Stage` for an instrument inside your own panel. A complete `Viewer` adds the tabs, dialogs, desktop and touch gestures and keyboard navigation. The [relief renderer](../api/bm_relief.html) provides the depth buffer, mesh and projected marks for custom panels.
 
-```js
-import {strata} from "../web_strata_studio/kernel.js"
-import {Stage} from "../web_strata_studio/stage.js"
-import {ridge} from "../web_strata_studio/ridge.js"
+```blood
+let stage = bm_strata_view.Stage.blackpine(.Layers)
+let _ = stage.move_to(0.30f32, 0.45f32)
+let elevation = stage.height()
+let vector = stage.svg(true)
+```
 
-const field = await strata()
-const model = document.querySelector("#model")
-const marks = document.querySelector("#marks")
-const stage = new Stage(field, model, marks)
-stage.load(ridge(field), "layers", "blue")
-stage.paint()
-const size = new ResizeObserver(() => stage.paint())
-size.observe(model)
+Pass the same board and panel to `stage.paint(mut board, panel, moving)` on each draw. Use physical pixel coordinates for `pick`. Passing `true` while dragging reduces drawing density. Paint once more with `false` for a settled view. The probe samples the original grid at both densities.
 
-function unmount() {
-  size.disconnect()
-  stage.dispose()
-  field.dispose()
+A local field can also be drawn without the studio file picker. The inputs below select the same pixel centres as the sample crater plate. A known unit in the file takes precedence. On an untagged grid, use 9001 for metres, 9002 for feet or 9003 for US survey feet.
+
+```blood
+fn relief(data:[u8]) -> bm_strata_view.Stage fails {bm_strata_view.Issue} {
+    let selection = bm_strata_view.Selection {x:99, y:99, side:1003, unit:9001}
+    bm_strata_view.Stage.survey(data, selection, "Crater section", .Layers)?
 }
 ```
 
-Create a separate kernel for each concurrently visible field. Use `stage.inspect(u, v)` to move the cut without repeating the geometry pass and `await stage.png()` to get a PNG blob. A host that changes camera or palette settings calls `stage.paint()` afterward. The standalone studio adds its own gestures, navigation and download controls.
+## Run on the desktop
+
+From the repository root, build the example with Blood 0.0.24. Without an output option it opens a window. Use `--assets DIR` if you keep the contents of `docs` somewhere else. The desktop file chooser uses macOS. The command-line file options work without it.
+
+```sh
+blood build spatial_plates.main --release --opt 3 -o /tmp/spatial_plates
+/tmp/spatial_plates --query '?mode=2&view=flow&tag=CAM-202'
+/tmp/spatial_plates --terrain docs/web_map_studio/data/rim-elevation.tif \
+  --window 99 99 1003 --unit m --title "Crater section" \
+  --query '?view=layers&ink=blue' --plate /tmp/crater.png
+/tmp/spatial_plates --query '?mode=0&view=plan' --svg /tmp/forest.svg --paper
+```
+
+- `--png PATH` captures the entire viewer at the requested `--width` and `--height`.
+- `--plate PATH` renders only the drawing. The long edge defaults to 3,840 pixels. Override it with `--edge` from 64 to 4,096 pixels.
+- `--svg PATH` prints terrain or city sections. Add `--paper` for the light edition.
+- `--smoke` checks keyboard and pointer input using a headless window and reads back three frames.
+
+## Embed a plate
+
+Embed Strata in an iframe. The [desktop and browser source](https://github.com/voidfab/bloodmagic/tree/main/libs/ui/bm_strata_view) shares the same selection, geometry, drawing and export code. The old JavaScript `Stage`, geometry canvas and separate annotation canvas have been retired. Replace those imports with a Blood `Stage` in an application, or an iframe on a website. Existing sample links still work. The old `renderer` option is ignored.
+
+```html
+<iframe title="Blackpine layers" loading="lazy"
+  src="https://voidfab.github.io/bloodmagic/web_strata_studio/?mode=0&amp;view=layers"
+  width="100%" height="600"></iframe>
+```
+
+A page opens with the viewer and three fonts. Station then requests its blueprint. Crater rim requests a GeoTIFF and a compressed LAS file. Relay requests its places, night imagery and elevation grid. A late reply cannot replace a newer selection. Opening a local file does not send it to a server.
 
 ## Rebuild and verify
 
-The browser uses WebGL 2 with a Canvas fallback. [Force the software renderer](../web_strata_studio/?renderer=canvas) to compare paths. Both share the Blood projection, sections and picks. The host loads the survey and globe samples on demand. Run the browser check against a server serving the contents of `docs` with Playwright Core and Chrome installed.
+The browser build imports one synchronous pixel submission function. The shared loader forwards input and transfers files. For the last command, serve the contents of `docs` and use the [temporary Playwright setup](?read=industrial-components).
 
 ```sh
-blood test bm_strata --timeout 180
+blood test bm_strata bm_relief bm_strata_view spatial_plates_wasm --timeout 180
 sh scripts/build_strata_wasm.sh
-node --test scripts/check_strata_studio.mjs
 node scripts/check_strata_browser.cjs http://127.0.0.1:8000/
 ```
+
+To reproduce the Playground image, run the desktop build above with `--width 1240 --height 878 --query '?view=layers&ink=blue' --plate docs/web_strata_studio/cover.png --edge 1240`.
+
+For a local profile, use `/tmp/spatial_plates --memory --frames /tmp/plates.csv > /tmp/plates-memory.csv`. The replay opens each sample eight times from in-memory bytes, changes the camera and probe, resizes across three viewports and checks that idle calls do not repaint. The first CSV records draw and synchronous presentation times in nanoseconds. The adjacent `.switch.csv` also counts scene setup. The memory log records the RGBA size and the process peak RSS at 65 checkpoints. That peak includes the native window and other process memory.

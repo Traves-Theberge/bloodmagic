@@ -1,0 +1,207 @@
+namespace bm_strata_view
+
+/// A spatial plate can be used without the studio controls. All measurement
+/// and camera state is owned here. Render on the same Board between calls.
+pub struct Stage {
+    priv scene:Scene
+    priv pose:Pose
+    priv view:View
+    priv probe:Probe
+    priv cells:Cells
+    priv palette:Palette
+    priv spectral:bool=false
+    priv annotated:bool=true
+    priv depth:bm_relief.Depth
+    priv cache:bm_folio.Layer
+    priv frame:Option<bm_folio.Panel>=.None
+    priv draws:u64=0
+    priv device:u64=0
+    priv flight:Option<Flight>=.None
+    priv sample:u64=180
+    priv animation:Option<Transition>=.None
+    priv turning:bool=false
+    priv last:f64=0.0
+}
+
+fn Stage.load(move s:Scene,view:View) -> Stage {
+    let p=home(s,view)
+    let probe=Probe.new(s.grid,s.u,s.v)
+    let cells=Cells.new(s.grid,96,s.place==.Meridian)
+    let palette=s.palette
+    let device=if s.campus is .Some(c) {c.selected} else {0u64}
+    Stage {scene:move s,pose:p,view,device,probe:move probe,cells:move cells,palette,
+        depth:bm_relief.Depth.new(),cache:bm_folio.Layer.empty()}
+}
+
+pub fn Stage.blackpine(view:View=.Relief) -> Stage {
+    Stage.load(blackpine(),if view==.Flow {.Relief} else {view})
+}
+
+pub fn Stage.pose(s:Stage) -> Pose {s.pose.clone()}
+pub fn Stage.place(s:Stage) -> Place {s.scene.place}
+pub fn Stage.projection(s:Stage) -> View {s.view}
+pub fn Stage.height(s:Stage) -> f64 {
+    if s.flight is .Some(p) {return p.samples[s.sample]}
+    if s.scene.campus is .Some(c) {return c.devices[s.device].mount}
+    s.scene.grid.zero+s.scene.grid.span*s.probe.z.to_f64()
+}
+pub fn Stage.position(s:Stage) -> (f32,f32) {(s.probe.u,s.probe.v)}
+pub fn Stage.section(s:Stage) -> [f32] {s.probe.points.view_of()}
+pub fn Stage.paint_count(s:Stage) -> u64 {s.draws}
+
+/// Recompute the section only when its row changes. The exact probe and
+/// section always use the original grid, including in halftone mode.
+pub fn Stage.move_to(mut s:Stage,u:f32,v:f32) -> bool {
+    if s.scene.grid.n==0 {return false}
+    if !(u>=0.0f32 && u<=1.0f32 && v>=0.0f32 && v<=1.0f32) {return false}
+    s.probe.set(s.scene.grid,u,v)
+    true
+}
+
+pub fn Stage.pick(mut s:Stage,b:bm_folio.Panel,at:bm_folio.Point) -> bool {
+    if !b.bounds().has(at) {return false}
+    s.stop()
+    if s.in_profile(b,at) {return s.scrub(b,at)}
+    let w=projection(b,s.pose,s.scene.place)
+    if s.scene.place==.Relay {return s.relay_pick(w,at)}
+    if s.scene.campus is .Some(c) {
+        let next=c.select(w,s.pose,s.device,at,s.annotated)
+        return s.choose(next)
+    }
+    let g=s.scene.grid
+    if g.n==0 {return false}
+    let x=at.x.to_f32()
+    let y=at.y.to_f32()
+    let pos=if s.pose.matrix>0.999 {w.camera.sheet(x,y,0.0f32)}
+        else {w.camera.pick(g.z,g.n.to_u32(),x,y)}
+    let .Some(p)=pos else {return false}
+    s.move_to(p.x+0.5f32,p.y+0.5f32)
+}
+
+pub fn Stage.set_view(mut s:Stage,view:View) -> bool {
+    if view==.Flow && s.scene.place!=.Station {return false}
+    s.animation=.None
+    s.turning=false
+    s.view=view
+    s.pose=home(s.scene,view,s.flight)
+    s.frame=.None
+    true
+}
+
+pub fn Stage.set_palette(mut s:Stage,palette:Palette) {
+    s.palette=palette
+    s.spectral=false
+    s.frame=.None
+}
+
+pub fn Stage.set_labels(mut s:Stage,visible:bool) {s.annotated=visible}
+
+pub fn Stage.screen(mut s:Stage,count:u64,spectral:bool) -> bool {
+    if s.scene.grid.n==0 || count<2 || count>192 {return false}
+    if s.cells.n!=count {s.cells=Cells.new(s.scene.grid,count,s.scene.place==.Meridian)}
+    s.spectral=spectral
+    s.frame=.None
+    true
+}
+
+fn same(a:bm_folio.Panel,b:bm_folio.Panel) -> bool {
+    a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h && a.scale==b.scale
+}
+
+priv fn Stage.art(mut s:Stage,mut d:bm_surface.Board,w:Window,moving:bool,save:bool) {
+    let b=w.panel
+    if save && !moving && s.frame is .Some(last) && same(last,b) {
+        if d.c.restore(s.cache) {return}
+    }
+    s.frame=.None
+    let ink=s.palette.ink()
+    d.c.fill(b.bounds(),0x030507)
+    if s.scene.campus is .Some(c) {
+        if save {decks(mut s.depth,mut d.c,c,s.device,w,s.pose,ink)}
+        else {
+            let plane=bm_relief.Depth.new()
+            decks(mut plane,mut d.c,c,s.device,w,s.pose,ink)
+        }
+    } else if s.scene.earth is .Some(world) {
+        if save {globe(mut s.depth,mut d.c,w,s.pose,world,ink,moving)}
+        else {
+            let plane=bm_relief.Depth.new()
+            globe(mut plane,mut d.c,w,s.pose,world,ink,false)
+        }
+    } else if s.pose.matrix>0.999 {
+        s.cells.paint(mut d.c,w.camera,ink,s.spectral)
+    } else {
+        if save {compose(mut s.depth,mut d.c,s.scene,w,s.pose,ink,moving)}
+        else {
+            let plane=bm_relief.Depth.new()
+            compose(mut plane,mut d.c,s.scene,w,s.pose,ink,false)
+        }
+    }
+    s.draws+=1
+    if save && !moving {
+        d.c.capture_into(b.bounds(),mut s.cache)
+        s.frame=.Some(b)
+    }
+}
+
+priv fn Stage.draw(mut s:Stage,mut d:bm_surface.Board,b:bm_folio.Panel,moving:bool,save:bool) {
+    if b.w<=0.0 || b.h<=0.0 || b.scale<=0.0 {return}
+    let w=projection(b,s.pose,s.scene.place)
+    let old=d.c.clip(b.bounds())
+    s.art(mut d,w,moving,save)
+    let ink=s.palette.ink()
+    if s.scene.campus is .Some(c) {
+        if s.pose.flow>0.44 {
+            register_flow(mut d,w.panel,s.scene.title,c,s.device,s.pose,ink,s.annotated)
+        } else if s.annotated {
+            heading(mut d,w,s.scene,s.pose,ink)
+            equipment(mut d,w,c,s.device,s.pose,ink)
+        }
+        if s.annotated || s.pose.flow>0.44 {
+            marker(mut d.c,anchor(w,s.pose,c.devices[s.device]),w.panel.scale,ink.signal)
+        }
+    } else if s.scene.earth is .Some(world) && s.flight is .Some(path) {
+        routes(mut d,w,s.pose,world,path,s.sample,ink,s.annotated)
+    } else if s.annotated {
+        guides(mut d,w,s.scene,s.pose,ink)
+        trace(mut d,w,s.probe,s.scene,s.pose,ink)
+        heading(mut d,w,s.scene,s.pose,ink)
+        legend(mut d,w,s.scene,s.probe,s.cells,s.pose,ink,s.spectral)
+        reading(mut d,w,s.scene,s.probe,ink)
+    }
+    let _=d.c.clip(old)
+}
+
+/// Moving views use a lower drawing density and skip the stationary cache.
+/// Call once more with moving=false after the pointer or camera settles.
+pub fn Stage.paint(mut s:Stage,mut d:bm_surface.Board,b:bm_folio.Panel,moving:bool=false) {
+    s.draw(mut d,b,moving,true)
+}
+
+/// A print owns its temporary canvas and depth plane. It leaves no 4K
+/// surface in the interactive cache. The plate keeps its original framing.
+pub fn Stage.png(mut s:Stage,mut d:bm_surface.Board,b:bm_folio.Panel,long_edge:u64=3840) -> Option<Vec<u8>> {
+    if long_edge<64 || long_edge>4096 || !(b.w>=1.0 && b.h>=1.0) {return .None}
+    let factor=long_edge.to_f64()/std.f64.max(b.w,b.h)
+    let width=std.f64.round(b.w*factor).to_u64()
+    let height=std.f64.round(b.h*factor).to_u64()
+    let .Some(page)=bm_folio.Canvas.new(width,height) else {return .None}
+    let saved=d.begin_sheet(move page)
+    let frame=bm_folio.Panel {x:0.0,y:0.0,w:b.w,h:b.h,scale:factor}
+    s.draw(mut d,frame,false,false)
+    let output=d.finish_sheet(move saved)
+    .Some(output.into_png(300))
+}
+
+/// A vector print uses physical grid units and an independent fixed
+/// projection. The selected sample, ink and labels belong to the plate.
+pub fn Stage.svg(s:Stage,paper:bool=false) -> Option<str> {
+    let g=s.scene.grid
+    if g.n==0 {return .None}
+    let ink:bm_strata.Ink=match s.palette {
+        .Cobalt=>.Cobalt,.Silver=>.Silver,.Amber=>.Amber,.Glacier=>.Glacier
+    }
+    let edition=bm_strata.Edition {title:s.scene.title.clone(),credit:s.scene.source.clone(),
+        span_m:g.span.to_f32(),datum_m:g.zero.to_f32(),u:s.probe.u,v:s.probe.v,ink,paper}
+    bm_strata.relief_svg(g.z,g.n.to_u32(),edition)
+}

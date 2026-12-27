@@ -1,0 +1,148 @@
+namespace bm_strata_view
+
+@derive(Copy)
+struct Finger {id:u32,p:bm_folio.Point}
+
+@derive(Copy,Eq)
+enum Action {Idle,Button,Tap,Orbit,Pan,Profile,Flow,Pinch,Crop}
+
+struct Hands {
+    mode:Action=.Idle
+    one:Option<Finger>=.None
+    two:Option<Finger>=.None
+    target:Option<bm_surface.Target>=.None
+    start:bm_folio.Point=bm_folio.pt(0.0,0.0)
+}
+
+fn Hands.dragging(h:Hands) -> bool {h.mode==.Orbit || h.mode==.Pan || h.mode==.Pinch}
+
+fn Viewer.press(mut a:Viewer,f:Finger,shift:bool) {
+    if a.pointer.one is .Some(first) {
+        if a.pointer.mode!=.Button && a.pointer.mode!=.Crop && a.pointer.mode!=.Flow && first.id!=f.id && a.pointer.two is .None {
+            a.pointer.two=.Some(f)
+            a.pointer.mode=.Pinch
+        }
+        return
+    }
+    a.focus=.None
+    a.dirty=true
+    let .Some(t)=a.d.hit(f.p) else {
+        if a.menu!=.None {a.open(.None)}
+        return
+    }
+    a.pointer.one=.Some(f)
+    a.pointer.target=.Some(t)
+    a.pointer.start=f.p
+    if t.id==PLATE {
+        a.stage.stop()
+        let b=layout(a.d).plate
+        if a.stage.view==.Flow {a.pointer.mode=.Flow}
+        else if a.stage.in_profile(b,f.p) {
+            a.pointer.mode=.Profile
+            let _=a.stage.scrub(b,f.p)
+            a.sync()
+        } else {a.pointer.mode=if shift {.Pan} else {.Tap}}
+    } else if t.id==FRAME {
+        a.pointer.mode=.Crop
+        a.crop(t,f.p)
+    } else {a.pointer.mode=.Button}
+}
+
+fn Viewer.drag(mut a:Viewer,f:Finger) {
+    let .Some(first)=a.pointer.one else {return}
+    let b=layout(a.d).plate
+    if a.pointer.two is .Some(second) {
+        if first.id!=f.id && second.id!=f.id {return}
+        let one=if first.id==f.id {f} else {first}
+        let two=if second.id==f.id {f} else {second}
+        let p=first.p.mix(second.p,0.5)
+        let q=one.p.mix(two.p,0.5)
+        let scale=std.f64.max(1.0,one.p.distance(two.p))/std.f64.max(1.0,first.p.distance(second.p))
+        let _=a.stage.zoom(b,p,scale)
+        let _=a.stage.pan(b,q.x-p.x,q.y-p.y)
+        a.pointer.one=.Some(one)
+        a.pointer.two=.Some(two)
+        a.dirty=true
+        return
+    }
+    if f.id!=first.id {return}
+    a.pointer.one=.Some(f)
+    if a.pointer.mode==.Tap && f.p.distance(a.pointer.start)>4.0*b.scale {a.pointer.mode=.Orbit}
+    let dx=f.p.x-first.p.x
+    let dy=f.p.y-first.p.y
+    match a.pointer.mode {
+        .Pan=>{a.dirty=a.stage.pan(b,dx,dy) || a.dirty},
+        .Orbit=>{a.dirty=a.stage.orbit(b,dx,dy) || a.dirty},
+        .Profile=>{let _=a.stage.scrub(b,f.p);a.sync()},
+        .Crop=>{if a.pointer.target is .Some(t) {a.crop(t,f.p)}},
+        _=>{}
+    }
+}
+
+fn Viewer.release(mut a:Viewer,f:Finger,cancel:bool) {
+    let .Some(first)=a.pointer.one else {return}
+    if a.pointer.two is .Some(second) {
+        if first.id!=f.id && second.id!=f.id {return}
+        let keep=if f.id==first.id {second} else {first}
+        a.pointer=Hands {mode:.Pan,one:.Some(keep),start:keep.p}
+        a.dirty=true
+        return
+    }
+    if first.id!=f.id {return}
+    let h=std.mem.replace(mut a.pointer,Hands {})
+    a.dirty=true
+    if cancel {return}
+    if h.mode==.Button {
+        if h.target is .Some(t) && t.has(f.p) {a.action(t.id,t.index)}
+        return
+    }
+    let b=layout(a.d).plate
+    if h.mode==.Tap || h.mode==.Flow {
+        if h.mode==.Flow || f.p.distance(h.start)<=5.0*b.scale {
+            let _=a.stage.pick(b,f.p)
+            a.sync()
+        }
+    } else if h.mode==.Profile {
+        let _=a.stage.scrub(b,f.p)
+        a.sync()
+    } else if h.mode==.Crop && h.target is .Some(t) {a.crop(t,f.p)}
+}
+
+fn hover_button(d:bm_surface.Board,at:Option<bm_folio.Point>) -> (u32,u64) {
+    if at is .Some(p) && d.hit(p) is .Some(h) {return (h.id,h.index)}
+    (0,0)
+}
+
+@derive(Copy,Eq)
+pub enum Pointer {Mouse,Touch}
+
+/// Phase 0 move, 1 down, 2 up, 3 cancel and 4 leave. Only two contacts
+/// participate in a pinch. A late release from a third contact is ignored.
+pub fn Viewer.pointer_event(mut a:Viewer,phase:u32,x:f64,y:f64,shift:bool=false,id:u32=0,source:Pointer=.Mouse) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {return}
+    let f=Finger {id,p:bm_folio.pt(x,y)}
+    let hover:Option<bm_folio.Point>=if source==.Touch || phase>=3 {.None} else {.Some(f.p)}
+    let (before,old)=hover_button(a.d,a.hover)
+    let (next,index)=hover_button(a.d,hover)
+    if before!=next || old!=index {a.dirty=true}
+    a.hover=hover
+    match phase {
+        0=>a.drag(f),
+        1=>a.press(f,shift),
+        2=>a.release(f,false),
+        3=>a.release(f,true),
+        _=>{}
+    }
+}
+
+pub fn Viewer.wheel(mut a:Viewer,x:f64,y:f64,dy:f64,mode:u32=0) {
+    if !std.f64.is_finite(dy) || dy==0.0 {return}
+    if a.menu==.Origin || a.menu==.Destination {a.browse_page(dy<0.0);return}
+    if a.menu!=.None {return}
+    let b=layout(a.d).plate
+    let point=bm_folio.pt(x,y)
+    if !b.bounds().has(point) {return}
+    let unit=if mode==1 {14.0} else if mode==2 {300.0} else {1.0}
+    let factor=std.f64.exp(-0.0018*bm_folio.clamp(dy*unit,-120.0,120.0))
+    if a.stage.zoom(b,point,factor) {a.dirty=true}
+}
