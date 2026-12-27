@@ -1105,22 +1105,51 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 13 GPU load failed:", e); }
 
-  // Study 14 (id=13): Crimson Crest
+  // Study 14 (id=13): Crimson Crest — Nocturne Reliquary Escutcheon (2-pass carved obsidian-iron shield + crepuscular aura)
   try {
     const code = await fetchWgsl("./study_14_crimson_crest.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s14-crest" });
-    let cached = null, bg = null;
+    const crestPipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_crest", stdlib: true, label: "s14-crest" });
+    const auraPipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_aura", stdlib: true, label: "s14-aura" });
+    let cachedU = null, cachedCrestView = null, crestBG = null, auraBG = null;
     registry.set(13, {
       gpu: [512, 718],
       gpuHi: [768, 1076],
       evalSize: [360, 504],
-      record(enc, sceneView, uBuf) {
-        if (cached !== uBuf) {
-          cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.90,
+        bloomStrength: 0.30,
+        caStrength: 0.00040,
+        exposure: 1.02,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const slab = stage.getTempTarget("s14-crest", rw, rh);
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          crestBG = dev.createBindGroup({ layout: crestPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          cachedCrestView = null;
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.0025, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        if (cachedCrestView !== slab.view) {
+          cachedCrestView = slab.view;
+          auraBG = dev.createBindGroup({
+            layout: auraPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: slab.view },
+              { binding: 2, resource: stage.sampler },
+            ],
+          });
+        }
+        const p1 = enc.beginRenderPass({ colorAttachments: [{ view: slab.view, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0004, b: 0.0007, a: 0 } }] });
+        p1.setPipeline(crestPipe); p1.setBindGroup(0, crestBG); p1.draw(3); p1.end();
+
+        const p2 = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0004, b: 0.0007, a: 0 } }] });
+        p2.setPipeline(auraPipe); p2.setBindGroup(0, auraBG); p2.draw(3); p2.end();
       },
     });
   } catch (e) { console.warn("Study 14 GPU load failed:", e); }
