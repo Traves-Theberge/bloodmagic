@@ -725,18 +725,18 @@ step_studio(dt_ms);`
   {
     id: "ocean_vol",
     cmdId: 22,
-    name: "Ocean & Volumetric Studio",
-    primitive: "bm_water_fft + bm_mesh_ops + bm_volumetrics + bm_mcp_server",
-    wasmSize: "17.1 KB",
-    wasmBytes: "17,499 B",
-    gpuMs: "1.01 ms",
-    wgslLines: "FFT Ocean + God-Rays + Loop/QEM Arch + MCP 2024-11-05",
+    name: "Slow Water",
+    primitive: "bm_water_fft + bm_sky_atmos",
+    wasmSize: "957 KB",
+    wasmBytes: "957 KB",
+    wgslLines: "A long-exposure sea",
+    summary: "A long-exposure sea",
+    metrics: [["Waves", "JONSWAP spectrum"], ["Export", "Photograph"]],
+    preview: "./covers/ocean_vol.webp",
     href: "./web_ocean_vol/",
-    tagline: "Abyssal FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch & live MCP JSON-RPC 2.0 console.",
-    guarantees: "caps: [] · 0 WASM imports · 35 exports · 1.01 ms Metal",
-    code: `// web_ocean_vol — zero-import ocean + volumetrics + MCP
-set_wind(16.5); set_cloud_cov(0.56);
-mcp_exec("tools/list");`
+    tagline: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_water_fft`
   },
   {
     id: "terrain_audio",
@@ -1244,8 +1244,8 @@ set_mode(0); step_studio(0.016);`
     cmdId: 63,
     name: "One Orbit",
     primitive: "bm_orbit_sgp4",
-    wasmSize: "832 KB",
-    wasmBytes: "832 KB",
+    wasmSize: "1002 KB",
+    wasmBytes: "1002 KB",
     wgslLines: "Earth and one satellite",
     summary: "Earth and one satellite",
     metrics: [["Try", "Drag the satellite"], ["Presets", "Molniya and others"]],

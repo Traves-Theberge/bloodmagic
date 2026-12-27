@@ -117,7 +117,7 @@
     { slug: "web_motion_comp", title: "Motion Comp Studio", pkg: "bm_compositor_nodes", desc: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope." },
     { slug: "web_net_proto", title: "Net Proto Studio", pkg: "bm_http_codec", desc: "HTTP/1.1 & WS framing w/ smuggling guards, DNS compression DoS guards, PCAP/BPF-lite flows & 3-hop AIMD/GE net sim." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
-    { slug: "web_ocean_vol", title: "Ocean & Volumetric Studio", pkg: "bm_water_fft", desc: "FFT storm ocean, twilight god-rays, subdivided sculptural arch & MCP 2024-11-05 console." },
+    { slug: "web_ocean_vol", title: "Slow Water", pkg: "bm_water_fft", desc: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph." },
     { slug: "web_optics_glass", title: "Optics Glass", pkg: "bm_optics", desc: "WGSL liquid glass refraction and Fresnel dispersion." },
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },

@@ -630,9 +630,8 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     }
     pane(262,28,126,119,"SHADER GRAPH");
     list(272,76,100,["SDF","ALBEDO","OCCLUSION"]);
-  } else if (id === "ocean_vol" || id === "terrain_audio") {
+  } else if (id === "terrain_audio") {
     grid();
-    const ocean = id === "ocean_vol";
     for (let j=0; j<21; j++) {
       const y = j/20;
       ctx.beginPath();
@@ -640,13 +639,13 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
         const x = i/100;
         const wave = Math.sin(20*x+5*y-t*1.5)+.65*Math.cos(32*x-9*y-t);
         const ridge = Math.exp(-((x-.43-.13*y)**2)*23)*(44+8*Math.cos(11*x+3*y));
-        ctx.lineTo(200+(x-.5)*(260+134*y), 73+y*74-(ocean ? 14*wave : ridge+6*wave));
+        ctx.lineTo(200+(x-.5)*(260+134*y), 73+y*74-ridge-6*wave);
       }
       ctx.strokeStyle = j===13 ? accent : j%4===0 ? accent2 : muted+"6b";
       ctx.lineWidth = j===13 ? 2 : 1;
       ctx.stroke();
     }
-    if (!ocean) trace(248,8,124,42,ok,0);
+    trace(248,8,124,42,ok,0);
   } else if (id === "csg_nav") {
     grid();
     for (const [x,y,w,h] of [[85,11,54,83],[201,76,53,89],[305,30,57,52]]) {

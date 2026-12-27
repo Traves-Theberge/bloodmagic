@@ -36,8 +36,6 @@ const StudioAvailability = (() => {
     bm_reaction_fx: ["web_xpbd_motion", 2, "Gray–Scott"],
     bm_avatar_director: ["web_avatar_voxel", 1, "Avatar gaze"],
     bm_shader_graph: ["web_avatar_voxel", 2, "Shader graph"],
-    bm_volumetrics: ["web_ocean_vol", 2, "Clouds & rays"],
-    bm_mesh_ops: ["web_ocean_vol", 3, "Arch mesh"],
     bm_bvh_accel: ["web_terrain_audio", 1, "BVH raycast"],
     bm_audio_graph: ["web_terrain_audio", 2, "Audio graph"],
     bm_layout_flex: ["web_terrain_audio", 3, "Flexbox"],
