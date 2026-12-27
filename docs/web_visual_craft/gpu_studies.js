@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2394,6 +2394,48 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 24 GPU load failed:", e); }
+
+  // Study 25 (id=24): Blood Moon Pillar (abyssal solar eclipse, backlit storm cathedral,
+  // vertical bleeding light pillar with diffraction beads, band-limited blood sea & drifting embers)
+  try {
+    const code = await fetchWgsl("./study_25_blood_moon_pillar.wgsl");
+    const scenePipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_scene", stdlib: true, label: "s25-scene" });
+    const motePipe = stage.createPipeline(code, { vsEntry: "vs_mote", fsEntry: "fs_mote", stdlib: true, additive: true, label: "s25-mote" });
+    let cached = null, sceneBG = null, moteBG = null;
+    registry.set(24, {
+      gpu: [512, 768],
+      gpuHi: [768, 1152],
+      evalSize: [384, 576],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0028,
+        selectiveBloom: true,
+        bloomThreshold: 1.15,
+        bloomStrength: 0.22,
+        caStrength: 0.00026,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          sceneBG = dev.createBindGroup({ layout: scenePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          moteBG = dev.createBindGroup({ layout: motePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: sceneView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0.00025, g: 0.0, b: 0.0, a: 0.0 },
+          }],
+        });
+        p.setPipeline(scenePipe); p.setBindGroup(0, sceneBG); p.draw(3);
+        p.setPipeline(motePipe); p.setBindGroup(0, moteBG); p.draw(6, 260);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 25 GPU load failed:", e); }
 
   return registry;
 }
