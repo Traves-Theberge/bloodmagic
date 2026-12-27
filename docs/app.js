@@ -2149,6 +2149,27 @@ function buildShowcaseCards() {
       </article>
     `;
   }).join("");
+
+  // Gallery actions are usable as soon as their cards are visible, even
+  // while the independent playground module is still downloading.
+  grid.addEventListener("click", (e) => {
+    const flip = e.target.closest(".btn-card-flip");
+    if (flip) {
+      const card = flip.closest(".showcase-card");
+      card.classList.toggle("inspecting");
+      updateCardAction(card);
+      return;
+    }
+    const mount = e.target.closest(".btn-mount-frame");
+    if (mount) {
+      mountShowcaseFrame(mount.dataset.showcase);
+    }
+  });
+
+  document.getElementById("btn-mount-all").addEventListener("click", () => {
+    for (const sc of SHOWCASES) mountShowcaseFrame(sc.id);
+  });
+  document.getElementById("btn-unmount-all").addEventListener("click", unmountAllFrames);
 }
 
 function mountShowcaseFrame(scId) {
@@ -2996,25 +3017,6 @@ function bindEvents() {
     const row = e.target.closest(".fuzzy-row[data-cmd]");
     if (row) executeCommand(Number(row.dataset.cmd));
   });
-
-  document.getElementById("showcase-grid").addEventListener("click", (e) => {
-    const flip = e.target.closest(".btn-card-flip");
-    if (flip) {
-      const card = flip.closest(".showcase-card");
-      card.classList.toggle("inspecting");
-      updateCardAction(card);
-      return;
-    }
-    const mount = e.target.closest(".btn-mount-frame");
-    if (mount) {
-      mountShowcaseFrame(mount.dataset.showcase);
-    }
-  });
-
-  document.getElementById("btn-mount-all").addEventListener("click", () => {
-    for (const sc of SHOWCASES) mountShowcaseFrame(sc.id);
-  });
-  document.getElementById("btn-unmount-all").addEventListener("click", unmountAllFrames);
 
   document.getElementById("arch-filter-group").addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn[data-cat]");

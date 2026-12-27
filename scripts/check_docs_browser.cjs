@@ -126,6 +126,39 @@ async function checkWorkspace(page) {
   assert.equal((await state()).running, false, "Reset or tab selection resumed motion");
 }
 
+async function checkGalleryBoot(page, transferTime) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const core = "**/playground_core.wasm";
+  const pause = async route => {
+    await held;
+    await route.continue();
+  };
+  await page.route(core, pause);
+  const card = page.locator('article[data-showcase="trail_inspector"]');
+  const flip = card.locator(".btn-card-flip");
+  try {
+    await Promise.all([
+      page.waitForRequest(core, { timeout: transferTime }),
+      page.goto(base.href, { waitUntil: "domcontentloaded" })
+    ]);
+    await flip.click();
+    assert.equal(await flip.innerText(), "Show diagram");
+    await card.locator(".stage-inspect").waitFor();
+    await flip.click();
+    await card.locator(".btn-mount-frame").click();
+    await card.frameLocator("iframe").locator("body[data-ready] canvas[data-blood]").waitFor({ timeout: transferTime });
+  } finally {
+    release();
+  }
+  await page.locator("#status-line").filter({ hasText: "studios" }).waitFor({ timeout: transferTime });
+  await page.unroute(core, pause);
+  await flip.click();
+  assert.equal(await flip.innerText(), "Show studio");
+  await flip.click();
+  await card.locator("iframe").waitFor();
+}
+
 async function main() {
   const browser = await chromium.launch({ channel: "chrome" });
   try {
@@ -138,7 +171,7 @@ async function main() {
     page.setDefaultNavigationTimeout(transferTime);
     page.on("pageerror", e => errors.push(page.url() + " " + e.message));
     page.on("response", r => { if (r.status() >= 400) errors.push(r.status() + " " + r.url()); });
-    await page.goto(base.href);
+    await checkGalleryBoot(page, transferTime);
     await page.waitForSelector(".showcase-card");
     const cards = await page.locator(".showcase-card").count();
     assert.equal(Number(await page.textContent("#showcase-count")), cards);
