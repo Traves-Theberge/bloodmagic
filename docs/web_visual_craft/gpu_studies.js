@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2062,6 +2062,156 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 21 GPU load failed:", e); }
+
+  // Study 22 (id=21): Many Eyes Tapestry (multi-layer instanced refractive eyes,
+  // calligraphic indigo-violet/plum-magenta ribbons, feathered lashes & drifting veil mist).
+  try {
+    const code = await fetchWgsl("./study_22_many_eyes_tapestry.wgsl");
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_bg", stdlib: true, label: "s22-bg" });
+    const mistPipe = stage.createPipeline(code, {
+      vsEntry: "vs_quad",
+      fsEntry: "fs_mist",
+      stdlib: true,
+      label: "s22-mist",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+    });
+    const eyeBodyPipe = stage.createPipeline(code, {
+      vsEntry: "vs_eye",
+      fsEntry: "fs_eye_body",
+      stdlib: true,
+      label: "s22-eye-body",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+    });
+    const eyeGlowPipe = stage.createPipeline(code, {
+      vsEntry: "vs_eye",
+      fsEntry: "fs_eye_glow",
+      stdlib: true,
+      additive: true,
+      label: "s22-eye-glow",
+    });
+    const wispPipe = stage.createPipeline(code, {
+      vsEntry: "vs_wisp",
+      fsEntry: "fs_wisp",
+      stdlib: true,
+      additive: true,
+      label: "s22-wisp",
+    });
+    const veilOverPipe = stage.createPipeline(code, {
+      vsEntry: "vs_quad",
+      fsEntry: "fs_veil_over",
+      stdlib: true,
+      label: "s22-veil-over",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+    });
+
+    // EyeInst packing: [cx_uv, cy_uv, scale_w, angle_rad, open_base, aspect_y, iris_ratio, layer, seed, tilt_bias, hue_shift, blink_phase]
+    // Sorted back-to-front: deep ghostly watchers tucked in dark valleys (Pass 2), then midground + foreground heroes (Pass 4).
+    const DEEP_EYES = [
+      [0.24, 0.10, 0.115,  0.38, 0.88, 0.44, 0.43, 0.0,  2.4,  0.14, -0.55, 0.22],
+      [0.74, 0.13, 0.112, -0.35, 0.84, 0.46, 0.42, 0.0,  5.1, -0.16, -0.40, 0.68],
+      [0.20, 0.42, 0.125,  0.30, 0.90, 0.44, 0.44, 0.0,  8.7,  0.18, -0.30, 0.41],
+      [0.44, 0.36, 0.095, -0.52, 0.78, 0.46, 0.42, 0.0, 12.2, -0.12, -0.70, 0.86],
+      [0.74, 0.49, 0.108,  0.26, 0.85, 0.44, 0.43, 0.0, 16.5,  0.15, -0.45, 0.12],
+      [0.21, 0.62, 0.118, -0.28, 0.82, 0.45, 0.43, 0.0, 21.8, -0.18, -0.60, 0.57],
+      [0.60, 0.64, 0.115,  0.44, 0.86, 0.44, 0.44, 0.0, 26.3,  0.12, -0.25, 0.76],
+      [0.22, 0.84, 0.108,  0.18, 0.84, 0.45, 0.43, 0.0, 31.4,  0.16, -0.50, 0.34],
+      [0.56, 0.86, 0.112, -0.24, 0.80, 0.46, 0.42, 0.0, 36.9, -0.14, -0.35, 0.91],
+    ];
+    // Hand-composed vertical 9:16 tapestry preserving deep breathable obsidian negative space & cropped borders!
+    // Blink phases staggered so ALL eyes read wide & hypnotic at t=0.0, while secondary watchers ripple
+    // gracefully into mid-blink near t=0.4..1.7s (including crisp live blink right at t=1.0s!).
+    const HERO_EYES = [
+      // Midground tucked & secondary watchers
+      [0.68, 0.32, 0.112,  0.96, 0.96, 0.47, 0.45, 0.5, 42.3,  0.16,  0.18, 0.14],
+      [0.74, 0.71, 0.112,  0.24, 0.96, 0.47, 0.45, 0.5, 47.6,  0.14, -0.18, 0.03],
+      [0.58, 0.48, 0.168,  0.20, 0.98, 0.47, 0.46, 0.6, 51.2,  0.18,  0.25, -1.0],
+      [0.86, 0.61, 0.175,  0.18, 0.95, 0.46, 0.45, 0.55,55.9, -0.15, -0.22, 0.79],
+      [0.01, 0.85, 0.155, -0.30, 0.94, 0.46, 0.45, 0.55,60.4,  0.18,  0.32, 0.69],
+      [0.99, 0.06, 0.148,  0.14, 0.92, 0.46, 0.44, 0.5, 64.1, -0.14, -0.28, -1.0],
+      [0.01, 0.18, 0.145,  0.08, 0.96, 0.46, 0.45, 0.5, 68.7,  0.12,  0.10, 0.27],
+      // Cropped frame-edge & commanding foreground hero eyes
+      [0.03, 0.01, 0.205, -0.52, 1.00, 0.45, 0.46, 0.85,73.5,  0.20, -0.12, -1.0],
+      [0.50, 0.075,0.218, -0.56, 1.00, 0.46, 0.46, 0.95,78.2,  0.18,  0.38, -1.0],
+      [0.89, 0.21, 0.226,  0.28, 0.98, 0.45, 0.45, 0.90,82.6, -0.20, -0.16, -1.0],
+      [0.33, 0.255,0.270,  0.55, 1.02, 0.46, 0.46, 1.00,88.9,  0.22,  0.48, -1.0],
+      [0.02, 0.49, 0.252,  0.16, 1.00, 0.46, 0.46, 0.95,93.4,  0.18,  0.28, -1.0],
+      [0.93, 0.42, 0.224,  0.42, 0.98, 0.45, 0.45, 0.92,97.1, -0.16, -0.24, -1.0],
+      [0.42, 0.71, 0.264,  0.68, 1.02, 0.46, 0.46, 1.00,103.5, 0.24,  0.52, -1.0],
+      [0.86, 0.84, 0.236,  0.10, 0.98, 0.45, 0.45, 0.95,108.8,-0.18,  0.08, -1.0],
+      [0.49, 0.98, 0.225,  0.14, 0.98, 0.45, 0.46, 0.90,114.2, 0.16,  0.22, -1.0],
+    ];
+
+    const deepData = new Float32Array(DEEP_EYES.flat());
+    const heroData = new Float32Array(HERO_EYES.flat());
+    const deepBuf = stage.createStorageBuffer(deepData.byteLength, deepData);
+    const heroBuf = stage.createStorageBuffer(heroData.byteLength, heroData);
+
+    let cached = null;
+    let bgBG = null, mistBG = null, wispBG = null, veilOverBG = null;
+    let deepBodyBG = null, deepGlowBG = null;
+    let heroBodyBG = null, heroGlowBG = null;
+
+    registry.set(21, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0024,
+        selectiveBloom: true,
+        bloomThreshold: 0.88,
+        bloomStrength: 0.26,
+        caStrength: 0.00052,
+        exposure: 0.98,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          mistBG = dev.createBindGroup({ layout: mistPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          wispBG = dev.createBindGroup({ layout: wispPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          veilOverBG = dev.createBindGroup({ layout: veilOverPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          deepBodyBG = dev.createBindGroup({ layout: eyeBodyPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: deepBuf } }] });
+          deepGlowBG = dev.createBindGroup({ layout: eyeGlowPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: deepBuf } }] });
+          heroBodyBG = dev.createBindGroup({ layout: eyeBodyPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: heroBuf } }] });
+          heroGlowBG = dev.createBindGroup({ layout: eyeGlowPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: heroBuf } }] });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: sceneView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0.00025, g: 0.0002, b: 0.0008, a: 0.0 },
+          }],
+        });
+        // Pass 1: Abyssal silk veil & connective folds
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        // Pass 2: Deep ghostly watchers (dimmer, indigo-veiled)
+        p.setPipeline(eyeBodyPipe); p.setBindGroup(0, deepBodyBG); p.draw(6, DEEP_EYES.length);
+        p.setPipeline(eyeGlowPipe); p.setBindGroup(0, deepGlowBG); p.draw(6, DEEP_EYES.length);
+        // Pass 3: Drifting volumetric veil mist sandwiched between depth layers
+        p.setPipeline(mistPipe); p.setBindGroup(0, mistBG); p.draw(3);
+        // Pass 4: Midground tucked eyes + commanding foreground hero eyes
+        p.setPipeline(eyeBodyPipe); p.setBindGroup(0, heroBodyBG); p.draw(6, HERO_EYES.length);
+        p.setPipeline(eyeGlowPipe); p.setBindGroup(0, heroGlowBG); p.draw(6, HERO_EYES.length);
+        // Pass 5: Gossamer foreground violet-silver motes & drifting wisps
+        p.setPipeline(wispPipe); p.setBindGroup(0, wispBG); p.draw(6, 150);
+        // Pass 6: Foreground smoky indigo-violet veil tendrils wrapping outer corners into shadow
+        p.setPipeline(veilOverPipe); p.setBindGroup(0, veilOverBG); p.draw(3);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 22 GPU load failed:", e); }
 
   return registry;
 }
