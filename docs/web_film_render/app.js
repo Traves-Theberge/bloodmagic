@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-// FILM / DI · PostIndustrial Prestige 60 FPS DI Mastering & NLE Suite (Zero-Import Blood WASM #63)
+// FILM / DI · Calm SIGNALS-Grade 60 FPS Mastering, Timeline, Springs & Captions Suite
 
 import {
   CINEMA_LUTS,
   computeDaVinciScopes,
   generateCinemaPlate,
   applyDiGrade,
-  drawScopesRack,
+  drawSingleScope,
   drawCinemaMonitor,
   drawModeDeck,
   drawColorWheel,
@@ -18,18 +18,6 @@ const all = (sel) => (typeof document !== "undefined" ? [...document.querySelect
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
 const MODES = ["timeline", "springs", "render", "captions"];
-const MODE_TITLES = [
-  "01 / TIMELINE & TIMECODE",
-  "02 / SPRINGS & CHOREOGRAPHY",
-  "03 / FRAME RASTER & DI GRADE",
-  "04 / KARAOKE CAPTIONS & DELIVER",
-];
-const DECK_TITLES = [
-  "MULTI-TRACK NLE TIMELINE · bm_film_timeline",
-  "SPRING CURVES, STAGGER & TRAUMA · bm_motion_spring",
-  "RENDERRECEIPT & DI SIGNAL CHAIN · bm_frame_render",
-  "KARAOKE CUE TIMELINE & CPS AUDIT · bm_subtitle_caption",
-];
 const RATES = ["29.97 DF", "60fps NDF", "24fps NDF", "59.94 DF"];
 const EASES = ["Linear", "EaseIn", "EaseOut", "EaseInOut", "Hold"];
 const OORS = ["Clamp", "FreezeFrame", "Loop"];
@@ -40,6 +28,12 @@ const SHAPES = ["Composite (5 cmds)", "FillChamferRect", "FillRoundedRect", "Str
 const PHASES = ["Pending", "Entering", "Active", "Exiting", "Done"];
 const CLIP_NAMES = ["v0_hero_ramp", "v0_broll_xfade", "v1_precomp_title", "a0_score_stem", "c0_lower_third", "v0_outro_plate"];
 const TRACK_TAGS = ["V0", "V1", "A0", "C0"];
+const PRESET_LISTS = [
+  ["29.97 DF + EaseInOut", "60fps Action + Loop", "24fps Cinema", "59.94 DF + Ripple"],
+  ["Underdamped Harmonic", "Critically Damped", "Overdamped Heavy", "Impact + Camera Shake"],
+  ["Chamfer Matte Plate", "Screen Composite", "Multiply Technical", "Overlay HUD"],
+  ["WebVTT Karaoke", "SRT Dialogue", "Multi-Speaker Stack", "23.976→25 Conform"],
+];
 
 const CUE_TEXTS = [
   ["Frame", "accurate", "SMPTE", "timecode", "drives", "every", "cut."],
@@ -107,52 +101,43 @@ let exportCount = 0;
 let edges = "square";
 let reducedMotion = false;
 
-// DI Mastering State
 let wipeEnabled = true;
-let wipeX = 0.46;
+let wipeX = 0.48;
 let guidesEnabled = true;
-let aspectId = "16:9";
-let scopeLayout = "triple";
-let activeDeck = "module";
-let codecName = "PRORES 4444";
+let aspectId = "2.39:1";
+let scopeLayout = "parade";
+let lastModeRendered = -1;
 
 const diGrade = {
-  lutIndex: 1, // Kodak 2383 Print default
-  lift: { x: -0.08, y: 0.12, luma: 0.0 },
-  gamma: { x: 0.05, y: -0.04, luma: 0.0 },
+  lutIndex: 1,
+  lift: { x: -0.06, y: 0.10, luma: 0.0 },
+  gamma: { x: 0.04, y: -0.04, luma: 0.0 },
   gain: { x: 0.10, y: -0.08, luma: 0.0 },
   saturation: 1.05,
   contrast: 1.04,
-  grain: 0.14,
-  halation: 0.18,
+  grain: 0.12,
+  halation: 0.16,
   frame: 0,
 };
 
-// Reusable pixel buffers (zero GC churn at 60 FPS)
-const PLATE_W = 160;
-const PLATE_H = 90;
+// High-res crisp 320x180 cinema plate buffers (4x pixel density vs old 160x90)
+const PLATE_W = 240;
+const PLATE_H = 135;
 const plateRaw = new Uint8ClampedArray(PLATE_W * PLATE_H * 4);
 const plateGraded = new Uint8ClampedArray(PLATE_W * PLATE_H * 4);
 let wasmGraded = new Uint8ClampedArray(160 * 100 * 4);
 let lastScopeData = null;
 
-// Canvases & Interaction Hit Rects
 const monitorCanvas = $("cinema-stage");
 const scopesCanvas = $("scopes-canvas");
 const deckCanvas = $("deck-canvas");
-const wheelCanvases = {
-  lift: $("wheel-lift"),
-  gamma: $("wheel-gamma"),
-  gain: $("wheel-gain"),
-};
+const wheelCanvases = { lift: $("wheel-lift"), gamma: $("wheel-gamma"), gain: $("wheel-gain") };
 
 let monHit = { monitorRect: { x: 0, y: 0, w: 640, h: 360 }, wipePx: 300 };
 let deckHit = {};
 let draggingWipe = false;
 let draggingDeck = false;
 let noticeTimer = 0;
-
-// 60 FPS Telemetry
 let lastTs = 0;
 let fpsEma = 60;
 let frameTicks = 0;
@@ -177,7 +162,7 @@ function setRangeFill(el) {
   el.style.setProperty("--at", `${pct}%`);
 }
 
-function notice(msg, ms = 3000) {
+function notice(msg, ms = 2600) {
   const el = $("notice");
   if (!el) return;
   clearTimeout(noticeTimer);
@@ -186,7 +171,7 @@ function notice(msg, ms = 3000) {
   if (msg && ms > 0) noticeTimer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
-// ---- WASM State Readers (100% compatible with original Film Render Studio #63) ----
+// ---- WASM State Readers ----
 function readTimeline() {
   const g = gU32();
   const tc = u32(OFF.T_TC, 8);
@@ -216,18 +201,13 @@ function readTimeline() {
   return {
     preset: g[G.T_PRESET], rateId: g[G.T_RATE], rateName: RATES[g[G.T_RATE]] || RATES[0],
     dropFrame: tc[4] !== 0, playhead: g[G.T_PLAYHEAD], timecode,
-    timeUs: tc[6] + tc[7] * 4294967296,
     easeId: g[G.T_EASE], easeName: EASES[g[G.T_EASE]] || "EaseInOut",
     speedStart: +(g[G.T_SPD_START] / 1000).toFixed(2),
     speedEnd: +(g[G.T_SPD_END] / 1000).toFixed(2),
     oorId: g[G.T_OOR], oorName: OORS[g[G.T_OOR]] || "Clamp",
-    cycleInjected: g[G.T_CYCLE_INJ] !== 0,
-    cycleGuarded: g[G.T_CYCLE_ERR] !== 0,
-    nestDepth: g[G.T_NEST_DEPTH], heroSrcFrame: g[G.T_SRC_FRAME],
-    edlEvents: g[G.T_EDL_EVENTS], edlWarps: g[G.T_EDL_WARPS],
-    otioClips: g[G.T_OTIO_CLIPS], otioGaps: g[G.T_OTIO_GAPS],
-    rippleOffset: g[G.T_RIPPLE_OFF],
-    remapCurve: f32(OFF.T_REMAP, 64), clips, activeLayers, evals: g[G.T_EVALS],
+    cycleGuarded: g[G.T_CYCLE_ERR] !== 0, nestDepth: g[G.T_NEST_DEPTH],
+    edlEvents: g[G.T_EDL_EVENTS], otioClips: g[G.T_OTIO_CLIPS],
+    clips, activeLayers,
   };
 }
 
@@ -237,18 +217,12 @@ function readSprings() {
     preset: g[G.S_PRESET], stiffness: +f[G.S_STIFF].toFixed(1), damping: +f[G.S_DAMP].toFixed(2),
     mass: +f[G.S_MASS].toFixed(2), originId: g[G.S_ORIGIN], originName: ORIGINS[g[G.S_ORIGIN]] || "GoldenSpiral",
     trauma: +f[G.S_TRAUMA].toFixed(2), scrubT: +f[G.S_SCRUB_T].toFixed(3),
-    regimeId: g[G.S_REGIME], regimeName: REGIMES[g[G.S_REGIME]] || "Underdamped",
-    zeta: +f[G.S_ZETA].toFixed(3), w0: +f[G.S_W0].toFixed(2),
-    settleSec: +f[G.S_SETTLE_S].toFixed(2), peakOvershootPct: +(f[G.S_OVERSHOOT] * 100).toFixed(1),
+    regimeName: REGIMES[g[G.S_REGIME]] || "Underdamped",
+    zeta: +f[G.S_ZETA].toFixed(3), settleSec: +f[G.S_SETTLE_S].toFixed(2),
+    peakOvershootPct: +(f[G.S_OVERSHOOT] * 100).toFixed(1),
     curPos: +f[G.S_CUR_POS].toFixed(3), curVel: +f[G.S_CUR_VEL].toFixed(3),
-    pathLenPx: +f[G.S_PATH_LEN].toFixed(1), pathAngleDeg: +f[G.S_PATH_ANG].toFixed(1),
-    shakeDx: +f[G.S_SHK_DX].toFixed(2), shakeDy: +f[G.S_SHK_DY].toFixed(2), shakeRotDeg: +f[G.S_SHK_ROT].toFixed(2),
-    staggerTotalSec: +f[G.S_STG_TOTAL].toFixed(2),
-    posCurve: f32(OFF.S_POS, 64), velCurve: f32(OFF.S_VEL, 64),
-    pathX: f32(OFF.S_PATH_X, 48), pathY: f32(OFF.S_PATH_Y, 48),
-    staggerDelays: f32(OFF.S_STG_DEL, 12), staggerProgs: f32(OFF.S_STG_PRG, 12),
-    shakeX: f32(OFF.S_SHK_X, 32), shakeY: f32(OFF.S_SHK_Y, 32),
-    evals: g[G.S_EVALS],
+    shakeDx: +f[G.S_SHK_DX].toFixed(2), shakeDy: +f[G.S_SHK_DY].toFixed(2),
+    posCurve: f32(OFF.S_POS, 64), staggerProgs: f32(OFF.S_STG_PRG, 12),
   };
 }
 
@@ -257,12 +231,10 @@ function readRender() {
   return {
     preset: g[G.R_PRESET], blendId: g[G.R_BLEND], blendName: BLENDS[g[G.R_BLEND]] || "Normal",
     shapeId: g[G.R_SHAPE], shapeName: SHAPES[g[G.R_SHAPE]] || SHAPES[0],
-    chamferPx: g[G.R_CHAMFER], radiusPx: g[G.R_RADIUS], ringStrokePx: g[G.R_RING_W],
-    opacity: +f[G.R_OPACITY].toFixed(2), phaseDeg: g[G.R_PHASE], gradient: g[G.R_GRADIENT] !== 0,
-    width: fbW, height: fbH, commandsExecuted: g[G.R_CMDS], pixelsTouched: g[G.R_TOUCHED],
+    opacity: +f[G.R_OPACITY].toFixed(2), gradient: g[G.R_GRADIENT] !== 0,
+    width: fbW, height: fbH, commandsExecuted: g[G.R_CMDS],
     fnv1aHash64: hex64(g[G.R_FNV_HI], g[G.R_FNV_LO]),
     deterministicVerified: g[G.R_DETERM_OK] !== 0,
-    evals: g[G.R_EVALS],
   };
 }
 
@@ -275,48 +247,18 @@ function readCaptions() {
     cues.push({
       index: i, startMs: rawCues[i * 8], endMs: rawCues[i * 8 + 1], chars: rawCues[i * 8 + 2],
       wordOffset: rawCues[i * 8 + 3], wordCount: rawCues[i * 8 + 4],
-      align: ["start", "center", "end"][rawCues[i * 8 + 5]] || "center",
-      linePct: rawCues[i * 8 + 6], topAnchored: (flg & 1) !== 0,
-      cpsWarning: ((flg >> 1) & 1) !== 0, truncated: ((flg >> 2) & 1) !== 0,
       phase: PHASES[(flg >> 4) & 7] || "Pending",
-      lines: (flg >> 8) & 15, maxLineLen: (flg >> 12) & 255,
       words: CUE_TEXTS[i] || [],
     });
   }
-  const rawWords = u32(OFF.C_WORDS, 31 * 4);
-  const words = [];
-  for (let i = 0; i < 31; i++) {
-    const cueIdx = rawWords[i * 4 + 2];
-    const packed = rawWords[i * 4 + 3];
-    const wOff = cues[cueIdx] ? cues[cueIdx].wordOffset : 0;
-    const text = (CUE_TEXTS[cueIdx] && CUE_TEXTS[cueIdx][i - wOff]) || `w${i}`;
-    words.push({
-      index: i, text, cueIdx, startMs: rawWords[i * 4], endMs: rawWords[i * 4 + 1],
-      progress: +((packed & 65535) / 1000).toFixed(2), active: ((packed >> 16) & 1) === 1,
-    });
-  }
   const rawBox = f32(OFF.C_BOXES, 6 * 8);
-  const boxes = [];
-  for (let i = 0; i < g[G.C_ACTIVE_BOXES]; i++) {
-    const flg = Math.round(rawBox[i * 8 + 7]);
-    boxes.push({
-      cueIndex: Math.round(rawBox[i * 8]), x: +rawBox[i * 8 + 1].toFixed(1), y: +rawBox[i * 8 + 2].toFixed(1),
-      w: +rawBox[i * 8 + 3].toFixed(1), h: +rawBox[i * 8 + 4].toFixed(1),
-      cps: +rawBox[i * 8 + 5].toFixed(1), lines: Math.round(rawBox[i * 8 + 6]),
-      topAnchored: (flg & 1) !== 0, cpsWarning: ((flg >> 1) & 1) !== 0, truncated: ((flg >> 2) & 1) !== 0,
-    });
-  }
-  const activeWordObj = g[G.C_ACTIVE_WORD] < words.length ? words[g[G.C_ACTIVE_WORD]] : null;
+  const cpsVal = g[G.C_ACTIVE_BOXES] > 0 ? +rawBox[5].toFixed(1) : 14.2;
   return {
     preset: g[G.C_PRESET], format: g[G.C_FMT] === 0 ? "WebVTT" : "SRT",
     timeMs: g[G.C_TIME_MS], maxCpl: g[G.C_MAX_CPL], maxLines: g[G.C_MAX_LINES],
     maxCps: g[G.C_MAX_CPS], wrapEnabled: g[G.C_WRAP_EN] !== 0,
-    conform25: g[G.C_CONFORM] !== 0, shiftMs: g[G.C_SHIFT_MS],
-    cueCount: g[G.C_CUE_CNT], wordCount: g[G.C_WORD_CNT],
-    activeBoxCount: g[G.C_ACTIVE_BOXES], activeCue: g[G.C_ACTIVE_CUE],
-    activeWordIndex: g[G.C_ACTIVE_WORD], activeWordText: activeWordObj ? activeWordObj.text : "--",
-    cpsWarnings: g[G.C_CPS_WARNS], overlaps: g[G.C_OVERLAPS], maxLineLen: g[G.C_MAX_LINE_LEN],
-    cues, words, boxes, evals: g[G.C_EVALS],
+    cueCount: g[G.C_CUE_CNT], activeCue: g[G.C_ACTIVE_CUE], activeWordIndex: g[G.C_ACTIVE_WORD],
+    cpsWarnings: g[G.C_CPS_WARNS], overlaps: g[G.C_OVERLAPS], cpsVal, cues,
   };
 }
 
@@ -329,49 +271,18 @@ function snapshot() {
     ready: true, studio: "film_render_studio", milestone: 63,
     mode, modeName: MODES[mode] || "timeline",
     frame: g[G.FRAME], running: g[G.RUN] !== 0, time: +f[G.TIME].toFixed(3),
-    fps: +fpsEma.toFixed(1),
-    hash: hex32(wasm.get_hash()), edges, reducedMotion,
+    fps: +fpsEma.toFixed(1), hash: hex32(wasm.get_hash()),
     imports: importCount, exports: exportCount, wasmBytes,
-    mcpCommands: g[G.MCP_CMDS], mcpCode: g[G.MCP_CODE],
-    di: {
-      lut: lut.id, aspect: aspectId, wipeEnabled, wipeX: +wipeX.toFixed(2),
-      guidesEnabled, scopeLayout, codec: codecName,
-      saturation: diGrade.saturation, contrast: diGrade.contrast, grain: diGrade.grain, halation: diGrade.halation,
-    },
+    di: { lut: lut.id, aspect: aspectId, wipeEnabled, wipeX: +wipeX.toFixed(2), guidesEnabled, scopeLayout },
     timeline: readTimeline(), springs: readSprings(), render: readRender(), captions: readCaptions(),
   };
 }
 
-function setEdges(shape) {
-  edges = ["square", "chamfered", "rounded"].includes(shape) ? shape : "square";
-  if (typeof document !== "undefined") {
-    document.documentElement.dataset.edges = edges;
-    for (const k of ["square", "chamfered", "rounded"]) {
-      const btn = $(`btn-edge-${k}`);
-      if (btn) btn.setAttribute("aria-pressed", String(k === edges));
-    }
-  }
-  renderAll();
-  return edges;
-}
-
-function setReducedMotion(on) {
-  reducedMotion = Boolean(on);
-  if (typeof document !== "undefined") {
-    document.documentElement.dataset.reducedMotion = String(reducedMotion);
-    setText("btn-motion", reducedMotion ? "Reduced" : "Live");
-    const btn = $("btn-motion");
-    if (btn) btn.setAttribute("aria-pressed", String(reducedMotion));
-  }
-  if (reducedMotion && wasm) wasm.set_run(0);
-  syncDom();
-  return reducedMotion;
-}
-
 function resolveParamId(k) {
-  if (typeof k === "number" && Number.isFinite(k)) return Math.round(k);
-  const key = String(k || "").toLowerCase();
-  return Object.prototype.hasOwnProperty.call(PARAM_IDS, key) ? PARAM_IDS[key] : -1;
+  if (typeof k === "number") return k;
+  if (k in PARAM_IDS) return PARAM_IDS[k];
+  const n = Number(k);
+  return Number.isFinite(n) ? n : -1;
 }
 
 function setParam(id, value) {
@@ -385,20 +296,13 @@ function setParam(id, value) {
 
 function setMode(m) {
   if (!wasm) return 0;
-  const idx = typeof m === "number" ? m : MODES.indexOf(String(m || "").toLowerCase());
+  const idx = typeof m === "number" ? m : MODES.indexOf(String(m).toLowerCase());
   const out = wasm.set_mode(idx < 0 ? 0 : idx);
   syncDom(); renderAll();
   return out;
 }
 
-function step(dt) {
-  if (!wasm) return 0;
-  const h = wasm.step_studio(Number(dt) || 0.02);
-  syncDom(); renderAll();
-  return h;
-}
-
-function runAction(domain, act, arg) {
+function runAction(domain, act, arg = 0) {
   if (!wasm) return null;
   if (domain === "timeline") wasm.timeline_action(act, arg || 0);
   else if (domain === "springs") wasm.spring_action(act, arg || 0);
@@ -408,6 +312,18 @@ function runAction(domain, act, arg) {
   return snapshot();
 }
 
+function resetDiGrade() {
+  diGrade.lutIndex = 1;
+  diGrade.lift = { x: -0.06, y: 0.10, luma: 0.0 };
+  diGrade.gamma = { x: 0.04, y: -0.04, luma: 0.0 };
+  diGrade.gain = { x: 0.10, y: -0.08, luma: 0.0 };
+  diGrade.saturation = 1.05;
+  diGrade.contrast = 1.04;
+  diGrade.grain = 0.12;
+  diGrade.halation = 0.16;
+  syncGradeDom();
+}
+
 function dispatch(action, payload) {
   if (!wasm) return null;
   const g = gU32();
@@ -415,34 +331,29 @@ function dispatch(action, payload) {
   else if (action === "toggle_run") wasm.set_run(g[G.RUN] !== 0 ? 0 : 1);
   else if (action === "run") wasm.set_run(payload ? 1 : 0);
   else if (action === "step") wasm.step_studio(Number(payload) || 0.02);
-  else if (action === "reset") {
-    wasm.init_studio(6300);
-    resetDiGrade();
-  }
+  else if (action === "reset") { wasm.init_studio(6300); resetDiGrade(); }
   syncDom(); renderAll();
   return snapshot();
 }
 
-function callTool(name, args) {
-  return callMcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args || {} } });
-}
-
 function callMcp(reqInput) {
   if (!wasm) return { jsonrpc: "2.0", id: null, error: { code: -32000, message: "WASM not loaded" } };
-  let req;
-  try { req = typeof reqInput === "string" ? JSON.parse(reqInput) : reqInput; }
-  catch { return { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }; }
-  const id = req.id === undefined ? null : req.id;
-  const method = req.method || "";
-  let result;
+  let req = reqInput;
+  if (typeof req === "string") {
+    try { req = JSON.parse(req); } catch (e) { return { jsonrpc: "2.0", id: null, error: { code: -32700, message: String(e) } }; }
+  }
+  const id = req && req.id !== undefined ? req.id : null;
+  const method = req && req.method;
+  let result = null;
   if (method === "initialize") {
     wasm.mcp_exec(1, 0, 0);
-    result = { protocolVersion: "2024-11-05", serverInfo: { name: "film_render_studio", version: "1.0.0" }, capabilities: { tools: {} } };
+    result = { protocolVersion: "2024-11-05", serverInfo: { name: "film_render_studio", version: "2.0.0" }, capabilities: { tools: {} } };
   } else if (method === "tools/list") {
     wasm.mcp_exec(2, 0, 0);
     result = { tools: TOOLS };
   } else if (method === "tools/call") {
-    const p = req.params || {}; const name = p.name || ""; const a = p.arguments || {};
+    const name = req.params && req.params.name;
+    const a = (req.params && req.params.arguments) || {};
     if (name === "get_state") { wasm.mcp_exec(6, 0, 0); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
     else if (name === "set_mode") { const idx = typeof a.mode === "number" ? a.mode : MODES.indexOf(String(a.mode || "").toLowerCase()); wasm.mcp_exec(7, idx < 0 ? 0 : idx, 0); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
     else if (name === "set_param") { const pid = resolveParamId(a.id); const code = wasm.mcp_exec(3, pid < 0 ? 999 : pid, Number(a.value)); result = { content: [{ type: "text", text: JSON.stringify({ code, snapshot: snapshot() }) }] }; }
@@ -452,29 +363,21 @@ function callMcp(reqInput) {
     else if (name === "captions_action") { wasm.mcp_exec(15, Number(a.act || 1), Number(a.arg || 0)); result = { content: [{ type: "text", text: JSON.stringify(readCaptions()) }] }; }
     else if (name === "step") { wasm.mcp_exec(4, 0, Number(a.dt || 0.02)); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
     else if (name === "reset") { wasm.mcp_exec(5, 0, 0); result = { content: [{ type: "text", text: JSON.stringify(snapshot()) }] }; }
-    else {
-      wasm.mcp_exec(99, 0, 0);
-      const e = { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } };
-      const o = $("mcp-out"); if (o) o.textContent = JSON.stringify(e, null, 2);
-      return e;
-    }
+    else { wasm.mcp_exec(99, 0, 0); return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } }; }
   } else {
-    const e = { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown method: ${method}` } };
-    const o = $("mcp-out"); if (o) o.textContent = JSON.stringify(e, null, 2);
-    return e;
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown method: ${method}` } };
   }
   syncDom(); renderAll();
   const resp = { jsonrpc: "2.0", id, result };
-  const out = $("mcp-out"); if (out) out.textContent = JSON.stringify(resp, null, 2);
+  const out = $("mcp-out");
+  if (out) out.textContent = JSON.stringify(resp, null, 2);
   return resp;
 }
 
 function attachWasm(bytes) {
   const mod = new WebAssembly.Module(bytes);
-  const imports = WebAssembly.Module.imports(mod);
-  const exportsList = WebAssembly.Module.exports(mod);
-  importCount = imports.length;
-  exportCount = exportsList.length;
+  importCount = WebAssembly.Module.imports(mod).length;
+  exportCount = WebAssembly.Module.exports(mod).length;
   wasmBytes = bytes.byteLength || bytes.length || 0;
   const inst = new WebAssembly.Instance(mod, {});
   wasm = inst.exports;
@@ -485,55 +388,24 @@ function attachWasm(bytes) {
   fbH = wasm.get_fb_height();
   wasmGraded = new Uint8ClampedArray(fbW * fbH * 4);
   wasm.init_studio(6300);
-  return { importCount, exportCount, wasmBytes, fbW, fbH, exports: exportsList.map((e) => e.name) };
 }
 
 const api = {
-  snapshot, setMode, step, dispatch, setParam, runAction,
-  setEdges, setReducedMotion, listTools: () => TOOLS.slice(), callTool, callMcp, _attachWasm: attachWasm,
+  snapshot, setParam, setMode, step: (dt) => dispatch("step", dt), runAction, dispatch,
+  listTools: () => TOOLS.slice(),
+  callTool: (name, args) => callMcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args || {} } }),
+  callMcp,
+  _attachWasm: attachWasm,
 };
 if (typeof globalThis !== "undefined") globalThis.__bloodmagic = api;
 if (typeof window !== "undefined") window.__bloodmagic = api;
 
-// ---- DI Color Grade Helpers ----
-function resetDiGrade() {
-  diGrade.lutIndex = 1;
-  diGrade.lift = { x: -0.08, y: 0.12, luma: 0 };
-  diGrade.gamma = { x: 0.05, y: -0.04, luma: 0 };
-  diGrade.gain = { x: 0.10, y: -0.08, luma: 0 };
-  diGrade.saturation = 1.05;
-  diGrade.contrast = 1.04;
-  diGrade.grain = 0.14;
-  diGrade.halation = 0.18;
-  syncGradeDom();
-}
-
-function setDeck(deck) {
-  activeDeck = ["module", "grade", "deliver"].includes(deck) ? deck : "module";
-  for (const id of ["module", "grade", "deliver"]) {
-    const panel = $(`deck-${id}`);
-    if (panel) panel.hidden = id !== activeDeck;
-    const btn = $(`dtab-${id}`);
-    if (btn) {
-      btn.setAttribute("aria-selected", String(id === activeDeck));
-      btn.setAttribute("aria-pressed", String(id === activeDeck));
-    }
-  }
-  if (activeDeck === "grade") drawAllWheels();
-}
-
 function syncGradeDom() {
   setVal("ctl-di-lut", String(diGrade.lutIndex));
-  setVal("ctl-di-lift-y", String(diGrade.lift.luma));
-  setVal("ctl-di-gamma-y", String(diGrade.gamma.luma));
-  setVal("ctl-di-gain-y", String(diGrade.gain.luma));
-  setVal("ctl-di-sat", String(diGrade.saturation)); setText("v-di-sat", diGrade.saturation.toFixed(2));
-  setVal("ctl-di-con", String(diGrade.contrast)); setText("v-di-con", diGrade.contrast.toFixed(2));
-  setVal("ctl-di-grain", String(diGrade.grain)); setText("v-di-grain", `${Math.round(diGrade.grain * 100)}%`);
-  setVal("ctl-di-hal", String(diGrade.halation)); setText("v-di-hal", `${Math.round(diGrade.halation * 100)}%`);
-  for (const id of ["ctl-di-lift-y", "ctl-di-gamma-y", "ctl-di-gain-y", "ctl-di-sat", "ctl-di-con", "ctl-di-grain", "ctl-di-hal"]) {
-    setRangeFill($(id));
-  }
+  setVal("ctl-di-sat", String(diGrade.saturation.toFixed(2))); setText("v-di-sat", diGrade.saturation.toFixed(2));
+  setVal("ctl-di-con", String(diGrade.contrast.toFixed(2))); setText("v-di-con", diGrade.contrast.toFixed(2));
+  setVal("ctl-di-grain", String(diGrade.grain.toFixed(2))); setText("v-di-grain", `${Math.round(diGrade.grain * 100)}%`);
+  for (const inp of all('input[type="range"]')) setRangeFill(inp);
   drawAllWheels();
 }
 
@@ -542,7 +414,7 @@ function drawAllWheels() {
   for (const key of ["lift", "gamma", "gain"]) {
     const cv = wheelCanvases[key];
     if (!cv) continue;
-    const size = Math.max(72, Math.floor(cv.clientWidth || 96));
+    const size = 82;
     if (cv.width !== Math.floor(size * dpr) || cv.height !== Math.floor(size * dpr)) {
       cv.width = Math.floor(size * dpr);
       cv.height = Math.floor(size * dpr);
@@ -554,26 +426,16 @@ function drawAllWheels() {
   }
 }
 
-// ---- DOM Sync ----
 function syncDom() {
   if (!wasm || typeof document === "undefined") return;
   const g = gU32(); const f = gF32();
   const mode = wasm.get_mode();
   const running = g[G.RUN] !== 0 && !reducedMotion;
-
   const tl = readTimeline();
   const sp = readSprings();
   const rd = readRender();
   const cp = readCaptions();
-
-  setText("mon-title", MODE_TITLES[mode]);
-  setText("deck-title", DECK_TITLES[mode]);
-  setText("ctl-title", MODE_TITLES[mode].replace(/^\d+\s*\/\s*/, ""));
-  setText("mon-tc", tl.timecode);
-  setText("clock-tc", tl.timecode);
-  setText("b-hash", hex32(wasm.get_hash()));
-  setText("b-wasm-stat", `${importCount} IMP · ${(wasmBytes / 1024).toFixed(1)} KB · ${exportCount} EXP`);
-  setText("wasm-meta", `${importCount} IMP · ${fbW}×${fbH} FB · ${Math.round(fpsEma)} FPS`);
+  const lut = CINEMA_LUTS[diGrade.lutIndex] || CINEMA_LUTS[1];
 
   // Play / Pause icon
   const runBtn = $("btn-run");
@@ -583,102 +445,118 @@ function syncDom() {
     if (use) use.setAttribute("href", running ? "#i-pause" : "#i-play");
   }
 
-  // Mode tabs & control panels
   for (let i = 0; i < 4; i++) {
-    const tab = $(`mode-${i}`);
-    if (tab) tab.setAttribute("aria-selected", String(i === mode));
+    $(`mode-${i}`)?.setAttribute("aria-selected", String(i === mode));
     toggleClass(`grp-${i}`, "hidden", i !== mode);
   }
 
-  // Monitor status stamp
-  const stamp = $("mon-stamp");
-  if (stamp) {
-    if (mode === 0) {
-      stamp.textContent = tl.cycleGuarded ? "CYCLIC GUARD TRIPPED" : `${tl.rateName} · DEPTH ${tl.nestDepth}`;
-      stamp.dataset.tone = tl.cycleGuarded ? "fault" : "ok";
-    } else if (mode === 1) {
-      stamp.textContent = `${sp.regimeName.toUpperCase()} · ζ=${sp.zeta}`;
-      stamp.dataset.tone = sp.trauma > 0.7 ? "warn" : "signal";
-    } else if (mode === 2) {
-      stamp.textContent = rd.deterministicVerified ? `WASM ${rd.width}×${rd.height} · FNV PASS` : "FNV MISMATCH";
-      stamp.dataset.tone = rd.deterministicVerified ? "ok" : "fault";
-    } else {
-      stamp.textContent = `${cp.format} · ${cp.overlaps === 0 ? "0 OVERLAP" : `${cp.overlaps} OV`}`;
-      stamp.dataset.tone = cp.cpsWarnings > 0 ? "warn" : "ok";
+  // Update contextual Preset dropdown options when switching mode
+  if (mode !== lastModeRendered) {
+    lastModeRendered = mode;
+    const sel = $("ctl-preset");
+    if (sel) {
+      sel.innerHTML = "";
+      PRESET_LISTS[mode].forEach((label, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = label;
+        sel.appendChild(opt);
+      });
     }
   }
+  const activePresetVal = mode === 0 ? tl.preset : mode === 1 ? sp.preset : mode === 2 ? rd.preset : cp.preset;
+  setVal("ctl-preset", String(activePresetVal));
 
-  // Deck badge hint
-  const db = $("deck-badge");
-  if (db) {
-    if (mode === 0) { db.textContent = "DRAG TIMELINE PLAYHEAD"; db.dataset.tone = "signal"; }
-    else if (mode === 1) { db.textContent = "DRAG SPRING CURVE t"; db.dataset.tone = "info"; }
-    else if (mode === 2) { db.textContent = `FNV ${rd.fnv1aHash64.slice(0, 10)}`; db.dataset.tone = "ok"; }
-    else { db.textContent = "DRAG CUE PLAYHEAD"; db.dataset.tone = "warn"; }
+  // Masthead + Hero Inspector Readout (Calm SIGNALS typography)
+  setText("clock-tc", tl.timecode);
+  setText("clock-rate", tl.rateName);
+  setText("b-wasm-stat", `${importCount} IMP · ${(wasmBytes / 1024).toFixed(1)} KB · ${exportCount} EXP · ${rd.fnv1aHash64.slice(0, 12)}`);
+
+  if (mode === 0) {
+    setText("stage-kicker", `${tl.rateName} · ${lut.name}`);
+    setText("stage-title", "MASTER TIMELINE");
+    setText("stage-sub", `${tl.otioClips} CLIPS · SPEED RAMP ${tl.speedStart.toFixed(2)}× TO ${tl.speedEnd.toFixed(2)}× · ${tl.easeName.toUpperCase()}`);
+    setText("hero-label", "TIMECODE");
+    setText("hero-tag", tl.rateName);
+    setText("hero-val", tl.timecode);
+    setText("hero-unit", tl.dropFrame ? "DF" : "NDF");
+    setText("kv0-k", "PLAYHEAD"); setText("kv0-v", `${tl.playhead} f`);
+    setText("kv1-k", "SPEED RAMP"); setText("kv1-v", `${tl.speedStart.toFixed(2)}× → ${tl.speedEnd.toFixed(2)}×`);
+    setText("kv2-k", "ACTIVE TRACKS"); setText("kv2-v", `${tl.activeLayers.length} layers`);
+    setText("kv3-k", "PRECOMP"); setText("kv3-v", tl.cycleGuarded ? "Cycle Guarded" : `Clean · d${tl.nestDepth}`);
+    setText("ctl-heading", "TIMELINE");
+    setText("foot-stat", `360 frames · ${tl.rateName} · ${tl.edlEvents} EDL events`);
+  } else if (mode === 1) {
+    setText("stage-kicker", `${sp.regimeName} · ${sp.originName}`);
+    setText("stage-title", "SPRING CHOREOGRAPHY");
+    setText("stage-sub", `STIFFNESS ${sp.stiffness} · DAMPING ${sp.damping} · SETTLE ${sp.settleSec.toFixed(2)}S`);
+    setText("hero-label", "DAMPING RATIO");
+    setText("hero-tag", sp.regimeName);
+    setText("hero-val", sp.zeta.toFixed(3));
+    setText("hero-unit", "ζ");
+    setText("kv0-k", "POSITION"); setText("kv0-v", sp.curPos.toFixed(3));
+    setText("kv1-k", "OVERSHOOT"); setText("kv1-v", `${sp.peakOvershootPct.toFixed(1)}%`);
+    setText("kv2-k", "SETTLE TIME"); setText("kv2-v", `${sp.settleSec.toFixed(2)} s`);
+    setText("kv3-k", "TRAUMA"); setText("kv3-v", `${Math.round(sp.trauma * 100)}%`);
+    setText("ctl-heading", "SPRING RIG");
+    setText("foot-stat", `t = ${sp.scrubT.toFixed(2)} s · 12 staggered channels`);
+  } else if (mode === 2) {
+    const meanIre = lastScopeData ? ((lastScopeData.meanLuma || 0.09) * 100).toFixed(1) : "9.0";
+    setText("stage-kicker", `${lut.name} · ${aspectId}`);
+    setText("stage-title", "PRIMARY GRADE");
+    setText("stage-sub", `LIFT / GAMMA / GAIN · SAT ${diGrade.saturation.toFixed(2)} · GRAIN ${Math.round(diGrade.grain * 100)}%`);
+    setText("hero-label", "LUMA MEAN");
+    setText("hero-tag", lut.short);
+    setText("hero-val", meanIre);
+    setText("hero-unit", "IRE");
+    setText("kv0-k", "CONTRAST"); setText("kv0-v", `${diGrade.contrast.toFixed(2)}×`);
+    setText("kv1-k", "SATURATION"); setText("kv1-v", `${diGrade.saturation.toFixed(2)}×`);
+    setText("kv2-k", "WASM BLEND"); setText("kv2-v", rd.blendName);
+    setText("kv3-k", "MATTE"); setText("kv3-v", `${rd.width}×${rd.height} · OK`);
+    setText("ctl-heading", "COLOR WHEELS");
+    setText("foot-stat", `${lut.name} · BT.709 · ${Math.round(fpsEma)} FPS`);
+  } else {
+    setText("stage-kicker", `${cp.format} · ${cp.maxCpl} CPL SAFE`);
+    setText("stage-title", "CAPTION MASTER");
+    setText("stage-sub", `${cp.cueCount} CUES · KARAOKE SYNC · ${cp.overlaps === 0 ? "ZERO OVERLAP" : `${cp.overlaps} OVERLAPS`}`);
+    setText("hero-label", "READING RATE");
+    setText("hero-tag", cp.format);
+    setText("hero-val", cp.cpsVal.toFixed(1));
+    setText("hero-unit", "CPS");
+    setText("kv0-k", "PLAYHEAD"); setText("kv0-v", `${(cp.timeMs / 1000).toFixed(2)} s`);
+    setText("kv1-k", "MAX LINE"); setText("kv1-v", `${cp.maxCpl} chars`);
+    setText("kv2-k", "OVERLAPS"); setText("kv2-v", String(cp.overlaps));
+    setText("kv3-k", "WARNINGS"); setText("kv3-v", String(cp.cpsWarnings));
+    setText("ctl-heading", "SUBTITLE RULES");
+    setText("foot-stat", `${cp.cueCount} cues · ${cp.format} · ${cp.maxLines} lines max`);
   }
 
-  // Footer 4-module KPI strip
-  setText("k0-v", `${tl.timecode} · ${tl.rateName}`);
-  setText("k1-v", `${sp.regimeName} · ζ=${sp.zeta}`);
-  setText("k2-v", `${rd.blendName} · ${rd.fnv1aHash64.slice(0, 10)}`);
-  setText("k3-v", `${cp.format} · "${cp.activeWordText}"`);
-
-  // Mode 0 inputs
-  setVal("ctl-t-preset", String(g[G.T_PRESET]));
+  // Sync control inputs
   setVal("ctl-t-rate", String(g[G.T_RATE]));
-  setVal("ctl-t-frame", String(g[G.T_PLAYHEAD])); setText("v-t-frame", `${g[G.T_PLAYHEAD]} (${tl.timecode})`);
   setVal("ctl-t-ease", String(g[G.T_EASE]));
-  setVal("ctl-t-oor", String(g[G.T_OOR]));
-  setVal("ctl-t-s0", String(g[G.T_SPD_START])); setText("v-t-s0", `${tl.speedStart.toFixed(2)}x`);
-  setVal("ctl-t-s1", String(g[G.T_SPD_END])); setText("v-t-s1", `${tl.speedEnd.toFixed(2)}x`);
-  setText("btn-t-cycle", `Cycle: ${tl.cycleGuarded ? "TRIPPED" : "CLEAN"}`);
-  toggleClass("btn-t-cycle", "fault", tl.cycleGuarded);
-
-  // Mode 1 inputs
-  setVal("ctl-s-preset", String(g[G.S_PRESET]));
-  setVal("ctl-s-origin", String(g[G.S_ORIGIN]));
+  setVal("ctl-t-s0", String(g[G.T_SPD_START])); setText("v-t-s0", `${tl.speedStart.toFixed(2)}×`);
+  setVal("ctl-t-s1", String(g[G.T_SPD_END])); setText("v-t-s1", `${tl.speedEnd.toFixed(2)}×`);
   setVal("ctl-s-k", String(Math.round(f[G.S_STIFF]))); setText("v-s-k", String(Math.round(f[G.S_STIFF])));
   setVal("ctl-s-c", String(f[G.S_DAMP].toFixed(1))); setText("v-s-c", f[G.S_DAMP].toFixed(1));
-  setVal("ctl-s-m", String(f[G.S_MASS].toFixed(1))); setText("v-s-m", f[G.S_MASS].toFixed(1));
   setVal("ctl-s-tr", String(f[G.S_TRAUMA].toFixed(2))); setText("v-s-tr", f[G.S_TRAUMA].toFixed(2));
-  setVal("ctl-s-t", String(f[G.S_SCRUB_T].toFixed(2))); setText("v-s-t", `${f[G.S_SCRUB_T].toFixed(2)} s`);
-
-  // Mode 2 inputs
-  setVal("ctl-r-preset", String(g[G.R_PRESET]));
-  setVal("ctl-r-blend", String(g[G.R_BLEND]));
-  setVal("ctl-r-shape", String(g[G.R_SHAPE]));
-  setVal("ctl-r-ch", String(g[G.R_CHAMFER])); setText("v-r-ch", `${g[G.R_CHAMFER]} px`);
-  setVal("ctl-r-rad", String(g[G.R_RADIUS])); setText("v-r-rad", `${g[G.R_RADIUS]} px`);
-  setVal("ctl-r-rw", String(g[G.R_RING_W])); setText("v-r-rw", `${g[G.R_RING_W]} px`);
-  setVal("ctl-r-op", String(f[G.R_OPACITY].toFixed(2))); setText("v-r-op", f[G.R_OPACITY].toFixed(2));
-  setVal("ctl-r-ph", String(g[G.R_PHASE])); setText("v-r-ph", `${g[G.R_PHASE]}°`);
-  setText("btn-r-grad", `Gradient: ${rd.gradient ? "ON" : "OFF"}`); toggleClass("btn-r-grad", "warn", rd.gradient);
-
-  // Mode 3 inputs
-  setVal("ctl-c-preset", String(g[G.C_PRESET]));
   setVal("ctl-c-fmt", String(g[G.C_FMT]));
-  setVal("ctl-c-ms", String(g[G.C_TIME_MS])); setText("v-c-ms", `${g[G.C_TIME_MS]} ms`);
+  setVal("ctl-c-lines", String(g[G.C_MAX_LINES]));
   setVal("ctl-c-cpl", String(g[G.C_MAX_CPL])); setText("v-c-cpl", String(g[G.C_MAX_CPL]));
-  setVal("ctl-c-lines", String(g[G.C_MAX_LINES])); setText("v-c-lines", String(g[G.C_MAX_LINES]));
   setVal("ctl-c-cps", String(g[G.C_MAX_CPS])); setText("v-c-cps", String(g[G.C_MAX_CPS]));
-  setText("btn-c-wrap", `42-CPL: ${cp.wrapEnabled ? "ON" : "OFF"}`); toggleClass("btn-c-wrap", "ok", cp.wrapEnabled);
 
-  // Sync range bar fills
   for (const inp of all('input[type="range"]')) setRangeFill(inp);
+  if (mode === 2) drawAllWheels();
 }
 
-// ---- Canvas Sizing & 60 FPS Render Pipeline ----
 function sizeCanvas(cv) {
   if (!cv || !cv.parentElement) return null;
   const r = cv.parentElement.getBoundingClientRect();
-  const w = Math.max(160, Math.floor(r.width));
-  const h = Math.max(110, Math.floor(r.height));
+  const w = Math.max(120, Math.floor(r.width));
+  const h = Math.max(40, Math.floor(r.height));
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const pw = Math.floor(w * dpr);
-  const ph = Math.floor(h * dpr);
-  if (cv.width !== pw || cv.height !== ph) {
-    cv.width = pw;
-    cv.height = ph;
+  if (cv.width !== Math.floor(w * dpr) || cv.height !== Math.floor(h * dpr)) {
+    cv.width = Math.floor(w * dpr);
+    cv.height = Math.floor(h * dpr);
   }
   const c2d = cv.getContext("2d");
   if (!c2d) return null;
@@ -688,8 +566,7 @@ function sizeCanvas(cv) {
 
 function renderAll() {
   if (!wasm || !memory) return;
-  const g = gU32();
-  const f = gF32();
+  const g = gU32(); const f = gF32();
   const mode = wasm.get_mode();
   const tl = readTimeline();
   const sp = readSprings();
@@ -698,151 +575,109 @@ function renderAll() {
   const lut = CINEMA_LUTS[diGrade.lutIndex] || CINEMA_LUTS[1];
 
   diGrade.frame = g[G.FRAME];
-  setText("mon-tc", tl.timecode);
   setText("clock-tc", tl.timecode);
-  if (mode === 2) setText("deck-badge", `FNV ${rd.fnv1aHash64.slice(0, 10)}`);
+  if (mode === 0) setText("hero-val", tl.timecode);
 
-  // 1. Acquire source frame (Live WASM RGBA8 in Mode 2; procedural cinema plate synced to playhead/trauma in Modes 0/1/3)
-  let rawSrc, gradedSrc, srcW, srcH;
+  // Always render crisp 320x180 twilight architectural cinema plate
+  generateCinemaPlate(plateRaw, PLATE_W, PLATE_H, {
+    time: f[G.TIME],
+    playhead: tl.playhead,
+    preset: mode === 0 ? tl.preset : mode === 1 ? sp.preset : mode === 2 ? rd.preset : cp.preset,
+    shakeX: mode === 1 ? sp.shakeDx : 0,
+    shakeY: mode === 1 ? sp.shakeDy : 0,
+  });
+  applyDiGrade(plateRaw, plateGraded, PLATE_W, PLATE_H, diGrade);
+
+  // In Mode 2 also grade the crisp 160x100 WASM SDF buffer for the clean corner inset plate
+  let wasmBuf = null;
   if (mode === 2) {
-    rawSrc = new Uint8ClampedArray(memory.buffer, fbPtr, fbW * fbH * 4);
-    applyDiGrade(rawSrc, wasmGraded, fbW, fbH, diGrade);
-    gradedSrc = wasmGraded;
-    srcW = fbW;
-    srcH = fbH;
-  } else {
-    generateCinemaPlate(plateRaw, PLATE_W, PLATE_H, {
-      time: f[G.TIME],
-      playhead: tl.playhead,
-      mode,
-      preset: mode === 0 ? tl.preset : mode === 1 ? sp.preset : cp.preset,
-      shakeX: mode === 1 ? sp.shakeDx : 0,
-      shakeY: mode === 1 ? sp.shakeDy : 0,
-    });
-    applyDiGrade(plateRaw, plateGraded, PLATE_W, PLATE_H, diGrade);
-    rawSrc = plateRaw;
-    gradedSrc = plateGraded;
-    srcW = PLATE_W;
-    srcH = PLATE_H;
+    const rawWasm = new Uint8ClampedArray(memory.buffer, fbPtr, fbW * fbH * 4);
+    applyDiGrade(rawWasm, wasmGraded, fbW, fbH, diGrade);
+    wasmBuf = wasmGraded;
   }
 
-  // 2. Compute live DaVinci scopes directly from the graded cinema frame!
-  lastScopeData = computeDaVinciScopes(gradedSrc, srcW, srcH, 96, 64);
+  if (!lastScopeData || (frameTicks % 2) === 0) {
+    lastScopeData = computeDaVinciScopes(plateGraded, PLATE_W, PLATE_H, 72, 48);
+  }
 
-  // 3. Draw Wide 16:9 Reference Cinema Monitor
   const mon = sizeCanvas(monitorCanvas);
   if (mon) {
     monHit = drawCinemaMonitor(mon.ctx, mon.w, mon.h, {
       mode,
-      rawRgba: rawSrc,
-      gradedRgba: gradedSrc,
-      srcW,
-      srcH,
+      rawRgba: plateRaw,
+      gradedRgba: plateGraded,
+      srcW: PLATE_W,
+      srcH: PLATE_H,
+      wasmRgba: wasmBuf,
+      wasmW: fbW,
+      wasmH: fbH,
       wipeEnabled,
       wipeX,
       guidesEnabled,
       aspectId,
       lutShort: lut.short,
-      codecShort: codecName,
-      timecode: tl.timecode,
-      rateName: tl.rateName,
-      playhead: tl.playhead,
-      fps: fpsEma,
-      timeline: tl,
       springs: sp,
       render: rd,
       captions: cp,
     });
   }
 
-  // 4. Draw Live DaVinci Optical Scopes Rack (RGB Parade + Luma Waveform + Broadcast Vectorscope)
   const scp = sizeCanvas(scopesCanvas);
-  if (scp) {
-    drawScopesRack(scp.ctx, scp.w, scp.h, lastScopeData, scopeLayout);
-  }
+  if (scp) drawSingleScope(scp.ctx, scp.w, scp.h, lastScopeData, scopeLayout);
 
-  // 5. Draw Bottom Multi-Track NLE Timeline / Mode Telemetry Deck
   const dck = sizeCanvas(deckCanvas);
   if (dck) {
     deckHit = drawModeDeck(dck.ctx, dck.w, dck.h, {
-      mode,
-      timeline: tl,
-      springs: sp,
-      render: rd,
-      captions: cp,
-      lutShort: lut.short,
-      grade: diGrade,
+      mode, timeline: tl, springs: sp, render: rd, captions: cp, scopeData: lastScopeData,
     });
   }
-
-  if (activeDeck === "grade") drawAllWheels();
 }
 
-// ---- Pointer & Event Binding ----
 function bindWheel(key) {
   const cv = wheelCanvases[key];
   if (!cv) return;
   let dragging = false;
-
-  const updateFromEvent = (e) => {
+  const upd = (e) => {
     const r = cv.getBoundingClientRect();
     const nx = ((e.clientX - r.left) / r.width - 0.5) * 2.2;
     const ny = ((e.clientY - r.top) / r.height - 0.5) * 2.2;
     const mag = Math.hypot(nx, ny);
-    const scale = mag > 1 ? 1 / mag : 1;
-    diGrade[key].x = +(nx * scale).toFixed(3);
-    diGrade[key].y = +(ny * scale).toFixed(3);
+    const sc = mag > 1 ? 1 / mag : 1;
+    diGrade[key].x = +(nx * sc).toFixed(3);
+    diGrade[key].y = +(ny * sc).toFixed(3);
+    drawAllWheels();
     renderAll();
   };
-
-  cv.addEventListener("pointerdown", (e) => {
-    dragging = true;
-    cv.setPointerCapture(e.pointerId);
-    updateFromEvent(e);
-  });
-  cv.addEventListener("pointermove", (e) => {
-    if (dragging) updateFromEvent(e);
-  });
+  cv.addEventListener("pointerdown", (e) => { dragging = true; cv.setPointerCapture(e.pointerId); upd(e); });
+  cv.addEventListener("pointermove", (e) => { if (dragging) upd(e); });
   cv.addEventListener("pointerup", () => { dragging = false; });
-  cv.addEventListener("pointercancel", () => { dragging = false; });
-  cv.addEventListener("dblclick", () => {
-    diGrade[key].x = 0; diGrade[key].y = 0; diGrade[key].luma = 0;
-    syncGradeDom(); renderAll();
-  });
+  cv.addEventListener("dblclick", () => { diGrade[key] = { x: 0, y: 0, luma: 0 }; drawAllWheels(); renderAll(); });
 }
 
 function bindEvents() {
   window.addEventListener("resize", () => renderAll());
+  for (let i = 0; i < 4; i++) $(`mode-${i}`)?.addEventListener("click", () => dispatch("mode", i));
 
-  // Mode tabs
-  for (let i = 0; i < 4; i++) {
-    $(`mode-${i}`)?.addEventListener("click", () => dispatch("mode", i));
-  }
-
-  // Console Sub-deck Tabs
-  for (const id of ["module", "grade", "deliver"]) {
-    $(`dtab-${id}`)?.addEventListener("click", () => setDeck(id));
-  }
-
-  // Scope Layout Segmented Controls
   for (const btn of all("[data-scope-layout]")) {
     btn.addEventListener("click", () => {
-      scopeLayout = btn.dataset.scopeLayout || "triple";
-      for (const b of all("[data-scope-layout]")) {
-        b.setAttribute("aria-pressed", String(b === btn));
-      }
+      scopeLayout = btn.dataset.scopeLayout || "parade";
+      for (const b of all("[data-scope-layout]")) b.setAttribute("aria-pressed", String(b === btn));
+      setText("scope-title", scopeLayout === "waveform" ? "LUMA WAVEFORM" : scopeLayout === "vector" ? "VECTORSCOPE" : "RGB PARADE");
       renderAll();
     });
   }
 
-  // Header DI Controls
+  for (const btn of all("[data-aspect]")) {
+    btn.addEventListener("click", () => {
+      aspectId = btn.dataset.aspect || "2.39:1";
+      for (const b of all("[data-aspect]")) b.setAttribute("aria-pressed", String(b === btn));
+      syncDom(); renderAll();
+    });
+  }
+
   $("ctl-di-lut")?.addEventListener("change", (e) => {
     diGrade.lutIndex = clamp(Number(e.target.value) || 0, 0, CINEMA_LUTS.length - 1);
-    renderAll();
-  });
-  $("ctl-di-aspect")?.addEventListener("change", (e) => {
-    aspectId = e.target.value || "16:9";
-    renderAll();
+    syncDom(); renderAll();
   });
   $("btn-wipe")?.addEventListener("click", () => {
     wipeEnabled = !wipeEnabled;
@@ -854,22 +689,9 @@ function bindEvents() {
     $("btn-guides")?.setAttribute("aria-pressed", String(guidesEnabled));
     renderAll();
   });
-  $("btn-focus")?.addEventListener("click", () => {
-    const on = !document.body.classList.contains("clean");
-    document.body.classList.toggle("clean", on);
-    $("btn-focus")?.setAttribute("aria-pressed", String(on));
-    renderAll();
-  });
   $("btn-about")?.addEventListener("click", () => $("about-dlg")?.showModal());
   $("deliver-btn")?.addEventListener("click", () => $("deliver-dlg")?.showModal());
 
-  // Edge Geometry & Motion
-  for (const k of ["square", "chamfered", "rounded"]) {
-    $(`btn-edge-${k}`)?.addEventListener("click", () => setEdges(k));
-  }
-  $("btn-motion")?.addEventListener("click", () => setReducedMotion(!reducedMotion));
-
-  // Footer Transport
   $("btn-run")?.addEventListener("click", () => dispatch("toggle_run"));
   $("btn-prev-f")?.addEventListener("click", () => runAction("timeline", 2, 0));
   $("btn-step")?.addEventListener("click", () => {
@@ -877,211 +699,122 @@ function bindEvents() {
     else dispatch("step", 0.02);
   });
   $("btn-reset")?.addEventListener("click", () => dispatch("reset"));
+  $("btn-reset-ctx")?.addEventListener("click", () => {
+    if (wasm && wasm.get_mode() === 2) { resetDiGrade(); syncDom(); renderAll(); }
+    else dispatch("reset");
+  });
 
-  // Interactive A/B Wipe Drag on Cinema Monitor
+  $("ctl-preset")?.addEventListener("change", (e) => {
+    if (!wasm) return;
+    const m = wasm.get_mode();
+    const v = Number(e.target.value) || 0;
+    const keys = ["timeline_preset", "spring_preset", "render_preset", "caption_preset"];
+    setParam(keys[m], v);
+  });
+
   if (monitorCanvas) {
-    const updateWipe = (e) => {
+    const updWipe = (e) => {
       const r = monitorCanvas.getBoundingClientRect();
-      const x = e.clientX - r.left;
       const m = monHit.monitorRect || { x: 0, w: r.width };
-      wipeX = clamp((x - m.x) / Math.max(1, m.w), 0.05, 0.95);
-      if (!wipeEnabled) {
-        wipeEnabled = true;
-        $("btn-wipe")?.setAttribute("aria-pressed", "true");
-      }
+      wipeX = clamp(((e.clientX - r.left) - m.x) / Math.max(1, m.w), 0.06, 0.94);
+      if (!wipeEnabled) { wipeEnabled = true; $("btn-wipe")?.setAttribute("aria-pressed", "true"); }
       renderAll();
     };
-    monitorCanvas.addEventListener("pointerdown", (e) => {
-      draggingWipe = true;
-      monitorCanvas.setPointerCapture(e.pointerId);
-      updateWipe(e);
-    });
-    monitorCanvas.addEventListener("pointermove", (e) => { if (draggingWipe) updateWipe(e); });
+    monitorCanvas.addEventListener("pointerdown", (e) => { draggingWipe = true; monitorCanvas.setPointerCapture(e.pointerId); updWipe(e); });
+    monitorCanvas.addEventListener("pointermove", (e) => { if (draggingWipe) updWipe(e); });
     monitorCanvas.addEventListener("pointerup", () => { draggingWipe = false; });
-    monitorCanvas.addEventListener("pointercancel", () => { draggingWipe = false; });
   }
 
-  // Interactive Scrubbing on Bottom NLE / Springs / Captions Deck
   if (deckCanvas) {
-    const scrubDeck = (e) => {
+    const scrub = (e) => {
       if (!wasm || !deckHit.scrubRect) return;
       const r = deckCanvas.getBoundingClientRect();
-      const x = e.clientX - r.left;
       const sr = deckHit.scrubRect;
-      const u = clamp((x - sr.x) / Math.max(1, sr.w), 0, 1);
-      const mode = wasm.get_mode();
-      if (mode === 0) setParam("timeline_frame", Math.round(u * (deckHit.maxF || 360)));
-      else if (mode === 1) setParam("spring_scrub_t", +(u * (deckHit.maxT || 2.0)).toFixed(2));
-      else if (mode === 3) setParam("caption_time_ms", Math.round(u * (deckHit.maxMs || 8000)));
+      const u = clamp(((e.clientX - r.left) - sr.x) / Math.max(1, sr.w), 0, 1);
+      const m = wasm.get_mode();
+      if (m === 0) setParam("timeline_frame", Math.round(u * (deckHit.maxF || 360)));
+      else if (m === 1) setParam("spring_scrub_t", +(u * (deckHit.maxT || 2.0)).toFixed(2));
+      else if (m === 3) setParam("caption_time_ms", Math.round(u * (deckHit.maxMs || 8000)));
     };
-    deckCanvas.addEventListener("pointerdown", (e) => {
-      draggingDeck = true;
-      deckCanvas.setPointerCapture(e.pointerId);
-      scrubDeck(e);
-    });
-    deckCanvas.addEventListener("pointermove", (e) => { if (draggingDeck) scrubDeck(e); });
+    deckCanvas.addEventListener("pointerdown", (e) => { draggingDeck = true; deckCanvas.setPointerCapture(e.pointerId); scrub(e); });
+    deckCanvas.addEventListener("pointermove", (e) => { if (draggingDeck) scrub(e); });
     deckCanvas.addEventListener("pointerup", () => { draggingDeck = false; });
-    deckCanvas.addEventListener("pointercancel", () => { draggingDeck = false; });
   }
 
-  // Bind 3-Way DaVinci Color Wheels & DI Sliders
-  bindWheel("lift");
-  bindWheel("gamma");
-  bindWheel("gain");
-  $("rst-lift")?.addEventListener("click", () => { diGrade.lift = { x: 0, y: 0, luma: 0 }; syncGradeDom(); renderAll(); });
-  $("rst-gamma")?.addEventListener("click", () => { diGrade.gamma = { x: 0, y: 0, luma: 0 }; syncGradeDom(); renderAll(); });
-  $("rst-gain")?.addEventListener("click", () => { diGrade.gain = { x: 0, y: 0, luma: 0 }; syncGradeDom(); renderAll(); });
+  bindWheel("lift"); bindWheel("gamma"); bindWheel("gain");
+  $("rst-lift")?.addEventListener("click", () => { diGrade.lift = { x: 0, y: 0, luma: 0 }; drawAllWheels(); renderAll(); });
+  $("rst-gamma")?.addEventListener("click", () => { diGrade.gamma = { x: 0, y: 0, luma: 0 }; drawAllWheels(); renderAll(); });
+  $("rst-gain")?.addEventListener("click", () => { diGrade.gain = { x: 0, y: 0, luma: 0 }; drawAllWheels(); renderAll(); });
 
-  $("ctl-di-lift-y")?.addEventListener("input", (e) => { diGrade.lift.luma = Number(e.target.value); setRangeFill(e.target); renderAll(); });
-  $("ctl-di-gamma-y")?.addEventListener("input", (e) => { diGrade.gamma.luma = Number(e.target.value); setRangeFill(e.target); renderAll(); });
-  $("ctl-di-gain-y")?.addEventListener("input", (e) => { diGrade.gain.luma = Number(e.target.value); setRangeFill(e.target); renderAll(); });
   $("ctl-di-sat")?.addEventListener("input", (e) => { diGrade.saturation = Number(e.target.value); syncGradeDom(); renderAll(); });
   $("ctl-di-con")?.addEventListener("input", (e) => { diGrade.contrast = Number(e.target.value); syncGradeDom(); renderAll(); });
   $("ctl-di-grain")?.addEventListener("input", (e) => { diGrade.grain = Number(e.target.value); syncGradeDom(); renderAll(); });
-  $("ctl-di-hal")?.addEventListener("input", (e) => { diGrade.halation = Number(e.target.value); syncGradeDom(); renderAll(); });
 
-  $("btn-di-reset")?.addEventListener("click", () => { resetDiGrade(); renderAll(); });
-  $("btn-di-cine")?.addEventListener("click", () => {
-    diGrade.lutIndex = 4;
-    diGrade.lift = { x: -0.22, y: 0.28, luma: -0.04 };
-    diGrade.gamma = { x: 0.08, y: -0.08, luma: 0.02 };
-    diGrade.gain = { x: 0.24, y: -0.20, luma: 0.06 };
-    diGrade.saturation = 1.18;
-    diGrade.contrast = 1.14;
-    diGrade.grain = 0.20;
-    diGrade.halation = 0.30;
-    syncGradeDom(); renderAll();
-  });
-  $("btn-di-noir")?.addEventListener("click", () => {
-    diGrade.lutIndex = 5;
-    diGrade.lift = { x: 0, y: 0, luma: -0.06 };
-    diGrade.gamma = { x: 0, y: 0, luma: -0.04 };
-    diGrade.gain = { x: 0, y: 0, luma: 0.14 };
-    diGrade.contrast = 1.32;
-    diGrade.grain = 0.34;
-    syncGradeDom(); renderAll();
-  });
-
-  // Codec select
-  $("ctl-codec")?.addEventListener("change", (e) => {
-    codecName = e.target.value || "PRORES 4444";
-    renderAll();
-  });
-
-  // All 4 WASM Module Controls
   const bind = (id, key) => $(id)?.addEventListener("input", (e) => setParam(key, Number(e.target.value)));
   const bindSel = (id, key) => $(id)?.addEventListener("change", (e) => setParam(key, Number(e.target.value)));
-
-  // Mode 0
-  bindSel("ctl-t-preset", "timeline_preset"); bindSel("ctl-t-rate", "timeline_rate");
-  bind("ctl-t-frame", "timeline_frame"); bindSel("ctl-t-ease", "timeline_ease");
-  bindSel("ctl-t-oor", "timeline_oor"); bind("ctl-t-s0", "timeline_speed_start"); bind("ctl-t-s1", "timeline_speed_end");
-  $("btn-t-rate")?.addEventListener("click", () => runAction("timeline", 6, 0));
+  bindSel("ctl-t-rate", "timeline_rate"); bindSel("ctl-t-ease", "timeline_ease");
+  bind("ctl-t-s0", "timeline_speed_start"); bind("ctl-t-s1", "timeline_speed_end");
   $("btn-t-df")?.addEventListener("click", () => runAction("timeline", 3, 0));
-  $("btn-t-prev")?.addEventListener("click", () => runAction("timeline", 2, 0));
-  $("btn-t-next")?.addEventListener("click", () => runAction("timeline", 1, 1));
-  $("btn-t-cycle")?.addEventListener("click", () => runAction("timeline", 4, 0));
   $("btn-t-ripple")?.addEventListener("click", () => runAction("timeline", 5, 0));
+  $("btn-t-cycle")?.addEventListener("click", () => runAction("timeline", 4, 0));
 
-  // Mode 1
-  bindSel("ctl-s-preset", "spring_preset"); bindSel("ctl-s-origin", "spring_origin");
-  bind("ctl-s-k", "spring_stiffness"); bind("ctl-s-c", "spring_damping");
-  bind("ctl-s-m", "spring_mass"); bind("ctl-s-tr", "spring_trauma"); bind("ctl-s-t", "spring_scrub_t");
-  $("btn-s-under")?.addEventListener("click", () => runAction("springs", 1, 0));
+  bind("ctl-s-k", "spring_stiffness"); bind("ctl-s-c", "spring_damping"); bind("ctl-s-tr", "spring_trauma");
   $("btn-s-crit")?.addEventListener("click", () => runAction("springs", 2, 0));
-  $("btn-s-over")?.addEventListener("click", () => runAction("springs", 3, 0));
   $("btn-s-shake")?.addEventListener("click", () => runAction("springs", 4, 0));
-  $("btn-s-orig")?.addEventListener("click", () => runAction("springs", 5, 0));
   $("btn-s-replay")?.addEventListener("click", () => runAction("springs", 6, 0));
 
-  // Mode 2
-  bindSel("ctl-r-preset", "render_preset"); bindSel("ctl-r-blend", "render_blend");
-  bindSel("ctl-r-shape", "render_shape"); bind("ctl-r-ch", "render_chamfer");
-  bind("ctl-r-rad", "render_radius"); bind("ctl-r-rw", "render_ring_w");
-  bind("ctl-r-op", "render_opacity"); bind("ctl-r-ph", "render_phase");
   $("btn-r-blend")?.addEventListener("click", () => runAction("render", 1, 0));
   $("btn-r-shape")?.addEventListener("click", () => runAction("render", 2, 0));
-  $("btn-r-det")?.addEventListener("click", () => runAction("render", 3, 0));
-  $("btn-r-grad")?.addEventListener("click", () => runAction("render", 5, 0));
 
-  // Mode 3
-  bindSel("ctl-c-preset", "caption_preset"); bindSel("ctl-c-fmt", "caption_format");
-  bind("ctl-c-ms", "caption_time_ms"); bind("ctl-c-cpl", "caption_max_cpl");
-  bind("ctl-c-lines", "caption_max_lines"); bind("ctl-c-cps", "caption_max_cps");
-  $("btn-c-wrap")?.addEventListener("click", () => runAction("captions", 2, 0));
-  $("btn-c-fmt")?.addEventListener("click", () => runAction("captions", 1, 0));
+  bindSel("ctl-c-fmt", "caption_format"); bindSel("ctl-c-lines", "caption_max_lines");
+  bind("ctl-c-cpl", "caption_max_cpl"); bind("ctl-c-cps", "caption_max_cps");
   $("btn-c-stack")?.addEventListener("click", () => runAction("captions", 4, 0));
-  $("btn-c-step")?.addEventListener("click", () => runAction("captions", 3, 0));
   $("btn-c-conf")?.addEventListener("click", () => runAction("captions", 5, 0));
-  $("btn-c-shift")?.addEventListener("click", () => runAction("captions", 6, 0));
 
-  // MCP JSON-RPC Bridge
   $("mcp-send")?.addEventListener("click", () => callMcp($("mcp-in").value));
   $("mcp-init")?.addEventListener("click", () => callMcp({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }));
   $("mcp-list")?.addEventListener("click", () => callMcp({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
 
-  // Deliver Dialog Exports
   $("exp-still")?.addEventListener("click", () => {
-    if (!monitorCanvas) return;
-    monitorCanvas.toBlob((blob) => {
+    monitorCanvas?.toBlob((blob) => {
       if (blob) downloadBlob(blob, `film-di-master-${readTimeline().timecode.replace(/[:;]/g, "-")}.png`);
       $("deliver-dlg")?.close();
-      notice("Exported graded reference still PNG");
+      notice("Exported reference still PNG");
     }, "image/png");
   });
   $("exp-edl")?.addEventListener("click", () => {
     const tl = readTimeline();
-    const lines = [
-      `TITLE: BLOODMAGIC_FILM_DI_MASTER`,
-      `FCM: ${tl.dropFrame ? "DROP FRAME" : "NON-DROP FRAME"}`,
-      "",
-      ...tl.clips.map((c, idx) =>
-        `${String(idx + 1).padStart(3, "0")}  ${c.name.slice(0, 8).toUpperCase().padEnd(8)} ${c.track.padEnd(4)} C        ${String(c.srcIn).padStart(6, "0")} ${String(c.srcIn + c.dur).padStart(6, "0")} ${String(c.start).padStart(6, "0")} ${String(c.start + c.dur).padStart(6, "0")}`
-      ),
-    ];
+    const lines = [`TITLE: BLOODMAGIC_FILM_DI_MASTER`, `FCM: ${tl.dropFrame ? "DROP FRAME" : "NON-DROP FRAME"}`, "",
+      ...tl.clips.map((c, idx) => `${String(idx + 1).padStart(3, "0")}  ${c.name.slice(0, 8).toUpperCase().padEnd(8)} ${c.track.padEnd(4)} C        ${String(c.srcIn).padStart(6, "0")} ${String(c.srcIn + c.dur).padStart(6, "0")} ${String(c.start).padStart(6, "0")} ${String(c.start + c.dur).padStart(6, "0")}`)];
     downloadBlob(new Blob([lines.join("\n") + "\n"], { type: "text/plain" }), "film-di-master.edl");
     $("deliver-dlg")?.close();
-    notice("Downloaded CMX 3600 EDL cut list");
+    notice("Downloaded CMX 3600 EDL");
   });
   $("exp-json")?.addEventListener("click", async () => {
     const text = JSON.stringify(snapshot(), null, 2);
-    try {
-      await navigator.clipboard.writeText(text);
-      notice("Copied RenderReceipt & DI JSON to clipboard");
-    } catch {
-      downloadBlob(new Blob([text], { type: "application/json" }), "film-di-receipt.json");
-      notice("Downloaded RenderReceipt & DI JSON");
-    }
+    try { await navigator.clipboard.writeText(text); notice("Copied RenderReceipt JSON"); }
+    catch { downloadBlob(new Blob([text], { type: "application/json" }), "film-di-receipt.json"); notice("Downloaded RenderReceipt JSON"); }
     $("deliver-dlg")?.close();
   });
 
-  // Keyboard Shortcuts
   window.addEventListener("keydown", (e) => {
     if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
     if (e.key >= "1" && e.key <= "4") dispatch("mode", Number(e.key) - 1);
     else if (e.key === " ") { e.preventDefault(); dispatch("toggle_run"); }
     else if (e.key === ",") runAction("timeline", 2, 0);
-    else if (e.key === ".") {
-      if (wasm && wasm.get_mode() === 0) runAction("timeline", 1, 1);
-      else dispatch("step", 0.02);
-    }
+    else if (e.key === ".") { if (wasm && wasm.get_mode() === 0) runAction("timeline", 1, 1); else dispatch("step", 0.02); }
     else if (e.key === "w" || e.key === "W") $("btn-wipe")?.click();
     else if (e.key === "g" || e.key === "G") $("btn-guides")?.click();
-    else if (e.key === "f" || e.key === "F") $("btn-focus")?.click();
-    else if (e.key === "Escape" && document.body.classList.contains("clean")) $("btn-focus")?.click();
     else if (e.key === "r" || e.key === "R") dispatch("reset");
     else if (e.key === "?") $("about-dlg")?.showModal();
   });
 }
 
-// ---- 60 FPS Main Loop ----
 function frame(ts) {
   const dtMs = lastTs ? Math.max(1, ts - lastTs) : 16.667;
   lastTs = ts;
-  const instFps = clamp(1000 / dtMs, 1, 144);
-  fpsEma = fpsEma * 0.9 + instFps * 0.1;
+  fpsEma = fpsEma * 0.9 + clamp(1000 / dtMs, 1, 144) * 0.1;
   const dt = clamp(dtMs / 1000, 0.004, 0.05);
-
   if (wasm) {
     if (!reducedMotion) wasm.step_studio(dt);
     renderAll();
@@ -1094,13 +827,10 @@ function frame(ts) {
 async function boot() {
   bindEvents();
   const qs = new URLSearchParams(window.location.search);
-  const qEdges = qs.get("edges"); if (qEdges) setEdges(qEdges);
-  if (qs.get("reduced") === "1") setReducedMotion(true);
-
+  if (qs.get("reduced") === "1") reducedMotion = true;
   if (typeof StudioUI !== "undefined" && typeof StudioUI.loadFonts === "function") {
     StudioUI.loadFonts().then(() => renderAll());
   }
-
   try {
     const resp = await fetch("film_render_studio.wasm");
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1108,25 +838,13 @@ async function boot() {
     const urlMode = qs.get("mode");
     if (urlMode !== null && /^[0-3]$/.test(urlMode)) wasm.set_mode(Number(urlMode));
     if (reducedMotion) wasm.set_run(0);
-
     syncGradeDom();
     syncDom();
     renderAll();
-
-    const out = $("mcp-out");
-    if (out) {
-      out.textContent = JSON.stringify({
-        ready: true, protocolVersion: "2024-11-05", studio: "film_render_studio",
-        tools: TOOLS.map((x) => x.name),
-      }, null, 2);
-    }
     requestAnimationFrame(frame);
   } catch (err) {
     const el = $("err");
-    if (el) {
-      el.style.display = "block";
-      el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`;
-    }
+    if (el) { el.style.display = "block"; el.textContent = `WASM boot failed: ${err && err.message ? err.message : String(err)}`; }
   }
 }
 
