@@ -1202,6 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
+    if (id === 15) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -1229,6 +1230,64 @@ export async function loadGpuStudies(stage) {
       });
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
+
+  // Study 16 (id=15): Reliquary of the Bleeding Hour (3-pass HDR: volumetric smoke + 14,336 ruby grains + glass refraction + 3D wrought-iron SDF)
+  try {
+    const code = await fetchWgsl("./study_16_blood_hourglass.wgsl");
+    const backPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_back", stdlib: true, label: "s16-back" });
+    const grainPipe = stage.createPipeline(code, { vsEntry: "vs_grain", fsEntry: "fs_grain", stdlib: true, additive: true, label: "s16-grain" });
+    const frontPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_front", stdlib: true, label: "s16-front" });
+    let cachedU = null, cachedInnerView = null, backBG = null, grainBG = null, frontBG = null;
+    registry.set(15, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0035,
+        selectiveBloom: true,
+        bloomThreshold: 0.84,
+        bloomStrength: 0.36,
+        caStrength: 0.00040,
+        exposure: 1.06,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const inner = stage.getTempTarget("s16-inner", rw, rh);
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          backBG = dev.createBindGroup({ layout: backPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          grainBG = dev.createBindGroup({ layout: grainPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          cachedInnerView = null;
+        }
+        if (cachedInnerView !== inner.view) {
+          cachedInnerView = inner.view;
+          frontBG = dev.createBindGroup({
+            layout: frontPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: inner.view },
+              { binding: 2, resource: stage.sampler },
+            ],
+          });
+        }
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [{ view: inner.view, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0003, g: 0.0003, b: 0.0005, a: 0 } }],
+        });
+        p1.setPipeline(backPipe); p1.setBindGroup(0, backBG); p1.draw(3);
+        p1.setPipeline(grainPipe); p1.setBindGroup(0, grainBG); p1.draw(6, 14336);
+        p1.end();
+
+        const p2 = enc.beginRenderPass({
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0003, g: 0.0003, b: 0.0005, a: 0 } }],
+        });
+        p2.setPipeline(frontPipe); p2.setBindGroup(0, frontBG); p2.draw(3);
+        p2.end();
+      },
+    });
+  } catch (e) { console.warn("Study 16 GPU load failed:", e); }
 
   return registry;
 }
