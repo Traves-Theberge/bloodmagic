@@ -76,7 +76,8 @@ async function run(browser){
   const canvas=ctl("map"),marker=ctl("marker");
   await click("a");let box=await canvas.boundingBox();
   await canvas.click({position:{x:box.width*.46,y:box.height*.54}});
-  assert.notDeepEqual((await state()).a,first.a);
+  // Results for the new point clear the marker when they arrive
+  assert.notDeepEqual((await ready()).a,first.a);
   await ctl("profile").press("ArrowRight");await frame();
   assert.ok(await marker.isVisible());
   await click("draw");box=await canvas.boundingBox();

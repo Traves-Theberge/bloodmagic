@@ -140,7 +140,7 @@ async function checkGalleryBoot(page, transferTime) {
   try {
     await Promise.all([
       page.waitForRequest(core, { timeout: transferTime }),
-      page.goto(base.href, { waitUntil: "domcontentloaded" })
+      page.goto(new URL("playground.html", base).href, { waitUntil: "domcontentloaded" })
     ]);
     await flip.click();
     assert.equal(await flip.innerText(), "Show diagram");

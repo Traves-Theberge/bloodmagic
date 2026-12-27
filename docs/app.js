@@ -1005,17 +1005,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "robotics_slam",
     cmdId: 43,
-    name: "Robotics SLAM Studio",
-    primitive: "bm_pid_mpc + bm_astar_grid + bm_kinematics_6dof + bm_lidar_slam",
-    wasmSize: "29.0 KB",
-    wasmBytes: "29,700 B",
-    gpuMs: "1.01 ms",
-    wgslLines: "PID/MPC + A* Costmap + 6-DOF IK + 2D SLAM",
+    name: "Night Rounds",
+    primitive: "bm_lidar_slam + bm_kalman_pf",
+    wasmSize: "850 KB",
+    wasmBytes: "850 KB",
+    wgslLines: "A robot maps a dark building",
+    summary: "A robot maps a dark building",
+    metrics: [["Position", "Up to 1,500 guesses"], ["Shown", "Real error beside its claim"]],
+    preview: "./covers/robotics_slam.webp",
     href: "./web_robotics_slam/",
-    tagline: "Anti-windup PID/Kalman/MPC-lite, inflated A*/Dijkstra/Theta* LOS planner, 6-DOF DH DLS-IK manipulator & 2D ICP/LogOdds/pose-graph SLAM.",
-    guarantees: "caps: [] · 0 WASM imports · 42 exports · 1.01 ms Metal",
-    code: `// web_robotics_slam — zero-import PID + A* + IK + SLAM
-set_mode(0); step_studio(0.016);`
+    tagline: "Watch a robot draw the walls its laser finds and guess where it stands. Drive it, change the walls, or carry it off and see whether it finds itself.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_lidar_slam`
   },
   {
     id: "spatial_master",

@@ -289,7 +289,7 @@ async function fallback(p) {
 }
 
 async function documentation(p) {
-  await p.goto(root.href);
+  await p.goto(new URL("playground.html",root).href);
   const card = p.locator("article[data-showcase=schematic_studio]");
   await card.scrollIntoViewIfNeeded();
   await card.locator(".btn-mount-frame").click();

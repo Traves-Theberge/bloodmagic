@@ -173,7 +173,7 @@ async function irregular(p) {
 
 async function checkCatalog(p) {
   await p.setViewportSize({width:1490,height:926});
-  await p.goto(base.href);
+  await p.goto(new URL("playground.html",base).href);
   const card=p.locator("article[data-showcase=umbra_studio]");
   await card.scrollIntoViewIfNeeded();
   // The card DOM precedes the asynchronous playground WASM boot. Wait
