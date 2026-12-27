@@ -1697,18 +1697,18 @@ let stats = window.envelope(t, v, mut bins)`
   {
     id: "sparse_pde",
     cmdId: 80,
-    name: "Sparse PDE Studio",
-    tag: "CSR-RCM-ILU0 / KRYLOV-GMRES / FIEDLER-HEAT / MULTIGRID-FMG",
-    primitive: "bm_sparse_csr + bm_krylov_solve + bm_spectral_graph + bm_multigrid_pde",
-    wasmSize: "31.8 KB",
-    wasmBytes: "32,543 B",
-    gpuMs: "0.94 ms",
-    wgslLines: "15.6x RCM Collapse + IC0-PCG/GMRES-ILU0 (<1e-12) + Fiedler/Cheeger exp(-tL) + 235x O(N) Multigrid FMG",
+    name: "Still Lines",
+    primitive: "bm_sparse_csr + bm_linalg_dense",
+    wasmSize: "989 KB",
+    wasmBytes: "989 KB",
+    wgslLines: "Sand on a bowed plate",
+    summary: "Sand on a bowed plate",
+    metrics: [["Computed", "64 plate modes"], ["Checked", "Published frequencies"]],
+    preview: "./covers/sparse_pde.webp",
     href: "./web_sparse_pde/",
-    tagline: "Zero-alloc sparse linear algebra & elliptic PDE workbench — Reverse Cuthill-McKee bandwidth collapse (15.6x) & exact IC(0)/ILU(0), preconditioned CG/BiCGSTAB/GMRES(m) (6.2x–12.4x speedup to <1e-12), Lanczos Fiedler spectral bisection + Cheeger inequality + Chebyshev heat-kernel diffusion, and 5-level Geometric Multigrid V/W/FMG (rho < 0.08, 235x over RBGS, O(h^2)).",
-    guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.8 KB · 0.94 ms Metal",
-    code: `// web_sparse_pde — zero-import CSR/RCM + Krylov + Spectral Graph + Multigrid PDE
-set_mode(0); step_studio(0.016);`
+    tagline: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_sparse_csr`
   },
   {
     id: "bayes_causal",
