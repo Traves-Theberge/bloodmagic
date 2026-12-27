@@ -85,14 +85,20 @@ pub fn Teeth.half(t: Teeth) -> f64 { t.gap * (t.count.to_f64() - 1.0) * 0.5 + t.
 /// Longest step that keeps the implicit solution well conditioned.
 pub fn Teeth.step(t: Teeth) -> f64 { 0.16 * std.f64.min(t.side, t.ahead) }
 
-/// Velocity of the bath for unit travel, with `a` across and `b` along the travel.
-/// It is the curl of the stream function F(a) g(b), so it has no divergence. F returns
-/// to zero at `side`: what a tooth drags forward flows back beside it.
+/// Velocity of the bath for unit travel and its slopes.
+@derive(Copy)
+priv struct Push { a: f64, b: f64, aa: f64, ab: f64, ba: f64, bb: f64 }
+
+/// The bath at `a` across and `b` along the travel. The velocity is the curl of the
+/// stream function F(a) g(b), so it has no divergence. F returns to zero at `side`:
+/// what a tooth drags forward flows back beside it.
 @inline(always)
-priv fn Teeth.flow(t: Teeth, a: f64, b: f64) -> (f64, f64) {
-    let v = b / t.ahead
+priv fn Teeth.flow(t: Teeth, a: f64, b: f64) -> Push {
+    let still = Push { a: 0.0, b: 0.0, aa: 0.0, ab: 0.0, ba: 0.0, bb: 0.0 }
+    let n = 1.0 / t.ahead
+    let v = b * n
     let q = 1.0 - v * v
-    if q <= 0.0 { return (0.0, 0.0) }
+    if q <= 0.0 { return still }
     let d = a
     if t.count > 1u64 {
         let mid = (t.count.to_f64() - 1.0) * 0.5
@@ -101,56 +107,83 @@ priv fn Teeth.flow(t: Teeth, a: f64, b: f64) -> (f64, f64) {
         d = a - (k - mid) * t.gap
     }
     let s = if d < 0.0 { -1.0 } else { 1.0 }
-    let u = d * s / t.side
-    if u >= 1.0 { return (0.0, 0.0) }
+    let m = s / t.side
+    let u = d * m
+    if u >= 1.0 { return still }
     let w = 1.0 - u
-    let (f, slope) = if t.count > 1u64 {
-        (0.5 * s * t.side * (1.0 - w * w * w - u), 1.5 * w * w - 0.5)
-    } else { (d * w * w, w * (1.0 - 3.0 * u)) }
+    // F, its slope and its bend.
+    let (f, f1, f2) = if t.count > 1u64 {
+        (0.5 * s * t.side * (1.0 - w * w * w - u), 1.5 * w * w - 0.5, -3.0 * w * m)
+    } else { (d * w * w, w * (1.0 - 3.0 * u), m * (6.0 * u - 4.0)) }
     let g = q * q * q
-    let bend = -6.0 * v * q * q / t.ahead
-    (0.0 - t.grip * f * bend, t.grip * slope * g)
+    let g1 = -6.0 * v * q * q * n
+    let g2 = (24.0 * v * v - 6.0 * q) * q * n * n
+    let c = t.grip
+    Push { a: 0.0 - c * f * g1, b: c * f1 * g, aa: 0.0 - c * f1 * g1, ab: 0.0 - c * f * g2, ba: c * f2 * g, bb: c * f1 * g1 }
 }
 
-/// Carry `p` while the teeth travel from `from` to `to` in `n` steps. Each step is the
-/// implicit midpoint rule, which preserves area exactly for a stream function. The
-/// only error is that of solving for the midpoint, held under 1e-11 mm.
-pub fn pull_map(p: Spot, from: Spot, to: Spot, teeth: Teeth, n: u64) -> Spot {
+/// One straight travel of the teeth, in `n` steps.
+@derive(Copy)
+pub struct Stroke { from: Spot, mx: f64, my: f64, far: f64, h: f64, n: u64, half: f64, teeth: Teeth }
+
+pub fn Stroke.new(from: Spot, to: Spot, teeth: Teeth, n: u64) -> Stroke {
     let way = to.minus(from)
     let far = way.length()
-    if far < 1.0e-12 || n == 0u64 { return p }
-    let mx = way.x / far
-    let my = way.y / far
-    let h = far / n.to_f64()
+    let k = if far < 1.0e-12 { 0.0 } else { 1.0 / far }
+    let n = std.num.max(n, 1u64)
+    Stroke { from, mx: way.x * k, my: way.y * k, far, h: far / n.to_f64(), n, half: teeth.half(), teeth }
+}
+
+/// Carry `p` along with the stroke. Each step is the implicit midpoint rule, which
+/// preserves area exactly for a stream function. The only error is that of solving for
+/// the midpoint, held under 1e-11 mm.
+@overflow(wrap)
+pub fn Stroke.carry(s: Stroke, p: Spot) -> Spot {
     // Across and along, measured from the start.
-    let dx = p.x - from.x
-    let dy = p.y - from.y
-    let a = dy * mx - dx * my
-    let b = dx * mx + dy * my
-    if std.f64.abs(a) >= teeth.half() + h || b < 0.0 - teeth.ahead - h || b > far + teeth.ahead + h { return p }
+    let dx = p.x - s.from.x
+    let dy = p.y - s.from.y
+    let b = dx * s.mx + dy * s.my
+    let edge = s.teeth.ahead + s.h
+    if b < 0.0 - edge || b > s.far + edge || s.far < 1.0e-12 { return p }
+    let a = dy * s.mx - dx * s.my
+    if std.f64.abs(a) >= s.half + s.h { return p }
+    let h = s.h
     let moved = false
-    for i in 0u64..n {
+    // Teeth that have not arrived or have passed leave the point alone.
+    let i = if b > edge { ((b - edge) / h).to_u64() } else { 0u64 }
+    while i < s.n {
         let at = (i.to_f64() + 0.5) * h
+        i += 1u64
         let r = b - at
-        if r > teeth.ahead + h || r < 0.0 - teeth.ahead - h { continue }
+        if r > edge { continue }
+        if r < 0.0 - edge { break }
         let ma = a
         let mb = r
+        // Newton's method. The slopes jump at a tooth, which costs a step or two.
+        let k = 0.5 * h
         for _ in 0u64..24u64 {
-            let (va, vb) = teeth.flow(ma, mb)
-            let na = a + 0.5 * h * va
-            let nb = r + 0.5 * h * vb
-            let e = std.f64.abs(na - ma) + std.f64.abs(nb - mb)
-            ma = na
-            mb = nb
-            if e < 1.0e-12 { break }
+            let v = s.teeth.flow(ma, mb)
+            let ea = ma - a - k * v.a
+            let eb = mb - r - k * v.b
+            if std.f64.abs(ea) + std.f64.abs(eb) < 1.0e-11 { break }
+            let j0 = 1.0 - k * v.aa
+            let j1 = 0.0 - k * v.ab
+            let j2 = 0.0 - k * v.ba
+            let j3 = 1.0 - k * v.bb
+            let det = 1.0 / (j0 * j3 - j1 * j2)
+            ma -= (j3 * ea - j1 * eb) * det
+            mb -= (j0 * eb - j2 * ea) * det
         }
         if ma != a || mb != r { moved = true }
         a = 2.0 * ma - a
         b = 2.0 * mb - r + at
     }
     if !moved { return p }
-    Spot { x: from.x + b * mx - a * my, y: from.y + b * my + a * mx }
+    Spot { x: s.from.x + b * s.mx - a * s.my, y: s.from.y + b * s.my + a * s.mx }
 }
+
+/// Carry one point through one stroke of `n` steps.
+pub fn pull_map(p: Spot, from: Spot, to: Spot, teeth: Teeth, n: u64) -> Spot { Stroke.new(from, to, teeth, n).carry(p) }
 
 /// Steps for a pull of this length.
 pub fn pull_steps(from: Spot, to: Spot, teeth: Teeth) -> u64 {
