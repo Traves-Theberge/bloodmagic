@@ -1441,36 +1441,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     label("ED25519 · VALID", 230, 139, ok, 10);
     rect(230, 149, 152, 6, bg);
     rect(230, 149, 64 + Math.round(78 * (0.5 + 0.5 * Math.sin(t * 1.2))), 6, accent2);
-  } else if (id === "physics_sim") {
-    pane(6, 8, 212, 76, "GROUND TRACK");
-    for (let i = 0; i < 4; i++) rect(16, 40 + i * 11, 192, 1, border);
-    const gt = [];
-    for (let i = 0; i <= 32; i++) {
-      const u = i / 32;
-      gt.push([16 + u * 192, 57 - 15 * Math.sin(u * TAU + t * 0.6)]);
-    }
-    path(gt, accent2, 1.6);
-    const si = Math.floor(((t * 8) % 32));
-    ctx.beginPath();
-    ctx.arc(gt[si][0], gt[si][1], 8, 0, TAU);
-    ctx.strokeStyle = ok;
-    ctx.stroke();
-    rect(gt[si][0] - 3, gt[si][1] - 3, 6, 6, accent);
-    pane(6, 90, 212, 76, "THERMAL FEM");
-    for (let col = 0; col < 8; col++) for (let r = 0; r < 3; r++) {
-      const heat = 0.5 + 0.5 * Math.sin(col * 0.45 - t * 1.2 + r * 0.4);
-      const ink = heat > 0.72 ? fault : (heat > 0.48 ? accent : (heat > 0.25 ? ok : accent2));
-      rect(16 + col * 24, 123 + r * 12, 22, 10, ink + "bb");
-      path([[16 + col * 24, 123 + r * 12], [38 + col * 24, 133 + r * 12]], bg + "88", 1);
-    }
-    pane(226, 8, 168, 158, "YEE 2D FDTD");
-    for (let r = 0; r < 14; r++) for (let col = 0; col < 15; col++) {
-      const d1 = Math.hypot(col - 4.5, r - 6.5);
-      const d2 = Math.hypot(col - 10.5, r - 6.5);
-      const w = Math.sin(d1 * 1.5 - t * 3.2) + Math.sin(d2 * 1.5 - t * 3.2);
-      const ink = w > 1.1 ? text : (w > 0.35 ? accent2 : (w < -1.1 ? fault : (w < -0.35 ? accent : bg)));
-      rect(236 + col * 10, 41 + r * 8.5, 9, 7.5, ink);
-    }
   } else if (id === "formal_verify") {
     pane(6, 8, 198, 100, "CDCL IMPLICATION");
     const gn = [[22, 48, "x1", accent2], [78, 42, "x2", ok], [78, 74, "x3", ok], [142, 56, "K", fault]];
@@ -1614,40 +1584,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     panel(244, 131, 46, 18, ok + "24", ok);
     panel(256 + pulse, 135, 18, 10, accent + "40", accent);
     label("MIN", 296, 141, accent, 8);
-  } else if (id === "quantum_sim") {
-    pane(6, 8, 240, 158, "4-QUBIT CIRCUIT");
-    for (let q = 0; q < 4; q++) {
-      const y = 52 + q * 28;
-      label("q" + q, 14, y, muted, 9);
-      path([[32, y], [234, y]], border, 1.3);
-    }
-    const gates = [[48, 0, "H", accent2], [48, 2, "H", accent2], [116, 1, "Rz", ok], [174, 3, "T", accent]];
-    for (const [x, q, nm, ink] of gates) {
-      const y = 52 + q * 28;
-      panel(x, y - 9, 24, 18, surface, ink);
-      label(nm, x + (nm.length > 1 ? 5 : 8), y, ink, 9);
-    }
-    for (const [cx, q1, q2, ink] of [[92, 0, 1, accent], [154, 1, 2, accent2], [208, 2, 3, ok]]) {
-      const y1 = 52 + q1 * 28, y2 = 52 + q2 * 28;
-      path([[cx, y1], [cx, y2]], ink, 1.6);
-      ctx.beginPath(); ctx.arc(cx, y1, 3.5, 0, TAU); ctx.fillStyle = ink; ctx.fill();
-      ctx.beginPath(); ctx.arc(cx, y2, 6, 0, TAU); ctx.strokeStyle = ink; ctx.stroke();
-      path([[cx - 6, y2], [cx + 6, y2]], ink, 1.2);
-    }
-    const scan = 36 + ((t * 40) % 196);
-    rect(scan, 40, 1.5, 112, accent);
-    pane(254, 8, 140, 158, "BLOCH SPHERE");
-    const bx = 324, by = 98, br = 42;
-    ctx.beginPath(); ctx.arc(bx, by, br, 0, TAU); ctx.strokeStyle = border; ctx.lineWidth = 1.3; ctx.stroke();
-    ctx.beginPath(); ctx.ellipse(bx, by, br, 13, 0, 0, TAU); ctx.strokeStyle = muted; ctx.stroke();
-    path([[bx, by - br - 4], [bx, by + br + 4]], border, 1);
-    const theta = 0.7 + 0.5 * Math.sin(t * 0.9), phi = t * 1.4;
-    const px = bx + br * Math.sin(theta) * Math.cos(phi);
-    const py = by - br * Math.cos(theta) + 8 * Math.sin(theta) * Math.sin(phi);
-    path([[bx, by], [px, py]], accent, 2);
-    ctx.beginPath(); ctx.arc(px, py, 4, 0, TAU); ctx.fillStyle = ok; ctx.fill();
-    label("|0>", bx - 7, 48, muted, 9);
-    label("|1>", bx - 7, 152, muted, 9);
   } else if (id === "glyphfit") {
     pane(6, 8, 126, 158, "6D SHAPE CELL");
     for (let r = 0; r < 3; r++) for (let col = 0; col < 2; col++) {
