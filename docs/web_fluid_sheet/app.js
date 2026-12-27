@@ -888,11 +888,10 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
-      const resp = await fetch("fluid_sheet_studio.wasm");
+      const [resp] = await Promise.all([fetch("fluid_sheet_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await resp.arrayBuffer();
       attachWasm(bytes);

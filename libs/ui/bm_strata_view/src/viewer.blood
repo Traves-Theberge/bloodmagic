@@ -1,0 +1,187 @@
+namespace bm_strata_view
+
+/// A complete, keyboard-accessible plate viewer. The same state machine
+/// drives a native window, a browser canvas and offscreen review runs.
+pub struct Viewer {
+    priv d:bm_surface.Board
+    priv stage:Stage
+    priv assets:Vec<Vec<u8>>
+    priv local:Vec<SurveyFile>
+    priv menu:Menu=.None
+    priv focus:Option<bm_surface.Target>=.None
+    priv hover:Option<bm_folio.Point>=.None
+    priv pointer:Hands
+    priv dirty:bool=true
+    priv reduced:bool=false
+    priv clock:f64=0.0
+    priv changed:bool=true
+    priv note:str=""
+    priv notice:str=""
+    priv heading:str=""
+    priv file:Option<Download>=.None
+    priv wanted:bool=false
+    priv serial:u32=1
+    priv pending:str=""
+    priv address:str=""
+    priv route_a:u64=0
+    priv route_b:u64=1
+    priv prompt:Edit=.None
+    priv value:str=""
+    priv first:bool=true
+    priv browse:u64=0
+    priv browser:bool=false
+    priv opening:bool=false
+    priv fetch_id:u32=0
+    priv request:Option<Request>=.None
+}
+
+@derive(Copy,Eq)
+enum Menu {None,Help,Print,Route,Origin,Destination,Terrain}
+
+@derive(Copy,Eq)
+enum Edit {None,Title,Column,Row,Side}
+
+pub struct Download {
+    pub name:str
+    pub bytes:Vec<u8>
+}
+
+fn demo(items:[Vec<u8>],p:Place,v:View) -> Stage fails {Issue} {
+    match p {
+        .Station=>Stage.station(items[3],v)?,
+        .Crater=>Stage.crater(items[4],items[5],v)?,
+        .Relay=>Stage.relay(items[6],items[7],items[8],v)?,
+        .Meridian=>Stage.meridian(v),
+        _=>Stage.blackpine(v)
+    }
+}
+
+/// Load display, body and mono WOFF2, then optionally the six sample files
+/// in the order given by the host manifest. A missing optional sample is an
+/// empty slot. Other plates remain usable if one of the samples fails.
+pub fn Viewer.load(move files:Vec<Vec<u8>>,width:u64,height:u64,density:f64=1.0,
+                   query:str="",browser:bool=false) -> Option<Viewer> {
+    if files.len()<3 || files.len()>9 {return .None}
+    let .Some(canvas)=bm_folio.Canvas.new(width,height) else {return .None}
+    let .Ok(fonts)=try bm_folio.Type.load(files[0],files[1],files[2]) else {return .None}
+    for i in 0u64..3 {files[i]=[]}
+    files.reserve(9-files.len())
+    while files.len()<9 {files.push([])}
+    let p=Place.read(query)
+    let wanted=if p==.Local {Place.Blackpine} else {p}
+    let note=""
+    let opening=browser && missing_file(files,wanted)!=0
+    let stage=if opening {Stage.blackpine()} else {try {demo(files,wanted,View.read(query,wanted))?} catch {e=>{
+        note="${e.message()} Select the sample to retry."
+        Stage.blackpine()
+    }}}
+    if !opening && note=="" && p!=.Local {stage.apply(query)}
+    let d=bm_surface.Board.new(move canvas,move fonts,density)
+    let a=Viewer {d:move d,stage:move stage,assets:move files,browser,opening,local:[],pointer:Hands {},note:move note}
+    if p==.Local {a.menu=.Terrain}
+    a.sync()
+    if opening {let _=a.obtain(wanted,query)}
+    .Some(move a)
+}
+
+pub fn Viewer.resize(mut a:Viewer,width:u64,height:u64,density:f64) -> bool {
+    if !a.d.resize(width,height,density) {return false}
+    a.pointer=Hands {}
+    a.focus=.None
+    a.hover=.None
+    a.dirty=true
+    true
+}
+
+pub fn Viewer.plate(a:Viewer) -> Place {a.stage.place()}
+pub fn Viewer.view(a:Viewer) -> View {a.stage.view}
+pub fn Viewer.height(a:Viewer) -> f64 {a.stage.height()}
+pub fn Viewer.pixels(a:Viewer) -> [u8] {a.d.c.pixels.view_of()}
+pub fn Viewer.width_px(a:Viewer) -> u64 {a.d.c.width}
+pub fn Viewer.height_px(a:Viewer) -> u64 {a.d.c.height}
+pub fn Viewer.png(a:Viewer) -> Vec<u8> {a.d.c.png()}
+pub fn Viewer.view_tag(a:Viewer) -> str {a.stage.tag()}
+pub fn Viewer.url(a:Viewer) -> str {a.address.clone()}
+pub fn Viewer.paint_count(a:Viewer) -> u64 {a.stage.paint_count()}
+pub fn Viewer.targets(a:Viewer) -> [bm_surface.Target] {a.d.targets()}
+pub fn Viewer.browser(mut a:Viewer) {a.browser=true;a.dirty=true}
+
+fn Viewer.sync(mut a:Viewer) {
+    let link=if a.menu==.Terrain {"?mode=5"} else {a.stage.link()}
+    if link!=a.address {a.changed=true;a.address=move link}
+    a.dirty=true
+    a.readout()
+}
+
+pub fn Viewer.take_query(mut a:Viewer) -> str {
+    if !a.changed || a.request is .Some(_) {return ""}
+    a.changed=false
+    a.address.clone()
+}
+
+/// Reapplying the current shared URL leaves a running camera and any
+/// in-progress file selection untouched.
+pub fn Viewer.route(mut a:Viewer,query:str) {
+    if query.len>4096 {return}
+    if a.request is .Some(r) && r.query==query && query!="" {return}
+    if query==a.address {
+        if a.request is .Some(_) {a.cancel();a.opening=false;a.sync()}
+        return
+    }
+    let p=Place.read(query)
+    if p==.Local {a.open(.Terrain);return}
+    if a.obtain(p,query) {return}
+    let stage=try {demo(a.assets,p,View.read(query,p))?} catch {e=>{
+        a.say("${e.message()} Select the sample to retry.")
+        return
+    }}
+    stage.apply(query)
+    a.install(move stage)
+}
+
+fn Viewer.install(mut a:Viewer,move s:Stage) {
+    a.stage=move s
+    a.note=""
+    a.open(.None)
+}
+
+fn Viewer.switch_to(mut a:Viewer,p:Place) {
+    if p==.Local {a.open(.Terrain);return}
+    if a.obtain(p) {return}
+    if p==a.stage.place() {let current=a.stage.view;a.travel(current);return}
+    let old=a.stage.place()
+    let view=if p==.Station {View.Layers}
+        else if old==.Station || old==.Relay || p==.Relay {View.Relief}
+        else {a.stage.view}
+    let s=try {demo(a.assets,p,view)?} catch {e=>{
+        a.say("${e.message()} Select the sample to retry.")
+        return
+    }}
+    s.annotated=a.stage.annotated
+    if s.scene.grid.n>0 && a.stage.cells.n>0 {
+        let _=s.screen(a.stage.cells.n,a.stage.spectral)
+    }
+    a.install(move s)
+}
+
+fn Viewer.travel(mut a:Viewer,v:View) {
+    if a.stage.travel(v,a.clock,a.reduced) {a.sync()}
+}
+
+pub fn Viewer.hidden(mut a:Viewer) {
+    a.pointer=Hands {}
+    a.hover=.None
+    a.stage.stop()
+    a.dirty=true
+}
+
+pub fn Viewer.frame(mut a:Viewer,seconds:f64,reduced:bool=false) -> bool {
+    if a.opening || !std.f64.is_finite(seconds) {return false}
+    if a.stage.advance(seconds,reduced) || a.reduced!=reduced {a.dirty=true}
+    a.clock=seconds
+    a.reduced=reduced
+    if !a.dirty {return false}
+    a.dirty=false
+    a.draw()
+    true
+}

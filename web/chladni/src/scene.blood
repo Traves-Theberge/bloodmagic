@@ -1,0 +1,550 @@
+namespace chladni
+
+// The picture of the plate: brushed metal under one raking lamp, seen from a
+// little above, with every grain drawn, lit and shadowed on its own.
+//
+// The camera looks along y with no sideways turn. A row of the picture is then
+// a row of the plate, and the plate runs evenly along it.
+
+@derive(Copy)
+pub struct Camera {
+    /// Pixels per plate side at the near edge, and where that edge is.
+    pub scale: f64
+    pub cx: f64
+    pub base: f64
+    /// Height of the picture of the plate in shares of `scale`, and how fast it recedes.
+    priv rise: f64
+    priv depth: f64
+}
+
+/// Fit a plate into w by h pixels with margins, for a plate `wide` of a side across.
+pub fn Camera.fit(w: f64, h: f64, left: f64, top: f64, right: f64, bottom: f64, shape: Shape) -> Camera {
+    let depth = 0.24
+    let rise = 0.80
+    let wide: f64 = if shape == .Violin { 0.62 } else { 1.0 }
+    let high = rise / (1.0 + depth)
+    let k = std.f64.min((w - left - right) / wide, (h - top - bottom) / high)
+    let used = high * k
+    Camera { scale: k, cx: left + (w - left - right) * 0.5, base: top + (h - top - bottom + used) * 0.5, rise, depth }
+}
+
+@inline
+pub fn Camera.spread(c: Camera, y: f64) -> f64 { c.scale / (1.0 + c.depth * (1.0 - y)) }
+
+/// Plate to picture.
+@inline
+pub fn Camera.place(c: Camera, x: f64, y: f64) -> (f64, f64) {
+    let k = c.spread(y)
+    (c.cx + (x - 0.5) * k, c.base - c.rise * (1.0 - y) * k)
+}
+
+/// Picture to plate.
+pub fn Camera.under(c: Camera, px: f64, py: f64) -> (f64, f64) {
+    let t = c.base - py
+    let q = t / std.f64.max(c.rise * c.scale - c.depth * t, 1.0)
+    let y = 1.0 - q
+    (0.5 + (px - c.cx) / c.spread(y), y)
+}
+
+priv const SHADES: u64 = 2048u64
+/// Lookup steps per unit of distance from the lamp's reflection.
+priv const STEPS: f32 = 340.0f32
+/// The lamp: behind the plate and low.
+priv const LAMP: [f64; 3] = [0.16, -1.05, 0.62]
+priv const EYE: [f64; 3] = [0.5, 3.1, 3.2]
+
+@derive(Copy)
+struct Row { y: f32, from: u32, to: u32, left: f32, pace: f32 }
+
+@derive(Copy)
+struct Edge { at: u32, share: u32 }
+
+/// One pixel of a grain or of its shadow.
+@derive(Copy)
+struct Dab { dx: i32, dy: i32, alpha: u32, light: u32 }
+
+pub struct Scene {
+    pub w: u64
+    pub h: u64
+    pub camera: Camera
+    pub shape: Shape
+    /// Everything but the top of the plate, and the same with the frame's marks on it.
+    priv clean: Vec<u8>
+    priv back: Vec<u8>
+    // Lookup steps along the scratches times 256, plus a quarter of those across.
+    priv sheen: Vec<i32>
+    priv rows: Vec<Row>
+    priv edges: Vec<Edge>
+    priv shades: Vec<u32>
+    // How far a slope of the plate moves the lamp's reflection, on the grid.
+    priv bend: Vec<f32>
+    priv line: Vec<f32>
+    priv grain: Vec<Dab>
+    priv shadow: Vec<Dab>
+    priv first: Vec<u32>
+    priv tones: Vec<u32>
+}
+
+pub fn Scene.new() -> Scene {
+    let s = Scene {
+        w: 0u64, h: 0u64, camera: Camera { scale: 1.0, cx: 0.0, base: 0.0, rise: 1.0, depth: 0.0 }, shape: .Square,
+        clean: [], back: [], sheen: [], rows: [], edges: [], shades: Vec.filled(SHADES, 0u32),
+        bend: Vec.filled(GRID * GRID, 0.0f32), line: Vec.filled(GRID + 1u64, 0.0f32), grain: [], shadow: [], first: [], tones: [],
+    }
+    // Quartz: mostly warm white, a few amber and dark grains, and now and then
+    // a face that catches the lamp.
+    for i in 0u64..256u64 {
+        let a = noise(i.to_u32(), 7u32)
+        let b = noise(i.to_u32(), 19u32)
+        let v = 0.66f32 + 0.30f32 * a
+        let (r, g, l) = if b > 0.95f32 { (1.30f32, 1.28f32, 1.22f32) }
+            else if b > 0.86f32 { (v * 0.98f32, v * 0.80f32, v * 0.58f32) }
+            else if b > 0.80f32 { (v * 0.52f32, v * 0.47f32, v * 0.42f32) }
+            else { (v, v * 0.955f32, v * 0.865f32) }
+        s.tones.push(pack3(r * 236.0f32, g * 236.0f32, l * 236.0f32))
+    }
+    s
+}
+
+priv fn pack3(r: f32, g: f32, b: f32) -> u32 {
+    std.f32.clamp(r, 0.0f32, 255.0f32).to_u32() | std.f32.clamp(g, 0.0f32, 255.0f32).to_u32() << 8u32 | std.f32.clamp(b, 0.0f32, 255.0f32).to_u32() << 16u32
+}
+
+@overflow(wrap)
+priv fn noise(a: u32, b: u32) -> f32 {
+    let v = a * 0x9E3779B1u32 ^ b * 0x85EBCA77u32
+    v ^= v >> 15u32
+    v *= 0x2C1B3C6Du32
+    v ^= v >> 12u32
+    v *= 0x297A2D39u32
+    v ^= v >> 15u32
+    (v >> 8u32).to_f32() / 16777216.0f32
+}
+
+/// Colour of the metal by distance from the lamp's reflection.
+pub fn Scene.cast(mut s: Scene, metal: Metal) {
+    let (r, g, b) = match metal { .Brass => (1.0f32, 0.72f32, 0.33f32), .Steel => (0.90f32, 0.95f32, 1.0f32), .Aluminium => (1.0f32, 1.0f32, 0.99f32) }
+    let deep = match metal { .Brass => 0.013f32, .Steel => 0.011f32, .Aluminium => 0.020f32 }
+    for i in 0u64..SHADES {
+        let d = i.to_f32() / STEPS
+        let core = std.f32.exp(-d * d * 1.7f32)
+        let wide = 1.0f32 / (1.0f32 + d * d * 0.9f32)
+        let light = deep + 0.110f32 * core + 0.050f32 * wide * wide
+        // The hottest part of a reflection takes the colour of the lamp.
+        let pale = 0.35f32 * core
+        let one = light * (r + (1.0f32 - r) * pale)
+        let two = light * (g + (0.97f32 - g) * pale)
+        let three = light * (b + (0.90f32 - b) * pale)
+        s.shades[i] = pack3(film(one), film(two), film(three)) | 0xFF000000u32
+    }
+}
+
+/// Linear light to an sRGB byte.
+priv fn film(v: f32) -> f32 { 255.0f32 * std.f32.pow(std.f32.clamp(v, 0.0f32, 1.0f32), 0.4545f32) }
+
+/// Lay out the picture for a plate in w by h pixels. thick is the plate's
+/// thickness in shares of its side.
+pub fn Scene.build(mut s: Scene, w: u64, h: u64, camera: Camera, shape: Shape, thick: f64, density: f64) {
+    s.w = w
+    s.h = h
+    s.camera = camera
+    s.shape = shape
+    s.clean = Vec.filled(w * h * 4u64, 255u8)
+    s.sheen = Vec.filled(w * h, 0i32)
+    s.rows.clear()
+    s.edges.clear()
+    s.paint_table(thick, density)
+    let half: Vec<f64> = Vec.filled(2049u64, 0.0)
+    for i in 0u64..2049u64 { half[i] = shape.half(i.to_f64() / 2048.0) }
+    for py in 0u64..h {
+        let (_, y) = camera.under(0.0, py.to_f64() + 0.5)
+        if y < -0.02 || y > 1.02 { continue }
+        let k = camera.spread(y)
+        // Coverage from four lines inside the pixel row.
+        let from = w
+        let to = 0u64
+        let ends: [[f64; 2]; 4] = [[0.0; 2]; 4]
+        for i in 0u64..4u64 {
+            let (_, v) = camera.under(0.0, py.to_f64() + 0.125 + 0.25 * i.to_f64())
+            let r = if v < 0.0 || v > 1.0 { 0.0 } else { half[(v * 2048.0).to_u64()] }
+            if r <= 0.0 { continue }
+            let kk = camera.spread(v)
+            let a = camera.cx - r * kk
+            let b = camera.cx + r * kk
+            ends[i] = [a, b]
+            from = std.num.min(from, std.f64.max(a, 0.0).to_u64())
+            to = std.num.max(to, std.num.min(std.f64.max(b, 0.0).to_u64() + 1u64, w))
+        }
+        if to <= from { continue }
+        s.rows.push(Row { y: y.to_f32(), from: (py * w + from).to_u32(), to: (py * w + to).to_u32(), left: ((from.to_f64() + 0.5 - camera.cx) / k + 0.5).to_f32(), pace: (1.0 / k).to_f32() })
+        for px in from..to {
+            let share = 0.0
+            for i in 0u64..4u64 { share += std.f64.clamp(std.f64.min(ends[i][1], (px + 1u64).to_f64()) - std.f64.max(ends[i][0], px.to_f64()), 0.0, 1.0) * 0.25 }
+            if share < 0.999 { s.edges.push(Edge { at: (py * w + px).to_u32(), share: (share * 256.0).to_u32() }) }
+        }
+        s.brush(py, from, to, y, k)
+    }
+    // Where the picture of the lamp goes when the plate tilts.
+    for j in 0u64..GRID {
+        for i in 0u64..GRID { s.bend[j * GRID + i] = 0.0f32 }
+    }
+    s.back = s.clean.clone()
+    s.cut_grains()
+}
+
+/// The lamp's reflection along one row. Brushing spreads it across the scratches,
+/// which run along x, or around the middle of a turned disc.
+priv fn Scene.brush(mut s: Scene, py: u64, from: u64, to: u64, y: f64, k: f64) {
+    let spun = s.shape == .Round
+    let streak = 1.0 / (0.11 * k)
+    let fine = 1.0 / (0.012 * k)
+    let lane = (y * 700.0).to_u32()
+    for px in from..to {
+        let x = 0.5 + (px.to_f64() + 0.5 - s.camera.cx) / k
+        let (hx, hy) = lean(x, y)
+        let (tx, ty, lay) = if spun {
+            let dx = x - 0.5
+            let dy = y - 0.5
+            let r = std.f64.sqrt(dx * dx + dy * dy) + 1.0e-6
+            (-dy / r, dx / r, (r * 900.0).to_u32())
+        } else { (1.0f64, 0.0f64, lane) }
+        let along = hx * tx + hy * ty
+        let cross = hy * tx - hx * ty
+        let run = if spun { std.f64.atan2(y - 0.5, x - 0.5) * 0.5 + 3.0 } else { x + 1.0 }
+        let scratch = (streaks(run * k * streak, lay) - 0.5f32) * 0.36f32 + (streaks(run * k * fine, lay + 9000u32) - 0.5f32) * 0.13f32
+        // The part along the scratches moves with the swing of the plate and keeps
+        // its sign. The part across them only dims, and sits in the low byte.
+        let far = std.f64.min(std.f64.abs(cross) * 0.62 * 85.0, 255.0).to_i32()
+        s.sheen[py * s.w + px] = ((along.to_f32() * 3.9f32 + scratch) * STEPS).to_i32() * 256i32 + far
+    }
+}
+
+/// Slope the plate would need at a point to send the lamp into the eye.
+priv fn lean(x: f64, y: f64) -> (f64, f64) {
+    let (ax, ay, az) = unit(LAMP[0] - x, LAMP[1] - y, LAMP[2])
+    let (bx, by, bz) = unit(EYE[0] - x, EYE[1] - y, EYE[2])
+    ((ax + bx) / (az + bz), (ay + by) / (az + bz))
+}
+
+priv fn unit(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let r = 1.0 / std.f64.sqrt(x * x + y * y + z * z)
+    (x * r, y * r, z * r)
+}
+
+priv fn streaks(t: f64, lane: u32) -> f32 {
+    let i = t.to_u32()
+    let f = (t - i.to_f64()).to_f32()
+    let a = noise(i, lane)
+    let b = noise(i + 1u32, lane)
+    a + (b - a) * f * f * (3.0f32 - 2.0f32 * f)
+}
+
+/// The dark table with the plate's shadow, and the plate's near rim.
+priv fn Scene.paint_table(mut s: Scene, thick: f64, density: f64) {
+    let w = s.w
+    let h = s.h
+    let c = s.camera
+    let shape = s.shape
+    // Shadow on a coarse grid: the plate is tall enough on its post to throw a soft one.
+    let step = 6u64
+    let gw = w / step + 2u64
+    let gh = h / step + 2u64
+    let soft: Vec<f32> = Vec.filled(gw * gh, 0.0f32)
+    for j in 0u64..gh {
+        for i in 0u64..gw {
+            let (x, y) = c.under((i * step).to_f64(), (j * step).to_f64())
+            let sum = 0.0f32
+            for a in 0u64..5u64 {
+                for b in 0u64..5u64 {
+                    let u = x - 0.03 + (a.to_f64() - 2.0) * 0.030
+                    let v = y - 0.09 + (b.to_f64() - 2.0) * 0.030
+                    if shape.inside(u, v) { sum += 0.04f32 }
+                }
+            }
+            soft[j * gw + i] = sum
+        }
+    }
+    let rim = std.f64.max(thick * c.scale * 1.15, 2.2 * density)
+    for py in 0u64..h {
+        for px in 0u64..w {
+            let i = px / step
+            let j = py / step
+            let a = (px % step).to_f32() / step.to_f32()
+            let b = (py % step).to_f32() / step.to_f32()
+            let top = soft[j * gw + i] + (soft[j * gw + i + 1u64] - soft[j * gw + i]) * a
+            let low = soft[(j + 1u64) * gw + i] + (soft[(j + 1u64) * gw + i + 1u64] - soft[(j + 1u64) * gw + i]) * a
+            let dark = top + (low - top) * b
+            // A pool of light that is gone before the edge of the picture.
+            let u = (px.to_f64() / w.to_f64() * 2.0 - 1.0).to_f32()
+            let v = (py.to_f64() / h.to_f64() * 2.0 - 1.0).to_f32()
+            let pool = std.f32.clamp(1.0f32 - u * u * u * u, 0.0f32, 1.0f32) * std.f32.clamp(1.0f32 - v * v * v * v, 0.0f32, 1.0f32)
+            let grit = (noise(px.to_u32(), py.to_u32()) - 0.5f32) * 1.6f32
+            let lit = pool * (1.0f32 - 0.92f32 * dark)
+            let at = (py * w + px) * 4u64
+            s.clean[at] = (6.0f32 + 15.0f32 * lit + grit * lit).to_u8()
+            s.clean[at + 1u64] = (8.0f32 + 15.5f32 * lit + grit * lit).to_u8()
+            s.clean[at + 2u64] = (9.0f32 + 16.5f32 * lit + grit * lit).to_u8()
+        }
+    }
+    // The near side of the plate: a bright arris over a darker face.
+    let rows = rim.to_u64() + 2u64
+    for py in 0u64..h {
+        for px in 0u64..w {
+            let (x, y) = c.under(px.to_f64() + 0.5, py.to_f64() + 0.5)
+            if y < 0.05 || y > 1.1 || shape.inside(x, y) { continue }
+            let hit = 0.0
+            for t in 1u64..rows + 1u64 {
+                let (u, v) = c.under(px.to_f64() + 0.5, py.to_f64() + 0.5 - t.to_f64())
+                if shape.inside(u, v) {
+                    hit = t.to_f64()
+                    break
+                }
+            }
+            if hit == 0.0 { continue }
+            let share = std.f64.clamp(rim + 1.0 - hit, 0.0, 1.0).to_f32()
+            let glow = (0.55 + 0.45 * std.f64.cos((x - 0.22) * 3.0)).to_f32()
+            let tone = (if hit < 1.0 + 0.8 * density { 150.0f32 } else { 58.0f32 }) * glow
+            let at = (py * w + px) * 4u64
+            for q in 0u64..3u64 {
+                let old = s.clean[at + q].to_f32()
+                let ink = tone * (if q == 0u64 { 1.0f32 } else if q == 1u64 { 0.95f32 } else { 0.86f32 })
+                s.clean[at + q] = (old + (ink - old) * share).to_u8()
+            }
+        }
+    }
+}
+
+/// Cut the pixels of a grain and its shadow for sixteen places inside a pixel
+/// and three distances.
+priv fn Scene.cut_grains(mut s: Scene) {
+    s.grain.clear()
+    s.shadow.clear()
+    s.first.clear()
+    for size in 0u64..3u64 {
+        // 0.9 mm across.
+        let r = s.camera.scale * 0.000445 / s.shape.size() * (0.86 + 0.07 * size.to_f64())
+        r = std.f64.max(r, 0.72)
+        for phase in 0u64..16u64 {
+            let ox = (phase % 4u64).to_f64() * 0.25 + 0.125
+            let oy = (phase / 4u64).to_f64() * 0.25 + 0.125
+            s.first.push(s.grain.len().to_u32())
+            s.first.push(s.shadow.len().to_u32())
+            let reach = (r + 1.0).to_i64() + 1i64
+            for j in -reach..reach + 1i64 {
+                for i in -reach..reach + 1i64 {
+                    let dx = i.to_f64() + 0.5 - ox
+                    let dy = (j.to_f64() + 0.5 - oy) / 0.88
+                    let share = std.f64.clamp(r + 0.5 - std.f64.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+                    if share < 0.06 { continue }
+                    let face = std.f64.clamp(0.86 - (0.34 * dx + 0.92 * dy) / r * 0.46, 0.34, 1.35)
+                    s.grain.push(Dab { dx: i.to_i32(), dy: j.to_i32(), alpha: (share * 256.0).to_u32(), light: (face * 256.0).to_u32() })
+                }
+            }
+            // A raking lamp stretches the shadow to about twice the grain's height.
+            let ends = 2.1 * r
+            for j in -reach..reach + ends.to_i64() + 2i64 {
+                for i in -reach..reach + ends.to_i64() + 2i64 {
+                    let dx = i.to_f64() + 0.5 - ox
+                    let dy = (j.to_f64() + 0.5 - oy) / 0.88
+                    let t = std.f64.clamp((dx * 0.36 + dy * 0.93) / ends, 0.0, 1.0)
+                    let ex = dx - 0.36 * ends * t
+                    let ey = dy - 0.93 * ends * t
+                    let share = std.f64.clamp(r * (1.0 - 0.25 * t) + 0.5 - std.f64.sqrt(ex * ex + ey * ey), 0.0, 1.0) * (0.74 - 0.34 * t)
+                    if share < 0.07 { continue }
+                    s.shadow.push(Dab { dx: i.to_i32(), dy: j.to_i32(), alpha: 256u32 - (share * 256.0).to_u32(), light: 0u32 })
+                }
+            }
+        }
+    }
+    s.first.push(s.grain.len().to_u32())
+    s.first.push(s.shadow.len().to_u32())
+}
+
+/// Copy the marks a board drew over its ground colour onto the table.
+pub fn Scene.stamp(mut s: Scene, board: [u8], wide: u64, x: u64, y: u64, ground: u32) {
+    let _ = std.slice.copy_bytes(mut s.back[..], s.clean[..])
+    let key = (ground >> 16u32 & 255u32) | (ground & 0xFF00u32) | (ground & 255u32) << 16u32 | 0xFF000000u32
+    for j in 0u64..s.h {
+        for i in 0u64..s.w {
+            let c = std.bytes.load_u32_le(board, ((y + j) * wide + x + i) * 4u64)
+            if c != key { std.bytes.store_u32_le_slice(mut s.back[..], (j * s.w + i) * 4u64, c) }
+        }
+    }
+}
+
+/// Take the slopes of the plate at one moment of a slowed-down swing. turn is the
+/// angle within it, and bend how far the steepest part moves the reflection.
+@budget(max_heap_allocs: 0)
+pub fn Scene.sway(mut s: Scene, f: Field, turn: f32, bend: f32) {
+    let a = std.f32.cos(turn) * bend
+    let b = -std.f32.sin(turn) * bend
+    let spun = s.shape == .Round
+    for j in 0u64..GRID {
+        let j0 = if j == 0u64 { 0u64 } else { j - 1u64 }
+        let j1 = std.num.min(j + 1u64, GRID - 1u64)
+        for i in 0u64..GRID {
+            let i0 = if i == 0u64 { 0u64 } else { i - 1u64 }
+            let i1 = std.num.min(i + 1u64, GRID - 1u64)
+            let l = j * GRID + i0
+            let r = j * GRID + i1
+            let t = j0 * GRID + i
+            let n = j1 * GRID + i
+            let gx = a * (f.re[r] - f.re[l]) + b * (f.im[r] - f.im[l])
+            let gy = a * (f.re[n] - f.re[t]) + b * (f.im[n] - f.im[t])
+            s.bend[j * GRID + i] = if spun {
+                let dx = i.to_f32() - 64.0f32
+                let dy = j.to_f32() - 64.0f32
+                let q = 1.0f32 / std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 1.0f32)
+                ((gy * dx - gx * dy) + 0.55f32 * (gx * dx + gy * dy)) * q
+            } else { gx + 0.55f32 * gy }
+        }
+    }
+}
+
+/// Draw the table and the plate into a picture whose rows are `wide` pixels long.
+@budget(max_heap_allocs: 0)
+pub fn Scene.metal(mut s: Scene, mut out: [u8], wide: u64, x: u64, y: u64, marks: bool) {
+    let from: [u8] = if marks { s.back[..] } else { s.clean[..] }
+    for j in 0u64..s.h {
+        let at = ((y + j) * wide + x) * 4u64
+        let _ = std.slice.copy_bytes(mut out[at..at + s.w * 4u64], from[j * s.w * 4u64..(j + 1u64) * s.w * 4u64])
+    }
+    let w = s.w.to_u32()
+    for r in s.rows {
+        let v = std.f32.clamp(r.y * 128.0f32, 0.0f32, 127.99f32)
+        let j = v.to_u64()
+        let b = v - j.to_f32()
+        for i in 0u64..GRID {
+            let p = s.bend[j * GRID + i]
+            s.line[i] = p + (s.bend[(j + 1u64) * GRID + i] - p) * b
+        }
+        s.line[GRID] = s.line[GRID - 1u64]
+        let pace = r.pace * 128.0f32
+        let t = std.f32.max(r.left * 128.0f32, 0.0f32)
+        let py = (r.from / w).to_u64()
+        let to = ((y + py) * wide + x + (r.from % w).to_u64()) * 4u64
+        for p in r.from.to_u64()..r.to.to_u64() {
+            let i = std.num.min(t.to_u64(), GRID - 1u64)
+            let a = s.line[i]
+            let packed = s.sheen[p]
+            let q = (packed >> 8i32) + (a + (s.line[i + 1u64] - a) * (t - i.to_f32())).to_i32()
+            let d = (if q < 0i32 { -q } else { q }).to_u64() + ((packed & 255i32) * 4i32).to_u64()
+            std.bytes.store_u32_le_slice(mut out, to, s.shades[if d < SHADES { d } else { SHADES - 1u64 }])
+            to += 4u64
+            t += pace
+        }
+    }
+    for e in s.edges {
+        let py = (e.at / w).to_u64()
+        let to = ((y + py) * wide + x + (e.at % w).to_u64()) * 4u64
+        let at = e.at.to_u64() * 4u64
+        for q in 0u64..3u64 { out[to + q] = ((out[to + q].to_u32() * e.share + from[at + q].to_u32() * (256u32 - e.share)) >> 8u32).to_u8() }
+    }
+}
+
+/// Draw the sand over the plate.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn Scene.grains(mut s: Scene, g: Sand, mut out: [u8], wide: u64, x: u64, y: u64) {
+    let c = s.camera
+    let scale = c.scale.to_f32()
+    let depth = c.depth.to_f32()
+    let rise = c.rise.to_f32()
+    let base = c.base.to_f32()
+    let cx = c.cx.to_f32()
+    let right = s.w.to_f32() - 12.0f32
+    let low = s.h.to_f32() - 12.0f32
+    for pass in 0u64..2u64 {
+        for i in 0u64..g.count {
+            let far = 1.0f32 - g.y[i]
+            let near = 1.0f32 / (1.0f32 + depth * far)
+            let k = scale * near
+            let px = cx + (g.x[i] - 0.5f32) * k
+            let py = base - rise * far * k
+            let up = g.up[i] * k
+            if pass == 0u64 {
+                px += up * 0.4f32
+                py += up * 0.9f32
+            } else { py -= up }
+            if !(px > 12.0f32 && py > 12.0f32 && px < right && py < low) { continue }
+            let ix = px.to_u32()
+            let iy = py.to_u32()
+            let phase = ((px - ix.to_f32()) * 4.0f32).to_u64() + ((py - iy.to_f32()) * 4.0f32).to_u64() * 4u64
+            let size = std.num.min(((near - 0.80f32) * 15.0f32).to_u64(), 2u64)
+            let set = (size * 16u64 + phase) * 2u64
+            let to = ((y + iy.to_u64()) * wide + x + ix.to_u64()).to_i64()
+            if pass == 0u64 {
+                for n in s.first[set + 1u64].to_u64()..s.first[set + 3u64].to_u64() {
+                    let d = s.shadow[n]
+                    let at = ((to + d.dy.to_i64() * wide.to_i64() + d.dx.to_i64()) * 4i64).to_u64()
+                    let old = std.bytes.load_u32_le(out, at)
+                    let rb = ((old & 0xFF00FFu32) * d.alpha >> 8u32) & 0xFF00FFu32
+                    let gg = ((old & 0x00FF00u32) * d.alpha >> 8u32) & 0x00FF00u32
+                    std.bytes.store_u32_le_slice(mut out, at, rb | gg | 0xFF000000u32)
+                }
+            } else {
+                let tone = s.tones[g.turn[i].to_u64()]
+                let tr = tone & 255u32
+                let tg = tone >> 8u32 & 255u32
+                let tb = tone >> 16u32 & 255u32
+                for n in s.first[set].to_u64()..s.first[set + 2u64].to_u64() {
+                    let d = s.grain[n]
+                    let at = ((to + d.dy.to_i64() * wide.to_i64() + d.dx.to_i64()) * 4i64).to_u64()
+                    let old = std.bytes.load_u32_le(out, at)
+                    let r = std.num.min(tr * d.light >> 8u32, 255u32)
+                    let gr = std.num.min(tg * d.light >> 8u32, 255u32)
+                    let b = std.num.min(tb * d.light >> 8u32, 255u32)
+                    let rest = 256u32 - d.alpha
+                    let rb = (((r | b << 16u32) * d.alpha + (old & 0xFF00FFu32) * rest) >> 8u32) & 0xFF00FFu32
+                    let gg = ((gr * d.alpha + (old >> 8u32 & 255u32) * rest) >> 8u32) << 8u32
+                    std.bytes.store_u32_le_slice(mut out, at, rb | gg | 0xFF000000u32)
+                }
+            }
+        }
+    }
+}
+
+/// A smooth stroke straight onto the picture, for the marks that move.
+pub fn stroke(mut out: [u8], wide: u64, high: u64, ax: f64, ay: f64, bx: f64, by: f64, r: f64, ink: u32, share: f64) {
+    let x0 = std.f64.max(std.f64.min(ax, bx) - r - 1.0, 0.0).to_u64()
+    let y0 = std.f64.max(std.f64.min(ay, by) - r - 1.0, 0.0).to_u64()
+    let x1 = std.num.min(std.f64.max(std.f64.max(ax, bx) + r + 2.0, 0.0).to_u64(), wide)
+    let y1 = std.num.min(std.f64.max(std.f64.max(ay, by) + r + 2.0, 0.0).to_u64(), high)
+    let dx = bx - ax
+    let dy = by - ay
+    let n = std.f64.max(dx * dx + dy * dy, 1.0e-9)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = x.to_f64() + 0.5 - ax
+            let py = y.to_f64() + 0.5 - ay
+            let t = std.f64.clamp((px * dx + py * dy) / n, 0.0, 1.0)
+            let ex = px - dx * t
+            let ey = py - dy * t
+            dot_on(mut out, (y * wide + x) * 4u64, ink, std.f64.clamp(r + 0.5 - std.f64.sqrt(ex * ex + ey * ey), 0.0, 1.0) * share)
+        }
+    }
+}
+
+/// A ring, flattened the way the plate is.
+pub fn ring(mut out: [u8], wide: u64, high: u64, cx: f64, cy: f64, r: f64, flat: f64, line: f64, ink: u32) {
+    let y = std.f64.max(cy - r - line, 0.0).to_u64()
+    while y < std.num.min(std.f64.max(cy + r + line + 1.0, 0.0).to_u64(), high) {
+        for x in std.f64.max(cx - r - line, 0.0).to_u64()..std.num.min(std.f64.max(cx + r + line + 1.0, 0.0).to_u64(), wide) {
+            let dx = x.to_f64() + 0.5 - cx
+            let dy = (y.to_f64() + 0.5 - cy) / flat
+            let d = std.f64.abs(std.f64.sqrt(dx * dx + dy * dy) - r)
+            dot_on(mut out, (y * wide + x) * 4u64, ink, std.f64.clamp(line * 0.5 + 0.5 - d, 0.0, 1.0))
+        }
+        y += 1u64
+    }
+}
+
+@inline
+priv fn dot_on(mut out: [u8], at: u64, ink: u32, a: f64) {
+    if a <= 0.0 { return }
+    for i in 0u64..3u64 {
+        let c = (ink >> (16u32 - 8u32 * i.to_u32()) & 255u32).to_f64()
+        let old = out[at + i].to_f64()
+        out[at + i] = (old + (c - old) * a + 0.5).to_u8()
+    }
+}

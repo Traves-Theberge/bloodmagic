@@ -821,11 +821,10 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
-      const resp = await fetch("csg_nav_studio.wasm");
+      const [resp] = await Promise.all([fetch("csg_nav_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await resp.arrayBuffer();
       attachWasm(bytes);

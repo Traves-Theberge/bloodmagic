@@ -1,6 +1,6 @@
 # Package catalog
 
-434 libraries and 10 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+437 libraries and 12 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-82 packages in `libs/ui`: components, editors, charts and complete workspaces.
+84 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -385,6 +385,8 @@
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
+| [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
+| [`bm_strata_view`](libs/ui/bm_strata_view/) | App | Orbit a survey, follow equipment and print spatial sections |
 | [`bm_section_view`](libs/ui/bm_section_view/) | App | Terrain, path and point-cloud sections |
 | [`bm_point_view`](libs/ui/bm_point_view/) | App | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | App | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
@@ -401,7 +403,7 @@
 
 ## Graphics
 
-69 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+70 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -486,6 +488,7 @@
 | [`bm_physics`](libs/gpu/bm_physics/) | Experimental | Multi-pass GPU field solver |
 | [`bm_xpbd`](libs/gpu/bm_xpbd/) | Experimental | Cloth, rope and soft bodies |
 | [`bm_cloth_hair`](libs/gpu/bm_cloth_hair/) | Experimental | Hair simulation and shading |
+| [`bm_marbling`](libs/core/bm_marbling/) | Experimental | Paper marbling with exact ink outlines |
 | [`bm_fluid_fx`](libs/gpu/bm_fluid_fx/) | Experimental | 2D fluids with vorticity |
 | [`bm_fluid_3d`](libs/gpu/bm_fluid_3d/) | Experimental | 3D smoke |
 | [`bm_water_fft`](libs/gpu/bm_water_fft/) | Experimental | FFT ocean and foam |
@@ -564,7 +567,7 @@
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Core | Station series, LiDAR and radar geometry |
 | [`bm_field_data`](libs/maps/bm_field_data/) | App | Radar volumes and station observations |
-| [`bm_laz`](libs/maps/bm_laz/) | Core | Compressed LAZ point clouds |
+| [`bm_laz`](libs/maps/bm_laz/) | Core | Stream LASzip records and decode COPC nodes |
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | Core | LAS and LAZ sampling, selection and export |
 | [`bm_cloud_section`](libs/maps/bm_cloud_section/) | App | Cross sections through point clouds |
 | [`bm_route_profile`](libs/maps/bm_route_profile/) | App | GPX and GeoJSON routes with elevation |
@@ -606,7 +609,7 @@
 
 ## Integration and tools
 
-13 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+15 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -623,10 +626,12 @@
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
+| [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
 | [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Tool | Build or check the Storybook catalog |
 | [`bm_docgen_cli`](tools/bm_docgen_cli/) | Tool | Build or check the API reference |
 | [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Tool | Compile WGSL to Metal, SPIR-V and HLSL |
 | [`bm_benchmark`](tools/bm_benchmark/) | Tool | Shared workloads for native and WASM comparisons |
 | [`bm_measure`](tools/bm_measure/) | Tool | Native timing runner for those workloads |
+| [`bm_wasm_limit`](tools/bm_wasm_limit/) | Tool | Set a memory limit on standalone Blood WebAssembly workers |
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |

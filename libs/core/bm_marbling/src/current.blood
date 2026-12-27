@@ -1,0 +1,175 @@
+namespace bm_marbling
+
+/// A velocity field from a grid solver, turned into a flow without divergence.
+///
+/// A solver leaves some divergence behind, and sampling its cells adds more. Ink would
+/// slowly gain or lose area. Here only the curl of the field is kept. Its stream
+/// function is solved on the grid and read back through a quadratic B-spline, so the
+/// velocity between the cells has no divergence either.
+pub struct Current {
+    pub nx: u64
+    pub ny: u64
+    /// Distance between grid nodes in millimetres. The outer nodes lie on the walls.
+    pub dx: f64
+    pub dy: f64
+    priv psi: Vec<f64>
+    priv curl: Vec<f64>
+    /// Largest speed in millimetres per second.
+    pub speed: f64
+}
+
+/// A grid of `nx` by `ny` nodes over a bath of `width` by `height`.
+pub fn Current.new(nx: u64, ny: u64, width: f64, height: f64) -> Current {
+    let x = std.num.max(nx, 6u64)
+    let y = std.num.max(ny, 6u64)
+    Current {
+        nx: x, ny: y, dx: std.f64.max(width, 1.0e-3) / (x - 1u64).to_f64(), dy: std.f64.max(height, 1.0e-3) / (y - 1u64).to_f64(),
+        psi: Vec.filled(x * y, 0.0), curl: Vec.filled(x * y, 0.0), speed: 0.0,
+    }
+}
+
+/// Take velocities in cells per second, one per cell, and solve for the stream function.
+/// It is zero on the walls, so water runs along them and never through. The previous
+/// solution is the first guess.
+@overflow(wrap)
+pub fn Current.load(mut c: Current, u: [f32], v: [f32], rounds: u32 = 24u32) {
+    let nx = c.nx
+    let ny = c.ny
+    if u.len != nx * ny || v.len != nx * ny { return }
+    for y in 1u64..ny - 1u64 {
+        for x in 1u64..nx - 1u64 {
+            let i = y * nx + x
+            c.curl[i] = 0.5 * ((v[i + 1u64] - v[i - 1u64]) - (u[i + nx] - u[i - nx])).to_f64()
+        }
+    }
+    let n = std.num.max(nx, ny).to_f64()
+    let w = 2.0 / (1.0 + std.f64.sin(3.141592653589793 / n))
+    for _ in 0u32..rounds {
+        for shade in 0u64..2u64 {
+            for y in 1u64..ny - 1u64 {
+                let x = 1u64 + (y + shade) % 2u64
+                while x < nx - 1u64 {
+                    let i = y * nx + x
+                    let r = 0.25 * (c.psi[i - 1u64] + c.psi[i + 1u64] + c.psi[i - nx] + c.psi[i + nx] + c.curl[i])
+                    c.psi[i] += w * (r - c.psi[i])
+                    x += 2u64
+                }
+            }
+        }
+    }
+    let top = 0.0
+    for y in 1u64..ny - 1u64 {
+        for x in 1u64..nx - 1u64 {
+            let i = y * nx + x
+            let a = 0.5 * (c.psi[i + nx] - c.psi[i - nx])
+            let b = 0.5 * (c.psi[i - 1u64] - c.psi[i + 1u64])
+            let s = a * a + b * b
+            if s > top { top = s }
+        }
+    }
+    c.speed = std.f64.sqrt(top) * std.f64.max(c.dx, c.dy)
+}
+
+pub fn Current.still(mut c: Current) {
+    for i in 0u64..c.psi.len() { c.psi[i] = 0.0 }
+    c.speed = 0.0
+}
+
+@inline(always)
+priv fn weights(f: f64) -> ([f64; 3], [f64; 3]) {
+    let a = 0.5 - f
+    let b = 0.5 + f
+    ([0.5 * a * a, 0.75 - f * f, 0.5 * b * b], [0.0 - a, -2.0 * f, b])
+}
+
+/// Velocity in millimetres per second and its slopes. The slope of `y` along y is the
+/// opposite of that of `x` along x.
+@derive(Copy)
+priv struct Eddy { x: f64, y: f64, xx: f64, xy: f64, yx: f64 }
+
+/// Node of the stream function. Beyond a wall it is mirrored with the opposite sign, so
+/// ink on both sides of a wall moves along it together and outlines never tear there.
+@inline(always)
+@overflow(wrap)
+priv fn Current.node(c: Current, i: i64, j: i64) -> f64 {
+    let nx = c.nx.to_i64()
+    let ny = c.ny.to_i64()
+    let sign: f64 = 1.0
+    let x = i
+    let y = j
+    if x < 0 { x = 0 - x; sign = 0.0 - sign } else if x >= nx { x = 2 * (nx - 1) - x; sign = 0.0 - sign }
+    if y < 0 { y = 0 - y; sign = 0.0 - sign } else if y >= ny { y = 2 * (ny - 1) - y; sign = 0.0 - sign }
+    if x < 0 || y < 0 || x >= nx || y >= ny { return 0.0 }
+    sign * c.psi[(y * nx + x).to_u64()]
+}
+
+@overflow(wrap)
+priv fn Current.eddy(c: Current, p: Spot) -> Eddy {
+    let gx = p.x / c.dx
+    let gy = p.y / c.dy
+    let far = 24.0
+    if !(gx > 0.0 - far && gy > 0.0 - far && gx < c.nx.to_f64() + far && gy < c.ny.to_f64() + far) { return Eddy { x: 0.0, y: 0.0, xx: 0.0, xy: 0.0, yx: 0.0 } }
+    let i = std.f64.floor(gx + 0.5).to_i64()
+    let j = std.f64.floor(gy + 0.5).to_i64()
+    let (wx, dx) = weights(gx - i.to_f64())
+    let (wy, dy) = weights(gy - j.to_f64())
+    let bend: [f64; 3] = [1.0, -2.0, 1.0]
+    let v = 0.0
+    let w = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    let xx = 0.0
+    let inside = i > 0 && j > 0 && i + 1 < c.nx.to_i64() && j + 1 < c.ny.to_i64()
+    for r in 0u64..3u64 {
+        let k = r.to_i64() - 1
+        let (p0, p1, p2) = if inside {
+            let at = ((j + k) * c.nx.to_i64() + i - 1).to_u64()
+            (c.psi[at], c.psi[at + 1u64], c.psi[at + 2u64])
+        } else { (c.node(i - 1, j + k), c.node(i, j + k), c.node(i + 1, j + k)) }
+        let plain = wx[0] * p0 + wx[1] * p1 + wx[2] * p2
+        let slope = dx[0] * p0 + dx[1] * p1 + dx[2] * p2
+        v += dy[r] * plain
+        w += wy[r] * slope
+        xy += dy[r] * slope
+        yy += bend[r] * plain
+        xx += wy[r] * (p0 - 2.0 * p1 + p2)
+    }
+    // The stream function is in cells squared per second.
+    let s = c.dx * c.dy
+    let ux = 1.0 / c.dx
+    let uy = 1.0 / c.dy
+    Eddy { x: s * v * uy, y: 0.0 - s * w * ux, xx: s * xy * ux * uy, xy: s * yy * uy * uy, yx: 0.0 - s * xx * ux * ux }
+}
+
+/// Velocity at a point in millimetres per second.
+pub fn Current.at(c: Current, p: Spot) -> Spot {
+    let e = c.eddy(p)
+    Spot { x: e.x, y: e.y }
+}
+
+/// Carry a point for `dt` seconds with the implicit midpoint rule, in `n` equal steps.
+/// The midpoint is solved by Newton's method.
+@overflow(wrap)
+pub fn Current.carry(c: Current, p: Spot, dt: f64, n: u64) -> Spot {
+    let k = 0.5 * dt / std.num.max(n, 1u64).to_f64()
+    let q = p
+    for i in 0u64..n {
+        let m = q
+        for step in 0u64..12u64 {
+            let v = c.eddy(m)
+            // Water that would move less than a ten-thousandth of a millimetre is still.
+            if i == 0u64 && step == 0u64 && (std.f64.abs(v.x) + std.f64.abs(v.y)) * dt < 1.0e-4 { return p }
+            let ex = m.x - q.x - k * v.x
+            let ey = m.y - q.y - k * v.y
+            if std.f64.abs(ex) + std.f64.abs(ey) < 1.0e-9 { break }
+            let a = 1.0 - k * v.xx
+            let b = 0.0 - k * v.xy
+            let d = 0.0 - k * v.yx
+            let e = 1.0 + k * v.xx
+            let det = 1.0 / (a * e - b * d)
+            m = Spot { x: m.x - (e * ex - b * ey) * det, y: m.y - (a * ey - d * ex) * det }
+        }
+        q = Spot { x: 2.0 * m.x - q.x, y: 2.0 * m.y - q.y }
+    }
+    q
+}

@@ -25,6 +25,8 @@ blood build bm_benchmark --release --opt 3 --target wasm32-unknown-unknown --emi
 ./bm_measure --sections --memory > sections-memory.csv
 ./bm_measure --sources > sources.csv
 ./bm_measure --sources --memory > sources-memory.csv
+./bm_measure --laz > decode.csv
+./bm_measure --laz --memory > decode-memory.csv
 ```
 
 To select individual cases, append their names to the group command, as in `./bm_measure --project open_project pack_project`. Every timing row has the workload name, zero-based sample, elapsed nanoseconds and one final result check for the case. Compute median and p95 separately per workload using nearest rank. Record compiler and engine versions, CPU, power state and whether other work was running. Use multiple rounds on the same machine, alternating which target runs first.
@@ -84,6 +86,10 @@ To select individual cases, append their names to the group command, as in `./bm
 | 50 | pack_shared | Package both explicitly selected originals | 3 | 17 |
 | 51 | open_shared | Verify the archive and retain one copy of the original | 3 | 17 |
 | 52 | pack_selected | Include only the flight in the project ZIP | 3 | 17 |
+| 53 | laz_flight | Stream all 655,613 LAS 1.4 flight records | 3 | 17 |
+| 54 | laz_tunnel | Stream all 327,263 LAS 1.2 tunnel records | 3 | 17 |
+| 55 | laz_site | Stream all 118,447 registered site records | 3 | 17 |
+| 56 | laz_copc | Stream 348,402 returns across variable-size COPC chunks | 3 | 17 |
 
 Cases 0–5 keep one survey, a point renderer and a device recorder live. Opening another cloud briefly holds two. **Use the isolated survey group (6–8) to estimate memory during single-survey interaction.** The sample is [655,613 real returns at Mount St. Helens](../../docs/web_signals_studio/data/README.md). The [device take](../../docs/guides/signals.md) is a simulated loopback.
 
@@ -99,6 +105,8 @@ Cases 39–46 use the [Bedretto tunnel](../../docs/web_project_studio/data/READM
 
 Cases 47–52 use the [Mount St. Helens flight](../../docs/web_signals_studio/data/README.md) in two datasets. Both the timed flight and the point cloud refer to the same 3,794,892 bytes. The harness holds the input for replay, the verified copy, a reference ZIP and the latest output. The measurements include file identity checks and ZIP processing. They exclude disk access, geometry decoding and drawing. The final checks compare the sources to the input, sum probe bytes, reopen each export and check its selected keys or complete bytes. The exported version 1 ZIP stores one entry per selected key. Its size can exceed the space used for shared originals in memory.
 
+Cases 53–56 isolate the [LAZ decoder](../../libs/maps/bm_laz). Each call parses the directory and expands every record into a reusable batch buffer. It returns the sum of each batch's length and first and last bytes. The input files remain in memory. No window, strip sorting, point projection or image upload is involved. Run `blood test bm_laz --timeout 180` to check all record bytes against the independent reference checksums. Case 0 uses the same flight with a full output buffer. Compare the two memory profiles in separate processes because case 0 also keeps the recorder and a point view resident.
+
 ## Browser protocol
 
 Start each group in a fresh instance. Read the following assets as binary, in order, using the same files as the studio.
@@ -109,9 +117,14 @@ Start each group in a fresh instance. Read the following assets as binary, in or
 4. `docs/web_signals_studio/data/bench.bin`
 5. `docs/web_signals_studio/data/rim-passes.laz`
 
-The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading. For 19–22 the only inputs are `trails.geojson`, `terrain.tif` and `bedretto.laz` in that order under `docs/web_project_studio/data/`. For 23–27 supply the three fonts followed by `docs/web_project_studio/data/cascade.blueprint.json.gz`. For 28–38 supply `trails.geojson` followed by `terrain.tif` from `docs/web_project_studio/data/`. For 39–46 supply only `docs/web_project_studio/data/bedretto.laz`. For 47–52 supply only `docs/web_signals_studio/data/rim-passes.laz`.
+The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading. For 19–22 the only inputs are `trails.geojson`, `terrain.tif` and `bedretto.laz` in that order under `docs/web_project_studio/data/`. For 23–27 supply the three fonts followed by `docs/web_project_studio/data/cascade.blueprint.json.gz`. For 28–38 supply `trails.geojson` followed by `terrain.tif` from `docs/web_project_studio/data/`. For 39–46 supply only `docs/web_project_studio/data/bedretto.laz`. For 47–52 supply only `docs/web_signals_studio/data/rim-passes.laz`. For 53–56 append four files in order.
 
-For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. From `project_first()` to `project_end()` exclusive use `project`. From `layers_first()` to `layers_end()` exclusive use `layers`. From `trails_first()` to `trails_end()` exclusive use `trails`. From `sections_first()` to `sections_end()` exclusive use `sections`. From `sources_first()` to `sources_end()` exclusive use `sources`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
+1. `docs/web_signals_studio/data/rim-passes.laz`
+2. `docs/web_project_studio/data/bedretto.laz`
+3. `docs/web_blueprint_studio/samples/cascade-returns.laz`
+4. `docs/web_blueprint_studio/samples/rim.copc.laz`
+
+For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. From `project_first()` to `project_end()` exclusive use `project`. From `layers_first()` to `layers_end()` exclusive use `layers`. From `trails_first()` to `trails_end()` exclusive use `trails`. From `sections_first()` to `sections_end()` exclusive use `sections`. From `sources_first()` to `sources_end()` exclusive use `sources`. From `laz_first()` to `laz_end()` exclusive use `laz`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
 
 For each index, call `run(handle, index, j)` for `j` from zero up to `warmup(index)` exclusive. Restart `j` at zero and time each of `samples(index)` calls using the browser's monotonic clock. Store the raw durations and the unsigned 32-bit `result(handle, index)` after the final call. Finish the group with `stop(handle)`. Results for views are CRC32 of the final RGBA buffer. Picking returns an ID sum. Decode and open return counts plus a data probe. The CSV check covers every timestamp, value and sequence number. Project checks cover the serialized manifest for open and undo, byte equality plus a CRC32 for the repacked ZIP, and an opacity sum for the layer stack. Reject a zero project result. The drawing loader combines segment and placement counts. The picking batch sums placement indices plus one. These are lightweight comparisons. Run the independent decoder and view tests for correctness.
 
@@ -137,6 +150,8 @@ blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --pro
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --layers --memory
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --trails --memory
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --sections --memory
+blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --sources --memory
+blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --laz --memory
 blood test bm_route_profile bm_section_view bm_geotiff bm_benchmark bm_measure --timeout 180
 blood test bm_blueprint bm_blueprint_view bm_workspace project_workspace_wasm bm_layer_tree --timeout 180
 blood test bm_project bm_map_workspace bm_stored_zip bm_benchmark bm_measure --timeout 180

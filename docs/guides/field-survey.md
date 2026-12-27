@@ -131,14 +131,16 @@ blood build field_survey.main --dev -o /tmp/field_survey
 
 ## Rebuild and verify
 
-Rebuild the Blood module with `sh scripts/build_map_wasm.sh`. The separate [laz-rs](https://docs.rs/laz/0.14.0/laz/) decoder loads only for LAZ. To rebuild it, install Rust with the `wasm32-unknown-unknown` target and run `sh scripts/build_map_laz.sh`. See the [decoder notices](../web_map_studio/laz-notices.txt).
+Map Atlas and the project editor use the same [Blood LASzip decoder](https://github.com/voidfab/bloodmagic/tree/main/libs/maps/bm_laz/). The map loads a standalone [worker module](https://github.com/voidfab/bloodmagic/tree/main/web/map_laz/) on demand. It can read an entire LAZ file at a fixed stride or decode a single COPC range with its original header. Closing a read terminates the worker and releases its memory. Each worker has a 256 MiB ceiling on WebAssembly linear memory. The page, the input file and the displayed cloud have separate costs.
+
+Rebuild the map with `sh scripts/build_map_wasm.sh` and the optional Blood worker with `sh scripts/build_map_laz.sh`. The second command builds a standalone Blood module and sets its page limit. `node --test scripts/check_map_studio.mjs` checks its exports, memory ceiling and decoded records. See the [decoder notices](../web_map_studio/laz-notices.txt).
 
 To regenerate the sample, run `uv run --python 3.13 scripts/build_map_sample.py /path/to/cache`. The shipped PMTiles files use Python 3.13 gzip defaults. Keep that download cache outside the repository. USGS can update its DEM and aerial mosaic. Save the source windows, image and point file to reproduce a particular survey.
 
 Run the map checks from the repository root with Node 22.7 or newer. For the browser check, use a running local docs server, Chrome and the [temporary Playwright setup](?read=industrial-components).
 
 ```sh
-blood test bm_geo bm_map_tiles bm_map_topo bm_map_galaxy field_survey map_atlas_studio
+blood test bm_geo bm_map_tiles bm_map_topo bm_map_galaxy field_survey map_atlas_studio bm_laz map_laz bm_wasm_limit --timeout 180
 node --test scripts/check_map_studio.mjs
 uv run scripts/check_map_las.py
 NODE_PATH="$out/node_modules" node scripts/check_map_browser.cjs http://localhost:8080/

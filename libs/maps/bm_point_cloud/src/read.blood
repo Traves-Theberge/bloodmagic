@@ -86,7 +86,11 @@ fn Collector.add(mut c:Collector,h:bm_geo.LasHeader,records:[u8],n:u64,step_byte
     }
 }
 
-fn collect(h:bm_geo.LasHeader,prefix:[u8],move batches:Option<bm_laz.Batches>,
+// Where the records come from: the file itself, a chunk at a time, or
+// every sampled chunk decoded ahead.
+enum Feed {File,Chunks {reader:bm_laz.Batches},Decoded {rows:Vec<u8>}}
+
+fn collect(h:bm_geo.LasHeader,prefix:[u8],move feed:Feed,
         stride:u64,mode:Timing,output:Storage) -> Load fails {Issue} {
     let reference=try {h.reference(prefix)?} catch {_=>{fail Issue.Header}}
     let clock=if h.format==0 || h.format==2 || mode==.Ignore {Clock.None}
@@ -98,9 +102,9 @@ fn collect(h:bm_geo.LasHeader,prefix:[u8],move batches:Option<bm_laz.Batches>,
         fixes:Vec.with_capacity(if output==.Playback {n} else {0u64}),
         classes:Vec.filled(256,0u64),bins:Vec.filled(65536,0u64),
         box:Bounds {west:0.0,east:0.0,south:0.0,north:0.0,low:0.0,high:0.0}}
-    let compressed=batches is .Some(_)
-    match move batches {
-        .Some(reader)=>{
+    let compressed=!(feed is .File)
+    match move feed {
+        .Chunks {reader}=>{
             while true {
                 let more=try {reader.next(prefix)?} catch {
                     bm_laz.Error.Limit=>{fail Issue.Limits},
@@ -111,7 +115,8 @@ fn collect(h:bm_geo.LasHeader,prefix:[u8],move batches:Option<bm_laz.Batches>,
                 c.add(h,rows,rows.len()/h.record_bytes,h.record_bytes,stride,clock,output)?
             }
         },
-        .None=>{c.add(h,prefix[h.data_offset..prefix.len()],n,h.record_bytes*stride,stride,clock,output)?}
+        .Decoded {rows}=>{c.add(h,rows,rows.len()/h.record_bytes,h.record_bytes,stride,clock,output)?},
+        .File=>{c.add(h,prefix[h.data_offset..prefix.len()],n,h.record_bytes*stride,stride,clock,output)?}
     }
     if c.seen!=n {fail Issue.Record}
     if c.kept==0 {fail Issue.Empty}
@@ -137,11 +142,11 @@ fn parse(bytes:[u8],mode:Timing,cap:u64,output:Storage) -> Load fails {Issue} {
             bm_laz.Error.Limit=>{fail Issue.Limits},
             _=>{fail Issue.Format}
         }
-        return collect(h,bytes,.Some(move records),stride,mode,output)?
+        return collect(h,bytes,.Chunks {reader:move records},stride,mode,output)?
     }
     let h=try {bm_geo.LasHeader.decode(bytes,bytes.len())?} catch {_=>{fail Issue.Header}}
     let stride=step(h,cap)?
-    collect(h,bytes,.None,stride,mode,output)?
+    collect(h,bytes,.File,stride,mode,output)?
 }
 
 /// Retain at most cap records, before excluding withheld returns. Use
@@ -149,6 +154,48 @@ fn parse(bytes:[u8],mode:Timing,cap:u64,output:Storage) -> Load fails {Issue} {
 /// untimed cloud or a constant-GPS survey available for spatial inspection.
 pub fn read(bytes:[u8],mode:Timing=.Automatic,cap:u64=LIMIT) -> Cloud fails {Issue} {
     let data=decode(bytes,mode,cap,.Full)?
+    move data.cloud
+}
+
+// Decode one chunk and keep the records a serial read of the file would.
+fn thin(l:bm_laz.Layout,file:[u8],c:bm_laz.Chunk,stride:u64) -> Vec<u8> fails {bm_laz.Error} {
+    let rows=l.node(file[c.begin..c.end],c.count)?
+    if stride==1 {return move rows}
+    let width=l.header.record_bytes
+    let phase=c.first%stride
+    let i=if phase==0 {0u64} else {stride-phase}
+    let kept:Vec<u8> = Vec.with_capacity(width*(c.count/stride+1))
+    while i<c.count {
+        for j in i*width..(i+1)*width {kept.push(rows[j])}
+        i+=stride
+    }
+    move kept
+}
+
+/// read() with the chunks of a LAZ file decoded on several threads. The cloud
+/// is the one read() returns. A file with one chunk, very many or very large
+/// ones, or no compression is read serially. Holds the sampled records in
+/// memory while collecting.
+pub fn read_parallel(bytes:[u8],mode:Timing=.Automatic,cap:u64=LIMIT) -> Cloud
+        needs {std.tasks.Tasks} fails {Issue} {
+    let laz=bytes.len()>=227 && bytes[0]=='L' && (bytes[104]&128)!=0 && bytes.len()<=COMPRESSED_LIMIT
+    if !laz {return read(bytes,mode,cap)?}
+    let l=try {bm_laz.layout(bytes)?} catch {_=>{fail Issue.Format}}
+    let stride=step(l.header,cap)?
+    let entries=try {l.chunks(bytes)?} catch {_=>{fail Issue.Format}}
+    let largest=0u64
+    for c in entries {if c.count>largest {largest=c.count}}
+    if entries.len()<2 || entries.len()>4096 || largest>200000 {return read(bytes,mode,cap)?}
+    let parts=std.tasks.for_n_bounded(entries.len(),8,|i| try thin(l,bytes,entries[i],stride))
+    let n=1+(l.header.point_count-1)/stride
+    let rows:Vec<u8> = Vec.with_capacity(n*l.header.record_bytes)
+    for p in parts {
+        match p {
+            .Ok(part)=>{rows.append_copy(part)},
+            .Err(e)=>{fail if e==.Limit {Issue.Limits} else {Issue.Format}}
+        }
+    }
+    let data=collect(l.header,bytes,.Decoded {rows:move rows},stride,mode,.Full)?
     move data.cloud
 }
 

@@ -4,7 +4,9 @@
 
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
-434 libraries for UI, graphics, audio, maps and science.<br>
+<!-- count:begin (generated from catalog/ by bm_catalog) -->
+437 libraries for UI, graphics, audio, maps and science.
+<!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
 [**Gallery**](https://voidfab.github.io/bloodmagic/) · [Playground](https://voidfab.github.io/bloodmagic/playground.html) · [Storybook](https://voidfab.github.io/bloodmagic/storybook/) · [API reference](https://voidfab.github.io/bloodmagic/api/) · [Guides](https://voidfab.github.io/bloodmagic/guides/)
@@ -82,28 +84,28 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 ## Live studios
 
 <!-- studios:begin (generated from catalog/ by bm_catalog) -->
-32 core studios. Each one opens in the browser.
+37 core studios. Each one opens in the browser.
 
 | | Studios |
 | --- | --- |
 | **Places** | [Strata](https://voidfab.github.io/bloodmagic/web_strata_studio/) · [One Orbit](https://voidfab.github.io/bloodmagic/web_physics_sim/) · [Slow Water](https://voidfab.github.io/bloodmagic/web_ocean_vol/) · [Survey History](https://voidfab.github.io/bloodmagic/web_history_studio/) · [Interchange](https://voidfab.github.io/bloodmagic/web_interchange_studio/) · [Map Atlas](https://voidfab.github.io/bloodmagic/web_map_studio/) · [Field Signals](https://voidfab.github.io/bloodmagic/web_signals_studio/) · [Trail Survey](https://voidfab.github.io/bloodmagic/web_trail_inspector/) · [Cloud Section](https://voidfab.github.io/bloodmagic/web_cloud_inspector/) |
 | **Structures** | [Schematic](https://voidfab.github.io/bloodmagic/web_schematic_studio/) · [Field Studies](https://voidfab.github.io/bloodmagic/web_field_studies/) · [Layer Inspector](https://voidfab.github.io/bloodmagic/web_layer_inspector/) · [Blueprint Studio](https://voidfab.github.io/bloodmagic/web_blueprint_studio/) · [Project Workspace](https://voidfab.github.io/bloodmagic/web_project_studio/) · [Spatial Console](https://voidfab.github.io/bloodmagic/web_spatial_console/) |
-| **Light and motion** | [Umbra](https://voidfab.github.io/bloodmagic/web_umbra_studio/) · [Entangled](https://voidfab.github.io/bloodmagic/web_quantum_sim/) · [Visual Craft](https://voidfab.github.io/bloodmagic/web_visual_craft/) · [Aetheria](https://voidfab.github.io/bloodmagic/web_signature_showcase/) · [Film](https://voidfab.github.io/bloodmagic/web_film_render/) · [LiDAR Scan](https://voidfab.github.io/bloodmagic/web_lidar_scan/) · [Optics](https://voidfab.github.io/bloodmagic/web_optics_glass/) |
+| **Light and motion** | [Smoke Tunnel](https://voidfab.github.io/bloodmagic/web_mech_aero/) · [Still Lines](https://voidfab.github.io/bloodmagic/web_sparse_pde/) · [Drape](https://voidfab.github.io/bloodmagic/web_xpbd_motion/) · [Floating Ink](https://voidfab.github.io/bloodmagic/web_fluid_sdf/) · [Fold](https://voidfab.github.io/bloodmagic/web_genomics_bio/) · [Umbra](https://voidfab.github.io/bloodmagic/web_umbra_studio/) · [Entangled](https://voidfab.github.io/bloodmagic/web_quantum_sim/) · [Visual Craft](https://voidfab.github.io/bloodmagic/web_visual_craft/) · [Aetheria](https://voidfab.github.io/bloodmagic/web_signature_showcase/) · [Film](https://voidfab.github.io/bloodmagic/web_film_render/) · [LiDAR Scan](https://voidfab.github.io/bloodmagic/web_lidar_scan/) · [Optics](https://voidfab.github.io/bloodmagic/web_optics_glass/) |
 | **Instruments** | [Kinetic Board](https://voidfab.github.io/bloodmagic/web_kinetic_board/) · [Patch Bay](https://voidfab.github.io/bloodmagic/web_patch_bay/) · [Audio Master](https://voidfab.github.io/bloodmagic/web_audio_master/) · [Signal Receiver](https://voidfab.github.io/bloodmagic/web_sigint_sdr/) |
 | **Workbenches** | [Chart Studio](https://voidfab.github.io/bloodmagic/web_chart_studio/) · [Node Graph](https://voidfab.github.io/bloodmagic/web_nodegraph_studio/) · [Timeline](https://voidfab.github.io/bloodmagic/web_timeline_studio/) · [Code Canvas](https://voidfab.github.io/bloodmagic/web_code_canvas/) · [Data Grid](https://voidfab.github.io/bloodmagic/web_datagrid_studio/) · [Dock](https://voidfab.github.io/bloodmagic/web_dock_studio/) |
 
 <details>
-<summary>64 experimental studios</summary>
+<summary>59 experimental studios</summary>
 
 These exercise one or more packages. They work, but they are test benches and may change or go away.
 
 | | Studios |
 | --- | --- |
 | **Interface components** | [Prism Canvas](https://voidfab.github.io/bloodmagic/web_prism_canvas/) · [Canvas Pro](https://voidfab.github.io/bloodmagic/web_canvas_pro/) · [Tree Studio](https://voidfab.github.io/bloodmagic/web_tree_studio/) · [Form Studio](https://voidfab.github.io/bloodmagic/web_form_studio/) · [Overlay Studio](https://voidfab.github.io/bloodmagic/web_overlay_studio/) · [Toast & Sheet Studio](https://voidfab.github.io/bloodmagic/web_toast_studio/) · [Markdown Studio](https://voidfab.github.io/bloodmagic/web_markdown_studio/) · [Collab Studio](https://voidfab.github.io/bloodmagic/web_collab_studio/) · [DevTools Studio](https://voidfab.github.io/bloodmagic/web_devtools_studio/) · [Effects Studio](https://voidfab.github.io/bloodmagic/web_effects_studio/) · [Agent Driver Studio](https://voidfab.github.io/bloodmagic/web_agent_driver/) · [GPUI Agent Studio](https://voidfab.github.io/bloodmagic/web_gpui_agent/) |
-| **Graphics and motion** | [Vector Studio](https://voidfab.github.io/bloodmagic/web_vector_studio/) · [Materials & VFX Studio](https://voidfab.github.io/bloodmagic/web_vfx_icons/) · [Fluid + SDF Studio](https://voidfab.github.io/bloodmagic/web_fluid_sdf/) · [Fluid & Sheet Studio](https://voidfab.github.io/bloodmagic/web_fluid_sheet/) · [Atmos & Cmd Studio](https://voidfab.github.io/bloodmagic/web_atmos_cmd/) · [Terrain & Audio Studio](https://voidfab.github.io/bloodmagic/web_terrain_audio/) · [Avatar & Voxel GI Studio](https://voidfab.github.io/bloodmagic/web_avatar_voxel/) · [Strand & HSM Studio](https://voidfab.github.io/bloodmagic/web_strand_hsm/) · [Shadow & MIDI Studio](https://voidfab.github.io/bloodmagic/web_shadow_midi/) · [Probe & Graph Studio](https://voidfab.github.io/bloodmagic/web_probe_graph/) · [CSG & NavMesh Studio](https://voidfab.github.io/bloodmagic/web_csg_nav/) · [Cine & LOD Studio](https://voidfab.github.io/bloodmagic/web_cine_lod/) · [Physics & Motion Studio](https://voidfab.github.io/bloodmagic/web_xpbd_motion/) · [Cinema Studio](https://voidfab.github.io/bloodmagic/web_cinema_studio/) · [Motion Comp Studio](https://voidfab.github.io/bloodmagic/web_motion_comp/) |
+| **Graphics and motion** | [Vector Studio](https://voidfab.github.io/bloodmagic/web_vector_studio/) · [Materials & VFX Studio](https://voidfab.github.io/bloodmagic/web_vfx_icons/) · [Fluid & Sheet Studio](https://voidfab.github.io/bloodmagic/web_fluid_sheet/) · [Atmos & Cmd Studio](https://voidfab.github.io/bloodmagic/web_atmos_cmd/) · [Terrain & Audio Studio](https://voidfab.github.io/bloodmagic/web_terrain_audio/) · [Avatar & Voxel GI Studio](https://voidfab.github.io/bloodmagic/web_avatar_voxel/) · [Strand & HSM Studio](https://voidfab.github.io/bloodmagic/web_strand_hsm/) · [Shadow & MIDI Studio](https://voidfab.github.io/bloodmagic/web_shadow_midi/) · [Probe & Graph Studio](https://voidfab.github.io/bloodmagic/web_probe_graph/) · [CSG & NavMesh Studio](https://voidfab.github.io/bloodmagic/web_csg_nav/) · [Cine & LOD Studio](https://voidfab.github.io/bloodmagic/web_cine_lod/) · [Cinema Studio](https://voidfab.github.io/bloodmagic/web_cinema_studio/) · [Motion Comp Studio](https://voidfab.github.io/bloodmagic/web_motion_comp/) |
 | **Instruments and audio** | [Magic Page](https://voidfab.github.io/bloodmagic/web_magic_page/) · [Synth & Rig Studio](https://voidfab.github.io/bloodmagic/web_synth_rig/) · [Spatial Master Studio](https://voidfab.github.io/bloodmagic/web_spatial_master/) · [Voice VQE Lab](https://voidfab.github.io/bloodmagic/web_voice_vqe/) · [Broadcast Show Studio](https://voidfab.github.io/bloodmagic/web_broadcast_show/) · [Terminal 3D & GlyphFit Studio](https://voidfab.github.io/bloodmagic/web_glyphfit/) |
 | **Data, systems and protocols** | [SQL & Columnar DB Studio](https://voidfab.github.io/bloodmagic/web_db_engine/) · [Storage Engine Studio](https://voidfab.github.io/bloodmagic/web_storage_engine/) · [Vault CAS Studio](https://voidfab.github.io/bloodmagic/web_vault_cas/) · [Codec Lab Studio](https://voidfab.github.io/bloodmagic/web_codec_lab/) · [Sync Telemetry Studio](https://voidfab.github.io/bloodmagic/web_sync_telemetry/) · [Net Proto Studio](https://voidfab.github.io/bloodmagic/web_net_proto/) · [Transport Raft Studio](https://voidfab.github.io/bloodmagic/web_transport_raft/) · [Reach Mesh & Doors Studio](https://voidfab.github.io/bloodmagic/web_reach_mesh/) · [Policy Mesh Studio](https://voidfab.github.io/bloodmagic/web_policy_mesh/) · [Crypto Wire Studio](https://voidfab.github.io/bloodmagic/web_crypto_wire/) · [Pipeline Ops Studio](https://voidfab.github.io/bloodmagic/web_pipeline_ops/) · [Compiler, SSA & Graph Studio](https://voidfab.github.io/bloodmagic/web_compiler_ssa/) · [Formal Verify Studio](https://voidfab.github.io/bloodmagic/web_formal_verify/) · [Quant Ledger Studio](https://voidfab.github.io/bloodmagic/web_quant_ledger/) · [Industrial Bus Studio](https://voidfab.github.io/bloodmagic/web_industrial_bus/) · [SIGINT Feed Studio](https://voidfab.github.io/bloodmagic/web_sigint_feed/) · [Channel Code Studio](https://voidfab.github.io/bloodmagic/web_channel_code/) |
-| **Science, maths and machine learning** | [Sci Compute Studio](https://voidfab.github.io/bloodmagic/web_sci_compute/) · [Sparse PDE Studio](https://voidfab.github.io/bloodmagic/web_sparse_pde/) · [Manifold Opt Studio](https://voidfab.github.io/bloodmagic/web_manifold_opt/) · [Bayes + Causal Studio](https://voidfab.github.io/bloodmagic/web_bayes_causal/) · [Sim + Reliability Studio](https://voidfab.github.io/bloodmagic/web_sim_reliability/) · [Algebra Compute Studio](https://voidfab.github.io/bloodmagic/web_algebra_compute/) · [Mech Aero Studio](https://voidfab.github.io/bloodmagic/web_mech_aero/) · [Genomics Bio Studio](https://voidfab.github.io/bloodmagic/web_genomics_bio/) · [Robotics SLAM Studio](https://voidfab.github.io/bloodmagic/web_robotics_slam/) · [Flight Control Studio](https://voidfab.github.io/bloodmagic/web_flight_control/) · [CAD & NURBS Geometry Studio](https://voidfab.github.io/bloodmagic/web_cad_geom/) · [Vision, CV & Document Studio](https://voidfab.github.io/bloodmagic/web_vision_cv/) · [Edge ML Studio](https://voidfab.github.io/bloodmagic/web_edge_ml/) · [AI Sandbox Studio](https://voidfab.github.io/bloodmagic/web_ai_sandbox/) |
+| **Science, maths and machine learning** | [Sci Compute Studio](https://voidfab.github.io/bloodmagic/web_sci_compute/) · [Manifold Opt Studio](https://voidfab.github.io/bloodmagic/web_manifold_opt/) · [Bayes + Causal Studio](https://voidfab.github.io/bloodmagic/web_bayes_causal/) · [Sim + Reliability Studio](https://voidfab.github.io/bloodmagic/web_sim_reliability/) · [Algebra Compute Studio](https://voidfab.github.io/bloodmagic/web_algebra_compute/) · [Robotics SLAM Studio](https://voidfab.github.io/bloodmagic/web_robotics_slam/) · [Flight Control Studio](https://voidfab.github.io/bloodmagic/web_flight_control/) · [CAD & NURBS Geometry Studio](https://voidfab.github.io/bloodmagic/web_cad_geom/) · [Vision, CV & Document Studio](https://voidfab.github.io/bloodmagic/web_vision_cv/) · [Edge ML Studio](https://voidfab.github.io/bloodmagic/web_edge_ml/) · [AI Sandbox Studio](https://voidfab.github.io/bloodmagic/web_ai_sandbox/) |
 
 </details>
 <!-- studios:end -->
@@ -150,14 +152,14 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Registered drawings, storeys and equipment |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Station series, LiDAR and radar geometry |
-| [`bm_laz`](libs/maps/bm_laz/) | Compressed LAZ point clouds |
+| [`bm_laz`](libs/maps/bm_laz/) | Stream LASzip records and decode COPC nodes |
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | LAS and LAZ sampling, selection and export |
 | [`bm_timetable`](libs/maps/bm_timetable/) | Transit schedules, paths and clocks |
 | [`bm_recording`](libs/maps/bm_recording/) | Field recordings for capture and playback |
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
 
 <details>
-<summary>39 app packages that power the core studios</summary>
+<summary>41 app packages that power the core studios</summary>
 
 | Package | What it does |
 | --- | --- |
@@ -179,6 +181,8 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | Place devices in an exploded building |
 | [`bm_schematic`](libs/ui/bm_schematic/) | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | Geometry for interactive terrain plates |
+| [`bm_relief`](libs/ui/bm_relief/) | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
+| [`bm_strata_view`](libs/ui/bm_strata_view/) | Orbit a survey, follow equipment and print spatial sections |
 | [`bm_section_view`](libs/ui/bm_section_view/) | Terrain, path and point-cloud sections |
 | [`bm_point_view`](libs/ui/bm_point_view/) | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
@@ -203,7 +207,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 357 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 434 libraries and 10 tools.
+The other 358 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 437 libraries and 12 tools.
 <!-- packages:end -->
 
 ## Native examples
@@ -218,7 +222,7 @@ The other 357 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 434
 | --- | --- |
 | **Start here** | [`form_studio`](examples/form_studio/) · [`chart_studio`](examples/chart_studio/) · [`nodegraph_studio`](examples/nodegraph_studio/) · [`blood_workbench`](examples/blood_workbench/) · [`prism_canvas`](examples/prism_canvas/) · [`field_studies`](examples/field_studies/) |
 | **Interface** | [`chrome_workbench`](examples/chrome_workbench/) · [`code_canvas`](examples/code_canvas/) · [`datagrid_studio`](examples/datagrid_studio/) · [`dock_studio`](examples/dock_studio/) · [`overlay_studio`](examples/overlay_studio/) · [`timeline_studio`](examples/timeline_studio/) · [`devtools_studio`](examples/devtools_studio/) · [`effects_studio`](examples/effects_studio/) · [`signature_showcase`](examples/signature_showcase/) · [`vector_studio`](examples/vector_studio/) · [`portable_type_demo`](examples/portable_type_demo/) · [`gpui_agent_studio`](examples/gpui_agent_studio/) |
-| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`strata_print`](examples/strata_print/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
+| **Field and engineering** | [`field_survey`](examples/field_survey/) · [`field_recorder`](examples/field_recorder/) · [`field_signals`](examples/field_signals/) · [`project_workspace`](examples/project_workspace/) · [`interchange_studio`](examples/interchange_studio/) · [`instruments`](examples/instruments/) · [`map_atlas_studio`](examples/map_atlas_studio/) · [`strata_print`](examples/strata_print/) · [`spatial_plates`](examples/spatial_plates/) · [`umbra`](examples/umbra/) · [`umbra_desktop`](examples/umbra_desktop/) |
 | **Graphics and film** | [`prism_studio`](examples/prism_studio/) · [`avatar_studio`](examples/avatar_studio/) · [`hyperfluid_console`](examples/hyperfluid_console/) · [`aetherium_os`](examples/aetherium_os/) · [`photonic_fluid_os`](examples/photonic_fluid_os/) · [`nexus_desktop`](examples/nexus_desktop/) · [`magic_page`](examples/magic_page/) · [`cinema_reel`](examples/cinema_reel/) · [`type_foundry`](examples/type_foundry/) · [`tactile_deck`](examples/tactile_deck/) · [`vfx_stage`](examples/vfx_stage/) · [`shadow_lab`](examples/shadow_lab/) · [`lidar_scan`](examples/lidar_scan/) · [`patch_bay`](examples/patch_bay/) · [`kinetic_board`](examples/kinetic_board/) |
 | **Meridian Archive episodes** | [`signal09`](examples/signal09/) · [`orbital12`](examples/orbital12/) · [`frequency04`](examples/frequency04/) · [`stairwell087`](examples/stairwell087/) · [`mainframe079`](examples/mainframe079/) · [`siteecho`](examples/siteecho/) · [`meridian_vault`](examples/meridian_vault/) · [`blindspot`](examples/blindspot/) · [`microfiche1974`](examples/microfiche1974/) · [`specimen119`](examples/specimen119/) · [`glass_garden`](examples/glass_garden/) · [`invisible_wing`](examples/invisible_wing/) · [`exchange093`](examples/exchange093/) · [`platform04b`](examples/platform04b/) |
 | **Terminal** | [`term_gfx_bench`](examples/term_gfx_bench/) · [`glyphfit_bench`](examples/glyphfit_bench/) · [`glyphfit_studio`](examples/glyphfit_studio/) |

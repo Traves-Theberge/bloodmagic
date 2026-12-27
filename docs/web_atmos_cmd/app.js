@@ -1051,11 +1051,10 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
-      const resp = await fetch("atmos_cmd_studio.wasm");
+      const [resp] = await Promise.all([fetch("atmos_cmd_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await resp.arrayBuffer();
       attachWasm(bytes);

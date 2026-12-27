@@ -569,7 +569,6 @@ function fmtSigned(v) {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
   const canvas = document.getElementById("lidar-canvas");
   const badgeEl = document.getElementById("status-badge");
   const opticalEl = document.getElementById("optical-readout");
@@ -591,7 +590,7 @@ async function boot() {
   ];
 
   // 1. Fetch & instantiate real Blood-compiled 0-import WASM binary
-  const wasmResp = await fetch("./lidar_scan.wasm");
+  const [wasmResp] = await Promise.all([fetch("./lidar_scan.wasm"), StudioUI.loadFonts()]);
   if (!wasmResp.ok) throw new Error(`Failed to fetch lidar_scan.wasm: ${wasmResp.status}`);
   const wasmBytes = await wasmResp.arrayBuffer();
   const wasmKB = (wasmBytes.byteLength / 1024).toFixed(1);

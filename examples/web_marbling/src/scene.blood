@@ -1,0 +1,245 @@
+namespace web_marbling
+
+const GRAIN: u64 = 512u64
+
+/// Paper and pigment texture, repeated over the sheet. One cell is 1/8 mm.
+struct Texture { fibre: Vec<u8>, grain: Vec<u8> }
+
+priv fn hash(x: u64, y: u64, seed: u64) -> f64 {
+    let n = (x * 374761393u64 + y * 668265263u64 + seed * 2246822519u64) % 4294967296u64
+    n = ((n ^ (n >> 13u64)) * 1274126177u64) % 4294967296u64
+    ((n ^ (n >> 16u64)) & 65535u64).to_f64() / 65535.0
+}
+
+/// Smooth noise that repeats after `GRAIN` cells, with `size` cells per wave.
+priv fn noise(x: u64, y: u64, size: u64, seed: u64) -> f64 {
+    let n = GRAIN / size
+    let fx = (x % size).to_f64() / size.to_f64()
+    let fy = (y % size).to_f64() / size.to_f64()
+    let u = fx * fx * (3.0 - 2.0 * fx)
+    let v = fy * fy * (3.0 - 2.0 * fy)
+    let i = x / size % n
+    let j = y / size % n
+    let a = bm_folio.ramp(hash(i, j, seed), hash((i + 1u64) % n, j, seed), u)
+    let b = bm_folio.ramp(hash(i, (j + 1u64) % n, seed), hash((i + 1u64) % n, (j + 1u64) % n, seed), u)
+    bm_folio.ramp(a, b, v)
+}
+
+fn Texture.new() -> Texture {
+    let t = Texture { fibre: Vec.with_capacity(GRAIN * GRAIN), grain: Vec.with_capacity(GRAIN * GRAIN) }
+    for y in 0u64..GRAIN {
+        for x in 0u64..GRAIN {
+            // Fibres are long along the grain of the sheet.
+            let f = 0.40 * noise(x, y, 4u64, 1u64) + 0.35 * noise(x, y * 4u64 % GRAIN, 16u64, 2u64) + 0.25 * noise(x, y, 64u64, 3u64)
+            t.fibre.push((255.0 * bm_folio.clamp(f)).to_u8())
+            let g = 0.55 * noise(x, y, 2u64, 4u64) + 0.45 * noise(x, y, 8u64, 5u64)
+            t.grain.push((255.0 * bm_folio.clamp(g)).to_u8())
+        }
+    }
+    move t
+}
+
+@inline(always)
+priv fn fix(x: u32) -> u8 { if x > 255u32 { 255u8 } else { x.to_u8() } }
+
+/// The tray in pixels: the ink film, what lies under it, and the finished picture.
+struct Scene {
+    w: u64
+    h: u64
+    /// Pixels per millimetre.
+    scale: f64
+    film: bm_marbling.Film
+    /// Half the size, for motion on a slow machine or a dense screen.
+    draft: bm_marbling.Film
+    floor: Vec<u32>
+    /// Finished RGBA rows.
+    image: Vec<u8>
+    sw: u64
+    sh: u64
+    ink: Vec<f32>
+    dark: Vec<f32>
+    soft: Vec<f32>
+}
+
+fn Scene.new(w: u64, h: u64, scale: f64, water: u32) -> Scene {
+    let sw = w / 4u64 + 2u64
+    let sh = h / 4u64 + 2u64
+    let s = Scene {
+        w, h, scale, film: bm_marbling.Film.new(w, h), draft: bm_marbling.Film.new(w / 2u64 + 1u64, h / 2u64 + 1u64), floor: Vec.filled(w * h, 0u32), image: Vec.filled(w * h * 4u64, 255u8),
+        sw, sh, ink: Vec.filled(sw * sh, 0.0f32), dark: Vec.filled(sw * sh, 0.0f32), soft: Vec.filled(sw * sh, 0.0f32),
+    }
+    s.fill_tray(water)
+    move s
+}
+
+fn Scene.lens(s: Scene) -> bm_marbling.Lens { bm_marbling.Lens { scale: s.scale, x: 0.0, y: 0.0 } }
+
+/// Bring the picture up to date in `area`. With `quick` the ink is drawn at half size,
+/// and points closer than `skip` pixels are passed over.
+fn Scene.show(mut s: Scene, bath: bm_marbling.Bath, tints: [bm_marbling.Tint], area: bm_marbling.Patch, quick: bool, skip: f64) {
+    if area.empty() { return }
+    // The shade of the ink reaches a little further than the ink.
+    let more = (2.6 * s.scale).to_u64() + 5u64
+    let wide = bm_marbling.Patch {
+        x0: if area.x0 > more { area.x0 - more } else { 0u64 }, y0: if area.y0 > more { area.y0 - more } else { 0u64 },
+        x1: std.num.min(s.w, area.x1 + more), y1: std.num.min(s.h, area.y1 + more) }
+    if quick {
+        let half = bm_marbling.Lens { scale: s.scale * 0.5, x: 0.0, y: 0.0 }
+        s.draft.draw(bath, tints, half, bm_marbling.Patch { x0: wide.x0 / 2u64, y0: wide.y0 / 2u64, x1: wide.x1 / 2u64 + 1u64, y1: wide.y1 / 2u64 + 1u64 }, skip)
+    } else { s.film.draw(bath, tints, s.lens(), area, skip) }
+    let k = if quick { 1u64 } else { 0u64 }
+    let row = if quick { s.draft.w } else { s.w }
+    s.shade(wide, k, row)
+    s.water(wide, k, row)
+}
+
+@inline(always)
+priv fn Scene.at(s: Scene, i: u64, quick: u64) -> u32 { if quick == 1u64 { s.draft.pixels[i] } else { s.film.pixels[i] } }
+
+/// Water over a pale tray. The wall at the top left throws shade and the light comes
+/// from there, so the far walls are a little brighter.
+@overflow(wrap)
+fn Scene.fill_tray(mut s: Scene, water: u32) {
+    let r = ((water >> 16u32) & 255u32).to_f64()
+    let g = ((water >> 8u32) & 255u32).to_f64()
+    let b = (water & 255u32).to_f64()
+    let mm = 1.0 / s.scale
+    let wide = s.w.to_f64() * mm
+    let high = s.h.to_f64() * mm
+    for y in 0u64..s.h {
+        let py = (y.to_f64() + 0.5) * mm
+        let down = 0.30 * std.f64.exp(0.0 - py / 3.4) - 0.035 * std.f64.exp(0.0 - (high - py) / 5.0)
+        for x in 0u64..s.w {
+            let px = (x.to_f64() + 0.5) * mm
+            let side = 0.24 * std.f64.exp(0.0 - px / 2.6) - 0.03 * std.f64.exp(0.0 - (wide - px) / 5.0)
+            let v = 0.965 - down - side + 0.03 * (1.0 - px / wide)
+            let cr = std.f64.min(255.0, r * v).to_u32()
+            let cg = std.f64.min(255.0, g * v).to_u32()
+            let cb = std.f64.min(255.0, b * v).to_u32()
+            s.floor[y * s.w + x] = cr | (cg << 8u32) | (cb << 16u32)
+        }
+    }
+}
+
+/// Ink floats, so it shades the floor of the tray. The shade is blurred on a grid of
+/// four pixels and set off to the lower right.
+@overflow(wrap)
+priv fn Scene.shade(mut s: Scene, area: bm_marbling.Patch, k: u64, row: u64) {
+    let sw = s.sw
+    for y in area.y0 / 4u64..std.num.min(s.sh, area.y1 / 4u64 + 2u64) {
+        let py = std.num.min(y * 4u64 + 1u64, area.y1 - 1u64)
+        for x in area.x0 / 4u64..std.num.min(sw, area.x1 / 4u64 + 2u64) {
+            if py < area.y0 || x * 4u64 + 1u64 < area.x0 { continue }
+            let p = s.at((py >> k) * row + (std.num.min(x * 4u64 + 1u64, area.x1 - 1u64) >> k), k)
+            let light = ((p & 255u32) + ((p >> 8u32) & 255u32) + ((p >> 16u32) & 255u32)).to_f32() * 0.0015f32
+            s.ink[y * sw + x] = (p >> 24u32).to_f32() * 0.0039f32 * std.f32.max(0.25f32, 1.0f32 - light)
+        }
+    }
+    let r = std.num.max(1u64, (s.scale * 0.22).to_u64())
+    for i in 0u64..s.ink.len() { s.dark[i] = s.ink[i] }
+    for _ in 0u64..2u64 {
+        blur(s.dark, mut s.soft, sw, s.sh, r)
+        blur(s.soft, mut s.dark, s.sh, sw, r)
+    }
+}
+
+/// Running mean along rows, written transposed.
+@overflow(wrap)
+priv fn blur(src: [f32], mut out: [f32], w: u64, h: u64, r: u64) {
+    let k = 1.0f32 / (2u64 * r + 1u64).to_f32()
+    for y in 0u64..h {
+        let row = y * w
+        let sum = 0.0f32
+        for i in 0u64..2u64 * r + 1u64 { sum += src[row + (if i < r { 0u64 } else { std.num.min(i - r, w - 1u64) })] }
+        for x in 0u64..w {
+            out[x * h + y] = sum * k
+            let gone = if x < r { 0u64 } else { x - r }
+            sum += src[row + std.num.min(x + r + 1u64, w - 1u64)] - src[row + gone]
+        }
+    }
+}
+
+/// Ink on water.
+@overflow(wrap)
+priv fn Scene.water(mut s: Scene, area: bm_marbling.Patch, quick: u64, film: u64) {
+    let dx = (0.7 * s.scale * 0.25).to_f32()
+    let dy = (1.1 * s.scale * 0.25).to_f32()
+    let top = s.sw - 2u64
+    let line: Vec<u32> = Vec.filled(s.sw + 1u64, 0u32)
+    let b0 = area.x0 / 4u64
+    let b1 = std.num.min(s.sw - 1u64, area.x1 / 4u64 + 1u64)
+    for y in area.y0..area.y1 {
+        // Shade at every fourth pixel of this row, in 65536ths.
+        let v = std.f32.max(0.0f32, y.to_f32() * 0.25f32 - dy)
+        let j = std.num.min(v.to_u64(), s.sh - 2u64)
+        let fy = v - j.to_f32()
+        for k in b0..b1 + 1u64 {
+            let u = std.f32.max(0.0f32, k.to_f32() - dx)
+            let i = std.num.min(u.to_u64(), top)
+            let fx = std.f32.min(1.0f32, u - i.to_f32())
+            let at = j * s.sw + i
+            let a = s.dark[at] + (s.dark[at + 1u64] - s.dark[at]) * fx
+            let c = s.dark[at + s.sw] + (s.dark[at + s.sw + 1u64] - s.dark[at + s.sw]) * fx
+            line[k] = 65536u32 - ((a + (c - a) * fy) * 19000.0f32).to_u32()
+        }
+        let row = y * s.w
+        for x in area.x0..area.x1 {
+            let i = row + x
+            let p = s.at((y >> quick) * film + (x >> quick), quick)
+            let f = s.floor[i]
+            let r = ((p & 255u32) * (f & 255u32) * 298u32) >> 16u32
+            let g = (((p >> 8u32) & 255u32) * ((f >> 8u32) & 255u32) * 298u32) >> 16u32
+            let b = (((p >> 16u32) & 255u32) * ((f >> 16u32) & 255u32) * 298u32) >> 16u32
+            if p >> 24u32 < 255u32 {
+                let k = x >> 2u64
+                let n = (x & 3u64).to_u32()
+                let m = (line[k] * (4u32 - n) + line[std.num.min(k + 1u64, b1)] * n) >> 10u32
+                r = (r * m) >> 8u32
+                g = (g * m) >> 8u32
+                b = (b * m) >> 8u32
+            }
+            let o = i * 4u64
+            s.image[o] = fix(r)
+            s.image[o + 1u64] = fix(g)
+            s.image[o + 2u64] = fix(b)
+        }
+    }
+}
+
+/// Lay film onto paper, one row of RGBA. `u` and `v` are texture cells of the first
+/// pixel and `du` their step. A print is a mirror image, so the film is read backwards.
+///
+/// Pigment is thinner on raised fibres, and white disappears into white paper.
+@overflow(wrap)
+fn ink_row(tex: Texture, film: [u32], mut out: [u8], paper: u32, u: f64, v: f64, du: f64) {
+    let n = film.len
+    if out.len < n * 4u64 { return }
+    let row = (v.to_u64() % GRAIN) * GRAIN
+    let pr = (paper >> 16u32) & 255u32
+    let pg = (paper >> 8u32) & 255u32
+    let pb = paper & 255u32
+    let at = (u * 65536.0).to_u64()
+    let step = (du * 65536.0).to_u64()
+    for x in 0u64..n {
+        let p = film[n - 1u64 - x]
+        let t = row + (at >> 16u64) % GRAIN
+        at += step
+        // Paper from 0.965 to 1, in 256ths.
+        let k = 247u32 + (tex.fibre[t].to_u32() * 9u32 >> 8u32)
+        let thin = tex.grain[t].to_u32() * 26u32 >> 8u32
+        let o = x * 4u64
+        out[o] = laid(p & 255u32, pr, k, thin)
+        out[o + 1u64] = laid((p >> 8u32) & 255u32, pg, k, thin)
+        out[o + 2u64] = laid((p >> 16u32) & 255u32, pb, k, thin)
+        out[o + 3u64] = 255u8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn laid(f: u32, paper: u32, k: u32, thin: u32) -> u8 {
+    let c = f
+    if c < 220u32 { c += ((220u32 - c) * thin) >> 8u32 } else { c = 220u32 + ((c - 220u32) >> 3u32) }
+    let v = (c * paper * k) >> 8u32
+    fix(v * 298u32 >> 16u32)
+}

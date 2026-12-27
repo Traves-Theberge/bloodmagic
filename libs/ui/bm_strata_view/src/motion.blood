@@ -1,0 +1,143 @@
+namespace bm_strata_view
+
+/// Interpolate through the shortest spin. A zero-duration change (for
+/// reduced motion) is exactly the requested still, including at the seam.
+struct Transition {
+    start:Pose
+    end:Pose
+    time:f64
+    duration:f64
+}
+
+priv fn Stage.finish_transition(mut s:Stage) {
+    if std.mem.replace(mut s.animation,.None) is .Some(a) {s.pose=a.end;s.frame=.None}
+}
+
+fn Stage.stop(mut s:Stage) {
+    s.finish_transition()
+    s.turning=false
+}
+
+pub fn Stage.travel(mut s:Stage,view:View,seconds:f64,reduced:bool=false) -> bool {
+    if !std.f64.is_finite(seconds) || (view==.Flow && s.scene.place!=.Station) {return false}
+    let same=s.view==view
+    let start=s.pose()
+    if !s.set_view(view) {return false}
+    if !reduced {
+        let dt=if same {0.32} else {0.69}
+        let end=std.mem.replace(mut s.pose,start)
+        s.animation=.Some(Transition {start:s.pose(),end:move end,time:seconds,duration:dt})
+    }
+    true
+}
+
+pub fn Stage.can_spin(s:Stage) -> bool {
+    s.view!=.Flow && !(s.view==.Matrix && s.scene.grid.n>0) &&
+        !(s.scene.place==.Relay && s.view==.Plan)
+}
+
+pub fn Stage.spin(mut s:Stage,on:bool) -> bool {
+    s.turning=on && s.can_spin()
+    s.turning
+}
+
+pub fn Stage.moving(s:Stage) -> bool {s.animation is .Some(_) || s.turning}
+
+/// Advance using monotonically increasing seconds. The final frame is
+/// dirty even if it is also the first idle one. Bound elapsed orbit time
+/// after resuming a hidden window, keeping the phase stable.
+pub fn Stage.advance(mut s:Stage,seconds:f64,reduced:bool=false) -> bool {
+    if !std.f64.is_finite(seconds) {return false}
+    let elapsed=bm_folio.clamp(seconds-s.last,0.0,0.048)
+    s.last=seconds
+    if !s.moving() {return false}
+    s.frame=.None
+    if reduced {s.stop();return true}
+    if s.animation is .Some(a) {
+        let t=(seconds-a.time)/a.duration
+        if t>=1.0 {s.finish_transition()}
+        else {s.pose=a.start.blend(a.end,t)}
+    } else if s.turning {
+        s.pose.yaw+=elapsed*0.23
+        if s.pose.yaw>3.141592653589793 {s.pose.yaw-=6.283185307179586}
+    }
+    true
+}
+
+/// Deltas are physical screen pixels, as are points passed to pick.
+pub fn Stage.pan(mut s:Stage,b:bm_folio.Panel,dx:f64,dy:f64) -> bool {
+    if s.view==.Flow || b.w<=0.0 || b.h<=0.0 || b.scale<=0.0 {return false}
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {return false}
+    s.stop()
+    s.pose.pan_x=bm_folio.clamp(s.pose.pan_x+dx/(b.w*b.scale),-2.0,2.0)
+    s.pose.pan_y=bm_folio.clamp(s.pose.pan_y+dy/(b.h*b.scale),-2.0,2.0)
+    s.frame=.None
+    true
+}
+
+/// Pin the same map point beneath the cursor before and after zoom.
+pub fn Stage.zoom(mut s:Stage,b:bm_folio.Panel,at:bm_folio.Point,factor:f64) -> bool {
+    if s.view==.Flow || !(factor>0.0 && std.f64.is_finite(factor)) {return false}
+    s.stop()
+    let camera=projection(b,s.pose,s.scene.place).camera
+    let lower=std.f64.min(0.48,home(s.scene,s.view,s.flight).magnification)
+    let value=bm_folio.clamp(s.pose.magnification*factor,lower,5.0)
+    let delta=1.0-value/s.pose.magnification
+    if !s.pan(b,delta*(at.x-camera.x.to_f64()),delta*(at.y-camera.y.to_f64())) {return false}
+    s.pose.magnification=value
+    true
+}
+
+pub fn Stage.orbit(mut s:Stage,b:bm_folio.Panel,dx:f64,dy:f64) -> bool {
+    if !s.can_spin() {return s.pan(b,dx,dy)}
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !(b.scale>0.0) {return false}
+    s.stop()
+    let relay=s.scene.place==.Relay
+    let limit:f64=1.5707963267948966
+    let yaw=s.pose.yaw+dx*(if relay {-0.006} else {0.006})/b.scale
+    s.pose.yaw=std.f64.atan2(std.f64.sin(yaw),std.f64.cos(yaw))
+    s.pose.pitch=bm_folio.clamp(s.pose.pitch+dy*0.004/b.scale,if relay {-limit} else {0.12},limit)
+    s.frame=.None
+    true
+}
+
+pub fn Stage.in_profile(s:Stage,b:bm_folio.Panel,p:bm_folio.Point) -> bool {
+    if !s.annotated || s.view==.Flow || !b.bounds().has(p) {return false}
+    let chart=section_box(projection(b,s.pose,s.scene.place))
+    chart.box(-6.0,-12.0,chart.w+12.0,chart.h+26.0).has(p)
+}
+
+pub fn Stage.scrub(mut s:Stage,b:bm_folio.Panel,p:bm_folio.Point) -> bool {
+    if !s.annotated || s.view==.Flow || !std.f64.is_finite(p.x) {return false}
+    let chart=section_box(projection(b,s.pose,s.scene.place))
+    if chart.w<=0.0 {return false}
+    let t=bm_folio.clamp(chart.local(p).x/chart.w)
+    if s.scene.place==.Station {return s.select_floor(std.f64.min(5.0,t*6.0).to_u64())}
+    if s.scene.place==.Relay {return s.sample_route(t)}
+    let row=s.probe.v
+    s.move_to(t.to_f32(),row)
+}
+
+@derive(Copy,Eq)
+pub enum Direction {Left,Right,Up,Down}
+
+/// Move one sample or ten. A station steps by tag or level. A relay
+/// steps through the places available at the chosen endpoint.
+pub fn Stage.step(mut s:Stage,direction:Direction,fast:bool=false) -> bool {
+    let horizontal=direction==.Left || direction==.Right
+    let back=direction==.Left || direction==.Up
+    s.stop()
+    if s.scene.place==.Relay {return s.next_city(if horizontal {Endpoint.Destination} else {.Origin},back)}
+    if s.scene.place==.Station {
+        if horizontal {return s.next_tag(back)}
+        let .Some(level)=s.floor() else {return false}
+        if back && level==0 {return false}
+        return s.select_floor(if back {level-1} else {level+1})
+    }
+    if s.scene.grid.n<2 {return false}
+    let stride=if fast {10.0} else {1.0}
+    let delta=stride*(if back {-1.0} else {1.0})/(s.scene.grid.n-1).to_f64()
+    let (u,v)=s.position()
+    if horizontal {s.move_to(bm_folio.clamp(u.to_f64()+delta).to_f32(),v)}
+    else {s.move_to(u,bm_folio.clamp(v.to_f64()+delta).to_f32())}
+}

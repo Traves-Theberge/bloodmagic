@@ -1,0 +1,294 @@
+namespace web_genomics_bio
+
+/// Keyboard order. The strand comes after the plain controls.
+fn stops() -> [(u32,u64);21] {
+    [(TAB,0u64),(TAB,1u64),(TAB,2u64),(TAB,3u64),(TAB,4u64),(EXPORT,0u64),(WARM,0u64),(PULL,0u64),
+     (SHAPE,0u64),(SHAPE,1u64),(SHAPE,2u64),(SHAPE,3u64),(LETTER,0u64),(LETTER,1u64),(LETTER,2u64),(LETTER,3u64),
+     (RESET,0u64),(CURVE,0u64),(CURVE,1u64),(TRACK,0u64),(STRAND,0u64)]
+}
+
+fn Studio.focus_area(s: Studio, i: u64) -> Option<bm_folio.Rect> {
+    let (id,index) = stops()[i]
+    if id==STRAND { return .Some(s.layout().stage.bounds()) }
+    for t in s.board.targets() { if t.id==id && t.index==index { return .Some(t.area) } }
+    .None
+}
+
+fn Studio.hit(s: Studio, p: bm_folio.Point) -> Option<bm_surface.Target> { s.board.hit(p) }
+
+fn Studio.on_stage(s: Studio, p: bm_folio.Point) -> bool { s.layout().stage.bounds().has(p) }
+
+fn Studio.track_at(s: Studio, p: bm_folio.Point) -> u64 {
+    let n = s.model.codes.len()+(if s.tab==4u64 { 1u64 } else { 0u64 })
+    let x = p.x/s.density
+    let best = 0u64
+    for i in 0u64..n { if std.f64.abs(s.track(i)-x)<std.f64.abs(s.track(best)-x) { best = i } }
+    best
+}
+
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave.
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x,y)
+    s.touch = touch
+    match phase {
+        0u32 => s.move_to(p)
+        1u32 => s.press(p)
+        2u32 => { s.move_to(p); s.release(true) }
+        3u32 => s.release(false)
+        _ => { if s.hand==.Idle { s.hover = .None; s.dirty = true } }
+    }
+}
+
+fn Studio.press(mut s: Studio, p: bm_folio.Point) {
+    s.dirty = true
+    s.down = p
+    s.at = p
+    s.moved = false
+    s.focus = .None
+    s.hover = .Some(p)
+    if s.hit(p) is .Some(t) {
+        if t.id==WARM || t.id==PULL { s.hand = .Scaling { id: t.id }; s.put(t.id,t.fraction(p)) }
+        else if t.id==TRACK { s.hand = .Picking; s.pick(s.track_at(p)) }
+        else { s.hand = .Pressing }
+        return
+    }
+    if !s.on_stage(p) || s.strand.beads.len()<2u64 { return }
+    let reach = (if s.touch { 26.0 } else { 18.0 })*s.density
+    for side in [-1.0f64,1.0] {
+        let g = s.grip(side)
+        if p.distance(bm_folio.pt(g.x*s.density,g.y*s.density))<reach {
+            s.hand = .Pulling { side, from: p.x/s.density, start: s.model.force }
+            s.plot = 1u64
+            return
+        }
+    }
+    if s.bead_at(p) is .Some(i) { s.hand = .Holding { bead: i } } else { s.chosen = .None }
+}
+
+fn Studio.move_to(mut s: Studio, p: bm_folio.Point) {
+    let far = p.distance(s.down)/s.density>=(if s.touch { 6.0 } else { 3.0 })
+    if far { s.moved = true }
+    s.at = p
+    match s.hand {
+        .Idle => {
+            // Panels need a new drawing only when the pointer is over one, or has just left.
+            let was = s.hover is .Some(q) && !s.on_stage(q)
+            s.hover = .Some(p)
+            if was || !s.on_stage(p) { s.dirty = true }
+        }
+        .Pressing | .Holding { .. } => {}
+        .Picking => s.pick(s.track_at(p))
+        .Scaling { id } => { for t in s.board.targets() { if t.id==id { s.put(id,t.fraction(p)); break } } }
+        .Pulling { side, from, start } => { s.set_force(start+side*(p.x/s.density-from)/(if s.narrow() { 6.0 } else { 10.0 })); s.dirty = true }
+    }
+}
+
+fn Studio.release(mut s: Studio, done: bool) {
+    let hand = s.hand
+    s.hand = .Idle
+    s.dirty = true
+    if hand is .Scaling { .. } || hand is .Pulling { .. } { s.speak = true }
+    if hand is .Holding { bead } { if done && !s.moved { s.pick(bead) } }
+    if s.touch { s.hover = .None }
+    if done && !s.moved && hand==.Pressing { if s.hit(s.down) is .Some(t) { s.choose(t.id,t.index) } }
+}
+
+/// Set one condition from its place on the slider.
+fn Studio.put(mut s: Studio, id: u32, share: f64) {
+    if id==WARM { s.set_temp(share*HOT); s.plot = 0u64 } else { s.set_force(share*STRONG); s.plot = 1u64 }
+    s.dirty = true
+}
+
+fn Studio.pick(mut s: Studio, i: u64) {
+    let last = s.model.codes.len()+(if s.tab==4u64 { 1u64 } else { 0u64 })
+    if last==0u64 { return }
+    s.chosen = .Some(std.num.min(i,last-1u64))
+    s.dirty = true
+    s.speak = true
+}
+
+/// Put a letter at the chosen place. Past the end of the free strand it is added.
+fn Studio.write(mut s: Studio, code: u8) {
+    let at = s.chosen ?? 0u64
+    let n = s.model.codes.len()
+    if at<n { s.model.codes[at] = code }
+    else if s.tab==4u64 && n<LONGEST { s.model.codes.push(code) }
+    else { return }
+    s.want = true
+    s.fresh_strand = true
+    s.dirty = true
+}
+
+fn Studio.erase(mut s: Studio) {
+    let n = s.model.codes.len()
+    if s.tab!=4u64 || n<=8u64 { return }
+    let at = s.chosen ?? n
+    if at==0u64 { return }
+    for i in at..n { s.model.codes[i-1u64] = s.model.codes[i] }
+    s.model.codes.truncate(n-1u64)
+    s.chosen = .Some(at-1u64)
+    s.want = true
+    s.fresh_strand = true
+    s.dirty = true
+}
+
+fn Studio.open(mut s: Studio, tab: u64) {
+    if s.tab==4u64 { s.own = s.model.codes.clone() }
+    s.tab = tab
+    s.chosen = .None
+    s.picked = .None
+    s.want = false
+    s.fresh_strand = false
+    // The TAR measurement was made at 20 to 22 C.
+    s.plot = if tab==2u64 { 1u64 } else { 0u64 }
+    let tables = s.model.tables.clone()
+    s.model = Model.new(move tables,molecules()[tab],if tab==2u64 { 22.0 } else { 37.0 })
+    if tab==4u64 && s.own!=s.model.codes { s.model.codes = s.own.clone(); s.model.solve(true) }
+    s.shape()
+    s.strand.rest()
+    s.lens = s.fit()
+}
+
+fn Studio.choose(mut s: Studio, id: u32, index: u64) {
+    s.dirty = true
+    s.speak = true
+    match id {
+        TAB => s.open(index)
+        SHAPE => {
+            if index>=s.model.likely.len() { return }
+            s.picked = if s.picked is .Some(k) && k==index { .None } else { .Some(index) }
+            s.shape()
+        }
+        LETTER => {
+            if s.chosen is .None { s.chosen = .Some(0u64) }
+            s.write(index.to_u8())
+        }
+        RESET => {
+            s.model.codes = s.model.start.clone()
+            s.chosen = .None
+            s.want = true
+            s.fresh_strand = true
+        }
+        CURVE => { s.plot = index }
+        EXPORT => { s.file = .Some(s.board.c.png()); s.speak = false }
+        _ => {}
+    }
+}
+
+/// Whether a stop is on the page now.
+fn Studio.offers(s: Studio, i: u64) -> bool { s.focus_area(i).is_some() }
+
+/// Returns false when focus leaves the page, so the browser moves on.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let n = stops().len
+    let next = if s.focus is .Some(i) { if back { if i==0u64 { n } else { i-1u64 } } else { i+1u64 } } else if back { n-1u64 } else { 0u64 }
+    while next<n && !s.offers(next) { next = if back { if next==0u64 { n } else { next-1u64 } } else { next+1u64 } }
+    s.focus = if next<n { .Some(next) } else { .None }
+    s.dirty = true
+    s.speak = next<n
+    next<n
+}
+
+pub fn Studio.key(mut s: Studio, key: str, shift: bool = false) {
+    let id = if s.focus is .Some(i) { stops()[i].0 } else { 0u32 }
+    let index = if s.focus is .Some(i) { stops()[i].1 } else { 0u64 }
+    s.dirty = true
+    let along: f64 = match key { "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, _ => 0.0 }
+    if along!=0.0 {
+        s.speak = true
+        if id==WARM { s.set_temp(s.model.temp+along*(if shift { 10.0 } else { 1.0 })); s.plot = 0u64; return }
+        if id==PULL { s.set_force(s.model.force+along*(if shift { 5.0 } else { 0.2 })); s.plot = 1u64; return }
+        let step = if shift { 10u64 } else { 1u64 }
+        let from = s.chosen ?? 0u64
+        s.pick(if s.chosen is .None { 0u64 } else if along>0.0 { from+step } else if from>step { from-step } else { 0u64 })
+        return
+    }
+    match key {
+        "tRNA" => s.choose(TAB,0u64)
+        "Riboswitch" => s.choose(TAB,1u64)
+        "TAR" => s.choose(TAB,2u64)
+        "5S" => s.choose(TAB,3u64)
+        "Own" => s.choose(TAB,4u64)
+        "1" | "2" | "3" | "4" | "5" => s.choose(TAB,(key.byte(0u64)-49u8).to_u64())
+        "Export" | "e" | "E" => s.choose(EXPORT,0u64)
+        "a" | "A" => s.typed(0u8)
+        "c" | "C" => s.typed(1u8)
+        "g" | "G" => s.typed(2u8)
+        "u" | "U" | "t" | "T" => s.typed(3u8)
+        "Backspace" | "Delete" => { s.erase(); s.speak = true }
+        "Home" => s.pick(0u64)
+        "End" => s.pick(LONGEST)
+        " " | "Enter" => {
+            if id==STRAND || id==TRACK { s.pick(s.chosen ?? 0u64) }
+            else if id!=0u32 && id!=WARM && id!=PULL { s.choose(id,index) }
+        }
+        "Escape" => { s.focus = .None; s.chosen = .None; s.picked = .None; s.hand = .Idle; s.shape() }
+        _ => {}
+    }
+}
+
+/// A typed letter replaces the chosen one and moves on.
+fn Studio.typed(mut s: Studio, code: u8) {
+    let .Some(at) = s.chosen else { return }
+    s.write(code)
+    s.pick(at+1u64)
+}
+
+fn figure(part: str, name: str) -> Option<f64> {
+    if !part.starts_with(name) { return .None }
+    let v = std.num.parse_f64(part.replace(name,"")) ?? std.f64.NAN
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// `?strand=tar&temp=22&pull=17` or `?seq=GGGAAACCC` in the query or the fragment.
+pub fn Studio.route(mut s: Studio, text: str) {
+    let parts = text.replace("?","&").replace("#","&").split("&")
+    for part in parts {
+        // The page before this one had its folding tool at mode 2.
+        if part=="strand=trna" || part=="mode=2" { s.choose(TAB,0u64) }
+        if part=="strand=riboswitch" { s.choose(TAB,1u64) }
+        if part=="strand=tar" { s.choose(TAB,2u64) }
+        if part=="strand=5s" { s.choose(TAB,3u64) }
+        if part=="strand=own" { s.choose(TAB,4u64) }
+        if part.starts_with("seq=") {
+            let seq = part.replace("seq=","")
+            if seq.len()<8u64 || seq.len()>LONGEST { continue }
+            if bm_rna_fold.rna_codes(seq) is .Ok(v) { s.choose(TAB,4u64); s.model.codes = v; s.want = true; s.fresh_strand = true }
+        }
+    }
+    for part in parts {
+        if figure(part,"temp=") is .Some(v) { s.set_temp(v) }
+        if figure(part,"pull=") is .Some(v) { s.set_force(v); s.plot = 1u64 }
+    }
+    if s.want { s.solve(); s.strand.rest(); s.lens = s.fit() }
+    s.speak = false
+    s.dirty = true
+}
+
+pub fn Studio.announcement(mut s: Studio) -> str {
+    if !s.speak || s.want { return "" }
+    s.speak = false
+    let m = s.model
+    let fit = if s.model.score(s.mate) is .Some(q) { " ${q.found} of ${q.known} known pairs found, ${q.extra} pairs not known." } else { "" }
+    let read = "${pairs_in(s.mate)} pairs, ${tenths(m.energy)} kilocalories per mole at ${whole(m.temp)} degrees and ${tenths(m.force)} piconewtons.$fit"
+    let spot = if s.chosen is .Some(i) {
+        if i<m.codes.len() {
+            let mate = if i<s.mate.len() { s.mate[i] } else { -1i32 }
+            "Letter ${i+1u64}, ${letter(m.codes[i])}, ${if mate>=0i32 { "paired with letter ${mate+1i32}" } else { "loose" }}. "
+        } else { "Next letter. " }
+    } else { "" }
+    let .Some(i) = s.focus else { return "$spot${if spot=="" { "${molecules()[s.tab].name}. " } else { "" }}$read" }
+    let (id,index) = stops()[i]
+    match id {
+        TAB => "${molecules()[index].name}. $read"
+        EXPORT => "Export a PNG of this view."
+        WARM => "Warmth ${whole(m.temp)} degrees. $read"
+        PULL => "Pull ${tenths(m.force)} piconewtons. $read"
+        SHAPE => "Likely shape ${index+1u64}, ${whole(m.likely[index].share*100.0)} percent, ${tenths(m.likely[index].energy)} kilocalories per mole.${if s.picked is .Some(k) && k==index { " Shown." } else { "" }}"
+        LETTER => "Write ${letter(index.to_u8())}. $spot"
+        RESET => "Put the first letters back."
+        CURVE => "${["Melting","Stretching"][index]} curve.${if s.plot==index { " Shown." } else { "" }}"
+        _ => "Strand. $spot$read"
+    }
+}

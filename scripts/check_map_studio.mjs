@@ -289,21 +289,40 @@ test("LAS WKT, RGB, withheld returns, chunk boundaries and truncated records",as
 test("standalone LAZ worker codec preserves every selected byte",()=>{
   const bytes=readFileSync(new URL("./fixtures/map-grid.laz",import.meta.url));
   const mod=new WebAssembly.Module(file("map_laz.wasm"));
+  const exports=WebAssembly.Module.exports(mod);
+  for(const name of ["input_size","output_size","decode","node_size","decode_node","blood_alloc","blood_free"]){
+    assert.ok(exports.some(e=>e.kind==="function"&&e.name===name),"Missing LAZ export "+name);
+  }
   assert.deepEqual(WebAssembly.Module.imports(mod),[]);
-  const {memory,reserve,decode}=new WebAssembly.Instance(mod).exports;
-  assert.equal(reserve(96*1024**2+1),0);
-  const ptr=reserve(bytes.length);
+  const {memory,blood_alloc,blood_free,input_size,output_size,decode}=new WebAssembly.Instance(mod).exports;
+  assert.throws(()=>memory.grow(4096-memory.buffer.byteLength/65536+1),RangeError);
+  assert.equal(input_size(96*1024**2+1),0);
+  assert.equal(input_size(226),0);
+  assert.equal(input_size(bytes.length),bytes.length);
+  assert.equal(output_size(1000001,30,1),0);
+  assert.equal(output_size(25000001,30,26),0);
+  assert.equal(output_size(25000000,30,25),30000000);
+  assert.equal(output_size(480001,128,2),0);
+  assert.equal(output_size(480000,128,2),30720000);
+  assert.equal(output_size(64,36,0),0);
+  assert.equal(output_size(64,129,3),0);
+  const n=output_size(64,36,3);
+  assert.equal(n,22*36);
+  const ptr=blood_alloc(bytes.length,16)>>>0,out=blood_alloc(n,16)>>>0;
   new Uint8Array(memory.buffer,ptr,bytes.length).set(bytes);
   const offset=bytes.readUInt32LE(96),raw=fixtures.laser();
-  assert.equal(decode(offset,64,34,3),0);
-  assert.equal(decode(0,64,36,1),0);
-  const out=decode(offset,64,36,3);
-  assert.ok(out);
+  assert.equal(decode(ptr,bytes.length,offset,64,34,3,out,n),0);
+  assert.equal(decode(ptr,bytes.length,offset,65,36,3,out,n),0);
+  assert.equal(decode(ptr,bytes.length,0,64,36,3,out,n),0);
+  assert.equal(decode(ptr,bytes.length,offset,64,36,3,out,n-1),0);
+  assert.equal(decode(ptr,bytes.length,offset,64,36,3,out,n),1);
   const begin=raw.readUInt32LE(96);
   for(let i=0;i<64;i+=3){
     const expected=raw.subarray(begin+i*36,begin+(i+1)*36);
     assert.deepEqual(Buffer.from(memory.buffer,out+i/3*36,36),expected);
   }
+  blood_free(out,n);
+  blood_free(ptr,bytes.length);
 });
 
 test("real crater cloud and oblique station/offset match projected coordinates",async()=>{
