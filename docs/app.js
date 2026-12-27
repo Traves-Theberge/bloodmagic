@@ -1788,6 +1788,21 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
     guarantees: "caps: [] · 0 WASM imports · 17 exports · 95.0 KB · WebGPU HDR + bm_optical_lut · 15/15 GPU live",
     code: `// web_visual_craft — 15 pure Blood studies + live diff heatmap
 vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
+  },
+  {
+    id: "spatial_console",
+    cmdId: 86,
+    name: "Spatial Console",
+    tag: "3D SWIVEL-CHAIR CONSOLE · 5 LIVE PANELS",
+    primitive: "bm_security_console_app + bm_spatial_console",
+    wasmSize: "150.1 KB",
+    wasmBytes: "153,686 B",
+    gpuMs: "WebGPU HDR",
+    wgslLines: "5 curved/planar mipmapped panels · 16x anisotropy · Depth32Float · selective bloom · glass glare fade",
+    href: "./web_spatial_console/",
+    tagline: "Playable 3D security operator swivel-chair workstation with isometric floorplate blueprint, component schematic, health matrix, animated 2x2 camera wall, and live event logs.",
+    guarantees: "caps: [] · 0 WASM imports · 16x aniso mipmaps · AgX Punchy · InspectDetent",
+    code: `sc_init(); sc_step(16); sc_select_entity(0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
