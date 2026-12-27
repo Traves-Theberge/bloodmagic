@@ -1,0 +1,4517 @@
+// SPDX-License-Identifier: MIT
+namespace bm_blueprint_audit
+
+/// Minimum allowed focus-crop width relative to main viewport width.
+pub const MIN_FOCUS_WIDTH_RATIO: f64 = 0.42f64
+/// Maximum number of parts allowed in a single audited assembly.
+pub const MAX_AUDIT_PARTS: u64 = 512u64
+/// Maximum number of meridian points on a revolved lathe primitive.
+pub const MAX_MERIDIAN_POINTS: u64 = 256u64
+/// Maximum number of centerline points on a tube primitive.
+pub const MAX_ROUTE_POINTS: u64 = 1024u64
+/// Maximum byte length of an identifier.
+pub const MAX_ID_LEN: u64 = 128u64
+/// Maximum byte length of text fields.
+pub const MAX_TEXT_LEN: u64 = 1024u64
+/// Maximum pin-relaxation iterations permitted.
+pub const MAX_RELAX_ROUNDS: u64 = 256u64
+/// Maximum grid density per axis for screen-space overlap sampling.
+pub const MAX_OVERLAP_GRID: u64 = 32u64
+
+priv const PI: f64 = 3.14159265358979323846f64
+priv const TWO_PI: f64 = 6.28318530717958647692f64
+priv const RAD_TO_DEG: f64 = 57.2957795130823208768f64
+priv const DEG_TO_RAD: f64 = 0.01745329251994329577f64
+priv const EPS: f64 = 1.0e-9f64
+priv const MAX_FORMAT_MAG: f64 = 1.0e11f64
+
+priv const B_NUL: u8 = 0u8
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_QUOT: u8 = 34u8
+priv const B_AMP: u8 = 38u8
+priv const B_APOS: u8 = 39u8
+priv const B_COMMA: u8 = 44u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_NINE: u8 = 57u8
+priv const B_LT: u8 = 60u8
+priv const B_GT: u8 = 62u8
+priv const B_UPPER_A: u8 = 65u8
+priv const B_UPPER_Z: u8 = 90u8
+priv const B_BSLASH: u8 = 92u8
+priv const B_UNDER: u8 = 95u8
+priv const B_LOWER_A: u8 = 97u8
+priv const B_LOWER_Z: u8 = 122u8
+
+// ============================================================================
+// Paper Sizes, Sheet Formats, & Fail-Closed Error Types
+// ============================================================================
+
+/// Standard print paper dimensions.
+@derive(Copy, Eq, Show)
+pub enum PaperSize {
+    A4,
+    Letter,
+}
+
+/// Returns paper width in millimeters.
+pub fn PaperSize.width_mm(paper: PaperSize) -> f64 {
+    match paper {
+        .A4 => 210.0f64,
+        .Letter => 215.9f64,
+    }
+}
+
+/// Returns paper height in millimeters.
+pub fn PaperSize.height_mm(paper: PaperSize) -> f64 {
+    match paper {
+        .A4 => 297.0f64,
+        .Letter => 279.4f64,
+    }
+}
+
+/// Returns the canonical name for `paper`.
+pub fn PaperSize.name(paper: PaperSize) -> str {
+    match paper {
+        .A4 => "A4",
+        .Letter => "Letter",
+    }
+}
+
+/// Print-grade vector sheet layout format.
+@derive(Copy, Eq, Show)
+pub enum SheetFormat {
+    Poster,
+    Drawing,
+    Detailed,
+}
+
+/// Returns the exact page budget for `format` (`1` for Poster/Drawing, `2` for Detailed).
+pub fn SheetFormat.page_budget(format: SheetFormat) -> u64 {
+    match format {
+        .Poster => 1u64,
+        .Drawing => 1u64,
+        .Detailed => 2u64,
+    }
+}
+
+/// Returns the canonical lowercase slug for `format`.
+pub fn SheetFormat.name(format: SheetFormat) -> str {
+    match format {
+        .Poster => "poster",
+        .Drawing => "drawing",
+        .Detailed => "detailed",
+    }
+}
+
+/// Specific constraint that triggered a fail-closed sheet overflow rejection.
+@derive(Copy, Eq, Show)
+pub enum OverflowKind {
+    TooManyTitleWords,
+    TooManyLeadWords,
+    TooManyMetrics,
+    TooManyParts,
+    TooManySpecs,
+    TooManySteps,
+    TooManyStepWords,
+    TooManyPins,
+    TooManyDetailCrops,
+    PageBudgetExceeded,
+}
+
+/// Returns the stable snake_case code for `kind`.
+pub fn OverflowKind.code(kind: OverflowKind) -> str {
+    match kind {
+        .TooManyTitleWords => "too_many_title_words",
+        .TooManyLeadWords => "too_many_lead_words",
+        .TooManyMetrics => "too_many_metrics",
+        .TooManyParts => "too_many_parts",
+        .TooManySpecs => "too_many_specs",
+        .TooManySteps => "too_many_steps",
+        .TooManyStepWords => "too_many_step_words",
+        .TooManyPins => "too_many_pins",
+        .TooManyDetailCrops => "too_many_detail_crops",
+        .PageBudgetExceeded => "page_budget_exceeded",
+    }
+}
+
+/// Structured fail-closed page-overflow diagnostic returned by `validate_sheet_fit`.
+@derive(Copy, Eq, Show)
+pub struct SheetOverflow {
+    pub format: SheetFormat,
+    pub kind: OverflowKind,
+    pub actual: u64,
+    pub limit: u64,
+    pub page_budget: u64,
+    pub estimated_pages: u64,
+}
+
+/// Serializes a `SheetOverflow` error to compact JSON.
+pub fn SheetOverflow.to_json(ov: SheetOverflow) -> Result<str, AuditError> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"format\":\"")
+    out.push_str(SheetFormat.name(ov.format))
+    out.push_str("\",\"kind\":\"")
+    out.push_str(OverflowKind.code(ov.kind))
+    out.push_str("\",\"actual\":")
+    out.push_u64(ov.actual)
+    out.push_str(",\"limit\":")
+    out.push_u64(ov.limit)
+    out.push_str(",\"page_budget\":")
+    out.push_u64(ov.page_budget)
+    out.push_str(",\"estimated_pages\":")
+    out.push_u64(ov.estimated_pages)
+    out.push_str("}")
+    bytes_to_str(out)
+}
+
+/// Fail-closed error returned by geometry, assembly audit, layout, and print-sheet rendering routines.
+@derive(Copy, Eq, Show)
+pub enum AuditError {
+    NonFiniteNumber,
+    InvalidDimension,
+    InvalidTolerance,
+    InvalidViewport,
+    EmptyInput,
+    DegenerateGeometry,
+    TooManyItems,
+    InvalidId,
+    DuplicateId,
+    InvalidText,
+    InvalidShare,
+    InvalidUtf8,
+    SheetOverflow { overflow: SheetOverflow },
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn AuditError.code(err: AuditError) -> str {
+    match err {
+        .NonFiniteNumber => "non_finite_number",
+        .InvalidDimension => "invalid_dimension",
+        .InvalidTolerance => "invalid_tolerance",
+        .InvalidViewport => "invalid_viewport",
+        .EmptyInput => "empty_input",
+        .DegenerateGeometry => "degenerate_geometry",
+        .TooManyItems => "too_many_items",
+        .InvalidId => "invalid_id",
+        .DuplicateId => "duplicate_id",
+        .InvalidText => "invalid_text",
+        .InvalidShare => "invalid_share",
+        .InvalidUtf8 => "invalid_utf8",
+        .SheetOverflow { overflow: _ } => "sheet_overflow",
+    }
+}
+
+// ============================================================================
+// Bounding Boxes & Shared Utility Helpers
+// ============================================================================
+
+/// Axis-aligned 3D bounding box in right-handed Z-up world coordinates.
+@derive(Copy, Show)
+pub struct Aabb3 {
+    pub min: bm_iso_blueprint.Point3,
+    pub max: bm_iso_blueprint.Point3,
+}
+
+/// Constructs an `Aabb3` normalizing corner ordering.
+pub fn Aabb3.new(a: bm_iso_blueprint.Point3, b: bm_iso_blueprint.Point3) -> Aabb3 {
+    Aabb3 {
+        min: bm_iso_blueprint.Point3.new(
+            std.f64.min(a.x, b.x),
+            std.f64.min(a.y, b.y),
+            std.f64.min(a.z, b.z),
+        ),
+        max: bm_iso_blueprint.Point3.new(
+            std.f64.max(a.x, b.x),
+            std.f64.max(a.y, b.y),
+            std.f64.max(a.z, b.z),
+        ),
+    }
+}
+
+/// Returns the center point of `bb`.
+pub fn Aabb3.center(bb: Aabb3) -> bm_iso_blueprint.Point3 {
+    bm_iso_blueprint.Point3.new(
+        (bb.min.x + bb.max.x) * 0.5f64,
+        (bb.min.y + bb.max.y) * 0.5f64,
+        (bb.min.z + bb.max.z) * 0.5f64,
+    )
+}
+
+/// Returns the `(dx, dy, dz)` size of `bb`.
+pub fn Aabb3.size(bb: Aabb3) -> bm_iso_blueprint.Point3 {
+    bm_iso_blueprint.Point3.new(
+        bb.max.x - bb.min.x,
+        bb.max.y - bb.min.y,
+        bb.max.z - bb.min.z,
+    )
+}
+
+/// Translates `bb` by `delta`.
+pub fn Aabb3.translate(bb: Aabb3, delta: bm_iso_blueprint.Point3) -> Aabb3 {
+    Aabb3 {
+        min: bm_iso_blueprint.Point3.add(bb.min, delta),
+        max: bm_iso_blueprint.Point3.add(bb.max, delta),
+    }
+}
+
+/// Expands `bb` uniformly by `pad` on all faces.
+pub fn Aabb3.expand(bb: Aabb3, pad: f64) -> Aabb3 {
+    let p = bm_iso_blueprint.Point3.new(pad, pad, pad)
+    Aabb3 {
+        min: bm_iso_blueprint.Point3.sub(bb.min, p),
+        max: bm_iso_blueprint.Point3.add(bb.max, p),
+    }
+}
+
+/// Returns the union of two 3D bounding boxes.
+pub fn Aabb3.union(a: Aabb3, b: Aabb3) -> Aabb3 {
+    Aabb3 {
+        min: bm_iso_blueprint.Point3.new(
+            std.f64.min(a.min.x, b.min.x),
+            std.f64.min(a.min.y, b.min.y),
+            std.f64.min(a.min.z, b.min.z),
+        ),
+        max: bm_iso_blueprint.Point3.new(
+            std.f64.max(a.max.x, b.max.x),
+            std.f64.max(a.max.y, b.max.y),
+            std.f64.max(a.max.z, b.max.z),
+        ),
+    }
+}
+
+/// Returns true when `a` and `b` overlap (inclusive of touching faces).
+pub fn Aabb3.intersects(a: Aabb3, b: Aabb3) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+        && a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+/// Returns the 3D intersection of `a` and `b`, or `.None` when disjoint.
+pub fn Aabb3.intersection(a: Aabb3, b: Aabb3) -> Option<Aabb3> {
+    let lo_x = std.f64.max(a.min.x, b.min.x)
+    let hi_x = std.f64.min(a.max.x, b.max.x)
+    let lo_y = std.f64.max(a.min.y, b.min.y)
+    let hi_y = std.f64.min(a.max.y, b.max.y)
+    let lo_z = std.f64.max(a.min.z, b.min.z)
+    let hi_z = std.f64.min(a.max.z, b.max.z)
+    if lo_x > hi_x || lo_y > hi_y || lo_z > hi_z {
+        return .None
+    }
+    .Some(Aabb3 {
+        min: bm_iso_blueprint.Point3.new(lo_x, lo_y, lo_z),
+        max: bm_iso_blueprint.Point3.new(hi_x, hi_y, hi_z),
+    })
+}
+
+/// Returns the 8 corner points of `bb`.
+pub fn Aabb3.corners(bb: Aabb3) -> [bm_iso_blueprint.Point3; 8] {
+    [
+        bm_iso_blueprint.Point3.new(bb.min.x, bb.min.y, bb.min.z),
+        bm_iso_blueprint.Point3.new(bb.max.x, bb.min.y, bb.min.z),
+        bm_iso_blueprint.Point3.new(bb.max.x, bb.max.y, bb.min.z),
+        bm_iso_blueprint.Point3.new(bb.min.x, bb.max.y, bb.min.z),
+        bm_iso_blueprint.Point3.new(bb.min.x, bb.min.y, bb.max.z),
+        bm_iso_blueprint.Point3.new(bb.max.x, bb.min.y, bb.max.z),
+        bm_iso_blueprint.Point3.new(bb.max.x, bb.max.y, bb.max.z),
+        bm_iso_blueprint.Point3.new(bb.min.x, bb.max.y, bb.max.z),
+    ]
+}
+
+/// Axis-aligned 2D rectangle in SVG/screen coordinates.
+@derive(Copy, Show)
+pub struct Rect2 {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Constructs a `Rect2`.
+pub fn Rect2.new(x: f64, y: f64, w: f64, h: f64) -> Rect2 {
+    Rect2 { x: x, y: y, w: w, h: h }
+}
+
+/// Returns true when all fields of `r` are finite.
+pub fn Rect2.is_finite(r: Rect2) -> bool {
+    std.f64.is_finite(r.x) && std.f64.is_finite(r.y) && std.f64.is_finite(r.w) && std.f64.is_finite(r.h)
+}
+
+/// Returns `r.x + r.w`.
+pub fn Rect2.right(r: Rect2) -> f64 {
+    r.x + r.w
+}
+
+/// Returns `r.y + r.h`.
+pub fn Rect2.bottom(r: Rect2) -> f64 {
+    r.y + r.h
+}
+
+/// Returns the center point of `r`.
+pub fn Rect2.center(r: Rect2) -> bm_iso_blueprint.Flat {
+    bm_iso_blueprint.Flat.new(r.x + r.w * 0.5f64, r.y + r.h * 0.5f64)
+}
+
+/// Returns the bounding union of two `Rect2` boxes.
+pub fn Rect2.union(a: Rect2, b: Rect2) -> Rect2 {
+    let x0 = std.f64.min(a.x, b.x)
+    let y0 = std.f64.min(a.y, b.y)
+    let x1 = std.f64.max(a.x + a.w, b.x + b.w)
+    let y1 = std.f64.max(a.y + a.h, b.y + b.h)
+    Rect2.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Returns the 2D intersection of `a` and `b`, or `.None` when non-overlapping.
+pub fn Rect2.intersection(a: Rect2, b: Rect2) -> Option<Rect2> {
+    let x0 = std.f64.max(a.x, b.x)
+    let y0 = std.f64.max(a.y, b.y)
+    let x1 = std.f64.min(a.x + a.w, b.x + b.w)
+    let y1 = std.f64.min(a.y + a.h, b.y + b.h)
+    if x1 <= x0 || y1 <= y0 {
+        return .None
+    }
+    .Some(Rect2.new(x0, y0, x1 - x0, y1 - y0))
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> Result<str, AuditError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let acc = 1u64
+    for _i in 0u64..exp {
+        acc *= 10u64
+    }
+    acc
+}
+
+priv fn push_fixed(mut out: std.bytes.Bytes, val: f64, precision: u64) -> Result<(), AuditError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteNumber)
+    }
+    let ax = std.f64.abs(val)
+    if ax > MAX_FORMAT_MAG {
+        return .Err(.NonFiniteNumber)
+    }
+    let scale = pow10_u64(precision)
+    let scaled = std.f64.round(ax * scale.to_f64()).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(B_ZERO)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    out.push_u64(whole)
+    if precision == 0u64 || frac == 0u64 {
+        return .Ok(())
+    }
+    let tmp = frac
+    let last_nonzero = for idx in 0u64..precision {
+        if (tmp % 10u64) != 0u64 {
+            break precision - idx
+        }
+        tmp /= 10u64
+    } else {
+        0u64
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale / 10u64
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_AMP {
+            out.push_str("&amp;")
+        } else if b == B_LT {
+            out.push_str("&lt;")
+        } else if b == B_GT {
+            out.push_str("&gt;")
+        } else if b == B_QUOT {
+            out.push_str("&quot;")
+        } else if b == B_APOS {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_QUOT)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_QUOT {
+            out.push_str("\\\"")
+        } else if b == B_BSLASH {
+            out.push_str("\\\\")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_QUOT)
+}
+
+priv fn validate_id(id: str, allow_empty: bool) -> Result<(), AuditError> {
+    let n = id.len()
+    if n == 0u64 {
+        if allow_empty {
+            return .Ok(())
+        }
+        return .Err(.InvalidId)
+    }
+    if n > MAX_ID_LEN {
+        return .Err(.InvalidId)
+    }
+    for i in 0u64..n {
+        let b = id.byte(i)
+        let ok = (b >= B_LOWER_A && b <= B_LOWER_Z)
+            || (b >= B_UPPER_A && b <= B_UPPER_Z)
+            || (b >= B_ZERO && b <= B_NINE)
+            || b == B_MINUS
+            || b == B_UNDER
+            || b == B_DOT
+        if !ok {
+            return .Err(.InvalidId)
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_text(s: str) -> Result<(), AuditError> {
+    if s.len() > MAX_TEXT_LEN {
+        return .Err(.InvalidText)
+    }
+    for i in 0u64..s.len() {
+        if s.byte(i) == B_NUL {
+            return .Err(.InvalidText)
+        }
+    }
+    .Ok(())
+}
+
+priv fn str_vec_contains(items: Vec<str>, target: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_words(s: str) -> u64 {
+    let words = 0u64
+    let in_word = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR
+        if is_ws {
+            in_word = false
+        } else if !in_word {
+            words += 1u64
+            in_word = true
+        }
+    }
+    words
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    std.f64.max(lo, std.f64.min(hi, v))
+}
+
+// ============================================================================
+// 1. SDF Solid & Tube Geometry Primitives (`AuditShape`)
+// ============================================================================
+
+/// Non-moved base geometric primitive used inside `AuditShape.Moved`.
+pub enum BaseShape {
+    Box { min: bm_iso_blueprint.Point3, max: bm_iso_blueprint.Point3 },
+    OrientedBox { frame: bm_iso_blueprint.Frame3, half_u: f64, half_v: f64, half_axis: f64 },
+    Slab { plan: bm_iso_blueprint.Plan, z: f64, h: f64 },
+    Cylinder { frame: bm_iso_blueprint.Frame3, s0: f64, s1: f64, radius: f64 },
+    Disc { frame: bm_iso_blueprint.Frame3, s: f64, thickness: f64, radius: f64 },
+    Ring { frame: bm_iso_blueprint.Frame3, s0: f64, s1: f64, inner_r: f64, outer_r: f64 },
+    Ball { center: bm_iso_blueprint.Point3, radius: f64 },
+    Lathe { frame: bm_iso_blueprint.Frame3, meridian: Vec<bm_iso_blueprint.MeridianPoint> },
+    Tube { points: Vec<bm_iso_blueprint.Point3>, radius: f64 },
+}
+
+/// Analytical SDF geometric solid or tube primitive for assembly verification.
+pub enum AuditShape {
+    Box { min: bm_iso_blueprint.Point3, max: bm_iso_blueprint.Point3 },
+    OrientedBox { frame: bm_iso_blueprint.Frame3, half_u: f64, half_v: f64, half_axis: f64 },
+    Slab { plan: bm_iso_blueprint.Plan, z: f64, h: f64 },
+    Cylinder { frame: bm_iso_blueprint.Frame3, s0: f64, s1: f64, radius: f64 },
+    Disc { frame: bm_iso_blueprint.Frame3, s: f64, thickness: f64, radius: f64 },
+    Ring { frame: bm_iso_blueprint.Frame3, s0: f64, s1: f64, inner_r: f64, outer_r: f64 },
+    Ball { center: bm_iso_blueprint.Point3, radius: f64 },
+    Lathe { frame: bm_iso_blueprint.Frame3, meridian: Vec<bm_iso_blueprint.MeridianPoint> },
+    Tube { points: Vec<bm_iso_blueprint.Point3>, radius: f64 },
+    Moved { base: BaseShape, delta: bm_iso_blueprint.Point3, share: f64 },
+}
+
+priv fn duplicate_meridian(src: Vec<bm_iso_blueprint.MeridianPoint>) -> Vec<bm_iso_blueprint.MeridianPoint> {
+    let out = Vec.with_capacity<bm_iso_blueprint.MeridianPoint>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn duplicate_points(src: Vec<bm_iso_blueprint.Point3>) -> Vec<bm_iso_blueprint.Point3> {
+    let out = Vec.with_capacity<bm_iso_blueprint.Point3>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn duplicate_base_shape(shape: BaseShape) -> BaseShape {
+    match shape {
+        .Box { min, max } => .Box { min: min, max: max },
+        .OrientedBox { frame, half_u, half_v, half_axis } => .OrientedBox {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            half_u: half_u,
+            half_v: half_v,
+            half_axis: half_axis,
+        },
+        .Slab { plan, z, h } => .Slab { plan: plan, z: z, h: h },
+        .Cylinder { frame, s0, s1, radius } => .Cylinder {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            radius: radius,
+        },
+        .Disc { frame, s, thickness, radius } => .Disc {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s: s,
+            thickness: thickness,
+            radius: radius,
+        },
+        .Ring { frame, s0, s1, inner_r, outer_r } => .Ring {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            inner_r: inner_r,
+            outer_r: outer_r,
+        },
+        .Ball { center, radius } => .Ball { center: center, radius: radius },
+        .Lathe { frame, meridian } => .Lathe {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            meridian: duplicate_meridian(meridian),
+        },
+        .Tube { points, radius } => .Tube {
+            points: duplicate_points(points),
+            radius: radius,
+        },
+    }
+}
+
+/// Duplicates an `AuditShape`.
+pub fn AuditShape.duplicate(shape: AuditShape) -> AuditShape {
+    match shape {
+        .Box { min, max } => .Box { min: min, max: max },
+        .OrientedBox { frame, half_u, half_v, half_axis } => .OrientedBox {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            half_u: half_u,
+            half_v: half_v,
+            half_axis: half_axis,
+        },
+        .Slab { plan, z, h } => .Slab { plan: plan, z: z, h: h },
+        .Cylinder { frame, s0, s1, radius } => .Cylinder {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            radius: radius,
+        },
+        .Disc { frame, s, thickness, radius } => .Disc {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s: s,
+            thickness: thickness,
+            radius: radius,
+        },
+        .Ring { frame, s0, s1, inner_r, outer_r } => .Ring {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            inner_r: inner_r,
+            outer_r: outer_r,
+        },
+        .Ball { center, radius } => .Ball { center: center, radius: radius },
+        .Lathe { frame, meridian } => .Lathe {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            meridian: duplicate_meridian(meridian),
+        },
+        .Tube { points, radius } => .Tube {
+            points: duplicate_points(points),
+            radius: radius,
+        },
+        .Moved { base, delta, share } => .Moved {
+            base: duplicate_base_shape(base),
+            delta: delta,
+            share: share,
+        },
+    }
+}
+
+/// Wraps any `AuditShape` in an exploded offset `delta * share` (composing if already `Moved`).
+pub fn AuditShape.moved(shape: AuditShape, delta: bm_iso_blueprint.Point3, share: f64) -> AuditShape {
+    match shape {
+        .Box { min, max } => .Moved { base: .Box { min: min, max: max }, delta: delta, share: share },
+        .OrientedBox { frame, half_u, half_v, half_axis } => .Moved {
+            base: .OrientedBox {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                half_u: half_u,
+                half_v: half_v,
+                half_axis: half_axis,
+            },
+            delta: delta,
+            share: share,
+        },
+        .Slab { plan, z, h } => .Moved { base: .Slab { plan: plan, z: z, h: h }, delta: delta, share: share },
+        .Cylinder { frame, s0, s1, radius } => .Moved {
+            base: .Cylinder {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                s0: s0,
+                s1: s1,
+                radius: radius,
+            },
+            delta: delta,
+            share: share,
+        },
+        .Disc { frame, s, thickness, radius } => .Moved {
+            base: .Disc {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                s: s,
+                thickness: thickness,
+                radius: radius,
+            },
+            delta: delta,
+            share: share,
+        },
+        .Ring { frame, s0, s1, inner_r, outer_r } => .Moved {
+            base: .Ring {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                s0: s0,
+                s1: s1,
+                inner_r: inner_r,
+                outer_r: outer_r,
+            },
+            delta: delta,
+            share: share,
+        },
+        .Ball { center, radius } => .Moved { base: .Ball { center: center, radius: radius }, delta: delta, share: share },
+        .Lathe { frame, meridian } => .Moved {
+            base: .Lathe {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                meridian: duplicate_meridian(meridian),
+            },
+            delta: delta,
+            share: share,
+        },
+        .Tube { points, radius } => .Moved {
+            base: .Tube { points: duplicate_points(points), radius: radius },
+            delta: delta,
+            share: share,
+        },
+        .Moved { base, delta: prev_delta, share: prev_share } => {
+            let combined = bm_iso_blueprint.Point3.add(
+                bm_iso_blueprint.Point3.scale(prev_delta, prev_share),
+                bm_iso_blueprint.Point3.scale(delta, share),
+            )
+            .Moved {
+                base: duplicate_base_shape(base),
+                delta: combined,
+                share: 1.0f64,
+            }
+        },
+    }
+}
+
+/// Returns true if `shape` is a `Tube` (or a `Moved` wrapper around a `Tube`).
+pub fn AuditShape.is_tube(shape: AuditShape) -> bool {
+    match shape {
+        .Tube { points: _, radius: _ } => true,
+        .Moved { base, delta: _, share: _ } => match base {
+            .Tube { points: _, radius: _ } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn validate_frame3(frame: bm_iso_blueprint.Frame3) -> Result<(), AuditError> {
+    if !bm_iso_blueprint.Point3.is_finite(frame.origin)
+        || !bm_iso_blueprint.Point3.is_finite(frame.axis)
+        || !bm_iso_blueprint.Point3.is_finite(frame.u)
+        || !bm_iso_blueprint.Point3.is_finite(frame.v)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    if bm_iso_blueprint.Point3.length(frame.axis) <= EPS
+        || bm_iso_blueprint.Point3.length(frame.u) <= EPS
+        || bm_iso_blueprint.Point3.length(frame.v) <= EPS
+    {
+        return .Err(.DegenerateGeometry)
+    }
+    .Ok(())
+}
+
+priv fn validate_base_shape(shape: BaseShape) -> Result<(), AuditError> {
+    match shape {
+        .Box { min, max } => {
+            if !bm_iso_blueprint.Point3.is_finite(min) || !bm_iso_blueprint.Point3.is_finite(max) {
+                return .Err(.NonFiniteNumber)
+            }
+            if max.x < min.x || max.y < min.y || max.z < min.z {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .OrientedBox { frame, half_u, half_v, half_axis } => {
+            validate_frame3(frame)?
+            if !std.f64.is_finite(half_u) || !std.f64.is_finite(half_v) || !std.f64.is_finite(half_axis) {
+                return .Err(.NonFiniteNumber)
+            }
+            if half_u <= 0.0f64 || half_v <= 0.0f64 || half_axis <= 0.0f64 {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .Slab { plan, z, h } => {
+            if !std.f64.is_finite(plan.x)
+                || !std.f64.is_finite(plan.y)
+                || !std.f64.is_finite(plan.w)
+                || !std.f64.is_finite(plan.d)
+                || !std.f64.is_finite(plan.r)
+                || !std.f64.is_finite(z)
+                || !std.f64.is_finite(h)
+            {
+                return .Err(.NonFiniteNumber)
+            }
+            if plan.w <= 0.0f64 || plan.d <= 0.0f64 || plan.r < 0.0f64 || h <= 0.0f64 {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .Cylinder { frame, s0, s1, radius } => {
+            validate_frame3(frame)?
+            if !std.f64.is_finite(s0) || !std.f64.is_finite(s1) || !std.f64.is_finite(radius) {
+                return .Err(.NonFiniteNumber)
+            }
+            if radius <= 0.0f64 || std.f64.abs(s1 - s0) <= EPS {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .Disc { frame, s, thickness, radius } => {
+            validate_frame3(frame)?
+            if !std.f64.is_finite(s) || !std.f64.is_finite(thickness) || !std.f64.is_finite(radius) {
+                return .Err(.NonFiniteNumber)
+            }
+            if radius <= 0.0f64 || thickness < 0.0f64 {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .Ring { frame, s0, s1, inner_r, outer_r } => {
+            validate_frame3(frame)?
+            if !std.f64.is_finite(s0)
+                || !std.f64.is_finite(s1)
+                || !std.f64.is_finite(inner_r)
+                || !std.f64.is_finite(outer_r)
+            {
+                return .Err(.NonFiniteNumber)
+            }
+            if inner_r < 0.0f64 || outer_r <= inner_r || std.f64.abs(s1 - s0) <= EPS {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .Ball { center, radius } => {
+            if !bm_iso_blueprint.Point3.is_finite(center) || !std.f64.is_finite(radius) {
+                return .Err(.NonFiniteNumber)
+            }
+            if radius <= 0.0f64 {
+                return .Err(.InvalidDimension)
+            }
+        },
+        .Lathe { frame, meridian } => {
+            validate_frame3(frame)?
+            if meridian.len() < 2u64 {
+                return .Err(.EmptyInput)
+            }
+            if meridian.len() > MAX_MERIDIAN_POINTS {
+                return .Err(.TooManyItems)
+            }
+            let max_r = 0.0f64
+            for i in 0u64..meridian.len() {
+                if !std.f64.is_finite(meridian[i].s) || !std.f64.is_finite(meridian[i].r) {
+                    return .Err(.NonFiniteNumber)
+                }
+                if meridian[i].r < 0.0f64 {
+                    return .Err(.InvalidDimension)
+                }
+                if meridian[i].r > max_r {
+                    max_r = meridian[i].r
+                }
+            }
+            if max_r <= EPS {
+                return .Err(.DegenerateGeometry)
+            }
+        },
+        .Tube { points, radius } => {
+            if points.len() < 2u64 {
+                return .Err(.EmptyInput)
+            }
+            if points.len() > MAX_ROUTE_POINTS {
+                return .Err(.TooManyItems)
+            }
+            if !std.f64.is_finite(radius) {
+                return .Err(.NonFiniteNumber)
+            }
+            if radius <= 0.0f64 {
+                return .Err(.InvalidDimension)
+            }
+            for i in 0u64..points.len() {
+                if !bm_iso_blueprint.Point3.is_finite(points[i]) {
+                    return .Err(.NonFiniteNumber)
+                }
+            }
+        },
+    }
+    .Ok(())
+}
+
+/// Validates that `shape` has finite, non-degenerate parameters.
+pub fn AuditShape.validate(shape: AuditShape) -> Result<(), AuditError> {
+    match shape {
+        .Box { min, max } => validate_base_shape(.Box { min: min, max: max }),
+        .OrientedBox { frame, half_u, half_v, half_axis } => validate_base_shape(.OrientedBox {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            half_u: half_u,
+            half_v: half_v,
+            half_axis: half_axis,
+        }),
+        .Slab { plan, z, h } => validate_base_shape(.Slab { plan: plan, z: z, h: h }),
+        .Cylinder { frame, s0, s1, radius } => validate_base_shape(.Cylinder {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            radius: radius,
+        }),
+        .Disc { frame, s, thickness, radius } => validate_base_shape(.Disc {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s: s,
+            thickness: thickness,
+            radius: radius,
+        }),
+        .Ring { frame, s0, s1, inner_r, outer_r } => validate_base_shape(.Ring {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            inner_r: inner_r,
+            outer_r: outer_r,
+        }),
+        .Ball { center, radius } => validate_base_shape(.Ball { center: center, radius: radius }),
+        .Lathe { frame, meridian } => validate_base_shape(.Lathe {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            meridian: duplicate_meridian(meridian),
+        }),
+        .Tube { points, radius } => validate_base_shape(.Tube {
+            points: duplicate_points(points),
+            radius: radius,
+        }),
+        .Moved { base, delta, share } => {
+            if !bm_iso_blueprint.Point3.is_finite(delta) || !std.f64.is_finite(share) {
+                return .Err(.NonFiniteNumber)
+            }
+            validate_base_shape(duplicate_base_shape(base))
+        },
+    }
+}
+
+priv fn sdf_box_local(lx: f64, ly: f64, lz: f64, hx: f64, hy: f64, hz: f64) -> f64 {
+    let qx = std.f64.abs(lx) - hx
+    let qy = std.f64.abs(ly) - hy
+    let qz = std.f64.abs(lz) - hz
+    let ox = std.f64.max(qx, 0.0f64)
+    let oy = std.f64.max(qy, 0.0f64)
+    let oz = std.f64.max(qz, 0.0f64)
+    let outside = std.f64.sqrt(ox * ox + oy * oy + oz * oz)
+    let inside = std.f64.min(std.f64.max(qx, std.f64.max(qy, qz)), 0.0f64)
+    outside + inside
+}
+
+priv fn sdf_extrude_2d(d_xy: f64, d_z: f64) -> f64 {
+    let ox = std.f64.max(d_xy, 0.0f64)
+    let oz = std.f64.max(d_z, 0.0f64)
+    std.f64.sqrt(ox * ox + oz * oz) + std.f64.min(std.f64.max(d_xy, d_z), 0.0f64)
+}
+
+priv fn dist_point_seg_2d(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax
+    let vy = by - ay
+    let wx = px - ax
+    let wy = py - ay
+    let vv = vx * vx + vy * vy
+    if vv <= EPS {
+        return std.f64.sqrt(wx * wx + wy * wy)
+    }
+    let t = clamp_f64((wx * vx + wy * vy) / vv, 0.0f64, 1.0f64)
+    let dx = px - (ax + t * vx)
+    let dy = py - (ay + t * vy)
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn dist_point_seg_3d(
+    p: bm_iso_blueprint.Point3,
+    a: bm_iso_blueprint.Point3,
+    b: bm_iso_blueprint.Point3,
+) -> f64 {
+    let ab = bm_iso_blueprint.Point3.sub(b, a)
+    let ap = bm_iso_blueprint.Point3.sub(p, a)
+    let vv = bm_iso_blueprint.Point3.dot(ab, ab)
+    if vv <= EPS {
+        return bm_iso_blueprint.Point3.length(ap)
+    }
+    let t = clamp_f64(bm_iso_blueprint.Point3.dot(ap, ab) / vv, 0.0f64, 1.0f64)
+    let closest = bm_iso_blueprint.Point3.add(a, bm_iso_blueprint.Point3.scale(ab, t))
+    bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(p, closest))
+}
+
+priv fn sdf_lathe_2d(s: f64, r: f64, meridian: Vec<bm_iso_blueprint.MeridianPoint>) -> f64 {
+    let m = meridian.len()
+    if m < 2u64 {
+        return 1.0e9f64
+    }
+    let poly = Vec.with_capacity<bm_iso_blueprint.MeridianPoint>(m + 3u64)
+    for i in 0u64..m {
+        poly.push(meridian[i])
+    }
+    let first = meridian[0u64]
+    let last = meridian[m - 1u64]
+    let already_closed = std.f64.abs(first.s - last.s) <= 1.0e-7f64 && std.f64.abs(first.r - last.r) <= 1.0e-7f64
+    if !already_closed {
+        if last.r > EPS {
+            poly.push(bm_iso_blueprint.MeridianPoint.new(last.s, 0.0f64))
+        }
+        if first.r > EPS {
+            poly.push(bm_iso_blueprint.MeridianPoint.new(first.s, 0.0f64))
+        }
+    }
+    let n = poly.len()
+    let min_d = 1.0e30f64
+    let inside = false
+    for i in 0u64..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        // Edges lying along the revolution axis r == 0 are interior to the solid, not exterior surfaces.
+        let on_axis = a.r <= EPS && b.r <= EPS
+        if !on_axis {
+            let d = dist_point_seg_2d(s, r, a.s, a.r, b.s, b.r)
+            if d < min_d {
+                min_d = d
+            }
+        }
+        // Standard horizontal ray-casting in (s, r) along +s.
+        let cond_a = a.r > r
+        let cond_b = b.r > r
+        if cond_a != cond_b {
+            let denom = b.r - a.r
+            if std.f64.abs(denom) > EPS {
+                let s_cross = a.s + (r - a.r) * (b.s - a.s) / denom
+                if s < s_cross {
+                    inside = !inside
+                }
+            }
+        }
+    }
+    if min_d >= 1.0e29f64 {
+        return 0.0f64
+    }
+    if inside {
+        0.0f64 - min_d
+    } else {
+        min_d
+    }
+}
+
+priv fn circle_aabb_on_frame(frame: bm_iso_blueprint.Frame3, s: f64, radius: f64) -> Aabb3 {
+    let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+    let c = bm_iso_blueprint.Point3.add(frame.origin, bm_iso_blueprint.Point3.scale(a, s))
+    let ex = radius * std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - a.x * a.x))
+    let ey = radius * std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - a.y * a.y))
+    let ez = radius * std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - a.z * a.z))
+    Aabb3 {
+        min: bm_iso_blueprint.Point3.new(c.x - ex, c.y - ey, c.z - ez),
+        max: bm_iso_blueprint.Point3.new(c.x + ex, c.y + ey, c.z + ez),
+    }
+}
+
+priv fn base_sdf(shape: BaseShape, p: bm_iso_blueprint.Point3) -> f64 {
+    match shape {
+        .Box { min, max } => {
+            let cx = (min.x + max.x) * 0.5f64
+            let cy = (min.y + max.y) * 0.5f64
+            let cz = (min.z + max.z) * 0.5f64
+            let hx = (max.x - min.x) * 0.5f64
+            let hy = (max.y - min.y) * 0.5f64
+            let hz = (max.z - min.z) * 0.5f64
+            sdf_box_local(p.x - cx, p.y - cy, p.z - cz, hx, hy, hz)
+        },
+        .OrientedBox { frame, half_u, half_v, half_axis } => {
+            let u = bm_iso_blueprint.Point3.normalize(frame.u)
+            let v = bm_iso_blueprint.Point3.normalize(frame.v)
+            let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+            let d = bm_iso_blueprint.Point3.sub(p, frame.origin)
+            let lu = bm_iso_blueprint.Point3.dot(d, u)
+            let lv = bm_iso_blueprint.Point3.dot(d, v)
+            let la = bm_iso_blueprint.Point3.dot(d, a)
+            sdf_box_local(lu, lv, la, half_u, half_v, half_axis)
+        },
+        .Slab { plan, z, h } => {
+            let cr = std.f64.min(plan.r, 0.5f64 * std.f64.min(plan.w, plan.d))
+            let cx = plan.x + plan.w * 0.5f64
+            let cy = plan.y + plan.d * 0.5f64
+            let bx = plan.w * 0.5f64 - cr
+            let by = plan.d * 0.5f64 - cr
+            let qx = std.f64.abs(p.x - cx) - bx
+            let qy = std.f64.abs(p.y - cy) - by
+            let ox = std.f64.max(qx, 0.0f64)
+            let oy = std.f64.max(qy, 0.0f64)
+            let d_xy = std.f64.sqrt(ox * ox + oy * oy) + std.f64.min(std.f64.max(qx, qy), 0.0f64) - cr
+            let d_z = std.f64.abs(p.z - (z + h * 0.5f64)) - h * 0.5f64
+            sdf_extrude_2d(d_xy, d_z)
+        },
+        .Cylinder { frame, s0, s1, radius } => {
+            let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+            let d = bm_iso_blueprint.Point3.sub(p, frame.origin)
+            let s = bm_iso_blueprint.Point3.dot(d, a)
+            let rad_vec = bm_iso_blueprint.Point3.sub(d, bm_iso_blueprint.Point3.scale(a, s))
+            let r = bm_iso_blueprint.Point3.length(rad_vec)
+            let s_mid = (s0 + s1) * 0.5f64
+            let half_h = std.f64.abs(s1 - s0) * 0.5f64
+            sdf_extrude_2d(r - radius, std.f64.abs(s - s_mid) - half_h)
+        },
+        .Disc { frame, s, thickness, radius } => {
+            let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+            let d = bm_iso_blueprint.Point3.sub(p, frame.origin)
+            let sp = bm_iso_blueprint.Point3.dot(d, a)
+            let rad_vec = bm_iso_blueprint.Point3.sub(d, bm_iso_blueprint.Point3.scale(a, sp))
+            let r = bm_iso_blueprint.Point3.length(rad_vec)
+            let half_t = thickness * 0.5f64
+            sdf_extrude_2d(r - radius, std.f64.abs(sp - s) - half_t)
+        },
+        .Ring { frame, s0, s1, inner_r, outer_r } => {
+            let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+            let d = bm_iso_blueprint.Point3.sub(p, frame.origin)
+            let s = bm_iso_blueprint.Point3.dot(d, a)
+            let rad_vec = bm_iso_blueprint.Point3.sub(d, bm_iso_blueprint.Point3.scale(a, s))
+            let r = bm_iso_blueprint.Point3.length(rad_vec)
+            let r_mid = (inner_r + outer_r) * 0.5f64
+            let r_half = (outer_r - inner_r) * 0.5f64
+            let s_mid = (s0 + s1) * 0.5f64
+            let half_h = std.f64.abs(s1 - s0) * 0.5f64
+            sdf_extrude_2d(std.f64.abs(r - r_mid) - r_half, std.f64.abs(s - s_mid) - half_h)
+        },
+        .Ball { center, radius } => {
+            bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(p, center)) - radius
+        },
+        .Lathe { frame, meridian } => {
+            let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+            let d = bm_iso_blueprint.Point3.sub(p, frame.origin)
+            let s = bm_iso_blueprint.Point3.dot(d, a)
+            let rad_vec = bm_iso_blueprint.Point3.sub(d, bm_iso_blueprint.Point3.scale(a, s))
+            let r = bm_iso_blueprint.Point3.length(rad_vec)
+            sdf_lathe_2d(s, r, meridian)
+        },
+        .Tube { points, radius } => {
+            let m = points.len()
+            if m == 0u64 {
+                return 1.0e9f64
+            }
+            if m == 1u64 {
+                return bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(p, points[0u64])) - radius
+            }
+            let best = 1.0e30f64
+            for i in 0u64..(m - 1u64) {
+                let d = dist_point_seg_3d(p, points[i], points[i + 1u64])
+                if d < best {
+                    best = d
+                }
+            }
+            best - radius
+        },
+    }
+}
+
+priv fn base_bounds(shape: BaseShape) -> Aabb3 {
+    match shape {
+        .Box { min, max } => Aabb3.new(min, max),
+        .OrientedBox { frame, half_u, half_v, half_axis } => {
+            let u = bm_iso_blueprint.Point3.normalize(frame.u)
+            let v = bm_iso_blueprint.Point3.normalize(frame.v)
+            let a = bm_iso_blueprint.Point3.normalize(frame.axis)
+            let ex = std.f64.abs(u.x) * half_u + std.f64.abs(v.x) * half_v + std.f64.abs(a.x) * half_axis
+            let ey = std.f64.abs(u.y) * half_u + std.f64.abs(v.y) * half_v + std.f64.abs(a.y) * half_axis
+            let ez = std.f64.abs(u.z) * half_u + std.f64.abs(v.z) * half_v + std.f64.abs(a.z) * half_axis
+            let ext = bm_iso_blueprint.Point3.new(ex, ey, ez)
+            Aabb3 {
+                min: bm_iso_blueprint.Point3.sub(frame.origin, ext),
+                max: bm_iso_blueprint.Point3.add(frame.origin, ext),
+            }
+        },
+        .Slab { plan, z, h } => Aabb3 {
+            min: bm_iso_blueprint.Point3.new(plan.x, plan.y, z),
+            max: bm_iso_blueprint.Point3.new(plan.x + plan.w, plan.y + plan.d, z + h),
+        },
+        .Cylinder { frame, s0, s1, radius } => {
+            let b0 = circle_aabb_on_frame(bm_iso_blueprint.Frame3.duplicate(frame), s0, radius)
+            let b1 = circle_aabb_on_frame(frame, s1, radius)
+            Aabb3.union(b0, b1)
+        },
+        .Disc { frame, s, thickness, radius } => {
+            let half_t = thickness * 0.5f64
+            let b0 = circle_aabb_on_frame(bm_iso_blueprint.Frame3.duplicate(frame), s - half_t, radius)
+            let b1 = circle_aabb_on_frame(frame, s + half_t, radius)
+            Aabb3.union(b0, b1)
+        },
+        .Ring { frame, s0, s1, inner_r: _, outer_r } => {
+            let b0 = circle_aabb_on_frame(bm_iso_blueprint.Frame3.duplicate(frame), s0, outer_r)
+            let b1 = circle_aabb_on_frame(frame, s1, outer_r)
+            Aabb3.union(b0, b1)
+        },
+        .Ball { center, radius } => {
+            let ext = bm_iso_blueprint.Point3.new(radius, radius, radius)
+            Aabb3 {
+                min: bm_iso_blueprint.Point3.sub(center, ext),
+                max: bm_iso_blueprint.Point3.add(center, ext),
+            }
+        },
+        .Lathe { frame, meridian } => {
+            if meridian.len() == 0u64 {
+                return Aabb3.new(frame.origin, frame.origin)
+            }
+            let acc = circle_aabb_on_frame(
+                bm_iso_blueprint.Frame3.duplicate(frame),
+                meridian[0u64].s,
+                meridian[0u64].r,
+            )
+            for i in 1u64..meridian.len() {
+                let ci = circle_aabb_on_frame(
+                    bm_iso_blueprint.Frame3.duplicate(frame),
+                    meridian[i].s,
+                    meridian[i].r,
+                )
+                acc = Aabb3.union(acc, ci)
+            }
+            acc
+        },
+        .Tube { points, radius } => {
+            if points.len() == 0u64 {
+                let z = bm_iso_blueprint.Point3.zero()
+                return Aabb3.new(z, z)
+            }
+            let lo = points[0u64]
+            let hi = points[0u64]
+            for i in 1u64..points.len() {
+                let pt = points[i]
+                if pt.x < lo.x { lo.x = pt.x }
+                if pt.y < lo.y { lo.y = pt.y }
+                if pt.z < lo.z { lo.z = pt.z }
+                if pt.x > hi.x { hi.x = pt.x }
+                if pt.y > hi.y { hi.y = pt.y }
+                if pt.z > hi.z { hi.z = pt.z }
+            }
+            Aabb3.expand(Aabb3 { min: lo, max: hi }, radius)
+        },
+    }
+}
+
+/// Evaluates the exact analytical signed distance from `point` to `shape` (negative inside, zero on surface, positive outside).
+pub fn sdf(shape: AuditShape, point: bm_iso_blueprint.Point3) -> f64 {
+    match shape {
+        .Box { min, max } => base_sdf(.Box { min: min, max: max }, point),
+        .OrientedBox { frame, half_u, half_v, half_axis } => base_sdf(
+            .OrientedBox {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                half_u: half_u,
+                half_v: half_v,
+                half_axis: half_axis,
+            },
+            point,
+        ),
+        .Slab { plan, z, h } => base_sdf(.Slab { plan: plan, z: z, h: h }, point),
+        .Cylinder { frame, s0, s1, radius } => base_sdf(
+            .Cylinder {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                s0: s0,
+                s1: s1,
+                radius: radius,
+            },
+            point,
+        ),
+        .Disc { frame, s, thickness, radius } => base_sdf(
+            .Disc {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                s: s,
+                thickness: thickness,
+                radius: radius,
+            },
+            point,
+        ),
+        .Ring { frame, s0, s1, inner_r, outer_r } => base_sdf(
+            .Ring {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                s0: s0,
+                s1: s1,
+                inner_r: inner_r,
+                outer_r: outer_r,
+            },
+            point,
+        ),
+        .Ball { center, radius } => base_sdf(.Ball { center: center, radius: radius }, point),
+        .Lathe { frame, meridian } => base_sdf(
+            .Lathe {
+                frame: bm_iso_blueprint.Frame3.duplicate(frame),
+                meridian: duplicate_meridian(meridian),
+            },
+            point,
+        ),
+        .Tube { points, radius } => base_sdf(
+            .Tube { points: duplicate_points(points), radius: radius },
+            point,
+        ),
+        .Moved { base, delta, share } => {
+            let shifted = bm_iso_blueprint.Point3.sub(point, bm_iso_blueprint.Point3.scale(delta, share))
+            base_sdf(duplicate_base_shape(base), shifted)
+        },
+    }
+}
+
+/// Computes the exact world-space axis-aligned bounding box of `shape`.
+pub fn bounds_of(shape: AuditShape) -> Aabb3 {
+    match shape {
+        .Box { min, max } => base_bounds(.Box { min: min, max: max }),
+        .OrientedBox { frame, half_u, half_v, half_axis } => base_bounds(.OrientedBox {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            half_u: half_u,
+            half_v: half_v,
+            half_axis: half_axis,
+        }),
+        .Slab { plan, z, h } => base_bounds(.Slab { plan: plan, z: z, h: h }),
+        .Cylinder { frame, s0, s1, radius } => base_bounds(.Cylinder {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            radius: radius,
+        }),
+        .Disc { frame, s, thickness, radius } => base_bounds(.Disc {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s: s,
+            thickness: thickness,
+            radius: radius,
+        }),
+        .Ring { frame, s0, s1, inner_r, outer_r } => base_bounds(.Ring {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            s0: s0,
+            s1: s1,
+            inner_r: inner_r,
+            outer_r: outer_r,
+        }),
+        .Ball { center, radius } => base_bounds(.Ball { center: center, radius: radius }),
+        .Lathe { frame, meridian } => base_bounds(.Lathe {
+            frame: bm_iso_blueprint.Frame3.duplicate(frame),
+            meridian: duplicate_meridian(meridian),
+        }),
+        .Tube { points, radius } => base_bounds(.Tube {
+            points: duplicate_points(points),
+            radius: radius,
+        }),
+        .Moved { base, delta, share } => {
+            let bb = base_bounds(duplicate_base_shape(base))
+            Aabb3.translate(bb, bm_iso_blueprint.Point3.scale(delta, share))
+        },
+    }
+}
+
+// ============================================================================
+// 2. Geometric Assembly Verifier (`audit_assembly`)
+// ============================================================================
+
+/// Severity of an assembly audit finding.
+@derive(Copy, Eq, Show)
+pub enum FindingSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// Returns the canonical lowercase slug for `sev`.
+pub fn FindingSeverity.name(sev: FindingSeverity) -> str {
+    match sev {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+    }
+}
+
+/// Classification of an assembly audit finding.
+@derive(Copy, Eq, Show)
+pub enum FindingKind {
+    PainterOrderInversion,
+    CyclicOverlap,
+    Penetrating,
+    Touching,
+    TightClearance,
+    LooseEnd,
+    Floating,
+    SunkBelowGround,
+    SharpFold,
+    PinchedFold,
+    RouteCrowding,
+    SlideCollision,
+}
+
+/// Returns the canonical snake_case code for `kind`.
+pub fn FindingKind.code(kind: FindingKind) -> str {
+    match kind {
+        .PainterOrderInversion => "painter_order_inversion",
+        .CyclicOverlap => "cyclic_overlap",
+        .Penetrating => "penetrating",
+        .Touching => "touching",
+        .TightClearance => "tight_clearance",
+        .LooseEnd => "loose_end",
+        .Floating => "floating",
+        .SunkBelowGround => "sunk_below_ground",
+        .SharpFold => "sharp_fold",
+        .PinchedFold => "pinched_fold",
+        .RouteCrowding => "route_crowding",
+        .SlideCollision => "slide_collision",
+    }
+}
+
+/// Single geometric verification finding produced by the assembly auditor.
+pub struct AuditFinding {
+    pub kind: FindingKind,
+    pub severity: FindingSeverity,
+    pub part_id: str,
+    pub other_id: str,
+    pub metric: f64,
+    pub at: bm_iso_blueprint.Point3,
+    pub detail: str,
+}
+
+/// Duplicates an `AuditFinding`.
+pub fn AuditFinding.duplicate(f: AuditFinding) -> AuditFinding {
+    AuditFinding {
+        kind: f.kind,
+        severity: f.severity,
+        part_id: f.part_id.clone(),
+        other_id: f.other_id.clone(),
+        metric: f.metric,
+        at: f.at,
+        detail: f.detail.clone(),
+    }
+}
+
+/// Assembly part submitted to geometric verification and print-sheet rendering.
+pub struct AuditPart {
+    pub id: str,
+    pub name: str,
+    pub shape: AuditShape,
+    pub grounded: bool,
+    pub move_vec: bm_iso_blueprint.Point3,
+    pub explode_order: u64,
+    pub mounted_on: Vec<str>,
+}
+
+/// Constructs an `AuditPart` with default non-moving, unmounted settings.
+pub fn AuditPart.new(id: str, name: str, shape: AuditShape, grounded: bool) -> AuditPart {
+    AuditPart {
+        id: id.clone(),
+        name: name.clone(),
+        shape: AuditShape.duplicate(shape),
+        grounded: grounded,
+        move_vec: bm_iso_blueprint.Point3.zero(),
+        explode_order: 0u64,
+        mounted_on: Vec.new<str>(),
+    }
+}
+
+/// Returns a copy of `part` with exploded displacement vector and prefix order.
+pub fn AuditPart.with_move(part: AuditPart, move_vec: bm_iso_blueprint.Point3, explode_order: u64) -> AuditPart {
+    let m_copy = Vec.with_capacity<str>(part.mounted_on.len())
+    for i in 0u64..part.mounted_on.len() {
+        m_copy.push(part.mounted_on[i].clone())
+    }
+    AuditPart {
+        id: part.id.clone(),
+        name: part.name.clone(),
+        shape: AuditShape.duplicate(part.shape),
+        grounded: part.grounded,
+        move_vec: move_vec,
+        explode_order: explode_order,
+        mounted_on: move m_copy,
+    }
+}
+
+/// Returns a copy of `part` with explicit mounted solid IDs.
+pub fn AuditPart.with_mounted_on(part: AuditPart, mounted_on: Vec<str>) -> AuditPart {
+    let m_copy = Vec.with_capacity<str>(mounted_on.len())
+    for i in 0u64..mounted_on.len() {
+        m_copy.push(mounted_on[i].clone())
+    }
+    AuditPart {
+        id: part.id.clone(),
+        name: part.name.clone(),
+        shape: AuditShape.duplicate(part.shape),
+        grounded: part.grounded,
+        move_vec: part.move_vec,
+        explode_order: part.explode_order,
+        mounted_on: move m_copy,
+    }
+}
+
+/// Configuration tolerances for `audit_assembly` and its individual checks.
+@derive(Show)
+pub struct AuditConfig {
+    pub ground_z: f64,
+    pub support_tol: f64,
+    pub sink_tol: f64,
+    pub touch_tol: f64,
+    pub penetration_tol: f64,
+    pub clearance_min: f64,
+    pub terminal_tol: f64,
+    pub fold_deg: f64,
+    pub pinch_deg: f64,
+    pub route_min_gap: f64,
+    pub overlap_grid: u64,
+    pub tube_step: f64,
+    pub slide_clearance_tol: f64,
+    pub check_prefix_states: bool,
+}
+
+/// Returns calibrated default audit tolerances.
+pub fn AuditConfig.default() -> AuditConfig {
+    AuditConfig {
+        ground_z: 0.0f64,
+        support_tol: 0.5f64,
+        sink_tol: 0.25f64,
+        touch_tol: 0.15f64,
+        penetration_tol: 0.05f64,
+        clearance_min: 1.0f64,
+        terminal_tol: 1.0f64,
+        fold_deg: 120.0f64,
+        pinch_deg: 155.0f64,
+        route_min_gap: 1.0f64,
+        overlap_grid: 9u64,
+        tube_step: 2.0f64,
+        slide_clearance_tol: 0.05f64,
+        check_prefix_states: true,
+    }
+}
+
+/// Validates that all tolerances in `cfg` are finite and non-negative.
+pub fn AuditConfig.validate(cfg: AuditConfig) -> Result<(), AuditError> {
+    if !std.f64.is_finite(cfg.ground_z)
+        || !std.f64.is_finite(cfg.support_tol)
+        || !std.f64.is_finite(cfg.sink_tol)
+        || !std.f64.is_finite(cfg.touch_tol)
+        || !std.f64.is_finite(cfg.penetration_tol)
+        || !std.f64.is_finite(cfg.clearance_min)
+        || !std.f64.is_finite(cfg.terminal_tol)
+        || !std.f64.is_finite(cfg.fold_deg)
+        || !std.f64.is_finite(cfg.pinch_deg)
+        || !std.f64.is_finite(cfg.route_min_gap)
+        || !std.f64.is_finite(cfg.tube_step)
+        || !std.f64.is_finite(cfg.slide_clearance_tol)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    if cfg.support_tol < 0.0f64
+        || cfg.sink_tol < 0.0f64
+        || cfg.touch_tol < 0.0f64
+        || cfg.penetration_tol < 0.0f64
+        || cfg.clearance_min < cfg.touch_tol
+        || cfg.terminal_tol < 0.0f64
+        || cfg.fold_deg <= 0.0f64
+        || cfg.fold_deg > 180.0f64
+        || cfg.pinch_deg < cfg.fold_deg
+        || cfg.pinch_deg > 180.0f64
+        || cfg.route_min_gap < 0.0f64
+        || cfg.overlap_grid == 0u64
+        || cfg.overlap_grid > MAX_OVERLAP_GRID
+        || cfg.tube_step <= 0.0f64
+        || cfg.slide_clearance_tol < 0.0f64
+    {
+        return .Err(.InvalidTolerance)
+    }
+    .Ok(())
+}
+
+priv fn validate_projection(proj: bm_iso_blueprint.Projection) -> Result<(), AuditError> {
+    match bm_iso_blueprint.Projection.validate(proj) {
+        .Ok(_) => .Ok(()),
+        .Err(.NonFiniteNumber) => .Err(.NonFiniteNumber),
+        .Err(_) => .Err(.InvalidViewport),
+    }
+}
+
+priv fn validate_parts(parts: Vec<AuditPart>) -> Result<(), AuditError> {
+    if parts.len() > MAX_AUDIT_PARTS {
+        return .Err(.TooManyItems)
+    }
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        validate_id(p.id, false)?
+        validate_text(p.name)?
+        AuditShape.validate(AuditShape.duplicate(p.shape))?
+        if !bm_iso_blueprint.Point3.is_finite(p.move_vec) {
+            return .Err(.NonFiniteNumber)
+        }
+        for k in 0u64..p.mounted_on.len() {
+            validate_id(p.mounted_on[k], false)?
+        }
+        for j in 0u64..i {
+            if parts[j].id == p.id {
+                return .Err(.DuplicateId)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Directed screen-space front/behind relation discovered by SDF ray-marching.
+pub struct OverlapRelation {
+    pub behind_id: str,
+    pub front_id: str,
+    pub sample_hits: u64,
+    pub min_depth_gap: f64,
+    pub inverted: bool,
+    pub mutual: bool,
+}
+
+/// Result of painter depth-order verification and topological ordering.
+pub struct OrderResult {
+    pub order_keys: Vec<str>,
+    pub has_cycle: bool,
+    pub cycle_ids: Vec<str>,
+    pub overlaps: Vec<OverlapRelation>,
+    pub inversions: u64,
+}
+
+priv struct OrthoBasis {
+    eu: bm_iso_blueprint.Point3,
+    ev: bm_iso_blueprint.Point3,
+    view: bm_iso_blueprint.Point3,
+}
+
+priv fn ortho_basis(proj: bm_iso_blueprint.Projection) -> OrthoBasis {
+    let az = proj.azimuth_deg * DEG_TO_RAD
+    let el = proj.elevation_deg * DEG_TO_RAD
+    let ca = std.f64.cos(az)
+    let sa = std.f64.sin(az)
+    let ce = std.f64.cos(el)
+    let se = std.f64.sin(el)
+    OrthoBasis {
+        eu: bm_iso_blueprint.Point3.new(ca, 0.0f64 - sa, 0.0f64),
+        ev: bm_iso_blueprint.Point3.new(se * sa, se * ca, 0.0f64 - ce),
+        view: bm_iso_blueprint.Point3.new(ce * sa, ce * ca, se),
+    }
+}
+
+priv fn screen_box_and_depth(
+    bb: Aabb3,
+    proj: bm_iso_blueprint.Projection,
+) -> (Rect2, f64, f64) {
+    let cs = Aabb3.corners(bb)
+    let first = bm_iso_blueprint.iso(cs[0u64], proj)
+    let min_x = first.x
+    let max_x = first.x
+    let min_y = first.y
+    let max_y = first.y
+    let d0 = bm_iso_blueprint.depth_of(cs[0u64], proj)
+    let d_min = d0
+    let d_max = d0
+    for k in 1u64..8u64 {
+        let f = bm_iso_blueprint.iso(cs[k], proj)
+        if f.x < min_x { min_x = f.x }
+        if f.x > max_x { max_x = f.x }
+        if f.y < min_y { min_y = f.y }
+        if f.y > max_y { max_y = f.y }
+        let dk = bm_iso_blueprint.depth_of(cs[k], proj)
+        if dk < d_min { d_min = dk }
+        if dk > d_max { d_max = dk }
+    }
+    (Rect2.new(min_x, min_y, max_x - min_x, max_y - min_y), d_min, d_max)
+}
+
+priv fn raymarch_ortho_sdf(
+    shape: AuditShape,
+    basis: OrthoBasis,
+    u: f64,
+    v: f64,
+    d_min: f64,
+    d_max: f64,
+) -> Option<f64> {
+    let base_pt = bm_iso_blueprint.Point3.add(
+        bm_iso_blueprint.Point3.scale(basis.eu, u),
+        bm_iso_blueprint.Point3.scale(basis.ev, v),
+    )
+    let w = d_max + 0.5f64
+    let stop_w = d_min - 0.5f64
+    for _step in 0u64..64u64 {
+        if w < stop_w {
+            return .None
+        }
+        let pt = bm_iso_blueprint.Point3.add(base_pt, bm_iso_blueprint.Point3.scale(basis.view, w))
+        let dist = sdf(AuditShape.duplicate(shape), pt)
+        if dist <= 1.0e-3f64 {
+            return .Some(w)
+        }
+        w -= std.f64.max(dist, 0.02f64)
+    }
+    .None
+}
+
+/// Projects assembly screen boxes and sphere-traces overlapping cells to detect front/behind relations, painter inversions, and cyclic overlaps.
+pub fn overlaps_of(
+    parts: Vec<AuditPart>,
+    proj: bm_iso_blueprint.Projection,
+    grid_steps: u64,
+) -> Result<Vec<OverlapRelation>, AuditError> {
+    validate_projection(proj)?
+    validate_parts(parts)?
+    if grid_steps == 0u64 || grid_steps > MAX_OVERLAP_GRID {
+        return .Err(.InvalidTolerance)
+    }
+    let n = parts.len()
+    let basis = ortho_basis(proj)
+    let sboxes = Vec.with_capacity<Rect2>(n)
+    let dmins = Vec.with_capacity<f64>(n)
+    let dmaxs = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let bb = bounds_of(AuditShape.duplicate(parts[i].shape))
+        let (sb, d0, d1) = screen_box_and_depth(bb, proj)
+        sboxes.push(sb)
+        dmins.push(d0)
+        dmaxs.push(d1)
+    }
+
+    let out = Vec.new<OverlapRelation>()
+    let gf = grid_steps.to_f64()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let inter_opt = Rect2.intersection(sboxes[i], sboxes[j])
+            match inter_opt {
+                .None => continue,
+                .Some(inter) => {
+                    let i_front_hits = 0u64
+                    let j_front_hits = 0u64
+                    let i_front_min_gap = 1.0e30f64
+                    let j_front_min_gap = 1.0e30f64
+                    for gx in 0u64..grid_steps {
+                        let fx = (gx.to_f64() + 0.5f64) / gf
+                        let sx = inter.x + inter.w * fx
+                        let u = (sx - proj.origin.x) / proj.scale
+                        for gy in 0u64..grid_steps {
+                            let fy = (gy.to_f64() + 0.5f64) / gf
+                            let sy = inter.y + inter.h * fy
+                            let v = (sy - proj.origin.y) / proj.scale
+                            let hi = raymarch_ortho_sdf(
+                                AuditShape.duplicate(parts[i].shape),
+                                basis,
+                                u,
+                                v,
+                                dmins[i],
+                                dmaxs[i],
+                            )
+                            let hj = raymarch_ortho_sdf(
+                                AuditShape.duplicate(parts[j].shape),
+                                basis,
+                                u,
+                                v,
+                                dmins[j],
+                                dmaxs[j],
+                            )
+                            match hi {
+                                .Some(wi) => match hj {
+                                    .Some(wj) => {
+                                        let diff = wi - wj
+                                        if diff > 1.0e-2f64 {
+                                            i_front_hits += 1u64
+                                            if diff < i_front_min_gap {
+                                                i_front_min_gap = diff
+                                            }
+                                        } else if diff < -1.0e-2f64 {
+                                            j_front_hits += 1u64
+                                            let gap = 0.0f64 - diff
+                                            if gap < j_front_min_gap {
+                                                j_front_min_gap = gap
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                    let mutual = i_front_hits > 0u64 && j_front_hits > 0u64
+                    if i_front_hits > 0u64 {
+                        // i is in front of j, yet i < j in input draw order => painter inversion!
+                        out.push(OverlapRelation {
+                            behind_id: parts[j].id.clone(),
+                            front_id: parts[i].id.clone(),
+                            sample_hits: i_front_hits,
+                            min_depth_gap: i_front_min_gap,
+                            inverted: true,
+                            mutual: mutual,
+                        })
+                    }
+                    if j_front_hits > 0u64 {
+                        // j is in front of i and j > i in input order => consistent draw order.
+                        out.push(OverlapRelation {
+                            behind_id: parts[i].id.clone(),
+                            front_id: parts[j].id.clone(),
+                            sample_hits: j_front_hits,
+                            min_depth_gap: j_front_min_gap,
+                            inverted: false,
+                            mutual: mutual,
+                        })
+                    }
+                },
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn find_part_index(parts: Vec<AuditPart>, id: str) -> Option<u64> {
+    for i in 0u64..parts.len() {
+        if parts[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Computes a valid back-to-front painter `order_keys` sequence from ray-marched overlaps with deterministic depth tie-breaking.
+pub fn order_keys(
+    parts: Vec<AuditPart>,
+    proj: bm_iso_blueprint.Projection,
+    grid_steps: u64,
+) -> Result<OrderResult, AuditError> {
+    let overlaps = overlaps_of(parts, proj, grid_steps)?
+    let n = parts.len()
+    let center_depths = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let c = Aabb3.center(bounds_of(AuditShape.duplicate(parts[i].shape)))
+        center_depths.push(bm_iso_blueprint.depth_of(c, proj))
+    }
+
+    // Build adjacency list behind -> front and indegree counts.
+    let indeg = Vec.with_capacity<u64>(n)
+    let used = Vec.with_capacity<bool>(n)
+    let adj_from = Vec.new<u64>()
+    let adj_to = Vec.new<u64>()
+    for _i in 0u64..n {
+        indeg.push(0u64)
+        used.push(false)
+    }
+
+    let inversions = 0u64
+    for oi in 0u64..overlaps.len() {
+        let rel = overlaps[oi]
+        if rel.inverted {
+            inversions += 1u64
+        }
+        match find_part_index(parts, rel.behind_id) {
+            .Some(u) => match find_part_index(parts, rel.front_id) {
+                .Some(v) => {
+                    adj_from.push(u)
+                    adj_to.push(v)
+                    indeg[v] += 1u64
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+
+    let sorted = Vec.with_capacity<str>(n)
+    let placed = 0u64
+    while placed < n {
+        let best = n
+        let best_d = 1.0e30f64
+        for i in 0u64..n {
+            if !used[i] && indeg[i] == 0u64 {
+                if best == n || center_depths[i] < best_d - 1.0e-9f64 {
+                    best = i
+                    best_d = center_depths[i]
+                }
+            }
+        }
+        if best == n {
+            break
+        }
+        used[best] = true
+        sorted.push(parts[best].id.clone())
+        placed += 1u64
+        for e in 0u64..adj_from.len() {
+            if adj_from[e] == best {
+                let dst = adj_to[e]
+                if indeg[dst] > 0u64 {
+                    indeg[dst] -= 1u64
+                }
+            }
+        }
+    }
+
+    let has_cycle = placed < n
+    let cycle_ids = Vec.new<str>()
+    if has_cycle {
+        // Append remaining cycle members deterministically by ascending center depth.
+        while placed < n {
+            let best = n
+            let best_d = 1.0e30f64
+            for i in 0u64..n {
+                if !used[i] {
+                    if best == n || center_depths[i] < best_d - 1.0e-9f64 {
+                        best = i
+                        best_d = center_depths[i]
+                    }
+                }
+            }
+            if best == n {
+                break
+            }
+            used[best] = true
+            cycle_ids.push(parts[best].id.clone())
+            sorted.push(parts[best].id.clone())
+            placed += 1u64
+        }
+    }
+
+    .Ok(OrderResult {
+        order_keys: move sorted,
+        has_cycle: has_cycle,
+        cycle_ids: move cycle_ids,
+        overlaps: move overlaps,
+        inversions: inversions,
+    })
+}
+
+priv struct TubeGeom {
+    points: Vec<bm_iso_blueprint.Point3>,
+    radius: f64,
+}
+
+priv fn extract_tube_geom(shape: AuditShape) -> Option<TubeGeom> {
+    match shape {
+        .Tube { points, radius } => .Some(TubeGeom {
+            points: duplicate_points(points),
+            radius: radius,
+        }),
+        .Moved { base, delta, share } => match base {
+            .Tube { points, radius } => {
+                let off = bm_iso_blueprint.Point3.scale(delta, share)
+                let shifted = Vec.with_capacity<bm_iso_blueprint.Point3>(points.len())
+                for i in 0u64..points.len() {
+                    shifted.push(bm_iso_blueprint.Point3.add(points[i], off))
+                }
+                .Some(TubeGeom { points: move shifted, radius: radius })
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn sample_polyline(points: Vec<bm_iso_blueprint.Point3>, step: f64) -> (Vec<bm_iso_blueprint.Point3>, Vec<f64>, f64) {
+    let out_pts = Vec.new<bm_iso_blueprint.Point3>()
+    let out_arc = Vec.new<f64>()
+    let m = points.len()
+    if m == 0u64 {
+        return (move out_pts, move out_arc, 0.0f64)
+    }
+    out_pts.push(points[0u64])
+    out_arc.push(0.0f64)
+    let total = 0.0f64
+    for i in 1u64..m {
+        let a = points[i - 1u64]
+        let b = points[i]
+        let seg_len = bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(b, a))
+        if seg_len <= EPS {
+            continue
+        }
+        let n_sub = std.f64.ceil(seg_len / step).to_u64()
+        let clamped = if n_sub < 2u64 { 2u64 } else if n_sub > 64u64 { 64u64 } else { n_sub }
+        let nf = clamped.to_f64()
+        for k in 1u64..(clamped + 1u64) {
+            let f = k.to_f64() / nf
+            let pt = bm_iso_blueprint.Point3.new(
+                a.x + (b.x - a.x) * f,
+                a.y + (b.y - a.y) * f,
+                a.z + (b.z - a.z) * f,
+            )
+            out_pts.push(pt)
+            out_arc.push(total + seg_len * f)
+        }
+        total += seg_len
+    }
+    (move out_pts, move out_arc, total)
+}
+
+/// Samples tube centerlines against non-mounted solids, flagging `Penetrating`, `Touching`, and `TightClearance`.
+pub fn tube_clearances(parts: Vec<AuditPart>, config: AuditConfig) -> Result<Vec<AuditFinding>, AuditError> {
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+    let findings = Vec.new<AuditFinding>()
+    let n = parts.len()
+
+    for ti in 0u64..n {
+        let tg_opt = extract_tube_geom(AuditShape.duplicate(parts[ti].shape))
+        match tg_opt {
+            .None => continue,
+            .Some(tg) => {
+                let (samples, arcs, total_len) = sample_polyline(tg.points, config.tube_step)
+                let explicit_mounts = parts[ti].mounted_on.len() > 0u64
+                let term_zone = tg.radius + config.terminal_tol
+                for si in 0u64..n {
+                    if si == ti || AuditShape.is_tube(AuditShape.duplicate(parts[si].shape)) {
+                        continue
+                    }
+                    if str_vec_contains(parts[ti].mounted_on, parts[si].id) {
+                        continue
+                    }
+                    let min_gap = 1.0e30f64
+                    let worst_pt = bm_iso_blueprint.Point3.zero()
+                    let had_interior_sample = false
+                    for k in 0u64..samples.len() {
+                        let arc = arcs[k]
+                        let in_term_zone = arc <= term_zone || (total_len - arc) <= term_zone
+                        if !explicit_mounts && in_term_zone {
+                            // Allow clean terminal face contact when mounted_on is not explicitly specified,
+                            // unless the centerline penetrates deep inside the solid.
+                            let d_end = sdf(AuditShape.duplicate(parts[si].shape), samples[k])
+                            if d_end >= 0.0f64 - tg.radius - config.penetration_tol {
+                                continue
+                            }
+                        }
+                        let gap = sdf(AuditShape.duplicate(parts[si].shape), samples[k]) - tg.radius
+                        had_interior_sample = true
+                        if gap < min_gap {
+                            min_gap = gap
+                            worst_pt = samples[k]
+                        }
+                    }
+                    if !had_interior_sample {
+                        continue
+                    }
+                    if min_gap < 0.0f64 - config.penetration_tol {
+                        findings.push(AuditFinding {
+                            kind: .Penetrating,
+                            severity: .Error,
+                            part_id: parts[ti].id.clone(),
+                            other_id: parts[si].id.clone(),
+                            metric: min_gap,
+                            at: worst_pt,
+                            detail: "tube penetrates solid",
+                        })
+                    } else if min_gap <= config.touch_tol {
+                        findings.push(AuditFinding {
+                            kind: .Touching,
+                            severity: .Warning,
+                            part_id: parts[ti].id.clone(),
+                            other_id: parts[si].id.clone(),
+                            metric: min_gap,
+                            at: worst_pt,
+                            detail: "tube touches solid",
+                        })
+                    } else if min_gap < config.clearance_min {
+                        findings.push(AuditFinding {
+                            kind: .TightClearance,
+                            severity: .Warning,
+                            part_id: parts[ti].id.clone(),
+                            other_id: parts[si].id.clone(),
+                            metric: min_gap,
+                            at: worst_pt,
+                            detail: "tube clearance below minimum",
+                        })
+                    }
+                }
+            },
+        }
+    }
+    .Ok(move findings)
+}
+
+/// Verifies both terminals of every tube/pipe/cable terminate inside or against a mounting solid within tolerance.
+pub fn tube_terminals(parts: Vec<AuditPart>, config: AuditConfig) -> Result<Vec<AuditFinding>, AuditError> {
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+    let findings = Vec.new<AuditFinding>()
+    let n = parts.len()
+
+    for ti in 0u64..n {
+        let tg_opt = extract_tube_geom(AuditShape.duplicate(parts[ti].shape))
+        match tg_opt {
+            .None => continue,
+            .Some(tg) => {
+                let m = tg.points.len()
+                if m < 2u64 {
+                    continue
+                }
+                let explicit_mounts = parts[ti].mounted_on.len() > 0u64
+                let endpoints: [bm_iso_blueprint.Point3; 2] = [tg.points[0u64], tg.points[m - 1u64]]
+                let labels: [str; 2] = ["tube start terminal is loose", "tube end terminal is loose"]
+                for ei in 0u64..2u64 {
+                    let ep = endpoints[ei]
+                    let best_d = 1.0e30f64
+                    for si in 0u64..n {
+                        if si == ti || AuditShape.is_tube(AuditShape.duplicate(parts[si].shape)) {
+                            continue
+                        }
+                        if explicit_mounts && !str_vec_contains(parts[ti].mounted_on, parts[si].id) {
+                            continue
+                        }
+                        let d = sdf(AuditShape.duplicate(parts[si].shape), ep)
+                        if d < best_d {
+                            best_d = d
+                        }
+                    }
+                    let limit = tg.radius + config.terminal_tol
+                    if best_d > limit {
+                        let gap = if best_d >= 1.0e29f64 { 1.0e6f64 } else { best_d - tg.radius }
+                        findings.push(AuditFinding {
+                            kind: .LooseEnd,
+                            severity: .Error,
+                            part_id: parts[ti].id.clone(),
+                            other_id: "",
+                            metric: gap,
+                            at: ep,
+                            detail: labels[ei].clone(),
+                        })
+                    }
+                }
+            },
+        }
+    }
+    .Ok(move findings)
+}
+
+priv fn min_bottom_sdf_to_support(upper_bb: Aabb3, lower_shape: AuditShape) -> f64 {
+    let cx = (upper_bb.min.x + upper_bb.max.x) * 0.5f64
+    let cy = (upper_bb.min.y + upper_bb.max.y) * 0.5f64
+    let hx = (upper_bb.max.x - upper_bb.min.x) * 0.45f64
+    let hy = (upper_bb.max.y - upper_bb.min.y) * 0.45f64
+    let z = upper_bb.min.z
+    let probes: [bm_iso_blueprint.Point3; 9] = [
+        bm_iso_blueprint.Point3.new(cx, cy, z),
+        bm_iso_blueprint.Point3.new(cx - hx, cy - hy, z),
+        bm_iso_blueprint.Point3.new(cx + hx, cy - hy, z),
+        bm_iso_blueprint.Point3.new(cx + hx, cy + hy, z),
+        bm_iso_blueprint.Point3.new(cx - hx, cy + hy, z),
+        bm_iso_blueprint.Point3.new(cx, cy - hy, z),
+        bm_iso_blueprint.Point3.new(cx, cy + hy, z),
+        bm_iso_blueprint.Point3.new(cx - hx, cy, z),
+        bm_iso_blueprint.Point3.new(cx + hx, cy, z),
+    ]
+    let best = 1.0e30f64
+    for k in 0u64..9u64 {
+        let d = sdf(AuditShape.duplicate(lower_shape), probes[k])
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+/// Verifies every non-grounded solid rests on the ground plane or on a supported neighbor within tolerance.
+pub fn check_supports(parts: Vec<AuditPart>, config: AuditConfig) -> Result<Vec<AuditFinding>, AuditError> {
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+    let n = parts.len()
+    let findings = Vec.new<AuditFinding>()
+    let is_solid = Vec.with_capacity<bool>(n)
+    let bbs = Vec.with_capacity<Aabb3>(n)
+    let supported = Vec.with_capacity<bool>(n)
+    let sunk = Vec.with_capacity<bool>(n)
+
+    for i in 0u64..n {
+        let solid = !AuditShape.is_tube(AuditShape.duplicate(parts[i].shape))
+        let bb = bounds_of(AuditShape.duplicate(parts[i].shape))
+        is_solid.push(solid)
+        bbs.push(bb)
+        let is_sunk = solid && !parts[i].grounded && bb.min.z < config.ground_z - config.sink_tol
+        sunk.push(is_sunk)
+        if is_sunk {
+            let c = Aabb3.center(bb)
+            findings.push(AuditFinding {
+                kind: .SunkBelowGround,
+                severity: .Error,
+                part_id: parts[i].id.clone(),
+                other_id: "",
+                metric: bb.min.z - config.ground_z,
+                at: bm_iso_blueprint.Point3.new(c.x, c.y, bb.min.z),
+                detail: "solid extends below ground plane",
+            })
+        }
+        let init_sup = solid && (
+            parts[i].grounded
+                || (bb.min.z <= config.ground_z + config.support_tol && !is_sunk)
+        )
+        supported.push(init_sup)
+    }
+
+    // Fixed-point support propagation through touching neighbors.
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..n {
+            if !is_solid[i] || supported[i] || sunk[i] {
+                continue
+            }
+            let bi = bbs[i]
+            for j in 0u64..n {
+                if i == j || !is_solid[j] || !supported[j] {
+                    continue
+                }
+                let bj = bbs[j]
+                let xy_overlap = bi.min.x <= bj.max.x + config.support_tol
+                    && bi.max.x >= bj.min.x - config.support_tol
+                    && bi.min.y <= bj.max.y + config.support_tol
+                    && bi.max.y >= bj.min.y - config.support_tol
+                let z_resting = bi.min.z >= bj.min.z - config.support_tol
+                    && bi.min.z <= bj.max.z + config.support_tol
+                if xy_overlap && z_resting {
+                    let d = min_bottom_sdf_to_support(bi, AuditShape.duplicate(parts[j].shape))
+                    if d <= config.support_tol {
+                        supported[i] = true
+                        changed = true
+                        break
+                    }
+                }
+                // Explicit mounted side-attachment support check.
+                if str_vec_contains(parts[i].mounted_on, parts[j].id) {
+                    let expanded_j = Aabb3.expand(bj, config.support_tol)
+                    if Aabb3.intersects(bi, expanded_j) {
+                        let d_side = sdf(AuditShape.duplicate(parts[j].shape), Aabb3.center(bi))
+                        let half_diag = bm_iso_blueprint.Point3.length(Aabb3.size(bi)) * 0.5f64
+                        if d_side <= half_diag + config.support_tol {
+                            supported[i] = true
+                            changed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if is_solid[i] && !supported[i] && !sunk[i] {
+            let c = Aabb3.center(bbs[i])
+            findings.push(AuditFinding {
+                kind: .Floating,
+                severity: .Error,
+                part_id: parts[i].id.clone(),
+                other_id: "",
+                metric: bbs[i].min.z - config.ground_z,
+                at: bm_iso_blueprint.Point3.new(c.x, c.y, bbs[i].min.z),
+                detail: "solid has no ground or neighbor support",
+            })
+        }
+    }
+    .Ok(move findings)
+}
+
+priv fn seg_seg_closest(
+    p1: bm_iso_blueprint.Point3,
+    q1: bm_iso_blueprint.Point3,
+    p2: bm_iso_blueprint.Point3,
+    q2: bm_iso_blueprint.Point3,
+) -> (f64, bm_iso_blueprint.Point3) {
+    let d1 = bm_iso_blueprint.Point3.sub(q1, p1)
+    let d2 = bm_iso_blueprint.Point3.sub(q2, p2)
+    let r = bm_iso_blueprint.Point3.sub(p1, p2)
+    let a = bm_iso_blueprint.Point3.dot(d1, d1)
+    let e = bm_iso_blueprint.Point3.dot(d2, d2)
+    let f = bm_iso_blueprint.Point3.dot(d2, r)
+
+    let s = 0.0f64
+    let t = 0.0f64
+    if a <= EPS && e <= EPS {
+        s = 0.0f64
+        t = 0.0f64
+    } else if a <= EPS {
+        s = 0.0f64
+        t = clamp_f64(f / e, 0.0f64, 1.0f64)
+    } else {
+        let c = bm_iso_blueprint.Point3.dot(d1, r)
+        if e <= EPS {
+            t = 0.0f64
+            s = clamp_f64((0.0f64 - c) / a, 0.0f64, 1.0f64)
+        } else {
+            let b = bm_iso_blueprint.Point3.dot(d1, d2)
+            let denom = a * e - b * b
+            if denom > EPS {
+                s = clamp_f64((b * f - c * e) / denom, 0.0f64, 1.0f64)
+            } else {
+                s = 0.0f64
+            }
+            t = (b * s + f) / e
+            if t < 0.0f64 {
+                t = 0.0f64
+                s = clamp_f64((0.0f64 - c) / a, 0.0f64, 1.0f64)
+            } else if t > 1.0f64 {
+                t = 1.0f64
+                s = clamp_f64((b - c) / a, 0.0f64, 1.0f64)
+            }
+        }
+    }
+    let c1 = bm_iso_blueprint.Point3.add(p1, bm_iso_blueprint.Point3.scale(d1, s))
+    let c2 = bm_iso_blueprint.Point3.add(p2, bm_iso_blueprint.Point3.scale(d2, t))
+    let dist = bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(c1, c2))
+    let mid = bm_iso_blueprint.Point3.scale(bm_iso_blueprint.Point3.add(c1, c2), 0.5f64)
+    (dist, mid)
+}
+
+/// Checks every tube/cable route for sharp bend angles (`> fold_deg`) and pinched self-folds.
+pub fn check_route_folds(parts: Vec<AuditPart>, config: AuditConfig) -> Result<Vec<AuditFinding>, AuditError> {
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+    let findings = Vec.new<AuditFinding>()
+
+    for ti in 0u64..parts.len() {
+        let tg_opt = extract_tube_geom(AuditShape.duplicate(parts[ti].shape))
+        match tg_opt {
+            .None => continue,
+            .Some(tg) => {
+                let m = tg.points.len()
+                if m < 3u64 {
+                    continue
+                }
+                // 1. Vertex bend angle check.
+                for k in 1u64..(m - 1u64) {
+                    let v_in = bm_iso_blueprint.Point3.sub(tg.points[k], tg.points[k - 1u64])
+                    let v_out = bm_iso_blueprint.Point3.sub(tg.points[k + 1u64], tg.points[k])
+                    let l_in = bm_iso_blueprint.Point3.length(v_in)
+                    let l_out = bm_iso_blueprint.Point3.length(v_out)
+                    if l_in <= EPS || l_out <= EPS {
+                        continue
+                    }
+                    let u_in = bm_iso_blueprint.Point3.scale(v_in, 1.0f64 / l_in)
+                    let u_out = bm_iso_blueprint.Point3.scale(v_out, 1.0f64 / l_out)
+                    let dot_v = clamp_f64(bm_iso_blueprint.Point3.dot(u_in, u_out), -1.0f64, 1.0f64)
+                    let cross_l = bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.cross(u_in, u_out))
+                    let bend_deg = std.f64.atan2(cross_l, dot_v) * RAD_TO_DEG
+                    if bend_deg >= config.pinch_deg {
+                        findings.push(AuditFinding {
+                            kind: .PinchedFold,
+                            severity: .Error,
+                            part_id: parts[ti].id.clone(),
+                            other_id: "",
+                            metric: bend_deg,
+                            at: tg.points[k],
+                            detail: "route bend angle causes pinched fold",
+                        })
+                    } else if bend_deg > config.fold_deg {
+                        findings.push(AuditFinding {
+                            kind: .SharpFold,
+                            severity: .Error,
+                            part_id: parts[ti].id.clone(),
+                            other_id: "",
+                            metric: bend_deg,
+                            at: tg.points[k],
+                            detail: "route bend angle exceeds fold limit",
+                        })
+                    }
+                }
+                // 2. Non-adjacent segment self-pinch check.
+                let seg_count = m - 1u64
+                if seg_count >= 3u64 {
+                    for a in 0u64..(seg_count - 2u64) {
+                        for b in (a + 2u64)..seg_count {
+                            let (d_ab, mid) = seg_seg_closest(
+                                tg.points[a],
+                                tg.points[a + 1u64],
+                                tg.points[b],
+                                tg.points[b + 1u64],
+                            )
+                            let gap = d_ab - 2.0f64 * tg.radius
+                            if gap < 0.0f64 {
+                                findings.push(AuditFinding {
+                                    kind: .PinchedFold,
+                                    severity: .Error,
+                                    part_id: parts[ti].id.clone(),
+                                    other_id: parts[ti].id.clone(),
+                                    metric: gap,
+                                    at: mid,
+                                    detail: "route self-folds into pinched overlap",
+                                })
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .Ok(move findings)
+}
+
+/// Checks pairs of distinct tube/cable routes for inter-route surface gap below `config.route_min_gap`.
+pub fn check_route_crowding(parts: Vec<AuditPart>, config: AuditConfig) -> Result<Vec<AuditFinding>, AuditError> {
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+    let findings = Vec.new<AuditFinding>()
+    let n = parts.len()
+
+    for i in 0u64..n {
+        let t1_opt = extract_tube_geom(AuditShape.duplicate(parts[i].shape))
+        match t1_opt {
+            .None => continue,
+            .Some(t1) => {
+                let bb1 = Aabb3.expand(bounds_of(AuditShape.duplicate(parts[i].shape)), config.route_min_gap)
+                for j in (i + 1u64)..n {
+                    let t2_opt = extract_tube_geom(AuditShape.duplicate(parts[j].shape))
+                    match t2_opt {
+                        .None => continue,
+                        .Some(t2) => {
+                            let bb2 = bounds_of(AuditShape.duplicate(parts[j].shape))
+                            if !Aabb3.intersects(bb1, bb2) {
+                                continue
+                            }
+                            let best_gap = 1.0e30f64
+                            let best_mid = bm_iso_blueprint.Point3.zero()
+                            let s1 = t1.points.len() - 1u64
+                            let s2 = t2.points.len() - 1u64
+                            for a in 0u64..s1 {
+                                for b in 0u64..s2 {
+                                    let (d, mid) = seg_seg_closest(
+                                        t1.points[a],
+                                        t1.points[a + 1u64],
+                                        t2.points[b],
+                                        t2.points[b + 1u64],
+                                    )
+                                    let gap = d - t1.radius - t2.radius
+                                    if gap < best_gap {
+                                        best_gap = gap
+                                        best_mid = mid
+                                    }
+                                }
+                            }
+                            if best_gap < config.route_min_gap {
+                                findings.push(AuditFinding {
+                                    kind: .RouteCrowding,
+                                    severity: .Error,
+                                    part_id: parts[i].id.clone(),
+                                    other_id: parts[j].id.clone(),
+                                    metric: best_gap,
+                                    at: best_mid,
+                                    detail: "routes crowd below minimum gap",
+                                })
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    .Ok(move findings)
+}
+
+priv fn pair_sdf_penetration(
+    shape_a: AuditShape,
+    bb_a: Aabb3,
+    shape_b: AuditShape,
+    bb_b: Aabb3,
+    tol: f64,
+) -> Option<(f64, bm_iso_blueprint.Point3)> {
+    match Aabb3.intersection(bb_a, bb_b) {
+        .None => .None,
+        .Some(inter) => {
+            let best_d = 1.0e30f64
+            let best_pt = Aabb3.center(inter)
+            let steps = 5u64
+            let sf = steps.to_f64()
+            let sz = Aabb3.size(inter)
+            for ix in 0u64..steps {
+                let px = inter.min.x + sz.x * ((ix.to_f64() + 0.5f64) / sf)
+                for iy in 0u64..steps {
+                    let py = inter.min.y + sz.y * ((iy.to_f64() + 0.5f64) / sf)
+                    for iz in 0u64..steps {
+                        let pz = inter.min.z + sz.z * ((iz.to_f64() + 0.5f64) / sf)
+                        let pt = bm_iso_blueprint.Point3.new(px, py, pz)
+                        let da = sdf(AuditShape.duplicate(shape_a), pt)
+                        let db = sdf(AuditShape.duplicate(shape_b), pt)
+                        let both = std.f64.max(da, db)
+                        if both < best_d {
+                            best_d = both
+                            best_pt = pt
+                        }
+                    }
+                }
+            }
+            if best_d < 0.0f64 - tol {
+                .Some((best_d, best_pt))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn collect_distinct_explode_orders(parts: Vec<AuditPart>) -> Vec<u64> {
+    let orders = Vec.new<u64>()
+    for i in 0u64..parts.len() {
+        if bm_iso_blueprint.Point3.length(parts[i].move_vec) <= EPS {
+            continue
+        }
+        let ord = parts[i].explode_order
+        let seen = for k in 0u64..orders.len() {
+            if orders[k] == ord {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            orders.push(ord)
+        }
+    }
+    // Insertion sort ascending.
+    for a in 1u64..orders.len() {
+        let key = orders[a]
+        let b = a
+        while b > 0u64 && orders[b - 1u64] > key {
+            orders[b] = orders[b - 1u64]
+            b -= 1u64
+        }
+        orders[b] = key
+    }
+    move orders
+}
+
+/// Checks moving parts across uniform explode shares `[0.0, 0.25, 0.5, 0.75, 1.0]` and prefix states to catch slide collisions.
+pub fn check_slide_clearance(parts: Vec<AuditPart>, config: AuditConfig) -> Result<Vec<AuditFinding>, AuditError> {
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+    let n = parts.len()
+    let findings = Vec.new<AuditFinding>()
+    if n < 2u64 {
+        return .Ok(move findings)
+    }
+
+    // Track worst collision per pair (i * n + j).
+    let pair_hit = Vec.with_capacity<bool>(n * n)
+    let pair_depth = Vec.with_capacity<f64>(n * n)
+    let pair_pt = Vec.with_capacity<bm_iso_blueprint.Point3>(n * n)
+    let pair_detail = Vec.with_capacity<str>(n * n)
+    for _k in 0u64..(n * n) {
+        pair_hit.push(false)
+        pair_depth.push(1.0e30f64)
+        pair_pt.push(bm_iso_blueprint.Point3.zero())
+        pair_detail.push("")
+    }
+
+    let shares: [f64; 5] = [0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64]
+
+    // 1. Uniform explode sweep across [0.0, 0.25, 0.5, 0.75, 1.0].
+    for si in 1u64..5u64 {
+        let sh = shares[si]
+        let moved_shapes = Vec.with_capacity<AuditShape>(n)
+        let moved_bbs = Vec.with_capacity<Aabb3>(n)
+        let offs = Vec.with_capacity<bm_iso_blueprint.Point3>(n)
+        for i in 0u64..n {
+            let off = bm_iso_blueprint.Point3.scale(parts[i].move_vec, sh)
+            let shp = AuditShape.moved(AuditShape.duplicate(parts[i].shape), parts[i].move_vec, sh)
+            offs.push(off)
+            moved_bbs.push(bounds_of(AuditShape.duplicate(shp)))
+            moved_shapes.push(move shp)
+        }
+        for i in 0u64..n {
+            for j in (i + 1u64)..n {
+                let rel_move = bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(offs[i], offs[j]))
+                if rel_move <= EPS {
+                    continue
+                }
+                match pair_sdf_penetration(
+                    AuditShape.duplicate(moved_shapes[i]),
+                    moved_bbs[i],
+                    AuditShape.duplicate(moved_shapes[j]),
+                    moved_bbs[j],
+                    config.slide_clearance_tol,
+                ) {
+                    .Some((depth, pt)) => {
+                        let slot = i * n + j
+                        if !pair_hit[slot] || depth < pair_depth[slot] {
+                            pair_hit[slot] = true
+                            pair_depth[slot] = depth
+                            pair_pt[slot] = pt
+                            pair_detail[slot] = "moving parts collide during uniform explode sweep"
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+
+    // 2. Prefix-state staggered disassembly sweep (parts with explode_order <= ord move while later parts hold).
+    if config.check_prefix_states {
+        let orders = collect_distinct_explode_orders(parts)
+        for oi in 0u64..orders.len() {
+            let ord = orders[oi]
+            for si in 1u64..5u64 {
+                let sh = shares[si]
+                let moved_shapes = Vec.with_capacity<AuditShape>(n)
+                let moved_bbs = Vec.with_capacity<Aabb3>(n)
+                let offs = Vec.with_capacity<bm_iso_blueprint.Point3>(n)
+                for i in 0u64..n {
+                    let active = parts[i].explode_order <= ord && bm_iso_blueprint.Point3.length(parts[i].move_vec) > EPS
+                    let part_sh = if active { sh } else { 0.0f64 }
+                    let off = bm_iso_blueprint.Point3.scale(parts[i].move_vec, part_sh)
+                    let shp = AuditShape.moved(AuditShape.duplicate(parts[i].shape), parts[i].move_vec, part_sh)
+                    offs.push(off)
+                    moved_bbs.push(bounds_of(AuditShape.duplicate(shp)))
+                    moved_shapes.push(move shp)
+                }
+                for i in 0u64..n {
+                    for j in (i + 1u64)..n {
+                        let rel_move = bm_iso_blueprint.Point3.length(bm_iso_blueprint.Point3.sub(offs[i], offs[j]))
+                        if rel_move <= EPS {
+                            continue
+                        }
+                        match pair_sdf_penetration(
+                            AuditShape.duplicate(moved_shapes[i]),
+                            moved_bbs[i],
+                            AuditShape.duplicate(moved_shapes[j]),
+                            moved_bbs[j],
+                            config.slide_clearance_tol,
+                        ) {
+                            .Some((depth, pt)) => {
+                                let slot = i * n + j
+                                if !pair_hit[slot] || depth < pair_depth[slot] {
+                                    pair_hit[slot] = true
+                                    pair_depth[slot] = depth
+                                    pair_pt[slot] = pt
+                                    pair_detail[slot] = "moving parts collide during prefix-state explode"
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let slot = i * n + j
+            if pair_hit[slot] {
+                findings.push(AuditFinding {
+                    kind: .SlideCollision,
+                    severity: .Error,
+                    part_id: parts[i].id.clone(),
+                    other_id: parts[j].id.clone(),
+                    metric: pair_depth[slot],
+                    at: pair_pt[slot],
+                    detail: pair_detail[slot].clone(),
+                })
+            }
+        }
+    }
+    .Ok(move findings)
+}
+
+/// Complete structured report produced by `audit_assembly`.
+pub struct AuditReport {
+    pub passed: bool,
+    pub findings: Vec<AuditFinding>,
+    pub order_keys: Vec<str>,
+    pub summary_json: str,
+}
+
+priv fn serialize_audit_report_json(
+    passed: bool,
+    findings: Vec<AuditFinding>,
+    keys: Vec<str>,
+) -> Result<str, AuditError> {
+    let err_count = 0u64
+    let warn_count = 0u64
+    let info_count = 0u64
+    for i in 0u64..findings.len() {
+        match findings[i].severity {
+            .Error => { err_count += 1u64 },
+            .Warning => { warn_count += 1u64 },
+            .Info => { info_count += 1u64 },
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"passed\":")
+    if passed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"error_count\":")
+    out.push_u64(err_count)
+    out.push_str(",\"warning_count\":")
+    out.push_u64(warn_count)
+    out.push_str(",\"info_count\":")
+    out.push_u64(info_count)
+    out.push_str(",\"order_keys\":[")
+    for i in 0u64..keys.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        push_json_escaped(mut out, keys[i])
+    }
+    out.push_str("],\"findings\":[")
+    for i in 0u64..findings.len() {
+        if i > 0u64 {
+            out.push_byte(B_COMMA)
+        }
+        let f = findings[i]
+        out.push_str("{\"kind\":")
+        push_json_escaped(mut out, FindingKind.code(f.kind))
+        out.push_str(",\"severity\":")
+        push_json_escaped(mut out, FindingSeverity.name(f.severity))
+        out.push_str(",\"part_id\":")
+        push_json_escaped(mut out, f.part_id)
+        out.push_str(",\"other_id\":")
+        push_json_escaped(mut out, f.other_id)
+        out.push_str(",\"metric\":")
+        push_fixed(mut out, f.metric, 3u64)?
+        out.push_str(",\"at\":[")
+        push_fixed(mut out, f.at.x, 2u64)?
+        out.push_byte(B_COMMA)
+        push_fixed(mut out, f.at.y, 2u64)?
+        out.push_byte(B_COMMA)
+        push_fixed(mut out, f.at.z, 2u64)?
+        out.push_str("],\"detail\":")
+        push_json_escaped(mut out, f.detail)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
+
+/// Serializes `report` to deterministic JSON.
+pub fn AuditReport.to_json(report: AuditReport) -> Result<str, AuditError> {
+    serialize_audit_report_json(report.passed, report.findings, report.order_keys)
+}
+
+/// Runs the full geometric assembly audit suite and produces a structured `AuditReport`.
+pub fn audit_assembly(
+    parts: Vec<AuditPart>,
+    proj: bm_iso_blueprint.Projection,
+    config: AuditConfig,
+) -> Result<AuditReport, AuditError> {
+    validate_projection(proj)?
+    AuditConfig.validate(config)?
+    validate_parts(parts)?
+
+    let findings = Vec.new<AuditFinding>()
+
+    // 1. Screen-space overlap & painter depth-order verification.
+    let ord = order_keys(parts, proj, config.overlap_grid)?
+    for i in 0u64..ord.overlaps.len() {
+        let rel = ord.overlaps[i]
+        if rel.inverted && !rel.mutual {
+            findings.push(AuditFinding {
+                kind: .PainterOrderInversion,
+                severity: .Error,
+                part_id: rel.front_id.clone(),
+                other_id: rel.behind_id.clone(),
+                metric: rel.min_depth_gap,
+                at: bm_iso_blueprint.Point3.zero(),
+                detail: "front part drawn before occluded behind part",
+            })
+        }
+    }
+    if ord.has_cycle {
+        for i in 0u64..ord.cycle_ids.len() {
+            findings.push(AuditFinding {
+                kind: .CyclicOverlap,
+                severity: .Error,
+                part_id: ord.cycle_ids[i].clone(),
+                other_id: "",
+                metric: ord.cycle_ids.len().to_f64(),
+                at: bm_iso_blueprint.Point3.zero(),
+                detail: "cyclic screen-space overlap prevents strict painter ordering",
+            })
+        }
+    }
+
+    // 2. Tube clearance & collision check.
+    let f_clr = tube_clearances(parts, config)?
+    for i in 0u64..f_clr.len() {
+        findings.push(AuditFinding.duplicate(f_clr[i]))
+    }
+
+    // 3. Tube loose-end terminal mount check.
+    let f_term = tube_terminals(parts, config)?
+    for i in 0u64..f_term.len() {
+        findings.push(AuditFinding.duplicate(f_term[i]))
+    }
+
+    // 4. Ground support, floating, and sunk-below-ground check.
+    let f_sup = check_supports(parts, config)?
+    for i in 0u64..f_sup.len() {
+        findings.push(AuditFinding.duplicate(f_sup[i]))
+    }
+
+    // 5. Route sharp fold & self-pinch check.
+    let f_fold = check_route_folds(parts, config)?
+    for i in 0u64..f_fold.len() {
+        findings.push(AuditFinding.duplicate(f_fold[i]))
+    }
+
+    // 6. Inter-route crowding check.
+    let f_crowd = check_route_crowding(parts, config)?
+    for i in 0u64..f_crowd.len() {
+        findings.push(AuditFinding.duplicate(f_crowd[i]))
+    }
+
+    // 7. Exploded slide-clearance envelope check.
+    let f_slide = check_slide_clearance(parts, config)?
+    for i in 0u64..f_slide.len() {
+        findings.push(AuditFinding.duplicate(f_slide[i]))
+    }
+
+    let passed = for i in 0u64..findings.len() {
+        if findings[i].severity == .Error {
+            break false
+        }
+    } else {
+        true
+    }
+    let summary_json = serialize_audit_report_json(passed, findings, ord.order_keys)?
+    .Ok(AuditReport {
+        passed: passed,
+        findings: move findings,
+        order_keys: move ord.order_keys,
+        summary_json: summary_json,
+    })
+}
+
+// ============================================================================
+// 3. Technical Print-Sheet Layout Algorithms & 3-Format Vector Engine
+// ============================================================================
+
+/// Computes a focus crop rectangle around `focus_boxes` inside `view_box`, preserving `aspect` and never zooming tighter than `max(min_width_ratio, 0.42)` of `view_box.w`.
+pub fn focus_crop(
+    view_box: Rect2,
+    focus_boxes: Vec<Rect2>,
+    aspect: f64,
+    pad_share: f64,
+    min_width_ratio: f64,
+) -> Result<Rect2, AuditError> {
+    if !Rect2.is_finite(view_box)
+        || !std.f64.is_finite(aspect)
+        || !std.f64.is_finite(pad_share)
+        || !std.f64.is_finite(min_width_ratio)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    if view_box.w <= 0.0f64
+        || view_box.h <= 0.0f64
+        || aspect <= 0.0f64
+        || pad_share < 0.0f64
+        || min_width_ratio <= 0.0f64
+        || min_width_ratio > 1.0f64
+    {
+        return .Err(.InvalidDimension)
+    }
+    if focus_boxes.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    for i in 0u64..focus_boxes.len() {
+        let fb = focus_boxes[i]
+        if !Rect2.is_finite(fb) {
+            return .Err(.NonFiniteNumber)
+        }
+        if fb.w < 0.0f64 || fb.h < 0.0f64 {
+            return .Err(.InvalidDimension)
+        }
+    }
+
+    let u = focus_boxes[0u64]
+    for i in 1u64..focus_boxes.len() {
+        u = Rect2.union(u, focus_boxes[i])
+    }
+    let center = Rect2.center(u)
+    let base_w = std.f64.max(u.w, 1.0e-3f64)
+    let base_h = std.f64.max(u.h, 1.0e-3f64)
+    let padded_w = base_w * (1.0f64 + 2.0f64 * pad_share)
+    let padded_h = base_h * (1.0f64 + 2.0f64 * pad_share)
+
+    // Enforce minimum width floor: never tighter than 0.42 of main viewport width.
+    let eff_min_ratio = std.f64.max(min_width_ratio, MIN_FOCUS_WIDTH_RATIO)
+    let floor_w = view_box.w * eff_min_ratio
+    let cw = std.f64.max(padded_w, floor_w)
+    let ch = padded_h
+
+    // Preserve target aspect ratio (cw / ch == aspect) by expanding the smaller dimension.
+    if cw / ch < aspect {
+        cw = ch * aspect
+    } else {
+        ch = cw / aspect
+    }
+
+    // Cap to view_box while preserving exact aspect ratio.
+    if cw > view_box.w {
+        cw = view_box.w
+        ch = cw / aspect
+    }
+    if ch > view_box.h {
+        ch = view_box.h
+        cw = ch * aspect
+    }
+
+    // Center on focus union and clamp inside view_box.
+    let x = center.x - cw * 0.5f64
+    let y = center.y - ch * 0.5f64
+    let min_x = view_box.x
+    let max_x = view_box.x + view_box.w - cw
+    let min_y = view_box.y
+    let max_y = view_box.y + view_box.h - ch
+    let cx = clamp_f64(x, min_x, std.f64.max(min_x, max_x))
+    let cy = clamp_f64(y, min_y, std.f64.max(min_y, max_y))
+    .Ok(Rect2.new(cx, cy, cw, ch))
+}
+
+/// Numbered callout pin anchored on an assembly part with relaxed badge coordinates.
+pub struct CalloutPin {
+    pub number: u64,
+    pub part_id: str,
+    pub label: str,
+    pub anchor: bm_iso_blueprint.Flat,
+    pub pos: bm_iso_blueprint.Flat,
+}
+
+/// Constructs a `CalloutPin` initialized at its anchor point.
+pub fn CalloutPin.new(
+    number: u64,
+    part_id: str,
+    label: str,
+    anchor: bm_iso_blueprint.Flat,
+    pos: bm_iso_blueprint.Flat,
+) -> CalloutPin {
+    CalloutPin {
+        number: number,
+        part_id: part_id.clone(),
+        label: label.clone(),
+        anchor: anchor,
+        pos: pos,
+    }
+}
+
+/// Duplicates a `CalloutPin`.
+pub fn CalloutPin.duplicate(pin: CalloutPin) -> CalloutPin {
+    CalloutPin {
+        number: pin.number,
+        part_id: pin.part_id.clone(),
+        label: pin.label.clone(),
+        anchor: pin.anchor,
+        pos: pin.pos,
+    }
+}
+
+/// Iteratively repels crowded callout pins until every pair is separated by at least `min_gap`.
+pub fn relax_pins(
+    pins: Vec<CalloutPin>,
+    min_gap: f64,
+    rounds: u64,
+) -> Result<Vec<CalloutPin>, AuditError> {
+    if !std.f64.is_finite(min_gap) {
+        return .Err(.NonFiniteNumber)
+    }
+    if min_gap <= 0.0f64 || rounds > MAX_RELAX_ROUNDS {
+        return .Err(.InvalidDimension)
+    }
+    let n = pins.len()
+    let out = Vec.with_capacity<CalloutPin>(n)
+    for i in 0u64..n {
+        if !bm_iso_blueprint.Flat.is_finite(pins[i].anchor) || !bm_iso_blueprint.Flat.is_finite(pins[i].pos) {
+            return .Err(.NonFiniteNumber)
+        }
+        out.push(CalloutPin.duplicate(pins[i]))
+    }
+    if n <= 1u64 || rounds == 0u64 {
+        return .Ok(move out)
+    }
+
+    let target = min_gap + 1.0e-3f64
+    for r in 0u64..rounds {
+        let moved_any = false
+        for i in 0u64..n {
+            for j in (i + 1u64)..n {
+                let dx = out[j].pos.x - out[i].pos.x
+                let dy = out[j].pos.y - out[i].pos.y
+                let dist = std.f64.sqrt(dx * dx + dy * dy)
+                if dist < target {
+                    let ux = 0.0f64
+                    let uy = 0.0f64
+                    if dist <= 1.0e-6f64 {
+                        // Deterministic angular tie-break for coincident anchors.
+                        let ang = TWO_PI * ((i + j + 1u64).to_f64() / (2u64 * n + 1u64).to_f64())
+                        ux = std.f64.cos(ang)
+                        uy = std.f64.sin(ang)
+                    } else {
+                        ux = dx / dist
+                        uy = dy / dist
+                    }
+                    let push = (target - dist) * 0.55f64
+                    out[i].pos = bm_iso_blueprint.Flat.new(out[i].pos.x - ux * push, out[i].pos.y - uy * push)
+                    out[j].pos = bm_iso_blueprint.Flat.new(out[j].pos.x + ux * push, out[j].pos.y + uy * push)
+                    moved_any = true
+                }
+            }
+        }
+        // Gentle anchor tether only during early rounds so final rounds strictly guarantee min_gap.
+        if r * 2u64 < rounds {
+            for i in 0u64..n {
+                let ax = out[i].anchor.x - out[i].pos.x
+                let ay = out[i].anchor.y - out[i].pos.y
+                out[i].pos = bm_iso_blueprint.Flat.new(
+                    out[i].pos.x + ax * 0.04f64,
+                    out[i].pos.y + ay * 0.04f64,
+                )
+            }
+        }
+        if !moved_any && r * 2u64 >= rounds {
+            break
+        }
+    }
+    .Ok(move out)
+}
+
+/// Repels callout pins and clamps their centers inside `bounds` with edge padding `pad`.
+pub fn relax_pins_in_bounds(
+    pins: Vec<CalloutPin>,
+    bounds: Rect2,
+    pad: f64,
+    min_gap: f64,
+    rounds: u64,
+) -> Result<Vec<CalloutPin>, AuditError> {
+    if !Rect2.is_finite(bounds) || !std.f64.is_finite(pad) {
+        return .Err(.NonFiniteNumber)
+    }
+    if bounds.w <= 2.0f64 * pad || bounds.h <= 2.0f64 * pad || pad < 0.0f64 {
+        return .Err(.InvalidViewport)
+    }
+    let relaxed = relax_pins(pins, min_gap, rounds)?
+    let min_x = bounds.x + pad
+    let max_x = bounds.x + bounds.w - pad
+    let min_y = bounds.y + pad
+    let max_y = bounds.y + bounds.h - pad
+    for i in 0u64..relaxed.len() {
+        relaxed[i].pos = bm_iso_blueprint.Flat.new(
+            clamp_f64(relaxed[i].pos.x, min_x, max_x),
+            clamp_f64(relaxed[i].pos.y, min_y, max_y),
+        )
+    }
+    .Ok(move relaxed)
+}
+
+/// Visual layer visibility/contrast state for a part on a print sheet or step still.
+@derive(Copy, Eq, Show)
+pub enum LayerState {
+    Focused,
+    Normal,
+    Dimmed,
+    Hidden,
+}
+
+/// Resolved layer style for a single part ID.
+pub struct PartLayerStyle {
+    pub part_id: str,
+    pub state: LayerState,
+    pub visible: bool,
+    pub opacity: f64,
+    pub stroke_color: str,
+    pub fill_color: str,
+    pub stroke_width: f64,
+    pub css_class: str,
+}
+
+/// Computes monochrome print-ready layer styles: focused = full-contrast black, non-focus = dimmed, hidden = omitted.
+pub fn compute_layer_styles(
+    part_ids: Vec<str>,
+    focus_ids: Vec<str>,
+    hide_ids: Vec<str>,
+) -> Vec<PartLayerStyle> {
+    let has_focus = focus_ids.len() > 0u64
+    let out = Vec.with_capacity<PartLayerStyle>(part_ids.len())
+    for i in 0u64..part_ids.len() {
+        let id = part_ids[i]
+        if str_vec_contains(hide_ids, id) {
+            out.push(PartLayerStyle {
+                part_id: id.clone(),
+                state: .Hidden,
+                visible: false,
+                opacity: 0.0f64,
+                stroke_color: "",
+                fill_color: "",
+                stroke_width: 0.0f64,
+                css_class: "is-hidden",
+            })
+        } else if has_focus {
+            if str_vec_contains(focus_ids, id) {
+                out.push(PartLayerStyle {
+                    part_id: id.clone(),
+                    state: .Focused,
+                    visible: true,
+                    opacity: 1.0f64,
+                    stroke_color: "#111111",
+                    fill_color: "#e6e6e6",
+                    stroke_width: 1.35f64,
+                    css_class: "is-focused",
+                })
+            } else {
+                out.push(PartLayerStyle {
+                    part_id: id.clone(),
+                    state: .Dimmed,
+                    visible: true,
+                    opacity: 0.22f64,
+                    stroke_color: "#8c8c8c",
+                    fill_color: "#f5f5f5",
+                    stroke_width: 0.65f64,
+                    css_class: "is-dimmed",
+                })
+            }
+        } else {
+            out.push(PartLayerStyle {
+                part_id: id.clone(),
+                state: .Normal,
+                visible: true,
+                opacity: 1.0f64,
+                stroke_color: "#1a1a1a",
+                fill_color: "#eeeeee",
+                stroke_width: 0.95f64,
+                css_class: "is-normal",
+            })
+        }
+    }
+    move out
+}
+
+// ============================================================================
+// Print-Sheet Document Model & Fail-Closed Fit Validation
+// ============================================================================
+
+/// Headline numerical metric displayed in Poster and Detailed sheets.
+pub struct SheetMetric {
+    pub label: str,
+    pub value: str,
+    pub unit: str,
+}
+
+/// Part entry in the bill of materials / legend.
+pub struct SheetPartRow {
+    pub number: u64,
+    pub part_id: str,
+    pub name: str,
+    pub material: str,
+    pub qty: u64,
+}
+
+/// Key-value technical specification row.
+pub struct SheetSpecRow {
+    pub label: str,
+    pub value: str,
+}
+
+/// Lettered detail close-up callout ring (`A`, `B`, ...) for `Detailed` sheets.
+pub struct DetailCallout {
+    pub letter: str,
+    pub title: str,
+    pub focus_parts: Vec<str>,
+}
+
+/// Assembly/disassembly step card with focused parts lit and `why` explanation.
+pub struct SheetStep {
+    pub number: u64,
+    pub title: str,
+    pub why: str,
+    pub focus_parts: Vec<str>,
+    pub hide_parts: Vec<str>,
+    pub explode_share: f64,
+}
+
+/// Complete specification of a print-ready technical sheet.
+pub struct PrintSheetDoc {
+    pub format: SheetFormat,
+    pub paper: PaperSize,
+    pub drawing_number: str,
+    pub revision: str,
+    pub scale_label: str,
+    pub date_label: str,
+    pub title: str,
+    pub question_lead: str,
+    pub projection: bm_iso_blueprint.Projection,
+    pub secondary_projection: bm_iso_blueprint.Projection,
+    pub parts: Vec<AuditPart>,
+    pub metrics: Vec<SheetMetric>,
+    pub part_rows: Vec<SheetPartRow>,
+    pub specs: Vec<SheetSpecRow>,
+    pub pins: Vec<CalloutPin>,
+    pub detail_callouts: Vec<DetailCallout>,
+    pub steps: Vec<SheetStep>,
+}
+
+/// Creates a minimal valid `PrintSheetDoc` with sensible default isometric projections.
+pub fn PrintSheetDoc.new(
+    format: SheetFormat,
+    paper: PaperSize,
+    drawing_number: str,
+    title: str,
+    question_lead: str,
+) -> PrintSheetDoc {
+    PrintSheetDoc {
+        format: format,
+        paper: paper,
+        drawing_number: drawing_number.clone(),
+        revision: "REV A",
+        scale_label: "1:2 ISO",
+        date_label: "2026-12",
+        title: title.clone(),
+        question_lead: question_lead.clone(),
+        projection: bm_iso_blueprint.Projection.new(
+            bm_iso_blueprint.Flat.new(180.0f64, 140.0f64),
+            1.5f64,
+            40.0f64,
+            30.0f64,
+        ),
+        secondary_projection: bm_iso_blueprint.Projection.new(
+            bm_iso_blueprint.Flat.new(90.0f64, 70.0f64),
+            0.9f64,
+            135.0f64,
+            24.0f64,
+        ),
+        parts: Vec.new<AuditPart>(),
+        metrics: Vec.new<SheetMetric>(),
+        part_rows: Vec.new<SheetPartRow>(),
+        specs: Vec.new<SheetSpecRow>(),
+        pins: Vec.new<CalloutPin>(),
+        detail_callouts: Vec.new<DetailCallout>(),
+        steps: Vec.new<SheetStep>(),
+    }
+}
+
+/// Verified fit summary returned when `validate_sheet_fit` succeeds.
+@derive(Copy, Eq, Show)
+pub struct SheetFit {
+    pub format: SheetFormat,
+    pub paper: PaperSize,
+    pub page_count: u64,
+    pub title_words: u64,
+    pub lead_words: u64,
+    pub estimated_height_mm: u64,
+    pub budget_height_mm: u64,
+}
+
+/// Fail-closed page-overflow validator verifying word, item, card, and millimeter height budgets fit exactly within `1` page (Poster/Drawing) or `2` pages (Detailed).
+pub fn validate_sheet_fit(doc: PrintSheetDoc) -> Result<SheetFit, SheetOverflow> {
+    let page_budget = SheetFormat.page_budget(doc.format)
+    let title_words = count_words(doc.title)
+    let lead_words = count_words(doc.question_lead)
+
+    let max_title_words = match doc.format {
+        .Poster => 14u64,
+        .Drawing => 16u64,
+        .Detailed => 18u64,
+    }
+    let max_lead_words = match doc.format {
+        .Poster => 36u64,
+        .Drawing => 30u64,
+        .Detailed => 45u64,
+    }
+    let max_metrics = 6u64
+    let max_parts = match doc.format {
+        .Poster => 16u64,
+        .Drawing => 20u64,
+        .Detailed => 24u64,
+    }
+    let max_pins = max_parts
+    let max_specs = match doc.format {
+        .Poster => 8u64,
+        .Drawing => 14u64,
+        .Detailed => 20u64,
+    }
+    let max_steps = match doc.format {
+        .Poster => 4u64,
+        .Drawing => 6u64,
+        .Detailed => 6u64,
+    }
+    let max_details = match doc.format {
+        .Poster => 0u64,
+        .Drawing => 2u64,
+        .Detailed => 4u64,
+    }
+    let max_step_words = 40u64
+
+    if title_words > max_title_words {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManyTitleWords,
+            actual: title_words,
+            limit: max_title_words,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if lead_words > max_lead_words {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManyLeadWords,
+            actual: lead_words,
+            limit: max_lead_words,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if doc.metrics.len() > max_metrics {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManyMetrics,
+            actual: doc.metrics.len(),
+            limit: max_metrics,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if doc.part_rows.len() > max_parts {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManyParts,
+            actual: doc.part_rows.len(),
+            limit: max_parts,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if doc.pins.len() > max_pins {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManyPins,
+            actual: doc.pins.len(),
+            limit: max_pins,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if doc.specs.len() > max_specs {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManySpecs,
+            actual: doc.specs.len(),
+            limit: max_specs,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if doc.steps.len() > max_steps {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManySteps,
+            actual: doc.steps.len(),
+            limit: max_steps,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    if doc.detail_callouts.len() > max_details {
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .TooManyDetailCrops,
+            actual: doc.detail_callouts.len(),
+            limit: max_details,
+            page_budget: page_budget,
+            estimated_pages: page_budget + 1u64,
+        })
+    }
+    for i in 0u64..doc.steps.len() {
+        let sw = count_words(doc.steps[i].why)
+        if sw > max_step_words {
+            return .Err(SheetOverflow {
+                format: doc.format,
+                kind: .TooManyStepWords,
+                actual: sw,
+                limit: max_step_words,
+                page_budget: page_budget,
+                estimated_pages: page_budget + 1u64,
+            })
+        }
+    }
+
+    // Millimeter vertical budget check against exact paper dimensions (10mm top + 10mm bottom margin per page).
+    let usable_per_page = std.f64.floor(PaperSize.height_mm(doc.paper) - 20.0f64).to_u64()
+    let budget_mm = usable_per_page * page_budget
+    let lead_lines = (lead_words + 11u64) / 12u64
+    let est_mm = match doc.format {
+        .Poster => {
+            // Header + lead + main hero figure (155mm) + 1-line parts legend (18mm).
+            24u64 + lead_lines * 5u64 + 155u64 + 18u64 + (doc.part_rows.len() / 8u64) * 8u64
+        },
+        .Drawing => {
+            // Border + main figure (120mm) + lower tables (parts/specs) + step strip (42mm) + title block (26mm).
+            let table_rows = if doc.part_rows.len() > doc.specs.len() {
+                doc.part_rows.len()
+            } else {
+                doc.specs.len()
+            }
+            let step_band = if doc.steps.len() > 0u64 { 40u64 } else { 0u64 }
+            18u64 + 112u64 + table_rows * 4u64 + step_band + 26u64
+        },
+        .Detailed => {
+            // Page 1: header (26mm) + main figure & metrics (128mm) + detail crops (54mm) + parts table.
+            // Page 2: step cards grid (2 cols, ~55mm per row) + full spec table.
+            let p1 = 26u64 + lead_lines * 4u64 + 120u64
+                + (if doc.detail_callouts.len() > 0u64 { 48u64 } else { 0u64 })
+                + (doc.part_rows.len() + 1u64) / 2u64 * 4u64
+            let step_rows = (doc.steps.len() + 1u64) / 2u64
+            let p2 = 18u64 + step_rows * 46u64 + (doc.specs.len() + 1u64) / 2u64 * 5u64
+            if p1 > usable_per_page {
+                return .Err(SheetOverflow {
+                    format: doc.format,
+                    kind: .PageBudgetExceeded,
+                    actual: p1,
+                    limit: usable_per_page,
+                    page_budget: page_budget,
+                    estimated_pages: page_budget + 1u64,
+                })
+            }
+            if p2 > usable_per_page {
+                return .Err(SheetOverflow {
+                    format: doc.format,
+                    kind: .PageBudgetExceeded,
+                    actual: p2,
+                    limit: usable_per_page,
+                    page_budget: page_budget,
+                    estimated_pages: page_budget + 1u64,
+                })
+            }
+            p1 + p2
+        },
+    }
+
+    if est_mm > budget_mm {
+        let est_pages = (est_mm + usable_per_page - 1u64) / usable_per_page
+        return .Err(SheetOverflow {
+            format: doc.format,
+            kind: .PageBudgetExceeded,
+            actual: est_mm,
+            limit: budget_mm,
+            page_budget: page_budget,
+            estimated_pages: if est_pages > page_budget { est_pages } else { page_budget + 1u64 },
+        })
+    }
+
+    .Ok(SheetFit {
+        format: doc.format,
+        paper: doc.paper,
+        page_count: page_budget,
+        title_words: title_words,
+        lead_words: lead_words,
+        estimated_height_mm: est_mm,
+        budget_height_mm: budget_mm,
+    })
+}
+
+// ============================================================================
+// Vector Assembly Projection & Print-Sheet SVG / HTML Emitters
+// ============================================================================
+
+priv fn validate_doc_inputs(doc: PrintSheetDoc) -> Result<(), AuditError> {
+    validate_text(doc.drawing_number)?
+    validate_text(doc.revision)?
+    validate_text(doc.scale_label)?
+    validate_text(doc.date_label)?
+    validate_text(doc.title)?
+    validate_text(doc.question_lead)?
+    validate_projection(doc.projection)?
+    validate_projection(doc.secondary_projection)?
+    validate_parts(doc.parts)?
+    for i in 0u64..doc.metrics.len() {
+        validate_text(doc.metrics[i].label)?
+        validate_text(doc.metrics[i].value)?
+        validate_text(doc.metrics[i].unit)?
+    }
+    for i in 0u64..doc.part_rows.len() {
+        validate_id(doc.part_rows[i].part_id, true)?
+        validate_text(doc.part_rows[i].name)?
+        validate_text(doc.part_rows[i].material)?
+    }
+    for i in 0u64..doc.specs.len() {
+        validate_text(doc.specs[i].label)?
+        validate_text(doc.specs[i].value)?
+    }
+    for i in 0u64..doc.pins.len() {
+        validate_id(doc.pins[i].part_id, true)?
+        validate_text(doc.pins[i].label)?
+        if !bm_iso_blueprint.Flat.is_finite(doc.pins[i].anchor) || !bm_iso_blueprint.Flat.is_finite(doc.pins[i].pos) {
+            return .Err(.NonFiniteNumber)
+        }
+    }
+    for i in 0u64..doc.steps.len() {
+        validate_text(doc.steps[i].title)?
+        validate_text(doc.steps[i].why)?
+        if !std.f64.is_finite(doc.steps[i].explode_share) {
+            return .Err(.NonFiniteNumber)
+        }
+        if doc.steps[i].explode_share < 0.0f64 || doc.steps[i].explode_share > 1.0f64 {
+            return .Err(.InvalidShare)
+        }
+    }
+    .Ok(())
+}
+
+priv fn fit_parts_projection(
+    parts: Vec<AuditPart>,
+    explode_share: f64,
+    width: f64,
+    height: f64,
+    pad: f64,
+    azimuth_deg: f64,
+    elevation_deg: f64,
+) -> Result<bm_iso_blueprint.Projection, AuditError> {
+    if parts.len() == 0u64 {
+        return .Ok(bm_iso_blueprint.Projection.new(
+            bm_iso_blueprint.Flat.new(width * 0.5f64, height * 0.5f64),
+            1.0f64,
+            azimuth_deg,
+            elevation_deg,
+        ))
+    }
+    let pts = Vec.with_capacity<bm_iso_blueprint.Point3>(parts.len() * 8u64)
+    for i in 0u64..parts.len() {
+        let moved = AuditShape.moved(AuditShape.duplicate(parts[i].shape), parts[i].move_vec, explode_share)
+        let bb = bounds_of(moved)
+        let cs = Aabb3.corners(bb)
+        for k in 0u64..8u64 {
+            pts.push(cs[k])
+        }
+    }
+    match bm_iso_blueprint.fit_projection(pts, width, height, pad, 0.0f64, azimuth_deg, elevation_deg) {
+        .Ok(p) => .Ok(p),
+        .Err(_) => .Err(.InvalidViewport),
+    }
+}
+
+priv fn push_iso_wireframe_part(
+    mut out: std.bytes.Bytes,
+    part: AuditPart,
+    explode_share: f64,
+    proj: bm_iso_blueprint.Projection,
+    style: PartLayerStyle,
+) -> Result<(), AuditError> {
+    if !style.visible {
+        return .Ok(())
+    }
+    let moved = AuditShape.moved(AuditShape.duplicate(part.shape), part.move_vec, explode_share)
+    out.push_str("<g class=\"sheet-part ")
+    out.push_str(style.css_class)
+    out.push_str("\" data-part=\"")
+    push_xml_escaped(mut out, part.id)
+    out.push_str("\" opacity=\"")
+    push_fixed(mut out, style.opacity, 2u64)?
+    out.push_str("\">")
+
+    match extract_tube_geom(AuditShape.duplicate(moved)) {
+        .Some(tg) => {
+            if tg.points.len() >= 2u64 {
+                out.push_str("<polyline fill=\"none\" stroke=\"")
+                out.push_str(style.stroke_color)
+                out.push_str("\" stroke-width=\"")
+                let sw = std.f64.max(style.stroke_width, tg.radius * proj.scale * 1.4f64)
+                push_fixed(mut out, std.f64.min(sw, 4.0f64), 2u64)?
+                out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"")
+                for k in 0u64..tg.points.len() {
+                    if k > 0u64 {
+                        out.push_byte(B_SPACE)
+                    }
+                    let f = bm_iso_blueprint.iso(tg.points[k], proj)
+                    push_fixed(mut out, f.x, 1u64)?
+                    out.push_byte(B_COMMA)
+                    push_fixed(mut out, f.y, 1u64)?
+                }
+                out.push_str("\"/>")
+            }
+        },
+        .None => {
+            let bb = bounds_of(moved)
+            let c = Aabb3.corners(bb)
+            let p: [bm_iso_blueprint.Flat; 8] = [
+                bm_iso_blueprint.iso(c[0u64], proj),
+                bm_iso_blueprint.iso(c[1u64], proj),
+                bm_iso_blueprint.iso(c[2u64], proj),
+                bm_iso_blueprint.iso(c[3u64], proj),
+                bm_iso_blueprint.iso(c[4u64], proj),
+                bm_iso_blueprint.iso(c[5u64], proj),
+                bm_iso_blueprint.iso(c[6u64], proj),
+                bm_iso_blueprint.iso(c[7u64], proj),
+            ]
+            // Draw top face, right/front visible faces as clean monochrome iso prism.
+            out.push_str("<polygon fill=\"")
+            out.push_str(style.fill_color)
+            out.push_str("\" stroke=\"")
+            out.push_str(style.stroke_color)
+            out.push_str("\" stroke-width=\"")
+            push_fixed(mut out, style.stroke_width, 2u64)?
+            out.push_str("\" points=\"")
+            push_fixed(mut out, p[4u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[4u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[5u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[5u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[6u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[6u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[7u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[7u64].y, 1u64)?
+            out.push_str("\"/>")
+            // Front-right & front-left walls.
+            out.push_str("<polygon fill=\"#dcdcdc\" stroke=\"")
+            out.push_str(style.stroke_color)
+            out.push_str("\" stroke-width=\"")
+            push_fixed(mut out, style.stroke_width, 2u64)?
+            out.push_str("\" points=\"")
+            push_fixed(mut out, p[1u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[1u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[2u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[2u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[6u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[6u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[5u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[5u64].y, 1u64)?
+            out.push_str("\"/>")
+            out.push_str("<polygon fill=\"#c8c8c8\" stroke=\"")
+            out.push_str(style.stroke_color)
+            out.push_str("\" stroke-width=\"")
+            push_fixed(mut out, style.stroke_width, 2u64)?
+            out.push_str("\" points=\"")
+            push_fixed(mut out, p[2u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[2u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[3u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[3u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[7u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[7u64].y, 1u64)?
+            out.push_byte(B_SPACE)
+            push_fixed(mut out, p[6u64].x, 1u64)?
+            out.push_byte(B_COMMA)
+            push_fixed(mut out, p[6u64].y, 1u64)?
+            out.push_str("\"/>")
+        },
+    }
+    out.push_str("</g>\n")
+    .Ok(())
+}
+
+priv fn render_figure_svg_inner(
+    mut out: std.bytes.Bytes,
+    parts: Vec<AuditPart>,
+    explode_share: f64,
+    view_box: Rect2,
+    proj: bm_iso_blueprint.Projection,
+    focus_ids: Vec<str>,
+    hide_ids: Vec<str>,
+    pins: Vec<CalloutPin>,
+    detail_callouts: Vec<DetailCallout>,
+) -> Result<(), AuditError> {
+    let ids = Vec.with_capacity<str>(parts.len())
+    for i in 0u64..parts.len() {
+        ids.push(parts[i].id.clone())
+    }
+    let styles = compute_layer_styles(ids, focus_ids, hide_ids)
+
+    // Painter-sort parts back-to-front by center depth at explode_share.
+    let n = parts.len()
+    let depths = Vec.with_capacity<f64>(n)
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let moved = AuditShape.moved(AuditShape.duplicate(parts[i].shape), parts[i].move_vec, explode_share)
+        depths.push(bm_iso_blueprint.depth_of(Aabb3.center(bounds_of(moved)), proj))
+        order.push(i)
+    }
+    for a in 1u64..n {
+        let key = order[a]
+        let kd = depths[key]
+        let b = a
+        while b > 0u64 && depths[order[b - 1u64]] > kd {
+            order[b] = order[b - 1u64]
+            b -= 1u64
+        }
+        order[b] = key
+    }
+
+    for k in 0u64..n {
+        let idx = order[k]
+        push_iso_wireframe_part(mut out, parts[idx], explode_share, proj, styles[idx])?
+    }
+
+    // Detail callout rings (A, B, ...) for Detailed format.
+    for di in 0u64..detail_callouts.len() {
+        let dc = detail_callouts[di]
+        let fboxes = Vec.new<Rect2>()
+        for pi in 0u64..parts.len() {
+            if str_vec_contains(dc.focus_parts, parts[pi].id) {
+                let moved = AuditShape.moved(AuditShape.duplicate(parts[pi].shape), parts[pi].move_vec, explode_share)
+                let (sb, _, _) = screen_box_and_depth(bounds_of(moved), proj)
+                fboxes.push(sb)
+            }
+        }
+        if fboxes.len() > 0u64 {
+            let u = fboxes[0u64]
+            for fi in 1u64..fboxes.len() {
+                u = Rect2.union(u, fboxes[fi])
+            }
+            let c = Rect2.center(u)
+            let rad = std.f64.max(8.0f64, std.f64.sqrt(u.w * u.w + u.h * u.h) * 0.55f64)
+            out.push_str("<g class=\"detail-ring\" data-detail=\"")
+            push_xml_escaped(mut out, dc.letter)
+            out.push_str("\"><circle cx=\"")
+            push_fixed(mut out, c.x, 1u64)?
+            out.push_str("\" cy=\"")
+            push_fixed(mut out, c.y, 1u64)?
+            out.push_str("\" r=\"")
+            push_fixed(mut out, rad, 1u64)?
+            out.push_str("\" fill=\"none\" stroke=\"#111111\" stroke-width=\"0.9\" stroke-dasharray=\"3,2\"/>")
+            out.push_str("<circle cx=\"")
+            push_fixed(mut out, c.x + rad * 0.72f64, 1u64)?
+            out.push_str("\" cy=\"")
+            push_fixed(mut out, c.y - rad * 0.72f64, 1u64)?
+            out.push_str("\" r=\"6.5\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"1\"/>")
+            out.push_str("<text x=\"")
+            push_fixed(mut out, c.x + rad * 0.72f64, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, c.y - rad * 0.72f64 + 2.5f64, 1u64)?
+            out.push_str("\" text-anchor=\"middle\" font-size=\"7.5\" font-weight=\"700\" fill=\"#111111\">")
+            push_xml_escaped(mut out, dc.letter)
+            out.push_str("</text></g>\n")
+        }
+    }
+
+    // Relaxed numbered callout pins + leader hairlines.
+    if pins.len() > 0u64 {
+        let relaxed = relax_pins_in_bounds(pins, view_box, 10.0f64, 16.0f64, 48u64)?
+        for pi in 0u64..relaxed.len() {
+            let pin = relaxed[pi]
+            out.push_str("<g class=\"callout-pin\" data-pin=\"")
+            out.push_u64(pin.number)
+            out.push_str("\"><line class=\"pin-leader\" x1=\"")
+            push_fixed(mut out, pin.anchor.x, 1u64)?
+            out.push_str("\" y1=\"")
+            push_fixed(mut out, pin.anchor.y, 1u64)?
+            out.push_str("\" x2=\"")
+            push_fixed(mut out, pin.pos.x, 1u64)?
+            out.push_str("\" y2=\"")
+            push_fixed(mut out, pin.pos.y, 1u64)?
+            out.push_str("\" stroke=\"#111111\" stroke-width=\"0.6\"/>")
+            out.push_str("<circle cx=\"")
+            push_fixed(mut out, pin.anchor.x, 1u64)?
+            out.push_str("\" cy=\"")
+            push_fixed(mut out, pin.anchor.y, 1u64)?
+            out.push_str("\" r=\"1.6\" fill=\"#111111\"/>")
+            out.push_str("<circle cx=\"")
+            push_fixed(mut out, pin.pos.x, 1u64)?
+            out.push_str("\" cy=\"")
+            push_fixed(mut out, pin.pos.y, 1u64)?
+            out.push_str("\" r=\"6.2\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"1\"/>")
+            out.push_str("<text x=\"")
+            push_fixed(mut out, pin.pos.x, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, pin.pos.y + 2.4f64, 1u64)?
+            out.push_str("\" text-anchor=\"middle\" font-size=\"7\" font-weight=\"700\" fill=\"#111111\">")
+            out.push_u64(pin.number)
+            out.push_str("</text></g>\n")
+        }
+    }
+    .Ok(())
+}
+
+priv fn build_figure_svg_tag(
+    parts: Vec<AuditPart>,
+    explode_share: f64,
+    vb: Rect2,
+    proj: bm_iso_blueprint.Projection,
+    focus_ids: Vec<str>,
+    hide_ids: Vec<str>,
+    pins: Vec<CalloutPin>,
+    detail_callouts: Vec<DetailCallout>,
+    class_name: str,
+) -> Result<str, AuditError> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg class=\"")
+    out.push_str(class_name)
+    out.push_str("\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
+    push_fixed(mut out, vb.x, 1u64)?
+    out.push_byte(B_SPACE)
+    push_fixed(mut out, vb.y, 1u64)?
+    out.push_byte(B_SPACE)
+    push_fixed(mut out, vb.w, 1u64)?
+    out.push_byte(B_SPACE)
+    push_fixed(mut out, vb.h, 1u64)?
+    out.push_str("\">\n")
+    render_figure_svg_inner(
+        mut out,
+        parts,
+        explode_share,
+        vb,
+        proj,
+        focus_ids,
+        hide_ids,
+        pins,
+        detail_callouts,
+    )?
+    out.push_str("</svg>")
+    bytes_to_str(out)
+}
+
+priv fn compute_detail_crop_vb(
+    doc: PrintSheetDoc,
+    dc: DetailCallout,
+    main_vb: Rect2,
+    proj: bm_iso_blueprint.Projection,
+) -> Result<Rect2, AuditError> {
+    let fboxes = Vec.new<Rect2>()
+    for pi in 0u64..doc.parts.len() {
+        if str_vec_contains(dc.focus_parts, doc.parts[pi].id) {
+            let (sb, _, _) = screen_box_and_depth(bounds_of(AuditShape.duplicate(doc.parts[pi].shape)), proj)
+            fboxes.push(sb)
+        }
+    }
+    if fboxes.len() == 0u64 {
+        return .Ok(main_vb)
+    }
+    focus_crop(main_vb, fboxes, 1.45f64, 0.20f64, MIN_FOCUS_WIDTH_RATIO)
+}
+
+/// Renders a self-contained, zero-CDN, monochrome-print-ready HTML+SVG sheet after fail-closed fit validation.
+pub fn render_print_sheet_html(doc: PrintSheetDoc) -> Result<str, AuditError> {
+    validate_doc_inputs(doc)?
+    match validate_sheet_fit(doc) {
+        .Err(ov) => return .Err(.SheetOverflow { overflow: ov }),
+        .Ok(_) => {},
+    }
+
+    let pw = PaperSize.width_mm(doc.paper)
+    let ph = PaperSize.height_mm(doc.paper)
+    let main_vb = Rect2.new(0.0f64, 0.0f64, 360.0f64, 240.0f64)
+    let main_proj = fit_parts_projection(
+        doc.parts,
+        0.0f64,
+        main_vb.w,
+        main_vb.h,
+        24.0f64,
+        doc.projection.azimuth_deg,
+        doc.projection.elevation_deg,
+    )?
+    let empty_ids = Vec.new<str>()
+    let empty_pins = Vec.new<CalloutPin>()
+    let empty_details = Vec.new<DetailCallout>()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n<title>")
+    push_xml_escaped(mut out, doc.title)
+    out.push_str("</title>\n<style>\n@page{size:")
+    push_fixed(mut out, pw, 1u64)?
+    out.push_str("mm ")
+    push_fixed(mut out, ph, 1u64)?
+    out.push_str("mm;margin:0;}\n*{box-sizing:border-box;}\nbody{margin:0;background:#e5e5e5;color:#111111;font-family:ui-sans-serif,-apple-system,Helvetica,Arial,sans-serif;}\n")
+    out.push_str(".sheet-page{width:")
+    push_fixed(mut out, pw, 1u64)?
+    out.push_str("mm;height:")
+    push_fixed(mut out, ph, 1u64)?
+    out.push_str("mm;margin:6mm auto;padding:10mm;background:#ffffff;border:0.35mm solid #111111;display:flex;flex-direction:column;gap:4mm;overflow:hidden;page-break-after:always;}\n")
+    out.push_str("@media print{body{background:#ffffff;}.sheet-page{margin:0;border:none;}}\n")
+    out.push_str(".mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;}\n")
+    out.push_str("h1{margin:0;font-size:17pt;line-height:1.1;letter-spacing:-0.01em;}\n")
+    out.push_str(".lead{margin:0;font-size:9.5pt;line-height:1.35;color:#333333;}\n")
+    out.push_str(".poster-grid{display:grid;grid-template-columns:46mm 1fr;gap:4mm;flex:1;min-height:0;}\n")
+    out.push_str(".metrics-col{display:flex;flex-direction:column;gap:3mm;border-right:0.3mm solid #111111;padding-right:3.5mm;}\n")
+    out.push_str(".metric-box{border-top:0.3mm solid #111111;padding-top:1.5mm;}\n")
+    out.push_str(".metric-val{font-size:18pt;font-weight:700;line-height:1.05;}\n")
+    out.push_str(".metric-lbl{font-size:7.5pt;text-transform:uppercase;letter-spacing:0.06em;color:#444444;}\n")
+    out.push_str(".figure-frame{border:0.3mm solid #111111;background:#fafafa;display:flex;align-items:center;justify-content:center;padding:2mm;}\n")
+    out.push_str(".figure-frame svg{width:100%;height:100%;display:block;}\n")
+    out.push_str(".legend-line{border-top:0.35mm solid #111111;padding-top:2mm;font-size:7.5pt;display:flex;flex-wrap:wrap;gap:3mm;}\n")
+    out.push_str(".drawing-mid{display:grid;grid-template-columns:1fr 56mm;gap:3.5mm;flex:1;min-height:0;}\n")
+    out.push_str(".side-col{display:flex;flex-direction:column;gap:3mm;}\n")
+    out.push_str(".tbl{width:100%;border-collapse:collapse;font-size:7.5pt;}\n")
+    out.push_str(".tbl th,.tbl td{border:0.25mm solid #222222;padding:1mm 1.5mm;text-align:left;}\n")
+    out.push_str(".tbl th{background:#efefef;text-transform:uppercase;font-size:6.8pt;letter-spacing:0.05em;}\n")
+    out.push_str(".step-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(26mm,1fr));gap:2.5mm;}\n")
+    out.push_str(".step-card{border:0.25mm solid #111111;padding:1.8mm;display:flex;flex-direction:column;gap:1.2mm;}\n")
+    out.push_str(".step-card h3{margin:0;font-size:8pt;}\n")
+    out.push_str(".step-card p{margin:0;font-size:7pt;line-height:1.3;color:#333333;}\n")
+    out.push_str(".title-block{border:0.4mm solid #111111;display:grid;grid-template-columns:2fr 1fr 1fr 1fr;font-size:7.5pt;}\n")
+    out.push_str(".title-block div{border-left:0.25mm solid #111111;padding:1.5mm 2mm;}\n")
+    out.push_str(".title-block div:first-child{border-left:none;}\n")
+    out.push_str(".detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(40mm,1fr));gap:3mm;}\n")
+    out.push_str(".steps-grid-p2{display:grid;grid-template-columns:1fr 1fr;gap:3.5mm;}\n")
+    out.push_str("</style>\n</head>\n<body data-format=\"")
+    out.push_str(SheetFormat.name(doc.format))
+    out.push_str("\" data-paper=\"")
+    out.push_str(PaperSize.name(doc.paper))
+    out.push_str("\">\n")
+
+    match doc.format {
+        .Poster => {
+            out.push_str("<section class=\"sheet-page\" data-page=\"1\" data-pages=\"1\">\n")
+            out.push_str("<header><h1>")
+            push_xml_escaped(mut out, doc.title)
+            out.push_str("</h1><p class=\"lead\">")
+            push_xml_escaped(mut out, doc.question_lead)
+            out.push_str("</p></header>\n")
+            out.push_str("<div class=\"poster-grid\">\n<aside class=\"metrics-col\">\n")
+            for i in 0u64..doc.metrics.len() {
+                let m = doc.metrics[i]
+                out.push_str("<div class=\"metric-box\"><div class=\"metric-val mono\">")
+                push_xml_escaped(mut out, m.value)
+                if m.unit.len() > 0u64 {
+                    out.push_byte(B_SPACE)
+                    push_xml_escaped(mut out, m.unit)
+                }
+                out.push_str("</div><div class=\"metric-lbl\">")
+                push_xml_escaped(mut out, m.label)
+                out.push_str("</div></div>\n")
+            }
+            out.push_str("</aside>\n<div class=\"figure-frame\">\n")
+            let fig = build_figure_svg_tag(
+                doc.parts,
+                0.0f64,
+                main_vb,
+                main_proj,
+                empty_ids,
+                empty_ids,
+                doc.pins,
+                empty_details,
+                "main-figure",
+            )?
+            out.push_str(fig)
+            out.push_str("\n</div>\n</div>\n")
+            out.push_str("<footer class=\"legend-line mono\">")
+            for i in 0u64..doc.part_rows.len() {
+                let pr = doc.part_rows[i]
+                out.push_str("<span><strong>[")
+                out.push_u64(pr.number)
+                out.push_str("]</strong> ")
+                push_xml_escaped(mut out, pr.name)
+                out.push_str("</span>")
+            }
+            out.push_str("</footer>\n</section>\n")
+        },
+        .Drawing => {
+            out.push_str("<section class=\"sheet-page\" data-page=\"1\" data-pages=\"1\">\n")
+            out.push_str("<div class=\"drawing-mid\">\n<div class=\"figure-frame\">\n")
+            let fig = build_figure_svg_tag(
+                doc.parts,
+                0.0f64,
+                main_vb,
+                main_proj,
+                empty_ids,
+                empty_ids,
+                doc.pins,
+                empty_details,
+                "main-figure",
+            )?
+            out.push_str(fig)
+            out.push_str("\n</div>\n<aside class=\"side-col\">\n")
+            // Secondary pose inset.
+            let inset_vb = Rect2.new(0.0f64, 0.0f64, 180.0f64, 110.0f64)
+            let sec_proj = fit_parts_projection(
+                doc.parts,
+                0.35f64,
+                inset_vb.w,
+                inset_vb.h,
+                14.0f64,
+                doc.secondary_projection.azimuth_deg,
+                doc.secondary_projection.elevation_deg,
+            )?
+            out.push_str("<div class=\"figure-frame\" data-inset=\"secondary-pose\">\n")
+            let inset_svg = build_figure_svg_tag(
+                doc.parts,
+                0.35f64,
+                inset_vb,
+                sec_proj,
+                empty_ids,
+                empty_ids,
+                empty_pins,
+                empty_details,
+                "secondary-inset",
+            )?
+            out.push_str(inset_svg)
+            out.push_str("\n</div>\n")
+            // Parts list.
+            out.push_str("<table class=\"tbl\"><thead><tr><th>#</th><th>Part</th><th>Qty</th></tr></thead><tbody>")
+            for i in 0u64..doc.part_rows.len() {
+                let pr = doc.part_rows[i]
+                out.push_str("<tr><td class=\"mono\">")
+                out.push_u64(pr.number)
+                out.push_str("</td><td>")
+                push_xml_escaped(mut out, pr.name)
+                out.push_str("</td><td class=\"mono\">")
+                out.push_u64(pr.qty)
+                out.push_str("</td></tr>")
+            }
+            out.push_str("</tbody></table>\n")
+            // Spec table.
+            if doc.specs.len() > 0u64 {
+                out.push_str("<table class=\"tbl\"><thead><tr><th>Spec</th><th>Value</th></tr></thead><tbody>")
+                for i in 0u64..doc.specs.len() {
+                    out.push_str("<tr><td>")
+                    push_xml_escaped(mut out, doc.specs[i].label)
+                    out.push_str("</td><td class=\"mono\">")
+                    push_xml_escaped(mut out, doc.specs[i].value)
+                    out.push_str("</td></tr>")
+                }
+                out.push_str("</tbody></table>\n")
+            }
+            out.push_str("</aside>\n</div>\n")
+            // Step strip with focused parts lit & background dimmed.
+            if doc.steps.len() > 0u64 {
+                out.push_str("<div class=\"step-strip\">\n")
+                let step_vb = Rect2.new(0.0f64, 0.0f64, 140.0f64, 90.0f64)
+                for i in 0u64..doc.steps.len() {
+                    let st = doc.steps[i]
+                    let sp = fit_parts_projection(
+                        doc.parts,
+                        st.explode_share,
+                        step_vb.w,
+                        step_vb.h,
+                        10.0f64,
+                        doc.projection.azimuth_deg,
+                        doc.projection.elevation_deg,
+                    )?
+                    let st_svg = build_figure_svg_tag(
+                        doc.parts,
+                        st.explode_share,
+                        step_vb,
+                        sp,
+                        st.focus_parts,
+                        st.hide_parts,
+                        empty_pins,
+                        empty_details,
+                        "step-still",
+                    )?
+                    out.push_str("<div class=\"step-card\"><h3>")
+                    out.push_u64(st.number)
+                    out.push_str(". ")
+                    push_xml_escaped(mut out, st.title)
+                    out.push_str("</h3>")
+                    out.push_str(st_svg)
+                    out.push_str("</div>\n")
+                }
+                out.push_str("</div>\n")
+            }
+            // Engineering title block.
+            out.push_str("<footer class=\"title-block mono\">")
+            out.push_str("<div><strong>")
+            push_xml_escaped(mut out, doc.title)
+            out.push_str("</strong></div><div>DWG ")
+            push_xml_escaped(mut out, doc.drawing_number)
+            out.push_str(" / ")
+            push_xml_escaped(mut out, doc.revision)
+            out.push_str("</div><div>SCALE ")
+            push_xml_escaped(mut out, doc.scale_label)
+            out.push_str("</div><div>SHEET 1 OF 1 · ")
+            push_xml_escaped(mut out, doc.date_label)
+            out.push_str("</div></footer>\n</section>\n")
+        },
+        .Detailed => {
+            // Page 1: main figure + numbered pins + lettered detail callout rings + metrics + parts + cropped close-ups.
+            out.push_str("<section class=\"sheet-page\" data-page=\"1\" data-pages=\"2\">\n")
+            out.push_str("<header><h1>")
+            push_xml_escaped(mut out, doc.title)
+            out.push_str("</h1><p class=\"lead\">")
+            push_xml_escaped(mut out, doc.question_lead)
+            out.push_str("</p></header>\n")
+            out.push_str("<div class=\"drawing-mid\">\n<div class=\"figure-frame\">\n")
+            let fig = build_figure_svg_tag(
+                doc.parts,
+                0.0f64,
+                main_vb,
+                main_proj,
+                empty_ids,
+                empty_ids,
+                doc.pins,
+                doc.detail_callouts,
+                "main-figure",
+            )?
+            out.push_str(fig)
+            out.push_str("\n</div>\n<aside class=\"side-col\">\n")
+            for i in 0u64..doc.metrics.len() {
+                let m = doc.metrics[i]
+                out.push_str("<div class=\"metric-box\"><div class=\"metric-val mono\">")
+                push_xml_escaped(mut out, m.value)
+                if m.unit.len() > 0u64 {
+                    out.push_byte(B_SPACE)
+                    push_xml_escaped(mut out, m.unit)
+                }
+                out.push_str("</div><div class=\"metric-lbl\">")
+                push_xml_escaped(mut out, m.label)
+                out.push_str("</div></div>\n")
+            }
+            out.push_str("<table class=\"tbl\"><thead><tr><th>#</th><th>Part</th><th>Mat</th></tr></thead><tbody>")
+            for i in 0u64..doc.part_rows.len() {
+                let pr = doc.part_rows[i]
+                out.push_str("<tr><td class=\"mono\">")
+                out.push_u64(pr.number)
+                out.push_str("</td><td>")
+                push_xml_escaped(mut out, pr.name)
+                out.push_str("</td><td>")
+                push_xml_escaped(mut out, pr.material)
+                out.push_str("</td></tr>")
+            }
+            out.push_str("</tbody></table>\n</aside>\n</div>\n")
+            if doc.detail_callouts.len() > 0u64 {
+                out.push_str("<div class=\"detail-grid\">\n")
+                for di in 0u64..doc.detail_callouts.len() {
+                    let dc = doc.detail_callouts[di]
+                    let crop_vb = compute_detail_crop_vb(doc, dc, main_vb, main_proj)?
+                    let crop_svg = build_figure_svg_tag(
+                        doc.parts,
+                        0.0f64,
+                        crop_vb,
+                        main_proj,
+                        dc.focus_parts,
+                        empty_ids,
+                        empty_pins,
+                        empty_details,
+                        "detail-crop",
+                    )?
+                    out.push_str("<div class=\"step-card\" data-detail-crop=\"")
+                    push_xml_escaped(mut out, dc.letter)
+                    out.push_str("\"><h3 class=\"mono\">DETAIL ")
+                    push_xml_escaped(mut out, dc.letter)
+                    out.push_str(" · ")
+                    push_xml_escaped(mut out, dc.title)
+                    out.push_str("</h3>")
+                    out.push_str(crop_svg)
+                    out.push_str("</div>\n")
+                }
+                out.push_str("</div>\n")
+            }
+            out.push_str("<footer class=\"title-block mono\"><div>DWG ")
+            push_xml_escaped(mut out, doc.drawing_number)
+            out.push_str("</div><div>")
+            push_xml_escaped(mut out, doc.revision)
+            out.push_str("</div><div>")
+            push_xml_escaped(mut out, doc.scale_label)
+            out.push_str("</div><div>SHEET 1 OF 2</div></footer>\n</section>\n")
+
+            // Page 2: step cards with lit focus stills, why explanation, and full spec table.
+            out.push_str("<section class=\"sheet-page\" data-page=\"2\" data-pages=\"2\">\n")
+            out.push_str("<header><h1>Assembly Sequence &amp; Specifications</h1></header>\n")
+            out.push_str("<div class=\"steps-grid-p2\">\n")
+            let step_vb = Rect2.new(0.0f64, 0.0f64, 180.0f64, 110.0f64)
+            for i in 0u64..doc.steps.len() {
+                let st = doc.steps[i]
+                let sp = fit_parts_projection(
+                    doc.parts,
+                    st.explode_share,
+                    step_vb.w,
+                    step_vb.h,
+                    12.0f64,
+                    doc.projection.azimuth_deg,
+                    doc.projection.elevation_deg,
+                )?
+                let st_svg = build_figure_svg_tag(
+                    doc.parts,
+                    st.explode_share,
+                    step_vb,
+                    sp,
+                    st.focus_parts,
+                    st.hide_parts,
+                    empty_pins,
+                    empty_details,
+                    "step-still",
+                )?
+                out.push_str("<article class=\"step-card\" data-step=\"")
+                out.push_u64(st.number)
+                out.push_str("\"><h3>Step ")
+                out.push_u64(st.number)
+                out.push_str(": ")
+                push_xml_escaped(mut out, st.title)
+                out.push_str("</h3>")
+                out.push_str(st_svg)
+                out.push_str("<p class=\"step-why\"><strong>Why:</strong> ")
+                push_xml_escaped(mut out, st.why)
+                out.push_str("</p></article>\n")
+            }
+            out.push_str("</div>\n")
+            out.push_str("<table class=\"tbl\"><thead><tr><th>Specification</th><th>Value</th></tr></thead><tbody>")
+            for i in 0u64..doc.specs.len() {
+                out.push_str("<tr><td>")
+                push_xml_escaped(mut out, doc.specs[i].label)
+                out.push_str("</td><td class=\"mono\">")
+                push_xml_escaped(mut out, doc.specs[i].value)
+                out.push_str("</td></tr>")
+            }
+            out.push_str("</tbody></table>\n")
+            out.push_str("<footer class=\"title-block mono\"><div>DWG ")
+            push_xml_escaped(mut out, doc.drawing_number)
+            out.push_str("</div><div>")
+            push_xml_escaped(mut out, doc.revision)
+            out.push_str("</div><div>")
+            push_xml_escaped(mut out, doc.date_label)
+            out.push_str("</div><div>SHEET 2 OF 2</div></footer>\n</section>\n")
+        },
+    }
+
+    out.push_str("</body>\n</html>\n")
+    bytes_to_str(out)
+}
+
+/// Renders a standalone, zero-CDN, monochrome-print-ready vector `<svg>` sheet after fail-closed fit validation.
+pub fn render_print_sheet_svg(doc: PrintSheetDoc) -> Result<str, AuditError> {
+    validate_doc_inputs(doc)?
+    let fit = match validate_sheet_fit(doc) {
+        .Err(ov) => return .Err(.SheetOverflow { overflow: ov }),
+        .Ok(f) => f,
+    }
+
+    let pw = PaperSize.width_mm(doc.paper)
+    let ph = PaperSize.height_mm(doc.paper)
+    let gap_mm = 8.0f64
+    let total_h = if fit.page_count == 2u64 { 2.0f64 * ph + gap_mm } else { ph }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_fixed(mut out, pw, 1u64)?
+    out.push_str("mm\" height=\"")
+    push_fixed(mut out, total_h, 1u64)?
+    out.push_str("mm\" viewBox=\"0 0 ")
+    push_fixed(mut out, pw, 1u64)?
+    out.push_byte(B_SPACE)
+    push_fixed(mut out, total_h, 1u64)?
+    out.push_str("\" data-format=\"")
+    out.push_str(SheetFormat.name(doc.format))
+    out.push_str("\" data-paper=\"")
+    out.push_str(PaperSize.name(doc.paper))
+    out.push_str("\" data-pages=\"")
+    out.push_u64(fit.page_count)
+    out.push_str("\">\n")
+
+    let empty_ids = Vec.new<str>()
+    let empty_pins = Vec.new<CalloutPin>()
+    let empty_details = Vec.new<DetailCallout>()
+
+    // Page 1 sheet border.
+    out.push_str("<g class=\"svg-page\" data-page=\"1\">\n")
+    out.push_str("<rect x=\"0\" y=\"0\" width=\"")
+    push_fixed(mut out, pw, 1u64)?
+    out.push_str("\" height=\"")
+    push_fixed(mut out, ph, 1u64)?
+    out.push_str("\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"0.4\"/>\n")
+    out.push_str("<rect x=\"8\" y=\"8\" width=\"")
+    push_fixed(mut out, pw - 16.0f64, 1u64)?
+    out.push_str("\" height=\"")
+    push_fixed(mut out, ph - 16.0f64, 1u64)?
+    out.push_str("\" fill=\"none\" stroke=\"#111111\" stroke-width=\"0.3\"/>\n")
+
+    // Title & lead.
+    out.push_str("<text x=\"12\" y=\"19\" font-family=\"ui-sans-serif,Helvetica,Arial,sans-serif\" font-size=\"6.5\" font-weight=\"700\" fill=\"#111111\">")
+    push_xml_escaped(mut out, doc.title)
+    out.push_str("</text>\n")
+    out.push_str("<text x=\"12\" y=\"25\" font-family=\"ui-sans-serif,Helvetica,Arial,sans-serif\" font-size=\"3.2\" fill=\"#444444\">")
+    push_xml_escaped(mut out, doc.question_lead)
+    out.push_str("</text>\n")
+
+    // Main figure viewport nested SVG in mm coordinates.
+    let fig_x = match doc.format {
+        .Poster => 58.0f64,
+        .Drawing => 12.0f64,
+        .Detailed => 12.0f64,
+    }
+    let fig_y = 30.0f64
+    let fig_w = match doc.format {
+        .Poster => pw - 70.0f64,
+        .Drawing => pw - 76.0f64,
+        .Detailed => pw - 76.0f64,
+    }
+    let fig_h = match doc.format {
+        .Poster => ph - 62.0f64,
+        .Drawing => 142.0f64,
+        .Detailed => 136.0f64,
+    }
+    let main_vb = Rect2.new(0.0f64, 0.0f64, 360.0f64, 240.0f64)
+    let main_proj = fit_parts_projection(
+        doc.parts,
+        0.0f64,
+        main_vb.w,
+        main_vb.h,
+        24.0f64,
+        doc.projection.azimuth_deg,
+        doc.projection.elevation_deg,
+    )?
+    out.push_str("<rect x=\"")
+    push_fixed(mut out, fig_x, 1u64)?
+    out.push_str("\" y=\"")
+    push_fixed(mut out, fig_y, 1u64)?
+    out.push_str("\" width=\"")
+    push_fixed(mut out, fig_w, 1u64)?
+    out.push_str("\" height=\"")
+    push_fixed(mut out, fig_h, 1u64)?
+    out.push_str("\" fill=\"#fafafa\" stroke=\"#111111\" stroke-width=\"0.3\"/>\n")
+    out.push_str("<svg x=\"")
+    push_fixed(mut out, fig_x, 1u64)?
+    out.push_str("\" y=\"")
+    push_fixed(mut out, fig_y, 1u64)?
+    out.push_str("\" width=\"")
+    push_fixed(mut out, fig_w, 1u64)?
+    out.push_str("\" height=\"")
+    push_fixed(mut out, fig_h, 1u64)?
+    out.push_str("\" viewBox=\"0 0 360 240\">\n")
+    let details_p1 = match doc.format {
+        .Detailed => doc.detail_callouts,
+        _ => empty_details,
+    }
+    render_figure_svg_inner(
+        mut out,
+        doc.parts,
+        0.0f64,
+        main_vb,
+        main_proj,
+        empty_ids,
+        empty_ids,
+        doc.pins,
+        details_p1,
+    )?
+    out.push_str("</svg>\n")
+
+    // Metrics column (Poster left / Detailed right).
+    if doc.format == .Poster || doc.format == .Detailed {
+        let mx = if doc.format == .Poster { 12.0f64 } else { pw - 60.0f64 }
+        for i in 0u64..doc.metrics.len() {
+            let my = 36.0f64 + i.to_f64() * 18.0f64
+            let m = doc.metrics[i]
+            out.push_str("<line x1=\"")
+            push_fixed(mut out, mx, 1u64)?
+            out.push_str("\" y1=\"")
+            push_fixed(mut out, my - 5.0f64, 1u64)?
+            out.push_str("\" x2=\"")
+            push_fixed(mut out, mx + 44.0f64, 1u64)?
+            out.push_str("\" y2=\"")
+            push_fixed(mut out, my - 5.0f64, 1u64)?
+            out.push_str("\" stroke=\"#111111\" stroke-width=\"0.25\"/>")
+            out.push_str("<text x=\"")
+            push_fixed(mut out, mx, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, my + 2.0f64, 1u64)?
+            out.push_str("\" font-family=\"ui-monospace,Menlo,monospace\" font-size=\"6.2\" font-weight=\"700\" fill=\"#111111\">")
+            push_xml_escaped(mut out, m.value)
+            if m.unit.len() > 0u64 {
+                out.push_byte(B_SPACE)
+                push_xml_escaped(mut out, m.unit)
+            }
+            out.push_str("</text><text x=\"")
+            push_fixed(mut out, mx, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, my + 7.0f64, 1u64)?
+            out.push_str("\" font-family=\"ui-sans-serif,Helvetica,sans-serif\" font-size=\"2.7\" fill=\"#444444\">")
+            push_xml_escaped(mut out, m.label)
+            out.push_str("</text>\n")
+        }
+    }
+
+    // Drawing secondary inset & title block.
+    if doc.format == .Drawing {
+        let ix = pw - 60.0f64
+        let iy = 30.0f64
+        let inset_vb = Rect2.new(0.0f64, 0.0f64, 180.0f64, 110.0f64)
+        let sec_proj = fit_parts_projection(
+            doc.parts,
+            0.35f64,
+            inset_vb.w,
+            inset_vb.h,
+            14.0f64,
+            doc.secondary_projection.azimuth_deg,
+            doc.secondary_projection.elevation_deg,
+        )?
+        out.push_str("<rect x=\"")
+        push_fixed(mut out, ix, 1u64)?
+        out.push_str("\" y=\"")
+        push_fixed(mut out, iy, 1u64)?
+        out.push_str("\" width=\"48\" height=\"32\" fill=\"#fafafa\" stroke=\"#111111\" stroke-width=\"0.25\"/>\n")
+        out.push_str("<svg x=\"")
+        push_fixed(mut out, ix, 1u64)?
+        out.push_str("\" y=\"")
+        push_fixed(mut out, iy, 1u64)?
+        out.push_str("\" width=\"48\" height=\"32\" viewBox=\"0 0 180 110\">\n")
+        render_figure_svg_inner(
+            mut out,
+            doc.parts,
+            0.35f64,
+            inset_vb,
+            sec_proj,
+            empty_ids,
+            empty_ids,
+            empty_pins,
+            empty_details,
+        )?
+        out.push_str("</svg>\n")
+    }
+
+    // Footer title block on page 1.
+    let fy = ph - 20.0f64
+    out.push_str("<rect x=\"12\" y=\"")
+    push_fixed(mut out, fy, 1u64)?
+    out.push_str("\" width=\"")
+    push_fixed(mut out, pw - 24.0f64, 1u64)?
+    out.push_str("\" height=\"10\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"0.35\"/>\n")
+    out.push_str("<text x=\"15\" y=\"")
+    push_fixed(mut out, fy + 6.4f64, 1u64)?
+    out.push_str("\" font-family=\"ui-monospace,Menlo,monospace\" font-size=\"3.2\" fill=\"#111111\">DWG ")
+    push_xml_escaped(mut out, doc.drawing_number)
+    out.push_str(" · ")
+    push_xml_escaped(mut out, doc.revision)
+    out.push_str(" · SCALE ")
+    push_xml_escaped(mut out, doc.scale_label)
+    out.push_str(" · SHEET 1 OF ")
+    out.push_u64(fit.page_count)
+    out.push_str("</text>\n</g>\n")
+
+    // Page 2 for Detailed format.
+    if doc.format == .Detailed {
+        let p2y = ph + gap_mm
+        out.push_str("<g class=\"svg-page\" data-page=\"2\" transform=\"translate(0,")
+        push_fixed(mut out, p2y, 1u64)?
+        out.push_str(")\">\n")
+        out.push_str("<rect x=\"0\" y=\"0\" width=\"")
+        push_fixed(mut out, pw, 1u64)?
+        out.push_str("\" height=\"")
+        push_fixed(mut out, ph, 1u64)?
+        out.push_str("\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"0.4\"/>\n")
+        out.push_str("<rect x=\"8\" y=\"8\" width=\"")
+        push_fixed(mut out, pw - 16.0f64, 1u64)?
+        out.push_str("\" height=\"")
+        push_fixed(mut out, ph - 16.0f64, 1u64)?
+        out.push_str("\" fill=\"none\" stroke=\"#111111\" stroke-width=\"0.3\"/>\n")
+        out.push_str("<text x=\"12\" y=\"19\" font-family=\"ui-sans-serif,Helvetica,Arial,sans-serif\" font-size=\"5.5\" font-weight=\"700\" fill=\"#111111\">Assembly Sequence &amp; Specifications</text>\n")
+
+        let step_vb = Rect2.new(0.0f64, 0.0f64, 180.0f64, 110.0f64)
+        let card_w = (pw - 28.0f64) * 0.5f64
+        for i in 0u64..doc.steps.len() {
+            let st = doc.steps[i]
+            let col = i % 2u64
+            let row = i / 2u64
+            let cx = 12.0f64 + col.to_f64() * (card_w + 4.0f64)
+            let cy = 26.0f64 + row.to_f64() * 48.0f64
+            out.push_str("<rect x=\"")
+            push_fixed(mut out, cx, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, cy, 1u64)?
+            out.push_str("\" width=\"")
+            push_fixed(mut out, card_w, 1u64)?
+            out.push_str("\" height=\"44\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"0.25\"/>\n")
+            out.push_str("<text x=\"")
+            push_fixed(mut out, cx + 2.5f64, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, cy + 5.5f64, 1u64)?
+            out.push_str("\" font-family=\"ui-sans-serif,Helvetica,sans-serif\" font-size=\"3.2\" font-weight=\"700\" fill=\"#111111\">Step ")
+            out.push_u64(st.number)
+            out.push_str(": ")
+            push_xml_escaped(mut out, st.title)
+            out.push_str("</text>\n")
+            let sp = fit_parts_projection(
+                doc.parts,
+                st.explode_share,
+                step_vb.w,
+                step_vb.h,
+                10.0f64,
+                doc.projection.azimuth_deg,
+                doc.projection.elevation_deg,
+            )?
+            out.push_str("<svg x=\"")
+            push_fixed(mut out, cx + 2.0f64, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, cy + 7.5f64, 1u64)?
+            out.push_str("\" width=\"")
+            push_fixed(mut out, card_w - 4.0f64, 1u64)?
+            out.push_str("\" height=\"27\" viewBox=\"0 0 180 110\">\n")
+            render_figure_svg_inner(
+                mut out,
+                doc.parts,
+                st.explode_share,
+                step_vb,
+                sp,
+                st.focus_parts,
+                st.hide_parts,
+                empty_pins,
+                empty_details,
+            )?
+            out.push_str("</svg>\n")
+            out.push_str("<text x=\"")
+            push_fixed(mut out, cx + 2.5f64, 1u64)?
+            out.push_str("\" y=\"")
+            push_fixed(mut out, cy + 40.5f64, 1u64)?
+            out.push_str("\" font-family=\"ui-sans-serif,Helvetica,sans-serif\" font-size=\"2.6\" fill=\"#333333\">Why: ")
+            push_xml_escaped(mut out, st.why)
+            out.push_str("</text>\n")
+        }
+
+        // Page 2 footer.
+        out.push_str("<rect x=\"12\" y=\"")
+        push_fixed(mut out, fy, 1u64)?
+        out.push_str("\" width=\"")
+        push_fixed(mut out, pw - 24.0f64, 1u64)?
+        out.push_str("\" height=\"10\" fill=\"#ffffff\" stroke=\"#111111\" stroke-width=\"0.35\"/>\n")
+        out.push_str("<text x=\"15\" y=\"")
+        push_fixed(mut out, fy + 6.4f64, 1u64)?
+        out.push_str("\" font-family=\"ui-monospace,Menlo,monospace\" font-size=\"3.2\" fill=\"#111111\">DWG ")
+        push_xml_escaped(mut out, doc.drawing_number)
+        out.push_str(" · ")
+        push_xml_escaped(mut out, doc.revision)
+        out.push_str(" · SHEET 2 OF 2</text>\n</g>\n")
+    }
+
+    out.push_str("</svg>\n")
+    bytes_to_str(out)
+}
