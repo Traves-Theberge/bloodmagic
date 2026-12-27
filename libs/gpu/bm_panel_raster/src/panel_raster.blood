@@ -995,3 +995,486 @@ pub fn build_panel_raster_plan(
     }
     .Ok(move out)
 }
+
+/// Recommended maximum anisotropic filtering level for sampled offscreen panel textures.
+pub const PANEL_MAX_ANISOTROPY: u32 = 16u32
+/// Exact serialized byte size of `PanelRenderParams` bound at buffer slot 4 in `MSL_PANEL_RASTER_LIB`.
+pub const PANEL_RENDER_PARAMS_BYTES: u64 = 16u64
+
+/// Packs the 16-byte little-endian `PanelRenderParams` uniform (`encode_srgb` flag + 3 zero pads)
+/// consumed at `[[buffer(4)]]` by `MSL_PANEL_RASTER_LIB` fragment entry points.
+pub fn pack_panel_render_params(encode_srgb: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(PANEL_RENDER_PARAMS_BYTES)
+    push_u32_le(mut out, if encode_srgb { 1u32 } else { 0u32 })
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    out
+}
+
+/// Native Apple Silicon Metal shader library matching `bm_ui_draw` `UiFrame` (16B, buffer 0),
+/// `UiQuad` (96B, buffer 1), `UiTri` (48B, buffer 2), `UiStroke` (64B, buffer 3), and
+/// `PanelRenderParams` (16B, buffer 4). Draw quads and strokes with `Triangle`, 6 vertices/instance;
+/// draw tris with `Triangle`, 3 vertices/instance; blend with `PremultipliedAlpha`.
+pub const MSL_PANEL_RASTER_LIB: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+struct UiFrame {
+    float width;
+    float height;
+    float scale;
+    float cut;
+};
+
+struct UiQuad {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float clip_x;
+    float clip_y;
+    float clip_w;
+    float clip_h;
+    float r_tl;
+    float r_tr;
+    float r_br;
+    float r_bl;
+    float border_width;
+    float shadow_sigma;
+    float shadow_offset_y;
+    float shadow_alpha;
+    uint fill_rgba;
+    uint second_rgba;
+    uint border_rgba;
+    uint shadow_rgba;
+    uint kind;
+    uint flags;
+    float gradient_angle;
+    uint pad;
+};
+
+struct UiTri {
+    float ax;
+    float ay;
+    float bx;
+    float by;
+    float cx;
+    float cy;
+    uint ink_a;
+    uint ink_b;
+    uint ink_c;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+struct UiStroke {
+    float p0x;
+    float p0y;
+    float p1x;
+    float p1y;
+    float p2x;
+    float p2y;
+    float p3x;
+    float p3y;
+    float width;
+    float dash_period;
+    uint ink_rgba;
+    uint kind;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    uint pad;
+};
+
+struct PanelRenderParams {
+    uint encode_srgb;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+static_assert(sizeof(UiFrame) == 16, "UiFrame size mismatch");
+static_assert(sizeof(UiQuad) == 96, "UiQuad size mismatch");
+static_assert(sizeof(UiTri) == 48, "UiTri size mismatch");
+static_assert(sizeof(UiStroke) == 64, "UiStroke size mismatch");
+static_assert(sizeof(PanelRenderParams) == 16, "PanelRenderParams size mismatch");
+
+constant uint QUAD_KIND_BOX = 0u;
+constant uint QUAD_KIND_GRADIENT = 1u;
+constant uint QUAD_KIND_SHADOW_ONLY = 2u;
+constant uint QUAD_FLAG_PLAIN = 1u;
+constant uint QUAD_FLAG_CLIP = 2u;
+constant uint QUAD_FLAG_CHAMFER = 4u;
+
+constant uint TRI_FLAG_FLAT = 1u;
+constant uint TRI_FLAG_CLIP = 2u;
+
+constant uint STROKE_KIND_LINE = 0u;
+constant uint STROKE_KIND_QUAD = 1u;
+constant uint STROKE_KIND_CUBIC = 2u;
+constant uint STROKE_FLAG_ROUND_CAP = 1u;
+constant uint STROKE_FLAG_CLIP = 2u;
+
+static inline float4 panel_unpack_rgba8(uint p) {
+    float r = float(p & 0xFFu) / 255.0f;
+    float g = float((p >> 8u) & 0xFFu) / 255.0f;
+    float b = float((p >> 16u) & 0xFFu) / 255.0f;
+    float a = float((p >> 24u) & 0xFFu) / 255.0f;
+    return float4(r, g, b, a);
+}
+
+static inline float4 panel_place(float2 pt, constant UiFrame& frame) {
+    float sx = max(frame.width, 1.0f);
+    float sy = max(frame.height, 1.0f);
+    return float4(pt.x / sx * 2.0f - 1.0f, 1.0f - pt.y / sy * 2.0f, 0.0f, 1.0f);
+}
+
+static inline float2 panel_corner(uint v) {
+    float x = float((0x1Au >> v) & 1u);
+    float y = float((0x34u >> v) & 1u);
+    return float2(x, y);
+}
+
+static inline bool panel_clip_packed(float2 pt, uint clip_x, uint clip_y) {
+    float x0 = float(clip_x & 0xFFFFu);
+    float x1 = float((clip_x >> 16u) & 0xFFFFu);
+    float y0 = float(clip_y & 0xFFFFu);
+    float y1 = float((clip_y >> 16u) & 0xFFFFu);
+    return pt.x < x0 || pt.x > x1 || pt.y < y0 || pt.y > y1;
+}
+
+static inline float panel_erf(float x) {
+    float a = abs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float poly = ((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f;
+    float s = select(-1.0f, 1.0f, x >= 0.0f);
+    return s * (1.0f - poly * t * exp(-a * a));
+}
+
+static inline float panel_rounded_box_sdf(float2 p, float2 half_size, float r) {
+    float2 q = abs(p) - half_size + float2(r, r);
+    return length(max(q, float2(0.0f, 0.0f))) + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float panel_pick_corner_radius(float2 p, float4 r4, float2 half_size) {
+    float left_r = select(r4.x, r4.w, p.y > 0.0f);
+    float right_r = select(r4.y, r4.z, p.y > 0.0f);
+    float chosen = select(left_r, right_r, p.x > 0.0f);
+    return clamp(chosen, 0.0f, min(half_size.x, half_size.y));
+}
+
+static inline float panel_rounded_box_shadow(float2 p, float2 half_size, float r, float sigma) {
+    float s = max(sigma * 0.5f, 0.5f);
+    float k = 1.0f / (1.41421356f * s);
+    float2 q = abs(p) - half_size + float2(r, r);
+    float d = panel_rounded_box_sdf(p, half_size, r);
+    float flat_edge = 0.5f * (1.0f - panel_erf(d * k));
+    float bent_raw = 0.5f * (1.0f - panel_erf((d + 1.5f * s * s / max(r, 0.001f)) * k));
+    float bent = mix(bent_raw, flat_edge, 0.6666667f);
+    float wx = clamp(0.5f + q.y * 0.5f / s, 0.0f, 1.0f);
+    float wy = clamp(0.5f + q.x * 0.5f / s, 0.0f, 1.0f);
+    float w_side = select(select(0.0f, wx, q.x > 0.0f), wy, q.y > 0.0f);
+    float w = select(w_side, 1.0f, q.x > 0.0f && q.y > 0.0f);
+    return clamp(mix(flat_edge, bent, w), 0.0f, 1.0f);
+}
+
+static inline float panel_encode_srgb_ch(float l) {
+    float x = clamp(l, 0.0f, 1.0f);
+    if (x <= 0.0031308f) {
+        return x * 12.92f;
+    }
+    return 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
+}
+
+static inline float4 panel_finish_color(float4 c, constant PanelRenderParams& params) {
+    float a = clamp(c.w, 0.0f, 1.0f);
+    if (params.encode_srgb == 0u) {
+        return float4(clamp(c.xyz, 0.0f, a), a);
+    }
+    if (a <= 1e-6f) {
+        return float4(0.0f);
+    }
+    float3 straight = clamp(c.xyz / a, 0.0f, 1.0f);
+    float3 enc = float3(
+        panel_encode_srgb_ch(straight.x),
+        panel_encode_srgb_ch(straight.y),
+        panel_encode_srgb_ch(straight.z)
+    );
+    return float4(enc * a, a);
+}
+
+static inline float4 panel_dither_rgb(float2 pos, float4 c) {
+    float n = fract(sin(dot(pos, float2(12.9898f, 78.233f))) * 43758.5453f) - 0.5f;
+    float d = n / 255.0f;
+    return float4(
+        clamp(c.x + d * c.w, 0.0f, c.w),
+        clamp(c.y + d * c.w, 0.0f, c.w),
+        clamp(c.z + d * c.w, 0.0f, c.w),
+        clamp(c.w, 0.0f, 1.0f)
+    );
+}
+
+static inline float2 panel_eval_cubic(float2 p0, float2 p1, float2 p2, float2 p3, float t) {
+    float mt = 1.0f - t;
+    float a = mt * mt * mt;
+    float b = 3.0f * mt * mt * t;
+    float c = 3.0f * mt * t * t;
+    float d = t * t * t;
+    return p0 * a + p1 * b + p2 * c + p3 * d;
+}
+
+static inline float2 panel_eval_cubic_deriv(float2 p0, float2 p1, float2 p2, float2 p3, float t) {
+    float mt = 1.0f - t;
+    return (p1 - p0) * (3.0f * mt * mt) + (p2 - p1) * (6.0f * mt * t) + (p3 - p2) * (3.0f * t * t);
+}
+
+struct PanelBoxOut {
+    float4 pos [[position]];
+    float2 pt;
+    uint idx [[flat]];
+};
+
+vertex PanelBoxOut panel_quad_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiQuad* quads [[buffer(1)]]
+) {
+    UiQuad q = quads[i];
+    float pad = 1.5f;
+    if (q.shadow_alpha > 0.001f) {
+        pad = q.shadow_sigma * 2.4f + abs(q.shadow_offset_y) + 2.0f;
+    }
+    if ((q.flags & QUAD_FLAG_PLAIN) != 0u) {
+        pad = 0.0f;
+    }
+    float2 lo = float2(q.rect_x - pad, q.rect_y - pad);
+    float2 sz = float2(q.rect_w + 2.0f * pad, q.rect_h + 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_quad_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiQuad* quads [[buffer(1)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiQuad q = quads[in.idx];
+    float4 fill = panel_unpack_rgba8(q.fill_rgba);
+    if ((q.flags & QUAD_FLAG_PLAIN) != 0u) {
+        return panel_finish_color(fill, params);
+    }
+    if ((q.flags & QUAD_FLAG_CLIP) != 0u && q.clip_w > 0.0f && q.clip_h > 0.0f) {
+        if (in.pt.x < q.clip_x || in.pt.x > q.clip_x + q.clip_w || in.pt.y < q.clip_y || in.pt.y > q.clip_y + q.clip_h) {
+            discard_fragment();
+        }
+    }
+    float2 half_size = float2(q.rect_w, q.rect_h) * 0.5f;
+    float2 p = in.pt - float2(q.rect_x, q.rect_y) - half_size;
+    float4 r4 = float4(q.r_tl, q.r_tr, q.r_br, q.r_bl);
+    float r = panel_pick_corner_radius(p, r4, half_size);
+    float d = panel_rounded_box_sdf(p, half_size, r);
+    if ((q.flags & QUAD_FLAG_CHAMFER) != 0u) {
+        float side = max(abs(p.x) - half_size.x, abs(p.y) - half_size.y);
+        float cut = (abs(p.x - p.y) - half_size.x - half_size.y + r) * 0.70710678f;
+        d = max(side, cut);
+    }
+    float sc = max(frame.scale, 1.0f);
+    float whole = clamp(0.5f - d * sc, 0.0f, 1.0f);
+
+    float4 base = fill;
+    if (q.kind == QUAD_KIND_GRADIENT) {
+        float4 second = panel_unpack_rgba8(q.second_rgba);
+        float2 dir = float2(cos(q.gradient_angle), sin(q.gradient_angle));
+        float2 norm_p = p / max(half_size, float2(1.0f, 1.0f));
+        float t = clamp(dot(norm_p, dir) * 0.5f + 0.5f, 0.0f, 1.0f);
+        base = mix(fill, second, t);
+    }
+
+    float4 c = float4(0.0f);
+    if (q.kind != QUAD_KIND_SHADOW_ONLY) {
+        c = base * whole;
+        if (q.border_width > 0.01f) {
+            float4 rim_col = panel_unpack_rgba8(q.border_rgba);
+            float inner = clamp(0.5f - (d + q.border_width) * sc, 0.0f, 1.0f);
+            float4 rim = rim_col * (whole - inner);
+            c = rim + base * max(whole - rim.w, 0.0f);
+        }
+    }
+
+    if (q.shadow_alpha > 0.001f && c.w < 1.0f) {
+        float2 sh_p = p - float2(0.0f, q.shadow_offset_y);
+        float sh_r = panel_pick_corner_radius(sh_p, r4, half_size);
+        float s = panel_rounded_box_shadow(sh_p, half_size, sh_r, q.shadow_sigma) * q.shadow_alpha;
+        float4 sh_col = panel_unpack_rgba8(q.shadow_rgba);
+        float4 sh_premul = float4(sh_col.x * s, sh_col.y * s, sh_col.z * s, s);
+        c = panel_dither_rgb(in.pos.xy, c + sh_premul * (1.0f - c.w));
+    }
+    return panel_finish_color(c, params);
+}
+
+struct PanelTriOut {
+    float4 pos [[position]];
+    float2 pt;
+    float4 color;
+    uint flags [[flat]];
+    uint clip_x [[flat]];
+    uint clip_y [[flat]];
+};
+
+vertex PanelTriOut panel_tri_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiTri* tris [[buffer(2)]]
+) {
+    UiTri t = tris[i];
+    float2 pt = float2(t.ax, t.ay);
+    float4 col = panel_unpack_rgba8(t.ink_a);
+    if (v == 1u) {
+        pt = float2(t.bx, t.by);
+        if ((t.flags & TRI_FLAG_FLAT) == 0u) {
+            col = panel_unpack_rgba8(t.ink_b);
+        }
+    } else if (v == 2u) {
+        pt = float2(t.cx, t.cy);
+        if ((t.flags & TRI_FLAG_FLAT) == 0u) {
+            col = panel_unpack_rgba8(t.ink_c);
+        }
+    }
+    PanelTriOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.color = col;
+    out.flags = t.flags;
+    out.clip_x = t.clip_x;
+    out.clip_y = t.clip_y;
+    return out;
+}
+
+fragment float4 panel_tri_fs(
+    PanelTriOut in [[stage_in]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    if ((in.flags & TRI_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, in.clip_x, in.clip_y)) {
+        discard_fragment();
+    }
+    return panel_finish_color(in.color, params);
+}
+
+vertex PanelBoxOut panel_stroke_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiStroke* strokes [[buffer(3)]]
+) {
+    UiStroke s = strokes[i];
+    float pad = s.width * 0.5f + 2.0f;
+    float2 p0 = float2(s.p0x, s.p0y);
+    float2 p1 = float2(s.p1x, s.p1y);
+    float2 p2 = float2(s.p2x, s.p2y);
+    float2 p3 = float2(s.p3x, s.p3y);
+    float2 lo = min(p0, p3);
+    float2 hi = max(p0, p3);
+    if (s.kind >= STROKE_KIND_QUAD) {
+        lo = min(lo, p1);
+        hi = max(hi, p1);
+    }
+    if (s.kind == STROKE_KIND_CUBIC) {
+        lo = min(lo, p2);
+        hi = max(hi, p2);
+    }
+    lo = lo - float2(pad, pad);
+    hi = hi + float2(pad, pad);
+    float2 pt = mix(lo, hi, panel_corner(v));
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_stroke_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiStroke* strokes [[buffer(3)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiStroke s = strokes[in.idx];
+    if ((s.flags & STROKE_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, s.clip_x, s.clip_y)) {
+        discard_fragment();
+    }
+    float2 p0 = float2(s.p0x, s.p0y);
+    float2 p1 = float2(s.p1x, s.p1y);
+    float2 p2 = float2(s.p2x, s.p2y);
+    float2 p3 = float2(s.p3x, s.p3y);
+    float aa = 0.75f / max(frame.scale, 1.0f);
+    float half_w = s.width * 0.5f;
+    float t = 0.0f;
+    float d = 1e6f;
+
+    if (s.kind == STROKE_KIND_LINE) {
+        float2 ab = p3 - p0;
+        float denom = max(dot(ab, ab), 1e-8f);
+        t = dot(in.pt - p0, ab) / denom;
+        float2 proj = mix(p0, p3, clamp(t, 0.0f, 1.0f));
+        d = length(in.pt - proj);
+    } else if (s.kind == STROKE_KIND_QUAD) {
+        t = 0.5f;
+        for (uint it = 0u; it < 5u; it = it + 1u) {
+            float2 a = mix(p0, p1, t);
+            float2 b = mix(p1, p3, t);
+            float2 q = mix(a, b, t);
+            float2 slope = 2.0f * (b - a);
+            t = clamp(t - dot(q - in.pt, slope) / (dot(slope, slope) + 1e-5f), 0.0f, 1.0f);
+        }
+        float2 qa = mix(p0, p1, t);
+        float2 qb = mix(p1, p3, t);
+        d = length(in.pt - mix(qa, qb, t));
+    } else {
+        float best_t = 0.0f;
+        float best_d2 = 1e12f;
+        float2 prev = p0;
+        for (uint seg = 1u; seg <= 8u; seg = seg + 1u) {
+            float t1 = float(seg) * 0.125f;
+            float2 cur = panel_eval_cubic(p0, p1, p2, p3, t1);
+            float2 e = cur - prev;
+            float u = clamp(dot(in.pt - prev, e) / max(dot(e, e), 1e-8f), 0.0f, 1.0f);
+            float2 diff = in.pt - (prev + e * u);
+            float d2 = dot(diff, diff);
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_t = (float(seg - 1u) + u) * 0.125f;
+            }
+            prev = cur;
+        }
+        t = best_t;
+        for (uint nr = 0u; nr < 3u; nr = nr + 1u) {
+            float2 pos_c = panel_eval_cubic(p0, p1, p2, p3, t);
+            float2 vel = panel_eval_cubic_deriv(p0, p1, p2, p3, t);
+            t = clamp(t - dot(pos_c - in.pt, vel) / (dot(vel, vel) + 1e-5f), 0.0f, 1.0f);
+        }
+        d = length(in.pt - panel_eval_cubic(p0, p1, p2, p3, t));
+    }
+
+    if (t < 0.0f || t > 1.0f) {
+        if ((s.flags & STROKE_FLAG_ROUND_CAP) == 0u) {
+            discard_fragment();
+        }
+        d = min(length(in.pt - p0), length(in.pt - p3));
+    }
+    if (s.dash_period > 0.0f) {
+        float phase = (fract(t * max(length(p3 - p0), 1.0f) / s.dash_period) - 0.5f) * s.dash_period;
+        d = length(float2(phase, d));
+    }
+    float cov = clamp((half_w + 0.5f * aa - d) / aa, 0.0f, 1.0f);
+    return panel_finish_color(panel_unpack_rgba8(s.ink_rgba) * cov, params);
+}
+"""

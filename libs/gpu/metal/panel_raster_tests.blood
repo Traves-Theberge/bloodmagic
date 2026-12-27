@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+priv fn pr_rt_usage() -> TextureUsage {
+    TextureUsage { shader_read: true, shader_write: false, render_target: true }
+}
+
+priv fn pr_abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+priv fn pr_expected_srgb_u8(x: f32) -> i32 {
+    let c = if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+    let s = if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        (1.055 * std.f64.pow(c.to_f64(), 1.0 / 2.4) - 0.055).to_f32()
+    }
+    (s * 255.0f32 + 0.5f32).to_i32()
+}
+
+@overflow(wrap)
+priv fn pr_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn pr_copy_bytes_to_buf(dev: Device, data: std.bytes.Bytes) -> Buffer needs { MetalSys } fails { Error } {
+    let n = if data.len() == 0u64 { 16u64 } else { data.len() }
+    let buf = dev.new_buffer(n)?
+    if data.len() > 0u64 {
+        buf.write(0u64, data.view_of()[0u64..data.len()])?
+    }
+    buf
+}
+
+priv fn pr_render_panel_pass(
+    q: Queue,
+    target: Texture,
+    mip3_probe: Texture,
+    mip6_probe: Texture,
+    p_quad: RenderPipeline,
+    p_tri: RenderPipeline,
+    p_stroke: RenderPipeline,
+    frame_buf: Buffer,
+    quad_buf: Buffer,
+    tri_buf: Buffer,
+    stroke_buf: Buffer,
+    params_buf: Buffer,
+    quad_count: u64,
+    tri_count: u64,
+    stroke_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+
+    enc.set_pipeline(p_quad)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(1, quad_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(1, quad_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.draw(.Triangle, 0, 6, quad_count)?
+
+    enc.set_pipeline(p_tri)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(2, tri_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.draw(.Triangle, 0, 3, tri_count)?
+
+    enc.set_pipeline(p_stroke)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(3, stroke_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(3, stroke_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.draw(.Triangle, 0, 6, stroke_count)?
+
+    enc.end()?
+    enc.close()
+
+    let blit = cb.blit_encoder()?
+    blit.generate_mipmaps(target)?
+    blit.copy_texture(target, 3, 0, 0, mip3_probe, 0, 0, 0, 8, 8)?
+    blit.copy_texture(target, 6, 0, 0, mip6_probe, 0, 0, 0, 1, 1)?
+    blit.end()?
+    blit.close()
+
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster MSL executes rounded UiQuad, UiTri, UiStroke, scissor, mipmaps, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+
+        let q_vs = lib.new_function("panel_quad_vs")?
+        defer q_vs.close()
+        let q_fs = lib.new_function("panel_quad_fs")?
+        defer q_fs.close()
+        let t_vs = lib.new_function("panel_tri_vs")?
+        defer t_vs.close()
+        let t_fs = lib.new_function("panel_tri_fs")?
+        defer t_fs.close()
+        let s_vs = lib.new_function("panel_stroke_vs")?
+        defer s_vs.close()
+        let s_fs = lib.new_function("panel_stroke_fs")?
+        defer s_fs.close()
+
+        let p_quad = dev.new_render_pipeline(q_vs, q_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_quad.close()
+        let p_tri = dev.new_render_pipeline(t_vs, t_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_tri.close()
+        let p_stroke = dev.new_render_pipeline(s_vs, s_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_stroke.close()
+
+        let samp = dev.new_sampler_ex(.Linear, .Linear, .Linear, .ClampToEdge, .ClampToEdge, bm_panel_raster.PANEL_MAX_ANISOTROPY)?
+        defer samp.close()
+
+        let mips = bm_panel_raster.panel_mip_count(64u32, 64u32)
+        assert mips == 7u32
+        let target_a = dev.new_texture_2d_ex(64, 64, mips, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, mips, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+        let mip3_a = dev.new_texture_2d_ex(8, 8, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip3_a.close()
+        let mip3_b = dev.new_texture_2d_ex(8, 8, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip3_b.close()
+        let mip6_a = dev.new_texture_2d_ex(1, 1, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip6_a.close()
+        let mip6_b = dev.new_texture_2d_ex(1, 1, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip6_b.close()
+        assert target_a.mip_levels() == 7u64
+
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let q_fill = bm_ui_draw.pack_rgba8(51u8, 153u8, 230u8, 255u8)
+        let border = bm_ui_draw.pack_rgba8(255u8, 255u8, 255u8, 255u8)
+        let g_left = bm_ui_draw.pack_rgba8(230u8, 51u8, 51u8, 255u8)
+        let g_right = bm_ui_draw.pack_rgba8(51u8, 230u8, 51u8, 255u8)
+        let tri_a = bm_ui_draw.pack_rgba8(255u8, 64u8, 64u8, 255u8)
+        let tri_b = bm_ui_draw.pack_rgba8(64u8, 255u8, 64u8, 255u8)
+        let tri_c = bm_ui_draw.pack_rgba8(64u8, 64u8, 255u8, 255u8)
+        let stroke_col = bm_ui_draw.pack_rgba8(255u8, 210u8, 40u8, 255u8)
+
+        dl.push_rounded_rect(8.0f32, 8.0f32, 28.0f32, 28.0f32, 8.0f32, 8.0f32, 8.0f32, 8.0f32, q_fill, 2.0f32, border)
+        dl.push_shadow_card(0.0f32, 42.0f32, 24.0f32, 22.0f32, 0.0f32, g_left, g_right, 0.0f32, 0.0f32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+        dl.push_tri(40.0f32, 8.0f32, 54.0f32, 8.0f32, 47.0f32, 26.0f32, tri_a, tri_b, tri_c, false)
+        dl.push_stroke(36.0f32, 36.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 52.0f32, 50.0f32, 2.0f32, 0.0f32, stroke_col, bm_ui_draw.STROKE_KIND_LINE, true)
+
+        let batch = match bm_panel_raster.compile_panel_batch(1u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let quad_buf = pr_copy_bytes_to_buf(dev, packed.quad_bytes)?
+        defer quad_buf.close()
+        let tri_buf = pr_copy_bytes_to_buf(dev, packed.tri_bytes)?
+        defer tri_buf.close()
+        let stroke_buf = pr_copy_bytes_to_buf(dev, packed.stroke_bytes)?
+        defer stroke_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(true))?
+        defer params_buf.close()
+
+        pr_render_panel_pass(
+            q, target_a, mip3_a, mip6_a, p_quad, p_tri, p_stroke,
+            frame_buf, quad_buf, tri_buf, stroke_buf, params_buf,
+            packed.quad_count.to_u64(), packed.tri_count.to_u64(), packed.stroke_count.to_u64(),
+            4u64, 4u64, 52u64, 52u64,
+        )?
+        pr_render_panel_pass(
+            q, target_b, mip3_b, mip6_b, p_quad, p_tri, p_stroke,
+            frame_buf, quad_buf, tri_buf, stroke_buf, params_buf,
+            packed.quad_count.to_u64(), packed.tri_count.to_u64(), packed.stroke_count.to_u64(),
+            4u64, 4u64, 52u64, 52u64,
+        )?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        let m3_a: [u8; 256] = [0; 256]
+        let m3_b: [u8; 256] = [0; 256]
+        let m6_a: [u8; 4] = [0; 4]
+        let m6_b: [u8; 4] = [0; 4]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        mip3_a.read(mut m3_a)?
+        mip3_b.read(mut m3_b)?
+        mip6_a.read(mut m6_a)?
+        mip6_b.read(mut m6_b)?
+
+        // Deterministic byte-for-byte hash across two independent GPU runs (mip 0, mip 3, mip 6).
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+        assert pr_fnv1a_bytes(m3_a) == pr_fnv1a_bytes(m3_b)
+        assert pr_fnv1a_bytes(m6_a) == pr_fnv1a_bytes(m6_b)
+
+        // Scissor clip [4,56) x [4,56) strictly zeroes every pixel outside the clip rect.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 4u64 || x >= 56u64 || y < 4u64 || y >= 56u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+
+        // Rounded UiQuad interior matches sRGB-encoded fill; border matches white; corner outside is transparent; AA corner transitions smoothly.
+        let qi = (22u64 * 64u64 + 22u64) * 4u64
+        assert pr_abs_i32(px_a[qi].to_i32() - pr_expected_srgb_u8(51.0f32 / 255.0f32)) <= 2i32
+        assert pr_abs_i32(px_a[qi + 1u64].to_i32() - pr_expected_srgb_u8(153.0f32 / 255.0f32)) <= 2i32
+        assert pr_abs_i32(px_a[qi + 2u64].to_i32() - pr_expected_srgb_u8(230.0f32 / 255.0f32)) <= 2i32
+        assert px_a[qi + 3u64] == 255u8
+
+        let qb = (9u64 * 64u64 + 22u64) * 4u64
+        assert px_a[qb] == 255u8 && px_a[qb + 1u64] == 255u8 && px_a[qb + 2u64] == 255u8 && px_a[qb + 3u64] == 255u8
+
+        let qo = (8u64 * 64u64 + 8u64) * 4u64
+        assert px_a[qo] == 0u8 && px_a[qo + 1u64] == 0u8 && px_a[qo + 2u64] == 0u8 && px_a[qo + 3u64] == 0u8
+
+        let qaa = (10u64 * 64u64 + 10u64) * 4u64
+        assert px_a[qaa + 3u64] > 0u8 && px_a[qaa + 3u64] < 255u8
+
+        // Gradient UiQuad transitions red (left inside scissor) to green (right inside scissor).
+        let gl = (50u64 * 64u64 + 5u64) * 4u64
+        let gr = (50u64 * 64u64 + 20u64) * 4u64
+        assert px_a[gl] > px_a[gl + 1u64] && px_a[gl + 3u64] == 255u8
+        assert px_a[gr + 1u64] > px_a[gr] && px_a[gr + 3u64] == 255u8
+
+        // Vertex-colored UiTri renders clean interior pixels.
+        let ti = (15u64 * 64u64 + 47u64) * 4u64
+        assert px_a[ti + 3u64] == 255u8
+        assert px_a[ti] > 0u8 && px_a[ti + 1u64] > 0u8 && px_a[ti + 2u64] > 0u8
+
+        // Anti-aliased UiStroke renders crisp core pixels and smooth partial-alpha edges.
+        let sm = (43u64 * 64u64 + 44u64) * 4u64
+        assert px_a[sm + 3u64] >= 200u8 && px_a[sm] > 180u8 && px_a[sm + 1u64] > 150u8
+        let stroke_aa_found = false
+        for y in 35u64..52u64 {
+            for x in 35u64..54u64 {
+                let a = px_a[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 0u8 && a < 255u8 {
+                    stroke_aa_found = true
+                }
+            }
+        }
+        assert stroke_aa_found
+
+        // Downsampled mipmap levels (> 0) contain valid non-zero averaged coverage and color.
+        assert m6_a[3u64] > 0u8 && m6_a[3u64] < 255u8
+        assert m6_a[0u64] > 0u8 && m6_a[1u64] > 0u8 && m6_a[2u64] > 0u8
+        let m3_center = (2u64 * 8u64 + 2u64) * 4u64
+        assert m3_a[m3_center + 3u64] > 200u8
+        assert m3_a[m3_center + 1u64] > 100u8 && m3_a[m3_center + 2u64] > 100u8
+        ()
+    }
+}
+
+test "bm_panel_raster MSL renders linear Bgra8Unorm target cleanly" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let q_vs = lib.new_function("panel_quad_vs")?
+        defer q_vs.close()
+        let q_fs = lib.new_function("panel_quad_fs")?
+        defer q_fs.close()
+        let p_quad = dev.new_render_pipeline(q_vs, q_fs, [.Bgra8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_quad.close()
+
+        let target = dev.new_texture_2d_ex(16, 16, 5, 1, .Bgra8Unorm, pr_rt_usage(), .Shared)?
+        defer target.close()
+        let dl = bm_ui_draw.DrawList.new(16.0f32, 16.0f32, 1.0f32, 1.0f32)
+        dl.push_rounded_rect(2.0f32, 2.0f32, 12.0f32, 12.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, bm_ui_draw.pack_rgba8(64u8, 128u8, 220u8, 255u8), 0.0f32, 0u32)
+        let batch = match bm_panel_raster.compile_panel_batch(2u32, 16u32, 16u32, 1.0f32, bm_panel_raster.PanelScissor.full(16u32, 16u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let quad_buf = pr_copy_bytes_to_buf(dev, packed.quad_bytes)?
+        defer quad_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.render_encoder(
+            [ColorAttachment { texture: target, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 }],
+            .None,
+        )?
+        enc.set_cull_mode(.None)?
+        enc.set_viewport(0.0, 0.0, 16.0, 16.0, 0.0, 1.0)?
+        enc.set_scissor(0, 0, 16, 16)?
+        enc.set_pipeline(p_quad)?
+        enc.set_vertex_buffer(0, frame_buf, 0)?
+        enc.set_vertex_buffer(1, quad_buf, 0)?
+        enc.set_fragment_buffer(0, frame_buf, 0)?
+        enc.set_fragment_buffer(1, quad_buf, 0)?
+        enc.set_fragment_buffer(4, params_buf, 0)?
+        enc.draw(.Triangle, 0, 6, 1)?
+        enc.end()?
+        enc.close()
+        let blit = cb.blit_encoder()?
+        blit.generate_mipmaps(target)?
+        blit.end()?
+        blit.close()
+        cb.commit()?
+        cb.wait()?
+
+        let px: [u8; 1024] = [0; 1024]
+        target.read(mut px)?
+        let o = (8u64 * 16u64 + 8u64) * 4u64
+        // Bgra8Unorm stores B, G, R, A in linear space when encode_srgb = false.
+        assert pr_abs_i32(px[o].to_i32() - 220i32) <= 1i32
+        assert pr_abs_i32(px[o + 1u64].to_i32() - 128i32) <= 1i32
+        assert pr_abs_i32(px[o + 2u64].to_i32() - 64i32) <= 1i32
+        assert px[o + 3u64] == 255u8
+        ()
+    }
+}
