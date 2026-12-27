@@ -1,0 +1,136 @@
+namespace bm_project
+
+const BEDRETTO:str = "Pooya Hamdi (2026) · Bedretto Tunnel · https://doi.org/10.3929/ethz-c-000801363 · CC BY 4.0 https://creativecommons.org/licenses/by/4.0/ · 10 cm E57 to LAZ"
+const TRAILS:str = "USDA Forest Service · National Forest System Trails · USGS 3DEP n47w123 · Terrain resampled to a 10 m grid, NAVD88 · Elevations are estimates"
+
+fn Dataset.restore_credits(mut d:Dataset) {
+    let .Some(key)=d.r#ref.builtin else {return}
+    if key=="bedretto" {
+        d.units=.Some("m")
+        d.credit=.Some(BEDRETTO)
+    } else if key=="trails" {
+        d.credit=.Some(TRAILS)
+    }
+}
+
+fn Dataset.verify(d:Dataset) fails {Issue} {
+    let .Some(k)=kind(d.kind) else {fail Issue.Dataset}
+    label(d.name)?
+    if !d.r#ref.valid(k) {fail Issue.Reference}
+    if d.r#ref.builtin==.Some("bedretto") && (d.units!=.Some("m") || d.credit!=.Some(BEDRETTO)) {fail Issue.Dataset}
+    if d.r#ref.builtin==.Some("trails") && d.credit!=.Some(TRAILS) {fail Issue.Dataset}
+    if d.credit is .Some(t) {label(t,320,true)?}
+    if d.units is .Some(u) && (k!=.Cloud || (u!="units" && u!="m" && u!="ft" && u!="US ft")) {fail Issue.Dataset}
+    if !d.pose.valid(k) {fail Issue.Pose}
+    if d.notes.len()>NOTES || d.bookmarks.len()>BOOKMARKS {fail Issue.Limit}
+    if d.layers.len()>512 {fail Issue.Layers}
+    let floors=0u64
+    for r in d.layers {if r.role=="floor" {floors+=1}}
+    if (k==.Site)!=(floors>0) || floors>32 {fail Issue.Dataset}
+    let schema=layers(k,Vec.filled(floors,"Storey"),d.r#ref.builtin==.Some("campus"))
+    verify_layers(d.layers,schema)?
+    let notes:Set<u32> = Set.new()
+    for n in d.notes {
+        unique(mut notes,n.id)?
+        n.verify(k,floors)?
+    }
+    let marks:Set<u32> = Set.new()
+    for b in d.bookmarks {
+        unique(mut marks,b.id)?
+        if b.note!=0 && !notes.contains(b.note) {fail Issue.Bookmark}
+        if !b.pose.valid(k) {fail Issue.Pose}
+        label(b.name)?
+        verify_layers(b.layers,schema)?
+    }
+}
+
+pub fn Project.verify(p:Project) fails {Issue} {
+    if p.format!="bloodmagic-workspace" || p.version!=1 {fail Issue.Format}
+    label(p.title)?
+    if p.datasets.is_empty() || p.datasets.len()>DATASETS {fail Issue.Limit}
+    if p.output.width!=1600 && p.output.width!=2400 && p.output.width!=3840 {fail Issue.Output}
+    let ids:Set<u32> = Set.new()
+    for d in p.datasets {
+        unique(mut ids,d.id)?
+        d.verify()?
+    }
+    if !ids.contains(p.focus) {fail Issue.Focus}
+}
+
+pub fn Project.serialize(p:Project) -> str fails {Issue} {
+    p.verify()?
+    let text=std.json.encode(p)
+    if text.len()>MANIFEST_LIMIT {fail Issue.Manifest}
+    move text
+}
+
+// Bound the work before the typed decoder builds any containers. No v1
+// collection exceeds 512 entries, including notes, layers and block hashes.
+// The decoder still checks grammar, matching delimiters and escapes.
+fn bounded(text:str) -> bool {
+    let counts=[0u32;32]
+    let depth=0u64
+    let quoted=false
+    let escaped=false
+    for i in 0u64..text.len() {
+        let c=text.byte(i)
+        if quoted {
+            if escaped {escaped=false}
+            else if c==92 {escaped=true}
+            else if c=='"' {quoted=false}
+        } else if c=='"' {quoted=true}
+        else if c=='{' || c=='[' {
+            if depth==32 {return false}
+            counts[depth]=1
+            depth+=1
+        } else if c=='}' || c==']' {
+            if depth==0 {return false}
+            depth-=1
+        } else if c==',' {
+            if depth==0 || counts[depth-1]>=512 {return false}
+            counts[depth-1]+=1
+        }
+    }
+    depth==0 && !quoted
+}
+
+// History only contains snapshots produced by Project.serialize. Those
+// snapshots have already passed the schema, size and provenance checks.
+fn snapshot(text:str) -> Project fails {Issue} {
+    try {std.json.decode<Project>(text)?} catch {_=>{fail Issue.Shape}}
+}
+
+/// Validate before installing any data or looking up external sources.
+/// Only known fields enter the result, including in nested bookmarks.
+pub fn parse(text:str) -> Project fails {Issue} {
+    if text.len()>MANIFEST_LIMIT {fail Issue.Manifest}
+    if !bounded(text) {fail Issue.Shape}
+    let doc=snapshot(text)?
+    for i in 0u64..doc.datasets.len() {doc.datasets[i].restore_credits()}
+    doc.verify()?
+    move doc
+}
+
+pub fn Dataset.new(id:u32,k:Kind,name:str,move source:Source,levels:[str]=[]) -> Dataset fails {Issue} {
+    if id==0 || id>LAST_ID {fail Issue.Id}
+    if levels.len()>32 {fail Issue.Dataset}
+    let stack=layers(k,levels,source.builtin==.Some("campus"))
+    let d=Dataset {id,kind:k.key(),name:name.clone(),r#ref:move source,pose:k.start(),layers:move stack,notes:[],bookmarks:[]}
+    d.restore_credits()
+    d.verify()?
+    move d
+}
+
+pub fn Project.new(title:str,move datasets:Vec<Dataset>) -> Project fails {Issue} {
+    if datasets.is_empty() {fail Issue.Limit}
+    let focus=datasets[0].id
+    let p=Project {format:"bloodmagic-workspace",version:1,title:title.clone(),focus,datasets:move datasets,
+        output:Output {width:2400,labels:true}}
+    p.verify()?
+    move p
+}
+
+pub fn Project.active(p:Project) -> Option<u64> {
+    for i in 0u64..p.datasets.len() {if p.datasets[i].id==p.focus {return .Some(i)}}
+    .None
+}

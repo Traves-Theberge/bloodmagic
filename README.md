@@ -221,6 +221,8 @@ bloodmagic/
 | `libs/maps/bm_map_topo/` | Terrain profiles, triangulated sightlines, cut and fill integrals, Horn gradients on oriented grids, Terrarium and Terrain RGB, procedural heightfields, hillshade, contours, band composites and Metal helpers. | `bm_geo`, `noise`, `color`, `math`, `verify` |
 | `libs/ui/bm_field_studies/` | [Shared interactive views](docs/guides/field-studies.md) over `bm_riser`, `bm_swarm`, `bm_drift` and `bm_lineage`. `bm_folio` handles portable drawing, type, PNG and lossless multipage PDF. |
 | `libs/ui/bm_route_trace/` | [Interchange](docs/guides/interchange.md) links a draggable marker, time-distance chart and space-time section. [Embed the route strip](https://voidfab.github.io/bloodmagic/storybook/?story=bm_route_trace) with a WGS 84 or local metre schedule. |
+| `libs/core/bm_stored_zip/` | Bounded reader and deterministic writer for stored ZIP32 files with checksums and reusable output storage. | None |
+| `libs/maps/bm_project/` | [Portable field projects](docs/guides/workspace.md#read-and-save-projects-in-blood), source verification, layer editing, annotation history and review archives. | `bm_map_workspace`, `bm_stored_zip` |
 | `libs/maps/bm_map_workspace/` | [Project Workspace](docs/guides/workspace.md) with ordered layers, inherited visibility and opacity, local XYZ projection and picking a point on a known plane. | None |
 | `libs/maps/bm_map_signals/` | [Field Signals](docs/guides/signals.md) with gap-aware time windows, peak preservation, measurement freshness, WGS 84 station bearings, polar LiDAR returns and radar beam geometry. | None |
 | `libs/maps/bm_geotiff/` | Read georeferenced elevation windows from strips or tiles, including nodata and validity masks. | `bm_geo` |

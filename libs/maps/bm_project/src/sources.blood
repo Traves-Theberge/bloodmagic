@@ -1,0 +1,152 @@
+namespace bm_project
+
+pub const SOURCE_LIMIT:u64 = 2147483648
+pub const BLOCK_SIZE:u64 = 8388608
+pub const EMBED_LIMIT:u64 = 167772160
+pub const RETAIN_LIMIT:u64 = 402653184
+
+/// One digest per 8 MiB chunk, in file order. The last chunk may be shorter.
+/// A label, local path or modification time is never part of the identity.
+@derive(std.Json)
+pub struct FileRef {
+    pub ext:str
+    pub bytes:u64
+    pub sha256:Vec<str>
+}
+
+@derive(std.Json)
+pub struct Source {
+    @std.Json(omit_empty)
+    pub builtin:Option<str> = .None
+    @std.Json(omit_empty)
+    pub ext:Option<str> = .None
+    @std.Json(omit_empty)
+    pub bytes:Option<u64> = .None
+    @std.Json(omit_empty)
+    pub sha256:Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub surface:Option<FileRef> = .None
+}
+
+pub fn builtin(key:str) -> Option<Kind> {
+    match key {
+        "campus"=>.Some(.Site),"rim"=>.Some(.Survey),"bench"=>.Some(.Log),
+        "trails"=>.Some(.Route),"bedretto"=>.Some(.Cloud),_=>.None
+    }
+}
+
+pub fn Kind.accepts(k:Kind,ext:str) -> bool {
+    match k {
+        .Site=>ext=="blueprint.json",
+        .Survey | .Cloud=>ext=="las" || ext=="laz" || ext=="las.gz" || ext=="laz.gz",
+        .Log=>ext=="ndjson" || ext=="jsonl" || ext=="ndjson.gz" || ext=="jsonl.gz",
+        .Route=>ext=="geojson" || ext=="gpx"
+    }
+}
+
+/// LAS and LAZ initially use the survey reader. The caller inspects time
+/// channels or selects static inspection before installing the dataset.
+pub fn detect(filename:str) -> Option<(Kind,str)> {
+    let name=filename.lower()
+    for ext in ["blueprint.json","las","laz","las.gz","laz.gz","ndjson","jsonl","ndjson.gz","jsonl.gz","geojson","gpx"] {
+        if name.ends_with(".${ext}") {
+            for k in [Kind.Site,Kind.Survey,Kind.Log,Kind.Route] {
+                if k.accepts(ext) {return .Some((k,ext.clone()))}
+            }
+        }
+    }
+    .None
+}
+
+fn block_count(size:u64) -> u64 {
+    if size==0 || size>SOURCE_LIMIT {0u64} else {1u64+(size-1)/BLOCK_SIZE}
+}
+
+fn file_ok(size:u64,parts:[str]) -> bool {
+    if parts.is_empty() || parts.len()!=block_count(size) {return false}
+    for item in parts {
+        if item.len()!=64 {return false}
+        for i in 0u64..64 {
+            let c=item.byte(i)
+            if !(c>='0' && c<='9') && !(c>='a' && c<='f') {return false}
+        }
+    }
+    true
+}
+
+fn digest(data:[u8]) -> str {
+    let raw=std.crypto.sha256(data)
+    let hex="0123456789abcdef"
+    let out=""
+    for i in 0u64..32 {
+        let a=raw[i].to_u64()/16
+        let b=raw[i].to_u64()%16
+        out.push(hex[a..a+1])
+        out.push(hex[b..b+1])
+    }
+    move out
+}
+
+fn chunk_size(total:u64,index:u64) -> u64 {
+    if index>=block_count(total) {return 0}
+    let remaining=total-index*BLOCK_SIZE
+    if remaining>BLOCK_SIZE {BLOCK_SIZE} else {remaining}
+}
+
+/// Build a fingerprint one block at a time for mapped or streamed sources.
+pub fn FileRef.append(mut f:FileRef,data:[u8]) -> bool {
+    if data.is_empty() || data.len()!=chunk_size(f.bytes,f.sha256.len()) {return false}
+    f.sha256.push(digest(data))
+    true
+}
+
+pub fn FileRef.matches_block(f:FileRef,index:u64,data:[u8]) -> bool {
+    index<f.sha256.len() && !data.is_empty() && data.len()==chunk_size(f.bytes,index) && f.sha256[index]==digest(data)
+}
+
+pub fn FileRef.matches(f:FileRef,data:[u8]) -> bool {
+    if data.len()!=f.bytes || !file_ok(f.bytes,f.sha256) {return false}
+    for i in 0u64..f.sha256.len() {
+        let at=i*BLOCK_SIZE
+        if !f.matches_block(i,data[at..at+chunk_size(f.bytes,i)]) {return false}
+    }
+    true
+}
+
+pub fn identify(ext:str,data:[u8]) -> Option<FileRef> {
+    let n=block_count(data.len())
+    if n==0 {return .None}
+    let f=FileRef {ext:ext.clone(),bytes:data.len(),sha256:[]}
+    for i in 0u64..n {
+        let at=i*BLOCK_SIZE
+        if !f.append(data[at..at+chunk_size(f.bytes,i)]) {return .None}
+    }
+    .Some(move f)
+}
+
+pub fn Source.local(move file:FileRef) -> Source {
+    let FileRef {ext,bytes,sha256}=move file
+    Source {ext:.Some(move ext),bytes:.Some(bytes),sha256:.Some(move sha256)}
+}
+
+pub fn Source.file(s:Source) -> Option<FileRef> {
+    if s.builtin is .Some(_) {return .None}
+    let .Some(ext)=s.ext else {return .None}
+    let .Some(bytes)=s.bytes else {return .None}
+    let .Some(sha256)=s.sha256 else {return .None}
+    .Some(FileRef {ext:ext.clone(),bytes,sha256:sha256.clone()})
+}
+
+pub fn Source.valid(s:Source,k:Kind) -> bool {
+    if s.builtin is .Some(id) {
+        return builtin(id)==.Some(k) && s.ext is .None && s.bytes is .None && s.sha256 is .None && s.surface is .None
+    }
+    let .Some(ext)=s.ext else {return false}
+    let .Some(bytes)=s.bytes else {return false}
+    let .Some(parts)=s.sha256 else {return false}
+    if !k.accepts(ext) || !file_ok(bytes,parts) {return false}
+    if s.surface is .Some(t) {
+        return k==.Route && (t.ext=="tif" || t.ext=="tiff") && file_ok(t.bytes,t.sha256)
+    }
+    true
+}

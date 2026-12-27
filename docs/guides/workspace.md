@@ -80,6 +80,29 @@ Review the names, notes, coordinates and images before sharing. A PNG may reveal
 
 Version 1 supports 24 datasets, 48 bookmarks and 500 notes per dataset, with a 4 MiB manifest. Each embedded or retained original can use up to 160 MiB, with 384 MiB total. ZIP output is limited to 512 MiB. Keep larger sources as references. Reopen the original ZIP without repacking. The reader accepts the studio's stored entries and checks their paths, sizes and checksums.
 
+## Read and save projects in Blood
+
+Add [bm_project](../api/bm_project.html) to your package. `open` accepts a version 1 JSON manifest or a stored workspace ZIP. It verifies the document and each embedded original before returning anything. The source ranges refer to the exact input buffer. Keep it alive while using them.
+
+This example writes a new ZIP containing the same manifest data and attached originals. It generates a fresh README and notes CSV. It leaves the images out, so a saved review cannot accidentally present obsolete views as current.
+
+```blood
+fn save_copy(bytes:[u8]) -> Vec<u8> fails {bm_project.Issue} {
+    let doc=bm_project.open(bytes)?
+    let out=bm_project.Review.begin(doc.project)?
+    for source in doc.originals {
+        out.attach(source.key,bytes[source.start..source.end])?
+    }
+    bm_project.Review.finish(move out)?
+}
+```
+
+For a reference-only copy, skip the calls to `attach`. To send pictures, pass `Review.image` one PNG for the current view, then one per bookmark of the focused dataset, in order. Use `Review.reuse` with an empty or previously consumed `std.bytes.Bytes` buffer to avoid growing a second archive on each save. [bm_stored_zip](../api/bm_stored_zip.html) implements stored ZIP32 on both native Blood and WebAssembly.
+
+Wrap edits with `History.begin` and `History.finish`. A drag can update the camera repeatedly inside that pair. A changed view adds one undo step and an invalid view rolls back. Call `History.travel` for undo and pass `true` for redo. Clear history when changing the set of attached datasets. Undo stores only metadata, up to 48 snapshots and 8 MiB per direction.
+
+Run the [native and WASM benchmarks](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_benchmark/README.md) with the same trail, terrain and tunnel files to compare opening, repacking, undo and layer resolution. The `--project --memory` run separates the first export from the next one.
+
 ## Embed a layer tree
 
 Place the following in a page beside `docs/index.html` and serve it over HTTP. The reusable element renders a stack with two visible children. The first child starts at 40 percent effective opacity.
@@ -157,6 +180,7 @@ A position is a longitude, latitude and height triple. Unknown height is `null` 
 ## Verify locally
 
 ```sh
+blood test bm_project bm_stored_zip bm_map_workspace --timeout 180
 sh scripts/build_map_wasm.sh atlas_workspace
 node --test scripts/check_workspace.mjs scripts/check_routes.mjs
 python3 -m http.server 8000 --directory docs

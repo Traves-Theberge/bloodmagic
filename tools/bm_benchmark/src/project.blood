@@ -1,0 +1,116 @@
+namespace bm_benchmark
+
+// Use the distributed files as independent attachments. Sharing a single
+// input ZIP between open and repack keeps file I/O outside the timed loop.
+struct ProjectWork {
+    zip:Vec<u8>
+    doc:bm_project.Opened
+    copy:Vec<u8>
+    sum:u32 = 0
+}
+
+fn example(files:[Vec<u8>]) -> Vec<u8> fails {bm_project.Issue} {
+    if files.len()!=3 {fail bm_project.Issue.Missing}
+    let .Some(track)=bm_project.identify("geojson",files[0]) else {fail bm_project.Issue.Reference}
+    let .Some(grid)=bm_project.identify("tif",files[1]) else {fail bm_project.Issue.Reference}
+    let .Some(cloud)=bm_project.identify("laz",files[2]) else {fail bm_project.Issue.Reference}
+    let pair=bm_project.Source.local(move track)
+    pair.surface=.Some(move grid)
+    let route=bm_project.Dataset.new(1,.Route,"Monitor Ridge",move pair)?
+    let section=bm_project.Dataset.new(2,.Cloud,"Bedretto",bm_project.Source.local(move cloud))?
+    let campus=bm_project.Dataset.new(3,.Site,"Cascade 17",bm_project.Source {builtin:.Some("campus")},
+        ["Service","Lower","Platform","Concourse","Operations","Roof"])?
+    let _=route.bookmark("Origin")?
+    route.pose.distance=.Some(3000.0)
+    route.pose.route=.Some(4u32)
+    let _=route.bookmark("Monitor Ridge")?
+    let _=section.bookmark("Junction")?
+    let _=campus.bookmark("Arrival")?
+    let p=bm_project.Project.new("Field review",[move route,move section,move campus])?
+    let hint=files[0].len()+files[1].len()+files[2].len()+16384
+    let out=bm_project.Review.reuse(p,std.bytes.Bytes.with_capacity(hint))?
+    for i in 0u64..3 {
+        let key=bm_project.Key {id:if i==2 {2u32} else {1u32},terrain:i==1}
+        out.attach(key,files[i])?
+    }
+    bm_project.Review.finish(move out)?
+}
+
+pub fn project(id:u64) -> u64 {
+    let .Some(input)=std.hot.try_box_into_inner<Inputs>(id) else {return 0}
+    let .Ok(bytes)=try example(input.data) else {return 0}
+    let .Ok(doc)=try bm_project.open(bytes) else {return 0}
+    if doc.project.datasets.len()!=3 || doc.originals.len()!=3 {return 0}
+    std.hot.box_new(ProjectWork {zip:move bytes,doc:move doc,copy:[]})
+}
+
+pub fn project_first() -> u32 {signal_end()+1u32}
+pub fn project_end() -> u32 {project_first()+4u32}
+
+fn ProjectWork.pack(mut w:ProjectWork) -> bool fails {bm_project.Issue} {
+    let buffer=if w.copy.is_empty() {std.bytes.Bytes.with_capacity(w.zip.len())}
+        else {std.bytes.Bytes.from_vec(std.mem.replace(mut w.copy,[]))}
+    let b=bm_project.Review.reuse(w.doc.project,move buffer)?
+    for f in w.doc.originals {b.attach(f.key,w.zip[f.start..f.end])?}
+    w.copy=bm_project.Review.finish(move b)?
+    w.copy.len()==w.zip.len()
+}
+
+fn change_view(mut p:bm_project.Project,step:u32) -> bool fails {bm_project.Issue} {
+    let h=bm_project.History.new(p)?
+    h.begin(p)?
+    p.datasets[2].pose.gap=1.0+(step%12).to_f64()
+    if !bm_project.move_layer(mut p.datasets[2].layers,5,false) {return false}
+    if !h.finish(mut p)? || !h.travel(mut p)? {return false}
+    p.datasets[2].pose.gap==0.0 && p.datasets[2].layers[3].id==4
+}
+
+fn changes(mut d:bm_project.Dataset,step:u32) -> u32 {
+    let weights=[bm_map_workspace.LayerState {depth:0,effective:0.0};32]
+    if d.layers.len()>32 {return 0}
+    let sum=0u32
+    let prior=d.layers[1].opacity
+    for i in 0u32..16384 {
+        d.layers[1].opacity=(step+i)%101
+        if !bm_project.resolve(d.layers,mut weights[0u64..d.layers.len()]) {return 0}
+        sum+=std.f64.round(weights[6].effective*10000.0).to_u32()
+    }
+    d.layers[1].opacity=prior
+    sum
+}
+
+fn run_project(id:u64,i:u32,step:u32) -> bool {
+    if i>=project_end() {return false}
+    let .Some(w)=std.hot.try_box_take<ProjectWork>(id) else {return false}
+    let ok=false
+    if i==project_first() {
+        if (try bm_project.open(w.zip)) is .Ok(doc) {
+            ok=doc.originals.len()==3 && doc.project.datasets.len()==3
+            w.doc=move doc
+        }
+    } else if i==project_first()+1 {
+        ok=(try w.pack()) is .Ok(true)
+    } else if i==project_first()+2 {
+        ok=true
+        for j in 0u32..64 {
+            let .Ok(true)=try change_view(mut w.doc.project,step+j) else {ok=false;break}
+        }
+    } else {
+        w.sum=changes(mut w.doc.project.datasets[2],step)
+        ok=w.sum>0
+    }
+    std.hot.box_put(id,move w)
+    ok
+}
+
+fn project_result(id:u64,i:u32) -> u32 {
+    if i>=project_end() {return 0}
+    let .Some(w)=std.hot.try_box_take<ProjectWork>(id) else {return 0}
+    let sum=0u32
+    if i==project_first()+1 {
+        if std.bytes.eq(w.copy,w.zip) {sum=std.hash.crc32(w.copy)}
+    } else if i==project_first()+3 {sum=w.sum}
+    else if (try w.doc.project.serialize()) is .Ok(text) {sum=std.hash.crc32(std.bytes.of_str(text))}
+    std.hot.box_put(id,move w)
+    sum
+}

@@ -1,0 +1,118 @@
+namespace bm_project
+
+pub const ZIP_LIMIT:u64 = 536870912
+
+fn limits() -> bm_stored_zip.Limits {
+    bm_stored_zip.Limits {bytes:ZIP_LIMIT,item:EMBED_LIMIT,count:192,path:96}
+}
+
+/// A route and its optional elevation grid have independent reference keys.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub id:u32
+    pub terrain:bool = false
+}
+
+pub fn Key.name(k:Key) -> str {
+    if k.terrain {"terrain-${k.id}"} else {"${k.id}"}
+}
+
+pub fn Key.path(k:Key,ext:str) -> str {"data/${k.name()}.${ext}"}
+
+pub fn Dataset.reference(d:Dataset,terrain:bool=false) -> Option<FileRef> {
+    if terrain {d.r#ref.surface.clone()} else {d.r#ref.file()}
+}
+
+pub fn Project.source(p:Project,k:Key) -> Option<FileRef> {
+    for d in p.datasets {if d.id==k.id {return d.reference(k.terrain)}}
+    .None
+}
+
+/// A verified slice of the input archive. Use these offsets with the
+/// original caller-owned buffer only. No local file is read implicitly.
+@derive(Copy)
+pub struct Original {
+    pub key:Key
+    pub start:u64
+    pub end:u64
+}
+
+pub struct Opened {
+    pub project:Project
+    pub originals:Vec<Original>
+}
+
+pub fn Opened.lookup(w:Opened,key:Key) -> Option<Original> {
+    for f in w.originals {if f.key==key {return .Some(f)}}
+    .None
+}
+
+fn review_image(s:str) -> bool {
+    if !s.starts_with("review/") || !s.ends_with(".png") || s.len()<=11 {return false}
+    for i in 7u64..s.len()-4 {
+        if s.byte(i)<'0' || s.byte(i)>'9' {return false}
+    }
+    true
+}
+
+fn decode(bytes:[u8]) -> Project fails {Issue} {
+    if bytes.len()>MANIFEST_LIMIT {fail Issue.Manifest}
+    let first=if bytes.len()>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191 {3u64} else {0u64}
+    let text=try {std.text.from_utf8_slice(bytes[first..bytes.len()])?} catch {_=>{fail Issue.Shape}}
+    parse(text)?
+}
+
+fn check_source(p:Project,name:str,data:[u8]) -> Key fails {Issue} {
+    let terrain=name.starts_with("data/terrain-")
+    for d in p.datasets {
+        let key=Key {id:d.id,terrain}
+        if terrain {
+            let .Some(f)=d.r#ref.surface else {continue}
+            if key.path(f.ext)!=name {continue}
+            if !f.matches(data) {fail Issue.Identity}
+        } else {
+            let .Some(ext)=d.r#ref.ext else {continue}
+            if key.path(ext)!=name {continue}
+            let .Some(f)=d.r#ref.file() else {fail Issue.Reference}
+            if !f.matches(data) {fail Issue.Identity}
+        }
+        return key
+    }
+    fail Issue.Path
+}
+
+/// Read a v1 manifest or stored review ZIP. All attachments have to match
+/// their declared length, independent block digests and ZIP checksums.
+/// Never install a partially validated project in an active document.
+pub fn open(bytes:[u8]) -> Opened fails {Issue} {
+    if bytes.len()<2 || bytes[0]!='P' || bytes[1]!='K' {
+        return Opened {project:decode(bytes)?,originals:[]}
+    }
+    let files=try {bm_stored_zip.read(bytes,limits())?} catch {
+        bm_stored_zip.Issue.Size=>{fail Issue.Size},
+        bm_stored_zip.Issue.Path=>{fail Issue.Path},
+        bm_stored_zip.Issue.Checksum=>{fail Issue.Corrupt},
+        bm_stored_zip.Issue.Format=>{fail Issue.Archive}
+    }
+    let manifest:Option<u64> = .None
+    let total=0u64
+    for i in 0u64..files.len() {
+        let entry=files[i]
+        let name=entry.name
+        if name=="manifest.json" {manifest=.Some(i)}
+        else if name.starts_with("data/") {
+            total+=entry.end-entry.start
+            if total>RETAIN_LIMIT {fail Issue.Size}
+        } else if name!="README.txt" && name!="notes.csv" && !review_image(name) {fail Issue.Path}
+    }
+    let .Some(index)=manifest else {fail Issue.Archive}
+    let p=decode(bytes[files[index].start..files[index].end])?
+    let originals:Vec<Original> = []
+    for f in files {
+        if f.name.starts_with("data/") {
+            let key=check_source(p,f.name,bytes[f.start..f.end])?
+            originals.push(Original {key,start:f.start,end:f.end})
+        }
+    }
+    Opened {project:move p,originals:move originals}
+}

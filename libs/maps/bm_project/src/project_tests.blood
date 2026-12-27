@@ -1,0 +1,127 @@
+namespace bm_project
+
+fn sample() -> Project fails {Issue} {
+    let station=Dataset.new(1,.Site,"Cascade 17",Source {builtin:.Some("campus")},["Lower","Upper"])?
+    let key=station.add_note(Note {id:0,title:"Air monitor",detail:"Check height",level:1,strip:0,time:0.0,
+        at:[.Some(2.5),.Some(1.5),.Some(4.0)],clock:.Some(false)})?
+    let _=station.bookmark("Arrival",key)?
+    let log=Dataset.new(2,.Log,"Loopback",Source {builtin:.Some("bench")})?
+    let trail=Dataset.new(3,.Route,"Monitor Ridge",Source {builtin:.Some("trails")})?
+    let cave=Dataset.new(4,.Cloud,"Tunnel",Source {builtin:.Some("bedretto")})?
+    let rim=Dataset.new(5,.Survey,"Slope",Source {builtin:.Some("rim")})?
+    Project.new("Field review",[move station,move log,move trail,move cave,move rim])?
+}
+
+test "Version 1 projects preserve all source kinds, visibility and mandatory credits" {
+    let .Ok(p)=try sample() else {assert false;return}
+    let .Ok(text)=try p.serialize() else {assert false;return}
+    assert text.contains(r#""ref":{"builtin":"campus"}"#)
+    assert !text.contains("\"surface\":")
+    let .Ok(doc)=try parse(text) else {assert false;return}
+    assert doc.datasets[0].bookmarks[0].note==1 && doc.active()==.Some(0u64)
+    assert doc.datasets[2].pose.route==.Some(0u32)
+    assert doc.datasets[3].units==.Some("m")
+    assert doc.datasets[3].pose.thickness==.Some(0.03)
+    let .Ok(again)=try doc.serialize() else {assert false;return}
+    assert again==text && text.contains("Pooya Hamdi") && text.contains("Forest Service")
+    assert (try parse(text.replace("\"version\":1","\"version\":2"))) is .Err(.Format)
+    assert (try parse(text.replace("\"focus\":1","\"focus\":2,\"focus\":1"))) is .Err(.Shape)
+    assert (try parse(text.replace("\"datasets\"","\"lost\""))) is .Err(.Shape)
+    let .Ok(clean)=try parse(text.replace("\"focus\"","\"temporary\":\"DROP THIS\",\"focus\"")) else {assert false;return}
+    assert !std.json.encode(clean).contains("DROP THIS")
+}
+
+test "Editing a note is independent of a bookmark and removing it preserves the camera" {
+    let .Ok(p)=try sample() else {assert false;return}
+    p.datasets[0].notes[0].title="Air quality"
+    p.datasets[0].layers[1].opacity=22
+    p.datasets[0].pose.gap=6.0
+    assert p.datasets[0].recall(1)==.Some(1u32)
+    assert p.datasets[0].notes[0].title=="Air quality"
+    assert p.datasets[0].layers[1].opacity==100 && p.datasets[0].pose.gap==0.0
+    assert p.datasets[0].remove_note(1)
+    assert !p.datasets[0].remove_note(1)
+    assert p.datasets[0].recall(1)==.Some(0u32)
+    assert (try p.datasets[0].bookmark("Dangling",1)) is .Err(.Bookmark)
+    assert (try p.verify()) is .Ok(_)
+}
+
+test "A gesture commits one undo state and invalid edits restore the previous version" {
+    let .Ok(p)=try sample() else {assert false;return}
+    let .Ok(h)=try History.new(p) else {assert false;return}
+    for i in 0u64..10 {
+        assert (try h.begin(p)) is .Ok(_)
+        p.datasets[0].pose.gap=i.to_f64()
+    }
+    assert (try h.finish(mut p)) is .Ok(true)
+    assert (try h.changed(p)) is .Ok(true)
+    assert (try h.travel(mut p)) is .Ok(true)
+    assert !h.can_undo() && h.can_redo() && p.datasets[0].pose.gap==0.0
+    assert (try h.changed(p)) is .Ok(false)
+    assert (try h.begin(p)) is .Ok(_) && (try h.finish(mut p)) is .Ok(false)
+    assert (try h.travel(mut p,true)) is .Ok(true) && p.datasets[0].pose.gap==9.0
+    assert (try h.begin(p)) is .Ok(_)
+    p.datasets[0].pose.zoom=100.0
+    assert (try h.finish(mut p)) is .Err(.Pose) && p.datasets[0].pose.zoom==1.0
+    assert (try h.mark_saved(p)) is .Ok(_) && (try h.changed(p)) is .Ok(false)
+    h.clear()
+    assert !h.can_undo() && !h.can_redo()
+}
+
+test "Validate the view, coordinate frame, layer schema, active dataset and output size" {
+    let .Ok(p)=try sample() else {assert false;return}
+    p.datasets[0].notes[0].level=2
+    assert (try p.serialize()) is .Err(.Note)
+    p.datasets[0].notes[0].level=1
+    p.datasets[0].bookmarks[0].layers[2].parent=0
+    assert (try p.serialize()) is .Err(.Layers)
+    p.datasets[0].bookmarks[0].layers[2].parent=2
+    p.datasets[1].id=1
+    assert (try p.serialize()) is .Err(.Id)
+    p.datasets[1].id=2
+    p.focus=12
+    assert (try p.serialize()) is .Err(.Focus)
+    p.focus=1
+    p.output.width=10
+    assert (try p.serialize()) is .Err(.Output)
+    p.output.width=1600
+    p.datasets[2].pose.distance=.Some(-1.0)
+    assert (try p.serialize()) is .Err(.Pose)
+    p.datasets[2].pose.distance=.Some(2500.0)
+    p.datasets[3].pose.cut=.None
+    assert (try p.serialize()) is .Err(.Pose)
+}
+
+test "Bound container depth and width without counting punctuation in strings" {
+    let .Ok(p)=try sample() else {assert false;return}
+    p.title="Pass [{,\\\"}]"
+    let .Ok(doc)=try p.serialize() else {assert false;return}
+    let bom:Vec<u8> = [239u8,187,191]
+    for c in std.bytes.of_str(doc) {bom.push(c)}
+    let .Ok(w)=try open(bom) else {assert false;return}
+    assert w.project.title==p.title
+    let deep=""
+    for _ in 0u32..32 {deep.push("[")}
+    for _ in 0u32..32 {deep.push("]")}
+    assert bounded(deep)
+    assert (try parse(doc.replace("\"focus\"","\"x\":${deep},\"focus\""))) is .Err(.Shape)
+    let wide="[0"
+    for _ in 0u32..511 {wide.push(",0")}
+    assert bounded("${wide}]")
+    assert (try parse(doc.replace("\"focus\"","\"x\":${wide},0],\"focus\""))) is .Err(.Shape)
+    assert !bounded("],") && !bounded("[") && !bounded("\"")
+    assert (try parse(doc.replace("\"zoom\":1","\"zoom\":1e400"))) is .Err(_)
+}
+
+test "Restore required credits on import and prevent their loss on save" {
+    let .Ok(p)=try sample() else {assert false;return}
+    p.datasets[2].credit=.None
+    assert (try p.serialize()) is .Err(.Dataset)
+    p.datasets[3].credit=.Some("Wrong source")
+    p.datasets[3].units=.Some("ft")
+    let .Ok(doc)=try parse(std.json.encode(p)) else {assert false;return}
+    assert doc.datasets[2].credit==.Some(TRAILS) && doc.datasets[3].credit==.Some(BEDRETTO)
+    assert doc.datasets[3].units==.Some("m")
+    doc.datasets[3].units=.Some("US ft")
+    assert (try doc.serialize()) is .Err(.Dataset)
+}
