@@ -1,0 +1,273 @@
+namespace web_physics_sim
+
+const INK: u32 = 0x1A2938
+const SOFT: u32 = 0x52606B
+const FAINT: u32 = 0x9AA5A8
+const RED: u32 = 0xD8351D
+const DEEP: u32 = 0xB3260F
+const LEAF: u32 = 0xE9ECE8
+
+const GLOBE: u32 = 1
+const PERIGEE: u32 = 10
+const APOGEE: u32 = 11
+const TILT: u32 = 12
+const SHAPE: u32 = 20
+const PACE: u32 = 30
+const PLAY: u32 = 33
+const TAPE: u32 = 40
+const PASS: u32 = 41
+
+/// Model seconds for each second on screen.
+const RATES: [f64;3] = [60.0,300.0,SIDEREAL]
+
+@derive(Copy)
+struct Target { area: bm_folio.Rect, id: u32, index: u64 }
+
+@derive(Copy, Eq)
+enum Hand { Idle, Turning, Reshaping, Scaling { id: u32 }, Winding, Pressing }
+
+/// Everything the page shows. The browser and the tests drive the same value.
+pub struct Studio {
+    page: bm_folio.Canvas
+    fonts: bm_folio.Type
+    earth: Earth
+    tones: Tones
+    gazetteer: Gazetteer
+    paper: Vec<u8>
+    plate: Vec<u8>
+    spare: Vec<u8>
+    spare_disc: Disc
+    job: Option<Job>
+    /// Smoothed time between frames.
+    lag: f64
+    density: f64
+    // Model
+    pub flight: Flight
+    pub jd: f64
+    pub rate: u64
+    pub playing: bool
+    preset: Option<Preset>
+    anchor: f64
+    track: Track
+    place: Place
+    name: str
+    passes: Vec<Pass>
+    window: f64
+    // View
+    lon: f64
+    lat: f64
+    spin: [f64;2]
+    zoom: f64
+    disc: Disc
+    settled: bool
+    shown: Option<Shown>
+    lapse: f64
+    glide: Option<Glide>
+    // Input
+    hand: Hand
+    grip: Option<Grip>
+    down: bm_folio.Point
+    last: bm_folio.Point
+    moved: bool
+    touch: bool
+    grabbed: Option<f64>
+    focus: Option<u64>
+    targets: Vec<Target>
+    clock: f64
+    still: bool
+    begun: bool
+    dirty: bool
+    speak: bool
+}
+
+/// What the cached globe was drawn with.
+@derive(Copy)
+struct Shown { disc: Disc, look: Axes, sun: [f64;3], draft: bool }
+
+/// A globe image under way, from the top down.
+@derive(Copy)
+struct Job { next: Shown, row: u64, drift: f64 }
+
+@derive(Copy)
+struct Glide { from: f64, to: f64, t: f64 }
+
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, side: u64 = SIDE) -> Option<Studio> {
+    if files.len!=6 { return .None }
+    let .Some(page) = bm_folio.Canvas.new(w,h) else { return .None }
+    let fonts = try { bm_folio.Type.load(files[0],files[1],files[2])? } catch { _ => { return .None } }
+    let .Some(earth) = Earth.load(files[3],files[4],side) else { return .None }
+    let gazetteer = try { Gazetteer.load(files[5])? } catch { _ => { return .None } }
+    // An October evening over the Arabian Sea.
+    let jd = bm_orbit_sgp4.jd_from_utc(2026i64,10u64,10u64,13u64,10u64,0.0).unwrap_or(2461324.0)
+    let s = Studio {
+        page: move page, fonts: move fonts, earth: move earth, tones: Tones.new(), gazetteer: move gazetteer
+        paper: [], plate: [], spare: [], spare_disc: Disc { x: 0.0, y: 0.0, r: 0.0 }, job: .None, lag: 0.016, density: std.f64.max(0.25,density)
+        flight: Preset.Station.flight(jd), jd, rate: 0u64, playing: true, preset: .Some(.Station), anchor: jd
+        track: Track.new(jd), place: Place { lat: 19.02, lon: 72.86 }, name: "Mumbai", passes: [], window: 0.0
+        lon: 0.0, lat: 0.32, spin: [0.0,0.0], zoom: 1.0, disc: Disc { x: 0.0, y: 0.0, r: 1.0 }, settled: false, shown: .None
+        lapse: 0.0, glide: .None, hand: .Idle, grip: .None, down: bm_folio.pt(0.0,0.0), last: bm_folio.pt(0.0,0.0)
+        moved: false, touch: false, grabbed: .None, focus: .None, targets: []
+        clock: 0.0, still: false, begun: false, dirty: true, speak: false
+    }
+    s.lon = sidereal(jd)+1.0
+    s.lay_paper()
+    .Some(move s)
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    let .Some(page) = bm_folio.Canvas.new(w,h) else { return false }
+    s.page = move page
+    s.density = std.f64.max(0.25,density)
+    s.settled = false
+    s.lay_paper()
+    true
+}
+
+pub fn Studio.pixels(s: Studio) -> [u8] { s.page.pixels.view_of() }
+
+/// Uncoated stock. A little grain, and edges a touch darker than the middle.
+@overflow(wrap)
+fn Studio.lay_paper(mut s: Studio) {
+    let w = s.page.width
+    let h = s.page.height
+    s.paper = Vec.filled(w*h*4,255u8)
+    for y in 0u64..h {
+        let v = y.to_f64()/h.to_f64()-0.5
+        for x in 0u64..w {
+            let u = x.to_f64()/w.to_f64()-0.5
+            let n = (x.to_u32()*0x9E3779B1u32)^(y.to_u32()*0x85EBCA77u32)
+            n = (n^(n>>13u32))*0xC2B2AE35u32
+            let grain = ((n>>16u32)&255u32).to_f64()/255.0-0.5
+            let shade = 2.5-16.0*(u*u+v*v)*(u*u+v*v)*2.0+grain*3.4
+            let i = (y*w+x)*4
+            for k in 0u64..3u64 { s.paper[i+k] = byte(PAPER[k]+shade).to_u8() }
+        }
+    }
+    s.page.pixels = s.paper.clone()
+    s.title()
+    s.paper = s.page.pixels.clone()
+    s.plate = s.paper.clone()
+    s.spare = s.paper.clone()
+    s.spare_disc = Disc { x: 0.0, y: 0.0, r: 0.0 }
+    s.job = .None
+    s.shown = .None
+    s.dirty = true
+}
+
+fn Studio.size(s: Studio) -> (f64,f64) { (s.page.width.to_f64()/s.density,s.page.height.to_f64()/s.density) }
+/// Wide but short, such as a phone held sideways.
+fn Studio.low(s: Studio) -> bool { !s.narrow() && s.size().1<750.0 }
+fn Studio.narrow(s: Studio) -> bool { s.size().0<720.0 }
+
+fn Studio.rotation(s: Studio) -> f64 { sidereal(if s.lapsing() { s.anchor } else { s.jd }) }
+fn Studio.lapsing(s: Studio) -> bool { s.rate==2 }
+/// The orbit now, and the screen axes in the inertial frame.
+fn Studio.now(s: Studio) -> Flight { s.flight.at(s.jd) }
+fn Studio.view(s: Studio) -> Axes { Axes.looking(s.lon,s.lat,0.0) }
+
+fn Studio.stage(s: Studio) -> bm_folio.Rect {
+    let (w,h) = s.size()
+    if s.narrow() { return bm_folio.rect(14.0,124.0,w-28.0,std.f64.max(120.0,h-124.0-330.0)) }
+    let left = if s.low() { 320.0 } else { std.f64.min(330.0,w*0.3) }
+    bm_folio.rect(left,20.0,w-left-30.0,h-(if s.low() { 156.0 } else { 164.0 }))
+}
+
+/// Fit the globe and the whole orbit in the stage.
+fn Studio.fit(s: Studio) -> Disc {
+    let b = s.stage()
+    let view = s.view()
+    let ring = s.now().ring()
+    let x0 = -1.0
+    let x1 = 1.0
+    let y0 = -1.0
+    let y1 = 1.0
+    for i in 0u64..72u64 {
+        let p = view.see(ring.point(i.to_f64()*std.f64.TAU/72.0))
+        x0 = std.f64.min(x0,p[0])
+        x1 = std.f64.max(x1,p[0])
+        y0 = std.f64.min(y0,p[1])
+        y1 = std.f64.max(y1,p[1])
+    }
+    let full = std.f64.min(b.w*0.47,b.h*0.494)
+    let room = std.f64.min(b.w/(x1-x0),b.h/(y1-y0))*0.985
+    let r = std.f64.min(full,room)*s.zoom
+    let mid = b.at(0.5,0.5)
+    if !s.narrow() && room>=full*0.9 { mid.x = std.f64.max(b.x+full*1.06,b.x+b.w*0.5) }
+    let ease = smooth(0.97,0.7,room/full)
+    Disc { x: mid.x-r*0.5*(x0+x1)*ease, y: mid.y+r*0.5*(y0+y1)*ease, r }
+}
+
+fn ease(rate: f64, dt: f64) -> f64 { 1.0-std.f64.exp(-rate*dt) }
+
+fn Studio.advance(mut s: Studio, seconds: f64, reduced: bool) {
+    let dt = if s.begun { std.f64.clamp(seconds-s.clock,0.0,0.05) } else { 0.0 }
+    if dt>0.0 { s.lag += (dt-s.lag)*0.08 }
+    s.clock = seconds
+    if !s.begun { s.begun = true; if reduced { s.playing = false } }
+    s.still = reduced
+    let held = s.hand==.Reshaping || s.hand==.Winding || s.hand is .Scaling { .. }
+    if s.glide is .Some(g) {
+        let t = if reduced { 1.0 } else { std.f64.min(1.0,g.t+dt/0.9) }
+        s.jd = g.from+(g.to-g.from)*t*t*(3.0-2.0*t)
+        s.glide = if t<1.0 { .Some(Glide { t, ..g }) } else { .None }
+        s.dirty = true
+    } else if s.playing && !held && dt>0.0 {
+        s.jd += dt*RATES[s.rate]/DAY
+        s.dirty = true
+    }
+    if s.hand!=.Turning && (s.spin[0]!=0.0 || s.spin[1]!=0.0) {
+        s.lon += s.spin[0]*dt
+        s.lat = std.f64.clamp(s.lat+s.spin[1]*dt,-1.45,1.45)
+        let k = std.f64.exp(-3.2*dt)
+        s.spin = [s.spin[0]*k,s.spin[1]*k]
+        if reduced || std.f64.abs(s.spin[0])+std.f64.abs(s.spin[1])<0.002 { s.spin = [0.0,0.0] }
+        s.dirty = true
+    }
+    let goal = if s.lapsing() { 1.0 } else { 0.0 }
+    if s.lapse!=goal {
+        s.lapse += (goal-s.lapse)*(if reduced { 1.0 } else { ease(5.0,dt) })
+        if std.f64.abs(goal-s.lapse)<0.004 { s.lapse = goal }
+        s.dirty = true
+    }
+    // Do not move the frame under a hand that is pulling on the orbit.
+    if s.hand!=.Reshaping {
+        let d = s.fit()
+        let k = if reduced || !s.settled { 1.0 } else { ease(4.5,dt) }
+        let off = std.f64.abs(d.x-s.disc.x)+std.f64.abs(d.y-s.disc.y)+std.f64.abs(d.r-s.disc.r)
+        if off>0.02 {
+            s.disc = Disc { x: s.disc.x+(d.x-s.disc.x)*k, y: s.disc.y+(d.y-s.disc.y)*k, r: s.disc.r+(d.r-s.disc.r)*k }
+            s.dirty = true
+        }
+        s.settled = true
+    }
+    if !s.lapsing() && std.f64.abs(s.jd-s.window)>1.5/24.0 { s.scan() }
+}
+
+/// Passes from three hours ago to a day ahead.
+fn Studio.scan(mut s: Studio) {
+    s.window = s.jd
+    s.passes = s.flight.passes(s.place,s.jd-3.0/24.0,30.0,if s.hand==.Reshaping { 90.0 } else { 40.0 })
+}
+
+/// Replace the orbit. The track and the passes follow.
+fn Studio.reshape(mut s: Studio, f: Flight) {
+    s.flight = f
+    s.anchor = if s.lapsing() { s.anchor } else { s.jd }
+    s.track.clear()
+    if !s.lapsing() { s.scan() }
+    s.dirty = true
+}
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    if !std.f64.is_finite(seconds) { return false }
+    s.advance(seconds,reduced)
+    if !s.dirty { return false }
+    s.dirty = false
+    s.draw()
+    true
+}
+
+fn Studio.next_pass(s: Studio) -> Option<u64> {
+    for i in 0u64..s.passes.len() { if s.passes[i].set>s.jd { return .Some(i) } }
+    .None
+}

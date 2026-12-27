@@ -1,0 +1,282 @@
+namespace web_physics_sim
+
+/// Three axes in a parent frame. Screen axes are x right, y up and z toward the reader.
+@derive(Copy)
+struct Axes { x: [f64;3], y: [f64;3], z: [f64;3] }
+
+fn dot(a: [f64;3], b: [f64;3]) -> f64 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+fn cross(a: [f64;3], b: [f64;3]) -> [f64;3] {
+    [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+}
+fn unit(a: [f64;3]) -> [f64;3] {
+    let n = 1.0/std.f64.max(1e-12,std.f64.sqrt(dot(a,a)))
+    [a[0]*n,a[1]*n,a[2]*n]
+}
+/// Combine two vectors.
+fn blend(a: [f64;3], s: f64, b: [f64;3], t: f64) -> [f64;3] { [a[0]*s+b[0]*t,a[1]*s+b[1]*t,a[2]*s+b[2]*t] }
+/// Rotate about the polar axis. Positive angles go east.
+fn turn(a: [f64;3], angle: f64) -> [f64;3] {
+    let (s,c) = std.f64.sin_cos(angle)
+    [c*a[0]-s*a[1],s*a[0]+c*a[1],a[2]]
+}
+
+/// Orthographic view from above a longitude and latitude, tilted by `roll`.
+fn Axes.looking(lon: f64, lat: f64, roll: f64) -> Axes {
+    let (sl,cl) = std.f64.sin_cos(lon)
+    let (sp,cp) = std.f64.sin_cos(lat)
+    let (sr,cr) = std.f64.sin_cos(roll)
+    let right = [-sl,cl,0.0]
+    let up = [-sp*cl,-sp*sl,cp]
+    Axes { x: blend(right,cr,up,sr), y: blend(up,cr,right,-sr), z: [cp*cl,cp*sl,sp] }
+}
+
+fn Axes.see(v: Axes, p: [f64;3]) -> [f64;3] { [dot(v.x,p),dot(v.y,p),dot(v.z,p)] }
+fn Axes.back(v: Axes, p: [f64;3]) -> [f64;3] {
+    [v.x[0]*p[0]+v.y[0]*p[1]+v.z[0]*p[2],v.x[1]*p[0]+v.y[1]*p[1]+v.z[1]*p[2],v.x[2]*p[0]+v.y[2]*p[1]+v.z[2]*p[2]]
+}
+fn Axes.turned(v: Axes, angle: f64) -> Axes { Axes { x: turn(v.x,angle), y: turn(v.y,angle), z: turn(v.z,angle) } }
+
+const TONES: u64 = 2048
+/// Width of the drawn atmosphere as a share of the radius. About twenty times its true scale height.
+const AIR: f64 = 0.03
+const PAPER: [f64;3] = [233.0,236.0,232.0]
+
+/// Lookup tables from the angle of the Sun to ink. They do not depend on the view.
+struct Tones {
+    light: Vec<u64>
+    limb: Vec<u64>
+    sky: Vec<u64>
+}
+
+/// A light level in 1/4096.
+fn share(x: f64) -> u64 { (bm_folio.clamp(x)*4096.0).to_u64() }
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = bm_folio.clamp((x-a)/(b-a))
+    t*t*(3.0-2.0*t)
+}
+
+fn Tones.new() -> Tones {
+    let light: Vec<u64> = Vec.with_capacity(TONES)
+    let sky: Vec<u64> = Vec.with_capacity(TONES)
+    for i in 0u64..TONES {
+        // Sine of the Sun's elevation, from -1.28 to 1.28.
+        let s = (i.to_f64()-1024.0)/800.0
+        let day = smooth(-0.13,0.16,s)
+        let level = 0.76+0.24*bm_folio.clamp(s)
+        let dusk = std.f64.exp(-(s-0.015)*(s-0.015)/0.0035)
+        // Night is a Prussian blue overprint. The relief stays readable under it.
+        let night = 1.0-0.10*bm_folio.clamp(-s*1.2)
+        let r = bm_folio.ramp(0.145*night,level*1.015,day)+0.050*dusk
+        let g = bm_folio.ramp(0.235*night,level,day)-0.020*dusk
+        let b = bm_folio.ramp(0.375*night,level*0.985,day)-0.022*dusk
+        let lamp = 1.0-smooth(-0.16,-0.02,s)
+        let word = share(r) | (share(g)<<16u64) | (share(b)<<32u64) | (byte(lamp*255.0)<<48u64)
+        light.push(word)
+        // Colour and strength of the air above that ground.
+        let full = smooth(-0.30,0.25,s)
+        let rose = std.f64.exp(-(s+0.04)*(s+0.04)/0.012)
+        let ar = bm_folio.ramp(52.0,126.0,full)+70.0*rose
+        let ag = bm_folio.ramp(84.0,182.0,full)+10.0*rose
+        let ab = bm_folio.ramp(128.0,216.0,full)-8.0*rose
+        sky.push(byte(ar) | (byte(ag)<<16u64) | (byte(ab)<<32u64) | (byte(255.0*bm_folio.ramp(0.45,1.0,full))<<48u64))
+    }
+    let limb: Vec<u64> = Vec.with_capacity(257)
+    for i in 0u64..257u64 {
+        let z = i.to_f64()/256.0
+        // Path through the air grows toward the edge.
+        limb.push(byte(255.0*std.f64.min(0.92,0.78*std.f64.pow(1.0-z,2.6)+0.03)))
+    }
+    Tones { light: move light, limb: move limb, sky: move sky }
+}
+
+@derive(Copy)
+struct Disc { x: f64, y: f64, r: f64 }
+
+fn tone(s: f32) -> u64 { std.f32.clamp(s*800.0f32+1024.0f32,0.0f32,2047.0f32).to_u64() }
+
+/// Render the lit globe and its air over the paper already in `page`.
+/// `look` holds the screen axes in the Earth-fixed frame and `sun` is in the same frame.
+/// Only rows in `first..last` are drawn, so a slow turn can spread one image over several
+/// frames. A draft shades every fourth pixel and fills in the rest.
+@overflow(wrap)
+fn Earth.render(e: Earth, t: Tones, mut page: [u8], width: u64, height: u64, d: Disc, look: Axes, sun: [f64;3], first: u64, last: u64, draft: bool) {
+    if page.len<width*height*4 || !(d.r>1.0) { return }
+    let map = e.levels[e.level(d.r)]
+    let seen = look.see(sun)
+    let sx = seen[0].to_f32()
+    let sy = seen[1].to_f32()
+    let sz = seen[2].to_f32()
+    // Sun as integers for the slope term. A slope of 1 is stored as 100.
+    let relief = 800.0/100.0*1.15*256.0
+    let ix = (sun[0]*relief).to_i32()
+    let iy = (sun[1]*relief).to_i32()
+    let iz = (sun[2]*relief).to_i32()
+    let reach = d.r*(1.0+AIR*3.2)+1.0
+    let top = bm_folio.clamp(d.y-reach,0.0,height.to_f64()).to_u64()
+    let bottom = bm_folio.clamp(d.y+reach+1.0,0.0,height.to_f64()).to_u64()
+    let inv = (1.0/d.r).to_f32()
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let minus = std.simd.f32x4.splat(-1.0f32)
+    let half = std.simd.f32x4.splat((map.side.to_f64()*128.0).to_f32())
+    let center = std.simd.f32x4.splat(((map.side.to_f64()*0.5+0.5)*256.0).to_f32())
+    let xs = std.simd.f32x4.splat(look.x[0].to_f32())
+    let xt = std.simd.f32x4.splat(look.x[1].to_f32())
+    let xu = std.simd.f32x4.splat(look.x[2].to_f32())
+    let zs = std.simd.f32x4.splat(look.z[0].to_f32())
+    let zt = std.simd.f32x4.splat(look.z[1].to_f32())
+    let zu = std.simd.f32x4.splat(look.z[2].to_f32())
+    let stride = if draft { 2u64 } else { 1u64 }
+    let hop = stride.to_f32()
+    let steps = std.simd.f32x4.from_array([0.0f32,hop,2.0f32*hop,3.0f32*hop])
+    let scale = std.simd.f32x4.splat(inv)
+    let grain = std.simd.f32x4.splat(256.0f32)
+    let sun_x = std.simd.f32x4.splat(sx*800.0f32)
+    let sun_z = std.simd.f32x4.splat(sz*800.0f32)
+    let mask = 0x00ff00ff00ff00ffu64
+    let texels = map.texels.view_of()
+    for row in top..bottom {
+        if row<first || row>=last || (draft && row%2==1 && row+1<bottom) { continue }
+        let dy = d.y-(row.to_f64()+0.5)
+        let y = (dy/d.r).to_f32()
+        let outer = std.f64.sqrt(std.f64.max(0.0,reach*reach-dy*dy))
+        let x0 = bm_folio.clamp(d.x-outer,0.0,width.to_f64()).to_u64()
+        let x1 = bm_folio.clamp(d.x+outer+1.0,0.0,width.to_f64()).to_u64()
+        let core = d.r+0.5
+        let chord = if core*core>dy*dy { std.f64.sqrt(core*core-dy*dy) } else { 0.0 }
+        let c0 = if chord>0.0 { bm_folio.clamp(std.f64.floor(d.x-chord),x0.to_f64(),x1.to_f64()).to_u64() } else { x1 }
+        let c1 = if chord>0.0 { bm_folio.clamp(std.f64.ceil(d.x+chord),x0.to_f64(),x1.to_f64()).to_u64() } else { x1 }
+        // The edge of the disc blends into the air, so paint the air first.
+        let inner = d.r-1.5
+        let gap = if inner*inner>dy*dy { std.f64.sqrt(inner*inner-dy*dy) } else { 0.0 }
+        let g0 = bm_folio.clamp(d.x-gap,x0.to_f64(),x1.to_f64()).to_u64()
+        let g1 = if gap>0.0 { bm_folio.clamp(d.x+gap,g0.to_f64(),x1.to_f64()).to_u64() } else { g0 }
+        air(t,mut page,width,row,x0,g0,d,y,sx,sy)
+        air(t,mut page,width,row,g1,x1,d,y,sx,sy)
+        let vy = std.simd.f32x4.splat(y)
+        let rest = one-vy*vy
+        let bs = std.simd.f32x4.splat(look.y[0].to_f32()*y)
+        let bt = std.simd.f32x4.splat(look.y[1].to_f32()*y)
+        let bu = std.simd.f32x4.splat(look.y[2].to_f32()*y)
+        let sun_y = std.simd.f32x4.splat(y*sy*800.0f32+1024.0f32)
+        let col = c0
+        while col<c1 {
+            let vx = (std.simd.f32x4.splat((col.to_f64()+0.5-d.x).to_f32())+steps)*scale
+            let vz = std.simd.f32x4.sqrt(std.simd.f32x4.max(zero,rest-vx*vx))
+            let px = xs*vx+bs+zs*vz
+            let py = xt*vx+bt+zt*vz
+            let pz = xu*vx+bu+zu*vz
+            let ax = std.simd.f32x4.abs(px)
+            let ay = std.simd.f32x4.abs(py)
+            let norm = one/(ax+ay+std.simd.f32x4.abs(pz))
+            let u = px*norm
+            let v = py*norm
+            let fu = (one-std.simd.f32x4.abs(v))*std.simd.f32x4.select(px<zero,minus,one)
+            let fv = (one-std.simd.f32x4.abs(u))*std.simd.f32x4.select(py<zero,minus,one)
+            let under = pz<zero
+            let tu = std.simd.f32x4.to_i32(std.simd.f32x4.select(under,fu,u)*half+center).to_array()
+            let tv = std.simd.f32x4.to_i32(std.simd.f32x4.select(under,fv,v)*half+center).to_array()
+            let edge = std.simd.f32x4.to_i32(vz*grain).to_array()
+            let level = std.simd.f32x4.to_i32(vx*sun_x+sun_y+vz*sun_z).to_array()
+            let n = if c1-col<4*stride { (c1-col+stride-1)/stride } else { 4u64 }
+            for k in 0u64..n {
+                let a = tu[k].to_u32()
+                let b = tv[k].to_u32()
+                let wx = (a&255u32).to_u64()
+                let wy = (b&255u32).to_u64()
+                let at = (b>>8u32).to_u64()*map.stride+(a>>8u32).to_u64()
+                let p = texels[at]
+                let q = texels[at+1]
+                let r = texels[at+map.stride]
+                let s = texels[at+map.stride+1]
+                let w11 = (wx*wy)>>8u64
+                let w10 = wx-w11
+                let w01 = wy-w11
+                let w00 = 256u64-wx-w01
+                let even = (p&mask)*w00+(q&mask)*w10+(r&mask)*w01+(s&mask)*w11
+                let odd = ((p>>8u64)&mask)*w00+((q>>8u64)&mask)*w10+((r>>8u64)&mask)*w01+((s>>8u64)&mask)*w11
+                let bump = (((even>>40u64)&255u64).to_i32()-128)*ix+(((odd>>40u64)&255u64).to_i32()-128)*iy
+                    +(((even>>56u64)&255u64).to_i32()-128)*iz
+                let lit = level[k]+(bump>>8)
+                let ink = t.light[(if lit<0 { 0 } else if lit>2047 { 2047 } else { lit }).to_u64()]
+                let red = ((even&0xffffu64)*(ink&0xffffu64))>>20u64
+                let green = ((odd&0xffffu64)*((ink>>16u64)&0xffffu64))>>20u64
+                let blue = (((even>>16u64)&0xffffu64)*((ink>>32u64)&0xffffu64))>>20u64
+                let lamp = ((ink>>48u64)*((odd>>24u64)&255u64))>>8u64
+                let color = (red|(green<<16u64)|(blue<<32u64))+(((lamp*0x0040_0090_00c8u64)>>8u64)&0x00ff_00ff_00ffu64)
+                let sky = t.sky[level[k].to_u64()]
+                let haze = (t.limb[edge[k].to_u64()]*(sky>>48u64))>>8u64
+                color = ((color*(256u64-haze)+(sky&0x00ff_00ff_00ffu64)*haze)>>8u64)&0x00ff_00ff_00ffu64
+                let o = (row*width+col+k*stride)*4
+                if edge[k]<24 {
+                    let dx = (col+k*stride).to_f64()+0.5-d.x
+                    let cover = (bm_folio.clamp(d.r+0.5-std.f64.sqrt(dx*dx+dy*dy))*256.0).to_u64()
+                    let under = page[o].to_u64() | (page[o+1].to_u64()<<16u64) | (page[o+2].to_u64()<<32u64)
+                    color = ((color*cover+under*(256u64-cover))>>8u64)&0x00ff_00ff_00ffu64
+                }
+                std.bytes.store_u32_le_slice(mut page,o,(((color|(color>>8u64))&0xffffu64)|((color>>16u64)&0xff0000u64)|0xff000000u64).to_u32())
+            }
+            col+=4*stride
+        }
+        if draft { widen(mut page,width,row,c0,c1) }
+    }
+    if draft { deepen(mut page,width,top,bottom,d,reach) }
+}
+
+/// Fill the odd columns of a draft row with the mean of their neighbours.
+@overflow(wrap)
+fn widen(mut page: [u8], width: u64, row: u64, from: u64, to: u64) {
+    let x = from+1
+    while x+1<to {
+        let o = (row*width+x)*4
+        let a = std.bytes.load_u32_le(page,o-4)
+        let b = std.bytes.load_u32_le(page,o+4)
+        std.bytes.store_u32_le_slice(mut page,o,(a&b)+(((a^b)&0xfefefefeu32)>>1u32))
+        x+=2
+    }
+}
+
+/// Fill the odd rows of a draft with the mean of the rows above and below.
+@overflow(wrap)
+fn deepen(mut page: [u8], width: u64, top: u64, bottom: u64, d: Disc, reach: f64) {
+    let y = top+(if top%2==0 { 1u64 } else { 2u64 })
+    while y+1<bottom {
+        let x = bm_folio.clamp(d.x-reach,0.0,width.to_f64()).to_u64()/2*2
+        let end = bm_folio.clamp(d.x+reach,0.0,width.to_f64()).to_u64()/2*2
+        while x<end {
+            let o = (y*width+x)*4
+            let a = std.bytes.load_u64_le(page,o-width*4)
+            let b = std.bytes.load_u64_le(page,o+width*4)
+            std.bytes.store_u64_le_slice(mut page,o,(a&b)+(((a^b)&0xfefefefefefefefeu64)>>1u64))
+            x+=2
+        }
+        y+=2
+    }
+}
+
+/// Air beyond the limb, printed as a wash on the paper.
+@overflow(wrap)
+fn air(t: Tones, mut page: [u8], width: u64, row: u64, from: u64, to: u64, d: Disc, y: f32, sx: f32, sy: f32) {
+    let inv = (1.0/d.r).to_f32()
+    let left = (0.5-d.x).to_f32()
+    let fall = (1.0/AIR).to_f32()
+    for col in from..to {
+        let x = (col.to_f32()+left)*inv
+        let r = std.f32.sqrt(x*x+y*y)
+        let h = (r-1.0f32)*fall
+        if h>=3.2f32 { continue }
+        let g = if h<0.0f32 { 1.0f32 } else { 1.0f32/(1.0f32+h+0.5f32*h*h+h*h*h*0.1666f32)*(1.0f32-h/3.2f32) }
+        let sky = t.sky[tone((x*sx+y*sy)/r)]
+        // Hashed dither. The wash is only a few levels deep at its edge.
+        let seed = (col.to_u32()*0x9E3779B1u32)^(row.to_u32()*0x85EBCA77u32)
+        let noise = ((seed^(seed>>15u32))&255u32).to_f32()/255.0f32
+        let a = g*0.6f32*(sky>>48u64).to_f32()
+        let o = (row*width+col)*4
+        for k in 0u64..3u64 {
+            let ink = ((sky>>(16u64*k))&255u64).to_f32()
+            let base = page[o+k].to_f32()
+            page[o+k] = (base+(ink-base)*a/255.0f32+noise).to_u8()
+        }
+    }
+}

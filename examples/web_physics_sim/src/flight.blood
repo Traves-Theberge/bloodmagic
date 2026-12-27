@@ -1,0 +1,194 @@
+namespace web_physics_sim
+
+const KM: f64 = 6378.137
+const LOWEST: f64 = 160.0
+const HIGHEST: f64 = 42000.0
+const DAY: f64 = 86400.0
+/// One turn of the Earth against the stars.
+const SIDEREAL: f64 = 86164.0905
+
+/// An orbit by the two altitudes a reader can see, plus its angles in radians at `epoch`.
+@derive(Copy)
+pub struct Flight {
+    pub perigee: f64
+    pub apogee: f64
+    pub tilt: f64
+    pub node: f64
+    pub argument: f64
+    pub mean: f64
+    pub epoch: f64
+}
+
+fn Flight.axis(f: Flight) -> f64 { KM+0.5*(f.perigee+f.apogee) }
+fn Flight.shape(f: Flight) -> f64 { bm_folio.clamp((f.apogee-f.perigee)/(2.0*f.axis()),0.0,0.95) }
+
+fn Flight.elements(f: Flight) -> Option<bm_orbit_sgp4.OrbitalElements> {
+    bm_orbit_sgp4.coe_from_mean_anomaly(f.axis(),f.shape(),f.tilt,f.node,f.argument,f.mean).ok()
+}
+
+/// Angles at another time. The rates come from the first-order J2 model in `bm_orbit_sgp4`.
+fn Flight.at(f: Flight, jd: f64) -> Flight {
+    let .Some(e) = f.elements() else { return f }
+    let .Some(r) = bm_orbit_sgp4.propagate_j2_secular(e,(jd-f.epoch)*DAY).ok() else { return f }
+    Flight { node: r.raan_rad, argument: r.arg_perigee_rad, mean: r.mean_anomaly_rad, epoch: jd, ..f }
+}
+
+@derive(Copy)
+struct Drift { node: f64, argument: f64, period: f64 }
+
+/// Degrees a day for the plane and the long axis, and seconds for one revolution.
+fn Flight.drift(f: Flight) -> Drift {
+    let .Some(e) = f.elements() else { return Drift { node: 0.0, argument: 0.0, period: 1.0 } }
+    let .Some(r) = bm_orbit_sgp4.j2_secular_rates(e).ok() else { return Drift { node: 0.0, argument: 0.0, period: e.period_s } }
+    // Time between crossings of the equator, which sets the spacing of the ground track.
+    Drift { node: r.raan_dot_deg_day, argument: r.arg_perigee_dot_deg_day,
+        period: std.f64.TAU/(r.mean_anomaly_dot_rad_s+r.arg_perigee_dot_rad_s) }
+}
+
+/// The ellipse as a center and two half axes, in Earth radii.
+@derive(Copy)
+struct Ring { p: [f64;3], q: [f64;3], w: [f64;3], a: f64, b: f64, e: f64 }
+
+fn Flight.ring(f: Flight) -> Ring {
+    let (so,co) = std.f64.sin_cos(f.node)
+    let (si,ci) = std.f64.sin_cos(f.tilt)
+    let (sw,cw) = std.f64.sin_cos(f.argument)
+    let n = [co,so,0.0]
+    let m = [-so*ci,co*ci,si]
+    let e = f.shape()
+    let a = f.axis()/KM
+    Ring { p: blend(n,cw,m,sw), q: blend(m,cw,n,-sw), w: [so*si,-co*si,ci], a, b: a*std.f64.sqrt(1.0-e*e), e }
+}
+
+/// A point by eccentric anomaly.
+fn Ring.point(r: Ring, anomaly: f64) -> [f64;3] {
+    let (s,c) = std.f64.sin_cos(anomaly)
+    blend(r.p,r.a*(c-r.e),r.q,r.b*s)
+}
+
+fn Flight.anomaly(f: Flight) -> f64 { bm_orbit_sgp4.solve_kepler_elliptic(f.mean,f.shape()).unwrap_or(f.mean) }
+/// Position in Earth radii, in the inertial frame.
+fn Flight.place(f: Flight) -> [f64;3] { f.ring().point(f.anomaly()) }
+
+fn sidereal(jd: f64) -> f64 { bm_orbit_sgp4.gmst_rad_from_jd(jd).unwrap_or(0.0) }
+fn sun(jd: f64) -> [f64;3] {
+    let v = bm_orbit_sgp4.sun_direction_eci(jd).unwrap_or(bm_orbit_sgp4.Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    [v.x,v.y,v.z]
+}
+
+/// A direction on the drawn sphere. Latitudes on the plate are geodetic, like those of the relief.
+fn surface(lat: f64, lon: f64) -> [f64;3] {
+    let (sp,cp) = std.f64.sin_cos(lat/57.29577951308232)
+    let (sl,cl) = std.f64.sin_cos(lon/57.29577951308232)
+    [cp*cl,cp*sl,sp]
+}
+
+fn vec(p: [f64;3]) -> bm_orbit_sgp4.Vec3 { bm_orbit_sgp4.Vec3 { x: p[0]*KM, y: p[1]*KM, z: p[2]*KM } }
+
+/// The point below the satellite at `jd`.
+fn Flight.under(f: Flight, jd: f64) -> bm_orbit_sgp4.GeodeticCoord {
+    let fixed = turn(f.at(jd).place(),-sidereal(jd))
+    bm_orbit_sgp4.ecef_to_geodetic(vec(fixed)).unwrap_or(bm_orbit_sgp4.GeodeticCoord { lat_deg: 0.0, lon_deg: 0.0, alt_km: 0.0 })
+}
+
+const TRACK: u64 = 2160
+const TRACK_STEP: f64 = 40.0
+
+/// A day of ground track in the Earth-fixed frame. Samples sit on a fixed grid of
+/// times and are kept until the orbit changes, so a frame adds one or two points.
+struct Track {
+    tags: Vec<i64>
+    points: Vec<[f32;3]>
+    origin: f64
+}
+
+fn Track.new(origin: f64) -> Track {
+    Track { tags: Vec.filled(TRACK,std.i64.MIN), points: Vec.filled(TRACK,[0.0f32;3]), origin }
+}
+fn Track.clear(mut t: Track) { for i in 0u64..TRACK { t.tags[i] = std.i64.MIN } }
+fn Track.slot(t: Track, jd: f64) -> i64 { std.f64.floor((jd-t.origin)*DAY/TRACK_STEP).to_i64() }
+fn Track.point(mut t: Track, f: Flight, k: i64) -> [f64;3] {
+    let i = floor_mod(k,TRACK.to_i64()).to_u64()
+    if t.tags[i]!=k {
+        let g = f.under(t.origin+k.to_f64()*TRACK_STEP/DAY)
+        let p = surface(g.lat_deg,g.lon_deg)
+        t.points[i] = [p[0].to_f32(),p[1].to_f32(),p[2].to_f32()]
+        t.tags[i] = k
+    }
+    let p = t.points[i]
+    [p[0].to_f64(),p[1].to_f64(),p[2].to_f64()]
+}
+
+/// One pass over the chosen place, with a profile of its height above the horizon.
+struct Pass {
+    rise: f64
+    top: f64
+    set: f64
+    height: f64
+    heights: [f32;25]
+    /// Whether the satellite is in sunlight while the sky at the place is dark.
+    bright: [bool;25]
+    seen: bool
+}
+
+@derive(Copy)
+struct Place { lat: f64, lon: f64 }
+
+fn Place.geodetic(p: Place) -> bm_orbit_sgp4.GeodeticCoord { bm_orbit_sgp4.GeodeticCoord { lat_deg: p.lat, lon_deg: p.lon, alt_km: 0.0 } }
+/// Sine of the Sun's elevation.
+fn Place.daylight(p: Place, jd: f64) -> f64 { dot(turn(surface(p.lat,p.lon),sidereal(jd)),sun(jd)) }
+
+fn Flight.elevation(f: Flight, p: Place, jd: f64) -> f64 {
+    let fixed = turn(f.at(jd).place(),-sidereal(jd))
+    let state = bm_orbit_sgp4.EcefState { pos_km: vec(fixed), vel_km_s: bm_orbit_sgp4.Vec3.zero() }
+    let .Some(look) = bm_orbit_sgp4.compute_look_angles(p.geodetic(),state).ok() else { return -90.0 }
+    look.el_deg
+}
+
+fn Flight.passes(f: Flight, p: Place, from: f64, hours: f64, step: f64) -> Vec<Pass> {
+    let out: Vec<Pass> = []
+    let .Some(e) = f.elements() else { return out }
+    let .Some(found) = bm_orbit_sgp4.predict_passes_coe(e,f.epoch,p.geodetic(),from,hours*60.0,step,0.0).ok() else { return out }
+    for s in found {
+        let pass = Pass { rise: s.aos_jd, top: s.tca_jd, set: s.los_jd, height: 0.0, heights: [0.0f32;25], bright: [false;25], seen: false }
+        for i in 0u64..25u64 {
+            let jd = s.aos_jd+(s.los_jd-s.aos_jd)*i.to_f64()/24.0
+            let h = std.f64.max(0.0,f.elevation(p,jd))
+            if h>pass.height { pass.height = h; pass.top = jd }
+            pass.heights[i] = h.to_f32()
+            // Six degrees below the horizon is the end of civil twilight.
+            let dark = p.daylight(jd) < -0.1045
+            pass.bright[i] = dark && bm_orbit_sgp4.is_sunlit(vec(f.at(jd).place()),bm_orbit_sgp4.Vec3 { x: sun(jd)[0], y: sun(jd)[1], z: sun(jd)[2] }).unwrap_or(false)
+            if pass.bright[i] && h>=10.0 { pass.seen = true }
+        }
+        out.push(move pass)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Preset { Station, Sunward, Molniya }
+
+fn Preset.name(p: Preset) -> str {
+    match p { .Station => "Station", .Sunward => "Sun-synchronous", .Molniya => "Molniya" }
+}
+
+/// Typical shapes, not live catalogue entries.
+fn Preset.flight(p: Preset, jd: f64) -> Flight {
+    let s = sun(jd)
+    let noon = std.f64.atan2(s[1],s[0])
+    match p {
+        .Station => Flight { perigee: 415.0, apogee: 421.0, tilt: 0.90129, node: noon-1.02, argument: 0.6, mean: 0.55, epoch: jd }
+        .Sunward => {
+            let tilt = bm_orbit_sgp4.sun_synchronous_inclination(KM+785.0,0.0).unwrap_or(1.72)
+            // The plane faces the Sun and rides the line between day and night.
+            Flight { perigee: 785.0, apogee: 785.0, tilt, node: noon+std.f64.HALF_PI, argument: 0.0, mean: 1.0, epoch: jd }
+        }
+        // 63.4 degrees keeps the far point over the north.
+        .Molniya => Flight { perigee: 1000.0, apogee: 39360.0, tilt: 1.10654, node: noon-1.2, argument: 4.71239, mean: 2.5, epoch: jd }
+    }
+}
+
+/// Division that rounds down, and the matching remainder.
+fn floor_div(a: i64, b: i64) -> i64 { if a>=0 { a/b } else { -((b-1-a)/b) } }
+fn floor_mod(a: i64, b: i64) -> i64 { a-b*floor_div(a,b) }

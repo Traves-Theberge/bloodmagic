@@ -1,0 +1,317 @@
+namespace web_physics_sim
+
+/// Keyboard order. The globe comes last so Tab meets the plain controls first.
+fn stops() -> [(u32,u64);12] {
+    [(PERIGEE,0u64),(APOGEE,0u64),(TILT,0u64),(SHAPE,0u64),(SHAPE,1u64),(SHAPE,2u64),
+     (PLAY,0u64),(PACE,0u64),(PACE,1u64),(PACE,2u64),(TAPE,0u64),(GLOBE,0u64)]
+}
+
+fn Studio.focus_area(s: Studio, i: u64) -> Option<bm_folio.Rect> {
+    let (id,index) = stops()[i]
+    if id==GLOBE {
+        let r = s.disc.r*1.05
+        let p = s.at(s.disc.x-r,s.disc.y-r)
+        return .Some(bm_folio.rect(p.x,p.y,2.0*r*s.density,2.0*r*s.density))
+    }
+    for t in s.targets { if t.id==id && t.index==index { return .Some(t.area) } }
+    .None
+}
+
+fn Studio.hit(s: Studio, p: bm_folio.Point) -> Option<Target> {
+    let found: Option<Target> = .None
+    for t in s.targets { if t.area.has(p) { found = .Some(t) } }
+    found
+}
+
+/// The nearest visible point of the orbit, by eccentric anomaly.
+fn Studio.near_orbit(s: Studio, p: bm_folio.Point, reach: f64) -> Option<f64> {
+    let view = s.view()
+    let ring = s.now().ring()
+    let best = reach*s.density
+    let found: Option<f64> = .None
+    let prev = view.see(ring.point(0.0))
+    for i in 1u64..=180u64 {
+        let e = i.to_f64()*std.f64.TAU/180.0
+        let q = view.see(ring.point(e))
+        if !hidden(q) && !hidden(prev) {
+            let a = s.project(prev)
+            let b = s.project(q)
+            let l = std.f64.max(1e-6,(b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y))
+            let t = bm_folio.clamp(((p.x-a.x)*(b.x-a.x)+(p.y-a.y)*(b.y-a.y))/l)
+            let d = p.distance(a.mix(b,t))
+            if d<best { best = d; found = .Some(e+(t-1.0)*std.f64.TAU/180.0) }
+        }
+        prev = q
+    }
+    found
+}
+
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave.
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x,y)
+    s.touch = touch
+    match phase {
+        0u32 => s.move_to(p)
+        1u32 => s.press(p)
+        2u32 => { s.move_to(p); s.release(true) }
+        3u32 => s.release(false)
+        _ => { if s.hand==.Idle { s.grabbed = .None; s.dirty = true } }
+    }
+}
+
+fn Studio.press(mut s: Studio, p: bm_folio.Point) {
+    s.down = p
+    s.last = p
+    s.moved = false
+    s.focus = .None
+    s.glide = .None
+    s.spin = [0.0,0.0]
+    s.dirty = true
+    if s.hit(p) is .Some(t) {
+        s.hand = match t.id { PERIGEE | APOGEE | TILT => Hand.Scaling { id: t.id }, TAPE | PASS => .Winding, _ => .Pressing }
+        return
+    }
+    if s.near_orbit(p,if s.touch { 26.0 } else { 13.0 }) is .Some(e) {
+        s.hand = .Reshaping
+        s.grabbed = .Some(e)
+        s.grip = .Some(s.now().hold(s.view(),e))
+        return
+    }
+    s.hand = .Turning
+}
+
+fn Studio.move_to(mut s: Studio, p: bm_folio.Point) {
+    let far = p.distance(s.down)/s.density
+    if s.hand!=.Idle && !s.moved {
+        if far<(if s.touch { 8.0 } else { 4.0 }) { return }
+        s.moved = true
+        s.last = p
+        s.down = if s.hand==.Reshaping { p } else { s.down }
+    }
+    let dx = (p.x-s.last.x)/s.density
+    let dy = (p.y-s.last.y)/s.density
+    match s.hand {
+        .Idle => {
+            let mark = if s.touch || s.hit(p).is_some() { Option<f64>.None } else { s.near_orbit(p,13.0) }
+            if mark.is_some() || s.grabbed.is_some() { s.dirty = true }
+            s.grabbed = mark
+        }
+        .Turning => {
+            let k = 1.0/std.f64.max(60.0,s.disc.r)
+            s.lon -= dx*k/std.f64.max(0.35,std.f64.cos(s.lat))
+            s.lat = std.f64.clamp(s.lat+dy*k,-1.45,1.45)
+            s.spin = [bm_folio.ramp(s.spin[0],-dx*k*60.0,0.4),bm_folio.ramp(s.spin[1],dy*k*60.0,0.4)]
+            s.dirty = true
+        }
+        .Reshaping => {
+            if s.grip is .Some(held) {
+                let g = held
+                let next = g.drag((p.x-s.down.x)/s.density/s.disc.r,-(p.y-s.down.y)/s.density/s.disc.r)
+                s.grip = .Some(g)
+                s.preset = .None
+                s.reshape(next)
+                // Follow the held point as its anomaly changes with the shape.
+                let nu = std.f64.atan2(dot(g.out,next.ring().q),dot(g.out,next.ring().p))
+                if g.pull==.Tilt { nu = g.nu }
+                s.grabbed = .Some(bm_orbit_sgp4.true_to_eccentric_anomaly(nu,next.shape()).unwrap_or(0.0))
+            }
+        }
+        .Scaling { id } => {
+            let span = if s.narrow() { (s.size().0-72.0)/3.0 } else { 208.0 }
+            s.nudge(id,dx/span)
+        }
+        .Winding => {
+            let t = s.strip()
+            s.jd -= dx/t.w*t.days
+            s.hold_time()
+            s.dirty = true
+        }
+        .Pressing => {}
+    }
+    s.last = p
+}
+
+/// Keep the model inside the years its Sun and calendar are good for.
+fn Studio.hold_time(mut s: Studio) { s.jd = std.f64.clamp(s.jd,2458849.5,2469807.5) }
+
+/// Move one figure by a share of its scale.
+fn Studio.nudge(mut s: Studio, id: u32, share: f64) {
+    let f = s.now()
+    let grow = std.f64.exp(share*std.f64.ln(HIGHEST/LOWEST))
+    match id {
+        PERIGEE => { f.perigee = altitude(f.perigee*grow); f.apogee = std.f64.max(f.apogee,f.perigee) }
+        APOGEE => { f.apogee = altitude(f.apogee*grow); f.perigee = std.f64.min(f.perigee,f.apogee) }
+        _ => { f.tilt = std.f64.clamp(f.tilt+share*std.f64.PI,0.0,std.f64.PI) }
+    }
+    s.preset = .None
+    s.reshape(f)
+}
+
+fn Studio.release(mut s: Studio, done: bool) {
+    let hand = s.hand
+    s.hand = .Idle
+    s.grip = .None
+    s.dirty = true
+    if s.touch { s.grabbed = .None }
+    if hand==.Reshaping || hand is .Scaling { .. } { s.scan(); s.speak = true }
+    if s.still { s.spin = [0.0,0.0] }
+    if !done || s.moved { return }
+    s.spin = [0.0,0.0]
+    if hand==.Turning { s.tap(s.down) }
+    if hand==.Winding || hand==.Pressing {
+        if s.hit(s.down) is .Some(t) { s.choose(t.id,t.index) }
+    }
+}
+
+/// Choose the tapped place on the globe.
+fn Studio.tap(mut s: Studio, p: bm_folio.Point) {
+    let x = (p.x/s.density-s.disc.x)/s.disc.r
+    let y = -(p.y/s.density-s.disc.y)/s.disc.r
+    let q = 1.0-x*x-y*y
+    if q<=0.0 { return }
+    let v = s.view().turned(-s.rotation()).back([x,y,std.f64.sqrt(q)])
+    s.set_place(Place { lat: std.f64.asin(std.f64.clamp(v[2],-1.0,1.0))*57.29577951308232, lon: std.f64.atan2(v[1],v[0])*57.29577951308232 })
+}
+
+pub fn Studio.set_place(mut s: Studio, p: Place) {
+    s.place = p
+    s.name = "${tenths(p.lat)}° ${if p.lat<0.0 { "S" } else { "N" }}, ${tenths(p.lon)}° ${if p.lon<0.0 { "W" } else { "E" }}"
+    if s.gazetteer.near(p) is .Some(best) {
+        let (i,km) = best
+        if km<60.0 { s.name = s.gazetteer.names[i].clone(); s.place = s.gazetteer.points[i] }
+        else if km<450.0 { s.name = "Near ${s.gazetteer.names[i]}" }
+    }
+    s.scan()
+    s.speak = true
+    s.dirty = true
+}
+
+fn Studio.set_rate(mut s: Studio, rate: u64) {
+    if rate==s.rate { s.playing = true; return }
+    // The time-lapse shows the Earth at one sidereal moment. Leave it on such a moment too.
+    if s.rate==2 {
+        s.jd = s.anchor+std.f64.round((s.jd-s.anchor)*DAY/SIDEREAL)*SIDEREAL/DAY
+        s.window = 0.0
+    }
+    if rate==2 { s.anchor = s.jd }
+    s.rate = rate
+    s.playing = true
+}
+
+fn Studio.choose(mut s: Studio, id: u32, index: u64) {
+    s.dirty = true
+    s.speak = true
+    match id {
+        SHAPE => {
+            let p = [Preset.Station,Preset.Sunward,Preset.Molniya][index]
+            s.preset = .Some(p)
+            if s.lapsing() { s.anchor += std.f64.floor((s.jd-s.anchor)*DAY/SIDEREAL)*SIDEREAL/DAY }
+            s.zoom = 1.0
+            s.reshape(p.flight(s.jd))
+        }
+        PACE => s.set_rate(index)
+        PLAY => { s.playing = !s.playing }
+        PASS => { if index<s.passes.len() { s.glide = .Some(Glide { from: s.jd, to: s.passes[index].top, t: 0.0 }) } }
+        _ => {}
+    }
+}
+
+/// Returns false when focus leaves the plate, so the browser moves on.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let n = stops().len
+    let next = if s.focus is .Some(i) { if back { if i==0 { n } else { i-1 } } else { i+1 } } else if back { n-1 } else { 0u64 }
+    s.focus = if next<n { .Some(next) } else { .None }
+    s.dirty = true
+    s.speak = next<n
+    next<n
+}
+
+pub fn Studio.wheel(mut s: Studio, dy: f64, mode: u32) {
+    let step = if mode==1u32 { dy*16.0 } else { dy }
+    s.zoom = std.f64.clamp(s.zoom*std.f64.exp(-std.f64.clamp(step,-120.0,120.0)*0.0016),0.5,2.4)
+    s.dirty = true
+}
+
+pub fn Studio.key(mut s: Studio, key: str, shift: bool = false) {
+    let id = if s.focus is .Some(i) { stops()[i].0 } else { 0u32 }
+    let index = if s.focus is .Some(i) { stops()[i].1 } else { 0u64 }
+    let along: f64 = match key { "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, _ => 0.0 }
+    if along!=0.0 {
+        s.speak = true
+        match id {
+            PERIGEE | APOGEE => s.nudge(id,along*(if shift { 0.05 } else { 0.005 }))
+            TILT => s.nudge(id,along*(if shift { 10.0 } else { 1.0 })/180.0)
+            TAPE => { s.jd += along*(if s.lapsing() { 5.0 } else if shift { 1.0/24.0 } else { 5.0/1440.0 }); s.hold_time() }
+            _ => {
+                if key=="ArrowUp" || key=="ArrowDown" { s.lat = std.f64.clamp(s.lat+along*0.12,-1.45,1.45) } else { s.lon += along*0.15 }
+                s.speak = false
+            }
+        }
+        s.dirty = true
+        return
+    }
+    match key {
+        "Station" => s.choose(SHAPE,0u64)
+        "Sun-synchronous" => s.choose(SHAPE,1u64)
+        "Molniya" => s.choose(SHAPE,2u64)
+        "1" | "2" | "3" => s.choose(PACE,(key.byte(0)-49u8).to_u64())
+        "Play" => s.choose(PLAY,0u64)
+        " " | "Enter" => {
+            if id==GLOBE { let c = s.at(s.disc.x,s.disc.y); s.tap(c) }
+            else if id==SHAPE || id==PACE || id==PLAY { s.choose(id,index) }
+            else if id==TAPE { if s.next_pass() is .Some(i) { s.choose(PASS,i) } }
+            else if key==" " { s.choose(PLAY,0u64) }
+        }
+        "Escape" => { s.focus = .None; s.dirty = true }
+        "+" | "=" => s.wheel(-90.0,0u32)
+        "-" => s.wheel(90.0,0u32)
+        _ => {}
+    }
+}
+
+/// `?orbit=molniya&at=51.5,-0.1&pace=2` in the query or the fragment.
+pub fn Studio.route(mut s: Studio, text: str) {
+    for part in text.replace("?","&").replace("#","&").split("&") {
+        if part=="orbit=station" { s.choose(SHAPE,0u64) }
+        if part=="orbit=sun-synchronous" { s.choose(SHAPE,1u64) }
+        if part=="orbit=molniya" { s.choose(SHAPE,2u64) }
+        if part=="pace=1" { s.set_rate(0u64) }
+        if part=="pace=2" { s.set_rate(1u64) }
+        if part=="pace=3" { s.set_rate(2u64) }
+        if part.starts_with("at=") {
+            let pair = part.replace("at=","").split(",")
+            if pair.len()==2 {
+                let lat = std.num.parse_f64(pair[0]) ?? 100.0
+                let lon = std.num.parse_f64(pair[1]) ?? 400.0
+                if std.f64.abs(lat)<=90.0 && std.f64.abs(lon)<=180.0 { s.set_place(Place { lat, lon }) }
+            }
+        }
+    }
+    s.speak = false
+    s.dirty = true
+}
+
+pub fn Studio.announcement(mut s: Studio) -> str {
+    if !s.speak { return "" }
+    s.speak = false
+    let f = s.flight
+    let shape = "Nearest ${grouped(f.perigee)} km, farthest ${grouped(f.apogee)} km, tilt ${tenths(f.tilt*57.29577951308232)}°."
+    let run = if s.playing { "Running at ${["1 minute","5 minutes","1 day"][s.rate]} each second." } else { "Paused." }
+    if s.focus is .Some(i) {
+        let (id,index) = stops()[i]
+        let name = match id {
+            PERIGEE => "Nearest altitude. Arrows change it. ${grouped(f.perigee)} km."
+            APOGEE => "Farthest altitude. Arrows change it. ${grouped(f.apogee)} km."
+            TILT => "Tilt to equator. Arrows change it. ${tenths(f.tilt*57.29577951308232)}°."
+            SHAPE => "${[Preset.Station,Preset.Sunward,Preset.Molniya][index].name()} orbit. $shape"
+            PLAY => if s.playing { "Pause." } else { "Play." }
+            PACE => "${["1 minute","5 minutes","1 day"][index]} each second.${if s.rate==index { " Selected." } else { "" }}"
+            TAPE => "Time. ${stamp(s.jd)}, ${hours(s.jd)} UTC. Arrows move it. Enter goes to the next pass."
+            _ => "Globe. Arrows turn it. Enter chooses the place at its center."
+        }
+        return name
+    }
+    let pass = if s.lapsing() { "" } else { "${s.name}: ${s.verdict()}." }
+    "$shape $pass $run"
+}
