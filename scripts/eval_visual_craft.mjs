@@ -621,6 +621,19 @@ async function main() {
         "--crop-out", cropOutPath,
       ]);
       if (craftRes.stdout) process.stdout.write(craftRes.stdout);
+      try {
+        const craft = JSON.parse((craftRes.stdout || "").trim());
+        if (craft && typeof craft.detail_ratio === "number") {
+          metrics.detail_ratio = Number(craft.detail_ratio.toFixed(4));
+          metrics.fg_dynamic_range = Number(craft.fg_dynamic_range.toFixed(4));
+          metrics.fg_fill_render = Number(craft.fg_fill_render.toFixed(4));
+          metrics.fg_fill_ref = Number(craft.fg_fill_ref.toFixed(4));
+          metrics.fg_hf_render = Number(craft.fg_hf_render.toFixed(4));
+          metrics.fg_hf_ref = Number(craft.fg_hf_ref.toFixed(4));
+          metrics.crop_hero_2x = path.basename(cropOutPath);
+          fs.writeFileSync(metricsPath, JSON.stringify(metrics, null, 2) + "\n");
+        }
+      } catch { /* preserve raw craft output error handling below */ }
       if (craftRes.status !== 0) {
         const msg = (craftRes.stderr || craftRes.stdout || "").trim() || `exit ${craftRes.status ?? 1}`;
         throw new Error(`Craft gate failed: ${msg}`);
