@@ -1,0 +1,137 @@
+namespace bm_study_data
+
+// Read the literal Package / Dep subset used by the repository. No evaluation
+// and no dependency downloads. An unresolved local edge fails the whole build.
+struct Edge { name: str, source: str, path: str }
+struct Manifest { name: str, path: str, group: str, edges: Vec<Edge> }
+
+fn tokens(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i<text.len {
+        let byte = text.byte(i)
+        let begin = i
+        i+=1u64
+        if byte==47u8 && i<text.len && text.byte(i)==47u8 {
+            while i<text.len && text.byte(i)!=10u8 { i+=1u64 }
+        } else if byte==34u8 {
+            while i<text.len && text.byte(i)!=34u8 {
+                if text.byte(i)==92u8 { i+=1u64 }
+                i+=1u64
+            }
+            if i>=text.len { return .None }
+            i+=1u64
+            out.push(text[begin..i].clone())
+        } else if std.text.is_ascii_alnum(byte) || byte==95u8 {
+            while i<text.len && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i)==95u8) { i+=1u64 }
+            out.push(text[begin..i].clone())
+        } else if byte==123u8 || byte==125u8 || byte==58u8 || byte==46u8 {
+            out.push(text[begin..i].clone())
+        }
+    }
+    .Some(move out)
+}
+
+fn literal(value: str) -> str {
+    if value.len<2u64 || value.byte(0u64)!=34u8 || value.byte(value.len-1u64)!=34u8 { return "" }
+    value[1u64..value.len-1u64].clone()
+}
+
+fn parse_manifest(file: str, text: str) -> Option<Manifest> {
+    if file.len<=14u64 || !std.text.ends_with(file,"/package.blood") { return .None }
+    let .Some(t) = tokens(text) else { return .None }
+    let parts = std.text.split(file,"/")
+    if parts.len()<2u64 || t.len()<5u64 || t[0]!="Package" || t[1]!="{" || t[t.len()-1u64]!="}" { return .None }
+    let group = if parts[0]=="libs" { parts[1].clone() } else { parts[0].clone() }
+    let path = file[0u64..file.len-14u64].clone()
+    let name = ""
+    let edges: Vec<Edge> = []
+    let i = 2u64
+    while i+2u64<t.len() {
+        if t[i]=="name" && t[i+1u64]==":" && name.len==0u64 { name=literal(t[i+2u64]) }
+        if t[i]!="Dep" || t[i+1u64]!="{" { i+=1u64; continue }
+        let dep = Edge { name: "", source: "", path: "" }
+        let depth = 1u64
+        i+=2u64
+        while depth>0u64 && i<t.len() {
+            if t[i]=="{" { depth+=1u64 }
+            else if t[i]=="}" { depth-=1u64 }
+            else if i+2u64<t.len() && t[i+1u64]==":" {
+                if t[i]=="name" { dep.name=literal(t[i+2u64]) }
+                if t[i]=="path" { dep.path=literal(t[i+2u64]) }
+                if t[i]=="source" && i+3u64<t.len() && t[i+2u64]=="." { dep.source=t[i+3u64].clone() }
+            }
+            i+=1u64
+        }
+        if depth!=0u64 || dep.name.len==0u64 { return .None }
+        edges.push(move dep)
+    }
+    if name.len==0u64 { return .None }
+    .Some(Manifest { name, path, group, edges })
+}
+
+fn resolve_path(local: str, relative: str) -> str {
+    let parts = std.text.split(local,"/")
+    for part in std.text.split(relative,"/") {
+        if part=="." || part.len==0u64 { continue }
+        if part==".." {
+            if parts.try_pop().is_none() { return "" }
+        } else { parts.push(part.clone()) }
+    }
+    std.text.join(parts,"/")
+}
+
+fn package_index(items: [Manifest], from: str, e: Edge) -> Option<u64> {
+    let path = if e.source=="Path" { resolve_path(from,e.path) } else { "" }
+    let found: Option<u64> = .None
+    for i in 0u64..items.len {
+        if e.source=="Path" {
+            if path==items[i].path { return .Some(i) }
+        } else if e.source=="" && items[i].name==e.name {
+            if found.is_some() { return .None }
+            found=.Some(i)
+        }
+    }
+    found
+}
+
+fn manifests(list: str, revision: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = std.text.from_utf8_lossy(std.sys.Fs.read(list)?)
+    let items: Vec<Manifest> = []
+    for entry in std.text.lines(files) {
+        let file = std.text.trim(entry)
+        if file.len==0u64 { continue }
+        if !std.text.ends_with(file,"/package.blood") || std.text.contains(file,"..") || std.text.starts_with(file,"/") { return 2u8 }
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(file)?)
+        let .Some(item) = parse_manifest(file,text) else {
+            std.sys.Stdio.eprintln("Cannot parse ${file}.")
+            return 2u8
+        }
+        items.push(move item)
+    }
+    if items.is_empty() { std.sys.Stdio.eprintln("No manifests found."); return 2u8 }
+    let nodes: Vec<bm_lineage.Node> = []
+    let toolchain = 0u64
+    let external = 0u64
+    let local = 0u64
+    for item in items {
+        let deps: Vec<u64> = []
+        for e in item.edges {
+            if e.source=="Blood" { toolchain+=1u64; continue }
+            if e.source=="Git" { external+=1u64; continue }
+            let .Some(id) = package_index(items,item.path,e) else {
+                std.sys.Stdio.eprintln("Unresolved dependency ${e.name} in ${item.path}.")
+                return 3u8
+            }
+            deps.push(id)
+            local+=1u64
+        }
+        nodes.push(bm_lineage.Node { name: item.name.clone(), path: item.path.clone(), group: item.group.clone(), deps })
+    }
+    let data = bm_lineage.Snapshot { revision: revision.clone(), toolchain, external, nodes }
+    let json = std.json.encode(data)
+    if bm_lineage.Graph.new(move data.nodes).is_none() { return 4u8 }
+    std.sys.Stdio.eprintln("${items.len()} packages, ${local} local edges, ${toolchain} toolchain, ${external} external")
+    std.sys.Fs.write(output,std.bytes.of_str(json))?
+    0u8
+}

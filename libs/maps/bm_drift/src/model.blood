@@ -1,0 +1,156 @@
+namespace bm_drift
+
+@derive(Copy, Eq, Show)
+pub enum Direction { East, West }
+
+@derive(Copy)
+pub struct Fix {
+    pub position: bm_geo.LonLat
+    pub temperature: Option<f64>
+}
+
+/// Consecutive fixes in a run are always one cadence apart. Start another run
+/// for a gap, even when the next fix belongs to the same physical device.
+pub struct Run {
+    pub id: str
+    pub start: std.time.Timestamp
+    pub interval_s: u32
+    pub fixes: Vec<Fix>
+}
+
+@derive(Copy)
+pub struct Sample { pub fix: Fix, pub days: f64, pub km: f64 }
+
+pub struct Track {
+    pub id: str
+    pub crossing: std.time.Timestamp
+    pub path: Vec<Sample>
+}
+
+pub struct Fleet { pub runs: Vec<Run> }
+
+pub fn Fleet.count(f: Fleet) -> u64 {
+    let n = 0u64
+    for run in f.runs { n+=run.fixes.len() }
+    n
+}
+
+pub fn Fleet.devices(f: Fleet) -> u64 {
+    let ids: Set<str> = Set.new()
+    for run in f.runs { let _ = ids.insert(run.id.clone()) }
+    ids.len()
+}
+
+priv fn mix(a: f64, b: f64, v: f64) -> f64 { a+(b-a)*v }
+
+pub fn Fix.interpolate(a: Fix, b: Fix, v: f64) -> Fix {
+    if v<=0.0 { return a }
+    if v>=1.0 { return b }
+    let temp: Option<f64> = .None
+    if a.temperature is .Some(t) {
+        if b.temperature is .Some(u) { temp=.Some(mix(t,u,v)) }
+    }
+    let delta = bm_geo.longitude(b.position.lon-a.position.lon)
+    let p = bm_geo.LonLat {
+        lon: bm_geo.longitude(a.position.lon+delta*v),
+        lat: mix(a.position.lat,b.position.lat,v)
+    }
+    Fix { position: p, temperature: temp }
+}
+
+/// Haversine distance on a sphere with IUGG mean radius, kilometres.
+pub fn distance(a: bm_geo.LonLat, b: bm_geo.LonLat) -> f64 {
+    let rad = 0.017453292519943295f64
+    let x = std.f64.sin((b.lon-a.lon)*rad*0.5)
+    let y = std.f64.sin((b.lat-a.lat)*rad*0.5)
+    let h = y*y+std.f64.cos(a.lat*rad)*std.f64.cos(b.lat*rad)*x*x
+    12742.0176*std.f64.asin(std.f64.sqrt(std.f64.min(1.0,std.f64.max(0.0,h))))
+}
+
+pub fn Track.end(t: Track) -> f64 {
+    if t.path.is_empty() { 0.0 } else { t.path[t.path.len()-1u64].days }
+}
+
+/// Sampling after a run ends returns the actual last fix, including its original time.
+pub fn Track.sample(t: Track, day: f64) -> Option<Sample> {
+    if t.path.is_empty() || !std.f64.is_finite(day) { return .None }
+    if day<=0.0 { return .Some(t.path[0]) }
+    let hi = t.path.len()-1u64
+    if day>=t.path[hi].days { return .Some(t.path[hi]) }
+    let lo = 0u64
+    while hi>lo+1u64 {
+        let mid = (lo+hi)/2u64
+        if t.path[mid].days<day { lo=mid } else { hi=mid }
+    }
+    let a = t.path[lo]
+    let b = t.path[hi]
+    let v = (day-a.days)/(b.days-a.days)
+    .Some(Sample { days: day, km: mix(a.km,b.km,v), fix: a.fix.interpolate(b.fix,v) })
+}
+
+fn Run.first(r: Run, gate: f64, dir: Direction, limit: f64) -> Option<Track> {
+    if r.interval_s==0u32 || r.fixes.len()<2u64 || r.id.len==0u64 { return .None }
+    let sign = if dir==.East { 1.0 } else { -1.0 }
+    let cadence = r.interval_s.to_f64()
+    for i in 1u64..r.fixes.len() {
+        let a = r.fixes[i-1u64]
+        let b = r.fixes[i]
+        let x = bm_geo.longitude(a.position.lon-gate)*sign
+        let y = bm_geo.longitude(b.position.lon-gate)*sign
+        // Count an arrival exactly on the gate once. Reject the opposite meridian.
+        if x>=0.0 || y<0.0 || y-x>=180.0 || !a.position.valid() || !b.position.valid() { continue }
+        let v = -x/(y-x)
+        let first = a.interpolate(b,v)
+        first.position.lon = gate
+        let ns = std.f64.round((i.to_f64()-1.0+v)*cadence*1.0e9)
+        if ns>=9223372036854775808.0 || r.start.ns>9223372036854775807i64-ns.to_i64() { return .None }
+        let crossing = std.time.Timestamp { ns: r.start.ns+ns.to_i64() }
+        let path: Vec<Sample> = [Sample { fix: first, days: 0.0, km: 0.0 }]
+        for j in i..r.fixes.len() {
+            let days = ((j-i).to_f64()+1.0-v)*cadence/86400.0
+            if days<=0.0 { continue }
+            let fix = r.fixes[j]
+            if !fix.position.valid() { break }
+            let prev = path[path.len()-1u64]
+            let km = prev.km+distance(prev.fix.position,fix.position)
+            if days>=limit {
+                let t = (limit-prev.days)/(days-prev.days)
+                path.push(Sample { fix: prev.fix.interpolate(fix,t), days: limit, km: mix(prev.km,km,t) })
+                break
+            }
+            path.push(Sample { fix, days, km })
+        }
+        return .Some(Track { id: r.id.clone(), crossing, path })
+    }
+    .None
+}
+
+/// One earliest qualifying crossing per ID, including when runs are out of order.
+/// Sort north to south, then by crossing time and stable ID for coincident arrivals.
+pub fn Fleet.cross(f: Fleet, gate: f64, direction: Direction, limit_days: f64 = 30.0) -> Vec<Track> {
+    let out: Vec<Track> = []
+    if !(gate>=-180.0 && gate<=180.0) || !std.f64.is_finite(limit_days) || limit_days<=0.0 { return out }
+    let indices: Map<str,u64> = Map.new()
+    for run in f.runs {
+        let prior = indices.get_cloned(run.id)
+        if prior is .Some(i) {
+            if out[i].crossing.ns<=run.start.ns { continue }
+        }
+        let .Some(t) = run.first(gate,direction,limit_days) else { continue }
+        if prior is .Some(i) {
+            if t.crossing.ns<out[i].crossing.ns { out[i]=move t }
+        } else {
+            indices.insert(run.id.clone(),out.len())
+            out.push(move t)
+        }
+    }
+    out.sort_by(|a,b| {
+        let y = a.path[0].fix.position.lat
+        let z = b.path[0].fix.position.lat
+        if y>z { Ordering.Less } else if y<z { Ordering.Greater }
+        else if a.crossing.ns<b.crossing.ns { Ordering.Less }
+        else if a.crossing.ns>b.crossing.ns { Ordering.Greater }
+        else { std.text.cmp(a.id,b.id) }
+    })
+    out
+}

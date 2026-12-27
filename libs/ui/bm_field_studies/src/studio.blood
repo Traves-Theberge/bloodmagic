@@ -1,0 +1,379 @@
+namespace bm_field_studies
+
+@derive(Copy, Eq, Show)
+pub enum Study { Riser, Swarm, Drift, Loom }
+
+pub fn Study.index(s: Study) -> u64 {
+    match s { .Riser => 0u64, .Swarm => 1u64, .Drift => 2u64, .Loom => 3u64 }
+}
+
+pub fn study(i: u64) -> Study {
+    match i { 1u64 => .Swarm, 2u64 => .Drift, 3u64 => .Loom, _ => .Riser }
+}
+
+pub fn Study.name(s: Study) -> str {
+    match s { .Riser => "Riser", .Swarm => "Swarm", .Drift => "Drift", .Loom => "Loom" }
+}
+
+struct Drag { hit: Hit, origin: bm_folio.Point, yaw: f64 }
+
+/// Long-lived app state. Loading, window ownership and file writes stay with the host.
+pub struct Studio {
+    pub desk: Desk
+    pub station: Station
+    pub riser: Riser
+    pub swarm: Swarm
+    pub drift: Drift
+    pub loom: Loom
+    pub current: Study
+    pub reduced: bool
+    priv density: f64
+    priv paper: bool
+    priv view: f64
+    priv still: bool
+    priv second: bool
+    priv paired: bool
+    priv last: f64
+    priv dirty: bool
+    priv drag: Option<Drag>
+    priv inspect: bool
+    priv sheet: bool
+    priv carbon: bool
+    priv proof: Option<bm_folio.Layer>
+    priv printing: Option<PrintJob>
+    priv print_error: bool
+    priv download: Vec<u8>
+    priv filename: str
+}
+
+/// Paths relative to the documentation root in the order accepted by Studio.load.
+pub fn asset_paths() -> Vec<str> {
+    [
+        "fonts/IBMPlexSansCondensed-SemiBold.woff2",
+        "fonts/Inter-Medium.woff2",
+        "fonts/JetBrainsMono-Regular.woff2",
+        "web_field_studies/data/cascade.json",
+        "web_field_studies/data/comcat.csv",
+        "web_field_studies/data/helens.i16",
+        "web_field_studies/data/drifters.bdr",
+        "web_field_studies/data/atlantic.i16",
+        "web_field_studies/data/packages.json"
+    ]
+}
+
+/// Decode the font faces, source drawings and field snapshots supplied by a host.
+pub fn Studio.load(assets: [Vec<u8>], width: u64, height: u64, density: f64 = 1.0) -> Option<Studio> {
+    if assets.len<9u64 || !std.f64.is_finite(density) || density<=0.0 { return .None }
+    let .Some(c) = bm_folio.Canvas.new(width,height) else { return .None }
+    let .Some(station) = Station.read(assets[3]) else { return .None }
+    let riser = station.initial()
+    let .Some(loom) = Loom.read(assets[8]) else { return .None }
+    let .Some(drift) = Drift.read(assets[6],assets[7]) else { return .None }
+    let .Some(swarm) = Swarm.read(assets[4],assets[5]) else { return .None }
+    try {
+        let fonts = bm_folio.Type.load(assets[0],assets[1],assets[2])?
+        let desk = Desk.new(move c,move fonts)
+        return .Some(Studio {
+            desk, station, riser, swarm, drift, loom, density, current: .Riser, reduced: false, paper: false,
+            view: 0.0, still: false, second: false, paired: false, last: -1.0, dirty: true, drag: .None, inspect: false,
+            sheet: false, carbon: false, proof: .None, printing: .None, print_error: false,
+            download: [], filename: ""
+        })
+    } catch {
+        bm_font.FontError.EmptyInput | bm_font.FontError.InvalidFont(_) |
+        bm_font.FontError.InvalidBuffer(_) | bm_font.FontError.AtlasOverflow(_) => { return .None }
+    }
+}
+
+/// Width and height are backing pixels. Density is the number of backing
+/// pixels per logical point, including any downsampling by the window host.
+pub fn Studio.resize(mut s: Studio, width: u64, height: u64, density: f64 = 1.0) -> bool {
+    if !std.f64.is_finite(density) || density<=0.0 { return false }
+    if width!=s.desk.c.width || height!=s.desk.c.height {
+        let .Some(c) = bm_folio.Canvas.new(width,height) else { return false }
+        s.desk.c = move c
+    } else if density==s.density { return true }
+    s.density = density
+    s.desk.invalidate()
+    s.proof = .None
+    s.drag = .None
+    s.dirty = true
+    true
+}
+
+pub fn Studio.show(mut s: Studio, id: Study) {
+    s.loom.picker = .None
+    s.current = id
+    s.paired = false
+    s.second = false
+    s.view = 0.0
+    s.sheet = false
+    s.inspect = false
+    s.drag = .None
+    s.desk.invalidate()
+    s.proof = .None
+    s.printing = .None
+    s.print_error = false
+    s.dirty = true
+}
+
+fn wrap(i: u64, prev: bool, n: u64) -> u64 {
+    if n==0u64 { return 0u64 }
+    if prev { (i+n-1u64)%n } else { (i+1u64)%n }
+}
+
+fn Studio.operate(mut s: Studio, act: Action, i: u64) {
+    if s.current==.Loom { s.loom.operate(act,i); return }
+    if s.current==.Drift { s.drift.operate(act,i); return }
+    if s.current==.Swarm { s.swarm.operate(act,i); return }
+    s.riser.operate(s.station,act,i)
+}
+
+pub fn Studio.perform(mut s: Studio, act: Action, index: u64 = 0u64) {
+    s.dirty = true
+    if s.sheet {
+        if s.printing.is_some() {
+            if act==.Close || act==.Folio { s.printing=.None }
+            return
+        }
+        s.print_error = false
+        match act {
+            .Paper => { s.proof=.None; s.carbon = !s.carbon }
+            .Folio | .Close => { s.sheet = false; s.proof=.None }
+            .PNG | .PDF | .Book => {
+                if s.download.is_empty() {
+                    s.printing = .Some(PrintJob { action: act, page: 0u64, started: false, pdf: bm_folio.Book.new() })
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    match act {
+        .Study => {
+            let paired = s.paired
+            s.show(study(index))
+            s.paired = paired
+        }
+        .Paper => { s.paper = !s.paper }
+        .Folio => { s.sheet = !s.sheet }
+        .Close => {
+            if s.loom.picker.is_some() { s.loom.picker=.None }
+            else if s.inspect { s.inspect=false }
+            else { s.paired=false }
+        }
+        .Compare => { s.paired = !s.paired; s.inspect=false; s.drag=.None }
+        .Inspect => { s.inspect = !s.inspect }
+        .First => { s.paired=false; s.second=false }
+        .Second => { s.paired=false; s.second=true }
+        .Reset => { s.second = false; s.operate(act,index) }
+        _ => { s.operate(act,index) }
+    }
+}
+
+/// True while the active control accepts committed text or a paste.
+pub fn Studio.accepts_text(s: Studio) -> bool { !s.sheet && s.loom.picker.is_some() }
+
+pub fn Studio.text(mut s: Studio, value: str) {
+    let .Some(p) = s.loom.picker else { return }
+    let term = p.query.clone()
+    for i in 0u64..std.num.min(64u64,value.len) {
+        if term.len>=64u64 { break }
+        let code = value.byte(i)
+        if code>=32u8 && code<127u8 { term.push(std.text.from_scalar(code.to_u32())) }
+    }
+    s.loom.search(p.root,term)
+    s.dirty = true
+}
+
+pub fn Studio.key(mut s: Studio, key: str) {
+    s.drag = .None
+    if s.printing.is_some() {
+        if key=="Escape" { s.perform(.Close) }
+        return
+    }
+    if s.loom.picker.is_some() {
+        s.loom.picker_key(key)
+        s.dirty=true
+        return
+    }
+    if s.sheet {
+        match key {
+            "n" | "N" => { s.perform(.PNG); return }
+            "d" | "D" => { s.perform(.PDF); return }
+            "a" | "A" => { s.perform(.Book); return }
+            _ => {}
+        }
+    }
+    if key=="/" && s.current==.Loom { s.perform(.Origin); return }
+    match key {
+        "ArrowRight" | "ArrowDown" => { s.perform(.Next) }
+        "ArrowLeft" | "ArrowUp" => { s.perform(.Prev) }
+        "1" | "2" | "3" | "4" => {
+            let i = key.byte(0u64).to_u64()-49u64
+            if s.sheet { s.show(study(i)) } else { s.perform(.Study,i) }
+        }
+        "c" | "C" => { s.perform(.Compare) }
+        "i" | "I" => { s.perform(.Inspect) }
+        "p" | "P" => { s.perform(.Paper) }
+        "r" | "R" => { s.perform(.Reset) }
+        "f" | "F" => { s.perform(.Folio) }
+        "Escape" => { s.perform(.Close) }
+        "v" | "V" => { s.perform(if s.second { .First } else { .Second }) }
+        " " | "Enter" => { s.perform(.Toggle) }
+        _ => {}
+    }
+}
+
+fn Studio.motion(mut s: Studio, drag: Drag, p: bm_folio.Point) {
+    if s.current==.Loom { return }
+    if s.current==.Swarm && (drag.hit.action==.Orbit || drag.hit.action==.Pick) {
+        if p.distance(drag.origin)>3.0 {
+            let scale = s.desk.c.height.to_f64()/960.0
+            s.swarm.set_cut(drag.yaw+(p.x-drag.origin.x)*18.0/scale)
+            s.dirty = true
+        }
+        return
+    }
+    let area = drag.hit.area
+    let inset = area.h*7.0/38.0
+    let u = bm_folio.clamp((p.x-area.x-inset)/(area.w-2.0*inset))
+    if s.current==.Drift {
+        let direction = s.drift.direction
+        match drag.hit.action {
+            .Slide => { s.drift.set_gate(-78.0+36.0*u,direction) }
+            .Window => { s.drift.day=30.0*u; s.drift.playing=false }
+            .Orbit | .Pick => {
+                if drag.hit.action==.Pick && p.distance(drag.origin)<=4.0 { return }
+                let layout = s.screen()
+                let plot = layout.plot
+                let chart = s.second
+                let view = s.view
+                if s.paired {
+                    let pair = layout.pair()
+                    chart = pair.right(drag.origin)
+                    plot = if chart { pair.second } else { pair.first }
+                    view = if chart { 1.0 } else { 0.0 }
+                }
+                let small = s.paired || layout.short || layout.screen.w/layout.screen.h<0.86
+                let g = projection(plot,s.drift,view,small)
+                let pos = plot.local(p)
+                if chart {
+                    s.drift.day = 30.0*bm_folio.clamp((pos.x-g.left)/g.width)
+                    s.drift.playing = false
+                } else { s.drift.set_gate(-81.0+(pos.x-6.0)/g.dx,direction) }
+            }
+            _ => { return }
+        }
+        s.dirty=true
+        return
+    }
+    match drag.hit.action {
+        .Slide => {
+            if s.current==.Swarm { s.swarm.set_cut(5400.0*u-2700.0) }
+            else { s.riser.spread = u }
+        }
+        .Orbit => {
+            let building = if s.paired { !s.screen().pair().right(drag.origin) } else { !s.second }
+            if building { s.riser.yaw = drag.yaw+(p.x-drag.origin.x)/(area.w*0.24) }
+        }
+        _ => { return }
+    }
+    s.dirty = true
+}
+
+@derive(Copy, Eq)
+pub enum Pointer { Move, Down, Up, Cancel }
+
+pub fn Studio.pointer(mut s: Studio, phase: Pointer, x: f64, y: f64) {
+    let p = bm_folio.pt(x,y)
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    if phase == .Cancel {
+        s.drag = .None
+        if s.desk.hover.is_some() { s.dirty=true }
+        s.desk.hover = .None
+        return
+    }
+    let hit = s.desk.target(p)
+    if !s.dirty && s.desk.pointed()!=hit { s.dirty=true }
+    s.desk.hover = .Some(p)
+    if phase == .Down {
+        let .Some(hit) = hit else { return }
+        s.dirty = true
+        let drag = Drag { hit, origin: p, yaw: if s.current==.Swarm { s.swarm.offset } else { s.riser.yaw } }
+        s.motion(drag,p)
+        s.drag = .Some(move drag)
+    } else if std.mem.replace(mut s.drag,.None) is .Some(drag) {
+        s.motion(drag,p)
+        if phase == .Up {
+            s.dirty=true
+            if drag.hit.area.has(p) && (drag.hit.action!=.Pick || drag.origin.distance(p)<4.0) { s.perform(drag.hit.action,drag.hit.index) }
+        } else { s.drag = .Some(move drag) }
+    }
+}
+
+/// Returns true when a new frame is ready. Absolute time is monotonic seconds.
+pub fn Studio.frame(mut s: Studio, now: f64) -> bool {
+    if !std.f64.is_finite(now) { return false }
+    let dt = if s.last<0.0 { 0.0 } else { bm_folio.clamp(now-s.last,0.0,0.1) }
+    s.last = now
+    let instant = s.reduced || s.still
+    let target = if s.second { 1.0 } else { 0.0 }
+    if !s.paired && s.view!=target {
+        let step = dt/0.82
+        s.view = if instant { target } else { bm_folio.clamp(target,s.view-step,s.view+step) }
+        s.dirty = true
+    }
+    let animating = match s.current {
+        .Riser => !instant && s.riser.isolated != .Some(s.station.plant.feeds[s.riser.selected].via)
+        .Loom => !instant && s.loom.picker.is_none() && s.loom.route.len()>1u64
+        .Drift => s.drift.playing
+        .Swarm => s.swarm.sweep
+    }
+    let running = !s.sheet && animating
+    if running && s.current==.Drift { s.drift.advance(dt) }
+    if running && s.current==.Swarm { s.swarm.advance(dt) }
+    if !s.dirty && !running && s.printing.is_none() { return false }
+    s.dirty = false
+    let hover = s.desk.hover
+    s.desk.begin(s.paper,hover)
+    if s.sheet { s.print_step(); s.preview(); return true }
+    s.layout(if instant { -1.0 } else { now })
+    s.hint()
+    true
+}
+
+/// Zero-based mode shared with host navigation. The four studies precede Folio.
+pub fn Studio.mode(s: Studio) -> u32 {
+    if s.sheet { 4u32 } else { s.current.index().to_u32() }
+}
+
+/// Map a host query or fragment to the same study opened by the controls.
+pub fn Studio.route(mut s: Studio, url: str) {
+    let parts = std.text.split(std.text.ascii_lower_str(url),"#")
+    let name = ""
+    let paired = false
+    s.still = false
+    for param in std.text.split(parts[0],"&") {
+        let fields = std.text.split(param,"=")
+        if fields.len()!=2u64 { continue }
+        if fields[0]=="mode" || fields[0]=="?mode" { name=fields[1].clone() }
+        if fields[0]=="compare" || fields[0]=="?compare" { paired=fields[1]=="1" }
+        if fields[0]=="reduced" || fields[0]=="?reduced" { s.still=fields[1]=="1" }
+    }
+    if parts.len()>1u64 { name=parts[1].clone() }
+    if name=="folio" || name=="4" {
+        s.loom.picker=.None
+        s.sheet=true
+        s.drag=.None
+        s.dirty=true
+        return
+    }
+    let target = Study.Riser
+    for i in 0u64..4u64 {
+        let page = study(i)
+        if std.text.ascii_lower_str(page.name())==name || "${i}"==name { target=page; break }
+    }
+    s.show(target)
+    s.paired=paired
+}

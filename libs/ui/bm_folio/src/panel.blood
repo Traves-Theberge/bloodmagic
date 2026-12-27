@@ -1,0 +1,123 @@
+namespace bm_folio
+
+/// Map local drawing units to a pixel rectangle. Nested panels share the same scale.
+@derive(Copy)
+pub struct Panel { pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub scale: f64 }
+
+pub fn Panel.in_rect(b: Rect, unit: f64) -> Panel {
+    let scale = if unit > 0.0 { unit } else { 1.0 }
+    Panel { x: b.x, y: b.y, w: b.w/scale, h: b.h/scale, scale }
+}
+
+pub fn Panel.pt(b: Panel, x: f64, y: f64) -> Point { pt(b.x + x*b.scale,b.y + y*b.scale) }
+pub fn Panel.local(b: Panel, p: Point) -> Point { pt((p.x-b.x)/b.scale,(p.y-b.y)/b.scale) }
+pub fn Panel.box(b: Panel, x: f64, y: f64, w: f64, h: f64) -> Rect {
+    rect(b.x + x*b.scale, b.y + y*b.scale, w*b.scale, h*b.scale)
+}
+pub fn Panel.inset(b: Panel, x: f64, y: f64, w: f64, h: f64) -> Panel {
+    Panel.in_rect(b.box(x,y,w,h),b.scale)
+}
+pub fn Panel.bounds(b: Panel) -> Rect { b.box(0.0,0.0,b.w,b.h) }
+
+/// Cache the pixels of a static layer between frames. The caller owns invalidation.
+pub struct Layer {
+    priv x: u64
+    priv y: u64
+    priv w: u64
+    priv h: u64
+    priv rgba: Vec<u8>
+}
+
+pub fn Canvas.capture(c: Canvas, bounds: Rect) -> Layer {
+    let x = clamp(bounds.x,0.0,c.width.to_f64()).to_u64()
+    let y = clamp(bounds.y,0.0,c.height.to_f64()).to_u64()
+    let w = clamp(std.f64.ceil(bounds.x+bounds.w),x.to_f64(),c.width.to_f64()).to_u64()-x
+    let h = clamp(std.f64.ceil(bounds.y+bounds.h),y.to_f64(),c.height.to_f64()).to_u64()-y
+    let stride = 4u64*w
+    let rgba = Vec.filled(h*stride,0u8)
+    for row in 0u64..h {
+        let start = ((y+row)*c.width+x)*4u64
+        let dest = row*stride
+        let _ = std.slice.copy_bytes(mut rgba[dest..dest+stride],c.pixels[start..start+stride])
+    }
+    Layer { x,y,w,h,rgba }
+}
+
+pub fn Canvas.restore(mut c: Canvas, layer: Layer) -> bool {
+    if layer.x+layer.w > c.width || layer.y+layer.h > c.height { return false }
+    let stride = 4u64*layer.w
+    for row in 0u64..layer.h {
+        let dest = ((layer.y+row)*c.width+layer.x)*4u64
+        let start = row*stride
+        let _ = std.slice.copy_bytes(mut c.pixels[dest..dest+stride],layer.rgba[start..start+stride])
+    }
+    true
+}
+
+/// Fill closed or open outlines with the even-odd rule, clipping to the canvas.
+pub fn Canvas.polygon(mut c: Canvas, points: [Point], ink: u32, alpha: f64 = 1.0) {
+    if points.len < 3u64 || alpha <= 0.0 { return }
+    let top = c.height.to_f64()
+    let bottom = 0.0
+    for p in points {
+        top = std.f64.min(top,p.y)
+        bottom = std.f64.max(bottom,p.y)
+    }
+    let xs: Vec<f64> = Vec.with_capacity(points.len)
+    let lo = clamp(top,0.0,c.height.to_f64()).to_u64()
+    let hi = clamp(bottom+1.0,0.0,c.height.to_f64()).to_u64()
+    for j in lo..hi {
+        let y = j.to_f64()+0.5
+        xs.clear()
+        let prev = points[points.len-1u64]
+        for p in points {
+            if (p.y <= y) != (prev.y <= y) {
+                let x = ramp(prev.x,p.x,(y-prev.y)/(p.y-prev.y))
+                let i = xs.len()
+                xs.push(x)
+                while i>0u64 && x<xs[i-1u64] { xs[i]=xs[i-1u64]; i-=1u64 }
+                xs[i]=x
+            }
+            prev = p
+        }
+        for i in 0u64..xs.len()/2u64 {
+            let x = xs[i*2u64]
+            c.fill(rect(x,j.to_f64(),xs[i*2u64+1u64]-x,1.0),ink,alpha)
+        }
+    }
+}
+
+pub fn Canvas.path(mut c: Canvas, points: [Point], ink: u32, weight: f64 = 1.0, alpha: f64 = 1.0) {
+    for i in 1u64..points.len { c.line(points[i-1u64],points[i],ink,weight,alpha) }
+}
+
+/// Interpolate a cubic segment with the de Casteljau construction.
+pub fn cubic(a: Point, b: Point, c: Point, d: Point, t: f64) -> Point {
+    let ab = a.mix(b,t)
+    let bc = b.mix(c,t)
+    let cd = c.mix(d,t)
+    ab.mix(bc,t).mix(bc.mix(cd,t),t)
+}
+
+/// Place evenly spaced highlights by arc length, preserving continuity across bends.
+pub fn Canvas.signals(mut c: Canvas, path: [Point], offset: f64, pitch: f64,
+                      size: f64, tint: u32, center: u32) {
+    if !(pitch>=0.5) || !std.f64.is_finite(pitch) || !std.f64.is_finite(offset) || !(size>0.0) { return }
+    let next = offset - std.f64.floor(offset/pitch)*pitch
+    if !std.f64.is_finite(next) || next<0.0 { return }
+    for i in 1u64..path.len {
+        let a = path[i-1u64]
+        let b = path[i]
+        let len = a.distance(b)
+        if !std.f64.is_finite(len) || len==0.0 { continue }
+        // Guard against invalid world coordinates passed as screen positions.
+        if len/pitch>65536.0 { return }
+        while next<len {
+            let p = a.mix(b,next/len)
+            c.disk(p,5.0*size,tint,0.85,true)
+            c.disk(p,size,center)
+            next += pitch
+        }
+        next -= len
+    }
+}

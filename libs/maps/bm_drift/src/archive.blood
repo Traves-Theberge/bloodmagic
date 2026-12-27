@@ -1,0 +1,123 @@
+namespace bm_drift
+
+/// Import a NOAA GDP six-hourly ERDDAP extract ordered by ID and UTC time.
+/// The first five columns are required. Velocity columns, if present, are ignored.
+/// A missing fix ends a run. A missing temperature leaves a valid position.
+pub fn Fleet.gdp(bytes: [u8]) -> Option<Fleet> {
+    try {
+        let text = std.text.from_utf8_slice(bytes)?
+        let rows = std.text.lines_views(text)
+        if rows.len()<2u64 { return .None }
+        let header = std.text.trim(rows[0])
+        if header!="ID,time,longitude,latitude,sst" && !std.text.starts_with(header,"ID,time,longitude,latitude,sst,") { return .None }
+        let runs: Vec<Run> = []
+        let prior: Option<i64> = .None
+        for i in 1u64..rows.len() {
+            let row = std.text.trim(rows[i])
+            if row.len==0u64 || (i==1u64 && std.text.starts_with(row,",UTC,")) { continue }
+            let a = std.text.split(row,",")
+            if a.len()<5u64 || a[0].len==0u64 { return .None }
+            let timestamp = std.time.parse_rfc3339(a[1])?
+            if a[2]=="NaN" || a[3]=="NaN" || a[2].len==0u64 || a[3].len==0u64 {
+                prior=.None
+                continue
+            }
+            let point = bm_geo.LonLat { lon: std.num.parse_f64(a[2])?, lat: std.num.parse_f64(a[3])? }
+            if !point.valid() { return .None }
+            let field = std.text.trim_view(a[4])
+            let temperature: Option<f64> = .None
+            if field.len>0u64 && field!="NaN" {
+                let value = std.num.parse_f64(field)?
+                if !std.f64.is_finite(value) { return .None }
+                temperature=.Some(value)
+            }
+            let next = true
+            if prior is .Some(t) {
+                if runs[runs.len()-1u64].id==a[0] {
+                    if timestamp.ns<=t { return .None }
+                    next = t>9223350436854775807i64 || t+21600000000000i64!=timestamp.ns
+                }
+            }
+            if next {
+                runs.push(Run { id: a[0].clone(), start: timestamp, interval_s: 21600u32, fixes: [] })
+            }
+            let at = runs.len()-1u64
+            runs[at].fixes.push(Fix { position: point, temperature })
+            prior=.Some(timestamp.ns)
+        }
+        return .Some(Fleet { runs })
+    } catch { std.Malformed { .. } => { return .None } }
+}
+
+priv fn encode16(mut out: std.bytes.Bytes, value: f64) -> bool {
+    let v = std.f64.round(value)
+    if !(v>=-32767.0 && v<=32767.0) { return false }
+    out.push_u16_le((v.to_i64() & 65535i64).to_u16())
+    true
+}
+
+/// BDR1 stores a regional origin and run table with 6 bytes per fix. Integers are
+/// little-endian. Positions are millidegrees relative to the origin and SST is
+/// hundredths of a degree. The reserved temperature word 0x8000 means missing.
+pub fn Fleet.pack(f: Fleet, origin: bm_geo.LonLat) -> Option<Vec<u8>> {
+    if !origin.valid() || f.runs.len()>4294967295u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BDR1")
+    out.push_u64_le(origin.lon.to_bits())
+    out.push_u64_le(origin.lat.to_bits())
+    out.push_u32_le(f.runs.len().to_u32())
+    for r in f.runs {
+        if r.id.len==0u64 || r.id.len>65535u64 || r.fixes.is_empty() || r.fixes.len()>4294967295u64 ||
+            r.interval_s==0u32 || r.start.ns<0 { return .None }
+        out.push_u16_le(r.id.len.to_u16())
+        out.push_str(r.id)
+        out.push_u64_le(r.start.ns.to_u64())
+        out.push_u32_le(r.interval_s)
+        out.push_u32_le(r.fixes.len().to_u32())
+        for fix in r.fixes {
+            let p = fix.position
+            if !p.valid() || !encode16(mut out,(p.lon-origin.lon)*1000.0) ||
+                !encode16(mut out,(p.lat-origin.lat)*1000.0) { return .None }
+            if fix.temperature is .Some(t) {
+                if !encode16(mut out,t*100.0) { return .None }
+            } else { out.push_u16_le(32768u16) }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn Fleet.unpack(bytes: [u8]) -> Option<Fleet> {
+    let reader = std.bytes.Reader.new(bytes)
+    let .Some(tag) = reader.u32_le() else { return .None }
+    if tag!=0x31524442u32 { return .None }
+    let .Some(x) = reader.u64_le() else { return .None }
+    let .Some(y) = reader.u64_le() else { return .None }
+    let origin = bm_geo.LonLat { lon: f64.from_bits(x), lat: f64.from_bits(y) }
+    if !origin.valid() { return .None }
+    let .Some(count) = reader.u32_le() else { return .None }
+    let runs: Vec<Run> = []
+    for _ in 0u32..count {
+        let .Some(n) = reader.u16_le() else { return .None }
+        let .Some(label) = reader.take(n.to_u64()) else { return .None }
+        let .Some(ns) = reader.i64_le() else { return .None }
+        let .Some(interval_s) = reader.u32_le() else { return .None }
+        let .Some(length) = reader.u32_le() else { return .None }
+        if ns<0 || n==0u16 || interval_s==0u32 || length==0u32 || length.to_u64()*6u64>reader.remaining() { return .None }
+        let fixes: Vec<Fix> = Vec.with_capacity(length.to_u64())
+        for _ in 0u32..length {
+            let .Some(lon) = reader.i16_le() else { return .None }
+            let .Some(lat) = reader.i16_le() else { return .None }
+            let .Some(t) = reader.i16_le() else { return .None }
+            let position = bm_geo.LonLat { lon: origin.lon+lon.to_f64()/1000.0, lat: origin.lat+lat.to_f64()/1000.0 }
+            if !position.valid() { return .None }
+            let temperature: Option<f64> = if t.to_i64()==-32768i64 { .None } else { .Some(t.to_f64()/100.0) }
+            fixes.push(Fix { position, temperature })
+        }
+        try {
+            let id = std.text.from_utf8_slice(label)?
+            runs.push(Run { id, start: std.time.Timestamp { ns }, interval_s, fixes })
+        } catch { std.Malformed { .. } => { return .None } }
+    }
+    if reader.remaining()!=0u64 { return .None }
+    .Some(Fleet { runs })
+}

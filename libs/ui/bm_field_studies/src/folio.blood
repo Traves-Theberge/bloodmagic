@@ -1,0 +1,211 @@
+namespace bm_field_studies
+
+fn station_plate(s: Station, r: Riser) -> Option<bm_folio.Plate> {
+    let .Some(t) = s.plant.trace(r.selected,r.isolated) else { return .None }
+    let p = s.plant
+    let f = p.feeds[r.selected]
+    let hub = p.switches[f.via]
+    let port = pair(f.port)
+    let level = s.floors[f.path[0].level].id
+    let counts: Vec<f64> = []
+    for rack in p.switches { counts.push(rack.ports.len().to_f64()) }
+    let line = match r.isolated {
+        .Some(i) => "${p.switches[i].id} offline · ${p.switches[i].ports.len()} feeds out"
+        .None => "All five switches online"
+    }
+    .Some(bm_folio.Plate {
+        number: "01", title: "RISER", kind: "NETWORK DRAWING", subject: "CASCADE 17",
+        description: "${f.label}  /  ${level}", id: f.id.clone(),
+        first: "BUILDING ASSEMBLY", second: "CONNECTION DIAGRAM",
+        detail: "${hub.label} · port ${port}    /    ${line}",
+        status: if t.online { "CONNECTED" } else { "OFFLINE" },
+        value: "${fixed(t.total())} m", unit: "MODELLED PATH LENGTH",
+        rows: [
+            bm_folio.metric("Patch panel","${hub.panel} / ${port}"),
+            bm_folio.metric("Switch",hub.id), bm_folio.metric("Cabinet",p.cabinet),
+            bm_folio.metric("Drop","${fixed(t.drop_m)} m"),
+            bm_folio.metric("Patch lead","${fixed(t.patch_m)} m"),
+            bm_folio.metric("Uplink","${fixed(t.uplink_m)} m"),
+            bm_folio.metric("Feeds online","${p.online(r.isolated)} of ${p.feeds.len()}")
+        ],
+        distribution: "ENDPOINTS BY SWITCH", bins: counts, mark: .Some(f.via),
+        source: "BloodMagic Blueprint  /  Cascade 17, a fictional six-level field station.",
+        method: "The wiring, port assignments and disconnects are a simulation. Drawings are schematic."
+    })
+}
+
+fn Studio.report(s: Studio) -> Option<bm_folio.Plate> {
+    if s.current==.Loom { return .Some(loom_plate(s.loom)) }
+    if s.current==.Drift { return drift_plate(s.drift) }
+    if s.current==.Swarm { return .Some(swarm_plate(s.swarm)) }
+    station_plate(s.station,s.riser)
+}
+
+fn Studio.draw_plate(mut s: Studio, b: bm_folio.Panel, dark: bool, plate: bm_folio.Plate) {
+    let ink = s.desk.ink
+    s.desk.ink = palette(!dark)
+    s.desk.printing = true
+    s.desk.c.plate(b,s.desk.fonts,plate,bm_folio.stock(dark))
+    let bar = b.inset(0.0,968.0,1200.0,52.0)
+    if s.current==.Loom {
+        s.desk.loom(b.primary(),s.loom,0.0,-1.0)
+        s.desk.loom(b.secondary(),s.loom,1.0,-1.0)
+        s.desk.loom_legend(bar)
+    } else if s.current==.Drift {
+        s.desk.drift(b.primary(),s.drift,0.0)
+        s.desk.drift(b.secondary(),s.drift,1.0)
+        s.desk.drift_legend(bar)
+    } else if s.current==.Swarm {
+        s.desk.swarm(b.primary(),s.swarm,0.0)
+        s.desk.swarm(b.secondary(),s.swarm,1.0)
+        s.desk.swarm_legend(bar)
+    } else {
+        s.desk.riser(b.primary(),s.station,s.riser,0.0,-1.0)
+        s.desk.riser(b.secondary(),s.station,s.riser,1.0,-1.0)
+        let k = s.desk.ink
+        let x = s.desk.legend(bar,47.0,"Selected route",k.hot)
+        let y = s.desk.legend(bar,x,"Other feeds",k.blue)
+        let _ = s.desk.legend(bar,y,"Network cabinet",k.text)
+    }
+    s.desk.ink = ink
+    s.desk.printing = false
+}
+
+/// Recompose the selected measurements and both views at A3, independent of the
+/// host window. Export preserves the live pixels, hit targets and animation position.
+pub fn Studio.plate(mut s: Studio, dark: bool = false) -> Option<bm_folio.Canvas> {
+    let .Some(canvas) = bm_folio.Canvas.new(bm_folio.A3_WIDTH,bm_folio.A3_HEIGHT) else { return .None }
+    let .Some(plate) = s.report() else { return .None }
+    let b = bm_folio.page(bm_folio.rect(0.0,0.0,canvas.width.to_f64(),canvas.height.to_f64()))
+    std.mem.swap(mut canvas,mut s.desk.c)
+    s.desk.c.clear(bm_folio.stock(dark).bg)
+    s.draw_plate(b,dark,plate)
+    std.mem.swap(mut canvas,mut s.desk.c)
+    .Some(move canvas)
+}
+
+struct PrintJob { action: Action, page: u64, started: bool, pdf: bm_folio.Book }
+
+fn Studio.collect(mut s: Studio, mut pdf: bm_folio.Book, i: u64, dark: bool) -> bool {
+    let original = s.current
+    s.current = study(i)
+    let page = s.plate(dark)
+    s.current = original
+    let .Some(canvas) = page else { return false }
+    pdf.add(canvas)
+    true
+}
+
+/// Collect all four current selections without changing the active study.
+pub fn Studio.book(mut s: Studio, dark: bool = false) -> Vec<u8> {
+    let pdf = bm_folio.Book.new()
+    for i in 0u64..4u64 {
+        if !s.collect(mut pdf,i,dark) { return [] }
+    }
+    bm_folio.Book.finish(move pdf)
+}
+
+/// Interactive exports yield between sheets. The host can present progress and
+/// deliver Escape before the next page is rasterized.
+pub fn Studio.busy(s: Studio) -> bool { s.printing.is_some() }
+
+fn Studio.print_step(mut s: Studio) {
+    let .Some(job) = std.mem.replace(mut s.printing,.None) else { return }
+    if !job.started {
+        job.started=true
+        s.printing=.Some(move job)
+        return
+    }
+    if job.action==.Book {
+        let dark = s.carbon
+        if !s.collect(mut job.pdf,job.page,dark) { s.print_error=true; return }
+        job.page+=1u64
+        if job.page<4u64 { s.printing=.Some(move job); return }
+        s.filename="bloodmagic-Folio.pdf"
+        s.download=bm_folio.Book.finish(move job.pdf)
+    } else { s.export_file(job.action==.PDF) }
+    s.print_error=s.download.is_empty()
+}
+
+fn Studio.progress(mut s: Studio, b: bm_folio.Panel, i: u64, action: Action) {
+    let count = if action==.Book { 4u64 } else { 1u64 }
+    let label = if count==4u64 { study(i).name() } else { s.current.name() }
+    let kind = if action==.PNG { "PNG" } else { "PDF" }
+    let k = s.desk.ink
+    let w = std.f64.min(b.w-32.0,585.0)
+    let box = b.inset((b.w-w)*0.5,b.h*0.5-82.0,w,164.0)
+    s.desk.c.fill(b.bounds(),0x030609u32,0.73)
+    s.desk.c.fill(box.bounds(),k.panel)
+    s.desk.c.stroke(box.bounds(),k.faint,b.scale)
+    s.desk.text(box,24.0,31.0,"PREPARING ${kind}",14.0,k.hot)
+    s.desk.text(box,24.0,82.0,label,33.0,k.text,.Display)
+    s.desk.text(box,w-25.0,82.0,"${i+1u64} / ${count}",17.0,k.dim,.Mono,.End)
+    let step = (w-44.0)/count.to_f64()
+    for j in 0u64..count {
+        let ink = if j<i { k.text } else if j==i { k.hot } else { k.rule }
+        s.desk.c.fill(box.box(24.0+j.to_f64()*step,126.0,step-4.0,5.0),ink)
+    }
+    if count>1u64 { s.desk.button(box,w-104.0,13.0,82.0,35.0,"Cancel",.Close) }
+}
+
+fn Studio.preview(mut s: Studio) {
+    let w = s.desk.c.width.to_f64()
+    let h = s.desk.c.height.to_f64()
+    let u = if s.short() { std.f64.min(w/800.0,h/412.0) }
+            else if w/h<0.86 { std.f64.min(w/390.0,h/680.0) } else { std.f64.min(w/688.0,h/680.0) }
+    let b = bm_folio.Panel.in_rect(bm_folio.rect(0.0,0.0,w,h),u)
+    let k = palette(false)
+    s.desk.ink = k
+    s.desk.c.clear(k.bg)
+    let .Some(plate) = s.report() else {
+        s.desk.text(b,b.w*0.5,b.h*0.5,"Choose a record before printing.",18.0,k.text,.Body,.Middle)
+        s.desk.button(b,b.w-101.0,12.0,86.0,40.0,"Close",.Close)
+        return
+    }
+    let top = if b.w<688.0 { 118.0 } else { 76.0 }
+    let page = bm_folio.page(b.box(12.0,top,b.w-24.0,b.h-top-34.0))
+    if s.proof is .Some(layer) {
+        let _ = s.desk.c.restore(layer)
+    } else {
+        s.draw_plate(page,s.carbon,plate)
+        s.proof = .Some(s.desk.c.capture(page.bounds()))
+    }
+    if s.printing is .Some(job) {
+        let i = job.page
+        let action = job.action
+        s.progress(b,i,action)
+        return
+    }
+    if b.w<688.0 {
+        let step = (b.w-18.0)*0.25
+        s.desk.button(b,9.0,10.0,step-5.0,42.0,if s.carbon { "Paper" } else { "Carbon" },.Paper,s.carbon)
+        s.desk.button(b,9.0+step,10.0,step-5.0,42.0,"Save PNG",.PNG)
+        s.desk.button(b,9.0+step*2.0,10.0,step-5.0,42.0,"Save PDF",.PDF,false,0u64,.Strong)
+        s.desk.button(b,9.0+step*3.0,10.0,step-5.0,42.0,"Close",.Close)
+        s.desk.text(b,11.0,84.0,"FOLIO   /   07.${plate.number}",15.0,k.text,.Mono)
+        s.desk.button(b,b.w-173.0,65.0,159.0,38.0,"Save all four · PDF",.Book)
+        s.desk.rule(b,114.0)
+    } else {
+        s.desk.text(b,21.0,33.0,"FOLIO",27.0,k.text,.Display)
+        if b.w>=975.0 { s.desk.text(b,117.0,33.0,"07.${plate.number}  /  ${plate.id}",13.0,k.dim,.Mono,.Start,b.w-790.0) }
+        s.desk.button(b,b.w-572.0,14.0,89.0,38.0,if s.carbon { "Paper" } else { "Carbon" },.Paper,s.carbon)
+        s.desk.button(b,b.w-473.0,14.0,99.0,38.0,"Save PNG",.PNG)
+        s.desk.button(b,b.w-364.0,14.0,99.0,38.0,"Save PDF",.PDF,false,0u64,.Strong)
+        s.desk.button(b,b.w-255.0,14.0,150.0,38.0,"Save all four · PDF",.Book)
+        s.desk.button(b,b.w-95.0,14.0,74.0,38.0,"Close",.Close)
+        s.desk.rule(b,64.0)
+    }
+    let footer = if s.print_error { "Export failed. Check all selections." } else { "A3    /    3508 × 4961 PX    /    300 PPI" }
+    s.desk.text(b,b.w*0.5,b.h-17.0,footer,11.0,if s.print_error { k.hot } else { k.dim },.Mono,.Middle)
+}
+
+fn Studio.export_file(mut s: Studio, pdf: bool) {
+    let .Some(canvas) = s.plate(s.carbon) else { return }
+    let extension = if pdf { "pdf" } else { "png" }
+    s.filename = "bloodmagic-${s.current.name()}-${pair(s.current.index()+1u64)}.${extension}"
+    s.download = if pdf { canvas.pdf() } else { canvas.png(300u32) }
+}
+
+pub fn Studio.file_size(s: Studio) -> u64 { s.download.len() }
+pub fn Studio.file_name(s: Studio) -> str { s.filename.clone() }
+pub fn Studio.take_file(mut s: Studio) -> Vec<u8> { std.mem.replace(mut s.download,[]) }

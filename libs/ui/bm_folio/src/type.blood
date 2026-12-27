@@ -1,0 +1,153 @@
+namespace bm_folio
+
+/// Lettering comes from the same cached Blood glyph outlines at screen and print size.
+pub struct Type {
+    priv display: bm_font.FontAtlas
+    priv body: bm_font.FontAtlas
+    priv mono: bm_font.FontAtlas
+}
+
+@derive(Copy, Eq)
+pub enum Face { Display, Body, Mono }
+
+@derive(Copy, Eq)
+pub enum Align { Start, Middle, End }
+
+priv fn atlas(data: [u8], px: f32) -> bm_font.FontAtlas fails { bm_font.FontError } {
+    let raster = bm_font.TextRasterizer.from_bytes(data)?
+    let pack = bm_font.AtlasPacker.new(2048u32,1024u32,3u32)?
+    let codes: Vec<u32> = Vec.with_capacity(105u64)
+    for cp in 32u32..=126u32 { codes.push(cp) }
+    for cp in [176u32,183u32,215u32,8592u32,8594u32,8211u32,8722u32] { codes.push(cp) }
+    pack.pack_codepoints(mut raster,px,codes)?
+}
+
+pub fn Type.load(heading: [u8], body: [u8], mono: [u8]) -> Type fails { bm_font.FontError } {
+    Type { display: atlas(heading,144.0)?, body: atlas(body,64.0)?, mono: atlas(mono,64.0)? }
+}
+
+priv fn Type.face(f: Type, id: Face) -> view bm_font.FontAtlas {
+    match id { .Display => f.display, .Body => f.body, .Mono => f.mono }
+}
+
+priv fn index(cp: u32) -> u64 {
+    if cp>=32u32 && cp<=126u32 { return cp.to_u64()-32u64 }
+    match cp {
+        176u32 => 95u64, 183u32 => 96u64, 215u32 => 97u64,
+        8592u32 => 98u64, 8594u32 => 99u64, 8211u32 => 100u64,
+        8722u32 => 101u64, _ => 31u64
+    }
+}
+
+pub fn Type.measure(f: Type, id: Face, text: str, px: f64) -> f64 {
+    let a = f.face(id)
+    let total = 0.0
+    for cp in text.chars() { total += a.glyphs[index(cp)].x_advance.to_f64() }
+    total * px / a.px_size.to_f64()
+}
+
+priv fn sample(mask: [u8], stride: u64, x: f64, y: f64) -> f64 {
+    let col = x.to_u64()
+    let row = y.to_u64()
+    let k = row*stride + col
+    let u = x-col.to_f64()
+    let v = y-row.to_f64()
+    ramp(ramp(mask[k].to_f64(),mask[k+1u64].to_f64(),u),
+         ramp(mask[k+stride].to_f64(),mask[k+stride+1u64].to_f64(),u),v)
+}
+
+priv fn glyph(mut c: Canvas, a: bm_font.FontAtlas, g: bm_font.AtlasGlyph, x: f64,
+              baseline: f64, s: f64, ink: u32, alpha: f64) {
+    if g.width==0u32 || g.height==0u32 { return }
+    let left = x+g.bearing_x.to_f64()*s
+    let top = baseline-g.bearing_y.to_f64()*s
+    let x0 = clamp(left-1.0,0.0,c.width.to_f64()).to_u64()
+    let y0 = clamp(top-1.0,0.0,c.height.to_f64()).to_u64()
+    let x1 = clamp(left+s*g.width.to_f64()+2.0,0.0,c.width.to_f64()).to_u64()
+    let y1 = clamp(top+s*g.height.to_f64()+2.0,0.0,c.height.to_f64()).to_u64()
+    let stride = a.width.to_u64()
+    let spread = if s<0.85 { 0.24/s } else { 0.0 }
+    for j in y0..y1 {
+        let v = (j.to_f64()+0.5-top)/s - 0.5
+        if v < -1.5 || v > g.height.to_f64()+0.5 { continue }
+        let t = v+g.y.to_f64()
+        for i in x0..x1 {
+            let u = (i.to_f64()+0.5-left)/s - 0.5
+            if u < -1.5 || u > g.width.to_f64()+0.5 { continue }
+            let l = u+g.x.to_f64()
+            let w = if spread>0.0 {
+                let lo = std.f64.max(l-spread,g.x.to_f64()-2.0)
+                let hi = std.f64.min(l+spread,(g.x+g.width).to_f64()+1.0)
+                let t0 = std.f64.max(t-spread,g.y.to_f64()-2.0)
+                let t1 = std.f64.min(t+spread,(g.y+g.height).to_f64()+1.0)
+                (sample(a.pixels,stride,lo,t0)+sample(a.pixels,stride,hi,t0)
+                  +sample(a.pixels,stride,lo,t1)+sample(a.pixels,stride,hi,t1))*0.25
+            } else { sample(a.pixels,stride,l,t) }
+            if w>0.0 { c.pixel(i.to_i64(),j.to_i64(),ink,w*alpha/255.0) }
+        }
+    }
+}
+
+/// The anchor is the center of the cap height. Constrain labels without ellipses.
+pub fn Canvas.label(mut c: Canvas, fonts: Type, pos: Point, text: str, px: f64, ink: u32,
+                    face: Face = .Mono, align: Align = .Start, max_width: f64 = 0.0, alpha: f64 = 1.0) {
+    if !(px>0.0) || !(alpha>0.0) || text.len==0u64 { return }
+    let a = fonts.face(face)
+    let requested = fonts.measure(face,text,px)
+    let ratio = if max_width>0.0 && requested>max_width { max_width/requested } else { 1.0 }
+    let size = px*ratio
+    let x = pos.x - requested*ratio*match align { .Start => 0.0, .Middle => 0.5, .End => 1.0 }
+    let scale = size/a.px_size.to_f64()
+    let base = pos.y+0.35*size
+    for cp in text.chars() {
+        let g = a.glyphs[index(cp)]
+        glyph(mut c,a,g,x,base,scale,ink,alpha)
+        x += g.x_advance.to_f64()*scale
+    }
+}
+
+/// Centered lettering on a rotated baseline. Sample the original glyph atlas
+/// directly, keeping chart labels sharp at both screen and print resolution.
+pub fn Canvas.rotated(mut c: Canvas, fonts: Type, center: Point, text: str, px: f64,
+                      angle: f64, ink: u32, face: Face = .Mono) {
+    if !(px>0.0) || !std.f64.is_finite(angle) { return }
+    let a = fonts.face(face)
+    let s = px/a.px_size.to_f64()
+    let stride = a.width.to_u64()
+    let x = -fonts.measure(face,text,px)*0.5
+    let co = std.f64.cos(angle)
+    let si = std.f64.sin(angle)
+    for cp in text.chars() {
+        let glyph = a.glyphs[index(cp)]
+        let left = x+glyph.bearing_x.to_f64()*s
+        let top = 0.35*px-glyph.bearing_y.to_f64()*s
+        let w = glyph.width.to_f64()*s
+        let h = glyph.height.to_f64()*s
+        x+=glyph.x_advance.to_f64()*s
+        if w==0.0 || h==0.0 { continue }
+        let cx = center.x+co*(left+w*0.5)-si*(top+h*0.5)
+        let cy = center.y+si*(left+w*0.5)+co*(top+h*0.5)
+        let r = (w+h)*0.5+1.0
+        let x0 = clamp(cx-r,0.0,c.width.to_f64()).to_u64()
+        let y0 = clamp(cy-r,0.0,c.height.to_f64()).to_u64()
+        let x1 = clamp(cx+r+1.0,0.0,c.width.to_f64()).to_u64()
+        let y1 = clamp(cy+r+1.0,0.0,c.height.to_f64()).to_u64()
+        for j in y0..y1 {
+            for i in x0..x1 {
+                let alpha = 0.0f64
+                for sy in [0.25f64,0.75] {
+                    for sx in [0.25f64,0.75] {
+                        let u = i.to_f64()+sx-center.x
+                        let v = j.to_f64()+sy-center.y
+                        let l = (u*co+v*si-left)/s-0.5
+                        let t = (v*co-u*si-top)/s-0.5
+                        if l>=-1.0 && t>=-1.0 && l<=glyph.width.to_f64() && t<=glyph.height.to_f64() {
+                            alpha+=sample(a.pixels,stride,glyph.x.to_f64()+l,glyph.y.to_f64()+t)
+                        }
+                    }
+                }
+                if alpha>0.0 { c.pixel(i.to_i64(),j.to_i64(),ink,alpha/1020.0) }
+            }
+        }
+    }
+}

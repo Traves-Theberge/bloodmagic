@@ -1,0 +1,140 @@
+namespace bm_field_studies
+
+pub struct Drift {
+    pub fleet: bm_drift.Fleet
+    pub tracks: Vec<bm_drift.Track>
+    pub selected: u64
+    pub gate: f64
+    pub direction: bm_drift.Direction
+    pub day: f64
+    pub playing: bool
+    priv high: f64
+    priv daily: Vec<u64>
+    priv land: Vec<i16>
+}
+
+pub fn Drift.read(data: [u8], bathymetry: [u8]) -> Option<Drift> {
+    let .Some(fleet) = bm_drift.Fleet.unpack(data) else { return .None }
+    if bathymetry.len!=118800u64 { return .None }
+    let land: Vec<i16> = Vec.with_capacity(59400u64)
+    for i in 0u64..59400u64 { land.push(std.bytes.load_i16_le(bathymetry,2u64*i)) }
+    let s = Drift { fleet, tracks: [], selected: 0u64, gate: -69.0, direction: .East, day: 22.0,
+        playing: false, high: 1000.0, daily: Vec.filled(31u64,0u64), land }
+    s.rebuild("")
+    .Some(move s)
+}
+
+fn Drift.rebuild(mut s: Drift, previous: str) {
+    s.tracks = s.fleet.cross(s.gate,s.direction)
+    let marked: Option<u64> = .None
+    let preferred: Option<u64> = .None
+    let far = 0u64
+    let longest = 0.0
+    s.daily = Vec.filled(31u64,0u64)
+    for i in 0u64..s.tracks.len() {
+        let a = s.tracks[i]
+        if a.id==previous { marked=.Some(i) }
+        if a.id=="300234065311730" { preferred=.Some(i) }
+        let distance = a.path[a.path.len()-1u64].km
+        if distance>longest { longest=distance; far=i }
+        for j in 0u64..31u64 { if a.end()>=j.to_f64() { s.daily[j]+=1u64 } }
+    }
+    s.high = std.f64.max(1000.0,std.f64.ceil(longest/1000.0)*1000.0)
+    s.selected = marked.unwrap_or(preferred.unwrap_or(far))
+}
+
+pub fn Drift.set_gate(mut s: Drift, longitude: f64, dir: bm_drift.Direction) {
+    if !std.f64.is_finite(longitude) { return }
+    let gate = std.f64.round(bm_folio.clamp(longitude,-78.0,-42.0)*4.0)*0.25
+    if gate==s.gate && s.direction==dir { return }
+    let previous = if s.tracks.is_empty() { "" } else { s.tracks[s.selected].id.clone() }
+    s.gate = gate
+    s.direction = dir
+    s.rebuild(previous)
+}
+
+fn Drift.active(s: Drift) -> u64 {
+    let count = 0u64
+    for a in s.tracks { if a.end()>=s.day { count+=1u64 } }
+    count
+}
+
+/// Advance explicit playback by dt seconds.
+pub fn Drift.advance(mut s: Drift, dt: f64) {
+    if !std.f64.is_finite(dt) || dt<=0.0 { return }
+    if s.playing {
+        s.day = std.f64.min(30.0,s.day+dt*2.0)
+        if s.day>=30.0 { s.playing = false }
+    }
+}
+
+/// Select a buoy, change crossing direction or move the common playback clock.
+pub fn Drift.operate(mut s: Drift, act: Action, i: u64 = 0u64) {
+    match act {
+        .Prev | .Next => { s.selected = wrap(s.selected,act==.Prev,s.tracks.len()) }
+        .Pick => { if i<s.tracks.len() { s.selected=i } }
+        .Direction => { let gate = s.gate; s.set_gate(gate,if i==0u64 { .East } else { .West }) }
+        .Day => { s.day = std.f64.min(30.0,i.to_f64()); s.playing = false }
+        .Toggle | .Play => {
+            if s.day>=30.0 { s.day = 0.0 }
+            s.playing = !s.playing
+        }
+        .Reset => {
+            s.day = 22.0
+            s.playing = false
+            s.gate = -69.0
+            s.direction = .East
+            s.rebuild("")
+        }
+        _ => {}
+    }
+}
+
+fn Drift.meridian(s: Drift) -> str {
+    let n = if std.f64.round(s.gate)==s.gate { 0u64 } else { 2u64 }
+    "${fixed(-s.gate,n)}° W"
+}
+
+fn crossing_time(t: std.time.Timestamp) -> str {
+    let minute = 60000000000i64
+    let rounded = std.time.Timestamp { ns: ((t.ns+minute/2i64)/minute)*minute }
+    let v = std.time.format_rfc3339(rounded)
+    "${v[0u64..10u64]} ${v[11u64..16u64]} UTC"
+}
+
+fn sea_temperature(f: bm_drift.Fix) -> str {
+    if f.temperature is .Some(t) { return "${fixed(t)} °C" }
+    "–"
+}
+
+struct Chart {
+    b: bm_folio.Panel
+    dx: f64
+    dy: f64
+    left: f64
+    base: f64
+    width: f64
+    height: f64
+    high: f64
+    v: f64
+}
+
+fn projection(b: bm_folio.Panel, s: Drift, v: f64, printing: bool) -> Chart {
+    let bottom = if printing { 32.0 } else { 68.0 }
+    let base = b.h-bottom-26.0
+    let height = base-if printing { 52.0 } else { 223.0 }
+    Chart { b, dx: (b.w-12.0)/43.0, dy: (b.h-19.0-bottom)/28.0, left: 82.0,
+        base, width: b.w-133.0, height, v: ease(v), high: s.high }
+}
+
+fn Chart.map(g: Chart, lon: f64, lat: f64) -> bm_folio.Point {
+    g.b.pt(6.0+(lon+81.0)*g.dx,19.0+(52.0-lat)*g.dy)
+}
+
+fn Chart.graph(g: Chart, day: f64, km: f64) -> bm_folio.Point {
+    g.b.pt(g.left+day*g.width/30.0,g.base-km*g.height/g.high)
+}
+
+fn Chart.project(g: Chart, p: bm_drift.Sample) -> bm_folio.Point {
+    g.map(p.fix.position.lon,p.fix.position.lat).mix(g.graph(p.days,p.km),g.v)
+}

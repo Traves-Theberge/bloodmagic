@@ -1,0 +1,142 @@
+namespace bm_field_studies
+
+/// The observation window is separate from the modern relief model. Catalog
+/// depths must not be treated as distances below the NAVD88 terrain surface.
+pub struct Swarm {
+    pub volume: bm_swarm.Volume
+    pub events: Vec<bm_swarm.Event>
+    pub total: u64
+    pub cut: bm_swarm.Section
+    pub day: Option<u64>
+    pub offset: f64
+    pub width: f64
+    pub sweep: bool
+    priv velocity: f64
+    priv relief: Relief
+}
+
+fn axis(offset: f64) -> Option<bm_geo.Alignment> {
+    let x = 562500.0-offset
+    bm_geo.Alignment.between(bm_geo.XY { x, y: 5113500.0 },bm_geo.XY { x, y: 5119500.0 })
+}
+
+pub fn Swarm.read(csv: [u8], dem: [u8]) -> Option<Swarm> {
+    let zone = bm_geo.UtmZone { number: 10u8, south: false }
+    let .Some(events) = bm_swarm.comcat(csv,zone,1.0) else { return .None }
+    let .Some(relief) = relief_grid(dem) else { return .None }
+    let volume = bm_swarm.Volume {
+        low: bm_geo.XY { x: 559500.0, y: 5113500.0 },
+        high: bm_geo.XY { x: 565500.0, y: 5119500.0 },
+        shallow: -2.0, deep: 2.5, bands: 45u64, days: 30u64,
+        start: std.time.Timestamp { ns: 1095638400000000000i64 }
+    }
+    let total = events.len()
+    events.retain(|e| volume.contains(e))
+    let .Some(line) = axis(240.0) else { return .None }
+    let .Some(cut) = volume.section(events,line,400.0) else { return .None }
+    .Some(Swarm { volume, events, total, cut, relief, day: .None, offset: 240.0, width: 400.0,
+        velocity: 320.0, sweep: false })
+}
+
+fn Swarm.refresh(mut s: Swarm, preserve: bool) {
+    let .Some(line) = axis(s.offset) else { return }
+    let keep: Option<u64> = if preserve { s.cut.selected } else { .None }
+    if s.volume.section(s.events,line,s.width,s.day,keep) is .Some(section) { s.cut = move section }
+}
+
+pub fn Swarm.set_cut(mut s: Swarm, offset: f64) {
+    if !std.f64.is_finite(offset) { return }
+    s.offset = std.f64.round(bm_folio.clamp(offset,-2700.0,2700.0)/10.0)*10.0
+    s.sweep = false
+    s.refresh(true)
+}
+
+/// Advance explicit playback by dt seconds.
+pub fn Swarm.advance(mut s: Swarm, dt: f64) {
+    if !std.f64.is_finite(dt) || dt<=0.0 { return }
+    if !s.sweep { return }
+    s.offset += dt*s.velocity
+    if std.f64.abs(s.offset)>1100.0 {
+        s.offset = bm_folio.clamp(s.offset,-1100.0,1100.0)
+        s.velocity = if s.offset<0.0 { 320.0 } else { -320.0 }
+    }
+    s.refresh(false)
+}
+
+/// Select a catalog event, change the section width, filter by day or control the sweep.
+pub fn Swarm.operate(mut s: Swarm, act: Action, i: u64 = 0u64) {
+    if act==.Play || act==.Toggle { s.sweep = !s.sweep; return }
+    s.sweep = false
+    match act {
+        .Prev | .Next => { s.cut.step(act==.Prev) }
+        .Pick => {
+            for id in s.cut.focus { if id==i { s.cut.selected=.Some(i); break } }
+        }
+        .Window => {
+            s.width = if i==0u64 { 100.0 } else if i==1u64 { 400.0 } else { 1000.0 }
+            s.refresh(true)
+        }
+        .Day => {
+            s.day = if i>=s.volume.days || s.day==.Some(i) { .None } else { .Some(i) }
+            s.refresh(false)
+        }
+        .Reset => {
+            s.offset = 240.0
+            s.day = .None
+            s.width = 400.0
+            s.velocity = 320.0
+            s.refresh(false)
+        }
+        _ => {}
+    }
+}
+
+fn day_label(i: u64) -> str {
+    if i<11u64 { "${pair(20u64+i)} Sep" } else { "${pair(i-10u64)} Oct" }
+}
+
+fn event_time(e: bm_swarm.Event) -> str {
+    let date = std.time.format_rfc3339(e.instant)
+    "${date[0u64..10u64]}  ·  ${date[11u64..19u64]} UTC"
+}
+
+fn depth_error(e: bm_swarm.Event) -> str {
+    if e.depth_error is .Some(value) { return "${fixed(value,3u64)} km" }
+    "Not reported"
+}
+
+// Grid samples are decimetres, north to south and west to east. Reverse both
+// axes for the south-facing camera. At 20 m spacing, 301 samples span 6 km.
+struct Relief { height: Vec<f64>, light: Vec<f64> }
+
+fn edge(values: [f64], x: i64, y: i64) -> f64 {
+    let i = if x<0 { 0u64 } else if x>300 { 300u64 } else { x.to_u64() }
+    let j = if y<0 { 0u64 } else if y>300 { 300u64 } else { y.to_u64() }
+    values[j*301u64+i]
+}
+
+fn relief_grid(data: [u8]) -> Option<Relief> {
+    if data.len!=181202u64 { return .None }
+    let height: Vec<f64> = Vec.with_capacity(90601u64)
+    let light: Vec<f64> = Vec.with_capacity(90601u64)
+    for i in 0u64..90601u64 {
+        height.push(std.bytes.load_i16_le(data,(90600u64-i)*2u64).to_f64()*0.0001)
+    }
+    for y in 0i64..301i64 {
+        for x in 0i64..301i64 {
+            let dx = (edge(height,x+1,y)-edge(height,x-1,y))*0.72 + (edge(height,x+2,y)-edge(height,x-2,y))*0.14
+            let dy = (edge(height,x,y+1)-edge(height,x,y-1))*0.72 + (edge(height,x,y+2)-edge(height,x,y-2))*0.14
+            let u = dx/0.04
+            let v = dy/0.04
+            let z = edge(height,x,y)
+            let shadow = 0.0
+            for k in [2i64,6i64,15i64,36i64] {
+                let sum = edge(height,x+k,y)+edge(height,x-k,y)+edge(height,x,y+k)+edge(height,x,y-k)
+                shadow+=bm_folio.clamp((sum-4.0*z)/(0.07*k.to_f64()),-0.15,0.65)
+            }
+            let diffuse = (-0.78*u+0.49*v+0.4)/std.f64.sqrt(1.0+u*u+v*v)
+            light.push(bm_folio.clamp(0.11+1.12*diffuse-shadow*0.19,0.04,1.0))
+        }
+    }
+    .Some(Relief { height,light })
+}

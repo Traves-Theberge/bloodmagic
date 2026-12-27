@@ -1,0 +1,149 @@
+namespace bm_field_studies
+
+struct Family {
+    label: str
+    members: Vec<u64>
+    start: f64
+    end: f64
+}
+
+@derive(Copy)
+struct Spoke { family: u64, angle: f64 }
+
+struct Picker {
+    root: bool
+    query: str
+    matches: Vec<u64>
+    cursor: u64
+}
+
+pub struct Loom {
+    pub graph: bm_lineage.Graph
+    pub trace: bm_lineage.Trace
+    pub route: Vec<u64>
+    pub revision: str
+    priv families: Vec<Family>
+    priv layout: Vec<Spoke>
+    priv sorted: Vec<u64>
+    priv groups: Vec<Vec<u64>>
+    priv counts: Vec<u64>
+    priv picker: Option<Picker>
+}
+
+fn family_names() -> Vec<str> {
+    ["Examples","Web","Tools","FFI","Magic","Cinema","Maps","Instruments","Audio","UI","GPU","Core","Other"]
+}
+
+fn by_name(g: bm_lineage.Graph, a: u64, b: u64) -> Ordering {
+    let x = g.nodes[a]
+    let y = g.nodes[b]
+    if x.name==y.name { std.text.cmp(x.path,y.path) } else { std.text.cmp(x.name,y.name) }
+}
+
+fn by_degree(g: bm_lineage.Graph, a: u64, b: u64) -> Ordering {
+    let left = g.degree(a)
+    let right = g.degree(b)
+    if left>right { .Less } else if left<right { .Greater } else { by_name(g,a,b) }
+}
+
+pub fn Loom.read(bytes: [u8]) -> Option<Loom> {
+    try {
+        let raw = std.json.decode_bytes<bm_lineage.Snapshot>(bytes)?
+        let .Some(graph) = bm_lineage.Graph.new(move raw.nodes) else { return .None }
+        let n = graph.nodes.len()
+        if n==0u64 { return .None }
+        let root = graph.index("libs/gpu/bm_font").unwrap_or(0u64)
+        let via = graph.index("examples/nodegraph_studio")
+        let .Some(trace) = graph.trace(root,.Consumers) else { return .None }
+        let sorted: Vec<u64> = []
+        let families: Vec<Family> = []
+        let layout = Vec.filled(n,Spoke { family: 0u64, angle: 0.0 })
+        for name in family_names() {
+            families.push(Family { label: name.clone(), members: [], start: 0.0, end: 0.0 })
+        }
+        for i in 0u64..n {
+            let family = families.len()-1u64
+            for j in 0u64..families.len() {
+                if std.text.ascii_lower_str(families[j].label)==graph.nodes[i].group { family=j; break }
+            }
+            families[family].members.push(i)
+            layout[i].family=family
+            sorted.push(i)
+        }
+        sorted.sort_by(|a,b| by_name(graph,a,b))
+        let used = 0.0f64
+        for f in families { if !f.members.is_empty() { used+=1.0 } }
+        let angle = -1.2f64
+        let step = (6.283185307179586-0.034*used)/n.to_f64()
+        for i in 0u64..families.len() {
+            if families[i].members.is_empty() { continue }
+            families[i].members.sort_by(|a,b| by_degree(graph,a,b))
+            families[i].start=angle
+            for j in families[i].members { layout[j].angle=angle+step*0.5; angle+=step }
+            families[i].end=angle
+            angle+=0.034
+        }
+        let s = Loom { graph, trace, route: [], revision: raw.revision, families, sorted, layout,
+            groups: [], counts: [], picker: .None }
+        s.arrange(via)
+        return .Some(move s)
+    } catch { std.json.Bad { .. } => { return .None } }
+}
+
+fn Loom.arrange(mut s: Loom, prefer: Option<u64>) {
+    let groups: Vec<Vec<u64>> = []
+    for _ in 0u64..=s.trace.max_depth { groups.push([]) }
+    s.counts = Vec.filled(s.families.len(),0u64)
+    for family in s.families {
+        for i in family.members {
+            let .Some(hop) = s.trace.depth[i] else { continue }
+            groups[hop].push(i)
+            if i!=s.trace.root { s.counts[s.layout[i].family]+=1u64 }
+        }
+    }
+    for j in 0u64..groups.len() {
+        groups[j].sort_by(|a,b| {
+            let x = s.layout[a].family
+            let y = s.layout[b].family
+            if x<y { Ordering.Less } else if x>y { Ordering.Greater } else { by_name(s.graph,a,b) }
+        })
+    }
+    s.groups = move groups
+    let id = prefer.unwrap_or(s.trace.root)
+    if id>=s.graph.nodes.len() || id==s.trace.root || s.trace.depth[id].is_none() {
+        id=s.trace.order[s.trace.count()]
+    }
+    s.route = s.trace.path(id)
+    s.picker=.None
+}
+
+pub fn Loom.endpoint(s: Loom) -> u64 { s.route[s.route.len()-1u64] }
+
+pub fn Loom.start(mut s: Loom, root: u64, way: bm_lineage.Direction, choose: bool = false) {
+    if root>=s.graph.nodes.len() { return }
+    let direction = if choose && s.graph.adjacent(root,way).is_empty() && s.graph.degree(root)>0u64 {
+        if way==.Consumers { bm_lineage.Direction.Requirements } else { bm_lineage.Direction.Consumers }
+    } else { way }
+    if s.graph.trace(root,direction) is .Some(t) {
+        s.trace=move t
+        s.arrange(.None)
+    }
+}
+
+fn Loom.pick(mut s: Loom, i: u64) {
+    if i==s.trace.root || i>=s.graph.nodes.len() { return }
+    if s.trace.depth[i].is_none() { let dir = s.trace.direction; s.start(i,dir,true) }
+    else { s.route=s.trace.path(i) }
+}
+
+fn Loom.step(mut s: Loom, previous: bool) {
+    let id = s.endpoint()
+    let n = s.trace.count()
+    for j in 1u64..=n {
+        if id==s.trace.order[j] {
+            let next = s.trace.order[1u64+wrap(j-1u64,previous,n)]
+            s.pick(next)
+            break
+        }
+    }
+}
