@@ -1,0 +1,227 @@
+namespace web_genomics_bio
+
+// The shared colours of `bm_surface.graphite`, as constants for the drawing code.
+const GROUND: u32 = 0x060809
+const SOFT: u32 = 0x92A6B2
+const LEAF: u32 = 0xF2F2EB
+const RED: u32 = 0xFF843D
+const ICE: u32 = 0x98CBDD
+const METAL: u32 = 0x1A2025
+
+const TAB: u32 = 20
+const EXPORT: u32 = 50
+const WARM: u32 = 10
+const PULL: u32 = 11
+const SHAPE: u32 = 30
+const LETTER: u32 = 40
+const RESET: u32 = 44
+const CURVE: u32 = 46
+const TRACK: u32 = 2
+const STRAND: u32 = 1
+
+const HOT: f64 = 100.0
+const STRONG: f64 = 25.0
+const LONGEST: u64 = 120
+
+@derive(Copy, Eq)
+enum Hand { Idle, Pressing, Scaling { id: u32 }, Picking, Holding { bead: u64 }, Pulling { side: f64, from: f64, start: f64 } }
+
+/// Where the drawing is on the page: `scale` logical pixels for each nm.
+@derive(Copy)
+struct Lens { x: f64, y: f64, scale: f64 }
+
+/// Everything the page shows. The browser and the tests drive the same value.
+pub struct Studio {
+    board: bm_surface.Board
+    pub model: Model
+    strand: Strand
+    lens: Lens
+    density: f64
+    pub tab: u64
+    /// Likely shape chosen in the list, or none for the best one.
+    pub picked: Option<u64>
+    /// The shape on the stage, and the faint ones behind it.
+    pub mate: Vec<i32>
+    ghosts: Vec<Vec<Spot>>
+    /// Each likely shape on its own scale, for the list.
+    small: Vec<Drawing>
+    /// Letter that takes the next key.
+    pub chosen: Option<u64>
+    /// Second plot of the dock: 0 warmth, 1 pull.
+    pub plot: u64
+    /// Letters of the free strand while another tab is open.
+    own: Vec<u8>
+    hand: Hand
+    down: bm_folio.Point
+    at: bm_folio.Point
+    moved: bool
+    touch: bool
+    focus: Option<u64>
+    hover: Option<bm_folio.Point>
+    file: Option<Vec<u8>>
+    /// Fold again before the next frame; the letters changed too.
+    want: bool
+    fresh_strand: bool
+    since: f64
+    lag: f64
+    pace: f64
+    clock: f64
+    paneled: f64
+    begun: bool
+    still: bool
+    dirty: bool
+    speak: bool
+}
+
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len!=3 { return .None }
+    let .Some(page) = bm_folio.Canvas.new(w,h) else { return .None }
+    let fonts = try { bm_folio.Type.load(files[0],files[1],files[2])? } catch { _ => { return .None } }
+    let items = molecules()
+    let own: Vec<u8> = match bm_rna_fold.rna_codes(items[4].seq) { .Ok(v) => v, .Err(_) => [] }
+    let model = Model.new(bm_rna_fold.Turner.new(),items[0],37.0)
+    let mate = model.best.clone()
+    let flat = draw_flat(mate,0.0,0.0)
+    let s = Studio {
+        board: bm_surface.Board.new(move page,move fonts,density), model: move model, strand: Strand.new(flat)
+        lens: Lens { x: 0.0, y: 0.0, scale: 0.0 }, density: std.f64.max(0.25,density), tab: 0u64, picked: .None, mate: move mate
+        ghosts: [], small: [], chosen: .None, plot: 0u64, own: move own, hand: .Idle, down: bm_folio.pt(0.0,0.0), at: bm_folio.pt(0.0,0.0)
+        moved: false, touch: false, focus: .None, hover: .None, file: .None, want: false, fresh_strand: false, since: 0.0, lag: 0.016, pace: 0.6, clock: 0.0
+        paneled: -1.0, begun: false, still: false, dirty: true, speak: false
+    }
+    s.shape()
+    s.strand.rest()
+    s.lens = s.fit()
+    .Some(move s)
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w,h,density) { return false }
+    s.density = std.f64.max(0.25,density)
+    s.lens = s.fit()
+    s.dirty = true
+    true
+}
+
+pub fn Studio.pixels(s: Studio) -> [u8] { s.board.c.pixels.view_of() }
+
+fn Studio.size(s: Studio) -> (f64,f64) { (s.board.c.width.to_f64()/s.density,s.board.c.height.to_f64()/s.density) }
+fn Studio.narrow(s: Studio) -> bool { s.size().0<720.0 }
+/// Wide but short, such as a phone held sideways.
+fn Studio.low(s: Studio) -> bool { !s.narrow() && s.size().1<560.0 }
+
+fn Studio.loose_nm(s: Studio) -> f64 { bm_rna_fold.loose_chain(s.model.force,s.model.temp).0 }
+
+/// Point the strand at the shape that should be on the stage.
+fn Studio.shape(mut s: Studio) {
+    s.mate = if s.picked is .Some(k) && k<s.model.likely.len() { s.model.likely[k].mate.clone() } else { s.model.best.clone() }
+    let loose = s.loose_nm()
+    s.strand.aim(draw_flat(s.mate,s.model.force,loose))
+    s.strand.play.clear()
+    for v in s.mate { s.strand.play.push(if v>=0i32 { 0.28 } else { 1.0 }) }
+    s.ghosts.clear()
+    s.small.clear()
+    for k in 0u64..s.model.likely.len() {
+        let flat = draw_flat(s.model.likely[k].mate,s.model.force,loose)
+        if s.model.likely[k].mate!=s.mate { s.ghosts.push(flat.spots.clone()) }
+        s.small.push(move flat)
+    }
+}
+
+/// Room for the strand on the stage, in logical pixels of the page.
+fn Studio.room(s: Studio) -> bm_folio.Rect {
+    let b = s.layout().stage
+    let x = b.x/s.density
+    let y = b.y/s.density
+    if s.narrow() { return bm_folio.rect(x+26.0,y+78.0,b.w-52.0,std.f64.max(20.0,b.h-104.0)) }
+    if s.low() { return bm_folio.rect(x+150.0,y+18.0,b.w-190.0,std.f64.max(20.0,b.h-36.0)) }
+    bm_folio.rect(x+56.0,y+44.0,b.w-112.0,std.f64.max(20.0,b.h-88.0))
+}
+
+/// Fit the whole drawing, beside the title or below it, whichever leaves it larger.
+fn Studio.fit(s: Studio) -> Lens {
+    if s.strand.goal.len()==0u64 { return Lens { x: 0.0, y: 0.0, scale: 40.0 } }
+    let x0 = s.strand.goal[0].x
+    let x1 = x0
+    let y0 = s.strand.goal[0].y
+    let y1 = y0
+    for q in s.strand.goal {
+        x0 = std.f64.min(x0,q.x)
+        x1 = std.f64.max(x1,q.x)
+        y0 = std.f64.min(y0,q.y)
+        y1 = std.f64.max(y1,q.y)
+    }
+    let r = s.room()
+    let w = x1-x0+1.6
+    let h = y1-y0+1.2
+    let most = if s.narrow() { 46.0 } else { 78.0 }
+    let plain = s.narrow() || s.low()
+    let left = if plain { 0.0 } else { 210.0 }
+    let above = if plain { 0.0 } else { 84.0 }
+    let beside = std.f64.min(most,std.f64.min((r.w-left)/w,r.h/h))
+    let under = std.f64.min(most,std.f64.min(r.w/w,(r.h-above)/h))
+    let (a,b,scale) = if beside>=under { (left,0.0f64,beside) } else { (0.0f64,above,under) }
+    Lens { x: r.x+a+(r.w-a)*0.5-scale*(x0+x1)*0.5, y: r.y+b+(r.h-b)*0.5-scale*(y0+y1)*0.5, scale }
+}
+
+fn Lens.at(v: Lens, x: f64, y: f64) -> bm_folio.Point { bm_folio.pt(v.x+x*v.scale,v.y+y*v.scale) }
+
+/// Set new conditions; the fold follows with the next frame.
+fn Studio.set_temp(mut s: Studio, v: f64) {
+    let t = std.f64.clamp(std.f64.round(v),0.0,HOT)
+    if t==s.model.temp { return }
+    s.model.temp = t
+    s.want = true
+    s.model.pull.clear()
+}
+fn Studio.set_force(mut s: Studio, v: f64) {
+    let f = std.f64.clamp(std.f64.round(v*5.0)*0.2,0.0,STRONG)
+    if f==s.model.force { return }
+    s.model.force = f
+    s.want = true
+}
+
+fn Studio.solve(mut s: Studio) {
+    s.want = false
+    s.since = 0.0
+    s.picked = .None
+    s.model.solve(s.fresh_strand)
+    s.fresh_strand = false
+    s.shape()
+    s.dirty = true
+}
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    if !std.f64.is_finite(seconds) { return false }
+    let dt = if s.begun { std.f64.clamp(seconds-s.clock,0.0,0.05) } else { 0.0 }
+    s.clock = seconds
+    s.still = reduced
+    s.begun = true
+    s.since += dt
+    // Count shapes more slowly while the page is behind its screen.
+    if dt>0.0 { s.lag += (dt-s.lag)*0.15; s.pace = std.f64.clamp(s.pace*(if s.lag>0.0185 { 0.9 } else { 1.04 }),0.1,1.6) }
+    let n = std.num.max(1u64,s.model.codes.len())
+    // A long strand folds at most every third frame while a control is moving.
+    if s.want && (s.hand==.Idle || n<90u64 || s.since>0.045) { s.solve() }
+    else if s.model.busy() {
+        let rows = std.num.max(3u64,(s.pace*240000.0/(n*n).to_f64()).to_u64())
+        let before = s.model.stage
+        if s.model.work(rows) { s.dirty = true }
+        if before==2u8 && s.model.stage==3u8 { s.shape() }
+    }
+    let goal = s.fit()
+    if reduced { s.strand.rest(); s.lens = goal; if s.dirty { s.dirty = false; s.draw(); return true }; return false }
+    let held: Option<(u64,f64,f64)> = .None
+    if s.hand is .Holding { bead } { let p = s.spot(s.at); held = .Some((bead,p.0,p.1)) }
+    s.strand.step(dt,held,0.0085*std.f64.sqrt((s.model.temp+40.0)/77.0))
+    let t = 1.0-std.f64.exp(-5.0*dt)
+    s.lens = Lens { x: s.lens.x+(goal.x-s.lens.x)*t, y: s.lens.y+(goal.y-s.lens.y)*t, scale: s.lens.scale+(goal.scale-s.lens.scale)*t }
+    if s.dirty && (seconds-s.paneled>=0.066 || s.hand==.Idle) { s.paneled = seconds; s.dirty = false; s.draw(); return true }
+    s.draw_stage()
+    true
+}
+
+/// Page position to nm in the drawing.
+fn Studio.spot(s: Studio, p: bm_folio.Point) -> (f64,f64) {
+    ((p.x/s.density-s.lens.x)/s.lens.scale,(p.y/s.density-s.lens.y)/s.lens.scale)
+}

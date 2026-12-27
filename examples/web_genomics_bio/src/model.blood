@@ -1,0 +1,198 @@
+namespace web_genomics_bio
+
+const WARM_STEP: f64 = 4.0
+const WARM_POINTS: u64 = 26
+const PULL_STEP: f64 = 1.0
+const PULL_POINTS: u64 = 26
+const DRAWS: u64 = 120
+
+/// One of the likely shapes, with the share of drawn structures that resemble it.
+struct Likely { mate: Vec<i32>, share: f64, energy: f64 }
+
+/// How a shape compares with the known pairs.
+@derive(Copy)
+struct Score { known: u64, found: u64, missed: u64, extra: u64 }
+
+/// The strand and everything the energies say about it. `work` brings it up to date a
+/// little at a time, so that long strands do not hold up the page.
+struct Model {
+    tables: bm_rna_fold.Turner
+    now: bm_rna_fold.Energies
+    pub codes: Vec<u8>
+    pub start: Vec<u8>
+    known: Vec<i32>
+    cross: Vec<bool>
+    pub temp: f64
+    pub force: f64
+    /// Best single shape and its energy, and the energy of the strand before any edit.
+    best: Vec<i32>
+    pub energy: f64
+    first: f64
+    known_energy: Option<f64>
+    all: bm_rna_fold.Ensemble
+    /// Which conditions `all` describes: none yet, or finished.
+    ready: bool
+    likely: Vec<Likely>
+    /// Mean pairs at each warmth: all of them, and those of the known or first shape.
+    warm: Vec<f64>
+    kept: Vec<f64>
+    mark: Vec<i32>
+    pull: Vec<f64>
+    spare: Option<bm_rna_fold.Ensemble>
+    scaled: Option<bm_rna_fold.Energies>
+    stage: u8
+}
+
+fn Model.new(move tables: bm_rna_fold.Turner, item: Molecule, temp: f64) -> Model {
+    let codes: Vec<u8> = match bm_rna_fold.rna_codes(item.seq) { .Ok(v) => v, .Err(_) => [] }
+    let (known,cross) = known_pairs(item.known)
+    let now = tables.at(temp,0.0)
+    let all = now.begin(codes)
+    let m = Model { tables, now: move now, codes: codes.clone(), start: move codes, known: move known, cross: move cross
+        temp, force: 0.0, best: [], energy: 0.0, first: 0.0, known_energy: .None, all: move all, ready: false
+        likely: [], warm: [], kept: [], mark: [], pull: [], spare: .None, scaled: .None, stage: 0u8 }
+    m.solve(true)
+    m
+}
+
+/// Fold at once. The probabilities follow through `work`. `strand` is set when the letters
+/// changed and the two curves no longer hold.
+fn Model.solve(mut m: Model, strand: bool) {
+    m.now = m.tables.at(m.temp,m.force)
+    let f = m.now.fold(m.codes)
+    m.energy = f.energy
+    m.best = f.partner
+    m.first = if m.edits()==0u64 { m.energy } else { m.now.fold(m.start).energy }
+    m.known_energy = .None
+    if m.known.len()==m.codes.len() {
+        let round = m.known.clone()
+        for i in 0u64..round.len() { if m.cross[i] { round[i] = -1i32 } }
+        // Without the work of the force, so that it can be compared with a measurement.
+        m.known_energy = m.tables.at(m.temp,0.0).energy(m.codes,round)
+    }
+    m.all = m.now.begin(m.codes)
+    m.ready = false
+    m.stage = 1u8
+    if strand { m.mark = if m.known.len()==m.codes.len() { m.known.clone() } else { m.best.clone() }; m.warm.clear(); m.kept.clear(); m.pull.clear(); m.spare = .None; m.scaled = .None }
+}
+
+/// Letters that differ from the strand the page opened with, or a change of length.
+fn Model.edits(m: Model) -> u64 {
+    if m.codes.len()!=m.start.len() { return 999u64 }
+    let n = 0u64
+    for i in 0u64..m.codes.len() { if m.codes[i]!=m.start[i] { n += 1u64 } }
+    n
+}
+
+fn Model.busy(m: Model) -> bool { m.stage<4u8 }
+
+/// Advance by about `rows` rows of the recursion. Returns true when a result is new.
+fn Model.work(mut m: Model, rows: u64) -> bool {
+    if m.stage==1u8 {
+        if !m.all.work(m.now,rows) { return false }
+        m.ready = true
+        m.stage = 2u8
+        return true
+    }
+    if m.stage==2u8 { m.gather(); m.stage = 3u8; return true }
+    if m.stage!=3u8 { return false }
+    // Melting without force, then pulling at this temperature.
+    if m.spare is .None {
+        let warm = m.warm.len()<WARM_POINTS
+        if !warm && m.pull.len()>=PULL_POINTS { m.stage = 4u8; return true }
+        let e = if warm { m.tables.at(m.warm.len().to_f64()*WARM_STEP,0.0) } else { m.tables.at(m.temp,m.pull.len().to_f64()*PULL_STEP) }
+        m.spare = .Some(e.begin(m.codes))
+        m.scaled = .Some(move e)
+        return false
+    }
+    let .Some(s) = std.mem.replace(mut m.spare,.None) else { return false }
+    let .Some(e) = std.mem.replace(mut m.scaled,.None) else { return false }
+    if !s.work(e,rows) { m.spare = .Some(move s); m.scaled = .Some(move e); return false }
+    if m.warm.len()<WARM_POINTS {
+        m.warm.push(s.pairs())
+        let sum = 0.0
+        for i in 0u64..m.mark.len() { if m.mark[i]>i.to_i32() { sum += s.prob(i,m.mark[i].to_u64()) } }
+        m.kept.push(sum)
+    } else { m.pull.push(s.extension_nm) }
+    true
+}
+
+priv fn differ(a: [i32], b: [i32]) -> u64 {
+    let n = 0u64
+    for i in 0u64..std.num.min(a.len,b.len) { if a[i]!=b[i] { n += 1u64 } }
+    n/2u64
+}
+
+/// Draw structures at random and sort them into a few families of similar shape.
+fn Model.gather(mut m: Model) {
+    m.likely.clear()
+    let state = 88172645463325252u64
+    let drawn: Vec<Vec<i32>> = []
+    for _ in 0u64..DRAWS { drawn.push(m.all.sample(m.now,mut state)) }
+    let near = std.num.max(4u64,m.codes.len()/9u64)
+    let left = Vec.filled(DRAWS,true)
+    for _ in 0u64..4u64 {
+        let best = 0u64
+        let most = 0u64
+        for i in 0u64..DRAWS {
+            if !left[i] { continue }
+            let n = 0u64
+            for k in 0u64..DRAWS { if left[k] && differ(drawn[i],drawn[k])<=near { n += 1u64 } }
+            if n>most { most = n; best = i }
+        }
+        if most<3u64 { break }
+        // Name the family by its best member, not by its middle.
+        let low = 1.0e9
+        let pick = best
+        for k in 0u64..DRAWS {
+            if !left[k] || differ(drawn[best],drawn[k])>near { continue }
+            left[k] = false
+            let cost = m.now.energy(m.codes,drawn[k]) ?? 1.0e9
+            if cost<low { low = cost; pick = k }
+        }
+        m.likely.push(Likely { mate: drawn[pick].clone(), share: most.to_f64()/DRAWS.to_f64(), energy: low })
+    }
+}
+
+fn Model.score(m: Model, mate: [i32]) -> Option<Score> {
+    if m.known.len()!=mate.len || m.known.len()==0u64 { return .None }
+    let s = Score { known: 0u64, found: 0u64, missed: 0u64, extra: 0u64 }
+    for i in 0u64..mate.len {
+        let me = i.to_i32()
+        if m.known[i]>me { s.known += 1u64; if mate[i]==m.known[i] { s.found += 1u64 } else { s.missed += 1u64 } }
+        if mate[i]>me && mate[i]!=m.known[i] { s.extra += 1u64 }
+    }
+    .Some(s)
+}
+
+/// Temperature at which half of the marked pairs held at 20 C are gone. None when fewer
+/// than a quarter of the pairs at 20 C are marked ones: there is little to lose then.
+fn Model.melting(m: Model) -> Option<f64> {
+    if m.warm.len()<WARM_POINTS { return .None }
+    if m.kept[5]<m.warm[5]*0.25 { return .None }
+    halfway(m.kept,5u64,WARM_STEP,m.kept[5]*0.5)
+}
+
+/// Force that opens the strand to half of its length at 25 pN.
+fn Model.opening(m: Model) -> Option<f64> {
+    if m.pull.len()<PULL_POINTS { return .None }
+    let last = m.pull[PULL_POINTS-1u64]
+    // The hairpin's own ends move apart by about 2 nm before anything opens.
+    halfway(m.pull,1u64,PULL_STEP,2.0+(last-2.0)*0.5)
+}
+
+priv fn halfway(v: [f64], from: u64, step: f64, goal: f64) -> Option<f64> {
+    for i in from+1u64..v.len {
+        let a = v[i-1u64]
+        let b = v[i]
+        if (a-goal)*(b-goal)<=0.0 && a!=b { return .Some(((i-1u64).to_f64()+(goal-a)/(b-a))*step) }
+    }
+    .None
+}
+
+/// Pairs in a shape.
+fn pairs_in(mate: [i32]) -> u64 {
+    let n = 0u64
+    for v in mate { if v>=0i32 { n += 1u64 } }
+    n/2u64
+}
