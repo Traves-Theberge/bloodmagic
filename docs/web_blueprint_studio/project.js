@@ -1,6 +1,6 @@
 // Versioned projects have no file handles or remote URLs. A copied level
 // refers to the same underlay. Validate all records before replacing a drawing.
-import {sendProject} from "../components/project/handoff.js";
+import {handoff} from "../shared/blood_surface.js";
 import {capacity,roles,units,limit,level,project,siteControl} from "./geometry.js";
 import {checkFixture,maxFixtures} from "./fixtures.js";
 import {validateRoutes} from "./routes.js";
@@ -12,7 +12,9 @@ export function toWorkspace(doc,onError){
   check(doc.levels.every(l=>l.calibrated),"Set the scale on each level before opening a workspace.");
   const levels=doc.levels.map(l=>({...l,reference:null,source:"Vector snapshot"}));
   const data=pack({...doc,levels});
-  sendProject(new File([data],"project.blueprint.json",{type:"application/json"}),{},onError);
+  const file=new File([data],"source.blueprint.json",{type:"application/json",lastModified:0});
+  handoff(document.querySelector("script[data-protocol]").dataset,file,
+    ()=>onError("Unable to open Workspace. Export the drawing and open it with Add."));
 }
 
 export function pack(doc){

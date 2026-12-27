@@ -24,7 +24,7 @@ The build accepts three source files. Download the trail service query as GeoJSO
 ```sh
 python3 -m pip install numpy rasterio pye57 'laspy[lazrs]'
 python3 scripts/build_field_sections.py trails-original.geojson USGS_13_n47w123.tif tunnel-10cm.e57
-node --test scripts/check_routes.mjs
+blood test bm_route_profile bm_section_view bm_cloud_section bm_project bm_workspace --timeout 180
 ```
 
 | Input snapshot | SHA-256 |

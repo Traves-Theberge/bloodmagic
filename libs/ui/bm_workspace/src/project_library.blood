@@ -1,0 +1,192 @@
+namespace bm_workspace
+
+// The original browser database is retained. Main source IDs are JSON
+// integers. Elevation attachments use "terrain-<id>" in the same column.
+@derive(std.Json)
+struct LibraryRow {
+    key:str
+    title:str
+    revision:u64
+    modified:u64
+    datasets:u64
+    retained:Vec<std.json.Value>
+    bytes:u64
+}
+
+struct Edition {
+    key:str
+    title:str
+    revision:u64
+    modified:u64
+    datasets:u64
+    retained:Vec<bm_project.Key>
+    bytes:u64
+}
+
+fn decode_key(raw:std.json.Value) -> bm_project.Key fails {bm_project.Issue} {
+    let terrain=false
+    let name=""
+    if raw is .Str {value} {
+        terrain=true
+        if !value.starts_with("terrain-") {fail bm_project.Issue.Reference}
+        name=value.replace("terrain-","")
+    } else if raw is .Number {value} {name=value.text.clone()} else {fail bm_project.Issue.Reference}
+    let id=try {std.num.parse_u64(name)?} catch {_=>{fail bm_project.Issue.Reference}}
+    if id==0 || id>2147483647 {fail bm_project.Issue.Reference}
+    let k=bm_project.Key {id:id.to_u32(),terrain}
+    if raw is .Str {value} && value!=k.name() {fail bm_project.Issue.Reference}
+    k
+}
+
+fn key_json(k:bm_project.Key) -> str {
+    if k.terrain {std.json.encode(k.name())} else {k.name()}
+}
+
+fn has_key(keys:[bm_project.Key],k:bm_project.Key) -> bool {
+    for other in keys {if k==other {return true}}
+    false
+}
+
+fn Edition.read(json:str) -> Edition fails {bm_project.Issue} {
+    let .Ok(row)=try std.json.decode<LibraryRow>(json) else {fail bm_project.Issue.Shape}
+    if row.key=="" || row.key.len()>96 || row.title.len()>1024 || row.revision==0 ||
+            row.revision>=9007199254740991 || row.datasets>bm_project.DATASETS || row.datasets==0 ||
+            row.retained.len()>bm_project.DATASETS*2 || row.modified>9007199254740991 {fail bm_project.Issue.Shape}
+    let keys:Vec<bm_project.Key>=[]
+    for item in row.retained {
+        let k=decode_key(item)?
+        if has_key(keys,k) {fail bm_project.Issue.Reference}
+        keys.push(k)
+    }
+    Edition {key:move row.key,title:move row.title,revision:row.revision,modified:row.modified,
+        datasets:row.datasets,retained:move keys,bytes:row.bytes}
+}
+
+fn Edition.json(r:Edition) -> str {
+    let keys=""
+    for k in r.retained {
+        if keys!="" {keys.push(",")}
+        keys.push(key_json(k))
+    }
+    let key=std.json.encode(r.key)
+    let title=std.json.encode(r.title)
+    "{\"key\":${key},\"title\":${title},\"revision\":${r.revision},\"modified\":${r.modified},\"datasets\":${r.datasets},\"retained\":[${keys}],\"bytes\":${r.bytes}}"
+}
+
+@derive(Copy,Eq)
+enum Database { Idle, List, Read, Save, Copy, Delete }
+
+struct Block {
+    key:bm_project.Key
+    offset:u64
+    size:u64
+}
+
+/// The pending book and the live editor never share mutable storage.
+/// Read all rows in one transaction and only install after completion.
+struct Library {
+    rows:Vec<Edition>
+    current:Option<Edition> = .None
+    index:u64=0
+    keep:Vec<bm_project.Key>
+    action:Database=.Idle
+    issued:bool=false
+    checked:bool=false
+    next:Option<Edition> = .None
+    body:str=""
+    parts:Vec<Block>
+    pending:Vec<ProjectBook>
+    input:Option<bm_project.AttachmentInput> = .None
+    done:Vec<bm_project.Key>
+    conflict:bool=false
+    invalid:bool=false
+}
+
+fn Library.new() -> Library {Library {rows:[],keep:[],parts:[],pending:[],done:[]}}
+
+fn Library.clear(mut s:Library) {
+    s.action=.Idle
+    s.next=.None
+    s.body=""
+    s.parts=[]
+    s.input=.None
+    s.pending=[]
+    s.done=[]
+    s.issued=false
+    s.checked=false
+    s.conflict=false
+    s.invalid=false
+}
+
+fn Library.busy(s:Library) -> bool {s.action!=.Idle}
+
+fn Library.expected(s:Library) -> Option<Edition> {
+    if s.action==.Save {return s.current.clone()}
+    if (s.action==.Read || s.action==.Delete) && s.index<s.rows.len() {return .Some(s.rows[s.index].clone())}
+    .None
+}
+
+fn Library.amount(s:Library,b:ProjectBook) -> u64 {
+    let n=0u64
+    for key in s.keep {n+=b.original(key).len()}
+    n
+}
+
+fn Library.removed(s:Library) -> u64 {
+    let n=0u64
+    if s.current is .Some(old) {for k in old.retained {if !has_key(s.keep,k) {n+=1}}}
+    n
+}
+
+// Only an explicit save can emit original file keys. Export choices and
+// the browser's retention choices are deliberately independent.
+fn Library.request(mut s:Library,b:ProjectBook,uuid:str,ms:u64) -> str fails {bm_project.Issue} {
+    if s.issued || !s.busy() {fail bm_project.Issue.Shape}
+    s.issued=true
+    let common="\"db\":\"bloodmagic.projects.v1\",\"tables\":[\"projects\",\"content\"]"
+    if s.action==.List {s.rows=[];return "{${common},\"action\":\"list\"}"}
+    let prev=s.expected()
+    if prev is .None && s.action!=.Copy {fail bm_project.Issue.Missing}
+    let id=if prev is .Some(r) {r.key.clone()} else {uuid.clone()}
+    if id=="" || id.len()>96 {fail bm_project.Issue.Shape}
+    let key=std.json.encode(id)
+    if s.action==.Read {return "{${common},\"action\":\"get\",\"key\":${key}}"}
+    if s.action==.Delete {return "{${common},\"action\":\"delete\",\"key\":${key}}"}
+    let revision=if prev is .Some(r) {r.revision+1} else {1u64}
+    let size=s.amount(b)
+    if size>bm_project.RETAIN_LIMIT {fail bm_project.Issue.Size}
+    let row=Edition {key:id,title:b.project.title.clone(),revision,modified:ms,datasets:b.project.datasets.len(),
+        retained:s.keep.clone(),bytes:size}
+    s.body=b.project.serialize()?
+    let parts="[[[],${s.body.len()}]"
+    for k in s.keep {
+        let total=b.original(k).len()
+        if total==0 {fail bm_project.Issue.Missing}
+        let offset=0u64
+        let label=key_json(k)
+        while offset<total {
+            let n=if total-offset>bm_project.BLOCK_SIZE {bm_project.BLOCK_SIZE} else {total-offset}
+            s.parts.push(Block {key:k,offset,size:n})
+            parts.push(",[[${label},${offset}],${n}]")
+            offset+=n
+        }
+    }
+    let meta=row.json()
+    s.next=.Some(move row)
+    "{${common},\"action\":\"put\",\"key\":${key},\"row\":${meta},\"parts\":${parts}]}"
+}
+
+fn Library.part(s:Library,b:ProjectBook,index:u64,mut bytes:[u8]) -> bool {
+    if !s.checked || !s.issued || (s.action!=.Copy && s.action!=.Save) {return false}
+    if index==0 {
+        if bytes.len!=s.body.len() {return false}
+        let _=std.slice.copy_bytes(mut bytes,std.bytes.of_str(s.body))
+        return true
+    }
+    if index>s.parts.len() {return false}
+    let part=s.parts[index-1]
+    let data=b.original(part.key)
+    if bytes.len!=part.size || part.offset+part.size>data.len() {return false}
+    let _=std.slice.copy_bytes(mut bytes,data[part.offset..part.offset+part.size])
+    true
+}

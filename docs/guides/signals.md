@@ -253,7 +253,7 @@ assert stats is .Some
 assert bins[2]==1u32
 ```
 
-The first column peaks at sample index 1. The window contains three readings and one break. Ties keep the earliest extreme. Discard the output on `.None`. The field console calls the library directly. Project Workspace still uses the smaller [atlas_signals](https://github.com/voidfab/bloodmagic/tree/main/web/atlas_signals) module.
+The first column peaks at sample index 1. The window contains three readings and one break. Ties keep the earliest extreme. Discard the output on `.None`. Field Signals uses this library directly. The [project editor](./workspace.md) reads the same recording format on desktop and in the browser.
 
 For a dial or brush that moves through a long recording, prepare an index once per channel. It keeps the first and last readings, extrema, finite counts and interruptions in blocks of 128 rows. Each query combines whole blocks and reads only the two partial edges. The original sample indices and tie rules match `envelope`.
 
@@ -276,9 +276,6 @@ blood test bm_field_data bm_geotiff bm_field_signals field_signals field_signals
 blood test bm_geo bm_laz bm_point_cloud bm_point_view bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
 sh scripts/build_field_signals.sh
 sh scripts/build_field_recorder.sh
-sh scripts/build_map_wasm.sh map_atlas_studio atlas_signals
-sh scripts/build_map_laz.sh
-node --test scripts/check_signals_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
 

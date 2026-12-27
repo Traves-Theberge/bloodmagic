@@ -6,6 +6,7 @@ struct Session {
     window:ui.Window
     image:ui.ImageId
     times:Vec<u64>
+    switches:Vec<u64>
     alternate:bool
 }
 
@@ -33,6 +34,10 @@ fn Session.edit(mut session:Session,mut app:bm_workspace.Viewer,i:u64) -> bool n
         let phase=if j==0 {1u32} else if j==6 {2u32} else {0u32}
         app.pointer(phase,712.0+d*82.0*n,422.0+d*36.0*n)
         if !session.refresh(mut app) {return false}
+    }
+    if app.workspace() {
+        for key in ["p","]","=","l","v","[","r"] {app.key(key);if !session.refresh(mut app) {return false}}
+        return true
     }
     if app.cloud() {
         for key in ["p","]","=","f","[","c","r"] {app.key(key);if !session.refresh(mut app) {return false}}
@@ -109,10 +114,33 @@ fn Session.replace_scan(mut s:Session,mut a:bm_workspace.Viewer,data:str,i:u64,w
     s.refresh(mut a)
 }
 
+// Reopen exactly the same portable flight on each pass. The measured
+// interval includes ZIP verification, project validation, draw and upload.
+// File reads and the initial LAZ decode are outside the repeated interval.
+fn flight_document(mut a:bm_workspace.Viewer,root:str) -> Option<bm_workspace.Download> needs {std.sys.Fs} {
+    let .Ok(data)=try std.sys.Fs.read("${root}/web_signals_studio/data/rim-passes.laz") else {return .None}
+    if !a.dataset("source.laz",data,true) || !a.review_options(true,false) {return .None}
+    a.export_survey(1)
+}
+
+fn Session.reopen(mut s:Session,mut a:bm_workspace.Viewer,root:str,wait:bool) -> bool
+        needs {std.sys.Clock,ui.WindowHost,std.sys.Stdio,std.sys.Fs} {
+    let .Some(file)=flight_document(mut a,root) else {return false}
+    if !s.refresh(mut a) || !checkpoint(a,0,"flight",wait) {return false}
+    for i in 1u64..61 {
+        let start=std.time.Timer.start()
+        if !a.upload(file.name,file.bytes) || !s.refresh(mut a) || a.dataset_number()!=1 {return false}
+        s.switches.push(start.elapsed_ns())
+        if !checkpoint(a,i,"reopened",wait) {return false}
+    }
+    s.times.len()==62
+}
+
 fn Session.replay(mut s:Session,mut a:bm_workspace.Viewer,wait:bool,data:str) -> bool needs {std.sys.Clock,ui.WindowHost,std.sys.Stdio,std.sys.Fs} {
     try {std.sys.Stdio.write_out(std.bytes.of_str("cycle,stage,width,height,frame_bytes,peak_rss_bytes\n"))?}
     catch {_=>{return false}}
     if !s.refresh(mut a) || !checkpoint(a,0,"initial",wait) {return false}
+    if s.alternate && a.workspace() {return s.reopen(mut a,data,wait)}
     for i in 1u64..13 {
         if !s.edit(mut a,i) || !checkpoint(a,i,"edit",wait) {return false}
     }
@@ -126,7 +154,19 @@ fn Session.replay(mut s:Session,mut a:bm_workspace.Viewer,wait:bool,data:str) ->
         if !checkpoint(a,i,"phone",wait) {return false}
         if !s.change(mut a,1440,886) || !checkpoint(a,i,"return",wait) {return false}
     }
-    if a.cloud() {
+    if a.workspace() {
+        let stages=["flight","log","trail","scan","site"]
+        let keys=["2","3","4","5","1"]
+        for i in 1u64..13 {
+            for j in 0u64..5 {
+                let start=std.time.Timer.start()
+                a.key(keys[j])
+                if !s.refresh(mut a) || a.dataset_number()!=((j+1)%5)+1 {return false}
+                s.switches.push(start.elapsed_ns())
+                if !checkpoint(a,i,stages[j],wait) {return false}
+            }
+        }
+    } else if a.cloud() {
         for i in 1u64..13 {
             if !s.replace_scan(mut a,data,i,wait) || !checkpoint(a,i,"reopened",wait) {return false}
         }
@@ -151,11 +191,12 @@ fn write_times(path:str,times:[u64]) -> bool needs {std.sys.Fs} {
 fn profile(mut app:bm_workspace.Viewer,wait:bool,data:str,alternate:bool,frames:str) -> u8 needs {std.sys.Clock,ui.WindowHost,std.sys.Stdio,std.sys.Fs} {
     let window=ui.Window.open(1440.0,886.0,"BloodMagic",.Dark,.Headless {scale:.Scale1x})
     if !window.is_open() {return 2u8}
-    let s=Session {window:move window,image:ui.ImageId.none(),times:Vec.with_capacity(400),alternate}
+    let s=Session {window:move window,image:ui.ImageId.none(),times:Vec.with_capacity(400),switches:Vec.with_capacity(60),alternate}
     let ok=s.replay(mut app,wait,data)
     s.window.release_image(s.image)
     s.window.close()
-    if ok && (frames=="" || write_times(frames,s.times)) {return 0u8}
+    if ok && (frames=="" || (write_times(frames,s.times) &&
+            (s.switches.is_empty() || write_times("${frames}.switch.csv",s.switches)))) {return 0u8}
     std.sys.Stdio.eprintln("Unable to replay all frames at their requested size or write a complete sample.")
     3u8
 }

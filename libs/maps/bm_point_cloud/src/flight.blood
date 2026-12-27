@@ -1,0 +1,143 @@
+namespace bm_point_cloud
+
+/// A 32-byte acquisition sample. Preserve the original lattice, time,
+/// intensity, source, class and ordinal. For RGB or return flags use read().
+@derive(Copy)
+pub struct Fix {
+    pub time:f64
+    pub x:i32,pub y:i32,pub z:i32
+    pub slot:u32
+    pub angle:i16,pub source:u16,pub intensity:u16,pub class_id:u8
+}
+
+@derive(Copy)
+pub struct Basis {
+    pub x:bm_geo.LasAxis,pub y:bm_geo.LasAxis,pub z:bm_geo.LasAxis
+    pub stride:u64,pub modern:bool
+}
+
+/// A return expanded for display and annotation in the source CRS.
+@derive(Copy)
+pub struct Observation {
+    pub x:f64,pub y:f64,pub z:f64,pub time:f64,pub angle:f64
+    pub record:u64,pub source:u16,pub intensity:u16,pub class_id:u8
+}
+
+@inline(always)
+pub fn Basis.expand(b:Basis,f:Fix) -> Observation {
+    Observation {x:f.x.to_f64()*b.x.scale+b.x.offset,
+        y:f.y.to_f64()*b.y.scale+b.y.offset,z:f.z.to_f64()*b.z.scale+b.z.offset,
+        angle:if b.modern {f.angle.to_f64()*0.006} else {f.angle.to_f64()},
+        time:f.time,record:f.slot.to_u64()*b.stride,source:f.source,
+        intensity:f.intensity,class_id:f.class_id}
+}
+
+/// Chronological indices into Flight.points, with ties in source order.
+pub struct Pass {
+    pub source:u16,pub origin:f64,pub duration:f64
+    pub keys:Vec<u32>
+    dirty:bool
+}
+
+pub struct Flight {
+    pub points:Vec<Fix>
+    pub strips:Vec<Pass>
+    pub basis:Basis
+    pub bounds:Bounds
+    pub reference:bm_geo.LasReference
+    pub clock:Clock
+    pub format:u8
+    pub compressed:bool
+    pub total:u64
+    pub excluded:u64
+    pub p99:u16
+    pub classes:Vec<u64>
+}
+
+/// Same sample as read(bytes,.Required,cap). Only one f64 timestamp per
+/// return. The strip index takes four bytes per point even on 64-bit hosts.
+pub fn flight(bytes:[u8],cap:u64=LIMIT) -> Flight fails {Issue} {
+    let r=decode(bytes,.Required,cap,.Playback)?
+    let passes=passes_for(r.fixes)?
+    Flight {points:move r.fixes,strips:move passes,basis:r.basis,bounds:r.cloud.bounds,
+        reference:r.cloud.reference,clock:r.cloud.clock,format:r.cloud.format,
+        compressed:r.cloud.compressed,total:r.cloud.total,excluded:r.cloud.excluded,
+        p99:r.cloud.p99,classes:move r.cloud.classes}
+}
+
+fn passes_for(points:[Fix]) -> Vec<Pass> fails {Issue} {
+    let counts=Vec.filled(65536,0u32)
+    for p in points {counts[p.source.to_u64()]+=1}
+    let strips:Vec<Pass>=[]
+    for id in 0u64..counts.len() {
+        if counts[id]==0 {continue}
+        if strips.len()>=4096 {fail Issue.Sources}
+        let keys:Vec<u32>=Vec.with_capacity(counts[id].to_u64())
+        counts[id]=strips.len().to_u32()
+        strips.push(Pass {source:id.to_u16(),origin:0.0,duration:0.0,keys:move keys,dirty:false})
+    }
+    for i in 0u64..points.len() {
+        let s=counts[points[i].source.to_u64()].to_u64()
+        let n=strips[s].keys.len()
+        if n>0 && points[i].time<points[strips[s].keys[n-1].to_u64()].time {strips[s].dirty=true}
+        strips[s].keys.push(i.to_u32())
+    }
+    for i in 0u64..strips.len() {strips[i].order(points)?}
+    move strips
+}
+
+fn Pass.order(mut s:Pass,points:[Fix]) fails {Issue} {
+    if s.dirty {
+        s.keys.sort_by(|a,b| {
+            let x=points[a.to_u64()].time
+            let y=points[b.to_u64()].time
+            if x<y || (x==y && a<b) {Ordering.Less} else if a==b {Ordering.Equal} else {Ordering.Greater}
+        })
+        s.dirty=false
+    }
+    s.origin=points[s.keys[0].to_u64()].time
+    s.duration=points[s.keys[s.keys.len()-1].to_u64()].time-s.origin
+    if !std.f64.is_finite(s.duration) {fail Issue.Clock}
+}
+
+pub fn Flight.strip(c:Flight,id:u16) -> Option<u64> {
+    for i in 0u64..c.strips.len() {if c.strips[i].source==id {return .Some(i)}}
+    .None
+}
+
+pub fn Flight.longest(c:Flight) -> Option<u64> {
+    if c.strips.is_empty() {return .None}
+    let best=0u64
+    for i in 1u64..c.strips.len() {
+        if c.strips[i].keys.len()>c.strips[best].keys.len() {best=i}
+    }
+    .Some(best)
+}
+
+/// First timestamp >= elapsed, or the first strictly greater if after.
+/// Compare in elapsed coordinates so small intervals retain their precision.
+pub fn Flight.bound(c:Flight,strip:u64,elapsed:f64,after:bool=false) -> u64 {
+    if strip>=c.strips.len() {return 0}
+    let p=c.strips[strip]
+    let lo=0u64
+    let hi=p.keys.len()
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        let t=c.points[p.keys[mid].to_u64()].time-p.origin
+        if t<elapsed || (after && t==elapsed) {lo=mid+1} else {hi=mid}
+    }
+    lo
+}
+
+/// Index within the selected strip. Same tie semantics as Strip.nearest.
+pub fn Flight.nearest(c:Flight,strip:u64,elapsed:f64) -> Option<u64> {
+    if strip>=c.strips.len() || !std.f64.is_finite(elapsed) {return .None}
+    let s=c.strips[strip]
+    if s.keys.is_empty() {return .None}
+    let i=c.bound(strip,elapsed)
+    if i==0 {return .Some(0u64)}
+    if i==s.keys.len() {return .Some(i-1)}
+    let prev=c.points[s.keys[i-1].to_u64()].time-s.origin
+    let next=c.points[s.keys[i].to_u64()].time-s.origin
+    .Some(if elapsed-prev<=next-elapsed {i-1} else {i})
+}

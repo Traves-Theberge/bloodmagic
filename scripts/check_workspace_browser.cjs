@@ -5,7 +5,7 @@ const assert=require("node:assert/strict");
 const {readFileSync}=require("node:fs");
 const {gunzipSync}=require("node:zlib");
 const {join}=require("node:path");
-const {root,url,snap,idle,frame,file,problem,ok,submit,launch,download,openFile,range,addData,clickScene,run}=require("./workspace_browser.cjs");
+const {root,url,idle,frame,file,say,live,launch,press,click,download,manifest,transfer,choose,openFile,addData,viewport,run}=require("./workspace_browser.cjs");
 const fixture=gunzipSync(readFileSync(join(__dirname,"../docs/web_signals_studio/data/bench.bin")));
 
 async function component(p){
@@ -38,8 +38,8 @@ async function component(p){
   const source=readFileSync(join(__dirname,"../docs/guides/workspace.md"),"utf8");
   const examples=source.split("```html\n").slice(1).map(s=>s.split("\n```")[0]);
   const rendered=await p.locator(".guide-content pre").allTextContents();
-  for(const [name,first,next] of [["layer","CAM-201","CAM-202"],["trail","Monitor Ridge","Toutle"],["cloud","9,403 returns","32.5%"]]){
-    const sample=examples.find(s=>s.includes("./web_"+name+"_inspector/"));
+  for(const [name,first,next] of [["project","Cascade 17","Crater rim"],["layer","CAM-201","CAM-202"],["trail","Monitor Ridge","Toutle"],["cloud","9,403 returns","32.5%"]]){
+    const sample=examples.find(s=>s.includes(name==="project"?"./web_project_studio/":"./web_"+name+"_inspector/"));
     assert.ok(sample&&rendered.some(t=>t.trim()===sample));
     // Only the page containing the documented iframe is synthetic.
     const pageURL=new URL(name+"-example.html",root).href;
@@ -51,18 +51,19 @@ async function component(p){
     const status=embed.locator("[data-blood-live]");
     await status.filter({hasText:first}).waitFor({state:"attached"});
     await canvas.focus();
-    await p.keyboard.press("]");
+    await p.keyboard.press(name==="project"?"2":"]");
     await status.filter({hasText:next}).waitFor({state:"attached"});
   }
   console.log("Storybook, keyboard moves, narrow layout and published inspector iframe passed");
 }
 
 async function surveyEmbeds(p){
-  const trails=["bm_section_view","bm_route_profile","bm_workspace"];
+  const trails=["bm_section_view","bm_route_profile"];
+  const projects=["bm_project","bm_site_survey","bm_workspace"];
   const clouds=["bm_cloud_section","bm_point_cloud","bm_point_view","bm_laz"];
-  for(const name of [...trails,...clouds]){
+  for(const name of [...trails,...clouds,...projects]){
     const cloud=clouds.includes(name);
-    const path=cloud?/web_cloud_inspector/:/web_trail_inspector/;
+    const path=projects.includes(name)?/web_project_studio/:cloud?/web_cloud_inspector/:/web_trail_inspector/;
     await p.goto(new URL("storybook/?story="+name,root).href);
     const sample=p.locator("#mini-stage .workspace-preview iframe");
     await sample.contentFrame().locator("body[data-ready] canvas[data-blood]").waitFor();
@@ -93,220 +94,166 @@ async function surveyEmbeds(p){
       assert.match(await p.locator("#shared-studio").getAttribute("href"),path);
     }
   }
-  console.log("Trail Survey and Cloud Section previews, live inspectors and shared studio links passed");
+  console.log("Project Workspace, Trail Survey and Cloud Section previews, live inspectors and shared studio links passed");
 }
 
-async function viewTest(p){
-  const {unbundle}=await import("../docs/components/project/bundle.js");
-  const first=await snap(p);
-  assert.equal(first.builtin,"campus");assert.equal(first.notes,3);assert.equal(first.datasets,3);
-  await p.click('[data-view="2"] .recall');assert.equal((await snap(p)).pose.gap,5);
-  await p.click("#undo");await idle(p);assert.equal((await snap(p)).pose.gap,0);
-  await p.click("#redo");await idle(p);assert.equal((await snap(p)).pose.gap,5);
-  await p.click('[data-layer="2"] .fold');assert.equal(await p.isVisible('[data-layer="100"]'),false);
-  await p.click('[data-layer="2"] .fold');
-  await p.click('[data-layer="2"] .pick');await p.click("#lower");
-  await p.click('[data-layer="3"] .eye');
-  await p.click('[data-layer="101"] .pick');await range(p,"#opacity","63");
-  await p.click("#pin");await clickScene(p);
-  await p.fill("#noteTitle","Check, elevation");
-  await p.fill("#noteBody","=2+1");await submit(p);
-  assert.equal((await snap(p)).notes,4);
-  await p.click("#capture");await p.fill("#viewName","Marked view");await submit(p);
-  assert.equal((await snap(p)).bookmarks,5);
-  await p.click('[data-view="1"] .recall');
-  await p.click('[data-view="5"] .recall');assert.equal((await snap(p)).selection,4);
-  const state=JSON.parse(await download(p,"manifest"));
-  const d=state.datasets[0];
-  assert.equal(d.layers.find(r=>r.id===101).opacity,63);
-  assert.equal(d.layers.find(r=>r.id===3).visible,false);
-  assert.ok(d.layers.findIndex(r=>r.id===2)>d.layers.findIndex(r=>r.id===6));
-  assert.equal(d.notes[3].level,1);
-  const csv=(await download(p,"csv")).toString();
-  assert.ok(csv.includes('"Check, elevation"')&&csv.includes("'=2+1"));
-  const image=await download(p,"png");
-  assert.equal(image.readUInt32BE(16),1600);assert.equal(image.readUInt32BE(20),1000);
-  const review=await download(p,"review");
-  const parts=await unbundle(new Blob([review]));
-  assert.equal([...parts.keys()].filter(k=>k.startsWith("review/")).length,6);
-  assert.deepEqual(Buffer.from(await parts.get("review/00.png").arrayBuffer()),image);
-  assert.ok(!(await parts.get("manifest.json").text()).includes("file:"));
-  await openFile(p,"review.zip",review);
-  assert.equal((await snap(p)).notes,4);
-  await p.click("#open");await p.setInputFiles("#projectFile",file("wrong.json",Buffer.from('{"version":77}')));
-  await p.click("#submit");await p.waitForSelector("#problem:visible");await p.click("#close");
-  assert.equal((await snap(p)).notes,4);
-  console.log("Layer order, visibility, opacity, undo/redo, note, bookmark, CSV and six review PNGs passed");
+async function views(p){
+  await launch(p,"?dataset=rim&strip=10005&at=4.375&yaw=0.68");
+  await say(p,"655,613 RETURNS");
+  const a=await manifest(p);
+  assert.equal(a.datasets.length,5);assert.equal(a.focus,2);
+  const before=a.datasets[1];
+  assert.equal(before.pose.strip,10005);
+  assert.equal(before.pose.time,4.375);assert.equal(before.pose.yaw,.68);
+  await press(p,"l");await press(p,"Space");
+  assert.notDeepEqual((await manifest(p)).datasets[1].layers,before.layers);
+  await press(p,"z");assert.deepEqual((await manifest(p)).datasets[1].layers,before.layers);
+  await press(p,"v");
+  await p.mouse.move(580,330);await p.mouse.down();
+  await p.mouse.move(691,404,{steps:5});await p.mouse.up();await frame(p);
+  const moved=(await manifest(p)).datasets[1];
+  assert.notEqual(moved.pose.yaw,before.pose.yaw);
+  await press(p,"z");
+  assert.equal((await manifest(p)).datasets[1].pose.yaw,before.pose.yaw);
+  await press(p,"y");await press(p,"b");
+  await p.keyboard.insertText("West rim");await press(p,"Enter");
+  const bookmarked=(await manifest(p)).datasets[1].bookmarks.at(-1);
+  assert.equal(bookmarked.name,"West rim");assert.equal(bookmarked.pose.yaw,moved.pose.yaw);
+  await press(p,"3");await press(p,"]");await press(p,"n");
+  await p.keyboard.insertText("Flow measurement");await press(p,"Enter");
+  assert.match(String(await download(p,"notes")),/Flow measurement/);
+  await press(p,"1");await press(p,"p");await press(p,"5");
+  await say(p,"327,263 RETURNS");
+  const png=await download(p,"view");
+  assert.equal(png.readUInt32BE(16),a.output.width);
+  await viewport(p);
 }
 
-async function fileTest(p){
-  const {unbundle}=await import("../docs/components/project/bundle.js");
-  const sentinel="personal-name-must-stay-private";
-  await addData(p,sentinel+".ndjson",fixture);
-  assert.equal((await snap(p)).kind,"log");
-  await range(p,"#cursor","5.8");await p.click("#capture");await p.fill("#viewName","Station A");await submit(p);
-  await p.click("#save");await p.fill("#projectName","Night shift");
-  assert.ok(!await p.isChecked("#retain input"));await submit(p);
-  assert.equal((await snap(p)).saved,true);
-  const reference=await download(p,"workspace");
-  const parts=await unbundle(new Blob([reference]));
-  assert.equal(parts.size,3);assert.ok(!reference.includes(sentinel));
-  const manifest=JSON.parse(await parts.get("manifest.json").text());
-  assert.equal(manifest.datasets.at(-1).ref.bytes,fixture.length);
-  const attached=await download(p,"workspace",true);
-  const all=await unbundle(new Blob([attached]));
-  assert.equal(all.size,4);
-  assert.deepEqual(Buffer.from(await all.get("data/4.ndjson").arrayBuffer()),fixture);
-  await p.reload();await idle(p);
-  await p.click("#open");await p.click("#shelf .entry button:first-child");await ok(p);
-  assert.equal((await snap(p)).ready,false);
-  assert.ok(await p.isVisible("#relink"));
-  const wrong=Buffer.from(fixture);wrong[12]^=1;
-  await p.setInputFiles("#replacement",file("other.ndjson",wrong));
-  await p.waitForFunction(()=>document.querySelector("#status").textContent.includes("Different file"));
-  assert.equal((await snap(p)).ready,false);
-  await p.setInputFiles("#replacement",file("renamed.ndjson",fixture));
-  await p.waitForFunction(()=>window.__bloodmagic.snapshot().ready);
-  assert.equal((await snap(p)).pose.time,5.8);
-  await p.click("#save");await p.check("#retain input");await submit(p);
-  await p.reload();await idle(p);
-  await p.click("#open");await p.click("#shelf .entry button:first-child");await ok(p);
-  assert.equal((await snap(p)).ready,true);
-  assert.equal((await snap(p)).kind,"log");assert.equal((await snap(p)).pose.time,5.8);
-  const other=await p.context().newPage();
-  try{
-    await launch(other,"?dataset=bench");
-    await other.click("#open");await other.click("#shelf .entry button:first-child");await ok(other);
-    await p.click("#save");await p.check("#retain input");await submit(p);
-    await other.click("#save");await other.check("#retain input");await other.click("#submit");
-    await other.waitForSelector("#problem:visible");
-    assert.match(await problem(other),/another tab/);
-    await other.check("#asCopy");await submit(other);
-  }finally{await other.close()}
-  await openFile(p,"portable.zip",attached);
-  assert.equal((await snap(p)).pose.time,5.8);
-  await p.click("#open");await p.waitForSelector("#shelf .entry");
-  assert.equal(await p.locator("#shelf .entry").count(),2);
-  await p.locator("#shelf .entry button:last-child").first().click();
-  await p.waitForFunction(()=>document.querySelectorAll("#shelf .entry").length===1);
-  await p.click("#close");
-  console.log("External references, mismatched relink, IDB restore, archive, stale save, save as copy and deletion passed");
+async function originals(p){
+  await launch(p);
+  const sentinel="personal-name-must-stay-private.ndjson";
+  await press(p,"Shift+a");
+  await choose(p,()=>p.mouse.click(728,282),sentinel,fixture);
+  await say(p,"Opened Field project");
+  const doc=await manifest(p);
+  assert.equal(doc.datasets.length,1);assert.equal(doc.datasets[0].kind,"log");
+  assert.equal(doc.datasets[0].ref.bytes,fixture.length);
+  assert.ok(!JSON.stringify(doc).includes(sentinel));
+  await press(p,"i");
+  assert.deepEqual(await transfer(p,()=>p.mouse.click(1370,210)),fixture);
+  const ref=await download(p,"zip");
+  assert.ok(!ref.includes(sentinel)&&!ref.includes(fixture));
+  const bundle=await download(p,"zip",{keep:[0]});
+  assert.ok(bundle.includes(fixture)&&!bundle.includes(sentinel));
+  await openFile(p,"incomplete.json",Buffer.from("{"));
+  await say(p,"Invalid");assert.deepEqual(await manifest(p),doc);
+  await openFile(p,"review.zip",ref);await say(p,"Replace the current project");
+  await press(p,"Escape");assert.deepEqual(await manifest(p),doc);
+  await openFile(p,"review.zip",ref);await say(p,"Replace the current project");
+  await click(p,712,516);await say(p,"Opened Field project");
+  await press(p,"i");
+  const wrong=Buffer.from(fixture);wrong[15]^=1;
+  await choose(p,()=>p.mouse.click(1212,210),"wrong.ndjson",wrong);
+  await say(p,"Different file");
+  await choose(p,()=>p.mouse.click(1212,210),"renamed.ndjson",fixture);
+  await say(p,"480 EVENTS");
+  await press(p,"i");
+  assert.deepEqual(await transfer(p,()=>p.mouse.click(1370,210)),fixture);
+  await openFile(p,"review.zip",bundle);await say(p,"Opened Field project");
+  assert.deepEqual(await manifest(p),doc);
+  const second=await download(p,"zip");
+  assert.ok(!second.includes(fixture));
+}
+
+async function library(p){
+  await p.bringToFront();await press(p,"s");await say(p,"Projects in this browser");
+}
+async function edit(p){await library(p);await click(p,690,663);await say(p,"Save in browser");}
+async function save(p,x=720){await click(p,x,663);await say(p,"Saved in this browser");}
+async function openSaved(p){await library(p);await click(p,638,321);await say(p,"Opened in this browser");}
+async function shelf(p){
+  await launch(p);
+  await addData(p,"source.ndjson",fixture);
+  await say(p,"480 EVENTS");
+  await edit(p);await click(p,491,301);await save(p);
+  await say(p,"Revision 1");
+  const q=await p.context().newPage();
+  await launch(q);await openSaved(q);
+  assert.equal((await manifest(q)).datasets.length,6);
+  await press(q,"i");assert.deepEqual(await transfer(q,()=>q.mouse.click(1370,210)),fixture);
+  await edit(q);
+  await edit(p);await save(p,836);await say(p,"Revision 2");
+  await q.bringToFront();await click(q,836,663);await say(q,"Newer revision");
+  await library(q);await click(q,933,321);await say(q,"Delete saved project");
+  await edit(p);await save(p,836);await say(p,"Revision 3");
+  await q.bringToFront();await click(q,711,515);await say(q,"Newer revision");
+  await q.close();await p.bringToFront();
+  await edit(p);await click(p,491,301);await click(p,836,663);
+  await say(p,"Remove saved originals");
+  await click(p,722,515);await say(p,"Revision 4");
+  await openSaved(p);await say(p,"0 originals");
+  await library(p);await click(p,929,321);await click(p,718,515);await say(p,"Removed the browser");
+  await library(p);await say(p,"/    0");
+  await press(p,"Escape");
 }
 
 async function handoffs(p){
-  async function openTab(action){
-    const [q]=await Promise.all([p.context().waitForEvent("page"),action()]);
-    q.setDefaultTimeout(45000);
-    await idle(q);await frame(q);
+  async function received(go){
+    const [q]=await Promise.all([p.waitForEvent("popup"),go()]);
+    await idle(q);
     return q;
   }
-  const recorder=new URL("web_signals_studio/recorder/",root);
-  // The recorder draws its controls in Blood and announces selections.
+  async function session(q,kind){
+    await say(q,"Session copy");
+    assert.equal(new URL(q.url()).search,"");
+    assert.equal(new URL(q.url()).hash,"");
+    assert.ok(await q.evaluate(()=>window.opener===null));
+    await q.setViewportSize({width:1440,height:886});await frame(q);
+    const doc=await manifest(q);
+    assert.equal(doc.datasets.length,1);
+    assert.equal(doc.datasets[0].kind,kind);
+    assert.ok(!doc.datasets[0].ref.builtin);
+    await press(q,"i");
+    return {data:doc.datasets[0],source:await transfer(q,()=>q.mouse.click(1370,210))};
+  }
   await p.setViewportSize({width:1504,height:945});
-  await p.goto(recorder+"?pass=10005&at=3.5");
-  const live=p.locator("[data-blood-live]");
-  await p.getByText("Strip 10005.",{exact:false}).waitFor({state:"attached"});
-  await p.keyboard.press("e");await frame(p);
-  let q=await openTab(()=>p.mouse.click(760,544));
-  assert.equal((await snap(q)).builtin,"rim");
-  assert.equal((await snap(q)).pose.strip,10005);
-  assert.ok(Math.abs((await snap(q)).pose.time-3.5)<.005);await q.close();
+  await p.goto(new URL("web_signals_studio/recorder/?pass=10005&at=3.5",root).href);
+  await say(p,"Strip 10005.");
+  await press(p,"e");
+  let q=await received(()=>p.mouse.click(760,544));
+  await say(q,"Crater rim");
+  await q.setViewportSize({width:1440,height:886});await frame(q);
+  const sample=await manifest(q);
+  const d=sample.datasets.find(x=>x.id===sample.focus);
+  assert.equal(d.ref.builtin,"rim");assert.equal(d.pose.strip,10005);
+  assert.ok(Math.abs(d.pose.time-3.5)<.005);await q.close();
+  await p.bringToFront();
   await p.setInputFiles("[data-blood-file]",file("private-recording.ndjson",fixture));
-  await p.getByText("480 records",{exact:false}).waitFor({state:"attached"});
-  await p.mouse.click(458,852);
-  await p.keyboard.press("e");await frame(p);
-  assert.match(await live.textContent(),/without positions, without camera/);
-  q=await openTab(()=>p.mouse.click(740,606));
-  let s=await snap(q);
-  assert.equal(s.kind,"log");
-  assert.equal(s.datasets,1,await q.locator("#status").textContent());
-  assert.equal(s.builtin,null);
-  assert.equal(new URL(q.url()).search,"");assert.equal(new URL(q.url()).hash,"");
-  assert.equal(await q.evaluate(()=>window.opener===null),true);
-  assert.ok(Math.abs(s.pose.time-4.125)<.2);
-  assert.ok(!await q.isVisible("#position"));
-  await q.click("#manage");
-  const [saved]=await Promise.all([q.waitForEvent("download"),q.click("#keepSource")]);
-  const bytes=readFileSync(await saved.path()).toString();
-  assert.ok(!bytes.includes("GGA")&&!bytes.includes("RMC")&&!bytes.includes("jpeg"));
-  await saved.delete();await q.close();
+  await say(p,"480 records");await click(p,458,852);await press(p,"e");
+  assert.match(await live(p),/without positions, without camera/);
+  q=await received(()=>p.mouse.click(740,606));
+  const log=await session(q,"log");
+  assert.ok(Math.abs(log.data.pose.time-4.125)<.2);
+  assert.doesNotMatch(String(log.source),/GGA|RMC|jpeg|private-recording/);
+  assert.equal(String(log.source).trim().split("\n").length,320);
+  await q.close();
+  await p.bringToFront();
   await p.goto(new URL("web_blueprint_studio/",root).href);
   await p.waitForFunction(()=>window.__bloodmagic?.snapshot().ready);
   await p.click("#export:enabled");
   await p.waitForSelector("dialog[open] button#workspace");
-  q=await openTab(()=>p.click("dialog[open] button#workspace"));
-  s=await snap(q);
-  assert.equal(s.kind,"site");assert.equal(s.datasets,1,await q.locator("#status").textContent());
-  assert.equal(s.builtin,null);
-  assert.equal(await q.locator("#rows [data-layer='100']").count(),1);
-  assert.equal(new URL(q.url()).search,"");
-  await q.click("#manage");
-  const [project]=await Promise.all([q.waitForEvent("download"),q.click("#keepSource")]);
-  const doc=JSON.parse(readFileSync(await project.path()));
-  assert.equal(doc.references.length,0);
-  assert.ok(doc.levels.length>=1);
-  await project.delete();await q.close();
-  console.log("Recorder time and camera, private recording filtering and blueprint vector transfer passed");
+  q=await received(()=>p.click("dialog[open] button#workspace"));
+  const plan=await session(q,"site");
+  const drawing=JSON.parse(plan.source);
+  assert.equal(drawing.references.length,0);
+  assert.ok(drawing.levels.length>=1);
+  assert.equal(plan.data.layers.filter(row=>row.role==="floor").length,drawing.levels.length);
+  await q.close();
+  await launch(p,"?receive=1");
+  await say(p,"No source received");
 }
 
-async function interact(p){
-  await launch(p,"?dataset=rim&strip=10005&at=4.375&yaw=0.68");
-  const initial=await snap(p);
-  assert.equal(initial.pose.strip,10005);assert.equal(initial.pose.time,4.375);assert.equal(initial.pose.yaw,.68);
-  await p.click("#play");await p.waitForFunction(()=>window.__bloodmagic.snapshot().pose.time>4.48);
-  await p.click("#play");
-  await p.selectOption("#strip","10006");
-  await p.selectOption("#orientation","top");
-  await p.locator("#scene").press("ArrowRight");
-  assert.ok((await snap(p)).pose.yaw<0);
-  const box=await p.locator("#scene").boundingBox();
-  const x=box.x+box.width*.5,y=box.y+box.height*.5;
-  await p.mouse.move(x,y);
-  await p.mouse.down();await p.mouse.move(x+22,y+21,{steps:5});await p.mouse.up();
-  assert.ok((await snap(p)).pose.yaw<-.2);
-  await p.mouse.wheel(0,-125);await p.waitForFunction(()=>window.__bloodmagic.snapshot().pose.zoom>1.01);
-  await p.click("#fit");assert.equal((await snap(p)).pose.zoom,1);
-  await p.click('[data-dataset="3"]');
-  await p.waitForFunction(()=>window.__bloodmagic.snapshot().kind==="log");
-  await p.click("#pin");await clickScene(p);
-  if(!await p.isVisible("#modal")){
-    await p.click('[data-view="1"] .recall');
-    await clickScene(p,.5,.4);
-  }
-  await p.fill("#noteTitle","Beam");await submit(p);
-  assert.equal((await snap(p)).notes,1);
-  await p.click("#editNote");await p.click("#delete");
-  assert.equal((await snap(p)).notes,0);
-  for(const width of [1280,1024,961,900,680,390,320]){
-    await p.setViewportSize({width,height:800});await frame(p);
-    const overflow=await p.evaluate(()=>document.documentElement.scrollWidth-innerWidth);
-    assert.equal(overflow,0,"horizontal overflow at "+width);
-  }
-  await p.selectOption("#switchDataset","1");
-  await p.waitForFunction(()=>window.__bloodmagic.snapshot().kind==="site");
-  await p.click("#add");
-  await p.setInputFiles("#sourceFile",file("bad.laz",Buffer.from("This is not a survey")));
-  await p.click("#submit");await p.waitForSelector("#problem:visible");
-  assert.equal((await snap(p)).kind,"site");
-  await p.click("#close");
-  await p.setViewportSize({width:1390,height:875});
-  await launch(p,"?dataset=bench&software=1");
-  assert.equal((await snap(p)).gpu,false);
-  await addData(p,"channel.jsonl",Buffer.from('{"ts_ms":800,"topic":"temp","value":12}\n{"ts_ms":1800,"topic":"temp","value":9}\n'));
-  assert.equal((await snap(p)).kind,"log");assert.equal((await snap(p)).ready,true);
-  await p.click("#pin");await clickScene(p);
-  await p.fill("#noteTitle","Sample time");await submit(p);
-  const csv=await download(p,"csv");
-  assert.ok(csv.includes("elapsed seconds"));
-  console.log("Flight time and pose, layer choices, clock, ray note, phone layout, malformed LAS, Canvas and scalar log passed");
-}
-
-run("Workspace",async p=>{
-  await launch(p);
-  await viewTest(p);
-  await fileTest(p);
-  await interact(p);
-  await handoffs(p);
-  await component(p);
-  await surveyEmbeds(p);
+run("Blood project workspace",async p=>{
+  await views(p);await originals(p);await shelf(p);await handoffs(p);
+  await component(p);await surveyEmbeds(p);
 }).catch(e=>{console.error(e);process.exitCode=1});

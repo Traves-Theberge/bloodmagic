@@ -1,0 +1,190 @@
+namespace bm_workspace
+
+// A pair of projected rows is sufficient for terrain, photography and
+// contours. Iterate cells away to near in both camera axes.
+@derive(Copy)
+struct GroundVertex {
+    xy:bm_folio.Point
+    z:f64
+    red:f64,green:f64,blue:f64
+}
+
+fn GroundVertex.empty() -> GroundVertex {
+    GroundVertex {xy:bm_folio.pt(0.0,0.0),z: -1.0e8,red:0.0,green:0.0,blue:0.0}
+}
+
+fn slope(g:bm_site_survey.Ground,k:u64,j:u64) -> f64 {
+    let v=g.heights[j].to_f64()
+    if std.f64.is_finite(v) {v} else {g.heights[k].to_f64()}
+}
+
+fn node_color(g:bm_site_survey.Ground,col:u64,row:u64,index:u64,z:f64) -> f64 {
+    let e=g.extent
+    let left=if col==0 {z} else {slope(g,index,index-1)}
+    let right=if col+1==e.w {z} else {slope(g,index,index+1)}
+    let down=if row==0 {z} else {slope(g,index,index-e.w)}
+    let up=if row+1==e.h {z} else {slope(g,index,index+e.w)}
+    let u=(right-left)*0.5/e.cell
+    let v=(up-down)*0.5/e.cell
+    let light=cap((0.75*u-0.53*v+0.36)/std.f64.sqrt(1.0+u*u+v*v))
+    0.11+0.89*light
+}
+
+fn ground_row(mut out:[GroundVertex],g:bm_site_survey.Ground,f:bm_blueprint_view.Frame,
+        row:u64,role:str,step:u64) {
+    let e=g.extent
+    let x=0u64
+    while true {
+        let index=row*e.w+x
+        let z=g.heights[index].to_f64()
+        let last=x==e.w-1
+        if !std.f64.is_finite(z) || (role=="aerial" && (index>=g.photo.len() || g.photo[index]==0)) {
+            out[x]=GroundVertex.empty()
+        } else {
+            let q=e.at(index,z)
+            let vertex=GroundVertex {xy:f.at(q.x,q.y,z),z,red:0.0,green:0.0,blue:0.0}
+            if role=="aerial" {
+                let c=g.photo[index]
+                vertex.red=((c>>16u32)&255u32).to_f64()
+                vertex.green=((c>>8u32)&255u32).to_f64()
+                vertex.blue=(c&255u32).to_f64()
+            } else if role=="terrain" {
+                let l=node_color(g,x,row,index,z)
+                vertex.red=6.0+36.0*l
+                vertex.green=10.0+51.0*l
+                vertex.blue=13.0+58.0*l
+            }
+            out[x]=vertex
+        }
+        if last {break}
+        x+=step
+        if x>=e.w {x=e.w-1}
+    }
+}
+
+fn edge_mark(a:GroundVertex,b:GroundVertex,z:f64) -> bm_folio.Point {
+    a.xy.mix(b.xy,cap((z-a.z)/(b.z-a.z)))
+}
+
+fn contours(mut c:bm_folio.Canvas,a:GroundVertex,b:GroundVertex,d:GroundVertex,opacity:f64,
+        density:f64,datum:f64) {
+    let bottom=std.f64.min(a.z,std.f64.min(b.z,d.z))
+    let top=std.f64.max(a.z,std.f64.max(b.z,d.z))
+    let first=std.f64.ceil((bottom+datum)*0.5)
+    let z=first*2.0-datum
+    let count=0u64
+    while z<top && count<32 {
+        let one=a.z>z
+        let two=b.z>z
+        let three=d.z>z
+        if one!=two || one!=three {
+            let start=if one!=two {edge_mark(a,b,z)} else {edge_mark(b,d,z)}
+            let end=if one!=three {edge_mark(a,d,z)} else {edge_mark(b,d,z)}
+            let major=(first.to_i64()+count.to_i64())%5==0
+            let w=if major {1.05} else {0.65}
+            c.line(start,end,if major {0x91b0b8u32} else {0x577685u32},w*density,opacity*(if major {0.63} else {0.42}))
+        }
+        count+=1
+        z+=2.0
+    }
+}
+
+// Half-open scan lines give every pixel a single owner on shared edges.
+// Interpolate light or photography over the same two triangles per cell.
+fn face_fill(mut c:bm_folio.Canvas,clip:bm_folio.Rect,a:GroundVertex,b:GroundVertex,d:GroundVertex,opacity:f64,alternate:bool) {
+    let x=a.xy.x
+    let y=a.xy.y
+    let ux=b.xy.x-x
+    let uy=b.xy.y-y
+    let vx=d.xy.x-x
+    let vy=d.xy.y-y
+    let area=ux*vy-uy*vx
+    if !(std.f64.abs(area)>0.0001) {return}
+    let x0=std.f64.max(clip.x,std.f64.ceil(std.f64.min(x,std.f64.min(b.xy.x,d.xy.x))-0.5))
+    let x1=std.f64.min(clip.x+clip.w,std.f64.ceil(std.f64.max(x,std.f64.max(b.xy.x,d.xy.x))-0.5))
+    let y0=std.f64.max(clip.y,std.f64.ceil(std.f64.min(y,std.f64.min(b.xy.y,d.xy.y))-0.5))
+    let y1=std.f64.min(clip.y+clip.h,std.f64.ceil(std.f64.max(y,std.f64.max(b.xy.y,d.xy.y))-0.5))
+    if !(x1>x0 && y1>y0) {return}
+    let du=vy/area
+    let dv= -uy/area
+    let right=x1.to_i64()
+    for j in y0.to_u64()..y1.to_u64() {
+        let ry=j.to_f64()+0.5-y
+        let u=(x0+0.5-x)*du-ry*vx/area
+        let v=(x0+0.5-x)*dv+ry*ux/area
+        let i=x0.to_i64()
+        while i<right {
+            let w=1.0-u-v
+            let covered=if alternate {u>1e-9 && v>1e-9 && w>= -1e-9} else {u>= -1e-9 && v>= -1e-9 && w>1e-9}
+            if covered {
+                let ink=bm_folio.rgb(a.red*w+b.red*u+d.red*v,a.green*w+b.green*u+d.green*v,a.blue*w+b.blue*u+d.blue*v)
+                c.pixel(i,j.to_i64(),ink,opacity)
+            }
+            i+=1
+            u+=du
+            v+=dv
+        }
+    }
+}
+
+fn patch_face(mut c:bm_folio.Canvas,clip:bm_folio.Rect,a:GroundVertex,b:GroundVertex,d:GroundVertex,
+        contour:bool,opacity:f64,density:f64,datum:f64,alternate:bool) {
+    if a.z< -20000.0 || b.z< -20000.0 || d.z< -20000.0 {return}
+    if !contour {face_fill(mut c,clip,a,b,d,opacity,alternate);return}
+    contours(mut c,a,b,d,opacity,density,datum)
+}
+
+fn ground_mesh(mut c:bm_folio.Canvas,f:bm_blueprint_view.Frame,g:bm_site_survey.Ground,
+        role:str,opacity:f64,density:f64,motion:bool) {
+    let e=g.extent
+    if g.heights.len()!=e.w*e.h || e.w<2 || e.h<2 || e.w>1025 || e.h>1025 {return}
+    let step=if motion {3u64} else {1u64}
+    let lines=Vec.filled(e.w*2,GroundVertex.empty())
+    let left_first=std.f64.sin(f.view.azimuth)<0.0
+    let bottom_first=std.f64.cos(f.view.azimuth)<0.0
+    let clip=c.scissor()
+    let row=if bottom_first {0u64} else {e.h-1}
+    let prev=0u64
+    ground_row(mut lines[0u64..e.w],g,f,row,role,step)
+    let contour=role=="contours"
+    let zero=g.control.zero
+    while true {
+        let cur=e.w-prev
+        if bottom_first {row+=step;if row>=e.h {row=e.h-1}}
+        else {row=if row>step {row-step} else {0u64}}
+        ground_row(mut lines[cur..cur+e.w],g,f,row,role,step)
+        let n=1u64+(e.w-2)/step
+        for j in 0u64..n {
+            let col=(if left_first {j} else {n-j-1})*step
+            let end=if col+step>=e.w {e.w-1} else {col+step}
+            let lo=if bottom_first {prev} else {cur}
+            let hi=e.w-lo
+            let a=lines[lo+col]
+            let b=lines[lo+end]
+            let d=lines[hi+col]
+            let v=lines[hi+end]
+            patch_face(mut c,clip,a,b,d,contour,opacity,density,zero,false)
+            patch_face(mut c,clip,v,d,b,contour,opacity,density,zero,true)
+        }
+        if row==0 || row==e.h-1 {break}
+        prev=cur
+    }
+}
+
+fn ground_points(mut c:bm_folio.Canvas,f:bm_blueprint_view.Frame,g:bm_site_survey.Ground,
+        alpha:f64,density:f64,motion:bool) {
+    let step=if motion {4u64} else {1u64}
+    let radius=cap(density*0.57,0.5,1.9)
+    let i=0u64
+    while i<g.returns.len() {
+        let q=g.returns[i]
+        let p=f.at(q.x.to_f64(),q.y.to_f64(),q.z.to_f64())
+        if f.area.has(p) {
+            let level=cap(q.intensity.to_f64()/2048.0)
+            let height=cap((q.z.to_f64()-g.low)/std.f64.max(0.01,g.high-g.low))
+            let hue=bm_folio.rgb(39.0+137.0*height,89.0+115.0*height,109.0+102.0*height)
+            c.disk(p,radius,hue,alpha*(0.43+level*0.38))
+        }
+        i+=step
+    }
+}

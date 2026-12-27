@@ -1,0 +1,146 @@
+namespace bm_project
+
+fn source_pair(src:[u8]) -> Project fails {Issue} {
+    let .Some(a)=identify("laz",src) else {fail Issue.Reference}
+    let d=Dataset.new(12,.Cloud,"Sections",Source.local(a.clone()))?
+    let e=Dataset.new(79,.Survey,"Acquisition",Source.local(move a))?
+    Project.new("Same scan",[move d,move e])?
+}
+
+test "Acquisition and static views share one original but export by attachment key" {
+    provide {std.sys.Host} {
+        let src=std.sys.Fs.read("docs/web_signals_studio/data/rim-passes.laz")?
+        let p=source_pair(src)?
+        let a=Attachments.new()
+        let first=Key {id:12}
+        let second=Key {id:79}
+        a.link(p,first,src)?
+        assert a.bytes(p,second).len()==0
+        assert (try a.review(p,[second])) is .Err(.Missing)
+        let before=std.perf.heap_bytes()
+        a.share(p,first,second)?
+        a.link(p,second,src)?
+        assert std.perf.heap_bytes()-before<100000
+        assert a.distinct()==1 && a.retained()==src.len()
+        let cost=std.perf.heap_bytes()
+        for i in 0u64..256 {
+            assert a.detach(second)
+            a.share(p,first,second)?
+        }
+        assert std.perf.heap_bytes()==cost
+        let reads=std.perf.heap_bytes()
+        let sum=0u64
+        for i in 0u64..100 {
+            sum+=a.bytes(p,first).len()+a.bytes(p,second).len()
+        }
+        assert sum==src.len()*200 && std.perf.heap_bytes()==reads
+        let r=a.review(p,[second])?
+        let zip=Review.finish(move r)?
+        let check=Review.begin(p)?
+        check.attach(second,src)?
+        assert std.bytes.eq(zip,Review.finish(move check)?)
+        assert zip.len()>src.len() && zip.len()<src.len()+20000
+        let (doc,b)=Attachments.open(zip)?
+        assert b.bytes(doc,first).is_empty() && std.bytes.eq(b.bytes(doc,second),src)
+        assert doc.serialize()?==p.serialize()?
+        assert a.detach(first) && !a.detach(first) && a.retained()==src.len()
+        assert !a.bytes(p,second).is_empty()
+        assert a.detach(second) && a.distinct()==0 && a.retained()==0
+    }
+}
+
+test "Relinking is atomic and undo cannot resolve a reused id to the wrong file" {
+    provide {std.sys.Host} {
+        let p=source_pair("old")?
+        let a=Attachments.new()
+        let k=Key {id:12}
+        let other=Key {id:79}
+        a.link(p,k,"old")?
+        assert (try a.link(p,k,"new")) is .Err(.Identity)
+        assert std.bytes.eq(a.bytes(p,k),"old")
+        let h=History.new(p)?
+        h.begin(p)?
+        let .Some(f)=identify("laz","new") else {assert false;return}
+        p.datasets[0].r#ref=Source.local(move f)
+        assert h.finish(mut p)?
+        assert a.bytes(p,k).is_empty() && (try a.review(p,[k])) is .Err(.Missing)
+        assert h.travel(mut p)? && std.bytes.eq(a.bytes(p,k),"old")
+        a.share(p,k,other)?
+        assert h.travel(mut p,true)?
+        assert (try a.share(p,other,k)) is .Err(.Identity)
+        a.link(p,k,"new")?
+        assert a.distinct()==2 && a.retained()==6
+        assert std.bytes.eq(a.bytes(p,k),"new") && std.bytes.eq(a.bytes(p,other),"old")
+        let _=p.datasets.remove(1)?
+        a.prune(p)
+        assert a.retained()==3 && a.bytes(p,other).is_empty()
+        assert std.bytes.eq(a.bytes(p,k),"new")
+    }
+}
+
+test "A terrain file and its route can be independently linked, omitted and restored" {
+    provide {std.sys.Host} {
+        let p=paired()?
+        let k=Key {id:6}
+        let t=Key {id:6,terrain:true}
+        let a=Attachments.new()
+        assert (try a.link(p,t,"track")) is .Err(.Identity)
+        assert (try a.link(p,Key {id:1},"track")) is .Err(.Reference)
+        a.link(p,t,"elevation")?
+        a.link(p,k,"track")?
+        assert a.retained()==14 && a.distinct()==2
+        assert (try a.review(p,[t,t])) is .Err(.Path)
+        let raw=p.serialize()?
+        let (copy,empty)=Attachments.open(std.bytes.of_str(raw))?
+        assert empty.retained()==0 && copy.serialize()?==raw
+        let review=a.review(p,[t])?
+        let data=Review.finish(move review)?
+        let (doc,b)=Attachments.open(data)?
+        assert b.retained()==9 && b.bytes(doc,k).len()==0 && std.bytes.eq(b.bytes(doc,t),"elevation")
+        let both=a.review(p,[k,t])?
+        let zip=Review.finish(move both)?
+        let (doc2,c)=Attachments.open(zip)?
+        assert c.retained()==14 && std.bytes.eq(c.bytes(doc2,k),"track")
+        assert c.detach(k) && c.retained()==9 && std.bytes.eq(c.bytes(doc2,t),"elevation")
+        zip[zip.len()/2]=zip[zip.len()/2]^7u8
+        assert (try Attachments.open(zip)) is .Err && a.retained()==14
+    }
+}
+
+test "Rebinding to the next payload remains valid after slot indices shift" {
+    provide {std.sys.Host} {
+        let p=source_pair("one")?
+        let .Some(f)=identify("laz","two") else {assert false;return}
+        p.datasets[1].r#ref=Source.local(f.clone())
+        let x=Key {id:12}
+        let y=Key {id:79}
+        let a=Attachments.new()
+        a.link(p,x,"one")?
+        a.link(p,y,"two")?
+        p.datasets[0].r#ref=Source.local(move f)
+        a.share(p,y,x)?
+        assert a.retained()==3 && a.distinct()==1 && std.bytes.eq(a.bytes(p,x),"two")
+        let both=a.review(p,[x,y])?
+        let zip=Review.finish(move both)?
+        let (d,other)=Attachments.open(zip)?
+        assert other.retained()==3 && other.distinct()==1
+        assert std.bytes.eq(other.bytes(d,x),"two") && std.bytes.eq(other.bytes(d,y),"two")
+    }
+}
+
+test "A repeated original must agree in both the archive and the manifest" {
+    provide {std.sys.Host} {
+        let p=source_pair("one")?
+        let text=p.serialize()?
+        let z=bm_stored_zip.Archive.new()
+        assert z.add("manifest.json",text) && z.add("data/79.laz","one") && z.add("data/12.laz","two")
+        let bytes=bm_stored_zip.Archive.finish(move z)
+        assert (try Attachments.open(bytes)) is .Err(.Identity)
+        let .Some(other)=identify("laz","two") else {assert false;return}
+        p.datasets[0].r#ref=Source.local(move other)
+        let changed=p.serialize()?
+        let w=bm_stored_zip.Archive.new()
+        assert w.add("manifest.json",changed) && w.add("data/79.laz","one") && w.add("data/12.laz","one")
+        assert (try open(bm_stored_zip.Archive.finish(move w))) is .Err(.Identity)
+    }
+}

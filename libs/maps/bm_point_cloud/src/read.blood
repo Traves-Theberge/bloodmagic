@@ -21,13 +21,17 @@ fn step(h:bm_geo.LasHeader,cap:u64) -> u64 fails {Issue} {
     1+(h.point_count-1)/limit
 }
 
-// Only one point buffer is populated. Both projections share validation,
+@derive(Copy,Eq)
+enum Storage {Full,Spatial,Playback}
+
+// Only one point buffer is populated. All projections share validation,
 // sampling, withheld filtering, statistics and the exact f64 extent.
-struct Load {cloud:Cloud,samples:Vec<Sample>,has_intensity:bool}
+struct Load {cloud:Cloud,samples:Vec<Sample>,fixes:Vec<Fix>,basis:Basis,has_intensity:bool}
 
 struct Collector {
     points:Vec<Point>
     samples:Vec<Sample>
+    fixes:Vec<Fix>
     classes:Vec<u64>
     bins:Vec<u64>
     box:Bounds
@@ -38,7 +42,7 @@ struct Collector {
 }
 
 fn Collector.add(mut c:Collector,h:bm_geo.LasHeader,records:[u8],n:u64,step_bytes:u64,
-        stride:u64,clock:Clock,spatial:bool) fails {Issue} {
+        stride:u64,clock:Clock,output:Storage) fails {Issue} {
     for i in 0u64..n {
         let slot=c.seen
         c.seen+=1
@@ -70,7 +74,11 @@ fn Collector.add(mut c:Collector,h:bm_geo.LasHeader,records:[u8],n:u64,step_byte
             key_point:p.key_point,overlap:p.overlap,rgb:p.rgb}
         if c.kept==0 {c.box=Bounds {west:p.x,east:p.x,south:p.y,north:p.y,low:p.z,high:p.z}}
         else {c.box.add(point)}
-        if spatial {
+        if output==.Playback {
+            let .Some(raw)=h.integers_at(records,at) else {fail Issue.Record}
+            c.fixes.push(Fix {time:t,x:raw.x,y:raw.y,z:raw.z,angle:raw.angle,slot:slot.to_u32(),
+                source,intensity:p.intensity,class_id:p.classification})
+        } else if output==.Spatial {
             c.samples.push(Sample {x:p.x,y:p.y,z:p.z,slot:slot.to_u32(),
                 intensity:p.intensity,class_id:p.classification,rgb:p.rgb})
         } else {c.points.push(point)}
@@ -79,14 +87,15 @@ fn Collector.add(mut c:Collector,h:bm_geo.LasHeader,records:[u8],n:u64,step_byte
 }
 
 fn collect(h:bm_geo.LasHeader,prefix:[u8],move batches:Option<bm_laz.Batches>,
-        stride:u64,mode:Timing,spatial:bool) -> Load fails {Issue} {
+        stride:u64,mode:Timing,output:Storage) -> Load fails {Issue} {
     let reference=try {h.reference(prefix)?} catch {_=>{fail Issue.Header}}
     let clock=if h.format==0 || h.format==2 || mode==.Ignore {Clock.None}
         else if (prefix[6]&1)!=0 {Clock.Adjusted} else {Clock.Week}
     if clock==.None && mode==.Required {fail Issue.Untimed}
     let n=1+(h.point_count-1)/stride
-    let c=Collector {points:Vec.with_capacity(if spatial {0u64} else {n}),
-        samples:Vec.with_capacity(if spatial {n} else {0u64}),
+    let c=Collector {points:Vec.with_capacity(if output==.Full {n} else {0u64}),
+        samples:Vec.with_capacity(if output==.Spatial {n} else {0u64}),
+        fixes:Vec.with_capacity(if output==.Playback {n} else {0u64}),
         classes:Vec.filled(256,0u64),bins:Vec.filled(65536,0u64),
         box:Bounds {west:0.0,east:0.0,south:0.0,north:0.0,low:0.0,high:0.0}}
     let compressed=batches is .Some(_)
@@ -99,24 +108,25 @@ fn collect(h:bm_geo.LasHeader,prefix:[u8],move batches:Option<bm_laz.Batches>,
                 }
                 if !more {break}
                 let rows=reader.records()
-                c.add(h,rows,rows.len()/h.record_bytes,h.record_bytes,stride,clock,spatial)?
+                c.add(h,rows,rows.len()/h.record_bytes,h.record_bytes,stride,clock,output)?
             }
         },
-        .None=>{c.add(h,prefix[h.data_offset..prefix.len()],n,h.record_bytes*stride,stride,clock,spatial)?}
+        .None=>{c.add(h,prefix[h.data_offset..prefix.len()],n,h.record_bytes*stride,stride,clock,output)?}
     }
     if c.seen!=n {fail Issue.Record}
     if c.kept==0 {fail Issue.Empty}
     if c.box.width()>1.0e12 || c.box.height()>1.0e12 || c.box.depth()>1.0e12 {fail Issue.Extent}
     if !c.varying && mode==.Automatic {clock=.None}
-    let strips=if clock!=.None {index_strips(c.points)?} else {[]}
+    let strips=if output==.Full && clock!=.None {index_strips(c.points)?} else {[]}
     let p99=percentile(c.bins,c.kept)
     let excluded=n-c.kept
     let cloud=Cloud {points:move c.points,strips:move strips,bounds:c.box,reference,clock,format:h.format,
         compressed,total:h.point_count,stride,excluded,p99,classes:move c.classes,color_bits:c.color_bits}
-    Load {cloud:move cloud,samples:move c.samples,has_intensity:c.bins[0]!=c.kept}
+    let basis=Basis {x:h.x,y:h.y,z:h.z,stride,modern:h.format>=6}
+    Load {cloud:move cloud,samples:move c.samples,fixes:move c.fixes,basis,has_intensity:c.bins[0]!=c.kept}
 }
 
-fn parse(bytes:[u8],mode:Timing,cap:u64,spatial:bool) -> Load fails {Issue} {
+fn parse(bytes:[u8],mode:Timing,cap:u64,output:Storage) -> Load fails {Issue} {
     if bytes.len()<227 {fail Issue.Header}
     if (bytes[104]&128)!=0 {
         if bytes.len()>COMPRESSED_LIMIT {fail Issue.Limits}
@@ -127,26 +137,26 @@ fn parse(bytes:[u8],mode:Timing,cap:u64,spatial:bool) -> Load fails {Issue} {
             bm_laz.Error.Limit=>{fail Issue.Limits},
             _=>{fail Issue.Format}
         }
-        return collect(h,bytes,.Some(move records),stride,mode,spatial)?
+        return collect(h,bytes,.Some(move records),stride,mode,output)?
     }
     let h=try {bm_geo.LasHeader.decode(bytes,bytes.len())?} catch {_=>{fail Issue.Header}}
     let stride=step(h,cap)?
-    collect(h,bytes,.None,stride,mode,spatial)?
+    collect(h,bytes,.None,stride,mode,output)?
 }
 
 /// Retain at most cap records, before excluding withheld returns. Use
 /// Required to preserve even constant timestamps. Automatic leaves an
 /// untimed cloud or a constant-GPS survey available for spatial inspection.
 pub fn read(bytes:[u8],mode:Timing=.Automatic,cap:u64=LIMIT) -> Cloud fails {Issue} {
-    let data=decode(bytes,mode,cap,false)?
+    let data=decode(bytes,mode,cap,.Full)?
     move data.cloud
 }
 
-fn decode(bytes:[u8],mode:Timing,cap:u64,spatial:bool) -> Load fails {Issue} {
+fn decode(bytes:[u8],mode:Timing,cap:u64,output:Storage) -> Load fails {Issue} {
     if bytes.len()>=2 && bytes[0]==31 && bytes[1]==139 {
         if bytes.len()>COMPRESSED_LIMIT {fail Issue.Limits}
         let data=try {std.compress.gzip.decompress(bytes,167772160)?} catch {_=>{fail Issue.Encoding}}
-        return parse(data,mode,cap,spatial)?
+        return parse(data,mode,cap,output)?
     }
-    parse(bytes,mode,cap,spatial)?
+    parse(bytes,mode,cap,output)?
 }
