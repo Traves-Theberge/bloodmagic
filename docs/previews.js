@@ -344,9 +344,9 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       const h = (1+Math.sin(i*.8+t*2))*(45-i*1.9)+6;
       rect(252+6.5*i,146-h,4,h, i===3 ? accent : muted);
     }
-  } else if (id === "map_studio" || id === "fluid_sdf") {
+  } else if (id === "map_studio") {
     grid();
-    contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+    contour(ok, false);
   } else if (id === "interchange_studio") {
     const split=20+7*Math.sin(.94*t);
     const route=[[42,86],[42,70],[51,63],[189,48],[240,45],[263,38],[272,36],[365,29]];
@@ -1413,88 +1413,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     const wi = Math.floor(t * 1.3) % 3;
     for (const [i, [x, y]] of walk.entries()) rect(x - 4, y - 4, 8, 8, i === wi ? accent : ok);
     label("OPT VERTEX · LP", 236, 156, muted, 9);
-  } else if (id === "genomics_bio") {
-    pane(6, 8, 388, 56, "DNA / PROTEIN ALIGN");
-    const seq1 = "ACGTACGTTAGCCGAT";
-    const seq2 = "ACGTTCGTAGACCGAT";
-    const baseInk = {A: ok, C: accent2, G: accent, T: fault};
-    const win = Math.floor(t * 2.4) % 12;
-    rect(16 + win * 23, 38, 92, 22, accent + "22");
-    for (let i = 0; i < 16; i++) {
-      const x = 18 + i * 23;
-      const b1 = seq1[i], b2 = seq2[i];
-      label(b1, x, 44, baseInk[b1], 9);
-      label(b2, x, 55, b1 === b2 ? baseInk[b2] : fault, 9);
-    }
-    pane(6, 70, 182, 96, "PHYLOGENY");
-    path([[20, 128], [58, 128]], accent2, 1.5);
-    path([[58, 108], [58, 148]], accent2, 1.5);
-    path([[58, 108], [104, 108]], ok, 1.5);
-    path([[104, 98], [104, 118]], ok, 1.5);
-    path([[104, 98], [156, 98]], ok, 1.5);
-    path([[104, 118], [156, 118]], accent, 1.5);
-    path([[58, 148], [118, 148]], accent2, 1.5);
-    path([[118, 138], [118, 156]], accent2, 1.5);
-    path([[118, 138], [156, 138]], accent2, 1.5);
-    path([[118, 156], [156, 156]], fault, 1.5);
-    for (const [y, ink] of [[98, ok], [118, accent], [138, accent2], [156, fault]]) rect(156, y - 3, 6, 6, ink);
-    pane(196, 70, 198, 96, "RNA ARC PAIRS");
-    path([[208, 154], [382, 154]], text, 1.4);
-    const arcs = [[216, 372, accent2], [230, 356, ok], [248, 300, accent], [312, 344, accent], [268, 326, fault]];
-    arcs.forEach(([x1, x2, ink], i) => {
-      const mx = (x1 + x2) / 2, rx = (x2 - x1) / 2;
-      ctx.beginPath();
-      ctx.ellipse(mx, 154, rx, Math.min(44, rx * 0.55), 0, Math.PI, TAU);
-      ctx.strokeStyle = ink;
-      ctx.lineWidth = i === Math.floor(t * 1.5) % arcs.length ? 2.2 : 1.2;
-      ctx.stroke();
-    });
-  } else if (id === "mech_aero") {
-    pane(6, 8, 198, 76, "PRATT TRUSS");
-    const defl = 8 * (0.5 + 0.5 * Math.sin(t * 1.6));
-    const top = [[22, 48], [62, 48 + defl * 0.5], [102, 48 + defl], [142, 48 + defl * 0.5], [182, 48]];
-    const bot = [[22, 70], [62, 70 + defl * 0.5], [102, 70 + defl], [142, 70 + defl * 0.5], [182, 70]];
-    path([[22, 48], [182, 48]], border, 1);
-    path(top, fault, 1.8);
-    path(bot, ok, 1.8);
-    for (let i = 0; i < 5; i++) {
-      path([top[i], bot[i]], accent2, 1.2);
-      if (i < 4) path(i < 2 ? [top[i], bot[i + 1]] : [bot[i], top[i + 1]], accent, 1.2);
-    }
-    pane(6, 90, 198, 76, "NACA AIRFOIL");
-    const foil = [[32, 144], [52, 134], [96, 132], [150, 139], [182, 144], [140, 147], [76, 148], [32, 144]];
-    ctx.beginPath();
-    foil.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
-    ctx.fillStyle = surface;
-    ctx.fill();
-    path(foil, text, 1.6);
-    for (let k = 0; k < 3; k++) {
-      const st = [];
-      for (let i = 0; i <= 20; i++) {
-        const u = i / 20;
-        const bump = Math.exp(-Math.pow((u - 0.38) * 3.8, 2)) * (14 - k * 3);
-        st.push([16 + u * 178, 126 + k * 6 - bump + 1.5 * Math.sin(u * 10 - t * 3)]);
-      }
-      path(st, k === 0 ? accent : (k === 1 ? accent2 : ok), 1.2);
-    }
-    pane(212, 8, 182, 158, "LBM KARMAN WAKE");
-    ctx.beginPath();
-    ctx.arc(244, 100, 12, 0, TAU);
-    ctx.fillStyle = text;
-    ctx.fill();
-    for (let k = 0; k < 6; k++) {
-      const shift = ((t * 36 + k * 24) % 130);
-      const vx = 258 + shift;
-      const vy = 100 + (k % 2 ? -18 : 18) * (0.6 + shift / 240);
-      ctx.beginPath();
-      ctx.arc(vx, vy, 8 + shift * 0.05, 0, TAU);
-      ctx.strokeStyle = k % 2 ? accent : accent2;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    const wake = [];
-    for (let i = 0; i <= 24; i++) wake.push([258 + i * 5.2, 100 + 16 * Math.sin(i * 0.55 - t * 2.8)]);
-    path(wake, ok, 1.4);
   } else if (id === "algebra_compute") {
     pane(6, 8, 198, 158, "RADIX-2 NTT");
     const stg = Math.floor(t * 1.4) % 3;
@@ -1764,52 +1682,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     path([[wx + 28, wy], [wx + 28, wy + 56]], muted, 1);
     path([[wx, wy + 28], [wx + 56, wy + 28]], muted, 1);
     label("MALLAT DWT · L3", 252, 160, muted, 8);
-  } else if (id === "sparse_pde") {
-    pane(6, 8, 122, 158, "RCM SPY · 15.6x");
-    const sx = 16, sy = 38, ss = 102;
-    rect(sx, sy, ss, ss, bg);
-    for (let i = 0; i < 24; i++) {
-      const u = i / 23;
-      const d = sx + 4 + u * (ss - 8);
-      const y = sy + 4 + u * (ss - 8);
-      rect(d - 1, y - 1, 3, 3, text);
-      if (i > 0) rect(d - 5, y - 1, 2, 2, ok);
-      if (i < 23) rect(d + 3, y - 1, 2, 2, ok);
-      if (i > 2) rect(d - 9, y - 1, 2, 2, accent2 + "cc");
-      if (i < 21) rect(d + 7, y - 1, 2, 2, accent2 + "cc");
-    }
-    const scanY = sy + 4 + ((t * 28) % (ss - 8));
-    rect(sx + 2, scanY, ss - 4, 1.5, accent);
-    label("BW 249 -> 16", 16, 154, muted, 8);
-    pane(136, 8, 130, 76, "KRYLOV · 1e-12");
-    const cg = [], pcg = [];
-    for (let i = 0; i <= 20; i++) {
-      const u = i / 20;
-      cg.push([146 + u * 108, 36 + u * 24 + 2 * Math.sin(u * 8 + t)]);
-      pcg.push([146 + u * 108, 36 + Math.min(1, u * 3.2) * 38]);
-    }
-    path(cg, fault, 1.3);
-    path(pcg, ok, 1.8);
-    label("IC0-PCG 6.2x · GMRES", 146, 74, muted, 8);
-    pane(136, 92, 130, 74, "V-CYCLE · 235x");
-    const vp = [[148, 122], [174, 136], [201, 152], [228, 136], [254, 122]];
-    path(vp, accent2, 1.6);
-    const active = Math.floor(t * 2.5) % vp.length;
-    vp.forEach(([vx, vy], idx) => rect(vx - 3, vy - 3, 6, 6, idx === active ? accent : (idx === 2 ? ok : text)));
-    label("FMG O(h^2) · 0 ALLOC", 146, 158, muted, 8);
-    pane(274, 8, 120, 158, "FIEDLER · e^-tL");
-    const c1 = [[298, 56], [314, 44], [322, 70], [294, 78]];
-    const c2 = [[354, 52], [374, 62], [368, 86], [348, 78]];
-    for (const [x1, y1] of c1) for (const [x2, y2] of c1) path([[x1, y1], [x2, y2]], border, 0.8);
-    for (const [x1, y1] of c2) for (const [x2, y2] of c2) path([[x1, y1], [x2, y2]], border, 0.8);
-    path([c1[2], c2[3]], accent, 1.8);
-    for (const [x, y] of c1) rect(x - 3, y - 3, 6, 6, accent);
-    for (const [x, y] of c2) rect(x - 3, y - 3, 6, 6, accent2);
-    for (let k = 0; k < 10; k++) {
-      const heat = 0.25 + 0.65 * Math.exp(-0.22 * (k + 1) * (0.6 + 0.4 * Math.sin(t * 1.4)));
-      rect(284 + k * 10, 146 - heat * 36, 7, heat * 36, k < 5 ? accent : accent2);
-    }
-    label("CHEEGER · 100% PUR", 284, 156, muted, 8);
   } else if (id === "bayes_causal") {
     pane(6, 8, 126, 76, "UKF / PF / RTS");
     const tr = [], rts = [];

@@ -55,7 +55,7 @@ Open `http://localhost:8080/`. Use `?edges=chamfered&reduced=1` on a studio URL 
 | `docs/web_kinetic_board/` | `kinetic_board.wasm` | `19,601` |
 | `docs/web_patch_bay/` | `patch_bay.wasm` | `20,113` |
 | `docs/web_xpbd_motion/` | `xpbd_motion_studio.wasm` | `20,688` |
-| `docs/web_fluid_sdf/` | `fluid_sdf_studio.wasm` | `20,813` |
+| `docs/web_fluid_sdf/` | `web_marbling.wasm` | `931,779` |
 | `docs/web_synth_rig/` | `synth_rig_studio.wasm` | `20,981` |
 | `docs/web_timeline_studio/` | `timeline_studio.wasm` | `21,377` |
 | `docs/web_dock_studio/` | `dock_studio.wasm` | `21,410` |

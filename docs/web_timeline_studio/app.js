@@ -875,8 +875,7 @@
   });
 
   async function boot() {
-    await StudioUI.loadFonts();
-    const resp = await fetch("timeline_studio.wasm");
+    const [resp] = await Promise.all([fetch("timeline_studio.wasm"), StudioUI.loadFonts()]);
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
     ex = instance.exports;

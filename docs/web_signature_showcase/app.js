@@ -141,10 +141,10 @@ function drawOpticsCanvas2D(ctx, w, h, st) {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
   const [wasmBytes, wgslCode] = await Promise.all([
     fetch("./signature_showcase.wasm").then((r) => r.arrayBuffer()),
     fetch("./signature.wgsl").then((r) => r.text()),
+    StudioUI.loadFonts(),
   ]);
   document.getElementById("wasm-size").textContent = `${(wasmBytes.byteLength / 1024).toFixed(1)} KB`;
 

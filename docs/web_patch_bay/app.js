@@ -809,7 +809,6 @@ class PatchBayCanvas2DRenderer {
 }
 
 async function main() {
-  await StudioUI.loadFonts();
   const canvas = document.getElementById("patchbay-canvas");
   const finish = document.getElementById("btn-finish");
   let industrial = new URLSearchParams(location.search).get("theme") !== "classic";
@@ -837,6 +836,7 @@ async function main() {
   const [wasmRes, wgslRes] = await Promise.all([
     fetch("./patch_bay.wasm"),
     fetch("./patchbay.wgsl"),
+    StudioUI.loadFonts(),
   ]);
   const [wasmBytes, wgslSource] = await Promise.all([
     wasmRes.arrayBuffer(),

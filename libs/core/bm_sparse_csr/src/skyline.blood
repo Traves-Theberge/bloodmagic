@@ -1,0 +1,94 @@
+namespace bm_sparse_csr
+
+// Complete Cholesky factorisation in skyline storage. Row i of the factor is
+// kept from its first nonzero column to the diagonal, so the work follows the
+// profile that rcm_ordering reduces.
+
+/// Exact factor L of a symmetric positive definite matrix, A = L L^T.
+pub struct SkylineFactor {
+    pub dim: u64
+    /// First stored column of each row.
+    pub first: Vec<u64>
+    /// Where each row starts in `values`, with the total at the end.
+    pub start: Vec<u64>
+    pub values: Vec<f64>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = std.num.min(a.len, b.len)
+    let even = n / 4u64 * 4u64
+    let s = std.simd.f64x2.splat(0.0)
+    let t = std.simd.f64x2.splat(0.0)
+    let i = 0u64
+    while i < even {
+        s = std.simd.f64x2.add(s, std.simd.f64x2.mul(std.simd.f64x2.load_slice(a, i), std.simd.f64x2.load_slice(b, i)))
+        t = std.simd.f64x2.add(t, std.simd.f64x2.mul(std.simd.f64x2.load_slice(a, i + 2u64), std.simd.f64x2.load_slice(b, i + 2u64)))
+        i += 4u64
+    }
+    let sum = std.simd.f64x2.reduce_add(std.simd.f64x2.add(s, t))
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Factor the lower triangle of `a`. Reorder with `rcm_ordering` first to keep
+/// the factor small. Fails when a pivot is not positive.
+pub fn factor_skyline(a: CsrMatrix) -> Result<SkylineFactor, SparseError> {
+    let _ = validate_csr(a)?
+    if a.rows != a.cols { return .Err(.NotSquare) }
+    if !is_numerically_symmetric(a, DEFAULT_SYMMETRY_TOL) { return .Err(.NotSymmetric) }
+    let n = a.rows
+    let first: Vec<u64> = []
+    let start: Vec<u64> = [0u64]
+    let total = 0u64
+    for i in 0u64..n {
+        let low = if a.row_ptr[i] < a.row_ptr[i + 1u64] { std.num.min(a.col_idx[a.row_ptr[i]], i) } else { i }
+        first.push(low)
+        total += i - low + 1u64
+        if total > MAX_NNZ { return .Err(.CapacityExceeded) }
+        start.push(total)
+    }
+    let v = vec_zeros_f64(total)
+    for i in 0u64..n {
+        for p in a.row_ptr[i]..a.row_ptr[i + 1u64] {
+            if a.col_idx[p] <= i { v[start[i] + a.col_idx[p] - first[i]] = a.values[p] }
+        }
+    }
+    for i in 0u64..n {
+        let low = first[i]
+        let at = start[i]
+        for j in low..i {
+            let k = std.num.max(low, first[j])
+            let s = dot(v[at + k - low..at + j - low], v[start[j] + k - first[j]..start[j] + j - first[j]])
+            v[at + j - low] = (v[at + j - low] - s) / v[start[j + 1u64] - 1u64]
+        }
+        let d = v[at + i - low] - dot(v[at..at + i - low], v[at..at + i - low])
+        if !(d > 0.0) || !std.f64.is_finite(d) { return .Err(.NotPositiveDefinite) }
+        v[at + i - low] = std.f64.sqrt(d)
+    }
+    .Ok(SkylineFactor { dim: n, first: move first, start: move start, values: move v })
+}
+
+/// Solve A x = b in place: `x` holds b on entry and the solution on return.
+@budget(max_heap_allocs: 0)
+pub fn skyline_solve(f: SkylineFactor, mut x: [f64]) -> Result<(), SparseError> {
+    if x.len != f.dim { return .Err(.DimensionMismatch) }
+    for i in 0u64..f.dim {
+        let low = f.first[i]
+        let end = f.start[i + 1u64] - 1u64
+        x[i] = (x[i] - dot(f.values[f.start[i]..end], x[low..i])) / f.values[end]
+    }
+    for back in 0u64..f.dim {
+        let i = f.dim - 1u64 - back
+        let end = f.start[i + 1u64] - 1u64
+        let t = x[i] / f.values[end]
+        x[i] = t
+        let at = f.start[i]
+        let low = f.first[i]
+        for k in 0u64..i - low { x[low + k] -= t * f.values[at + k] }
+    }
+    .Ok(())
+}

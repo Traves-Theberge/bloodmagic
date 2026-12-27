@@ -1,6 +1,6 @@
 # Package catalog
 
-436 libraries and 11 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+437 libraries and 12 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -403,7 +403,7 @@
 
 ## Graphics
 
-69 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+70 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -488,6 +488,7 @@
 | [`bm_physics`](libs/gpu/bm_physics/) | Experimental | Multi-pass GPU field solver |
 | [`bm_xpbd`](libs/gpu/bm_xpbd/) | Experimental | Cloth, rope and soft bodies |
 | [`bm_cloth_hair`](libs/gpu/bm_cloth_hair/) | Experimental | Hair simulation and shading |
+| [`bm_marbling`](libs/core/bm_marbling/) | Experimental | Paper marbling with exact ink outlines |
 | [`bm_fluid_fx`](libs/gpu/bm_fluid_fx/) | Experimental | 2D fluids with vorticity |
 | [`bm_fluid_3d`](libs/gpu/bm_fluid_3d/) | Experimental | 3D smoke |
 | [`bm_water_fft`](libs/gpu/bm_water_fft/) | Experimental | FFT ocean and foam |
@@ -608,7 +609,7 @@
 
 ## Integration and tools
 
-14 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+15 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -625,6 +626,7 @@
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
+| [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
 | [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Tool | Build or check the Storybook catalog |
 | [`bm_docgen_cli`](tools/bm_docgen_cli/) | Tool | Build or check the API reference |

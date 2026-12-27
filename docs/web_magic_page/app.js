@@ -1629,9 +1629,8 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
-    const res = await fetch("magic_page.wasm");
+    const [res] = await Promise.all([fetch("magic_page.wasm"), StudioUI.loadFonts()]);
     const buf = await res.arrayBuffer();
     wasmBytes = buf.byteLength;
     const mod = await WebAssembly.compile(buf);

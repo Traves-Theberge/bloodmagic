@@ -770,8 +770,7 @@ function render(now) {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
-  const resp = await fetch("./dock_studio.wasm");
+  const [resp] = await Promise.all([fetch("./dock_studio.wasm"), StudioUI.loadFonts()]);
   const buf = await resp.arrayBuffer();
   wasmBytesLen = buf.byteLength;
   const mod = await WebAssembly.compile(buf);

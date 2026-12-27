@@ -581,9 +581,8 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     try {
-      const resp = await fetch("fluid_sdf_studio.wasm");
+      const [resp] = await Promise.all([fetch("fluid_sdf_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading fluid_sdf_studio.wasm`);
       const buf = await resp.arrayBuffer();
       const mod = await WebAssembly.compile(buf);
