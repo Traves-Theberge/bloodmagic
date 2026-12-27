@@ -24,7 +24,7 @@ The switch positions, routes, patch panel ports and outages are a model in `bm_f
 
 ## Loom
 
-`packages.json` records [BloodMagic at 70b5e2b](https://github.com/voidfab/bloodmagic/tree/70b5e2b). Among 573 tracked manifests there are 1,522 local edges, 641 toolchain declarations and seven external Git declarations. The local graph uses package paths for identity. Its indices refer to the ordered manifest list. Each trace follows one direction and chooses one shortest path. A declared dependency does not establish runtime impact.
+`packages.json` records [BloodMagic at 57b9267](https://github.com/voidfab/bloodmagic/tree/57b9267). Among 592 tracked manifests there are 1,536 local edges, 652 toolchain declarations and seven external Git declarations. The local graph uses package paths for identity. Its indices refer to the ordered manifest list. Each trace follows one direction and chooses one shortest path. A declared dependency does not establish runtime impact.
 
 ## Rebuild
 

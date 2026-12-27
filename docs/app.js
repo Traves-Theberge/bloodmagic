@@ -1540,6 +1540,28 @@ let days = bm_map_time.elapsed(before, after)`
 set_mode(0); step_studio(0.016);`
   },
   {
+    id: "field_studies",
+    name: "Field Studies",
+    primitive: "bm_field_studies",
+    wasmSize: "1.2 MB",
+    wasmBytes: "1,243,833 B",
+    summary: "Riser · Swarm · Drift · Loom · Folio",
+    metrics: [["Studies", "04"], ["A3 print", "300 ppi"]],
+    wgslLines: "Native Blood · Blood WASM",
+    href: "./web_field_studies/",
+    preview: "./web_field_studies/cover.png",
+    tagline: "Trace outages, slice through a volcano, compare Atlantic buoys and map package dependencies. Save your selections in Folio.",
+    guarantees: "0 WASM imports · Local data · PNG · PDF",
+    code: `if bm_field_studies.Studio.load(files, 1580u64, 970u64) is .Some(studio) {
+    studio.reduced = true
+    studio.show(.Swarm)
+    studio.perform(.Day, 11u64)
+    studio.perform(.Second)
+    let ready = studio.frame(0.0)
+    let pages = studio.book()
+}`
+  },
+  {
     id: "interchange_studio",
     cmdId: 87,
     name: "Interchange",
@@ -1688,7 +1710,7 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
-const priority = ["nodegraph_studio", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
+const priority = ["nodegraph_studio", "field_studies", "interchange_studio", "umbra_studio", "schematic_studio", "strata_studio", "project_studio", "signals_studio", "history_studio", "optics_glass", "timeline_studio"];
 const rank = sc => priority.includes(sc.id) ? priority.indexOf(sc.id) : priority.length;
 SHOWCASES.sort((a, b) => rank(a) - rank(b));
 
