@@ -1,0 +1,617 @@
+namespace night_rounds
+
+// State, input and time.
+
+priv const FLASH: f64 = 1.8
+
+@derive(Copy)
+priv enum Hold { None, Slide(u32), Carry, Build(bm_folio.Point) }
+
+pub struct Studio {
+    pub board: bm_surface.Board
+    pub layout: Layout
+    pub set: Settings
+    pub place: Place
+    pub world: World
+    priv relief: Relief
+    priv drawn: u64
+    priv light: Vec<f64>
+    priv ranges: Vec<f32>
+    priv hold: Hold
+    priv focus: Option<bm_surface.Target>
+    priv hover: Option<bm_folio.Point>
+    priv stale: bool
+    priv fresh: bool
+    priv clock: f64
+    pub still: bool
+    pub news: str
+    pub file: Option<Vec<u8>>
+    /// Seconds left to show the last correction.
+    priv flash: f64
+    priv loops: u64
+    priv was_lost: bool
+    /// Where it was picked up.
+    priv home: bm_folio.Point
+}
+
+priv fn fits(w: u64, h: u64) -> bool { w >= 16u64 && h >= 16u64 && w <= 8192u64 && h <= 8192u64 && w * h <= 16000000u64 }
+
+/// Files are the three shared typefaces. `density` is the pixels in one CSS pixel.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str) -> Option<Studio> {
+    if files.len != 3u64 || !fits(w, h) { return .None }
+    let fonts = try { bm_folio.Type.load(files[0u64], files[1u64], files[2u64])? } catch { _ => { return .None } }
+    let .Some(picture) = bm_folio.Canvas.new(w, h) else { return .None }
+    let board = bm_surface.Board.new(move picture, move fonts, density)
+    let place = named(query) ?? .Cloister
+    let .Some(world) = opening(place, Options {}) else { return .None }
+    let s = Studio {
+        layout: Layout.of(board.page().w, board.page().h), board: move board, set: Settings.new(), place: place, world: move world,
+        relief: Relief.new(Look.fit(16u64, 16u64, 0.0, 0.0, 0.0)), drawn: 0u64, light: Vec.filled(LIGHT_RAYS, 0.0), ranges: Vec.filled(LIGHT_RAYS, 0.0f32),
+        hold: .None, focus: .None, hover: .None, stale: true, fresh: true, clock: -1.0, still: false,
+        news: "", file: .None, flash: 0.0, loops: 0u64, was_lost: false, home: bm_folio.pt(0.0, 0.0),
+    }
+    s.loops = s.world.mind.loops.len()
+    s.reframe()
+    s.describe()
+    .Some(s)
+}
+
+priv fn named(text: str) -> Option<Place> {
+    for p in PLACES {
+        let tag = p.tag()
+        if text.ends_with("#$tag") { return .Some(p) }
+    }
+    .None
+}
+
+/// A run that has already begun, so there is something to look at.
+priv fn opening(place: Place, options: Options) -> Option<World> {
+    let seed = match place { .Cloister => 2u64, .Offices => 5u64, .Tunnels => 3u64 }
+    let .Some(w) = World.new(place, options, seed) else { return .None }
+    let far = match place { .Cloister => 62.0, .Offices => 58.0, .Tunnels => 52.0 }
+    while w.robot.travel < far && w.time < 200.0 { w.advance(0.1) }
+    while w.mind.busy() { let _ = w.mind.work(32u64) }
+    .Some(w)
+}
+
+/// Change the building and begin again.
+pub fn Studio.enter(mut s: Studio, place: Place) {
+    let .Some(w) = opening(place, s.set.options) else { return }
+    s.world = move w
+    s.place = place
+    s.flash = 0.0
+    s.loops = s.world.mind.loops.len()
+    s.hold = .None
+    s.relief.outline(s.world.building)
+    s.drawn = 0u64
+    s.stale = true
+    s.fresh = true
+    s.describe()
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !fits(w, h) { return false }
+    if w != s.board.c.width || h != s.board.c.height || density != s.board.density {
+        s.hold = .None
+        s.focus = .None
+        s.hover = .None
+        if !s.board.resize(w, h, density) { return false }
+        s.layout = Layout.of(s.board.page().w, s.board.page().h)
+        s.reframe()
+    }
+    true
+}
+
+/// The stage in page pixels.
+priv fn Studio.area(s: Studio) -> (u64, u64, u64, u64) {
+    let u = s.board.density
+    let x = std.num.min((s.layout.stage.x * u + 0.5).to_u64(), s.board.c.width - 1u64)
+    let y = std.num.min((s.layout.stage.y * u + 0.5).to_u64(), s.board.c.height - 1u64)
+    let w = std.num.clamp((s.layout.stage.w * u + 0.5).to_u64(), 1u64, s.board.c.width - x)
+    let h = std.num.clamp((s.layout.stage.h * u + 0.5).to_u64(), 1u64, s.board.c.height - y)
+    (x, y, w, h)
+}
+
+priv fn Studio.reframe(mut s: Studio) {
+    let (_, _, w, h) = s.area()
+    let u = s.board.density
+    let above = if s.layout.below { 66.0 } else { 104.0 }
+    s.relief = Relief.new(Look.fit(w, h, above * u, (if s.layout.below { 16.0 } else { 56.0 }) * u, (if s.layout.below { 12.0 } else { 26.0 }) * u))
+    s.relief.truth = s.set.truth
+    s.relief.outline(s.world.building)
+    s.drawn = 0u64
+    s.stale = true
+    s.fresh = true
+}
+
+/// Advance to `seconds` and draw. Returns whether the picture changed.
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    let since = if s.clock < 0.0 || !std.f64.is_finite(seconds) { 0.0 } else { seconds - s.clock }
+    s.clock = seconds
+    let gap = std.f64.clamp(since, 0.0, 0.05)
+    if reduced != s.still {
+        s.still = reduced
+        s.stale = true
+        s.fresh = true
+    }
+    let moving = !s.still && s.set.running
+    if moving {
+        s.world.advance(gap * PACES[s.set.pace])
+        s.fresh = true
+    } else if s.world.mind.busy() {
+        let _ = s.world.mind.work(12u64)
+        s.fresh = true
+    }
+    s.watch(gap)
+    if !s.fresh { return false }
+    s.fresh = false
+    s.draw()
+    true
+}
+
+/// Notice loops and carries, for the flash and the spoken summary.
+priv fn Studio.watch(mut s: Studio, gap: f64) {
+    let n = s.world.mind.loops.len()
+    if n != s.loops {
+        s.loops = n
+        s.flash = if s.still { 0.0 } else { FLASH }
+        s.describe()
+    }
+    if s.flash > 0.0 {
+        s.flash = std.f64.max(s.flash - gap, 0.0)
+        s.fresh = true
+    }
+    if s.world.mind.lost != s.was_lost {
+        s.was_lost = s.world.mind.lost
+        s.stale = true
+        s.describe()
+    }
+}
+
+priv fn Studio.draw(mut s: Studio) {
+    let m = s.world.mind.version
+    if m != s.drawn {
+        s.relief.read(s.world.mind.map)
+        // A single new place changes only what its reading reached.
+        if s.drawn != 0u64 && m == s.drawn + 1u64 && !s.world.mind.redrawn {
+            let p = s.world.pose()
+            s.relief.touch(p.x, p.y, s.world.robot.reach + 1.0)
+        } else { s.relief.all() }
+        s.world.mind.redrawn = false
+        s.drawn = m
+    }
+    let first = s.stale
+    let _ = s.relief.work(if first || s.still { s.relief.v.w } else { s.relief.v.w / 5u64 + 1u64 })
+    if s.stale {
+        s.stale = false
+        chrome(mut s.board, s.layout, s.hover, s.place, s.set, s.world, s.still)
+        if s.focus is .Some(f) {
+            s.focus = .None
+            for t in s.board.targets() { if t.id == f.id && t.index == f.index { s.focus = .Some(t) } }
+            if s.focus is .Some(now) { s.board.focus(now.area) }
+        }
+    }
+    readings(mut s.board, s.layout, s.world)
+    s.scene()
+}
+
+/// The stage. Coordinates on the floor go through the relief's view.
+priv fn Studio.scene(mut s: Studio) {
+    let (ox, oy, _, _) = s.area()
+    let p = s.world.pose()
+    let r = s.world.robot
+    // Light from where it believes it is, with what the laser really sees.
+    s.world.building.scan(r.x, r.y, r.heading - p.theta, r.reach, mut s.light)
+    for i in 0u64..LIGHT_RAYS { s.ranges[i] = std.f64.min(s.light[i], r.reach).to_f32() }
+    let lost = s.world.mind.lost
+    let wide = s.board.c.width
+    s.relief.shine(mut s.board.c.pixels, wide, ox, oy, p.x, p.y, s.ranges, r.reach.to_f32(), if lost || s.world.held { 0.0f32 } else { 1.0f32 })
+    let page = s.board.page()
+    let b = page.inset(s.layout.stage.x, s.layout.stage.y, s.layout.stage.w, s.layout.stage.h)
+    let full = s.board.c.clip(b.bounds())
+    let k = s.board.colors
+    let o = Over { v: s.relief.v, ox: ox.to_f64(), oy: oy.to_f64(), u: s.board.density }
+    s.moves(o, k.hot)
+    if s.set.truth { trail(mut s.board.c, o, s.world.real, k.bright, 0.55, 1.0) }
+    trail(mut s.board.c, o, s.world.thought, k.hot, 0.8, 1.4)
+    if !lost { way(mut s.board.c, o, s.world.guide, k.hot) }
+    cloud(mut s.board.c, o, s.world.mind.cloud, r.forward, r.turn, k.cool)
+    if !lost { claim(mut s.board.c, o, s.world, p, k.cool) }
+    let t = o.at(r.x, r.y)
+    let q = o.at(p.x, p.y)
+    if s.set.truth {
+        if !lost && t.distance(q) > 3.0 * o.u { s.board.c.line(t, q, k.bright, 1.0 * o.u, 0.8) }
+        ring(mut s.board.c, o, r.x, r.y, r.heading, RADIUS * 1.5, k.bright, 1.5)
+    }
+    if !lost { robot(mut s.board.c, o, p.x, p.y, p.theta, k.hot, k.ground) }
+    s.titles(b, q, t, lost)
+    s.hand(o)
+    let _ = s.board.c.clip(full)
+}
+
+/// After a loop closes, show how far each remembered place moved.
+priv fn Studio.moves(mut s: Studio, o: Over, ink: u32) {
+    if s.flash <= 0.0 { return }
+    let a = s.flash / FLASH
+    let m = s.world.mind
+    for i in 0u64..std.num.min(m.moved.len(), m.places.len()) {
+        let p = m.moved[i]
+        let q = m.places[i]
+        if p.distance(bm_folio.pt(q.x, q.y)) < 0.04 { continue }
+        s.board.c.line(o.at(p.x, p.y), o.at(q.x, q.y), ink, 1.4 * o.u, a)
+    }
+}
+
+priv fn Studio.titles(mut s: Studio, b: bm_folio.Panel, q: bm_folio.Point, t: bm_folio.Point, lost: bool) {
+    let k = s.board.colors
+    let left = if s.layout.below { 16.0 } else { 26.0 }
+    let name = match s.place { .Cloister => "CLOISTER", .Offices => "OFFICES", .Tunnels => "TUNNELS" }
+    let under = match s.place { .Cloister => "ONE LONG CORRIDOR", .Offices => "MANY ROOMS", .Tunnels => "BARE PASSAGES" }
+    s.board.text(b, left, if s.layout.below { 17.0 } else { 27.0 }, "48 × 30 M  /  $under", 10.5, k.dim)
+    s.board.text(b, left - 1.0, if s.layout.below { 42.0 } else { 64.0 }, name, if s.layout.below { 30.0 } else { 44.0 }, k.bright, .Display)
+    let say = if s.flash > 0.0 { "LOOP CLOSED, MAP MOVED ${metres(s.world.mind.shifted)} M" } else if s.world.held { "IN THE AIR" } else if lost { "LOST. COMPARING VIEWS" } else if !s.layout.below && s.world.guide.finished { "MAP COMPLETE, WALKING ROUNDS" } else { "" }
+    if say != "" { s.board.text(b, b.w - left, if s.layout.below { 17.0 } else { 27.0 }, say, 10.5, k.hot, .Mono, .End) }
+    let u = b.scale
+    let x = (q.x - b.x) / u
+    let y = (q.y - b.y) / u
+    if !lost && s.set.truth && q.distance(t) > 14.0 * u {
+        let right = x < b.w - 90.0
+        s.board.text(b, x + (if right { 14.0 } else { -14.0 }), y - 14.0, "${metres(s.world.error())} m", 12.0, k.hot, .Mono, if right { .Start } else { .End })
+    }
+}
+
+/// What the pointer is about to do.
+priv fn Studio.hand(mut s: Studio, o: Over) {
+    let .Some(p) = s.hover else { return }
+    let k = s.board.colors
+    if s.hold is .Build(from) {
+        s.board.c.line(o.at(from.x, from.y), p, k.hot, 3.0 * o.u)
+        return
+    }
+    if s.board.hit(p).is_some() || !s.on_stage(p) { return }
+    if s.set.tool == .Erase {
+        if s.wall_at(p) is .Some(i) {
+            let w = s.world.building.walls[i]
+            if w.round { s.board.c.disk(o.at(w.x, w.y), w.along * o.v.scale.to_f64(), k.hot) } else {
+                s.board.c.line(o.at(w.x - w.ux * w.along, w.y - w.uy * w.along), o.at(w.x + w.ux * w.along, w.y + w.uy * w.along), k.hot, 3.0 * o.u)
+            }
+        }
+    }
+}
+
+priv fn Studio.on_stage(s: Studio, p: bm_folio.Point) -> bool {
+    let (x, y, w, h) = s.area()
+    p.x >= x.to_f64() && p.y >= y.to_f64() && p.x < (x + w).to_f64() && p.y < (y + h).to_f64()
+}
+
+/// Floor under a page position.
+priv fn Studio.floor(s: Studio, p: bm_folio.Point) -> bm_folio.Point {
+    let (x, y, _, _) = s.area()
+    s.relief.v.floor(bm_folio.pt(p.x - x.to_f64(), p.y - y.to_f64()))
+}
+
+/// The wall under a page position that may be taken away.
+priv fn Studio.wall_at(s: Studio, p: bm_folio.Point) -> Option<u64> {
+    let f = s.floor(p)
+    let best: Option<u64> = .None
+    let least = std.f64.max(0.5, 9.0 * s.board.density / s.relief.v.scale.to_f64())
+    for i in 0u64..s.world.building.walls.len() {
+        let w = s.world.building.walls[i]
+        if w.fixed { continue }
+        let d = w.distance(f.x, f.y)
+        if d < least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave. Positions are page pixels.
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x, y)
+    match s.hold {
+        .Slide(id) => {
+            if phase < 3u32 { s.slide(id, p) }
+            if phase >= 2u32 {
+                s.hold = .None
+                s.describe()
+            }
+            return
+        }
+        .Carry => {
+            let f = s.floor(p)
+            if phase == 0u32 && s.on_stage(p) {
+                s.world.robot.x = f.x
+                s.world.robot.y = f.y
+            } else if phase >= 1u32 { s.put_down() }
+            s.fresh = true
+            return
+        }
+        .Build(from) => {
+            s.hover = .Some(p)
+            s.fresh = true
+            if phase >= 2u32 {
+                s.hold = .None
+                let f = s.floor(p)
+                if phase == 2u32 { s.build(from, f) }
+            }
+            return
+        }
+        .None => {}
+    }
+    let before: Option<bm_surface.Target> = if s.hover is .Some(q) { s.board.hit(q) } else { .None }
+    let hit: Option<bm_surface.Target> = if phase >= 3u32 { .None } else { s.board.hit(p) }
+    s.hover = if phase >= 3u32 || (phase == 2u32 && touch) { .None } else { .Some(p) }
+    if before != hit { s.stale = true }
+    s.fresh = true
+    if phase != 1u32 { return }
+    if s.focus.is_some() {
+        s.focus = .None
+        s.stale = true
+    }
+    if hit is .Some(t) {
+        s.press(t, p)
+        return
+    }
+    if !s.on_stage(p) { return }
+    let f = s.floor(p)
+    let (ox, oy, _, _) = s.area()
+    let near = std.f64.max(14.0 * s.board.density, s.relief.v.scale.to_f64() * 0.5)
+    let r = s.relief.v.at(s.world.robot.x, s.world.robot.y)
+    match s.set.tool {
+        .Drive => {
+            if s.set.truth && bm_folio.pt(r.x + ox.to_f64(), r.y + oy.to_f64()).distance(p) < near {
+                s.hold = .Carry
+                s.world.held = true
+                s.home = bm_folio.pt(s.world.robot.x, s.world.robot.y)
+            } else { s.send(f) }
+        }
+        .Wall => { s.hold = .Build(f) }
+        .Erase => {
+            if s.wall_at(p) is .Some(i) {
+                let _ = try { s.world.building.walls.swap_remove(i)? } catch { _ => { return } }
+                s.changed("Wall taken away.")
+            }
+        }
+    }
+}
+
+priv fn Studio.send(mut s: Studio, f: bm_folio.Point) {
+    if s.world.mind.lost {
+        s.news = "It cannot plan a route while it is lost."
+        return
+    }
+    if !s.world.send(f.x, f.y) {
+        s.news = "It knows no way there."
+        return
+    }
+    s.set.running = true
+    s.stale = true
+    if s.still { s.skip(40.0) }
+}
+
+/// With motion reduced, show the end of a movement at once.
+priv fn Studio.skip(mut s: Studio, seconds: f64) {
+    let t: f64 = 0.0
+    while t < seconds && (s.world.guide.goal.is_some() || s.world.mind.lost) {
+        s.world.advance(0.1)
+        t += 0.1
+    }
+    s.describe()
+}
+
+/// Let go of the robot. Inside a wall it goes back to where it was.
+priv fn Studio.put_down(mut s: Studio) {
+    s.hold = .None
+    s.world.held = false
+    let x = s.world.robot.x
+    let y = s.world.robot.y
+    let turn = s.world.robot.heading + 2.0
+    let home = s.home
+    if bm_folio.pt(x, y).distance(home) < 0.4 || !s.world.lift(x, y, turn) {
+        s.world.robot.x = home.x
+        s.world.robot.y = home.y
+        s.world.robot.look(s.world.building)
+        return
+    }
+    s.stale = true
+    if s.still { s.skip(60.0) }
+}
+
+/// Carry it to a spot it has walked past.
+pub fn Studio.lift(mut s: Studio) {
+    let n = s.world.real.len()
+    if n < 8u64 { return }
+    // Far from here, and different each time.
+    let best = 0u64
+    let most = -1.0
+    for k in 0u64..12u64 {
+        let i = ((s.world.time * 977.0).to_u64() + k * 7919u64) % n
+        let p = s.world.real[i]
+        let d = std.f64.min(p.distance(bm_folio.pt(s.world.robot.x, s.world.robot.y)), 20.0) + (k * 3u64 % 5u64).to_f64()
+        if d > most && s.world.building.clear(p.x, p.y) > RADIUS + 0.06 {
+            most = d
+            best = i
+        }
+    }
+    let p = s.world.real[best]
+    let turn = s.world.robot.heading + 2.0
+    if s.world.lift(p.x, p.y, turn) {
+        s.flash = 0.0
+        s.stale = true
+        s.fresh = true
+        if s.still { s.skip(60.0) }
+    }
+}
+
+priv fn Studio.build(mut s: Studio, a: bm_folio.Point, b: bm_folio.Point) {
+    if a.distance(b) < 0.4 { return }
+    let w = Wall.between(std.f64.clamp(a.x, 1.0, 47.0), std.f64.clamp(a.y, 1.0, 29.0), std.f64.clamp(b.x, 1.0, 47.0), std.f64.clamp(b.y, 1.0, 29.0))
+    w.placed = true
+    if w.distance(s.world.robot.x, s.world.robot.y) < RADIUS + 0.1 {
+        s.news = "Too close to the robot."
+        return
+    }
+    if s.world.building.walls.len() >= 160u64 {
+        s.news = "That is as many walls as it takes."
+        return
+    }
+    s.world.building.walls.push(w)
+    s.changed("Wall put up.")
+}
+
+/// Put a wall across the way, two metres in front of the robot.
+pub fn Studio.block(mut s: Studio) {
+    let r = s.world.robot
+    let (sn, cs) = std.f64.sin_cos(r.heading)
+    let x = r.x + 2.0 * cs
+    let y = r.y + 2.0 * sn
+    s.build(bm_folio.pt(x - 0.8 * sn, y + 0.8 * cs), bm_folio.pt(x + 0.8 * sn, y - 0.8 * cs))
+}
+
+priv fn Studio.changed(mut s: Studio, say: str) {
+    s.world.robot.look(s.world.building)
+    s.relief.outline(s.world.building)
+    s.news = say.clone()
+    s.fresh = true
+}
+
+/// Use a control.
+priv fn Studio.press(mut s: Studio, t: bm_surface.Target, p: bm_folio.Point) {
+    s.fresh = true
+    s.stale = true
+    match t.id {
+        1u32 => s.enter(PLACES[std.num.min(t.index, 2u64)])
+        2u32 => { s.file = .Some(s.board.c.png()) }
+        6u32 => { s.set.tool = TOOLS[std.num.min(t.index, 2u64)] }
+        7u32 => {
+            s.world.auto = !s.world.auto
+            if !s.world.auto { s.world.guide.stop() }
+            // With motion reduced, a press explores for a while.
+            if s.still {
+                s.world.auto = true
+                for _ in 0u32..80u32 { s.world.advance(0.1) }
+                s.describe()
+            }
+        }
+        8u32 => s.lift()
+        9u32 => { s.set.pace = std.num.min(t.index, 2u64) }
+        10u32 => {
+            s.set.truth = !s.set.truth
+            s.relief.truth = s.set.truth
+            s.relief.all()
+        }
+        11u32 => {
+            let place = s.place
+            s.enter(place)
+        }
+        12u32 => { s.set.running = !s.set.running }
+        _ => {
+            s.hold = .Slide(t.id)
+            s.slide(t.id, p)
+        }
+    }
+}
+
+priv fn Studio.slide(mut s: Studio, id: u32, p: bm_folio.Point) {
+    for t in s.board.targets() {
+        if t.id == id {
+            let share = t.fraction(p)
+            return s.adjust(id, share)
+        }
+    }
+}
+
+priv fn Studio.adjust(mut s: Studio, id: u32, share: f64) {
+    s.set.put(id, share)
+    s.world.set(s.set.options)
+    s.stale = true
+    s.fresh = true
+}
+
+/// Move the keyboard to the next control. False hands it back to the page.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let list = s.board.targets().to_vec()
+    let at = -1i64
+    if s.focus is .Some(f) {
+        for i in 0u64..list.len() { if list[i].id == f.id && list[i].index == f.index { at = i.to_i64() } }
+    } else if back { return false }
+    let next = if back { at - 1i64 } else { at + 1i64 }
+    s.focus = if next < 0i64 || next >= list.len().to_i64() { .None } else { .Some(list[next.to_u64()]) }
+    s.stale = true
+    s.fresh = true
+    s.focus.is_some()
+}
+
+/// Keys for the control in focus. False if it has no use for this one.
+priv fn Studio.steer(mut s: Studio, key: str) -> bool {
+    let .Some(t) = s.focus else { return false }
+    if key == "Escape" {
+        s.focus = .None
+        s.stale = true
+        s.fresh = true
+        return true
+    }
+    if t.id == SLIP || t.id == REACH || t.id == GUESSES {
+        let step: f64 = match key { "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, _ => 0.0 }
+        if step == 0.0 { return false }
+        let share = s.set.share(t.id) + step * (if t.id == REACH { 1.0 / 18.0 } else { 0.05 })
+        s.adjust(t.id, share)
+        s.describe()
+        return true
+    }
+    if key != "Enter" && key != " " { return false }
+    s.press(t, bm_folio.pt(0.0, 0.0))
+    true
+}
+
+pub fn Studio.key(mut s: Studio, key: str) {
+    if s.steer(key) { return }
+    s.fresh = true
+    match key {
+        "1" | "Cloister" => s.enter(.Cloister)
+        "2" | "Offices" => s.enter(.Offices)
+        "3" | "Tunnels" => s.enter(.Tunnels)
+        "e" | "E" | "Export" => { s.file = .Some(s.board.c.png()) }
+        "l" | "L" | "Lift" => s.lift()
+        "w" | "W" | "Wall ahead" => s.block()
+        "x" | "X" | "Explore" => s.press(bm_surface.Target { id: EXPLORE, index: 0u64, area: bm_folio.rect(0.0, 0.0, 0.0, 0.0), clip: bm_folio.rect(0.0, 0.0, 0.0, 0.0) }, bm_folio.pt(0.0, 0.0))
+        " " | "Pause" => {
+            s.set.running = !s.set.running
+            s.stale = true
+        }
+        "ArrowLeft" => s.nudge(-1.0, 0.0)
+        "ArrowRight" => s.nudge(1.0, 0.0)
+        "ArrowUp" => s.nudge(0.0, -1.0)
+        "ArrowDown" => s.nudge(0.0, 1.0)
+        _ => {}
+    }
+}
+
+/// Send the robot three metres across the picture.
+priv fn Studio.nudge(mut s: Studio, x: f64, y: f64) {
+    let p = s.world.pose()
+    let q = s.relief.v.at(p.x, p.y)
+    let k = 3.0 * s.relief.v.scale.to_f64()
+    let f = s.relief.v.floor(bm_folio.pt(q.x + x * k, q.y + y * k))
+    s.send(f)
+}
+
+/// Links such as #offices choose the building. Unknown text changes nothing.
+pub fn Studio.route(mut s: Studio, text: str) {
+    if named(text) is .Some(p) { if p != s.place { s.enter(p) } }
+}
+
+/// The spoken summary. Every figure comes from the running model.
+priv fn Studio.describe(mut s: Studio) {
+    let w = s.world
+    let t = "${s.place.name()}. Walked ${w.robot.travel.to_u64()} metres, ${w.mind.places.len()} places remembered, ${w.mind.loops.len()} loops closed."
+    if w.mind.lost { t.push(" It was carried and does not know where it is.") } else {
+        t.push(" It is ${metres(w.error())} metres off and claims to be within ${metres(w.mind.claim().to_f64() * 2.0)}. Its wheels alone would be ${metres(w.wheel_error())} metres off.")
+    }
+    s.news = t
+}
+
+pub fn Studio.caption(s: Studio) -> str { s.news.clone() }
