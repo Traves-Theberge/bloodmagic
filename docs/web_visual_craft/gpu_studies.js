@@ -4102,6 +4102,54 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 37 GPU load failed:", e); }
 
+  // Study 38 (id=37): Glacier Star Grasp (MRT r8unorm bloom mask + subtle anamorphic glare + vc_eval_diff-safe evalSize)
+  try {
+    const code = await fetchWgsl("./study_38_glacier_star_grasp.wgsl");
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s38-star-grasp-mrt",
+    });
+    let cachedU = null, mainBG = null;
+    registry.set(37, {
+      gpu: [640, 746],
+      gpuHi: [926, 1080],
+      evalSize: [444, 518],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0020,
+        bloomMaskMrt: true,
+        bloomThreshold: 1.75,
+        bloomStrength: 0.16,
+        anamorphicGlare: 0.11,
+        caStrength: 0.00020,
+        exposure: 1.05,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const maskView = stage.getBloomMaskView();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00014, g: 0.00020, b: 0.00038, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(mainPipe); p.setBindGroup(0, mainBG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 38 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
