@@ -1,0 +1,363 @@
+namespace chladni
+
+// Free vibration of a thin plate (Kirchhoff bending) with free edges.
+//
+// The displacement is a sheet of cubic B-splines on a square grid that covers
+// the outline, one unknown per grid node. Stiffness and mass are integrated
+// over the part of each cell inside the outline, so the free edge needs no
+// boundary condition and any outline works. K x = w^2 M x is then solved by
+// Lanczos steps on (K + s M)^-1 M with an exact sparse factor of K + s M.
+//
+// The unit of length is the long side a, and w is the frequency parameter
+// omega a^2 sqrt(rho h / D).
+
+priv const BLOCK: u64 = 3u64
+priv const SHIFT: f64 = 60.0
+/// Outside the outline a cut cell keeps this share of its stiffness and mass.
+priv const FILL: f64 = 1.0e-7
+priv const NONE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const GAUSS_X: [f64; 4] = [0.0694318442029737, 0.3300094782075719, 0.6699905217924281, 0.9305681557970263]
+priv const GAUSS_W: [f64; 4] = [0.1739274225687269, 0.3260725774312731, 0.3260725774312731, 0.1739274225687269]
+
+/// The four cubic B-splines alive on a cell, with first and second derivatives.
+priv fn spline(u: f64) -> [[f64; 4]; 3] {
+    let v = 1.0 - u
+    [
+        [v * v * v / 6.0, (3.0 * u * u * u - 6.0 * u * u + 4.0) / 6.0, (3.0 * v * v * v - 6.0 * v * v + 4.0) / 6.0, u * u * u / 6.0],
+        [-0.5 * v * v, 1.5 * u * u - 2.0 * u, 2.0 * v - 1.5 * v * v, 0.5 * u * u],
+        [v, 3.0 * u - 2.0, 3.0 * v - 2.0, u],
+    ]
+}
+
+/// Stiffness and mass of one cell, 16 by 16 each, upper triangle filled.
+struct Cell { k: Vec<f64>, m: Vec<f64> }
+
+priv fn Cell.clear(mut c: Cell) {
+    for i in 0u64..256u64 {
+        c.k[i] = 0.0
+        c.m[i] = 0.0
+    }
+}
+
+/// Add one integration point at (u, v) of a cell of side h.
+priv fn Cell.add(mut c: Cell, u: f64, v: f64, weight: f64, h: f64, nu: f64) {
+    let a = spline(u)
+    let b = spline(v)
+    let w: [f64; 16] = [0.0; 16]
+    let xx: [f64; 16] = [0.0; 16]
+    let yy: [f64; 16] = [0.0; 16]
+    let xy: [f64; 16] = [0.0; 16]
+    let s = 1.0 / (h * h)
+    for j in 0u64..4u64 {
+        for i in 0u64..4u64 {
+            let n = j * 4u64 + i
+            w[n] = a[0][i] * b[0][j]
+            xx[n] = a[2][i] * b[0][j] * s
+            yy[n] = a[0][i] * b[2][j] * s
+            xy[n] = a[1][i] * b[1][j] * s
+        }
+    }
+    for p in 0u64..16u64 {
+        for q in p..16u64 {
+            let at = p * 16u64 + q
+            c.k[at] = c.k[at] + weight * (xx[p] * xx[q] + yy[p] * yy[q] + nu * (xx[p] * yy[q] + yy[p] * xx[q]) + 2.0 * (1.0 - nu) * xy[p] * xy[q])
+            c.m[at] = c.m[at] + weight * w[p] * w[q]
+        }
+    }
+}
+
+priv fn Cell.add_whole(mut c: Cell, h: f64, nu: f64, share: f64) {
+    for j in 0u64..4u64 {
+        for i in 0u64..4u64 { c.add(GAUSS_X[i], GAUSS_X[j], GAUSS_W[i] * GAUSS_W[j] * h * h * share, h, nu) }
+    }
+}
+
+/// The matrices of a plate, already reordered to keep the factor small.
+pub struct Sheet {
+    pub cells: u64
+    pub k: bm_sparse_csr.CsrMatrix
+    pub m: bm_sparse_csr.CsrMatrix
+    /// Unknown of each grid node, or NONE. Nodes run from -1 to cells + 1.
+    priv index: Vec<u64>
+}
+
+pub fn Sheet.new(shape: Shape, nu: f64, cells: u64) -> Result<Sheet, bm_sparse_csr.SparseError> {
+    let h = 1.0 / cells.to_f64()
+    let wide = cells + 3u64
+    let count = wide * wide
+    // Every node couples with its 7 by 7 neighbours. A row is stored whole.
+    let ks: Vec<f64> = std.Vec.filled(count * 49u64, 0.0)
+    let ms: Vec<f64> = std.Vec.filled(count * 49u64, 0.0)
+    let used: Vec<bool> = std.Vec.filled(count, false)
+    let whole = Cell { k: std.Vec.filled(256u64, 0.0), m: std.Vec.filled(256u64, 0.0) }
+    whole.add_whole(h, nu, 1.0)
+    let cut = Cell { k: std.Vec.filled(256u64, 0.0), m: std.Vec.filled(256u64, 0.0) }
+    for cy in 0u64..cells {
+        for cx in 0u64..cells {
+            let x0 = cx.to_f64() * h
+            let y0 = cy.to_f64() * h
+            let state = cover(shape, x0, y0, h)
+            if state == 0u64 { continue }
+            if state == 1u64 {
+                cut.clear()
+                cut.add_whole(h, nu, FILL)
+                // Strips end where the outline does, since its width may jump there.
+                let (top, end) = shape.span()
+                let low = std.f64.clamp((top - y0) / h, 0.0, 1.0)
+                let strips = 4u64
+                let t = (std.f64.clamp((end - y0) / h, 0.0, 1.0) - low) / strips.to_f64()
+                for s in 0u64..strips {
+                    for g in 0u64..4u64 {
+                        let v = low + (s.to_f64() + GAUSS_X[g]) * t
+                        let half = shape.half(y0 + v * h)
+                        let from = std.f64.clamp((0.5 - half - x0) / h, 0.0, 1.0)
+                        let to = std.f64.clamp((0.5 + half - x0) / h, 0.0, 1.0)
+                        if to <= from { continue }
+                        for i in 0u64..4u64 {
+                            cut.add(from + (to - from) * GAUSS_X[i], v, GAUSS_W[i] * GAUSS_W[g] * t * (to - from) * h * h, h, nu)
+                        }
+                    }
+                }
+            }
+            for p in 0u64..16u64 {
+                let px = cx + p % 4u64
+                let py = cy + p / 4u64
+                used[py * wide + px] = true
+                for q in p..16u64 {
+                    let (kv, mv) = if state == 1u64 { (cut.k[p * 16u64 + q], cut.m[p * 16u64 + q]) } else { (whole.k[p * 16u64 + q], whole.m[p * 16u64 + q]) }
+                    let qx = cx + q % 4u64
+                    let qy = cy + q / 4u64
+                    let a = (py * wide + px) * 49u64 + (qy + 3u64 - py) * 7u64 + qx + 3u64 - px
+                    ks[a] = ks[a] + kv
+                    ms[a] = ms[a] + mv
+                    if p != q {
+                        let b = (qy * wide + qx) * 49u64 + (py + 3u64 - qy) * 7u64 + px + 3u64 - qx
+                        ks[b] = ks[b] + kv
+                        ms[b] = ms[b] + mv
+                    }
+                }
+            }
+        }
+    }
+    let index: Vec<u64> = std.Vec.filled(count, NONE)
+    let n = 0u64
+    for i in 0u64..count {
+        if used[i] {
+            index[i] = n
+            n += 1u64
+        }
+    }
+    let kb = bm_sparse_csr.CooBuilder.new(n, n)?
+    let mb = bm_sparse_csr.CooBuilder.new(n, n)?
+    for i in 0u64..count {
+        if !used[i] { continue }
+        for j in 0u64..49u64 {
+            // Cells that share no used cell stay zero.
+            if ms[i * 49u64 + j] == 0.0 { continue }
+            let to = i + j / 7u64 * wide + j % 7u64 - 3u64 * wide - 3u64
+            kb.push(index[i], index[to], ks[i * 49u64 + j])?
+            mb.push(index[i], index[to], ms[i * 49u64 + j])?
+        }
+    }
+    let m = mb.build(.KeepZeros)?
+    let order = bm_sparse_csr.rcm_ordering(m)?
+    for i in 0u64..count { if used[i] { index[i] = order.inv_perm[index[i]] } }
+    .Ok(Sheet {
+        cells,
+        k: bm_sparse_csr.permute_symmetric_csr(kb.build(.KeepZeros)?, order.perm)?,
+        m: bm_sparse_csr.permute_symmetric_csr(m, order.perm)?,
+        index: move index,
+    })
+}
+
+/// 0 for a cell outside the outline, 1 for one it cuts and 2 for one inside.
+priv fn cover(shape: Shape, x: f64, y: f64, h: f64) -> u64 {
+    let hit = 0u64
+    for i in 0u64..17u64 {
+        // Stay off the cell's own edges, where the end of an outline has no width.
+        let half = shape.half(y + h * (0.001 + 0.998 * i.to_f64() / 16.0))
+        let from = std.f64.max(0.5 - half, x)
+        let to = std.f64.min(0.5 + half, x + h)
+        if half > 0.0 && to - from > h * (1.0 - 1.0e-9) { hit += 2u64 } else if half > 0.0 && to > from { hit += 1u64 }
+    }
+    if hit == 0u64 { 0u64 } else if hit == 34u64 { 2u64 } else { 1u64 }
+}
+
+/// Modes in ascending order of frequency, the three rigid motions first. Shapes
+/// are scaled so that the integral of their square over the plate is 1.
+pub struct Modes {
+    pub shape: Shape
+    pub omega: Vec<f64>
+    priv cells: u64
+    priv index: Vec<u64>
+    priv n: u64
+    priv shapes: Vec<f64>
+}
+
+pub fn Modes.len(s: Modes) -> u64 { s.omega.len() }
+
+/// Displacement of one mode at a point of the plate.
+pub fn Modes.at(s: Modes, mode: u64, x: f64, y: f64) -> f64 {
+    let n = s.cells.to_f64()
+    let wide = s.cells + 3u64
+    let cx = std.num.min(std.f64.max(x * n, 0.0).to_u64(), s.cells - 1u64)
+    let cy = std.num.min(std.f64.max(y * n, 0.0).to_u64(), s.cells - 1u64)
+    let a = spline(x * n - cx.to_f64())
+    let b = spline(y * n - cy.to_f64())
+    let sum = 0.0
+    for j in 0u64..4u64 {
+        for i in 0u64..4u64 {
+            let k = s.index[(cy + j) * wide + cx + i]
+            if k != NONE { sum += a[0][i] * b[0][j] * s.shapes[mode * s.n + k] }
+        }
+    }
+    sum
+}
+
+/// Finds the modes a few steps at a time, so a page can keep drawing.
+pub struct Solver {
+    pub shape: Shape
+    priv sheet: Sheet
+    priv factor: bm_sparse_csr.SkylineFactor
+    priv n: u64
+    priv size: u64
+    // The basis and M times the basis, by rows.
+    priv v: Vec<f64>
+    priv mv: Vec<f64>
+    priv have: u64
+    priv next: u64
+    priv t: Vec<f64>
+    priv w: Vec<f64>
+    priv mw: Vec<f64>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let n = std.num.min(a.len, b.len)
+    let s = std.simd.f64x2.splat(0.0)
+    let i = 0u64
+    while i + 2u64 <= n {
+        s = std.simd.f64x2.add(s, std.simd.f64x2.mul(std.simd.f64x2.load_slice(a, i), std.simd.f64x2.load_slice(b, i)))
+        i += 2u64
+    }
+    std.simd.f64x2.reduce_add(s) + (if i < n { a[i] * b[i] } else { 0.0 })
+}
+
+/// y += k x.
+@budget(max_heap_allocs: 0)
+priv fn axpy(mut y: [f64], x: [f64], k: f64) {
+    let n = std.num.min(y.len, x.len)
+    let f = std.simd.f64x2.splat(k)
+    let i = 0u64
+    while i + 2u64 <= n {
+        std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(y, i), std.simd.f64x2.mul(f, std.simd.f64x2.load_slice(x, i))), mut y, i)
+        i += 2u64
+    }
+    if i < n { y[i] = y[i] + k * x[i] }
+}
+
+/// size is the number of basis vectors. About a third of them become modes.
+pub fn Solver.new(shape: Shape, nu: f64, cells: u64, size: u64) -> Result<Solver, bm_sparse_csr.SparseError> {
+    let sheet = Sheet.new(shape, nu, cells)?
+    let a = bm_sparse_csr.CsrMatrix { rows: sheet.k.rows, cols: sheet.k.cols, row_ptr: sheet.k.row_ptr.clone(), col_idx: sheet.k.col_idx.clone(), values: sheet.k.values.clone() }
+    for i in 0u64..a.values.len() { a.values[i] = a.values[i] + SHIFT * SHIFT * sheet.m.values[i] }
+    let factor = bm_sparse_csr.factor_skyline(a)?
+    let n = sheet.m.rows
+    let s = Solver {
+        shape,
+        sheet: move sheet,
+        factor: move factor,
+        n,
+        size,
+        v: std.Vec.filled(n * size, 0.0),
+        mv: std.Vec.filled(n * size, 0.0),
+        have: 0u64,
+        next: 0u64,
+        t: std.Vec.filled(size * size, 0.0),
+        w: std.Vec.filled(n, 0.0),
+        mw: std.Vec.filled(n, 0.0),
+    }
+    let seed = 0x9E3779B9u32
+    for _b in 0u64..BLOCK {
+        for i in 0u64..n {
+            seed ^= seed << 13u32
+            seed ^= seed >> 17u32
+            seed ^= seed << 5u32
+            s.w[i] = seed.to_f64() / 4294967296.0 - 0.5
+        }
+        // Solving once smooths the start and drops what the edge cells add.
+        bm_sparse_csr.spmv_into(s.sheet.m, s.w, mut s.mw)?
+        bm_sparse_csr.skyline_solve(s.factor, mut s.mw[..])?
+        for i in 0u64..n { s.w[i] = s.mw[i] }
+        s.keep(NONE)?
+    }
+    .Ok(s)
+}
+
+/// Remove the basis from w, record the products in column `col` and add what is
+/// left to the basis while there is room.
+priv fn Solver.keep(mut s: Solver, col: u64) -> Result<(), bm_sparse_csr.SparseError> {
+    let n = s.n
+    for _pass in 0u64..2u64 {
+        for i in 0u64..s.have {
+            let h = dot(s.mv[i * n..i * n + n], s.w[..])
+            axpy(mut s.w[..], s.v[i * n..i * n + n], -h)
+            if col != NONE { s.t[i * s.size + col] = s.t[i * s.size + col] + h }
+        }
+    }
+    if s.have == s.size { return .Ok(()) }
+    bm_sparse_csr.spmv_into(s.sheet.m, s.w, mut s.mw)?
+    let r = std.f64.sqrt(std.f64.max(dot(s.w[..], s.mw[..]), 0.0))
+    if !(r > 0.0) { return .Err(.ZeroPivot) }
+    let at = s.have * n
+    for i in 0u64..n {
+        s.v[at + i] = s.w[i] / r
+        s.mv[at + i] = s.mw[i] / r
+    }
+    if col != NONE { s.t[s.have * s.size + col] = r }
+    s.have += 1u64
+    .Ok(())
+}
+
+pub fn Solver.done(s: Solver) -> bool { s.next == s.size }
+
+/// Share of the work that is finished.
+pub fn Solver.progress(s: Solver) -> f64 { s.next.to_f64() / s.size.to_f64() }
+
+/// One Lanczos step.
+pub fn Solver.step(mut s: Solver) -> Result<(), bm_sparse_csr.SparseError> {
+    if s.done() { return .Ok(()) }
+    let at = s.next * s.n
+    for i in 0u64..s.n { s.w[i] = s.mv[at + i] }
+    bm_sparse_csr.skyline_solve(s.factor, mut s.w[..])?
+    s.keep(s.next)?
+    s.next += 1u64
+    .Ok(())
+}
+
+/// The lowest `count` modes, once every step is done.
+pub fn Solver.finish(move s: Solver, count: u64) -> Option<Modes> {
+    if !s.done() || count > s.size { return .None }
+    let z = s.size
+    let flat: Vec<f64> = []
+    for i in 0u64..z { for j in 0u64..z { flat.push(0.5 * (s.t[i * z + j] + s.t[j * z + i])) } }
+    let .Ok(t) = bm_linalg_dense.Matrix.from_vec(z, z, flat) else { return .None }
+    let .Ok(e) = bm_linalg_dense.eig_symmetric_ql(t) else { return .None }
+    let omega: Vec<f64> = []
+    let shapes: Vec<f64> = std.Vec.filled(count * s.n, 0.0)
+    for k in 0u64..count {
+        let row = z - 1u64 - k
+        let theta = e.values[row]
+        if !(theta > 0.0) { return .None }
+        omega.push(std.f64.sqrt(std.f64.max(1.0 / theta - SHIFT * SHIFT, 0.0)))
+        for j in 0u64..z { axpy(mut shapes[k * s.n..(k + 1u64) * s.n], s.v[j * s.n..(j + 1u64) * s.n], e.vectors.data[row * z + j]) }
+    }
+    .Some(Modes { shape: s.shape, omega: move omega, cells: s.sheet.cells, index: move s.sheet.index, n: s.n, shapes: move shapes })
+}
+
+/// Solve in one go.
+pub fn solve(shape: Shape, nu: f64, cells: u64, size: u64, count: u64) -> Option<Modes> {
+    let .Ok(s) = Solver.new(shape, nu, cells, size) else { return .None }
+    while !s.done() { if s.step() is .Err(_e) { return .None } }
+    s.finish(count)
+}
