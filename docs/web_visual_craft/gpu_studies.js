@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2212,6 +2212,77 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 22 GPU load failed:", e); }
+
+  // Study 23 (id=22): Radiant Fissure — Arterial Fiber Vortex, Carved Obsidian Rift,
+  // Topographic Contour Reaching Hands & Refractive Crimson Ocular Core
+  try {
+    const code = await fetchWgsl("./study_23_radiant_fissure.wgsl");
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_fibers_bg", label: "s23-bg" });
+    const fiberPipe = stage.createPipeline(code, {
+      vsEntry: "vs_fiber",
+      fsEntry: "fs_fiber",
+      label: "s23-fiber",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+    });
+    const centerPipe = stage.createPipeline(code, {
+      vsEntry: "vs_quad",
+      fsEntry: "fs_center",
+      label: "s23-center",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+    });
+    const emberPipe = stage.createPipeline(code, {
+      vsEntry: "vs_ember",
+      fsEntry: "fs_ember",
+      additive: true,
+      label: "s23-ember",
+    });
+
+    let cached = null;
+    let bgBG = null, fiberBG = null, centerBG = null, emberBG = null;
+    registry.set(22, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0024,
+        selectiveBloom: true,
+        bloomThreshold: 0.94,
+        bloomStrength: 0.20,
+        caStrength: 0.00032,
+        exposure: 0.98,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          fiberBG = dev.createBindGroup({ layout: fiberPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          centerBG = dev.createBindGroup({ layout: centerPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: sceneView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0.0002, g: 0.0001, b: 0.00015, a: 0.0 },
+          }],
+        });
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        p.setPipeline(fiberPipe); p.setBindGroup(0, fiberBG); p.draw(6, 10800);
+        p.setPipeline(centerPipe); p.setBindGroup(0, centerBG); p.draw(3);
+        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 220);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 23 GPU load failed:", e); }
 
   return registry;
 }
