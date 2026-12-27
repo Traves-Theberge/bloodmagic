@@ -166,7 +166,7 @@
     { slug: "web_vector_studio", title: "Vector Studio", pkg: "bm_vector", desc: "Earcut polygon triangulation, gradients and icons." },
     { slug: "web_voice_vqe", title: "Voice VQE Lab", pkg: "bm_audio_vqe", desc: "Compare voice quality, track pitch and formants, and test a simulated microphone array and routing matrix." },
     { slug: "web_vfx_icons", title: "Materials & VFX Studio", pkg: "bm_materials", desc: "Procedural PBR materials, GPU particle/ribbon swarm, rubber-band spring lab & analytical SDF vector icons." },
-    { slug: "web_visual_craft", title: "Visual Craft Studio", pkg: "bm_visual_craft", desc: "Pure Blood procedural visual-craft studies (Thermal Topographic Bezel, Chromatic Filament Torus, Gravity Dot Field) with an in-kernel pixel-diff evaluator and 2.4x thermal heatmap." },
+    { slug: "web_visual_craft", title: "Visual Craft Studio", pkg: "bm_visual_craft", desc: "Eight pure Blood procedural studies (Thermal Bezel, Filament Torus, Gravity Field, Crimson Vortex, Op-Art Corridor, Singularity Plume, Gyro Armillary, Chromatic Knot) with an in-kernel pixel-diff evaluator and 2.4x thermal heatmap." },
     { slug: "web_xpbd_motion", title: "Physics & Motion Studio", pkg: "bm_xpbd", desc: "XPBD cloth/collider, Motion FSM, Gray-Scott reaction-diffusion & window.__bloodmagic." }
   ];
 

@@ -1712,17 +1712,17 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
     id: "visual_craft",
     cmdId: 85,
     name: "Visual Craft Studio",
-    tag: "ISO-CONTOUR / BRISTLE-TORUS / GRAVITY-LATTICE / DIFF-HM",
+    tag: "CONTOUR / TORUS / LATTICE / VORTEX / OP-ART / SINGULARITY / ARMILLARY / KNOT",
     primitive: "bm_visual_craft",
-    wasmSize: "49.8 KB",
-    wasmBytes: "51,032 B",
+    wasmSize: "68.6 KB",
+    wasmBytes: "70,208 B",
     gpuMs: "Pure WASM",
-    wgslLines: "Analytical AA 36-level iso-contours + dual-radius bloom + 3,200 alternating radial bristles + 236x112 perspective lattice + 2.4x diff evaluator",
+    wgslLines: "8 pure-Blood procedural studies (analytical AA contours, 3,200 bristles, 236x112 lattice, vortex sigils, log-op corridor, stipple singularity, Z-buf wireframe, RGB knot) + 2.4x diff evaluator",
     href: "./web_visual_craft/",
-    tagline: "Three pure zero-import Blood procedural craft studies (Thermal Topographic Bezel, Chromatic Filament Torus, Gravity Dot Field) paired with an in-kernel quantitative pixel-diff evaluator and 2.4x thermal diff heatmap.",
-    guarantees: "caps: [] · 0 WASM imports · 11 exports · 49.8 KB · live diff heatmap",
-    code: `// web_visual_craft — pure Blood studies + live diff heatmap
-vc_render(0, 378, 672, 0, 1.0, 1.0, 1.0); vc_eval_diff(180, 320);`
+    tagline: "Eight pure zero-import Blood procedural craft studies (Thermal Topographic Bezel, Chromatic Filament Torus, Gravity Dot Field, Crimson Vortex Astrolabe, Op-Art Perspective Corridor, Singularity Plume, Gyro Armillary, Chromatic Caustic Knot) paired with an in-kernel quantitative pixel-diff evaluator and 2.4x thermal diff heatmap.",
+    guarantees: "caps: [] · 0 WASM imports · 11 exports · 68.6 KB · 8 studies + live diff heatmap",
+    code: `// web_visual_craft — 8 pure Blood studies + live diff heatmap
+vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }
 ];
 // Keep a selection of interactive instruments near the front.
