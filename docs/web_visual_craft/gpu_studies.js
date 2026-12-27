@@ -260,5 +260,145 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 08 GPU load failed:", e); }
 
+  // Study 09 (id=8): Radial Check Vortex (4x RGSS scalloped polar checkerboard illusion)
+  try {
+    const code = await fetchWgsl("./study_09_radial_check_vortex.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s09-vortex" });
+    let cached = null, bg = null;
+    registry.set(8, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.004, g: 0.004, b: 0.005, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 09 GPU load failed:", e); }
+
+  // Study 10 (id=9): Mycelial Dial
+  try {
+    const code = await fetchWgsl("./study_10_mycelial_dial.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s10-mycelial" });
+    let cached = null, bg = null;
+    registry.set(9, {
+      gpu: [720, 720],
+      gpuHi: [1024, 1024],
+      evalSize: [480, 480],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.003, g: 0.004, b: 0.006, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 10 GPU load failed:", e); }
+
+  // Study 11 (id=10): Glyph Matrix
+  try {
+    const code = await fetchWgsl("./study_11_glyph_matrix.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s11-glyphs" });
+    let cached = null, bg = null;
+    registry.set(10, {
+      gpu: [720, 720],
+      gpuHi: [1024, 1024],
+      evalSize: [480, 480],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.003, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 11 GPU load failed:", e); }
+
+  // Study 12 (id=11): Crimson Void Eye
+  try {
+    const code = await fetchWgsl("./study_12_crimson_void_eye.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s12-eye" });
+    let cached = null, bg = null;
+    registry.set(11, {
+      gpu: [512, 762],
+      gpuHi: [768, 1144],
+      evalSize: [360, 536],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.004, g: 0.002, b: 0.006, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 12 GPU load failed:", e); }
+
+  // Study 13 (id=12): Relic Compass
+  try {
+    const code = await fetchWgsl("./study_13_relic_compass.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s13-compass" });
+    let cached = null, bg = null;
+    registry.set(12, {
+      gpu: [504, 896],
+      gpuHi: [756, 1344],
+      evalSize: [360, 640],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.02, g: 0.004, b: 0.004, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 13 GPU load failed:", e); }
+
+  // Study 14 (id=13): Crimson Crest
+  try {
+    const code = await fetchWgsl("./study_14_crimson_crest.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s14-crest" });
+    let cached = null, bg = null;
+    registry.set(13, {
+      gpu: [512, 718],
+      gpuHi: [768, 1076],
+      evalSize: [360, 504],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.0025, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 14 GPU load failed:", e); }
+
+  // Study 15 (id=14): Hypnotic Spiral
+  try {
+    const code = await fetchWgsl("./study_15_hypnotic_spiral.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s15-spiral" });
+    let cached = null, bg = null;
+    registry.set(14, {
+      gpu: [720, 720],
+      gpuHi: [1000, 1000],
+      evalSize: [480, 480],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.003, g: 0.003, b: 0.003, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 15 GPU load failed:", e); }
+
   return registry;
 }
