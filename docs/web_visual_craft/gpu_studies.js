@@ -3085,6 +3085,82 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 33 GPU load failed:", e); }
 
+  // Study 32 (id=31): Obsidian Veil Bloom (2-pass half-res ash smoke + MRT r8unorm bloom mask + 8 violet slit eyes)
+  try {
+    const code = await fetchWgsl("./study_32_obsidian_veil_bloom.wgsl");
+    const smokePipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_smoke", stdlib: true, label: "s32-smoke" });
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s32-veil-bloom-mrt",
+    });
+    let smoke = null, cachedU = null, cachedSmokeV = null, smokeBG = null, mainBG = null;
+    registry.set(31, {
+      gpu: [512, 856],
+      gpuHi: [766, 1280],
+      evalSize: [360, 602],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.010,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.78,
+        bloomStrength: 0.34,
+        anamorphicGlare: 0.04,
+        caStrength: 0.00040,
+        exposure: 1.00,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const sw = Math.max(16, Math.round(rw * 0.5));
+        const sh = Math.max(16, Math.round(rh * 0.5));
+        if (!smoke || smoke.width !== sw || smoke.height !== sh) {
+          smoke?.destroy();
+          smoke = stage.createSmokeTarget(0.5);
+          cachedSmokeV = null;
+        }
+        const maskView = stage.getBloomMaskView();
+        const smokeOut = smoke.writeView;
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          smokeBG = dev.createBindGroup({
+            layout: smokePipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          cachedSmokeV = null;
+        }
+        if (cachedSmokeV !== smokeOut) {
+          cachedSmokeV = smokeOut;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: smokeOut },
+            ],
+          });
+        }
+        const p0 = enc.beginRenderPass({
+          colorAttachments: [{ view: smokeOut, loadOp: "clear", storeOp: "store", clearValue: { r: 0.02, g: 0.02, b: 0.02, a: 1 } }],
+        });
+        p0.setPipeline(smokePipe); p0.setBindGroup(0, smokeBG); p0.draw(3); p0.end();
+
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.001, g: 0.001, b: 0.001, a: 0 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p1.setPipeline(mainPipe); p1.setBindGroup(0, mainBG); p1.draw(3); p1.end();
+      },
+    });
+  } catch (e) { console.warn("Study 32 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
