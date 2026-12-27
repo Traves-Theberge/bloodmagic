@@ -508,3 +508,353 @@ pub fn pack_sparkline_buffers(
         point_count: points.len().to_u32(),
     })
 }
+
+/// Maximum `UiArc` records permitted in a single radial gauge/arc batch.
+pub const MAX_ARCS_PER_PANEL: u64 = 256u64
+/// Maximum `UiBevel` records permitted in a single 9-slice bevel batch.
+pub const MAX_BEVELS_PER_PANEL: u64 = 256u64
+/// Exact serialized byte size of `UiArc` (64 bytes, `[[buffer(8)]]`).
+pub const PACKED_ARC_BYTES: u64 = 64u64
+/// Exact serialized byte size of `UiBevel` (64 bytes, `[[buffer(9)]]`).
+pub const PACKED_BEVEL_BYTES: u64 = 64u64
+/// `UiArc.flags` bit enabling rounded semicircular arc endcaps.
+pub const ARC_FLAG_ROUND_CAP: u32 = 1u32
+/// `UiArc.flags` bit enabling packed scissor clipping (`clip_x`, `clip_y`).
+pub const ARC_FLAG_CLIP: u32 = 2u32
+/// `UiBevel.flags` bit enabling packed scissor clipping (`clip_x`, `clip_y`).
+pub const BEVEL_FLAG_CLIP: u32 = 1u32
+priv const PRIM_MAX_ARC_SWEEP_RAD: f64 = 6.283186f64
+
+/// Fail-closed validation error returned when compiling or packing `UiArc` / `UiBevel` batches.
+@derive(Copy, Eq, Show)
+pub enum PanelShapeError {
+    InvalidPanelSize,
+    InvalidScissor,
+    OutOfBoundsRecord,
+    InvalidRecordValue,
+    TooManyArcs,
+    TooManyBevels,
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn PanelShapeError.code(err: PanelShapeError) -> str {
+    match err {
+        .InvalidPanelSize => "invalid_panel_size",
+        .InvalidScissor => "invalid_scissor",
+        .OutOfBoundsRecord => "out_of_bounds_record",
+        .InvalidRecordValue => "invalid_record_value",
+        .TooManyArcs => "too_many_arcs",
+        .TooManyBevels => "too_many_bevels",
+    }
+}
+
+priv fn shape_map_err(err: PanelPrimitiveError) -> PanelShapeError {
+    match err {
+        .InvalidPanelSize => .InvalidPanelSize,
+        .InvalidScissor => .InvalidScissor,
+        .OutOfBoundsRecord => .OutOfBoundsRecord,
+        _ => .InvalidRecordValue,
+    }
+}
+
+priv fn shape_validate_logical_dims(logical_w: u32, logical_h: u32) -> Result<(), PanelShapeError> {
+    match prim_validate_logical_dims(logical_w, logical_h) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(shape_map_err(e)),
+    }
+}
+
+priv fn shape_validate_packed_clip(clip_x: u32, clip_y: u32) -> Result<(), PanelShapeError> {
+    match prim_validate_packed_clip(clip_x, clip_y) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(shape_map_err(e)),
+    }
+}
+
+/// GPU-instanced anti-aliased radial gauge/arc matching `MSL_PANEL_RASTER_LIB` `[[buffer(8)]]` (64B).
+/// `fill_rgba` and `track_rgba` are premultiplied RGBA8.
+@derive(Copy)
+pub struct UiArc {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub radius: f32,
+    pub thickness: f32,
+    pub start_angle: f32,
+    pub sweep_angle: f32,
+    pub fill_rgba: u32,
+    pub track_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+    pub pad3: u32,
+    pub pad4: u32,
+}
+
+/// Constructs a radial gauge/arc descriptor.
+pub fn UiArc.new(
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    thickness: f32,
+    start_angle: f32,
+    sweep_angle: f32,
+    fill_rgba: u32,
+    track_rgba: u32,
+    round_cap: bool,
+) -> UiArc {
+    UiArc {
+        center_x: center_x,
+        center_y: center_y,
+        radius: radius,
+        thickness: thickness,
+        start_angle: start_angle,
+        sweep_angle: sweep_angle,
+        fill_rgba: fill_rgba,
+        track_rgba: track_rgba,
+        flags: if round_cap { ARC_FLAG_ROUND_CAP } else { 0u32 },
+        clip_x: 0u32,
+        clip_y: 0u32,
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+        pad3: 0u32,
+        pad4: 0u32,
+    }
+}
+
+/// Returns a copy of `a` with packed scissor clipping enabled for `[x, x + w] x [y, y + h]`.
+pub fn UiArc.with_clip(a: UiArc, x: f32, y: f32, w: f32, h: f32) -> UiArc {
+    UiArc {
+        center_x: a.center_x,
+        center_y: a.center_y,
+        radius: a.radius,
+        thickness: a.thickness,
+        start_angle: a.start_angle,
+        sweep_angle: a.sweep_angle,
+        fill_rgba: a.fill_rgba,
+        track_rgba: a.track_rgba,
+        flags: a.flags | ARC_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+        pad3: 0u32,
+        pad4: 0u32,
+    }
+}
+
+/// Validates radial gauge/arc geometry, finite sweep range, flags, bounds, and optional scissor clip.
+pub fn validate_arc(a: UiArc, logical_w: u32, logical_h: u32) -> Result<(), PanelShapeError> {
+    shape_validate_logical_dims(logical_w, logical_h)?
+    if !prim_finite_f32(a.center_x) || !prim_finite_f32(a.center_y)
+        || !prim_finite_f32(a.radius) || !prim_finite_f32(a.thickness)
+        || !prim_finite_f32(a.start_angle) || !prim_finite_f32(a.sweep_angle)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    let sweep_abs = if a.sweep_angle < 0.0f32 { -a.sweep_angle.to_f64() } else { a.sweep_angle.to_f64() }
+    if a.radius <= 0.0f32 || a.thickness <= 0.0f32
+        || a.thickness.to_f64() > a.radius.to_f64() * 2.0f64
+        || sweep_abs > PRIM_MAX_ARC_SWEEP_RAD
+        || a.flags > (ARC_FLAG_ROUND_CAP | ARC_FLAG_CLIP)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (a.flags & ARC_FLAG_CLIP) != 0u32 {
+        shape_validate_packed_clip(a.clip_x, a.clip_y)?
+    }
+    let outer = a.radius.to_f64() + a.thickness.to_f64() * 0.5f64 + PRIM_STROKE_AA_PAD_LOGICAL
+    if !prim_overlaps_panel(
+        a.center_x.to_f64() - outer,
+        a.center_y.to_f64() - outer,
+        a.center_x.to_f64() + outer,
+        a.center_y.to_f64() + outer,
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+/// Validates and packs `arcs` into a little-endian buffer matching `[[buffer(8)]]` (64B each).
+pub fn pack_arcs(
+    arcs: [UiArc],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<std.bytes.Bytes, PanelShapeError> {
+    shape_validate_logical_dims(logical_w, logical_h)?
+    if arcs.len() > MAX_ARCS_PER_PANEL {
+        return .Err(.TooManyArcs)
+    }
+    let out = std.bytes.Bytes.with_capacity(arcs.len() * PACKED_ARC_BYTES)
+    for i in 0u64..arcs.len() {
+        let a = arcs[i]
+        validate_arc(a, logical_w, logical_h)?
+        prim_push_f32_le(mut out, a.center_x)
+        prim_push_f32_le(mut out, a.center_y)
+        prim_push_f32_le(mut out, a.radius)
+        prim_push_f32_le(mut out, a.thickness)
+        prim_push_f32_le(mut out, a.start_angle)
+        prim_push_f32_le(mut out, a.sweep_angle)
+        prim_push_u32_le(mut out, a.fill_rgba)
+        prim_push_u32_le(mut out, a.track_rgba)
+        prim_push_u32_le(mut out, a.flags)
+        prim_push_u32_le(mut out, a.clip_x)
+        prim_push_u32_le(mut out, a.clip_y)
+        prim_push_u32_le(mut out, a.pad0)
+        prim_push_u32_le(mut out, a.pad1)
+        prim_push_u32_le(mut out, a.pad2)
+        prim_push_u32_le(mut out, a.pad3)
+        prim_push_u32_le(mut out, a.pad4)
+    }
+    .Ok(move out)
+}
+
+/// GPU-instanced 9-slice anodized gunmetal bevel panel matching `MSL_PANEL_RASTER_LIB` `[[buffer(9)]]` (64B).
+/// All colors are premultiplied RGBA8.
+@derive(Copy)
+pub struct UiBevel {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub corner_radius: f32,
+    pub bevel_width: f32,
+    pub base_rgba: u32,
+    pub highlight_rgba: u32,
+    pub shadow_rgba: u32,
+    pub trim_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+/// Constructs a 9-slice anodized gunmetal bevel panel descriptor.
+pub fn UiBevel.new(
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    corner_radius: f32,
+    bevel_width: f32,
+    base_rgba: u32,
+    highlight_rgba: u32,
+    shadow_rgba: u32,
+    trim_rgba: u32,
+) -> UiBevel {
+    UiBevel {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        corner_radius: corner_radius,
+        bevel_width: bevel_width,
+        base_rgba: base_rgba,
+        highlight_rgba: highlight_rgba,
+        shadow_rgba: shadow_rgba,
+        trim_rgba: trim_rgba,
+        flags: 0u32,
+        clip_x: 0u32,
+        clip_y: 0u32,
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+    }
+}
+
+/// Returns a copy of `b` with packed scissor clipping enabled for `[x, x + w] x [y, y + h]`.
+pub fn UiBevel.with_clip(b: UiBevel, x: f32, y: f32, w: f32, h: f32) -> UiBevel {
+    UiBevel {
+        rect_x: b.rect_x,
+        rect_y: b.rect_y,
+        rect_w: b.rect_w,
+        rect_h: b.rect_h,
+        corner_radius: b.corner_radius,
+        bevel_width: b.bevel_width,
+        base_rgba: b.base_rgba,
+        highlight_rgba: b.highlight_rgba,
+        shadow_rgba: b.shadow_rgba,
+        trim_rgba: b.trim_rgba,
+        flags: b.flags | BEVEL_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+    }
+}
+
+/// Validates 9-slice bevel geometry, flags, panel bounds overlap, and optional scissor clip.
+pub fn validate_bevel(b: UiBevel, logical_w: u32, logical_h: u32) -> Result<(), PanelShapeError> {
+    shape_validate_logical_dims(logical_w, logical_h)?
+    if !prim_finite_f32(b.rect_x) || !prim_finite_f32(b.rect_y)
+        || !prim_finite_f32(b.rect_w) || !prim_finite_f32(b.rect_h)
+        || !prim_finite_f32(b.corner_radius) || !prim_finite_f32(b.bevel_width)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if b.rect_w < 0.0f32 || b.rect_h < 0.0f32
+        || b.corner_radius < 0.0f32 || b.bevel_width < 0.0f32
+        || b.flags > BEVEL_FLAG_CLIP
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (b.flags & BEVEL_FLAG_CLIP) != 0u32 {
+        shape_validate_packed_clip(b.clip_x, b.clip_y)?
+    }
+    if b.rect_w > 0.0f32 && b.rect_h > 0.0f32 {
+        if !prim_overlaps_panel(
+            b.rect_x.to_f64(),
+            b.rect_y.to_f64(),
+            b.rect_x.to_f64() + b.rect_w.to_f64(),
+            b.rect_y.to_f64() + b.rect_h.to_f64(),
+            logical_w,
+            logical_h,
+        ) {
+            return .Err(.OutOfBoundsRecord)
+        }
+    }
+    .Ok(())
+}
+
+/// Validates and packs `bevels` into a little-endian buffer matching `[[buffer(9)]]` (64B each).
+pub fn pack_bevels(
+    bevels: [UiBevel],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<std.bytes.Bytes, PanelShapeError> {
+    shape_validate_logical_dims(logical_w, logical_h)?
+    if bevels.len() > MAX_BEVELS_PER_PANEL {
+        return .Err(.TooManyBevels)
+    }
+    let out = std.bytes.Bytes.with_capacity(bevels.len() * PACKED_BEVEL_BYTES)
+    for i in 0u64..bevels.len() {
+        let b = bevels[i]
+        validate_bevel(b, logical_w, logical_h)?
+        prim_push_f32_le(mut out, b.rect_x)
+        prim_push_f32_le(mut out, b.rect_y)
+        prim_push_f32_le(mut out, b.rect_w)
+        prim_push_f32_le(mut out, b.rect_h)
+        prim_push_f32_le(mut out, b.corner_radius)
+        prim_push_f32_le(mut out, b.bevel_width)
+        prim_push_u32_le(mut out, b.base_rgba)
+        prim_push_u32_le(mut out, b.highlight_rgba)
+        prim_push_u32_le(mut out, b.shadow_rgba)
+        prim_push_u32_le(mut out, b.trim_rgba)
+        prim_push_u32_le(mut out, b.flags)
+        prim_push_u32_le(mut out, b.clip_x)
+        prim_push_u32_le(mut out, b.clip_y)
+        prim_push_u32_le(mut out, b.pad0)
+        prim_push_u32_le(mut out, b.pad1)
+        prim_push_u32_le(mut out, b.pad2)
+    }
+    .Ok(move out)
+}
