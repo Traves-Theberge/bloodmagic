@@ -2903,6 +2903,188 @@ export async function loadGpuStudies(stage) {
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
 
+  // Study 33 (id=32): Astral Void Hand (CD-33: bloomMask MRT + subtle anamorphic glare + 2,800 instanced lensed stars & wrist bokeh)
+  try {
+    const code = await fetchWgsl("./study_33_astral_void_hand.wgsl");
+    const addBlend = {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    };
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s33-void-hand-main",
+    });
+    const starPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_star",
+      fsEntry: "fs_star",
+      stdlib: true,
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat, blend: addBlend }, { format: "r8unorm", blend: addBlend }],
+      label: "s33-void-hand-stars",
+    });
+
+    // Deterministic mulberry32 starfield & cosmic dust generator (8 floats per star: pos_sz, col_kp)
+    let seed = 0x33a57a17;
+    const rng = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const starData = [];
+    const pushStar = (x, y, z, sz, r, g, b, kind, phase) => {
+      starData.push(x, y, z, sz, r, g, b, kind + Math.min(0.999, Math.max(0, phase)));
+    };
+    const aspect = 888 / 1080;
+
+    // Layer 0: Deep obsidian cosmos pinpoint stars (1,950 crisp specks)
+    for (let i = 0; i < 1950; i++) {
+      const x = (rng() - 0.5) * aspect;
+      const y = rng() - 0.5;
+      const mag = Math.pow(rng(), 4.2);
+      const sz = 0.00085 + mag * 0.0022;
+      const lum = 0.24 + mag * 2.8;
+      const tint = rng();
+      let cr = 0.90, cg = 0.94, cb = 1.0;
+      if (tint < 0.22) { cr = 0.62; cg = 0.78; cb = 1.0; }
+      else if (tint > 0.93) { cr = 1.0; cg = 0.80; cb = 0.66; }
+      pushStar(x, y, 0.0, sz, cr * lum, cg * lum, cb * lum, 0, rng());
+    }
+
+    // Layer 1: Fingertip & thumb interior jeweled pinpoint stars + palm stardust + thenar copper pocket
+    const tipCenters = [
+      [-0.212, 0.142, 0.028, 86],
+      [-0.170, 0.244, 0.032, 102],
+      [-0.114, 0.338, 0.033, 118],
+      [-0.028, 0.330, 0.033, 118],
+      [ 0.074, 0.295, 0.026, 74],
+    ];
+    for (const [cx, cy, rad, cnt] of tipCenters) {
+      for (let i = 0; i < cnt; i++) {
+        const a = rng() * Math.PI * 2;
+        const rr = Math.sqrt(rng()) * rad * 0.94;
+        const mag = Math.pow(rng(), 2.8);
+        const lum = 0.65 + mag * 4.4;
+        pushStar(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, 0.05, 0.00105 + mag * 0.0021, 0.88 * lum, 0.94 * lum, 1.06 * lum, 1, rng());
+      }
+    }
+    // Finger shafts & palm stardust
+    for (let i = 0; i < 560; i++) {
+      const a = rng() * Math.PI * 2;
+      const rr = 0.085 + Math.sqrt(rng()) * 0.160;
+      const x = -0.022 + Math.cos(a) * rr * 0.85;
+      const y = 0.022 + Math.sin(a) * rr * 1.15;
+      const mag = Math.pow(rng(), 3.0);
+      const lum = 0.55 + mag * 3.8;
+      pushStar(x, y, 0.02, 0.00095 + mag * 0.0021, 0.86 * lum, 0.93 * lum, 1.08 * lum, 1, rng());
+    }
+    // Thenar warm copper-amber / pearl jewel sparks inside dark right palm pocket
+    for (let i = 0; i < 210; i++) {
+      const a = rng() * Math.PI * 2;
+      const rr = Math.sqrt(rng()) * 0.062;
+      const x = 0.088 + Math.cos(a) * rr * 0.78;
+      const y = -0.054 + Math.sin(a) * rr * 1.10;
+      const mag = Math.pow(rng(), 2.3);
+      const lum = 0.85 + mag * 4.6;
+      const warm = rng() < 0.56;
+      const cr = warm ? 1.25 : 0.92;
+      const cg = warm ? 0.50 + rng() * 0.25 : 0.95;
+      const cb = warm ? 0.24 + rng() * 0.18 : 1.06;
+      pushStar(x, y, 0.04, 0.0010 + mag * 0.0022, cr * lum, cg * lum, cb * lum, 1, rng());
+    }
+
+    // Layer 2: Orbiting vortex stardust drawn inward toward event horizon (340)
+    for (let i = 0; i < 340; i++) {
+      const a = rng() * Math.PI * 2;
+      const rr = 0.09 + rng() * 0.13;
+      const mag = Math.pow(rng(), 3.0);
+      const lum = 0.50 + mag * 3.4;
+      pushStar(-0.018 + Math.cos(a) * rr, 0.048 + Math.sin(a) * rr, 0.03, 0.00095 + mag * 0.0021, 0.88 * lum, 0.94 * lum, 1.06 * lum, 2, rng());
+    }
+
+    // Layer 3: Dissolving wrist trail — dense sharp micro-stars + delicate small chromatic bokeh (540)
+    for (let i = 0; i < 540; i++) {
+      const isLeft = rng() < 0.22;
+      let x, y;
+      if (isLeft) {
+        const s0 = rng();
+        x = -0.14 - s0 * 0.19 + (rng() - 0.5) * 0.075;
+        y = -0.22 - s0 * 0.15 + (rng() - 0.5) * 0.068;
+      } else {
+        const s0 = rng();
+        x = 0.03 + s0 * 0.36 + (rng() - 0.5) * 0.15;
+        y = -0.18 - s0 * 0.32 + (rng() - 0.5) * 0.10;
+      }
+      const isBokeh = rng() < 0.24;
+      const sz = isBokeh ? (0.0040 + rng() * 0.0044) : (0.00105 + Math.pow(rng(), 2.8) * 0.0024);
+      const lum = isBokeh ? (0.48 + rng() * 1.15) : (0.72 + Math.pow(rng(), 2.2) * 3.5);
+      const pick = rng();
+      let cr = 0.94, cg = 0.96, cb = 1.06;
+      if (pick < 0.25) { cr = 1.08; cg = 0.48; cb = 0.82; }       // rose-magenta bokeh
+      else if (pick < 0.42) { cr = 0.72; cg = 0.54; cb = 1.12; }  // soft violet
+      else if (pick < 0.56) { cr = 1.08; cg = 0.66; cb = 0.52; }  // warm peach spark
+      else if (pick < 0.72) { cr = 0.60; cg = 0.82; cb = 1.12; }  // glacial cyan-blue
+      pushStar(x, y, 0.0, sz, cr * lum, cg * lum, cb * lum, 3, rng());
+    }
+
+    const starCount = starData.length / 8;
+    const starBuf = stage.createStorageBuffer(starData.length * 4, new Float32Array(starData));
+    let cachedU = null, bgMain = null, bgStar = null;
+
+    registry.set(32, {
+      gpu: [640, 778],
+      gpuHi: [888, 1080],
+      evalSize: [424, 516],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0030,
+        bloomMaskMrt: true,
+        anamorphicGlare: 0.08,
+        bloomThreshold: 1.15,
+        bloomStrength: 0.22,
+        caStrength: 0.00045,
+        exposure: 1.04,
+        agxLook: 0,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          bgMain = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          bgStar = dev.createBindGroup({
+            layout: starPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: { buffer: starBuf } },
+            ],
+          });
+        }
+        const maskView = stage.getBloomMaskView();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00022, g: 0.00024, b: 0.00042, a: 0.0 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } },
+          ],
+        });
+        p.setPipeline(mainPipe);
+        p.setBindGroup(0, bgMain);
+        p.draw(3);
+        p.setPipeline(starPipe);
+        p.setBindGroup(0, bgStar);
+        p.draw(6, starCount);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 33 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
