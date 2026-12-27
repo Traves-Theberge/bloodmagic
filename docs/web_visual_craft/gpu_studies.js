@@ -4451,6 +4451,209 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 41 GPU load failed:", e); }
 
+  // Study 40 (id=39): Cosmic Nebula Vessel (MRT r8unorm bloom mask + instanced starfield & diffraction stars + anamorphic glare)
+  try {
+    const code = await fetchWgsl("./study_40_cosmic_nebula_vessel.wgsl");
+    const addBlend = {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    };
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s40-nebula-vessel-mrt",
+    });
+    const starPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_stars",
+      fsEntry: "fs_stars",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat, blend: addBlend }, { format: "r8unorm", blend: addBlend }],
+      label: "s40-nebula-stars",
+    });
+
+    // Deterministic seeded PRNG for 820 stars/embers/orbital knots/diffraction spikes
+    let seed = 4013907;
+    const rnd = () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const starCount = 1480;
+    const starArr = new Float32Array(starCount * 8);
+    const pushStar = (idx, x, y, sz, kind, r, g, b, inten) => {
+      const o = idx * 8;
+      starArr[o] = x; starArr[o + 1] = y; starArr[o + 2] = sz; starArr[o + 3] = kind;
+      starArr[o + 4] = r; starArr[o + 5] = g; starArr[o + 6] = b; starArr[o + 7] = inten;
+    };
+    const inFaceMask = (x, y) => ((x / 0.030) ** 2 + ((y - 0.336) / 0.038) ** 2) < 1.0;
+    const bodySegs = [
+      [0.0, 0.37, 0.0, 0.41, 0.050],
+      [0.0, 0.24, 0.0, 0.02, 0.064],
+      [-0.08, 0.23, -0.25, 0.07, 0.020],
+      [0.08, 0.23, 0.25, 0.07, 0.020],
+      [-0.044, -0.02, -0.038, -0.22, 0.038],
+      [-0.038, -0.23, -0.025, -0.43, 0.022],
+      [0.040, -0.02, 0.028, -0.22, 0.034],
+      [0.028, -0.23, 0.007, -0.39, 0.019],
+    ];
+    let si = 0;
+    // 920 crisp internal body pinpoint stars (excluding shadowed obsidian face mask!)
+    while (si < 920) {
+      const seg = bodySegs[Math.floor(rnd() * bodySegs.length)];
+      const tt = rnd();
+      const bx = seg[0] + (seg[2] - seg[0]) * tt;
+      const by = seg[1] + (seg[3] - seg[1]) * tt;
+      const ang = rnd() * Math.PI * 2;
+      const rad = Math.sqrt(rnd()) * seg[4] * 1.10;
+      const sx = bx + Math.cos(ang) * rad;
+      const sy = by + Math.sin(ang) * rad;
+      if (inFaceMask(sx, sy)) continue;
+      const palettePick = rnd();
+      let r = 0.92, g = 0.96, b = 1.18;
+      if (palettePick < 0.22) { r = 1.55; g = 0.92; b = 0.38; }
+      else if (palettePick < 0.40) { r = 0.52; g = 0.95; b = 1.50; }
+      else if (palettePick < 0.52) { r = 1.25; g = 0.48; b = 0.88; }
+      pushStar(si++, sx, sy, 0.0008 + rnd() * 0.0018, 0.05 + rnd() * 0.9, r, g, b, 0.42 + Math.pow(rnd(), 2.5) * 3.1);
+    }
+    // 284 ambient deep-space stars flanking figure (excluding face mask & bottom-right watermark corner)
+    while (si < 1204) {
+      const x = (rnd() * 2 - 1) * 0.35;
+      const y = (rnd() * 2 - 1) * 0.42;
+      if (Math.hypot(x / 0.35, y / 0.43) > 1.04) continue;
+      if (x > 0.19 && y < -0.22) continue;
+      if (inFaceMask(x, y)) continue;
+      const pick = rnd();
+      const col = pick < 0.32 ? [0.72, 0.92, 1.40] : pick < 0.50 ? [1.30, 0.92, 0.58] : [1.0, 1.0, 1.08];
+      pushStar(si++, x, y, 0.0008 + rnd() * 0.0017, 0.05 + rnd() * 0.9, col[0], col[1], col[2], 0.24 + Math.pow(rnd(), 2.6) * 2.1);
+    }
+    // 164 plume ember motes
+    const plumeAnchors = [
+      [-0.120, 0.252, 0.088, 0.052, [0.35, 1.15, 1.65]],
+      [0.118, 0.262, 0.085, 0.058, [1.85, 0.90, 0.22]],
+      [-0.088, -0.100, 0.084, 0.052, [1.90, 0.85, 0.18]],
+      [0.092, -0.072, 0.080, 0.050, [0.42, 1.12, 1.55]],
+      [-0.264, 0.068, 0.022, 0.016, [2.10, 1.25, 0.32]],
+      [0.264, 0.070, 0.022, 0.016, [2.10, 1.25, 0.32]],
+      [0.0, 0.398, 0.108, 0.056, [1.25, 0.68, 1.45]],
+    ];
+    for (let i = 0; i < 164; i++) {
+      const a = plumeAnchors[i % plumeAnchors.length];
+      const ang = rnd() * Math.PI * 2;
+      const rad = Math.pow(rnd(), 0.72);
+      const sx = a[0] + Math.cos(ang) * rad * a[2];
+      const sy = a[1] + Math.sin(ang) * rad * a[3];
+      if (inFaceMask(sx, sy)) { i--; continue; }
+      pushStar(
+        si++, sx, sy,
+        0.0010 + rnd() * 0.0020,
+        1.05 + rnd() * 0.9,
+        a[4][0], a[4][1], a[4][2],
+        0.52 + Math.pow(rnd(), 1.9) * 2.4
+      );
+    }
+    // 50 orbiting head-galaxy knots
+    for (let i = 0; i < 50; i++) {
+      const ang = rnd() * Math.PI * 2;
+      const rad = 0.008 + Math.pow(rnd(), 1.35) * 0.068;
+      const warm = rad < 0.026;
+      pushStar(
+        si++,
+        0.002 + Math.cos(ang) * rad,
+        0.382 + Math.sin(ang) * rad * 0.78,
+        0.0009 + rnd() * 0.0017,
+        2.05 + rnd() * 0.9,
+        warm ? 1.85 : 0.75, warm ? 1.45 : 0.92, warm ? 0.80 : 1.55,
+        0.8 + rnd() * 1.9
+      );
+    }
+    // 50 orbiting sternum-galaxy knots
+    for (let i = 0; i < 50; i++) {
+      const ang = rnd() * Math.PI * 2;
+      const rad = 0.010 + Math.pow(rnd(), 1.35) * 0.072;
+      const warm = rnd() < 0.70;
+      pushStar(
+        si++,
+        0.001 + Math.cos(ang) * rad,
+        0.200 + Math.sin(ang) * rad * 0.66,
+        0.0009 + rnd() * 0.0017,
+        3.05 + rnd() * 0.9,
+        warm ? 1.95 : 0.60, warm ? 1.32 : 1.05, warm ? 0.50 : 1.55,
+        0.8 + rnd() * 1.9
+      );
+    }
+    // 12 needle-fine hero 4-point diffraction stars
+    const heroStars = [
+      [-0.125, -0.145, 0.010, [1.9, 1.5, 0.9], 1.8],
+      [0.185, -0.235, 0.011, [1.9, 2.0, 2.3], 2.1],
+      [0.092, -0.205, 0.008, [1.3, 1.7, 2.2], 1.7],
+      [-0.094, 0.258, 0.012, [1.2, 2.1, 2.6], 2.0],
+      [0.088, 0.260, 0.012, [2.4, 1.7, 0.8], 2.1],
+      [0.212, 0.125, 0.010, [1.2, 1.9, 2.4], 1.8],
+      [0.046, -0.048, 0.011, [1.2, 2.1, 2.5], 2.0],
+      [-0.038, -0.228, 0.009, [2.1, 1.3, 1.6], 1.6],
+      [-0.195, -0.035, 0.009, [2.0, 1.4, 0.8], 1.5],
+      [0.155, 0.295, 0.009, [2.2, 1.6, 0.9], 1.6],
+      [-0.160, 0.305, 0.009, [1.4, 1.8, 2.3], 1.5],
+      [-0.036, -0.355, 0.008, [1.4, 1.6, 2.3], 1.6],
+    ];
+    for (let i = 0; i < heroStars.length && si < starCount; i++) {
+      const hs = heroStars[i];
+      pushStar(si++, hs[0], hs[1], hs[2], 4.05 + i * 0.05, hs[3][0], hs[3][1], hs[3][2], hs[4]);
+    }
+    const starBuf = stage.createStorageBuffer(starArr.byteLength, starArr);
+    let cachedU = null, mainBG = null, starBG = null;
+
+    registry.set(39, {
+      gpu: [720, 720],
+      gpuHi: [1024, 1024],
+      evalSize: [476, 476],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0020,
+        bloomMaskMrt: true,
+        anamorphicGlare: 0.055,
+        bloomThreshold: 1.25,
+        bloomStrength: 0.18,
+        caStrength: 0.00025,
+        exposure: 1.06,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          starBG = dev.createBindGroup({
+            layout: starPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: { buffer: starBuf } },
+            ],
+          });
+        }
+        const maskView = stage.getBloomMaskView();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00018, g: 0.00020, b: 0.00046, a: 1.0 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } },
+          ],
+        });
+        p.setPipeline(mainPipe); p.setBindGroup(0, mainBG); p.draw(3);
+        p.setPipeline(starPipe); p.setBindGroup(0, starBG); p.draw(6, starCount);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 40 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
