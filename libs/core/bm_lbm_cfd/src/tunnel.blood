@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lbm_cfd
+
+/// Nine directions in the order used by the rest of this package.
+const EX: [i64;9] = [0i64,1,0,-1,0,1,-1,-1,1]
+const EY: [i64;9] = [0i64,0,1,0,-1,1,1,-1,-1]
+const BACK: [u64;9] = [0u64,3,4,1,2,7,8,5,6]
+const WEIGHT: [f32;9] = [0.44444445f32,0.11111111,0.11111111,0.11111111,0.11111111,0.027777778,0.027777778,0.027777778,0.027777778]
+/// Largest number of cells a tunnel may hold.
+pub const TUNNEL_MAX_CELLS: u64 = 1048576u64
+/// Columns at the inlet and before the outlet where extra viscosity calms the air.
+/// At the outlet it takes out the wake. At the inlet it stops a cell-to-cell ripple
+/// that otherwise grows in the first column when the viscosity is low; the wind is
+/// uniform there, so the extra friction has nothing to act on.
+const CALM: u64 = 32u64
+const OPEN: f32 = 9.0f32
+/// How fast an edge follows the mean pressure, and the wall speed that takes in a sound
+/// wave: six times the pressure over the speed of sound, for unit density offset.
+const SETTLE: f32 = 0.0005f32
+const YIELD: f32 = 3.4641016f32
+
+/// One lattice link cut by the body. `q` is the free share of the link.
+@derive(Copy)
+struct Cut { cell: u64, dir: u64, q: f32, plain: bool }
+
+/// A rigid motion of the body, in cells and steps.
+@derive(Copy)
+pub struct Motion { pub x: f64, pub y: f64, pub vx: f64, pub vy: f64, pub spin: f64 }
+
+/// A wind tunnel with smooth walls that sound can pass. Single precision D2Q9 with two relaxation times
+/// (Ginzburg), and bounce-back at the true distance to the body (Bouzidi).
+///
+/// Air enters at the left with `speed` cells a step. Cell (0,0) is at the bottom left.
+/// Populations are stored as offsets from rest, which keeps the small numbers exact.
+pub struct Tunnel {
+    pub nx: u64
+    pub ny: u64
+    pub speed: f64
+    pub viscosity: f64
+    pub steps: u64
+    /// Force on the body in the last step, for unit density.
+    pub force: Vec2
+    pub motion: Motion
+    row: u64
+    size: u64
+    old: Vec<f32>
+    new: Vec<f32>
+    even: Vec<f32>
+    odd: Vec<f32>
+    solid: Vec<bool>
+    inside: Vec<u64>
+    share: Vec<f32>
+    touched: Vec<u64>
+    cuts: Vec<Cut>
+    values: Vec<f32>
+    /// Slow mean of the density along the floor, the ceiling and the inlet.
+    floor: Vec<f32>
+    ceiling: Vec<f32>
+    front: Vec<f32>
+    /// Velocity for drawing, x and y interleaved, one cell of margin on each side.
+    flow: Vec<f32>
+}
+
+pub fn Tunnel.new(nx: u64, ny: u64, speed: f64, viscosity: f64) -> Result<Tunnel, LbmError> {
+    if nx<16u64 || ny<16u64 || nx%4u64!=0u64 || nx>TUNNEL_MAX_CELLS || ny>TUNNEL_MAX_CELLS || nx*ny>TUNNEL_MAX_CELLS { return .Err(.InvalidGridDimensions) }
+    let _ = check_speed_limit(speed)?
+    let row = nx+4u64
+    let size = row*(ny+2u64)
+    let t = Tunnel {
+        nx, ny, speed, viscosity: 0.0, steps: 0u64, force: Vec2 { x: 0.0, y: 0.0 }
+        motion: Motion { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, spin: 0.0 }
+        row, size, old: Vec.filled(9u64*size,0.0f32), new: Vec.filled(9u64*size,0.0f32)
+        even: Vec.filled(nx,0.0f32), odd: Vec.filled(nx,0.0f32), solid: Vec.filled(size,false), inside: []
+        share: Vec.filled(9u64*size,OPEN), touched: [], cuts: [], values: []
+        floor: Vec.filled(nx+2u64,0.0f32), ceiling: Vec.filled(nx+2u64,0.0f32), front: Vec.filled(ny+2u64,0.0f32), flow: Vec.filled(2u64*size,0.0f32)
+    }
+    t.set_viscosity(viscosity)?
+    t.fill(speed,0.0)
+    .Ok(move t)
+}
+
+pub fn Tunnel.set_viscosity(mut t: Tunnel, viscosity: f64) -> Result<(), LbmError> {
+    if !std.f64.is_finite(viscosity) || viscosity<0.0015 || viscosity>1.0 { return .Err(.InvalidTau) }
+    t.viscosity = viscosity
+    for x in 0u64..t.nx {
+        let edge = std.num.min(x,t.nx-1u64-x)
+        let into = if edge<CALM { 1.0-edge.to_f64()/CALM.to_f64() } else { 0.0 }
+        let half = 3.0*(viscosity+0.08*into*into)
+        t.even[x] = (1.0/(half+0.5)).to_f32()
+        // The product of the two shifted times sets where the walls appear to be.
+        t.odd[x] = (1.0/(0.1875/half+0.5)).to_f32()
+    }
+    .Ok(())
+}
+
+/// Offset of the equilibrium from rest.
+fn balance(dir: u64, density: f32, u: f32, v: f32) -> f32 {
+    let c = EX[dir].to_f32()*u+EY[dir].to_f32()*v
+    WEIGHT[dir]*(density+3.0f32*c+4.5f32*c*c-1.5f32*(u*u+v*v))
+}
+
+/// Set the same velocity everywhere.
+pub fn Tunnel.fill(mut t: Tunnel, u: f64, v: f64) {
+    for d in 0u64..9u64 {
+        let g = balance(d,0.0f32,u.to_f32(),v.to_f32())
+        for i in 0u64..t.size { t.old[d*t.size+i] = g }
+    }
+    for i in 0u64..t.floor.len() { t.floor[i] = 0.0f32; t.ceiling[i] = 0.0f32 }
+    for i in 0u64..t.front.len() { t.front[i] = 0.0f32 }
+    t.steps = 0u64
+}
+
+pub fn Tunnel.cell(t: Tunnel, x: u64, y: u64) -> u64 { (y+1u64)*t.row+x+1u64 }
+
+fn Tunnel.moments(t: Tunnel, i: u64) -> (f32,f32,f32) {
+    let n = t.size
+    let e = t.old[n+i]
+    let w = t.old[3u64*n+i]
+    let u = t.old[2u64*n+i]
+    let s = t.old[4u64*n+i]
+    let ne = t.old[5u64*n+i]
+    let nw = t.old[6u64*n+i]
+    let sw = t.old[7u64*n+i]
+    let se = t.old[8u64*n+i]
+    (t.old[i]+e+w+u+s+ne+nw+sw+se,e-w+ne-nw-sw+se,u-s+ne+nw-sw-se)
+}
+
+/// Velocity at a cell.
+pub fn Tunnel.velocity(t: Tunnel, x: u64, y: u64) -> Vec2 {
+    let (_,u,v) = t.moments(t.cell(x,y))
+    Vec2 { x: u.to_f64(), y: v.to_f64() }
+}
+
+/// Pressure above the free stream, in units of density times speed squared.
+pub fn Tunnel.pressure(t: Tunnel, x: u64, y: u64) -> f64 { t.moments(t.cell(x,y)).0.to_f64()/3.0 }
+
+/// Reynolds number for a length in cells.
+pub fn Tunnel.reynolds(t: Tunnel, length: f64) -> f64 { t.speed*length/t.viscosity }
+
+/// Drag and lift coefficients of the last step for a length in cells.
+pub fn Tunnel.coefficients(t: Tunnel, length: f64) -> AeroCoeffs {
+    let k = 2.0/(t.speed*t.speed*length)
+    AeroCoeffs { fx: t.force.x, fy: t.force.y, cd: t.force.x*k, cl: t.force.y*k }
+}
+
+/// Fill the margins so that the main loop needs no special cases.
+fn Tunnel.margins(mut t: Tunnel) {
+    let n = t.size
+    for y in 1u64..=t.ny {
+        let east = y*t.row+t.nx+1u64
+        let (held,_,_) = t.moments(east-1u64)
+        for d in [3u64,6u64,7u64] { t.old[d*n+east] = t.old[d*n+east-1u64]-WEIGHT[d]*held }
+    }
+    // The two walls reflect without friction. They give way to sudden changes of
+    // pressure, so that sound leaves the tunnel instead of ringing between them.
+    let top = t.ny*t.row
+    for x in 1u64..=t.nx+1u64 {
+        let (under,_,_) = t.moments(t.row+std.num.min(x,t.nx))
+        let (over,_,_) = t.moments(top+std.num.min(x,t.nx))
+        t.floor[x] = t.floor[x]+(under-t.floor[x])*SETTLE
+        t.ceiling[x] = t.ceiling[x]+(over-t.ceiling[x])*SETTLE
+        let low = YIELD*(under-t.floor[x])
+        let high = YIELD*(over-t.ceiling[x])
+        for pair in [(2u64,4u64),(5u64,8u64),(6u64,7u64)] {
+            let (up,down) = pair
+            t.old[up*n+x] = t.old[down*n+t.row+x]-WEIGHT[up]*low
+            t.old[down*n+top+t.row+x] = t.old[up*n+top+x]-WEIGHT[up]*high
+        }
+    }
+    // The inlet returns what reaches it, plus the momentum of the wind. It gives way
+    // to sound in the same manner.
+    for y in 1u64..=t.ny {
+        let i = y*t.row+1u64
+        let (density,_,_) = t.moments(i)
+        t.front[y] = t.front[y]+(density-t.front[y])*SETTLE
+        let push = 6.0f32*t.speed.to_f32()-YIELD*(density-t.front[y])
+        t.old[n+i-1u64] = t.old[3u64*n+i]+WEIGHT[1]*push
+        t.old[5u64*n+i-1u64-t.row] = t.old[7u64*n+i]+WEIGHT[5]*push
+        t.old[8u64*n+i-1u64+t.row] = t.old[6u64*n+i]+WEIGHT[8]*push
+    }
+}
+
+/// Bounce the links that meet the body, and add up the push on it.
+fn Tunnel.bounce(mut t: Tunnel) {
+    let n = t.size
+    let m = t.motion
+    let fx = 0.0
+    let fy = 0.0
+    for k in 0u64..t.cuts.len() {
+        let c = t.cuts[k]
+        let back = BACK[c.dir]
+        let out = t.old[c.dir*n+c.cell]
+        let q = c.q
+        let gx = EX[c.dir].to_f64()
+        let gy = EY[c.dir].to_f64()
+        let px = (c.cell%t.row).to_f64()-1.0+q.to_f64()*gx-m.x
+        let py = (c.cell/t.row).to_f64()-1.0+q.to_f64()*gy-m.y
+        let wx = m.vx-m.spin*py
+        let wy = m.vy+m.spin*px
+        let drive = 6.0f32*WEIGHT[c.dir]*(gx*wx+gy*wy).to_f32()
+        let behind = (c.cell.to_i64()-EX[c.dir]-EY[c.dir]*t.row.to_i64()).to_u64()
+        let value = if c.plain { out-drive }
+            else if q<0.5f32 { 2.0f32*q*out+(1.0f32-2.0f32*q)*t.old[c.dir*n+behind]-drive }
+            else { (out+(2.0f32*q-1.0f32)*t.old[back*n+c.cell]-drive)/(2.0f32*q) }
+        t.values[k] = value
+        // The rest offset is the same both ways and cancels round a closed body.
+        let rest = WEIGHT[c.dir].to_f64()
+        fx += (gx-wx)*(out.to_f64()+rest)+(gx+wx)*(value.to_f64()+rest)
+        fy += (gy-wy)*(out.to_f64()+rest)+(gy+wy)*(value.to_f64()+rest)
+    }
+    for k in 0u64..t.cuts.len() {
+        let c = t.cuts[k]
+        let ahead = (c.cell.to_i64()+EX[c.dir]+EY[c.dir]*t.row.to_i64()).to_u64()
+        t.old[BACK[c.dir]*n+ahead] = t.values[k]
+    }
+    t.force = Vec2 { x: fx, y: fy }
+}
+
+/// Stream and collide the whole grid.
+fn sweep(old: [f32], mut new: [f32], even: [f32], odd: [f32], n: u64, row: u64, nx: u64, ny: u64) {
+    let w0 = std.simd.f32x4.splat(0.44444445f32)
+    let w1 = std.simd.f32x4.splat(0.11111111f32)
+    let w2 = std.simd.f32x4.splat(0.027777778f32)
+    let three = std.simd.f32x4.splat(3.0f32)
+    let k45 = std.simd.f32x4.splat(4.5f32)
+    let k15 = std.simd.f32x4.splat(1.5f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    for y in 1u64..=ny {
+        let base = y*row+1u64
+        let x = 0u64
+        while x<nx {
+            let i = base+x
+            let r = std.simd.f32x4.load_slice(old,i)
+            let e = std.simd.f32x4.load_slice(old,n+i-1u64)
+            let u = std.simd.f32x4.load_slice(old,2u64*n+i-row)
+            let w = std.simd.f32x4.load_slice(old,3u64*n+i+1u64)
+            let s = std.simd.f32x4.load_slice(old,4u64*n+i+row)
+            let ne = std.simd.f32x4.load_slice(old,5u64*n+i-row-1u64)
+            let nw = std.simd.f32x4.load_slice(old,6u64*n+i-row+1u64)
+            let sw = std.simd.f32x4.load_slice(old,7u64*n+i+row+1u64)
+            let se = std.simd.f32x4.load_slice(old,8u64*n+i+row-1u64)
+            let a = std.simd.f32x4.load_slice(even,x)*half
+            let b = std.simd.f32x4.load_slice(odd,x)*half
+            // Sums and differences of opposite pairs.
+            let p1 = e+w
+            let m1 = e-w
+            let p2 = u+s
+            let m2 = u-s
+            let p3 = ne+sw
+            let m3 = ne-sw
+            let p4 = nw+se
+            let m4 = nw-se
+            let density = r+p1+p2+p3+p4
+            let jx = m1+m3-m4
+            let jy = m2+m3+m4
+            let base = density-k15*(jx*jx+jy*jy)
+            let d3 = jx+jy
+            let d4 = jy-jx
+            let q1 = a*(p1-(w1+w1)*(base+k45*jx*jx))
+            let q2 = a*(p2-(w1+w1)*(base+k45*jy*jy))
+            let q3 = a*(p3-(w2+w2)*(base+k45*d3*d3))
+            let q4 = a*(p4-(w2+w2)*(base+k45*d4*d4))
+            let o1 = b*(m1-(w1+w1)*three*jx)
+            let o2 = b*(m2-(w1+w1)*three*jy)
+            let o3 = b*(m3-(w2+w2)*three*d3)
+            let o4 = b*(m4-(w2+w2)*three*d4)
+            std.simd.f32x4.store_slice(r-(a+a)*(r-w0*base),mut new,i)
+            std.simd.f32x4.store_slice(e-q1-o1,mut new,n+i)
+            std.simd.f32x4.store_slice(w-q1+o1,mut new,3u64*n+i)
+            std.simd.f32x4.store_slice(u-q2-o2,mut new,2u64*n+i)
+            std.simd.f32x4.store_slice(s-q2+o2,mut new,4u64*n+i)
+            std.simd.f32x4.store_slice(ne-q3-o3,mut new,5u64*n+i)
+            std.simd.f32x4.store_slice(sw-q3+o3,mut new,7u64*n+i)
+            std.simd.f32x4.store_slice(nw-q4-o4,mut new,6u64*n+i)
+            std.simd.f32x4.store_slice(se-q4+o4,mut new,8u64*n+i)
+            x += 4u64
+        }
+    }
+}
+
+/// Advance by `count` steps. The body stays where `set_body` put it.
+pub fn Tunnel.run(mut t: Tunnel, count: u64) {
+    for _ in 0u64..count {
+        t.margins()
+        t.bounce()
+        sweep(t.old,mut t.new,t.even,t.odd,t.size,t.row,t.nx,t.ny)
+        std.mem.swap(mut t.old,mut t.new)
+        // Cells inside the body never reach the air. Hold them at rest.
+        for i in t.inside { for d in 0u64..9u64 { t.old[d*t.size+i] = 0.0f32 } }
+        t.steps += 1u64
+    }
+}
+
+/// False when the flow has blown up.
+pub fn Tunnel.sound(t: Tunnel) -> bool {
+    let i = 0u64
+    while i<t.size {
+        if !(std.f32.abs(t.old[t.size+i])<1.0f32) { return false }
+        i += 7u64
+    }
+    true
+}
+
+fn Tunnel.cut(mut t: Tunnel, cell: u64, dir: u64, q: f64) {
+    let k = dir*t.size+cell
+    if t.share[k]==OPEN { t.touched.push(k) }
+    if q.to_f32()<t.share[k] { t.share[k] = q.to_f32() }
+}
+
+/// Put a closed outline in the tunnel, in cell coordinates. It may be thinner than a
+/// cell. An empty outline removes the body. `motion` moves its surface.
+pub fn Tunnel.set_body(mut t: Tunnel, outline: [Vec2], motion: Motion) -> Result<(), LbmError> {
+    for p in outline {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return .Err(.NonFinite) }
+        if p.x<2.0 || p.y<2.0 || p.x>t.nx.to_f64()-3.0 || p.y>t.ny.to_f64()-3.0 { return .Err(.InvalidGeometry) }
+    }
+    t.motion = motion
+    let was = t.inside.clone()
+    for i in was { t.solid[i] = false }
+    t.inside.clear()
+    for k in t.touched { t.share[k] = OPEN }
+    t.touched.clear()
+    t.cuts.clear()
+    t.values.clear()
+    if outline.len>=3u64 { t.trace(outline) }
+    // Air that the body has just left moves with its surface.
+    for i in was { if !t.solid[i] { t.refill(i) } }
+    .Ok(())
+}
+
+fn Tunnel.refill(mut t: Tunnel, i: u64) {
+    let sum = 0.0f32
+    let count = 0.0f32
+    for d in 1u64..9u64 {
+        let j = (i.to_i64()+EX[d]+EY[d]*t.row.to_i64()).to_u64()
+        let (density,_,_) = t.moments(j)
+        if !t.solid[j] && density!=0.0f32 { sum += density; count += 1.0f32 }
+    }
+    let m = t.motion
+    let u = m.vx-m.spin*((i/t.row).to_f64()-1.0-m.y)
+    let v = m.vy+m.spin*((i%t.row).to_f64()-1.0-m.x)
+    for d in 0u64..9u64 { t.old[d*t.size+i] = balance(d,if count>0.0f32 { sum/count } else { 0.0f32 },u.to_f32(),v.to_f32()) }
+}
+
+fn Tunnel.trace(mut t: Tunnel, outline: [Vec2]) {
+    let n = outline.len
+    let y0 = outline[0].y
+    let y1 = y0
+    for p in outline { y0 = std.f64.min(y0,p.y); y1 = std.f64.max(y1,p.y) }
+    // Cells whose center is inside, row by row, with the winding rule.
+    let hits: Vec<(f64,i64)> = []
+    for y in std.f64.ceil(y0).to_u64()..std.f64.floor(y1).to_u64()+1u64 {
+        hits.clear()
+        let h = y.to_f64()
+        for k in 0u64..n {
+            let a = outline[k]
+            let b = outline[(k+1u64)%n]
+            if (a.y<=h)==(b.y<=h) { continue }
+            hits.push((a.x+(h-a.y)/(b.y-a.y)*(b.x-a.x),if b.y>a.y { 1i64 } else { -1i64 }))
+        }
+        for i in 1u64..hits.len() {
+            let j = i
+            while j>0u64 && hits[j].0<hits[j-1u64].0 { let h = hits[j]; hits[j] = hits[j-1u64]; hits[j-1u64] = h; j -= 1u64 }
+        }
+        let turns = 0i64
+        for k in 0u64..hits.len() {
+            turns += hits[k].1
+            if turns==0i64 || k+1u64>=hits.len() { continue }
+            let x = std.f64.ceil(hits[k].0).to_u64()
+            while x.to_f64()<hits[k+1u64].0 {
+                let i = t.cell(x,y)
+                if !t.solid[i] { t.solid[i] = true; t.inside.push(i) }
+                x += 1u64
+            }
+        }
+    }
+    // Where each side crosses the links of the lattice.
+    for k in 0u64..n {
+        let a = outline[k]
+        let b = outline[(k+1u64)%n]
+        let sx = b.x-a.x
+        let sy = b.y-a.y
+        for x in (std.f64.floor(std.f64.min(a.x,b.x))-1.0).to_u64()..(std.f64.ceil(std.f64.max(a.x,b.x))+2.0).to_u64() {
+            for y in (std.f64.floor(std.f64.min(a.y,b.y))-1.0).to_u64()..(std.f64.ceil(std.f64.max(a.y,b.y))+2.0).to_u64() {
+                for d in [1u64,2u64,5u64,6u64] {
+                    let ex = EX[d].to_f64()
+                    let ey = EY[d].to_f64()
+                    let det = sx*ey-sy*ex
+                    if std.f64.abs(det)<1e-12 { continue }
+                    let rx = a.x-x.to_f64()
+                    let ry = a.y-y.to_f64()
+                    let along = (sx*ry-sy*rx)/det
+                    let side = (ex*ry-ey*rx)/det
+                    if along<0.0 || along>=1.0 || side<0.0 || side>1.0 { continue }
+                    let i = t.cell(x,y)
+                    let j = (i.to_i64()+EX[d]+EY[d]*t.row.to_i64()).to_u64()
+                    t.cut(i,d,along)
+                    t.cut(j,BACK[d],1.0-along)
+                }
+            }
+        }
+    }
+    // Rounding can miss a corner. No open link may lead into the body.
+    for i in t.inside.clone() {
+        for d in 1u64..9u64 {
+            let j = (i.to_i64()+EX[d]+EY[d]*t.row.to_i64()).to_u64()
+            if !t.solid[j] && t.share[BACK[d]*t.size+j]==OPEN { t.cut(j,BACK[d],0.5) }
+        }
+    }
+    for k in t.touched {
+        let cell = k%t.size
+        let dir = k/t.size
+        if t.solid[cell] { continue }
+        let behind = (cell.to_i64()-EX[dir]-EY[dir]*t.row.to_i64()).to_u64()
+        let plain = t.solid[behind] || t.share[BACK[dir]*t.size+cell]<OPEN
+        t.cuts.push(Cut { cell, dir, q: std.f32.clamp(t.share[k],0.001f32,1.0f32), plain })
+    }
+    t.values = Vec.filled(t.cuts.len(),0.0f32)
+}
+
+/// Store the velocity of every cell for `sample`.
+pub fn Tunnel.record(mut t: Tunnel) {
+    let n = t.size
+    for y in 0u64..t.ny+2u64 {
+        let from = std.num.max(1u64,std.num.min(t.ny,y))*t.row
+        for x in 0u64..t.nx+2u64 {
+            let i = from+std.num.max(1u64,std.num.min(t.nx,x))
+            let d = t.old[5u64*n+i]-t.old[7u64*n+i]
+            let e = t.old[6u64*n+i]-t.old[8u64*n+i]
+            let at = (y*t.row+x)*2u64
+            t.flow[at] = t.old[n+i]-t.old[3u64*n+i]+d-e
+            t.flow[at+1u64] = t.old[2u64*n+i]-t.old[4u64*n+i]+d+e
+        }
+    }
+    let m = t.motion
+    for i in t.inside {
+        t.flow[2u64*i] = (m.vx-m.spin*((i/t.row).to_f64()-1.0-m.y)).to_f32()
+        t.flow[2u64*i+1u64] = (m.vy+m.spin*((i%t.row).to_f64()-1.0-m.x)).to_f32()
+    }
+}
+
+/// Recorded velocity between cells.
+pub fn Tunnel.sample(t: Tunnel, x: f32, y: f32) -> (f32,f32) {
+    let gx = std.f32.clamp(x+1.0f32,0.0f32,t.nx.to_f32())
+    let gy = std.f32.clamp(y+1.0f32,0.0f32,t.ny.to_f32())
+    let ix = gx.to_u64()
+    let iy = gy.to_u64()
+    let u = gx-ix.to_f32()
+    let v = gy-iy.to_f32()
+    let i = (iy*t.row+ix)*2u64
+    let j = i+t.row*2u64
+    let a = (1.0f32-u)*(1.0f32-v)
+    let b = u*(1.0f32-v)
+    let c = (1.0f32-u)*v
+    let d = u*v
+    (a*t.flow[i]+b*t.flow[i+2u64]+c*t.flow[j]+d*t.flow[j+2u64],
+     a*t.flow[i+1u64]+b*t.flow[i+3u64]+c*t.flow[j+1u64]+d*t.flow[j+3u64])
+}
+
+/// True when the cell nearest to the point is in the body.
+pub fn Tunnel.blocked(t: Tunnel, x: f32, y: f32) -> bool {
+    if x<0.0f32 || y<0.0f32 || x>(t.nx-1u64).to_f32() || y>(t.ny-1u64).to_f32() { return false }
+    t.solid[t.cell((x+0.5f32).to_u64(),(y+0.5f32).to_u64())]
+}
+
+/// A circle as an outline.
+pub fn circle(x: f64, y: f64, r: f64, sides: u64 = 128u64) -> Vec<Vec2> {
+    let out: Vec<Vec2> = []
+    for i in 0u64..sides {
+        let (s,c) = std.f64.sin_cos(i.to_f64()*std.f64.TAU/sides.to_f64())
+        out.push(Vec2 { x: x+r*c, y: y+r*s })
+    }
+    out
+}
+
+/// A symmetric NACA section with a closed tail, nose up by `angle` radians about `pivot`
+/// chords behind the nose.
+pub fn wing(x: f64, y: f64, chord: f64, thickness: f64, angle: f64, pivot: f64 = 0.25, sides: u64 = 64u64) -> Vec<Vec2> {
+    let out: Vec<Vec2> = []
+    let (s,c) = std.f64.sin_cos(-angle)
+    for i in 0u64..2u64*sides {
+        // From the tail over the top to the nose and back below.
+        let turn = i.to_f64()*std.f64.PI/sides.to_f64()
+        let u = 0.5*(1.0+std.f64.cos(turn))
+        let half = 5.0*thickness*(0.2969*std.f64.sqrt(u)-0.1260*u-0.3516*u*u+0.2843*u*u*u-0.1036*u*u*u*u)
+        let px = (u-pivot)*chord
+        let py = (if i<sides { half } else { -half })*chord
+        out.push(Vec2 { x: x+px*c-py*s, y: y+px*s+py*c })
+    }
+    out
+}
