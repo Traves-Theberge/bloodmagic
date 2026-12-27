@@ -337,27 +337,43 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 06 GPU load failed:", e); }
 
-  // Study 08 (id=7): Chromatic Caustic Knot v6
+  // Study 08 (id=7): Chromatic Caustic Knot (gothic prism refraction + veiled cathedral jewel beads + eclipse throat)
   try {
     const code = await fetchWgsl("./study_08_chromatic_knot.wgsl");
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", label: "s08-bg" });
     const ribPipe = stage.createPipeline(code, { vsEntry: "vs_ribbon", fsEntry: "fs_ribbon", additive: true, label: "s08-ribbons" });
     const beadPipe = stage.createPipeline(code, { vsEntry: "vs_bead", fsEntry: "fs_bead", additive: true, label: "s08-beads" });
-    let cached = null, ribBG = null, beadBG = null;
+    const motePipe = stage.createPipeline(code, { vsEntry: "vs_mote", fsEntry: "fs_mote", additive: true, label: "s08-motes" });
+    let cached = null, bgBG = null, ribBG = null, beadBG = null, moteBG = null;
     registry.set(7, {
       gpu: [720, 720],
       gpuHi: [1080, 1080],
       evalSize: [480, 480],
+      postOverride: {
+        bloomStrength: 0.44,
+        bloomThreshold: 0.56,
+        caStrength: 0.0018,
+        exposure: 1.04,
+        grainStrength: 0.0055,
+        crtMask: 0.0,
+        agxEnabled: true,
+        agxLook: 0,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
           ribBG = dev.createBindGroup({ layout: ribPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
           beadBG = dev.createBindGroup({ layout: beadPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          moteBG = dev.createBindGroup({ layout: motePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0022, g: 0.0022, b: 0.0028, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0004, b: 0.0006, a: 1 } }],
         });
-        p.setPipeline(ribPipe); p.setBindGroup(0, ribBG); p.draw(6, 3 * 8 * 192);
-        p.setPipeline(beadPipe); p.setBindGroup(0, beadBG); p.draw(6, 3 * 4 * 88);
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        p.setPipeline(ribPipe); p.setBindGroup(0, ribBG); p.draw(6, 5 * 10 * 144);
+        p.setPipeline(beadPipe); p.setBindGroup(0, beadBG); p.draw(6, 3 * 5 * 80);
+        p.setPipeline(motePipe); p.setBindGroup(0, moteBG); p.draw(6, 112);
         p.end();
       },
     });
