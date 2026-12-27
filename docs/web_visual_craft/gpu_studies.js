@@ -3531,7 +3531,6 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 34 GPU load failed:", e); }
-||||||| parent of 8d8e819 (feat(visual_craft): creative director pass on Batch 3 study 36 (monochrome_moon_mirror))
   // Study 36 (id=35): Monochrome Moon Mirror (woodcut etching + MRT r8unorm bloom mask + band-limited GGX water ripples)
   try {
     const code = await fetchWgsl("./study_36_monochrome_moon_mirror.wgsl");
@@ -3579,7 +3578,6 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 36 GPU load failed:", e); }
-||||||| parent of 8ebe6af (feat(visual_craft): creative director pass on Batch 3 study 35 (abyssal_monolith_tear))
   // Study 35 (id=34): Abyssal Monolith Tear (half-res crimson smoke + full-res MRT r8unorm mask + instanced shards/embers)
   try {
     const code = await fetchWgsl("./study_35_abyssal_monolith_tear.wgsl");
