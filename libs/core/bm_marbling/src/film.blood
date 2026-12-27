@@ -1,0 +1,322 @@
+namespace bm_marbling
+
+/// Neutral level of a film sample. Bare water is this grey, and body colours such as
+/// white may pass it.
+pub const BARE: u32 = 220u32
+
+const ALL: u64 = 0xffffffffffffffffu64
+
+/// What a layer of ink lets through, as linear red, green and blue. Bare water is 1.
+@derive(Copy, Eq)
+pub struct Tint { pub r: f64, pub g: f64, pub b: f64 }
+
+pub fn tint(r: f64, g: f64, b: f64) -> Tint { Tint { r, g, b } }
+
+/// Ink seen through a grid of pixels. A pixel packs red, green and blue as square roots
+/// of the light let through, scaled to `BARE`, and in the top byte how much of the pixel
+/// ink covers.
+///
+/// Outlines are filled by exact signed area, newest first. A pixel that is fully covered
+/// is finished, so nested rings cost their edges and not their insides.
+pub struct Film {
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u32>
+    priv cover: Vec<f32>
+    priv hit: Vec<u64>
+    priv done: Vec<u64>
+    priv part: Vec<u64>
+    /// Light gathered so far and the share of the pixel still open.
+    priv mix: Vec<f32>
+    priv first: Vec<u64>
+    priv last: Vec<u64>
+}
+
+/// Where the film looks: `scale` pixels per millimetre with the bath's corner at (x, y).
+@derive(Copy, Eq)
+pub struct Lens { pub scale: f64, pub x: f64, pub y: f64 }
+
+/// A pixel rectangle, ends excluded.
+@derive(Copy, Eq)
+pub struct Patch { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+pub fn Film.new(w: u64, h: u64) -> Film {
+    let words = (w + 63u64) / 64u64 * h
+    Film {
+        w, h, pixels: Vec.filled(w * h, 0u32), cover: Vec.filled(w * h, 0.0f32), hit: Vec.filled(words, 0u64),
+        done: Vec.filled(words, 0u64), part: Vec.filled(words, 0u64), mix: Vec.filled(w * h * 4u64, 0.0f32),
+        first: Vec.filled(h, 0u64), last: Vec.filled(h, 0u64),
+    }
+}
+
+pub fn Film.whole(f: Film) -> Patch { Patch { x0: 0u64, y0: 0u64, x1: f.w, y1: f.h } }
+
+/// Pixels touched by a region of the bath, with a pixel to spare.
+pub fn Film.patch(f: Film, lens: Lens, e: Extent) -> Patch {
+    if e.empty() { return Patch { x0: 0u64, y0: 0u64, x1: 0u64, y1: 0u64 } }
+    let lo = std.f64.max(0.0, std.f64.floor(e.x0 * lens.scale + lens.x) - 1.0)
+    let to = std.f64.max(0.0, std.f64.floor(e.y0 * lens.scale + lens.y) - 1.0)
+    let hi = std.f64.min(f.w.to_f64(), std.f64.max(0.0, std.f64.ceil(e.x1 * lens.scale + lens.x) + 1.0))
+    let bo = std.f64.min(f.h.to_f64(), std.f64.max(0.0, std.f64.ceil(e.y1 * lens.scale + lens.y) + 1.0))
+    if lo >= hi || to >= bo { return Patch { x0: 0u64, y0: 0u64, x1: 0u64, y1: 0u64 } }
+    Patch { x0: lo.to_u64(), y0: to.to_u64(), x1: hi.to_u64(), y1: bo.to_u64() }
+}
+
+pub fn Patch.empty(p: Patch) -> bool { p.x0 >= p.x1 || p.y0 >= p.y1 }
+
+/// Bits of word `i` that lie in columns `x0` to `x1`.
+@inline(always)
+@overflow(wrap)
+priv fn window(i: u64, x0: u64, x1: u64) -> u64 {
+    let from = i * 64u64
+    if x1 <= from || x0 >= from + 64u64 { return 0u64 }
+    let a = if x0 > from { x0 - from } else { 0u64 }
+    let b = std.num.min(64u64, x1 - from)
+    let high = if b == 64u64 { ALL } else { (1u64 << b) - 1u64 }
+    high & (ALL << a)
+}
+
+@inline(always)
+priv fn level(x: f32) -> u32 {
+    let v = std.f32.sqrt(x) * 220.0f32 + 0.5f32
+    if v >= 255.0f32 { 255u32 } else { v.to_u32() }
+}
+
+@inline(always)
+priv fn pack(r: f32, g: f32, b: f32, cover: f32) -> u32 {
+    let a = cover * 255.0f32 + 0.5f32
+    level(r) | (level(g) << 8u32) | (level(b) << 16u32) | ((if a >= 255.0f32 { 255u32 } else { a.to_u32() }) << 24u32)
+}
+
+/// Draw the bath into `area`. `inks[k]` is the tint of ink `k`. Ink 0 is clear water.
+/// Points closer together than `skip` pixels are passed over, for pictures in motion.
+@overflow(wrap)
+pub fn Film.draw(mut f: Film, bath: Bath, inks: [Tint], lens: Lens, area: Patch, skip: f64 = 0.0) {
+    if area.empty() || area.x1 > f.w || area.y1 > f.h || inks.len == 0u64 { return }
+    let row = (f.w + 63u64) / 64u64
+    let w0 = area.x0 / 64u64
+    let w1 = (area.x1 + 63u64) / 64u64
+    for y in area.y0..area.y1 {
+        for i in w0..w1 {
+            f.done[y * row + i] = window(i, area.x0, area.x1) ^ ALL
+            f.part[y * row + i] = 0u64
+        }
+        f.first[y] = 0xffffffffu64
+        f.last[y] = 0u64
+    }
+    let view = Extent {
+        x0: (area.x0.to_f64() - lens.x) / lens.scale, y0: (area.y0.to_f64() - lens.y) / lens.scale,
+        x1: (area.x1.to_f64() - lens.x) / lens.scale, y1: (area.y1.to_f64() - lens.y) / lens.scale }
+    let n = bath.drops.len()
+    for k in 0u64..n {
+        let i = n - 1u64 - k
+        if !bath.drops[i].bounds.meets(view) { continue }
+        let ink = bath.drops[i].ink.to_u64()
+        let t = inks[if ink < inks.len { ink } else { 0u64 }]
+        let (y0, y1) = f.gather(bath.drops[i].points, lens, area, (skip * skip).to_f32())
+        if y0 < y1 { f.fill(y0, y1, area, t.r.to_f32(), t.g.to_f32(), t.b.to_f32(), if ink == 0u64 { 0.0f32 } else { 1.0f32 }) }
+    }
+    // What is still open is bare water.
+    let bare = BARE | (BARE << 8u32) | (BARE << 16u32)
+    for y in area.y0..area.y1 {
+        for i in w0..w1 {
+            let open = f.done[y * row + i] ^ ALL
+            while open != 0u64 {
+                let b = open.trailing_zeros()
+                open &= open - 1u64
+                let at = y * f.w + i * 64u64 + b
+                if (f.part[y * row + i] >> b) & 1u64 == 0u64 { f.pixels[at] = bare; continue }
+                let m = at * 4u64
+                let left = f.mix[m + 3u64]
+                f.pixels[at] = pack(f.mix[m] + left, f.mix[m + 1u64] + left, f.mix[m + 2u64] + left, 1.0f32 - left)
+            }
+        }
+    }
+}
+
+/// Add the signed area of one outline to `cover`. Returns the rows it reached.
+@overflow(wrap)
+priv fn Film.gather(mut f: Film, points: [Spot], lens: Lens, area: Patch, skip: f32) -> (u64, u64) {
+    let n = points.len
+    if n < 3u64 { return (0u64, 0u64) }
+    let row = (f.w + 63u64) / 64u64
+    let left = area.x0.to_f32()
+    let right = area.x1.to_f32()
+    let last = area.x1 - 1u64
+    let head = area.y0.to_f32()
+    let foot = area.y1.to_f32()
+    let top = area.y1
+    let end = area.y0
+    let ax = (points[n - 1u64].x * lens.scale + lens.x).to_f32()
+    let ay = (points[n - 1u64].y * lens.scale + lens.y).to_f32()
+    for i in 0u64..n {
+        let bx = (points[i].x * lens.scale + lens.x).to_f32()
+        let by = (points[i].y * lens.scale + lens.y).to_f32()
+        if skip > 0.0f32 && i + 1u64 < n && (bx - ax) * (bx - ax) + (by - ay) * (by - ay) < skip { continue }
+        let (px, py, qx, qy, dir) = if ay < by { (ax, ay, bx, by, 1.0f32) } else { (bx, by, ax, ay, -1.0f32) }
+        ax = bx
+        ay = by
+        if py >= foot || qy <= head || py == qy { continue }
+        if px >= right && qx >= right { continue }
+        let slope = (qx - px) / (qy - py)
+        let ys = std.f32.max(py, head)
+        let ye = std.f32.min(qy, foot)
+        let y = ys.to_u64()
+        let x = px + slope * (ys - py)
+        if y < top { top = y }
+        while y < area.y1 {
+            let line = y.to_f32()
+            let to = std.f32.min(line + 1.0f32, ye)
+            let from = std.f32.max(line, ys)
+            let dy = to - from
+            if dy <= 0.0f32 { break }
+            let next = px + slope * (to - py)
+            let d = dy * dir
+            let lo = std.f32.min(x, next)
+            let hi = std.f32.max(x, next)
+            x = next
+            let base = y * f.w
+            if lo < right {
+                // What passes left of the patch still counts for every column in it, and
+                // what passes right of it for none.
+                if hi <= left { lo = left; hi = left } else {
+                    let whole = hi - lo
+                    let all = d
+                    if hi > right {
+                        d -= all * (hi - right) / whole
+                        hi = right
+                    }
+                    if lo < left {
+                        let part = all * (left - lo) / whole
+                        f.cover[base + area.x0] += part
+                        f.hit[y * row + area.x0 / 64u64] |= 1u64 << (area.x0 % 64u64)
+                        if area.x0 / 64u64 < f.first[y] { f.first[y] = area.x0 / 64u64 }
+                        d -= part
+                        lo = left
+                    }
+                }
+                let c0 = std.num.min(lo.to_u64(), last)
+                let c1 = std.num.min(hi.to_u64(), last)
+                if c0 == c1 {
+                    let m = 0.5f32 * (lo + hi) - c0.to_f32()
+                    f.cover[base + c0] += d * (1.0f32 - m)
+                    if c0 < last { f.cover[base + c0 + 1u64] += d * m }
+                } else {
+                    // The edge crosses several columns on this row.
+                    let s = 1.0f32 / (hi - lo)
+                    let a = c0.to_f32() + 1.0f32 - lo
+                    let done = 0.5f32 * s * a * a
+                    f.cover[base + c0] += d * done
+                    let sum = done
+                    let c = c0 + 1u64
+                    while c <= c1 {
+                        // Area to the right of the edge within column c.
+                        let g = c.to_f32()
+                        let u0 = g - lo
+                        let u1 = std.f32.min(g + 1.0f32, hi) - lo
+                        let full = s * (0.5f32 * (u1 * u1 - u0 * u0) + (std.f32.max(0.0f32, g + 1.0f32 - hi)) * (hi - lo))
+                        f.cover[base + c] += d * (full - sum)
+                        sum = full
+                        c += 1u64
+                    }
+                    if c1 < last { f.cover[base + c1 + 1u64] += d * (1.0f32 - sum) }
+                }
+                let z = std.num.min(c1 + 1u64, last)
+                let i0 = c0 / 64u64
+                let i1 = z / 64u64
+                for q in i0..i1 + 1u64 { f.hit[y * row + q] |= window(q, c0, z + 1u64) }
+                if i0 < f.first[y] { f.first[y] = i0 }
+                if i1 + 1u64 > f.last[y] { f.last[y] = i1 + 1u64 }
+            }
+            y += 1u64
+            if y > end { end = y }
+        }
+    }
+    if end <= top { (0u64, 0u64) } else { (top, end) }
+}
+
+/// Turn the gathered area into ink and clear it for the next outline.
+@overflow(wrap)
+priv fn Film.fill(mut f: Film, y0: u64, y1: u64, area: Patch, r: f32, g: f32, b: f32, body: f32) {
+    let row = (f.w + 63u64) / 64u64
+    let solid = pack(r, g, b, body)
+    let stop = (area.x1 + 63u64) / 64u64
+    for y in y0..y1 {
+        let i = f.first[y]
+        let last = f.last[y]
+        f.first[y] = 0xffffffffu64
+        f.last[y] = 0u64
+        let run = 0.0f32
+        let base = y * f.w
+        while i < stop {
+            let at = y * row + i
+            let hit = f.hit[at]
+            let edge = base + i * 64u64
+            if hit == 0u64 {
+                if std.f32.abs(run) > 0.5f32 { f.solid(at, edge, ALL, solid, r, g, b) }
+                else if i >= last { break }
+                i += 1u64
+                continue
+            }
+            f.hit[at] = 0u64
+            let full = 0u64
+            let from = 0u64
+            while hit != 0u64 {
+                let c = hit.trailing_zeros()
+                hit &= hit - 1u64
+                if c > from && std.f32.abs(run) > 0.5f32 { full |= ((1u64 << (c - from)) - 1u64) << from }
+                run += f.cover[edge + c]
+                f.cover[edge + c] = 0.0f32
+                from = c + 1u64
+                let a = std.f32.abs(run)
+                if a > 0.998f32 { full |= 1u64 << c }
+                else if a > 0.002f32 && (f.done[at] >> c) & 1u64 == 0u64 {
+                    let m = (edge + c) * 4u64
+                    if (f.part[at] >> c) & 1u64 == 0u64 {
+                        f.part[at] |= 1u64 << c
+                        f.mix[m] = a * r
+                        f.mix[m + 1u64] = a * g
+                        f.mix[m + 2u64] = a * b
+                        f.mix[m + 3u64] = 1.0f32 - a
+                    } else {
+                        let k = f.mix[m + 3u64] * a
+                        f.mix[m] += k * r
+                        f.mix[m + 1u64] += k * g
+                        f.mix[m + 2u64] += k * b
+                        f.mix[m + 3u64] -= k
+                    }
+                }
+            }
+            if from < 64u64 && std.f32.abs(run) > 0.5f32 { full |= ALL << from }
+            if full != 0u64 { f.solid(at, edge, full, solid, r, g, b) }
+            i += 1u64
+        }
+    }
+}
+
+/// Finish the open pixels of one word that lie under solid ink.
+@inline(always)
+@overflow(wrap)
+priv fn Film.solid(mut f: Film, at: u64, edge: u64, mask: u64, ink: u32, r: f32, g: f32, b: f32) {
+    let todo = mask & (f.done[at] ^ ALL)
+    if todo == 0u64 { return }
+    f.done[at] |= todo
+    let mixed = todo & f.part[at]
+    let clean = todo ^ mixed
+    if clean == ALL {
+        for c in 0u64..64u64 { f.pixels[edge + c] = ink }
+        return
+    }
+    while clean != 0u64 {
+        let c = clean.trailing_zeros()
+        clean &= clean - 1u64
+        f.pixels[edge + c] = ink
+    }
+    while mixed != 0u64 {
+        let c = mixed.trailing_zeros()
+        mixed &= mixed - 1u64
+        let m = (edge + c) * 4u64
+        let k = f.mix[m + 3u64]
+        f.pixels[edge + c] = pack(f.mix[m] + k * r, f.mix[m + 1u64] + k * g, f.mix[m + 2u64] + k * b, 1.0f32)
+    }
+}
