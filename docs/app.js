@@ -1717,10 +1717,10 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
     wasmSize: "80.0 KB",
     wasmBytes: "81,939 B",
     gpuMs: "WebGPU HDR",
-    wgslLines: "WebGPU rgba16float HDR + ping-pong advection + 4x MSAA + 5-mip Kawase bloom + AgX (Wave 1: Studies 02, 04, 06, 08 @ 2.8-3.1ms) + 8 Blood CPU fallbacks & MS-SSIM",
+    wgslLines: "All 8/8 studies on WebGPU rgba16float HDR + ping-pong advection + 4x MSAA + 4x RGSS + 5-mip Kawase bloom + AgX (2.3-3.5ms) + 8 Blood CPU fallbacks & MS-SSIM",
     href: "./web_visual_craft/",
-    tagline: "Reusable WebGPU linear HDR + ping-pong simulation + 4x MSAA + AgX stage (Studies 02, 04, 06, 08 live on GPU) paired with a zero-import Blood WASM uniform packer, 3-scale MS-SSIM evaluator, and 8 CPU fallback studies.",
-    guarantees: "caps: [] · 0 WASM imports · 13 exports · 80.0 KB · WebGPU HDR + MS-SSIM · Wave 1 (4/8 GPU)",
+    tagline: "All eight procedural craft studies running live on a reusable WebGPU linear HDR + ping-pong simulation + 4x MSAA + AgX stage (2.3-3.5ms), paired with a zero-import Blood WASM uniform packer, 3-scale MS-SSIM evaluator, and instant CPU fallback.",
+    guarantees: "caps: [] · 0 WASM imports · 13 exports · 80.0 KB · WebGPU HDR + MS-SSIM · 8/8 GPU live",
     code: `// web_visual_craft — 8 pure Blood studies + live diff heatmap
 vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }

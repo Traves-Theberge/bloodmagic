@@ -28,10 +28,10 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 | `04` Crimson Vortex Astrolabe | Persistent `512×512` ping-pong curl-noise advection ink + oil specular + SDF double ring + 12 runes + 384 embers (`3.1 ms` @ `960×960`) | **Shipped** (`study_04_crimson_vortex.wgsl`) |
 | `02` Chromatic Filament Torus | 24,576 instanced micro-filaments + hairline shadow grooves + iridescent pixel-sort waterfall (`2.9 ms` @ `768×1366`) | **Shipped** (`study_02_filament_torus.wgsl`) |
 | `06` Singularity Plume | Event horizon iris + relativistic flare + 16,384 jittered directional engraved streamlines (`2.8 ms` @ `864×1080`) | **Shipped** (`study_06_singularity_plume.wgsl`) |
-| `01` Thermal Topographic Bezel | Raymarched anodized chamfer bezel, glass refraction, and multi-radius thermal isoline bloom | Queued (Wave 2) |
-| `07` Gyro Armillary | Hardware `4× MSAA` + `depth24plus` hidden-line wireframe tubes with depth-cued edges | Queued (Wave 2) |
-| `03` Gravity Dot Field | Instanced HDR specular perspective lattice with animated normal-slope caustics | Queued (Wave 2) |
-| `05` Op-Art Perspective Corridor | Analytical supersampled perspective bands with bank/glide optical parallax and fog | Queued (Wave 2) |
+| `01` Thermal Topographic Bezel | Anodized titanium chamfer bezel, Fresnel glass sheen, HUD reticles, and 46-level `fwidth`-AA contours (`3.5 ms` @ `756×1344`) | **Shipped** (`study_01_thermal_bezel.wgsl`) |
+| `07` Gyro Armillary | Hardware `4× MSAA` + `depth24plus` hidden-line wireframe sphere + 4 nested gimbal torus rings (`2.4 ms` @ `1024×768`) | **Shipped** (`study_07_gyro_armillary.wgsl`) |
+| `03` Gravity Dot Field | 28,224 instanced perspective HDR glowing spheres with normal-slope caustic rim (`2.9 ms` @ `1080×1080`) | **Shipped** (`study_03_gravity_dot_field.wgsl`) |
+| `05` Op-Art Perspective Corridor | `4× RGSS` supersampled box-filtered perspective corridor with corner AO creases (`2.3 ms` @ `720×1280`) | **Shipped** (`study_05_op_art_corridor.wgsl`) |
 
 ## Tier 3 — Lower-Level Blood & Engine Capability Roadmap
 

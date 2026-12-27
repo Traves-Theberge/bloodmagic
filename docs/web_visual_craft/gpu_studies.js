@@ -11,6 +11,105 @@ export async function loadGpuStudies(stage) {
     return r.text();
   }
 
+  // Study 01 (id=0): Thermal Topographic Bezel
+  try {
+    const code = await fetchWgsl("./study_01_thermal_bezel.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s01-bezel" });
+    let cached = null, bg = null;
+    registry.set(0, {
+      gpu: [504, 896],
+      gpuHi: [756, 1344],
+      evalSize: [360, 640],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.005, g: 0.008, b: 0.012, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 01 GPU load failed:", e); }
+
+  // Study 03 (id=2): Gravity Dot Field (48,400 instanced spheres!)
+  try {
+    const code = await fetchWgsl("./study_03_gravity_dot_field.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_dot", fsEntry: "fs_dot", additive: true, label: "s03-dots" });
+    let cached = null, bg = null;
+    registry.set(2, {
+      gpu: [720, 720],
+      gpuHi: [1080, 1080],
+      evalSize: [480, 480],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0008, g: 0.0008, b: 0.001, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(6, 168 * 168); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 03 GPU load failed:", e); }
+
+  // Study 05 (id=4): Op-Art Perspective Corridor (4x RGSS supersampled!)
+  try {
+    const code = await fetchWgsl("./study_05_op_art_corridor.wgsl");
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s05-corridor" });
+    let cached = null, bg = null;
+    registry.set(4, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.002, a: 1 } }] });
+        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 05 GPU load failed:", e); }
+
+  // Study 07 (id=6): Gyro Armillary (Hardware 4x MSAA + depth24plus hidden-line wireframe!)
+  try {
+    const code = await fetchWgsl("./study_07_gyro_armillary.wgsl");
+    const fillPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_fill", fsEntry: "fs_fill", depthCompare: "less", label: "s07-fill" });
+    const wirePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_wire", fsEntry: "fs_wire", topology: "line-list", depthCompare: "less-equal", depthWrite: false, label: "s07-wire" });
+    let cached = null, fillBG = null, wireBG = null;
+    registry.set(6, {
+      gpu: [640, 480],
+      gpuHi: [1024, 768],
+      evalSize: [480, 360],
+      record(enc, _sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          fillBG = dev.createBindGroup({ layout: fillPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          wireBG = dev.createBindGroup({ layout: wirePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const ma = stage.getMsaaAttachments();
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: ma.colorView,
+            resolveTarget: ma.resolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0212, g: 0.0212, b: 0.0212, a: 1 },
+          }],
+          depthStencilAttachment: {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p.setPipeline(fillPipe); p.setBindGroup(0, fillBG); p.draw(6, 5 * 56 * 16);
+        p.setPipeline(wirePipe); p.setBindGroup(0, wireBG); p.draw(4, 5 * 56 * 16);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 07 GPU load failed:", e); }
+
   // Study 02 (id=1): Chromatic Filament Torus
   try {
     const code = await fetchWgsl("./study_02_filament_torus.wgsl");
