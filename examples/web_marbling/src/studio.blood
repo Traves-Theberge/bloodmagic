@@ -1,0 +1,880 @@
+namespace web_marbling
+
+// State, input and time. The page passes events in and pixels out.
+
+const TABS: u32 = 1u32
+const EXPORT: u32 = 2u32
+const DATA: u32 = 3u32
+const TOOL: u32 = 4u32
+const INK: u32 = 5u32
+const SIZE: u32 = 6u32
+const UNDO: u32 = 7u32
+const CLEAR: u32 = 8u32
+const LIFT: u32 = 9u32
+const PALETTE: u32 = 10u32
+const PAPER: u32 = 11u32
+const ZOOM: u32 = 12u32
+const TRAY: u32 = 13u32
+const SHEET: u32 = 14u32
+
+const TOOLS: [str; 4] = ["Drop", "Stylus", "Comb", "Breath"]
+const SIZES: [str; 4] = ["Drop radius", "Reach", "Tooth gap", "Strength"]
+const LEAST: [f64; 4] = [2.0, 5.0, 3.0, 20.0]
+const MOST: [f64; 4] = [24.0, 40.0, 40.0, 100.0]
+
+/// Side of a solver cell in millimetres.
+const CELL: f64 = 5.0
+/// Seconds the sheet takes to turn over.
+const TURN: f64 = 1.7
+const PRINT_PPI: u32 = 300u32
+const PRINT_ROWS: u64 = 124u64
+
+@derive(Copy, Eq)
+struct Key { id: u32, index: u64 }
+
+@derive(Copy, Eq)
+enum Hold { None, Press, Slide, Tray, Sheet }
+
+/// Ink still to come out of the brush.
+@derive(Copy)
+struct Pour { c: bm_marbling.Spot, left: f64, rate: f64 }
+
+@derive(Copy)
+struct Ripple { c: bm_marbling.Spot, age: f64, power: f64 }
+
+/// An export under way. One band of rows is printed per frame.
+struct Job { page: bm_folio.Canvas, film: bm_marbling.Film, row: u64 }
+
+struct Studio {
+    board: bm_surface.Board
+    density: f64
+    at: Layout
+    bath: bm_marbling.Bath
+    kind: u64
+    look: Palette
+    tints: Vec<bm_marbling.Tint>
+    tex: Texture
+    scene: Scene
+    // The hand that lays the opening pattern.
+    script: Vec<Step>
+    cursor: u64
+    went: f64
+    wait: f64
+    // Tools.
+    tool: u64
+    size: [f64; 4]
+    ink: u64
+    pour: Option<Pour>
+    ring: bool
+    since: f64
+    here: bm_marbling.Spot
+    aim: bm_marbling.Spot
+    axis: Option<bool>
+    way: bm_marbling.Spot
+    air: bm_fluid_fx.FluidGrid
+    flow: bm_marbling.Current
+    puff: f64
+    windy: bool
+    ripples: Vec<Ripple>
+    past: Vec<bm_marbling.Bath>
+    touched: bool
+    // Print.
+    print: bool
+    turn: f64
+    sheet: Vec<u8>
+    paper: u64
+    zoom: f64
+    glass: bm_marbling.Film
+    view: bm_folio.Point
+    job: Option<Job>
+    file: Option<Vec<u8>>
+    title: str
+    // Readings.
+    edge: f64
+    error: f64
+    // Picture.
+    changed: bm_marbling.Extent
+    rough: bool
+    /// Seconds left of drawing motion at half size.
+    tired: f64
+    slow: u32
+    tick: u64
+    wet: bool
+    dirty: bool
+    // Input.
+    hold: Hold
+    press: Key
+    grip: bm_folio.Rect
+    pen: bm_folio.Point
+    over: bool
+    focus: Key
+    keyed: bool
+    data: bool
+    last: f64
+    still: bool
+    said: str
+    news: bool
+}
+
+priv fn bath_size(w: u64, h: u64, density: f64) -> (f64, f64) {
+    let a = LONG + 2.0 * MARGIN
+    let b = SHORT + 2.0 * MARGIN
+    if w.to_f64() / density < 760.0 && h > w { (b, a) } else { (a, b) }
+}
+
+priv fn grid(w: f64, h: f64) -> bm_fluid_fx.FluidGrid { bm_fluid_fx.FluidGrid.new(std.f64.ceil(w / CELL).to_u64(), std.f64.ceil(h / CELL).to_u64()) }
+
+fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str) -> Option<Studio> {
+    if files.len < 3u64 || !std.f64.is_finite(density) || density <= 0.0 { return .None }
+    let .Some(canvas) = bm_folio.Canvas.new(w, h) else { return .None }
+    let fonts = try { bm_folio.Type.load(files[0], files[1], files[2])? } catch { _ => return .None }
+    let (bw, bh) = bath_size(w, h, density)
+    let at = Layout.new(w, h, density, bw, bh, false)
+    let zero = bm_folio.pt(-100.0, -100.0)
+    let none = bm_marbling.spot(0.0, 0.0)
+    let look = palette(0u64)
+    let tints = look.tints()
+    let air = grid(bw, bh)
+    let flow = bm_marbling.Current.new(air.width, air.height, bw, bh)
+    let scene = Scene.new(px(at.tray.w, density), px(at.tray.h, density), at.scale * density, look.water)
+    let s = Studio {
+        board: bm_surface.Board.new(move canvas, move fonts, density), density, at, bath: bm_marbling.Bath.new(bw, bh),
+        kind: 0u64, look: move look, tints: move tints, tex: Texture.new(), scene: move scene,
+        script: [], cursor: 0u64, went: 0.0, wait: 0.0,
+        tool: 0u64, size: [9.0, 18.0, 8.0, 60.0], ink: 1u64, pour: .None, ring: false, since: 0.0,
+        here: none, aim: none, axis: .None, way: none, air: move air, flow: move flow, puff: 0.0, windy: false, ripples: [], past: [], touched: false,
+        print: false, turn: 1.0, sheet: [], paper: 0u64, zoom: 8.0, glass: bm_marbling.Film.new(8u64, 8u64), view: zero, job: .None, file: .None, title: "marbling.png",
+        edge: 0.0, error: 0.0, changed: bm_marbling.Extent.none(), rough: false, tired: 0.0, slow: 0u32, tick: 0u64, wet: true, dirty: true,
+        hold: .None, press: Key { id: 0u32, index: 0u64 }, grip: bm_folio.rect(0.0, 0.0, 0.0, 0.0), pen: zero, over: false,
+        focus: Key { id: 0u32, index: 0u64 }, keyed: false, data: false, last: -1.0, still: false, said: "", news: true,
+    }
+    s.begin(0u64)
+    s.route(query)
+    s.paint()
+    .Some(move s)
+}
+
+fn px(x: f64, density: f64) -> u64 { std.num.max(1u64, std.f64.round(x * density).to_u64()) }
+
+fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !std.f64.is_finite(density) || density <= 0.0 { return false }
+    if !s.board.resize(w, h, density) { return false }
+    s.density = density
+    // The bath keeps its shape, with its ink, when the page turns.
+    s.data = false
+    s.hold = .None
+    s.arrange()
+    s.paint()
+    true
+}
+
+/// Lay the page out again and draw the bath to fit.
+priv fn Studio.arrange(mut s: Studio) {
+    s.at = Layout.new(s.board.c.width, s.board.c.height, s.density, s.bath.width, s.bath.height, s.data)
+    if s.at.side { s.data = false }
+    s.fresh_scene()
+    s.view = bm_folio.pt(-100.0, -100.0)
+    s.dirty = true
+    s.redraw()
+    s.press_sheet()
+}
+
+/// Open or close the inspector where it has no column of its own.
+fn Studio.show_data(mut s: Studio, on: bool) {
+    if s.at.side || s.data == on { return }
+    s.data = on
+    s.dirty = true
+    if !s.at.narrow { s.arrange() }
+}
+
+priv fn Studio.fresh_scene(mut s: Studio) {
+    s.scene = Scene.new(px(s.at.tray.w, s.density), px(s.at.tray.h, s.density), s.at.scale * s.density, s.look.water)
+    s.wet = true
+}
+
+/// `#ebru` and the like choose a pattern, and `#print` opens the sheet. Older links to
+/// the solver demos open the bath.
+fn Studio.route(mut s: Studio, query: str) {
+    let q = query.lower()
+    for k in 0u64..3u64 { if q.contains(palette(k).file) && k != s.kind { s.begin(k) } }
+    if q.contains("#print") {
+        s.finish_script()
+        s.lift()
+        s.turn = 1.0
+    }
+}
+
+/// Clear the tray and lay the pattern of palette `k`.
+fn Studio.begin(mut s: Studio, k: u64) {
+    let water = k != s.kind
+    s.kind = k
+    s.look = palette(k)
+    s.tints = s.look.tints()
+    s.ink = std.num.min(s.ink, s.look.inks.len() - 1u64)
+    if water { s.fresh_scene() }
+    s.empty()
+    s.script = recipe(k, s.bath.width, s.bath.height)
+    s.touched = false
+    s.past = []
+    s.print = false
+    s.news = true
+}
+
+priv fn Studio.empty(mut s: Studio) {
+    s.bath = bm_marbling.Bath.new(s.bath.width, s.bath.height)
+    s.script = []
+    s.cursor = 0u64
+    s.went = 0.0
+    s.wait = 0.0
+    s.pour = .None
+    s.calm()
+    s.ripples = []
+    s.wet = true
+    s.dirty = true
+    s.tally()
+}
+
+priv fn Studio.calm(mut s: Studio) {
+    s.puff = 0.0
+    s.windy = false
+    s.air = grid(s.bath.width, s.bath.height)
+    s.flow.still()
+}
+
+fn Studio.playing(s: Studio) -> bool { s.cursor < s.script.len() }
+
+priv fn Studio.tally(mut s: Studio) {
+    s.edge = s.bath.edge()
+    s.error = s.bath.error()
+}
+
+/// Lay the rest of the pattern at once.
+fn Studio.finish_script(mut s: Studio) {
+    s.work(4000u64)
+    s.tally()
+}
+
+/// Do up to `most` steps of the pattern without showing them.
+priv fn Studio.work(mut s: Studio, most: u64) {
+    for _ in 0u64..most {
+        if !s.playing() && !s.windy { return }
+        s.play(0.05)
+        s.blow(0.04)
+    }
+}
+
+priv fn Studio.touch(mut s: Studio, area: bm_marbling.Extent) {
+    if area.empty() { return }
+    s.changed = s.changed.join(area)
+    s.dirty = true
+}
+
+/// Work through the pattern for `dt` seconds.
+priv fn Studio.play(mut s: Studio, dt: f64) {
+    if !s.playing() { return }
+    let left = dt
+    let budget = 8u64
+    s.dirty = true
+    while s.cursor < s.script.len() && budget > 0u64 {
+        budget -= 1u64
+        if s.wait > 0.0 {
+            let t = std.f64.min(s.wait, left)
+            s.wait -= t
+            left -= t
+            if s.wait > 1.0e-9 { return }
+        }
+        match s.script[s.cursor] {
+            .Drop { c, r, ink, take } => {
+                let a = s.bath.drop(c, r, ink)
+                s.touch(a)
+                s.wait += take
+            }
+            .Rest { take } => s.wait += take
+            .Puff { from, way, take } => {
+                s.puff = take
+                s.here = from
+                s.way = way
+                s.windy = true
+                s.wait += take + 0.35
+            }
+            .Pull { from, to, teeth, speed } => {
+                let line = to.minus(from)
+                let far = line.length()
+                let next = std.f64.min(far, s.went + speed * left)
+                if next > s.went {
+                    let a = s.bath.pull(from.plus(line.times(s.went / far)), from.plus(line.times(next / far)), teeth)
+                    s.touch(a)
+                }
+                left = std.f64.max(0.0, left - (next - s.went) / speed)
+                s.went = next
+                if next < far { return }
+                s.went = 0.0
+            }
+        }
+        s.cursor += 1u64
+    }
+    if !s.playing() { s.news = true }
+}
+
+/// Let air push the water, and the water carry the ink.
+priv fn Studio.blow(mut s: Studio, dt: f64) {
+    if !s.windy { return }
+    s.dirty = true
+    if s.puff > 0.0 {
+        s.puff -= dt
+        let k = 1.0 / CELL
+        let force = (s.size[3] * 0.012 * 60.0 * dt).to_f32()
+        bm_fluid_fx.splat_velocity_and_dye(mut s.air, math.Vec2.new((s.here.x * k).to_f32(), (s.here.y * k).to_f32()), 4.2f32,
+            math.Vec2.new(s.way.x.to_f32() * force, s.way.y.to_f32() * force), 0.0f32, color.Rgb.new(0.0f32, 0.0f32, 0.0f32))
+    }
+    let cfg = bm_fluid_fx.FluidConfig.default()
+    cfg.vorticity_strength = 0.0f32
+    cfg.buoyancy_temp = 0.0f32
+    cfg.buoyancy_weight = 0.0f32
+    cfg.velocity_dissipation = 0.965f32
+    cfg.jacobi_iters = 20u32
+    bm_fluid_fx.step_fluid(mut s.air, cfg, dt.to_f32())
+    s.flow.load(s.air.u, s.air.v)
+    let a = s.bath.drift(s.flow, dt)
+    s.touch(a)
+    if s.puff <= 0.0 && s.flow.speed < 2.0 {
+        s.calm()
+        s.news = true
+    }
+}
+
+/// Feed the brush. A brush held still makes rings of ink and water in turn.
+priv fn Studio.feed(mut s: Studio, dt: f64) {
+    if s.pour is .Some(p) {
+        let more = std.f64.min(p.left, p.rate * dt)
+        let a = s.bath.feed(p.c, more)
+        s.touch(a)
+        if p.left - more < 1.0e-9 { s.pour = .None } else { s.pour = .Some(Pour { c: p.c, left: p.left - more, rate: p.rate }) }
+    } else if s.hold == .Tray && s.tool == 0u64 {
+        s.since += dt
+        if s.since > 0.16 {
+            s.ring = !s.ring
+            s.dab(s.here, s.size[0], if s.ring { 0u64 } else { s.ink })
+        }
+    }
+}
+
+/// Start a drop. It spreads to radius `r` over a sixth of a second.
+priv fn Studio.dab(mut s: Studio, c: bm_marbling.Spot, r: f64, ink: u64) {
+    if s.pour is .Some(p) {
+        let a = s.bath.feed(p.c, p.left)
+        s.touch(a)
+    }
+    let seed = std.f64.min(1.0, r * 0.5)
+    let a = s.bath.drop(c, seed, ink.to_u8())
+    s.touch(a)
+    let left = r * r - seed * seed
+    s.pour = .Some(Pour { c, left, rate: left / 0.17 })
+    s.since = 0.0
+    if !s.still { s.ripples.push(Ripple { c, age: 0.0, power: std.f64.min(1.0, r / 9.0) }) }
+    if s.ripples.len() > 6u64 { try { let _ = s.ripples.remove(0u64)? } catch { _ => {} } }
+}
+
+fn Studio.teeth(s: Studio) -> bm_marbling.Teeth {
+    if s.tool == 1u64 { return bm_marbling.Teeth.stylus(s.size[1]) }
+    let wide = if s.axis is .Some(along) && !along { s.bath.width } else { s.bath.height }
+    bm_marbling.Teeth.comb(s.size[2], wide)
+}
+
+/// Follow the pointer with the tool in hand.
+priv fn Studio.follow(mut s: Studio) {
+    if s.hold != .Tray || s.aim == s.here { return }
+    let step = s.aim.minus(s.here)
+    let far = step.length()
+    match s.tool {
+        0u64 => if far > s.size[0] * 1.7 {
+            s.here = s.aim
+            s.ring = false
+            s.dab(s.here, s.size[0], s.ink)
+        }
+        3u64 => if far > 1.5 {
+            s.way = step.times(1.0 / far)
+            s.here = s.aim
+            s.puff = 0.1
+            s.windy = true
+        }
+        _ => {
+            if s.tool == 2u64 {
+                if s.axis is .None {
+                    if far < 3.0 { return }
+                    s.axis = .Some(std.f64.abs(step.x) >= std.f64.abs(step.y))
+                }
+                // The comb keeps its angle and its place across the bath.
+                let along = if s.axis is .Some(a) { a } else { true }
+                step = if along { bm_marbling.spot(step.x, 0.0) } else { bm_marbling.spot(0.0, step.y) }
+                if step.length() < 0.2 { return }
+            }
+            let from = s.here
+            let to = from.plus(step)
+            if s.tool == 2u64 {
+                if s.axis is .Some(along) && along { from.y = s.bath.height * 0.5; to.y = from.y }
+                else { from.x = s.bath.width * 0.5; to.x = from.x }
+            }
+            let a = s.bath.pull(from, to, s.teeth())
+            s.touch(a)
+            s.here = s.here.plus(step)
+        }
+    }
+}
+
+/// Keep the bath as it is for undo.
+priv fn Studio.keep(mut s: Studio) {
+    s.past.push(s.bath.duplicate())
+    let sum = 0u64
+    let from = s.past.len()
+    while from > 0u64 && sum < 900000u64 && s.past.len() - from < 12u64 {
+        from -= 1u64
+        sum += s.past[from].points()
+    }
+    for _ in 0u64..from { try { let _ = s.past.remove(0u64)? } catch { _ => return } }
+}
+
+/// The hand takes over from the opening pattern.
+priv fn Studio.take_over(mut s: Studio) {
+    s.script = []
+    s.cursor = 0u64
+    s.wait = 0.0
+    s.went = 0.0
+    s.touched = true
+    s.news = true
+}
+
+fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool, utc: f64) -> bool {
+    let _ = utc
+    let raw = if s.last < 0.0 { 0.0 } else { seconds - s.last }
+    s.last = seconds
+    s.still = reduced
+    let dt = bm_folio.clamp(raw, 0.0, 0.05)
+    if reduced {
+        // No build-up: each change is shown finished.
+        if (s.playing() || s.windy) && s.hold != .Tray {
+            s.work(5u64)
+            if s.playing() || s.windy { return false }
+            s.wet = true
+            s.tally()
+        }
+        s.ripples = []
+        if s.turn < 1.0 { s.turn = 1.0; s.dirty = true }
+    }
+    if s.job.is_some() { s.print_band() }
+    s.play(dt)
+    s.follow()
+    s.feed(if reduced { 1.0 } else { dt })
+    s.blow(std.f64.max(dt, 0.004))
+    if s.turn < 1.0 {
+        s.turn = std.f64.min(1.0, s.turn + dt / TURN)
+        s.dirty = true
+    }
+    for i in 0u64..s.ripples.len() { s.ripples[i].age += dt }
+    let old = s.ripples.len()
+    if old > 0u64 {
+        s.dirty = true
+        if s.ripples[0].age > 1.1 { try { let _ = s.ripples.remove(0u64)? } catch { _ => {} } }
+    }
+    let busy = s.playing() || s.windy || s.hold == .Tray || s.pour.is_some()
+    s.pace(raw, busy)
+    if !busy && s.rough {
+        // Settled: draw every point and measure.
+        s.wet = true
+        s.dirty = true
+        s.tally()
+    }
+    if !s.dirty { return false }
+    s.tick += 1u64
+    if busy && s.tick % 5u64 == 0u64 { s.edge = s.bath.edge() }
+    s.rough = busy && !s.changed.empty() || (busy && s.rough)
+    s.redraw()
+    s.paint()
+    s.dirty = false
+    true
+}
+
+/// Whether motion is drawn at half size: on dense screens, and after slow frames.
+fn Studio.coarse(s: Studio) -> bool { s.tired > 0.0 || s.scene.w * s.scene.h > 600000u64 }
+
+/// Count slow frames while something moves. After enough of them motion is drawn at
+/// half size for a while. Still pictures are always drawn in full.
+priv fn Studio.pace(mut s: Studio, raw: f64, busy: bool) {
+    if raw > 0.0 { s.tired = std.f64.max(0.0, s.tired - raw) }
+    if !busy || raw > 0.25 { s.slow = 0u32; return }
+    if raw > 0.0215 { s.slow += 1u32 } else if s.slow > 0u32 { s.slow -= 1u32 }
+    if s.slow >= 24u32 {
+        s.slow = 0u32
+        s.tired = 20.0
+    }
+}
+
+/// Bring the film and the picture of the tray up to date.
+priv fn Studio.redraw(mut s: Studio) {
+    if s.print && s.turn >= 1.0 && !s.wet { return }
+    let lens = s.scene.lens()
+    let area = if s.wet { s.scene.film.whole() } else { s.scene.film.patch(lens, s.changed) }
+    if !area.empty() {
+        let quick = s.rough && s.coarse()
+        s.scene.show(s.bath, s.tints, area, quick, if s.rough { 0.6 } else { 0.0 })
+    }
+    s.wet = false
+    s.changed = bm_marbling.Extent.none()
+}
+
+// ---- Print ----
+
+/// Lay a sheet on the bath and turn it over.
+fn Studio.lift(mut s: Studio) {
+    s.show_data(false)
+    if s.playing() { s.finish_script() }
+    if s.pour is .Some(p) {
+        let _ = s.bath.feed(p.c, p.left)
+        s.pour = .None
+    }
+    s.calm()
+    s.hold = .None
+    s.ripples = []
+    s.rough = false
+    s.wet = true
+    s.redraw()
+    s.tally()
+    s.print = true
+    s.press_sheet()
+    s.turn = 0.0
+    s.view = bm_folio.pt(-100.0, -100.0)
+    s.dirty = true
+    s.news = true
+}
+
+/// Sheet inside the tray, in pixels: left, top, width, height.
+fn Studio.trim(s: Studio) -> (u64, u64, u64, u64) {
+    let m = std.f64.round(MARGIN * s.scene.scale).to_u64()
+    (m, m, s.scene.w - 2u64 * m, s.scene.h - 2u64 * m)
+}
+
+/// Make the picture of the print from the film.
+priv fn Studio.press_sheet(mut s: Studio) {
+    if !s.print { return }
+    let (x, y, w, h) = s.trim()
+    s.sheet = Vec.filled(w * h * 4u64, 255u8)
+    let du = 8.0 / s.scene.scale
+    for r in 0u64..h {
+        let from = (y + r) * s.scene.w + x
+        ink_row(s.tex, s.scene.film.pixels[from..from + w], mut s.sheet[r * w * 4u64..(r + 1u64) * w * 4u64], TONES[s.paper], 0.0, r.to_f64() * du, du)
+    }
+}
+
+/// Start a print file at 300 dots per inch.
+fn Studio.export(mut s: Studio) {
+    if s.job.is_some() { return }
+    if s.playing() || s.windy { s.finish_script() }
+    let w = std.f64.round((s.bath.width - 2.0 * MARGIN) / 25.4 * PRINT_PPI.to_f64()).to_u64()
+    let h = std.f64.round((s.bath.height - 2.0 * MARGIN) / 25.4 * PRINT_PPI.to_f64()).to_u64()
+    let .Some(page) = bm_folio.Canvas.new(w, h) else { return }
+    s.title = "${s.look.file}-a4-300ppi.png"
+    s.job = .Some(Job { page: move page, film: bm_marbling.Film.new(w, PRINT_ROWS), row: 0u64 })
+    s.dirty = true
+    s.news = true
+}
+
+priv fn Studio.print_band(mut s: Studio) {
+    let .Some(j) = std.mem.replace(mut s.job, .None) else { return }
+    s.dirty = true
+    let w = j.page.width
+    let h = j.page.height
+    if j.row >= h {
+        s.file = .Some(j.page.into_png(PRINT_PPI))
+        s.news = true
+        return
+    }
+    let scale = PRINT_PPI.to_f64() / 25.4
+    let n = std.num.min(PRINT_ROWS, h - j.row)
+    let lens = bm_marbling.Lens { scale, x: 0.0 - MARGIN * scale, y: 0.0 - MARGIN * scale - j.row.to_f64() }
+    let area = j.film.whole()
+    j.film.draw(s.bath, s.tints, lens, area)
+    for r in 0u64..n {
+        let y = j.row + r
+        ink_row(s.tex, j.film.pixels[r * w..(r + 1u64) * w], mut j.page.pixels[y * w * 4u64..(y + 1u64) * w * 4u64], TONES[s.paper], 0.0, y.to_f64() * 8.0 / scale, 8.0 / scale)
+    }
+    j.row += n
+    s.job = .Some(move j)
+}
+
+// ---- Input ----
+
+/// A point of the page on the bath.
+fn Studio.spot(s: Studio, p: bm_folio.Point) -> bm_marbling.Spot {
+    bm_marbling.spot((p.x - s.at.tray.x) / s.at.scale, (p.y - s.at.tray.y) / s.at.scale)
+}
+
+fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64) {
+    let p = bm_folio.pt(x / s.density, y / s.density)
+    s.pen = p
+    s.over = phase < 4u32
+    s.dirty = true
+    match phase {
+        0u32 => match s.hold {
+            .Tray => s.aim = s.spot(p)
+            .Slide => s.slide(p)
+            .Sheet => s.view = p
+            .None => if s.print && s.at.tray.has(p) && !s.data { s.view = p }
+            .Press => {}
+        }
+        1u32 => s.down(p)
+        2u32 => {
+            let hold = s.hold
+            s.hold = .None
+            if hold == .Press && s.board.hit(bm_folio.pt(x, y)) is .Some(t) && t.id == s.press.id && t.index == s.press.index { s.act(s.press) }
+            if hold == .Tray { s.follow_end() }
+        }
+        3u32 => {
+            if s.hold == .Tray { s.follow_end() }
+            s.hold = .None
+        }
+        _ => {}
+    }
+}
+
+priv fn Studio.follow_end(mut s: Studio) {
+    s.hold = .Tray
+    s.follow()
+    s.hold = .None
+    s.axis = .None
+    s.rough = true
+    s.news = true
+}
+
+priv fn Studio.down(mut s: Studio, p: bm_folio.Point) {
+    s.keyed = false
+    s.focus = Key { id: 0u32, index: 0u64 }
+    let .Some(t) = s.board.hit(bm_folio.pt(p.x * s.density, p.y * s.density)) else { return }
+    s.press = Key { id: t.id, index: t.index }
+    s.hold = .Press
+    match t.id {
+        SIZE | ZOOM => {
+            s.hold = .Slide
+            s.grip = t.area
+            s.slide(p)
+        }
+        TRAY => s.take_up(s.spot(p))
+        SHEET => {
+            s.hold = .Sheet
+            s.view = p
+        }
+        _ => {}
+    }
+}
+
+/// Put the tool to the water.
+priv fn Studio.take_up(mut s: Studio, at: bm_marbling.Spot) {
+    s.take_over()
+    s.keep()
+    s.hold = .Tray
+    s.here = at
+    s.aim = at
+    s.axis = .None
+    s.ring = false
+    s.since = 0.0
+    if s.tool == 0u64 { s.dab(at, s.size[0], s.ink) }
+    if s.tool == 3u64 {
+        // Without a direction yet, blow towards the middle.
+        let c = bm_marbling.spot(s.bath.width * 0.5, s.bath.height * 0.5).minus(at)
+        let l = c.length()
+        s.way = if l < 1.0 { bm_marbling.spot(0.0, -1.0) } else { c.times(1.0 / l) }
+        s.puff = 0.25
+        s.windy = true
+    }
+}
+
+priv fn Studio.slide(mut s: Studio, p: bm_folio.Point) {
+    let k = bm_folio.clamp((p.x * s.density - s.grip.x) / s.grip.w)
+    s.set(s.press.id, k)
+}
+
+priv fn Studio.set(mut s: Studio, id: u32, share: f64) {
+    let k = bm_folio.clamp(share)
+    if id == SIZE { s.size[s.tool] = std.f64.round((LEAST[s.tool] + k * k * (MOST[s.tool] - LEAST[s.tool])) * 2.0) * 0.5 }
+    else { s.zoom = std.f64.round(2.0 * std.f64.pow(16.0, k)) }
+    s.dirty = true
+}
+
+fn Studio.share(s: Studio, id: u32) -> f64 {
+    if id == SIZE { std.f64.sqrt((s.size[s.tool] - LEAST[s.tool]) / (MOST[s.tool] - LEAST[s.tool])) }
+    else { std.f64.ln(s.zoom / 2.0) / std.f64.ln(16.0) }
+}
+
+fn Studio.act(mut s: Studio, k: Key) {
+    s.dirty = true
+    s.news = true
+    match k.id {
+        TABS => if k.index == 1u64 { if !s.print { s.lift() } } else { s.back() }
+        LIFT => s.lift()
+        EXPORT => s.export()
+        DATA => {
+            let on = !s.data
+            s.show_data(on)
+        }
+        TOOL => s.tool = k.index
+        INK => {
+            s.ink = k.index
+            s.tool = 0u64
+        }
+        PALETTE => {
+            s.show_data(false)
+            s.begin(k.index)
+        }
+        PAPER => {
+            s.paper = k.index
+            s.press_sheet()
+        }
+        UNDO => s.undo()
+        CLEAR => {
+            s.take_over()
+            s.keep()
+            s.empty()
+        }
+        _ => {}
+    }
+}
+
+priv fn Studio.undo(mut s: Studio) {
+    let b = try { s.past.pop()? } catch { _ => return }
+    s.take_over()
+    s.calm()
+    s.pour = .None
+    s.bath = move b
+    s.wet = true
+    s.tally()
+}
+
+fn Studio.back(mut s: Studio) {
+    s.print = false
+    s.turn = 1.0
+    s.show_data(false)
+    s.wet = true
+}
+
+/// Move focus along the controls. False lets the browser carry it out of the picture.
+fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let list = s.board.targets()
+    let n = list.len
+    let now = n
+    for i in 0u64..n { if list[i].id == s.focus.id && list[i].index == s.focus.index { now = i } }
+    s.dirty = true
+    s.news = true
+    if n == 0u64 || (now == n && back) || (now == 0u64 && back) || (now + 1u64 == n && !back) {
+        s.focus = Key { id: 0u32, index: 0u64 }
+        s.keyed = false
+        return false
+    }
+    let t = list[if now == n { 0u64 } else if back { now - 1u64 } else { now + 1u64 }]
+    s.focus = Key { id: t.id, index: t.index }
+    if t.id == TRAY && !s.keyed { s.here = bm_marbling.spot(s.bath.width * 0.5, s.bath.height * 0.5) }
+    s.keyed = true
+    if t.id == TRAY || t.id == SHEET { s.center() }
+    true
+}
+
+/// Give the keyboard a place on the bath or sheet.
+priv fn Studio.center(mut s: Studio) {
+    if s.at.tray.has(s.view) { return }
+    s.view = bm_folio.pt(s.at.tray.x + s.at.tray.w * 0.5, s.at.tray.y + s.at.tray.h * 0.5)
+}
+
+fn Studio.key(mut s: Studio, name: str, shift: bool) {
+    s.dirty = true
+    s.news = true
+    let x: f64 = if name == "ArrowRight" { 1.0 } else if name == "ArrowLeft" { -1.0 } else { 0.0 }
+    let y: f64 = if name == "ArrowDown" { 1.0 } else if name == "ArrowUp" { -1.0 } else { 0.0 }
+    if x != 0.0 || y != 0.0 { s.arrow(x, y, shift); return }
+    if name == "Enter" || name == " " {
+        if s.focus.id == TRAY { s.use_tool() } else if s.focus.id != 0u32 { s.act(s.focus) }
+        return
+    }
+    if name == "Escape" { if s.data { s.show_data(false) } else if s.print { s.back() }; return }
+    if name == "p" || name == "P" { if s.print { s.back() } else { s.lift() }; return }
+    if name == "e" || name == "E" { s.export(); return }
+    if name == "i" || name == "I" { s.act(Key { id: DATA, index: 0u64 }); return }
+    if s.print { return }
+    if name == "z" || name == "Z" { s.act(Key { id: UNDO, index: 0u64 }); return }
+    if name == "Delete" || name == "Backspace" { s.act(Key { id: CLEAR, index: 0u64 }); return }
+    let digits = ["1", "2", "3", "4"]
+    for i in 0u64..4u64 { if name == digits[i] { s.tool = i } }
+}
+
+/// One use of the tool from the keyboard, at the point the arrows chose.
+priv fn Studio.use_tool(mut s: Studio) {
+    let at = s.spot(s.view)
+    s.take_up(at)
+    if s.tool == 2u64 || s.tool == 1u64 {
+        // A full stroke in the direction of the last arrow.
+        let w = s.bath.width
+        let h = s.bath.height
+        let along = std.f64.abs(s.way.x) >= std.f64.abs(s.way.y)
+        s.axis = .Some(along)
+        let t = s.teeth()
+        let far = t.ahead + 2.0
+        let sign: f64 = if along && s.way.x < 0.0 || !along && s.way.y < 0.0 { -1.0 } else { 1.0 }
+        let mid = if s.tool == 2u64 { bm_marbling.spot(w * 0.5, h * 0.5) } else { at }
+        let (a, b) = if along { (bm_marbling.spot(0.0 - far, mid.y), bm_marbling.spot(w + far, mid.y)) } else { (bm_marbling.spot(mid.x, 0.0 - far), bm_marbling.spot(mid.x, h + far)) }
+        let area = s.bath.pull(if sign > 0.0 { a } else { b }, if sign > 0.0 { b } else { a }, t)
+        s.touch(area)
+        s.axis = .None
+    }
+    s.hold = .None
+    s.rough = true
+}
+
+priv fn Studio.arrow(mut s: Studio, x: f64, y: f64, shift: bool) {
+    if s.focus.id == SIZE || s.focus.id == ZOOM {
+        s.set(s.focus.id, s.share(s.focus.id) + (x - y) * if shift { 0.15 } else { 0.05 })
+        return
+    }
+    if s.focus.id == 0u32 { s.focus = Key { id: if s.print { SHEET } else { TRAY }, index: 0u64 } }
+    s.keyed = true
+    if s.focus.id != TRAY && s.focus.id != SHEET { return }
+    s.center()
+    s.way = bm_marbling.spot(x, y)
+    let step = s.at.scale * if shift { 20.0 } else { 5.0 }
+    s.view = bm_folio.pt(bm_folio.clamp(s.view.x + x * step, s.at.tray.x + 2.0, s.at.tray.x + s.at.tray.w - 2.0),
+        bm_folio.clamp(s.view.y + y * step, s.at.tray.y + 2.0, s.at.tray.y + s.at.tray.h - 2.0))
+}
+
+/// The sentence under the title.
+fn Studio.message(s: Studio) -> str {
+    if s.job is .Some(j) { return "Writing the print, ${j.row * 100u64 / j.page.height} percent." }
+    if s.print { return "Move over the sheet to look closely. Edges are drawn from the outlines, so they stay sharp." }
+    if !s.touched { return s.look.note.clone() }
+    match s.tool {
+        0u64 => "Tap to drop ink. Hold for rings of ink and water."
+        1u64 => "Drag the stylus. Ink sticks to the tip and flows back beside it."
+        2u64 => "Drag the comb across the tray. It keeps its angle."
+        _ => "Drag to blow. This part is simulated water."
+    }
+}
+
+fn Studio.announce(mut s: Studio) -> str {
+    if !s.news { return "" }
+    s.news = false
+    let what = match s.focus.id {
+        TOOL if s.keyed => "${TOOLS[s.focus.index]}."
+        INK if s.keyed => "${s.look.inks[s.focus.index].name}."
+        PALETTE if s.keyed => "${PALETTES[s.focus.index]}."
+        PAPER if s.keyed => "${PAPERS[s.focus.index]} paper."
+        SIZE if s.keyed => "${SIZES[s.tool]}, ${s.size[s.tool]}."
+        ZOOM if s.keyed => "Magnifier, ${s.zoom} times."
+        UNDO if s.keyed => "Undo."
+        CLEAR if s.keyed => "Clear the bath."
+        LIFT if s.keyed => "Lift the print."
+        EXPORT if s.keyed => "Export."
+        TRAY if s.keyed => "Bath. ${TOOLS[s.tool]} in hand."
+        SHEET if s.keyed => "Print."
+        TABS if s.keyed => if s.focus.index == 0u64 { "Bath." } else { "Print." }
+        _ => ""
+    }
+    let text = "${what} ${s.message()}"
+    if text == s.said { return "" }
+    s.said = text.clone()
+    move text
+}
