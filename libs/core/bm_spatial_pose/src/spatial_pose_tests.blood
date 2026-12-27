@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_pose
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn vec3_approx(a: Vec3, b: Vec3, tol: f64) -> bool {
+    Vec3.length(Vec3.sub(a, b)) <= tol
+}
+
+priv fn must_ok_intrinsics(r: Result<PinholeIntrinsics, SpatialPoseError>) -> PinholeIntrinsics {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            PinholeIntrinsics { fx: 1.0f64, fy: 1.0f64, cx: 0.0f64, cy: 0.0f64, width: 1u64, height: 1u64 }
+        }
+    }
+}
+
+priv fn must_ok_pose(r: Result<SE3Pose, SpatialPoseError>) -> SE3Pose {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            SE3Pose.identity()
+        }
+    }
+}
+
+priv fn must_ok_mat3(r: Result<Mat3, SpatialPoseError>) -> Mat3 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Mat3.identity()
+        }
+    }
+}
+
+priv fn must_ok_vec3(r: Result<Vec3, SpatialPoseError>) -> Vec3 {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec3.zero()
+        }
+    }
+}
+
+test "1. Pinhole intrinsics FOV, crop/scale, project/unproject round-trip, and bounds guards" {
+    let k = must_ok_intrinsics(PinholeIntrinsics.from_fov_y(1.0471975511965976f64, 640u64, 480u64))
+    assert approx(PinholeIntrinsics.fov_y_rad(k), 1.0471975511965976f64, 1.0e-10f64)
+    assert PinholeIntrinsics.fov_x_rad(k) > PinholeIntrinsics.fov_y_rad(k)
+
+    let p_cam = Vec3.new(1.25f64, -0.75f64, 4.0f64)
+    let px = match PinholeIntrinsics.project(k, p_cam) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Pixel.new(0.0f64, 0.0f64)
+        }
+    }
+    assert PinholeIntrinsics.in_bounds(k, px)
+    let recovered = must_ok_vec3(PinholeIntrinsics.unproject_at_depth(k, px, p_cam.z))
+    assert vec3_approx(recovered, p_cam, 1.0e-10f64)
+
+    let unit_dir = must_ok_vec3(PinholeIntrinsics.unproject_unit_ray(k, px))
+    assert approx(Vec3.length(unit_dir), 1.0f64, 1.0e-12f64)
+    assert vec3_approx(unit_dir, must_ok_vec3(Vec3.normalize(p_cam)), 1.0e-12f64)
+
+    let cropped = must_ok_intrinsics(PinholeIntrinsics.cropped_scaled(k, 80.0f64, 40.0f64, 0.5f64, 0.5f64, 240u64, 200u64))
+    assert approx(cropped.fx, k.fx * 0.5f64, 1.0e-12f64)
+    assert approx(cropped.cx, (k.cx - 80.0f64) * 0.5f64, 1.0e-12f64)
+
+    assert match PinholeIntrinsics.project(k, Vec3.new(0.0f64, 0.0f64, -1.0f64)) {
+        .Err(.BehindCamera) => true,
+        _ => false,
+    }
+    assert match PinholeIntrinsics.project_in_bounds(k, Vec3.new(20.0f64, 0.0f64, 1.0f64)) {
+        .None => true,
+        .Some(_) => false,
+    }
+    assert match PinholeIntrinsics.new(0.0f64, 100.0f64, 32.0f64, 32.0f64, 64u64, 64u64) {
+        .Err(.InvalidIntrinsics) => true,
+        _ => false,
+    }
+    assert match PinholeIntrinsics.new(100.0f64, 100.0f64, 32.0f64, 32.0f64, 0u64, 64u64) {
+        .Err(.InvalidDimensions) => true,
+        _ => false,
+    }
+    assert match PinholeIntrinsics.new(100.0f64, 100.0f64, 32.0f64, 32.0f64, 9000u64, 64u64) {
+        .Err(.DimensionsTooLarge) => true,
+        _ => false,
+    }
+    assert match PinholeIntrinsics.project(k, Vec3.new(std.f64.NAN, 0.0f64, 2.0f64)) {
+        .Err(.NonFiniteInput) => true,
+        _ => false,
+    }
+}
+
+test "2. Rodrigues SO(3) exp/log round-trip (small, general, near-pi) and quaternion SLERP" {
+    let omegas: [Vec3; 4] = [
+        Vec3.new(1.0e-7f64, -2.0e-7f64, 0.5e-7f64),
+        Vec3.new(0.35f64, -0.72f64, 0.41f64),
+        Vec3.new(1.4f64, 0.2f64, -0.9f64),
+        Vec3.new(3.1415f64, 0.0f64, 0.0f64),
+    ]
+    for i in 0u64..4u64 {
+        let w = omegas[i]
+        let r = must_ok_mat3(so3_exp(w))
+        assert Mat3.is_so3(r, 1.0e-10f64)
+        let w_back = must_ok_vec3(so3_log(r))
+        let r_back = must_ok_mat3(so3_exp(w_back))
+        assert Mat3.frobenius_norm(Mat3 {
+            m00: r.m00 - r_back.m00, m01: r.m01 - r_back.m01, m02: r.m02 - r_back.m02,
+            m10: r.m10 - r_back.m10, m11: r.m11 - r_back.m11, m12: r.m12 - r_back.m12,
+            m20: r.m20 - r_back.m20, m21: r.m21 - r_back.m21, m22: r.m22 - r_back.m22,
+        }) < 1.0e-9f64
+        if i < 3u64 {
+            assert vec3_approx(w_back, w, 1.0e-9f64)
+        }
+        let q = match Quat.from_rotvec(w) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Quat.identity()
+            }
+        }
+        let rq = must_ok_mat3(Quat.to_mat3(q))
+        assert Mat3.frobenius_norm(Mat3 {
+            m00: r.m00 - rq.m00, m01: r.m01 - rq.m01, m02: r.m02 - rq.m02,
+            m10: r.m10 - rq.m10, m11: r.m11 - rq.m11, m12: r.m12 - rq.m12,
+            m20: r.m20 - rq.m20, m21: r.m21 - rq.m21, m22: r.m22 - rq.m22,
+        }) < 1.0e-9f64
+        let q_from_r = match Quat.from_mat3(r) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Quat.identity()
+            }
+        }
+        let w_q = must_ok_vec3(Quat.to_rotvec(q_from_r))
+        let rq2 = must_ok_mat3(so3_exp(w_q))
+        assert Mat3.frobenius_norm(Mat3 {
+            m00: r.m00 - rq2.m00, m01: r.m01 - rq2.m01, m02: r.m02 - rq2.m02,
+            m10: r.m10 - rq2.m10, m11: r.m11 - rq2.m11, m12: r.m12 - rq2.m12,
+            m20: r.m20 - rq2.m20, m21: r.m21 - rq2.m21, m22: r.m22 - rq2.m22,
+        }) < 1.0e-9f64
+    }
+
+    let ra = must_ok_mat3(so3_exp(Vec3.new(0.0f64, 0.2f64, 0.0f64)))
+    let rb = must_ok_mat3(so3_exp(Vec3.new(0.0f64, 1.4f64, 0.0f64)))
+    let r_mid = must_ok_mat3(so3_slerp(ra, rb, 0.5f64))
+    let dist_ab = match so3_geodesic_distance(ra, rb) { .Ok(d) => d, .Err(_) => -1.0f64 }
+    let dist_am = match so3_geodesic_distance(ra, r_mid) { .Ok(d) => d, .Err(_) => -1.0f64 }
+    assert approx(dist_ab, 1.2f64, 1.0e-10f64)
+    assert approx(dist_am, 0.6f64, 1.0e-10f64)
+
+    let qa = match Quat.from_mat3(ra) { .Ok(q) => q, .Err(_) => Quat.identity() }
+    let qb = match Quat.from_mat3(rb) { .Ok(q) => q, .Err(_) => Quat.identity() }
+    let qm = match Quat.slerp(qa, qb, 0.5f64) { .Ok(q) => q, .Err(_) => Quat.identity() }
+    let rqm = must_ok_mat3(Quat.to_mat3(qm))
+    let dist_qm = match so3_geodesic_distance(r_mid, rqm) { .Ok(d) => d, .Err(_) => 1.0f64 }
+    assert dist_qm < 1.0e-10f64
+
+    let bad = Mat3 {
+        m00: 2.0f64, m01: 0.0f64, m02: 0.0f64,
+        m10: 0.0f64, m11: 1.0f64, m12: 0.0f64,
+        m20: 0.0f64, m21: 0.0f64, m22: 1.0f64,
+    }
+    assert match so3_log(bad) { .Err(.InvalidRotation) => true, _ => false }
+}
+
+test "3. SE3Pose inverse, composition, relative transform, and geodesic interpolation" {
+    let pa = must_ok_pose(SE3Pose.look_at(
+        Vec3.new(-2.0f64, 1.0f64, 4.0f64),
+        Vec3.new(0.0f64, 0.0f64, 0.0f64),
+        Vec3.new(0.0f64, 1.0f64, 0.0f64),
+    ))
+    let pb = must_ok_pose(SE3Pose.look_at(
+        Vec3.new(2.0f64, 1.0f64, 4.0f64),
+        Vec3.new(0.0f64, 0.0f64, 0.0f64),
+        Vec3.new(0.0f64, 1.0f64, 0.0f64),
+    ))
+    assert Mat3.is_so3(pa.rot_wc, 1.0e-12f64)
+    assert vec3_approx(SE3Pose.camera_center_world(pa), Vec3.new(-2.0f64, 1.0f64, 4.0f64), 1.0e-12f64)
+
+    let pt = Vec3.new(0.75f64, -0.4f64, 0.9f64)
+    let pt_cam = SE3Pose.world_to_camera(pa, pt)
+    assert vec3_approx(SE3Pose.camera_to_world(pa, pt_cam), pt, 1.0e-12f64)
+
+    let id_pose = SE3Pose.compose(SE3Pose.inverse(pa), pa)
+    assert Mat3.is_so3(id_pose.rot_wc, 1.0e-12f64)
+    assert vec3_approx(SE3Pose.world_to_camera(id_pose, pt), pt, 1.0e-12f64)
+
+    let rel = SE3Pose.relative(pb, pa)
+    let via_rel = SE3Pose.world_to_camera(rel, SE3Pose.world_to_camera(pa, pt))
+    assert vec3_approx(via_rel, SE3Pose.world_to_camera(pb, pt), 1.0e-12f64)
+
+    let cw_rt = must_ok_pose(SE3Pose.from_camera_to_world(
+        SE3Pose.camera_to_world_rot(pa),
+        SE3Pose.camera_center_world(pa),
+    ))
+    assert vec3_approx(SE3Pose.world_to_camera(cw_rt, pt), pt_cam, 1.0e-12f64)
+
+    let mid = must_ok_pose(SE3Pose.interpolate(pa, pb, 0.5f64))
+    assert vec3_approx(SE3Pose.camera_center_world(mid), Vec3.new(0.0f64, 1.0f64, 4.0f64), 1.0e-12f64)
+    let da = match so3_geodesic_distance(pa.rot_wc, mid.rot_wc) { .Ok(d) => d, .Err(_) => -1.0f64 }
+    let db = match so3_geodesic_distance(mid.rot_wc, pb.rot_wc) { .Ok(d) => d, .Err(_) => -1.0f64 }
+    assert approx(da, db, 1.0e-10f64)
+}
+
+test "4. Two-view DLT and midpoint triangulation recovery, reprojection error, and cheirality rejection" {
+    let k = must_ok_intrinsics(PinholeIntrinsics.new(500.0f64, 500.0f64, 320.0f64, 240.0f64, 640u64, 480u64))
+    let pa = must_ok_pose(SE3Pose.look_at(
+        Vec3.new(-1.5f64, 0.2f64, 4.0f64),
+        Vec3.zero(),
+        Vec3.new(0.0f64, 1.0f64, 0.0f64),
+    ))
+    let pb = must_ok_pose(SE3Pose.look_at(
+        Vec3.new(1.5f64, -0.3f64, 3.8f64),
+        Vec3.zero(),
+        Vec3.new(0.0f64, 1.0f64, 0.0f64),
+    ))
+    let target = Vec3.new(0.35f64, -0.45f64, -0.6f64)
+    let px_a = match SE3Pose.project(pa, k, target) { .Ok(p) => p, .Err(_) => Pixel.new(0.0f64, 0.0f64) }
+    let px_b = match SE3Pose.project(pb, k, target) { .Ok(p) => p, .Err(_) => Pixel.new(0.0f64, 0.0f64) }
+
+    let dlt = match triangulate_two_view_dlt(pa, k, px_a, pb, k, px_b, DEFAULT_MIN_SIN2_ANGLE) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            TriangulatedPoint {
+                point_world: Vec3.zero(), depth_a: 0.0f64, depth_b: 0.0f64, ray_angle_rad: 0.0f64,
+                reproj_error_a_px: 1.0f64, reproj_error_b_px: 1.0f64, mean_reproj_error_px: 1.0f64,
+            }
+        }
+    }
+    assert vec3_approx(dlt.point_world, target, 1.0e-8f64)
+    assert dlt.depth_a > 0.0f64 && dlt.depth_b > 0.0f64
+    assert dlt.reproj_error_a_px < 1.0e-7f64
+    assert dlt.reproj_error_b_px < 1.0e-7f64
+    assert dlt.mean_reproj_error_px < 1.0e-7f64
+    assert dlt.ray_angle_rad > 0.2f64
+
+    let mid = match triangulate_two_view_midpoint(pa, k, px_a, pb, k, px_b, DEFAULT_MIN_SIN2_ANGLE) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            TriangulatedPoint {
+                point_world: Vec3.zero(), depth_a: 0.0f64, depth_b: 0.0f64, ray_angle_rad: 0.0f64,
+                reproj_error_a_px: 1.0f64, reproj_error_b_px: 1.0f64, mean_reproj_error_px: 1.0f64,
+            }
+        }
+    }
+    assert vec3_approx(mid.point_world, target, 1.0e-8f64)
+    assert mid.mean_reproj_error_px < 1.0e-7f64
+
+    // Noisy observation produces measurable pixel reprojection error.
+    let noisy_err = match reprojection_error_px(pa, k, target, Pixel.new(px_a.x + 3.0f64, px_a.y + 4.0f64)) {
+        .Ok(e) => e,
+        .Err(_) => -1.0f64,
+    }
+    assert approx(noisy_err, 5.0f64, 1.0e-10f64)
+
+    // Cheirality rejection: diverging rays intersect behind both cameras.
+    let div_a = Pixel.new(50.0f64, 240.0f64)
+    let div_b = Pixel.new(590.0f64, 240.0f64)
+    assert match triangulate_two_view_midpoint(pa, k, div_a, pb, k, div_b, DEFAULT_MIN_SIN2_ANGLE) {
+        .Err(.BehindCamera) => true,
+        _ => false,
+    }
+    assert match triangulate_two_view_dlt(pa, k, div_a, pb, k, div_b, DEFAULT_MIN_SIN2_ANGLE) {
+        .Err(.BehindCamera) => true,
+        _ => false,
+    }
+
+    // Zero baseline / degenerate rejection.
+    assert match triangulate_two_view_dlt(pa, k, px_a, pa, k, px_a, DEFAULT_MIN_SIN2_ANGLE) {
+        .Err(.DegenerateGeometry) => true,
+        _ => false,
+    }
+}
+
+test "5. Deterministic orbital turntable rig generator and frustum coverage audit" {
+    let cfg = TurntableConfig.full_orbit(Vec3.zero(), 4.0f64, 0.25f64, 8u64)
+    let rig_a: Vec<SE3Pose> = match generate_turntable_rig(cfg) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    let rig_b: Vec<SE3Pose> = match generate_turntable_rig(cfg) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+    assert rig_a.len() == 8u64
+    assert rig_b.len() == 8u64
+    for i in 0u64..8u64 {
+        let ca = SE3Pose.camera_center_world(rig_a[i])
+        let cb = SE3Pose.camera_center_world(rig_b[i])
+        assert approx(Vec3.length(ca), 4.0f64, 1.0e-12f64)
+        assert vec3_approx(ca, cb, 0.0f64)
+        assert Mat3.is_so3(rig_a[i].rot_wc, 1.0e-12f64)
+    }
+
+    let k = must_ok_intrinsics(PinholeIntrinsics.from_fov_y(1.0f64, 320u64, 240u64))
+    let views: Vec<FrustumView> = []
+    for i in 0u64..rig_a.len() {
+        let v = match FrustumView.new(rig_a[i], k, 0.5f64, 10.0f64) {
+            .Ok(fv) => fv,
+            .Err(_) => {
+                assert false
+                FrustumView { pose: SE3Pose.identity(), intrinsics: k, near: 0.5f64, far: 10.0f64 }
+            }
+        }
+        views.push(v)
+    }
+    let points: Vec<Vec3> = [
+        Vec3.zero(),
+        Vec3.new(0.4f64, 0.2f64, -0.3f64),
+        Vec3.new(50.0f64, 0.0f64, 0.0f64),
+    ]
+    let audit = match audit_frustum_coverage(views, points) {
+        .Ok(a) => a,
+        .Err(_) => {
+            assert false
+            RigCoverageAudit {
+                view_count: 0u64, point_count: 0u64, covered_points: 0u64, multi_view_points: 0u64,
+                min_visible_views: 0u64, max_visible_views: 0u64, mean_visible_views: 0.0f64,
+                coverage_ratio: 0.0f64, multi_view_ratio: 0.0f64,
+                view_visible_counts: [], point_visible_counts: [],
+            }
+        }
+    }
+    assert audit.view_count == 8u64
+    assert audit.point_count == 3u64
+    assert audit.point_visible_counts[0] == 8u64
+    assert audit.point_visible_counts[1] >= 2u64
+    assert audit.point_visible_counts[2] == 0u64
+    assert audit.covered_points == 2u64
+    assert audit.multi_view_points == 2u64
+    assert audit.min_visible_views == 0u64
+    assert audit.max_visible_views == 8u64
+    assert approx(audit.coverage_ratio, 2.0f64 / 3.0f64, 1.0e-12f64)
+
+    let bad_cfg = TurntableConfig.full_orbit(Vec3.zero(), -1.0f64, 0.0f64, 4u64)
+    assert match generate_turntable_rig(bad_cfg) { .Err(.InvalidRig) => true, _ => false }
+    let empty_views: Vec<FrustumView> = []
+    assert match audit_frustum_coverage(empty_views, points) { .Err(.EmptyInput) => true, _ => false }
+}
