@@ -379,34 +379,6 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 08 GPU load failed:", e); }
 
-  // Study 09 (id=8): Radial Check Vortex ("Blood-Moon Scallop Oculus" — gothic torus vortex + eclipse core)
-  try {
-    const code = await fetchWgsl("./study_09_radial_check_vortex.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label: "s09-vortex" });
-    let cached = null, bg = null;
-    registry.set(8, {
-      gpu: [480, 854],
-      gpuHi: [720, 1280],
-      evalSize: [360, 640],
-      postOverride: {
-        bloomStrength: 0.28,
-        bloomThreshold: 1.75,
-        caStrength: 0.0009,
-        grainStrength: 0.004,
-        crtMask: 0.0,
-        agxLook: 1.0,
-      },
-      record(enc, sceneView, uBuf) {
-        if (cached !== uBuf) {
-          cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
-        }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0005, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
-      },
-    });
-  } catch (e) { console.warn("Study 09 GPU load failed:", e); }
-
   // Study 10 (id=9): Mycelial Dial
   try {
     const code = await fetchWgsl("./study_10_mycelial_dial.wgsl");
