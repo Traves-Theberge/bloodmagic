@@ -411,6 +411,7 @@ struct RoomUniforms {
   bounce_pos: vec4<f32>,
   bounce_color: vec4<f32>,
   time_params: vec4<f32>,
+  panel_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_room: RoomUniforms;
@@ -465,20 +466,41 @@ fn fs_main(in: VsOut) -> FragOut {
     // Floor grid with soft radial vignette.
     let gx = abs(fract(in.world_pos.x * 2.0 + 0.5) - 0.5);
     let gz = abs(fract(in.world_pos.z * 2.0 + 0.5) - 0.5);
-    let line = 1.0 - smoothstep(0.012, 0.04, min(gx, gz));
-    let radial = exp(-dot(in.world_pos.xz, in.world_pos.xz) * 0.08);
-    col = vec3<f32>(0.012, 0.016, 0.022) + vec3<f32>(0.035, 0.055, 0.075) * line * radial + bounce * 0.45;
+    let line = 1.0 - smoothstep(0.012, 0.036, min(gx, gz));
+    let radial = exp(-dot(in.world_pos.xz, in.world_pos.xz) * 0.085);
+    col = vec3<f32>(0.009, 0.011, 0.015) + vec3<f32>(0.022, 0.032, 0.042) * line * radial + bounce * 0.28;
   } else if (in.kind < 1.5) {
-    // Curved dark industrial desk arc receiving subtle monitor color bounce.
-    col = vec3<f32>(0.028, 0.032, 0.040) * (0.45 + 0.55 * diff) + vec3<f32>(0.08, 0.10, 0.12) * spec * 0.25 + bounce * 1.15;
+    // Curved dark matte graphite desk arc with understated slate-cyan bounce.
+    col = vec3<f32>(0.022, 0.027, 0.035) * (0.50 + 0.50 * diff) + vec3<f32>(0.10, 0.13, 0.16) * spec * 0.24 + bounce * 0.52;
   } else if (in.kind < 2.5) {
-    // Anodized bezel frame around monitor surfaces.
+    // Dark anodized gunmetal chassis (#182028) with subtle brushed steel sheen.
     let fres = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 4.0);
-    col = vec3<f32>(0.035, 0.040, 0.048) * (0.5 + 0.7 * diff) + vec3<f32>(0.18, 0.22, 0.26) * (fres * 0.35 + spec * 0.2) + bounce * 0.65;
+    let brush = 0.94 + 0.06 * sin(in.uv.x * 760.0 + in.uv.y * 12.0);
+    let active_tint = vec3<f32>(0.24, 0.075, 0.028) * (fres * 0.42 * u_room.panel_params.x);
+    col = vec3<f32>(0.030, 0.038, 0.048) * brush * (0.58 + 0.55 * diff)
+      + vec3<f32>(0.18, 0.22, 0.27) * (fres * 0.46 + spec * 0.30)
+      + bounce * 0.20
+      + active_tint;
+  } else if (in.kind < 3.5) {
+    // Crisp rim highlight: warm amber (#ff713d) strictly on activePanelId; quiet gunmetal otherwise.
+    let fres = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0);
+    if (u_room.panel_params.x > 0.5) {
+      let amber = vec3<f32>(1.0, 0.165, 0.047);
+      col = amber * (1.22 * max(u_room.panel_params.y, 0.5));
+      mask = 0.42;
+    } else {
+      col = vec3<f32>(0.042, 0.052, 0.066) * (0.68 + 0.32 * diff)
+        + vec3<f32>(0.18, 0.22, 0.28) * (fres * 0.36 + spec * 0.20)
+        + bounce * 0.12;
+      mask = 0.0;
+    }
   } else {
-    // Emissive alert strip along bezel rim.
-    col = u_room.bounce_color.rgb * max(u_room.bounce_color.a * 1.6, 0.25);
-    mask = clamp(u_room.bounce_color.a, 0.0, 1.0);
+    // Cool brushed steel chamfered edge caps framing each monitor housing.
+    let fres = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.5);
+    col = vec3<f32>(0.044, 0.055, 0.068) * (0.58 + 0.52 * diff)
+      + vec3<f32>(0.24, 0.30, 0.36) * (fres * 0.52 + spec * 0.36)
+      + bounce * 0.15;
+    mask = 0.0;
   }
   var out: FragOut;
   out.scene = vec4<f32>(col, 0.0);
@@ -998,39 +1020,73 @@ function buildRoomMesh() {
 }
 
 function buildBezelMesh(geom, bezelM) {
-  const b = Math.max(0.01, bezelM ?? 0.03);
+  const b = Math.max(0.008, Math.min(0.022, bezelM ?? 0.015));
   const verts = [];
-  const pushQuad = (a, c, d, e, n, kind) => {
+  const pushQuad = (a, c, d, e, n, kind, u0 = 0, v0 = 0, u1 = 1, v1 = 1) => {
     verts.push(
-      a[0], a[1], a[2], n[0], n[1], n[2], 0, 0, kind,
-      c[0], c[1], c[2], n[0], n[1], n[2], 0, 1, kind,
-      d[0], d[1], d[2], n[0], n[1], n[2], 1, 1, kind,
-      a[0], a[1], a[2], n[0], n[1], n[2], 0, 0, kind,
-      d[0], d[1], d[2], n[0], n[1], n[2], 1, 1, kind,
-      e[0], e[1], e[2], n[0], n[1], n[2], 1, 0, kind
+      a[0], a[1], a[2], n[0], n[1], n[2], u0, v0, kind,
+      c[0], c[1], c[2], n[0], n[1], n[2], u0, v1, kind,
+      d[0], d[1], d[2], n[0], n[1], n[2], u1, v1, kind,
+      a[0], a[1], a[2], n[0], n[1], n[2], u0, v0, kind,
+      d[0], d[1], d[2], n[0], n[1], n[2], u1, v1, kind,
+      e[0], e[1], e[2], n[0], n[1], n[2], u1, v0, kind
     );
   };
   if (geom.kind === "cylindrical") {
-    const r = geom.radiusM + 0.016;
+    const rFront = geom.radiusM + 0.0015;
+    const rTrim = geom.radiusM + 0.0012;
+    const rBack = geom.radiusM + 0.018;
     const arc = geom.arcRad + (b * 2) / Math.max(geom.radiusM, 0.1);
     const hh = geom.heightM * 0.5 + b;
+    const trimH = 0.0075;
+    const trimOverlap = 0.0012;
+    const trimA = 0.0075 / Math.max(geom.radiusM, 0.1);
     const segs = Math.max(8, geom.segments | 0 || CYLINDER_SEGMENTS);
     const signN = geom.concave ? -1 : 1;
     for (let i = 0; i < segs; i++) {
-      const t0 = -arc * 0.5 + arc * (i / segs);
-      const t1 = -arc * 0.5 + arc * ((i + 1) / segs);
-      const x0 = Math.sin(t0) * r, z0 = -Math.cos(t0) * r;
-      const x1 = Math.sin(t1) * r, z1 = -Math.cos(t1) * r;
-      pushQuad([x0, hh, z0], [x0, -hh, z0], [x1, -hh, z1], [x1, hh, z1], [Math.sin(t0) * signN, 0, -Math.cos(t0) * signN], 2);
-      // Thin emissive top strip (kind = 3).
-      pushQuad([x0, hh + 0.012, z0], [x0, hh, z0], [x1, hh, z1], [x1, hh + 0.012, z1], [Math.sin(t0) * signN, 0.25, -Math.cos(t0) * signN], 3);
+      const u0 = i / segs;
+      const u1 = (i + 1) / segs;
+      const t0 = -arc * 0.5 + arc * u0;
+      const t1 = -arc * 0.5 + arc * u1;
+      const s0 = Math.sin(t0), c0 = -Math.cos(t0);
+      const s1 = Math.sin(t1), c1 = -Math.cos(t1);
+      const nX = ((s0 + s1) * 0.5) * signN;
+      const nZ = ((c0 + c1) * 0.5) * signN;
+      // Rear dark anodized gunmetal backing.
+      pushQuad([s0 * rBack, hh, c0 * rBack], [s0 * rBack, -hh, c0 * rBack], [s1 * rBack, -hh, c1 * rBack], [s1 * rBack, hh, c1 * rBack], [nX, 0, nZ], 2, u0, 0, u1, 1);
+      // Brushed steel top/bottom depth bevels.
+      pushQuad([s0 * rBack, hh, c0 * rBack], [s0 * rFront, hh, c0 * rFront], [s1 * rFront, hh, c1 * rFront], [s1 * rBack, hh, c1 * rBack], [0, -1, 0], 4, u0, 0, u1, 1);
+      pushQuad([s0 * rFront, -hh, c0 * rFront], [s0 * rBack, -hh, c0 * rBack], [s1 * rBack, -hh, c1 * rBack], [s1 * rFront, -hh, c1 * rFront], [0, 1, 0], 4, u0, 0, u1, 1);
+      // Crisp top/bottom rim trim strips (subpixel-stable height, amber only on activePanelId).
+      pushQuad([s0 * rTrim, hh + trimH, c0 * rTrim], [s0 * rTrim, hh - trimOverlap, c0 * rTrim], [s1 * rTrim, hh - trimOverlap, c1 * rTrim], [s1 * rTrim, hh + trimH, c1 * rTrim], [nX, 0.2, nZ], 3, u0, 0, u1, 1);
+      pushQuad([s0 * rTrim, -hh + trimOverlap, c0 * rTrim], [s0 * rTrim, -hh - trimH, c0 * rTrim], [s1 * rTrim, -hh - trimH, c1 * rTrim], [s1 * rTrim, -hh + trimOverlap, c1 * rTrim], [nX, -0.2, nZ], 3, u0, 0, u1, 1);
+    }
+    // Left and right side depth bevels + sealed corner vertical trims.
+    for (const side of [-1, 1]) {
+      const te = side * arc * 0.5;
+      const to = te + side * trimA;
+      const se = Math.sin(te), ce = -Math.cos(te);
+      const so = Math.sin(to), co = -Math.cos(to);
+      pushQuad([se * rBack, hh, ce * rBack], [se * rBack, -hh, ce * rBack], [se * rFront, -hh, ce * rFront], [se * rFront, hh, ce * rFront], [-side * ce, 0, side * se], 4);
+      pushQuad([se * rTrim, hh + trimH, ce * rTrim], [se * rTrim, -hh - trimH, ce * rTrim], [so * rTrim, -hh - trimH, co * rTrim], [so * rTrim, hh + trimH, co * rTrim], [se * signN, 0, ce * signN], 3);
     }
     return { vertices: new Float32Array(verts), vertexCount: verts.length / 9 };
   }
   const hw = geom.widthM * 0.5 + b;
   const hh = geom.heightM * 0.5 + b;
-  pushQuad([-hw, hh, -0.012], [-hw, -hh, -0.012], [hw, -hh, -0.012], [hw, hh, -0.012], [0, 0, 1], 2);
-  pushQuad([-hw, hh + 0.012, -0.008], [-hw, hh, -0.008], [hw, hh, -0.008], [hw, hh + 0.012, -0.008], [0, 0.25, 1], 3);
+  const trim = 0.0065;
+  const zBack = -0.018;
+  const zFront = -0.002;
+  const zTrim = -0.0018;
+  pushQuad([-hw, hh, zBack], [-hw, -hh, zBack], [hw, -hh, zBack], [hw, hh, zBack], [0, 0, 1], 2);
+  pushQuad([-hw, hh, zBack], [-hw, hh, zFront], [hw, hh, zFront], [hw, hh, zBack], [0, -1, 0], 4);
+  pushQuad([-hw, -hh, zFront], [-hw, -hh, zBack], [hw, -hh, zBack], [hw, -hh, zFront], [0, 1, 0], 4);
+  pushQuad([-hw, hh, zBack], [-hw, -hh, zBack], [-hw, -hh, zFront], [-hw, hh, zFront], [1, 0, 0], 4);
+  pushQuad([hw, hh, zFront], [hw, -hh, zFront], [hw, -hh, zBack], [hw, hh, zBack], [-1, 0, 0], 4);
+  pushQuad([-hw - trim, hh + trim, zTrim], [-hw - trim, hh - 0.001, zTrim], [hw + trim, hh - 0.001, zTrim], [hw + trim, hh + trim, zTrim], [0, 0.2, 1], 3);
+  pushQuad([-hw - trim, -hh + 0.001, zTrim], [-hw - trim, -hh - trim, zTrim], [hw + trim, -hh - trim, zTrim], [hw + trim, -hh + 0.001, zTrim], [0, -0.2, 1], 3);
+  pushQuad([-hw - trim, hh, zTrim], [-hw - trim, -hh, zTrim], [-hw + 0.001, -hh, zTrim], [-hw + 0.001, hh, zTrim], [-0.2, 0, 1], 3);
+  pushQuad([hw - 0.001, hh, zTrim], [hw - 0.001, -hh, zTrim], [hw + trim, -hh, zTrim], [hw + trim, hh, zTrim], [0.2, 0, 1], 3);
   return { vertices: new Float32Array(verts), vertexCount: verts.length / 9 };
 }
 
@@ -1301,8 +1357,10 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
   let viewProj = identityMat4();
   let eyePos = new Float32Array([0, 0.25, 1.8]);
   let glassGlareFactor = 1.0;
+  let activePanelId = -1;
   let usedVramBytes = 0;
   let frameIndex = 0;
+  const panelRoomU = new Float32Array(40);
   const startTime = performance.now();
   const panels = new Map();
   const pendingRepaints = [];
@@ -1425,6 +1483,7 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
     p.texture.destroy();
     p.screenVbuf.destroy();
     p.bezelVbuf.destroy();
+    p.bezelUniformBuf.destroy();
     p.screenUniformBuf.destroy();
     p.frameBuf.destroy();
     p.quadBuf.destroy();
@@ -1469,6 +1528,11 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
     const bezelLocal = bezelMesh.vertices;
     const bezelVbuf = device.createBuffer({ size: bezelLocal.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(bezelVbuf, 0, transformRoomVertices(bezelLocal, model));
+    const bezelUniformBuf = device.createBuffer({ size: ROOM_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const bezelBG = device.createBindGroup({
+      layout: roomPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: bezelUniformBuf } }],
+    });
 
     const screenUniformBuf = device.createBuffer({ size: PANEL_UNIFORM_BYTES, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const screenBG = device.createBindGroup({
@@ -1505,6 +1569,8 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
       vertexCount: mesh.vertexCount,
       bezelLocal,
       bezelVbuf,
+      bezelUniformBuf,
+      bezelBG,
       bezelVertexCount: bezelMesh.vertexCount,
       screenUniformBuf,
       screenBG,
@@ -1690,6 +1756,10 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
     p.alertSeverity = Math.max(0, Math.min(3, severity));
   }
 
+  function setActivePanel(panelId = -1) {
+    activePanelId = Number.isInteger(panelId) ? panelId : -1;
+  }
+
   function setPanelTransform(panelId, modelMatrix) {
     const p = panels.get(panelId);
     if (!p) return;
@@ -1699,7 +1769,7 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
 
   function computeBounceLight() {
     let bx = 0, by = 0.2, bz = -1.2, weightSum = 0;
-    let cr = 0.10, cg = 0.48, cb = 0.72, maxSev = 0;
+    let cr = 0.14, cg = 0.25, cb = 0.30, maxSev = 0;
     for (const p of panels.values()) {
       const wpos = transformPoint(p.model, p.centerLocal);
       const sev = p.alertSeverity;
@@ -1708,13 +1778,13 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
       weightSum += w;
       if (sev >= maxSev) {
         maxSev = sev;
-        if (sev >= 2.5) { cr = 1.0; cg = 0.18; cb = 0.10; }
-        else if (sev >= 1.5) { cr = 1.0; cg = 0.62; cb = 0.08; }
-        else if (sev >= 0.5) { cr = 0.15; cg = 0.78; cb = 1.0; }
+        if (sev >= 2.5) { cr = 0.55; cg = 0.16; cb = 0.10; }
+        else if (sev >= 1.5) { cr = 0.52; cg = 0.34; cb = 0.10; }
+        else if (sev >= 0.5) { cr = 0.16; cg = 0.30; cb = 0.36; }
       }
     }
     if (weightSum > 0) { bx /= weightSum; by /= weightSum; bz /= weightSum; }
-    const strength = maxSev >= 2.5 ? 1.15 : maxSev >= 1.5 ? 0.90 : 0.62;
+    const strength = maxSev >= 2.5 ? 0.40 : maxSev >= 1.5 ? 0.34 : 0.26;
     return { pos: [bx, by, bz, 1.0], color: [cr, cg, cb, strength] };
   }
 
@@ -1791,6 +1861,11 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
     pass.setVertexBuffer(0, roomVbuf);
     pass.draw(roomMesh.vertexCount);
     for (const p of panels.values()) {
+      panelRoomU.set(roomU);
+      panelRoomU[32] = p.id === activePanelId ? 1.0 : 0.0;
+      panelRoomU[33] = 1.0;
+      device.queue.writeBuffer(p.bezelUniformBuf, 0, panelRoomU);
+      pass.setBindGroup(0, p.bezelBG);
       pass.setVertexBuffer(0, p.bezelVbuf);
       pass.draw(p.bezelVertexCount);
     }
@@ -1852,6 +1927,7 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
       maxVramBytes,
       maxRepaintsPerFrame,
       maxAnisotropy: 16,
+      activePanelId,
       errors: errors.slice(),
     };
   }
@@ -1873,6 +1949,7 @@ export async function createSpatialPanelStage(canvas, opts = {}) {
     submitPanelBatch,
     uploadCanvasToPanel,
     setCamera,
+    setActivePanel,
     setPanelHover,
     setPanelAlert,
     setPanelTransform,
