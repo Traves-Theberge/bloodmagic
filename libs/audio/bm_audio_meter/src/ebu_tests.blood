@@ -1,0 +1,193 @@
+namespace bm_audio_meter
+
+// Synthetic signals from EBU Tech 3341 (2023) table 1 and Tech 3342 (2023) table 1, with their tolerances. Long steady tones are
+// cut short where the result does not depend on their length.
+
+/// Appends a 1 kHz stereo tone of `ms` milliseconds at `db` dBFS, continuing the phase of `m`'s stream.
+priv fn feed(mut m: LoudnessMeter, ms: u64, db: f64) {
+    let amp = db_to_lin(db)
+    let start = m.total_frames
+    let buf: Vec<f64> = Vec.with_capacity<f64>(ms * 96u64)
+    for i in 0u64..ms * 48u64 {
+        let v = amp * std.f64.sin(6.283185307179586f64 * ((start + i) % 48u64).to_f64() / 48.0f64)
+        buf.push(v)
+        buf.push(v)
+    }
+    assert m.process_interleaved_f64(buf).is_ok()
+}
+
+priv fn feed_silence(mut m: LoudnessMeter, ms: u64) {
+    if ms == 0u64 { return }
+    assert m.process_interleaved_f64(Vec.filled<f64>(ms * 96u64, 0.0f64)).is_ok()
+}
+
+test "Tech 3341 cases 1 to 5: tones and gating read within 0.1 LU" {
+    let m = LoudnessMeter.new(48000.0f64, 2u64)
+    for db in [-23.0f64, -33.0f64] {
+        m.reset()
+        feed(mut m, 4000u64, db)
+        assert abs_d(m.momentary_lufs() - db) <= 0.1f64
+        assert abs_d(m.short_term_lufs() - db) <= 0.1f64
+        assert abs_d(m.integrated_lufs() - db) <= 0.1f64
+    }
+    m.reset()
+    feed(mut m, 2500u64, -72.0f64)
+    feed(mut m, 2500u64, -36.0f64)
+    feed(mut m, 15000u64, -23.0f64)
+    feed(mut m, 2500u64, -36.0f64)
+    feed(mut m, 2500u64, -72.0f64)
+    assert abs_d(m.integrated_lufs() + 23.0f64) <= 0.1f64
+    m.reset()
+    feed(mut m, 5000u64, -26.0f64)
+    feed(mut m, 5025u64, -20.0f64)
+    feed(mut m, 5000u64, -26.0f64)
+    assert abs_d(m.integrated_lufs() + 23.0f64) <= 0.1f64
+}
+
+test "Tech 3341 case 6: five channels with surround weighting read -23 LUFS" {
+    let m = LoudnessMeter.new(48000.0f64, 5u64)
+    let amps: [f64; 5] = [db_to_lin(-28.0f64), db_to_lin(-28.0f64), db_to_lin(-24.0f64), db_to_lin(-30.0f64), db_to_lin(-30.0f64)]
+    let buf: Vec<f64> = Vec.with_capacity<f64>(960000u64)
+    for i in 0u64..192000u64 {
+        let v = std.f64.sin(6.283185307179586f64 * (i % 48u64).to_f64() / 48.0f64)
+        for ch in 0u64..5u64 {
+            buf.push(amps[ch] * v)
+        }
+    }
+    assert m.process_interleaved_f64(buf).is_ok()
+    assert abs_d(m.integrated_lufs() + 23.0f64) <= 0.1f64
+}
+
+test "Tech 3341 cases 9 and 12: alternating levels hold the sliding windows steady" {
+    let m = LoudnessMeter.new(48000.0f64, 2u64)
+    for i in 0u64..5u64 {
+        feed(mut m, 1340u64, -20.0f64)
+        if i > 0u64 { assert abs_d(m.short_term_lufs() + 23.0f64) <= 0.1f64 }
+        feed(mut m, 1660u64, -30.0f64)
+        assert abs_d(m.short_term_lufs() + 23.0f64) <= 0.1f64
+    }
+    m.reset()
+    for i in 0u64..25u64 {
+        feed(mut m, 180u64, -20.0f64)
+        if i > 1u64 { assert abs_d(m.momentary_lufs() + 23.0f64) <= 0.1f64 }
+        feed(mut m, 220u64, -30.0f64)
+        if i > 1u64 { assert abs_d(m.momentary_lufs() + 23.0f64) <= 0.1f64 }
+    }
+}
+
+test "Tech 3341 cases 10 and 13: window maxima do not depend on when a burst starts" {
+    let m = LoudnessMeter.new(48000.0f64, 2u64)
+    for i in 0u64..20u64 {
+        m.reset()
+        feed_silence(mut m, i * 150u64)
+        feed(mut m, 3000u64, -23.0f64)
+        feed_silence(mut m, 1000u64)
+        assert abs_d(m.short_term_max_lufs() + 23.0f64) <= 0.1f64
+        m.reset()
+        feed_silence(mut m, i * 20u64)
+        feed(mut m, 400u64, -23.0f64)
+        feed_silence(mut m, 1000u64)
+        assert abs_d(m.momentary_max_lufs() + 23.0f64) <= 0.1f64
+    }
+}
+
+/// True peak in dBTP of a steady sine at `cycles` per sample with 10 ms fades.
+priv fn sine_peak(cycles: f64, phase_deg: f64, amp: f64) -> f64 {
+    let tp = TruePeakMeter.new()
+    for i in 0u64..4800u64 {
+        let fade = std.f64.min(1.0f64, std.f64.min(i.to_f64(), (4799u64 - i).to_f64()) / 480.0f64)
+        let _ = tp.process_sample_f64(fade * amp * std.f64.sin(6.283185307179586f64 * (cycles * i.to_f64() + phase_deg / 360.0f64)))
+    }
+    tp.max_true_peak_dbtp()
+}
+
+priv fn within_true_peak_tolerance(got: f64, want: f64) -> bool {
+    got <= want + 0.2f64 && got >= want - 0.4f64
+}
+
+test "Tech 3341 cases 15 to 19: inter-sample peaks of steady sines" {
+    assert within_true_peak_tolerance(sine_peak(0.25f64, 0.0f64, 0.5f64), -6.0f64)
+    assert within_true_peak_tolerance(sine_peak(0.25f64, 45.0f64, 0.5f64), -6.0f64)
+    assert within_true_peak_tolerance(sine_peak(1.0f64 / 6.0f64, 60.0f64, 0.5f64), -6.0f64)
+    assert within_true_peak_tolerance(sine_peak(0.125f64, 67.5f64, 0.5f64), -6.0f64)
+    assert within_true_peak_tolerance(sine_peak(0.25f64, 45.0f64, 1.41f64), 3.0f64)
+}
+
+test "Tech 3341 cases 20 to 23: a single louder period at every resampling offset" {
+    // Built at 4x: a 0.5 sine at fs/6 with one full-scale period at fs/4, band-limited and decimated.
+    let x: Vec<f64> = []
+    for i in 0u64..2400u64 {
+        let v = if i < 1200u64 {
+            0.5f64 * std.f64.sin(6.283185307179586f64 * i.to_f64() / 24.0f64)
+        } else if i < 1216u64 {
+            std.f64.sin(6.283185307179586f64 * (i - 1200u64).to_f64() / 16.0f64)
+        } else {
+            0.5f64 * std.f64.sin(6.283185307179586f64 * (i - 1216u64).to_f64() / 24.0f64)
+        }
+        x.push(v * std.f64.min(1.0f64, std.f64.min(i.to_f64(), (2399u64 - i).to_f64()) / 200.0f64))
+    }
+    let half = 128u64
+    let fir: Vec<f64> = []
+    for k in 0u64..2u64 * half + 1u64 {
+        let t = k.to_f64() - half.to_f64()
+        let arg = 3.141592653589793f64 * t / 4.0f64
+        let sinc = if k == half { 1.0f64 } else { std.f64.sin(arg) / arg }
+        let hann = 0.5f64 + 0.5f64 * std.f64.cos(3.141592653589793f64 * t / (half + 1u64).to_f64())
+        fir.push(0.25f64 * sinc * hann)
+    }
+    for offset in 0u64..4u64 {
+        let tp = TruePeakMeter.new()
+        for n in 0u64..500u64 {
+            let at = 200u64 + offset + n * 4u64
+            let acc = 0.0f64
+            for k in 0u64..fir.len() {
+                acc += fir[k] * x[at + half - k]
+            }
+            let _ = tp.process_sample_f64(acc)
+        }
+        assert within_true_peak_tolerance(tp.max_true_peak_dbtp(), 0.0f64)
+    }
+}
+
+test "true peak stays within +0.2/-0.4 dB for sines up to 22 kHz at 48 kHz" {
+    for f in 1u64..=22u64 {
+        for phase in 0u64..12u64 {
+            assert within_true_peak_tolerance(sine_peak(f.to_f64() / 48.0f64, phase.to_f64() * 30.0f64, 0.5f64), -6.0206f64)
+        }
+    }
+}
+
+test "Tech 3342 cases 1 to 4: loudness range of stepped tones" {
+    let steps: Vec<Vec<f64>> = [
+        [-20.0f64, -30.0f64],
+        [-20.0f64, -15.0f64],
+        [-40.0f64, -20.0f64],
+        [-50.0f64, -35.0f64, -20.0f64, -35.0f64, -50.0f64],
+    ]
+    let want: [f64; 4] = [10.0f64, 5.0f64, 20.0f64, 15.0f64]
+    // Relative levels only, so 8 kHz mono will do
+    let m = LoudnessMeter.new(8000.0f64, 1u64)
+    for c in 0u64..4u64 {
+        m.reset()
+        for i in 0u64..steps[c].len() {
+            m.process_interleaved(gen_mono_sine(160000u64, 8000.0f64, 1000.0f64, db_to_lin(steps[c][i]), 0.3f64))
+        }
+        assert abs_d(m.loudness_range_lu() - want[c]) <= 1.0f64
+    }
+}
+
+test "K-weighting keeps the 48 kHz response at other sample rates" {
+    let reference = KWeightFilter.new(48000.0f64)
+    for rate in [32000.0f64, 44100.0f64, 96000.0f64, 192000.0f64, 384000.0f64] {
+        let f = KWeightFilter.new(rate)
+        for hz in [30.0f64, 100.0f64, 400.0f64, 1000.0f64, 3000.0f64] {
+            assert abs_d(f.magnitude_db_at(hz) - reference.magnitude_db_at(hz)) < 0.011f64
+        }
+    }
+}
+
+test "a rate that 100 does not divide keeps 10 ms slices on time" {
+    let m = LoudnessMeter.new(22050.0f64, 1u64)
+    m.process_interleaved(Vec.filled<f32>(220500u64, 0.0f32))
+    assert m.slice_count == 1000u64
+}

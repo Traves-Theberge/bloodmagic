@@ -1,0 +1,294 @@
+namespace bm_audio_meter
+
+priv fn mono_tone(frames: u64, sr: u64, freq: f64, amp: f64, phase: f64) -> Vec<f64> {
+    let buf: Vec<f64> = Vec.with_capacity<f64>(frames)
+    let w = 6.283185307179586f64 * freq / sr.to_f64()
+    for i in 0u64..frames {
+        buf.push(amp * std.f64.sin(i.to_f64() * w + phase))
+    }
+    buf
+}
+
+priv fn stereo_tone(frames: u64, sr: u64, freq: f64, amp_l: f64, amp_r: f64, phase_r: f64) -> Vec<f64> {
+    let buf: Vec<f64> = Vec.with_capacity<f64>(frames * 2u64)
+    let w = 6.283185307179586f64 * freq / sr.to_f64()
+    for i in 0u64..frames {
+        let t = i.to_f64() * w
+        buf.push(amp_l * std.f64.sin(t))
+        buf.push(amp_r * std.f64.sin(t + phase_r))
+    }
+    buf
+}
+
+priv fn is_meter_err<T>(res: Result<T, MeterError>, expected: MeterError) -> bool {
+    match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+test "ITU-R BS.1770-4 calibration: 1 kHz 0 dBFS mono is -3.01 LUFS and stereo matches -0.691 + 10*log10(mean_sq)" {
+    let sr = 48000u64
+    let frames = sr * 2u64
+    // Mono 1 kHz 0 dBFS peak sine: mean_sq = 0.5 * 10^(0.691/10) -> -3.0103 LUFS
+    let mono = mono_tone(frames, sr, 1000.0f64, 1.0f64, 0.0f64)
+    let rep_mono = match LoudnessMeter.measure_buffer(sr.to_f64(), 1u64, mono) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep_mono.gated_empty
+    assert abs_d(rep_mono.integrated_lufs - (-3.0103f64)) < 0.15f64
+
+    // Stereo 1 kHz 0 dBFS peak sine (L + R sum of K-weighted mean squares = 2 * 0.5 * 10^(0.691/10) -> 0.00 LUFS)
+    let stereo_0 = stereo_tone(frames, sr, 1000.0f64, 1.0f64, 1.0f64, 0.0f64)
+    let rep_st0 = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, stereo_0) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert abs_d(rep_st0.integrated_lufs - 0.0f64) < 0.15f64
+
+    // Stereo 1 kHz at -3.01 dBFS peak (amp = 1/sqrt(2)) -> -3.01 LUFS
+    let inv_sqrt2 = 0.7071067811865476f64
+    let stereo_m3 = stereo_tone(frames, sr, 1000.0f64, inv_sqrt2, inv_sqrt2, 0.0f64)
+    let rep_stm3 = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, stereo_m3) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert abs_d(rep_stm3.integrated_lufs - (-3.0103f64)) < 0.15f64
+}
+
+test "silence reads MIN_DB and gated_empty true" {
+    let sr = 48000u64
+    let silence: Vec<f64> = Vec.filled<f64>(sr * 4u64 * 2u64, 0.0f64)
+    let rep = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, silence) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert rep.gated_empty
+    assert rep.gated_block_count == 0u64
+    assert rep.integrated_lufs == MIN_DB
+    assert rep.momentary_lufs == MIN_DB
+    assert rep.momentary_max_lufs == MIN_DB
+    assert rep.short_term_lufs == MIN_DB
+    assert rep.short_term_max_lufs == MIN_DB
+    assert rep.sample_peak_dbfs == MIN_DB
+    assert rep.true_peak_dbtp == MIN_DB
+    assert abs_d(rep.lra_lu) < 1.0e-12f64
+    assert abs_d(rep.plr_lu) < 1.0e-12f64
+}
+
+test "dual-gate integrated loudness ignores -80 dBFS padding and -45 dBFS quiet beds" {
+    let sr = 48000u64
+    let m = match LoudnessMeter.new_checked(sr.to_f64(), 2u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let pad_80 = stereo_tone(sr * 2u64, sr, 1000.0f64, db_to_lin(-80.0f64), db_to_lin(-80.0f64), 0.0f64)
+    let quiet_45 = stereo_tone(sr * 2u64, sr, 1000.0f64, db_to_lin(-45.0f64), db_to_lin(-45.0f64), 0.0f64)
+    let main_23 = stereo_tone(sr * 6u64, sr, 1000.0f64, db_to_lin(-23.0f64), db_to_lin(-23.0f64), 0.0f64)
+
+    assert match m.process_interleaved_f64(pad_80) { .Ok(_) => true, .Err(_) => false }
+    assert match m.process_interleaved_f64(quiet_45) { .Ok(_) => true, .Err(_) => false }
+    assert match m.process_interleaved_f64(main_23) { .Ok(_) => true, .Err(_) => false }
+    assert match m.process_interleaved_f64(pad_80) { .Ok(_) => true, .Err(_) => false }
+
+    let rep = m.report()
+    assert !rep.gated_empty
+    assert abs_d(rep.integrated_lufs - (-23.0f64)) < 0.25f64
+    // Appending further -80 dBFS padding must leave dual-gated integrated loudness unchanged
+    let before_pad = rep.integrated_lufs
+    assert match m.process_interleaved_f64(pad_80) { .Ok(_) => true, .Err(_) => false }
+    assert match m.process_interleaved_f64(pad_80) { .Ok(_) => true, .Err(_) => false }
+    assert abs_d(m.integrated_lufs() - before_pad) < 1.0e-9f64
+}
+
+test "chunked streaming measurement matches one-shot measure_buffer bit-for-bit" {
+    let sr = 48000u64
+    let sig = stereo_tone(sr * 2u64, sr, 1000.0f64, db_to_lin(-18.0f64), db_to_lin(-21.0f64), 0.3f64)
+    let one_shot = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, sig) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let m = match LoudnessMeter.new_checked(sr.to_f64(), 2u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    let chunk_elems = 960u64 * 2u64
+    let pos = 0u64
+    while pos < sig.len() {
+        let end = if pos + chunk_elems < sig.len() { pos + chunk_elems } else { sig.len() }
+        let chunk: Vec<f64> = Vec.with_capacity<f64>(end - pos)
+        for i in pos..end {
+            chunk.push(sig[i])
+        }
+        assert match m.process_interleaved_f64(chunk) { .Ok(_) => true, .Err(_) => false }
+        pos = end
+    }
+    let streamed = m.report()
+    assert streamed.frame_count == one_shot.frame_count
+    assert abs_d(streamed.integrated_lufs - one_shot.integrated_lufs) < 1.0e-12f64
+    assert abs_d(streamed.true_peak_dbtp - one_shot.true_peak_dbtp) < 1.0e-12f64
+    assert abs_d(streamed.sample_peak_dbfs - one_shot.sample_peak_dbfs) < 1.0e-12f64
+}
+
+test "normalize_to_target hits -14.0 LUFS Streaming and -23.0 LUFS EBU R128 within 0.1 LU" {
+    let sr = 48000u64
+    let sig = stereo_tone(sr * 2u64, sr, 1000.0f64, db_to_lin(-28.0f64), db_to_lin(-28.0f64), 0.0f64)
+
+    let res_stream = match normalize_to_target(sig, sr.to_f64(), 2u64, .Streaming, false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !res_stream.plan.peak_limited
+    assert abs_d(res_stream.after.integrated_lufs - (-14.0f64)) < 0.1f64
+    assert res_stream.after.true_peak_dbtp <= LoudnessTarget.Streaming.max_true_peak_dbtp() + 1.0e-6f64
+    assert res_stream.after.check_compliance(.Streaming).compliant
+
+    let res_ebu = match normalize_to_target(sig, sr.to_f64(), 2u64, .EbuR128, false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !res_ebu.plan.peak_limited
+    assert abs_d(res_ebu.after.integrated_lufs - (-23.0f64)) < 0.1f64
+    assert res_ebu.after.true_peak_dbtp <= LoudnessTarget.EbuR128.max_true_peak_dbtp() + 1.0e-6f64
+    assert res_ebu.after.check_compliance(.EbuR128).compliant
+}
+
+test "normalize_to_target enforces true-peak ceiling in linear-clamped and soft-trim modes" {
+    let sr = 48000u64
+    let frames = sr * 2u64
+    // High crest-factor signal: -26 LUFS tone with brief -4 dBFS transient spikes
+    let sig = stereo_tone(frames, sr, 1000.0f64, db_to_lin(-26.0f64), db_to_lin(-26.0f64), 0.0f64)
+    let spike = db_to_lin(-4.0f64)
+    for k in 0u64..8u64 {
+        let idx = (sr / 4u64 + k * 4800u64) * 2u64
+        sig[idx] = spike
+        sig[idx + 1u64] = spike
+    }
+
+    let lin_res = match normalize_to_target(sig, sr.to_f64(), 2u64, .Streaming, false) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert lin_res.plan.peak_limited
+    assert lin_res.plan.headroom_shortfall_db > 5.0f64
+    assert lin_res.after.true_peak_dbtp <= LoudnessTarget.Streaming.max_true_peak_dbtp() + 1.0e-6f64
+
+    let soft_res = match normalize_to_target(sig, sr.to_f64(), 2u64, .Streaming, true) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert soft_res.plan.peak_limited
+    assert soft_res.plan.soft_peak_trim
+    assert soft_res.after.true_peak_dbtp <= LoudnessTarget.Streaming.max_true_peak_dbtp() + 1.0e-6f64
+    // Soft true-peak trim preserves loudness much closer to -14 LUFS than linear peak clamping
+    assert soft_res.after.integrated_lufs > lin_res.after.integrated_lufs + 4.0f64
+}
+
+test "validation rejects empty, misaligned, invalid sample-rate, invalid channels, NaN, and silent normalization" {
+    let empty: Vec<f64> = Vec.new<f64>()
+    assert is_meter_err(LoudnessMeter.measure_buffer(48000.0f64, 2u64, empty), .EmptyBuffer)
+    assert is_meter_err(LoudnessMeter.new_checked(4000.0f64, 2u64), .InvalidSampleRate)
+    assert is_meter_err(LoudnessMeter.new_checked(48000.0f64, 0u64), .InvalidChannelCount)
+    assert is_meter_err(LoudnessMeter.new_checked(48000.0f64, 8u64), .InvalidChannelCount)
+
+    let odd: Vec<f64> = Vec.filled<f64>(3u64, 0.1f64)
+    assert is_meter_err(LoudnessMeter.measure_buffer(48000.0f64, 2u64, odd), .MisalignedBuffer)
+
+    let nan_buf: Vec<f64> = Vec.new<f64>()
+    nan_buf.push(0.0f64 / 0.0f64)
+    nan_buf.push(0.1f64)
+    assert is_meter_err(LoudnessMeter.measure_buffer(48000.0f64, 2u64, nan_buf), .NonFiniteInput)
+
+    let sil: Vec<f64> = Vec.filled<f64>(48000u64 * 2u64, 0.0f64)
+    assert is_meter_err(normalize_to_target(sil, 48000.0f64, 2u64, .EbuR128, false), .SilentInput)
+}
+
+test "LoudnessMeter.reset restores clean state and the f32 and f64 inputs agree" {
+    let sr = 48000u64
+    let sig_f64 = stereo_tone(sr, sr, 1000.0f64, db_to_lin(-23.0f64), db_to_lin(-23.0f64), 0.0f64)
+    let sig_f32: Vec<f32> = Vec.with_capacity<f32>(sig_f64.len())
+    for i in 0u64..sig_f64.len() {
+        sig_f32.push(sig_f64[i].to_f32())
+    }
+    let m = match LoudnessMeter.new_checked(sr.to_f64(), 2u64) { .Ok(v) => v, .Err(_) => { assert false; return } }
+    assert match m.process_interleaved_f64(sig_f64) { .Ok(_) => true, .Err(_) => false }
+    let r1 = m.report()
+    m.reset()
+    assert m.report().gated_empty
+    m.process_interleaved(sig_f32)
+    let r2 = m.report()
+    assert abs_d(r1.integrated_lufs - r2.integrated_lufs) < 1.0e-4f64
+}
+
+test "snapshot_json emits deterministic canonical JSON for active and silent reports" {
+    let sr = 48000u64
+    let sig = stereo_tone(sr * 4u64, sr, 1000.0f64, db_to_lin(-23.0f64), db_to_lin(-23.0f64), 0.0f64)
+    let rep = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, sig) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let j1 = snapshot_json(rep, .EbuR128)
+    let j2 = snapshot_json(rep, .EbuR128)
+    assert j1 == j2
+    assert j1.contains("\"integrated_lufs\":")
+    assert j1.contains("\"momentary_max_lufs\":")
+    assert j1.contains("\"short_term_max_lufs\":")
+    assert j1.contains("\"lra_lu\":")
+    assert j1.contains("\"sample_peak_dbfs\":")
+    assert j1.contains("\"true_peak_dbtp\":")
+    assert j1.contains("\"plr_lu\":")
+    assert j1.contains("\"name\":\"ebu_r128\"")
+    assert j1.contains("\"compliant\":true")
+
+    let sil: Vec<f64> = Vec.filled<f64>(sr * 2u64, 0.0f64)
+    let srep = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, sil) { .Ok(r) => r, .Err(_) => { assert false; return } }
+    let sj = snapshot_json(srep, .EbuR128)
+    assert sj.contains("\"gated_empty\":true")
+    assert sj.contains("\"integrated_lufs\":null")
+    assert sj.contains("\"compliant\":false")
+}
+
+test "property: meter outputs are finite, true_peak >= sample_peak, lra >= 0, and loudness scales linearly with dB" {
+    verify.property(seed: 20261225u64, trials: 30u64, name: "lufs_meter_invariants") { mut t =>
+        let sr_idx = t.uint_span(0u64, 2u64)
+        let sr = if sr_idx == 0u64 { 44100u64 } else if sr_idx == 1u64 { 48000u64 } else { 96000u64 }
+        let db = -35.0f64 + t.uint_span(0u64, 25u64).to_f64()
+        let freq = 200.0f64 + t.uint_span(0u64, 2800u64).to_f64()
+        let amp = db_to_lin(db)
+        let frames = (sr / 2u64) // 500ms (>= 400ms block)
+        let sig1 = stereo_tone(frames, sr, freq, amp, amp, 0.0f64)
+        let sig2 = stereo_tone(frames, sr, freq, amp * 2.0f64, amp * 2.0f64, 0.0f64)
+        let r1 = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, sig1) { .Ok(r) => r, .Err(_) => return false }
+        let r2 = match LoudnessMeter.measure_buffer(sr.to_f64(), 2u64, sig2) { .Ok(r) => r, .Err(_) => return false }
+        if r1.gated_empty || r2.gated_empty { return false }
+        if !std.f64.is_finite(r1.integrated_lufs) || !std.f64.is_finite(r1.true_peak_dbtp) { return false }
+        if r1.true_peak_dbtp < r1.sample_peak_dbfs - 1.0e-6f64 { return false }
+        if r1.lra_lu < 0.0f64 { return false }
+        // +6.0206 dB gain must shift integrated loudness by +6.0206 LU
+        let shift = r2.integrated_lufs - r1.integrated_lufs
+        abs_d(shift - 6.020599913279624f64) < 0.02f64
+    }
+}
+
+test "property: normalize_to_target never exceeds ceiling and hits target when not peak limited" {
+    verify.property(seed: 20261226u64, trials: 25u64, name: "lufs_normalize_invariants") { mut t =>
+        let sr = 48000u64
+        let db = -34.0f64 + t.uint_span(0u64, 24u64).to_f64()
+        let target_idx = t.uint_span(0u64, 4u64)
+        let target = if target_idx == 0u64 {
+            LoudnessTarget.EbuR128
+        } else if target_idx == 1u64 {
+            LoudnessTarget.AtscA85
+        } else if target_idx == 2u64 {
+            LoudnessTarget.Streaming
+        } else if target_idx == 3u64 {
+            LoudnessTarget.PodcastStereo
+        } else {
+            LoudnessTarget.VoiceAssistant
+        }
+        let soft = t.uint_span(0u64, 1u64) == 1u64
+        let amp = db_to_lin(db)
+        let sig = stereo_tone(sr / 2u64, sr, 1000.0f64, amp, amp, 0.0f64)
+        let res = match normalize_to_target(sig, sr.to_f64(), 2u64, target, soft) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+        if res.after.true_peak_dbtp > target.max_true_peak_dbtp() + 1.0e-3f64 { return false }
+        if !res.plan.peak_limited {
+            if abs_d(res.after.integrated_lufs - target.target_lufs()) > 0.10f64 { return false }
+        }
+        true
+    }
+}
