@@ -1013,9 +1013,9 @@ pub fn pack_panel_render_params(encode_srgb: bool) -> std.bytes.Bytes {
 }
 
 /// Native Apple Silicon Metal shader library matching `bm_ui_draw` `UiFrame` (16B, buffer 0),
-/// `UiQuad` (96B, buffer 1), `UiTri` (48B, buffer 2), `UiStroke` (64B, buffer 3), and
-/// `PanelRenderParams` (16B, buffer 4). Draw quads and strokes with `Triangle`, 6 vertices/instance;
-/// draw tris with `Triangle`, 3 vertices/instance; blend with `PremultipliedAlpha`.
+/// `UiQuad` (96B, buffer 1), `UiTri` (48B, buffer 2), `UiStroke` (64B, buffer 3),
+/// `PanelRenderParams` (16B, buffer 4), `UiGlyph` (64B, buffer 5 + tex/samp 0),
+/// `UiSparkline` (64B, buffer 6), and `float2` sparkline points (8B, buffer 7).
 pub const MSL_PANEL_RASTER_LIB: str = """
 #include <metal_stdlib>
 using namespace metal;
@@ -1476,5 +1476,197 @@ fragment float4 panel_stroke_fs(
     }
     float cov = clamp((half_w + 0.5f * aa - d) / aa, 0.0f, 1.0f);
     return panel_finish_color(panel_unpack_rgba8(s.ink_rgba) * cov, params);
+}
+
+struct UiGlyph {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float uv_u0;
+    float uv_v0;
+    float uv_u1;
+    float uv_v1;
+    uint tint_rgba;
+    uint atlas_tex_id;
+    uint mode;
+    uint flags;
+    float sdf_edge;
+    uint clip_x;
+    uint clip_y;
+    uint pad;
+};
+
+struct UiSparkline {
+    float bounds_x0;
+    float bounds_y0;
+    float bounds_x1;
+    float bounds_y1;
+    float baseline_y;
+    float stroke_width;
+    uint point_offset;
+    uint point_count;
+    uint stroke_rgba;
+    uint fill_top_rgba;
+    uint fill_bot_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    uint pad0;
+    uint pad1;
+};
+
+static_assert(sizeof(UiGlyph) == 64, "UiGlyph size mismatch");
+static_assert(sizeof(UiSparkline) == 64, "UiSparkline size mismatch");
+
+constant uint GLYPH_MODE_SDF = 0u;
+constant uint GLYPH_MODE_ALPHA = 1u;
+constant uint GLYPH_FLAG_CLIP = 1u;
+constant uint GLYPH_FLAG_CLAMP_UV = 2u;
+
+constant uint SPARKLINE_FLAG_AREA_FILL = 1u;
+constant uint SPARKLINE_FLAG_CLIP = 2u;
+
+struct PanelGlyphOut {
+    float4 pos [[position]];
+    float2 pt;
+    float2 uv;
+    uint idx [[flat]];
+};
+
+vertex PanelGlyphOut panel_glyph_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiGlyph* glyphs [[buffer(5)]]
+) {
+    UiGlyph g = glyphs[i];
+    float2 o = panel_corner(v);
+    float2 pt = float2(g.rect_x, g.rect_y) + o * float2(g.rect_w, g.rect_h);
+    float2 uv = mix(float2(g.uv_u0, g.uv_v0), float2(g.uv_u1, g.uv_v1), o);
+    PanelGlyphOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.uv = uv;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_glyph_fs(
+    PanelGlyphOut in [[stage_in]],
+    device const UiGlyph* glyphs [[buffer(5)]],
+    constant PanelRenderParams& params [[buffer(4)]],
+    texture2d<float> glyph_atlas [[texture(0)]],
+    sampler glyph_sampler [[sampler(0)]]
+) {
+    UiGlyph g = glyphs[in.idx];
+    float2 uv = clamp(in.uv, float2(0.0f), float2(1.0f));
+    if ((g.flags & GLYPH_FLAG_CLAMP_UV) != 0u) {
+        float2 uv_lo = min(float2(g.uv_u0, g.uv_v0), float2(g.uv_u1, g.uv_v1));
+        float2 uv_hi = max(float2(g.uv_u0, g.uv_v0), float2(g.uv_u1, g.uv_v1));
+        uv = clamp(uv, uv_lo, uv_hi);
+    }
+    float sample_v = glyph_atlas.sample(glyph_sampler, uv).r;
+    // Compute derivative before any fragment discard so quad lanes stay active.
+    float edge_w = max(fwidth(sample_v) * 0.5f, 1e-4f);
+    if ((g.flags & GLYPH_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, g.clip_x, g.clip_y)) {
+        discard_fragment();
+    }
+    float cov = g.mode == GLYPH_MODE_SDF
+        ? smoothstep(g.sdf_edge - edge_w, g.sdf_edge + edge_w, sample_v)
+        : clamp(sample_v, 0.0f, 1.0f);
+    if (cov <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(panel_unpack_rgba8(g.tint_rgba) * cov, params);
+}
+
+vertex PanelBoxOut panel_sparkline_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiSparkline* sparklines [[buffer(6)]]
+) {
+    UiSparkline sp = sparklines[i];
+    float pad = sp.stroke_width * 0.5f + 2.0f;
+    float2 lo = float2(sp.bounds_x0 - pad, sp.bounds_y0 - pad);
+    float2 hi = float2(sp.bounds_x1 + pad, sp.bounds_y1 + pad);
+    float2 pt = mix(lo, hi, panel_corner(v));
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_sparkline_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiSparkline* sparklines [[buffer(6)]],
+    device const float2* points [[buffer(7)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiSparkline sp = sparklines[in.idx];
+    if (sp.point_count < 2u) {
+        discard_fragment();
+    }
+    if ((sp.flags & SPARKLINE_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, sp.clip_x, sp.clip_y)) {
+        discard_fragment();
+    }
+    float aa = 0.75f / max(frame.scale, 1.0f);
+    float half_w = sp.stroke_width * 0.5f;
+    bool want_fill = (sp.flags & SPARKLINE_FLAG_AREA_FILL) != 0u;
+    float min_d = 1e9f;
+    float best_area_cov = 0.0f;
+    float best_area_t = 0.0f;
+
+    uint seg_count = sp.point_count - 1u;
+    for (uint s = 0u; s < seg_count; s = s + 1u) {
+        float2 a = points[sp.point_offset + s];
+        float2 b = points[sp.point_offset + s + 1u];
+        float2 e = b - a;
+        float denom = max(dot(e, e), 1e-8f);
+        float u = clamp(dot(in.pt - a, e) / denom, 0.0f, 1.0f);
+        float d = length(in.pt - (a + e * u));
+        min_d = min(min_d, d);
+        if (want_fill) {
+            float dx = b.x - a.x;
+            float lo_x = min(a.x, b.x);
+            float hi_x = max(a.x, b.x);
+            if (abs(dx) > 1e-6f && in.pt.x >= lo_x && in.pt.x <= hi_x) {
+                float tx = clamp((in.pt.x - a.x) / dx, 0.0f, 1.0f);
+                float line_y = mix(a.y, b.y, tx);
+                float lo_y = min(line_y, sp.baseline_y);
+                float hi_y = max(line_y, sp.baseline_y);
+                float top_cov = clamp((in.pt.y - lo_y) / aa + 0.5f, 0.0f, 1.0f);
+                float bot_cov = clamp((hi_y - in.pt.y) / aa + 0.5f, 0.0f, 1.0f);
+                float area_cov = top_cov * bot_cov;
+                if (area_cov > best_area_cov) {
+                    float span = sp.baseline_y - line_y;
+                    float safe_span = span >= 0.0f ? max(span, 1e-4f) : min(span, -1e-4f);
+                    best_area_cov = area_cov;
+                    best_area_t = clamp((in.pt.y - line_y) / safe_span, 0.0f, 1.0f);
+                }
+            }
+        }
+    }
+
+    float4 c = float4(0.0f);
+    if (want_fill && best_area_cov > 0.0f) {
+        float4 top_col = panel_unpack_rgba8(sp.fill_top_rgba);
+        float4 bot_col = panel_unpack_rgba8(sp.fill_bot_rgba);
+        c = mix(top_col, bot_col, best_area_t) * best_area_cov;
+    }
+    if (sp.stroke_width > 0.0f) {
+        float stroke_cov = clamp((half_w + 0.5f * aa - min_d) / aa, 0.0f, 1.0f);
+        if (stroke_cov > 0.0f) {
+            float4 sc = panel_unpack_rgba8(sp.stroke_rgba) * stroke_cov;
+            c = sc + c * (1.0f - sc.w);
+        }
+    }
+    if (c.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(c, params);
 }
 """
