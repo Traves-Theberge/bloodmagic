@@ -1290,18 +1290,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "mech_aero",
     cmdId: 66,
-    name: "Mech Aero Studio",
-    tag: "TRUSS-FEA / NACA-PANEL / D2Q9-LBM / GJK-EPA-TOI",
-    primitive: "bm_truss_fea + bm_airfoil_panel + bm_lbm_cfd + bm_gjk_epa",
-    wasmSize: "32.0 KB",
-    wasmBytes: "32,741 B",
-    gpuMs: "1.22 ms",
-    wgslLines: "Pratt/Warren/Cantilever FEA + Hess-Smith NACA Streamlines + D2Q9 CFD + 2D/3D GJK-EPA",
+    name: "Smoke Tunnel",
+    primitive: "bm_lbm_cfd",
+    wasmSize: "853 KB",
+    wasmBytes: "853 KB",
+    wgslLines: "Smoke lines in a live flow",
+    summary: "Smoke lines in a live flow",
+    metrics: [["Flow", "D2Q9 lattice"], ["Checked", "Drag and Strouhal number"]],
+    preview: "./covers/mech_aero.webp",
     href: "./web_mech_aero/",
-    tagline: "300+ API Packages Milestone — Engineering & continuum mechanics: direct-stiffness truss/beam FEA, Hess-Smith NACA airfoil panel Cp/streamlines, D2Q9 LBM CFD vorticity & 2D/3D GJK/EPA/TOI.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 1.22 ms Metal",
-    code: `// web_mech_aero — zero-import Truss FEA + NACA Panel + D2Q9 LBM CFD + GJK/EPA
-set_mode(0); step_studio(0.016);`
+    tagline: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_lbm_cfd`
   },
   {
     id: "algebra_compute",

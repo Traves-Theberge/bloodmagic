@@ -1449,52 +1449,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       ctx.lineWidth = i === Math.floor(t * 1.5) % arcs.length ? 2.2 : 1.2;
       ctx.stroke();
     });
-  } else if (id === "mech_aero") {
-    pane(6, 8, 198, 76, "PRATT TRUSS");
-    const defl = 8 * (0.5 + 0.5 * Math.sin(t * 1.6));
-    const top = [[22, 48], [62, 48 + defl * 0.5], [102, 48 + defl], [142, 48 + defl * 0.5], [182, 48]];
-    const bot = [[22, 70], [62, 70 + defl * 0.5], [102, 70 + defl], [142, 70 + defl * 0.5], [182, 70]];
-    path([[22, 48], [182, 48]], border, 1);
-    path(top, fault, 1.8);
-    path(bot, ok, 1.8);
-    for (let i = 0; i < 5; i++) {
-      path([top[i], bot[i]], accent2, 1.2);
-      if (i < 4) path(i < 2 ? [top[i], bot[i + 1]] : [bot[i], top[i + 1]], accent, 1.2);
-    }
-    pane(6, 90, 198, 76, "NACA AIRFOIL");
-    const foil = [[32, 144], [52, 134], [96, 132], [150, 139], [182, 144], [140, 147], [76, 148], [32, 144]];
-    ctx.beginPath();
-    foil.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
-    ctx.fillStyle = surface;
-    ctx.fill();
-    path(foil, text, 1.6);
-    for (let k = 0; k < 3; k++) {
-      const st = [];
-      for (let i = 0; i <= 20; i++) {
-        const u = i / 20;
-        const bump = Math.exp(-Math.pow((u - 0.38) * 3.8, 2)) * (14 - k * 3);
-        st.push([16 + u * 178, 126 + k * 6 - bump + 1.5 * Math.sin(u * 10 - t * 3)]);
-      }
-      path(st, k === 0 ? accent : (k === 1 ? accent2 : ok), 1.2);
-    }
-    pane(212, 8, 182, 158, "LBM KARMAN WAKE");
-    ctx.beginPath();
-    ctx.arc(244, 100, 12, 0, TAU);
-    ctx.fillStyle = text;
-    ctx.fill();
-    for (let k = 0; k < 6; k++) {
-      const shift = ((t * 36 + k * 24) % 130);
-      const vx = 258 + shift;
-      const vy = 100 + (k % 2 ? -18 : 18) * (0.6 + shift / 240);
-      ctx.beginPath();
-      ctx.arc(vx, vy, 8 + shift * 0.05, 0, TAU);
-      ctx.strokeStyle = k % 2 ? accent : accent2;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    const wake = [];
-    for (let i = 0; i <= 24; i++) wake.push([258 + i * 5.2, 100 + 16 * Math.sin(i * 0.55 - t * 2.8)]);
-    path(wake, ok, 1.4);
   } else if (id === "algebra_compute") {
     pane(6, 8, 198, 158, "RADIX-2 NTT");
     const stg = Math.floor(t * 1.4) % 3;
