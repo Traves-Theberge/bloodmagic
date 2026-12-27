@@ -1184,5 +1184,51 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 15 GPU load failed:", e); }
 
+  const BATCH2_SPECS = [
+    [15, "./study_16_blood_hourglass.wgsl", "s16-hourglass", [480, 854], [720, 1280], [360, 640]],
+    [16, "./study_17_astral_void_sphere.wgsl", "s17-astral", [720, 720], [1024, 1024], [480, 480]],
+    [17, "./study_18_abyssal_rift.wgsl", "s18-rift", [512, 768], [768, 1152], [384, 576]],
+    [18, "./study_19_crimson_ripple_drop.wgsl", "s19-ripple", [480, 854], [720, 1280], [360, 640]],
+    [19, "./study_20_ember_helix.wgsl", "s20-helix", [480, 854], [720, 1280], [360, 640]],
+    [20, "./study_21_eldritch_eye_seal.wgsl", "s21-eye-seal", [512, 768], [768, 1152], [384, 576]],
+    [21, "./study_22_many_eyes_tapestry.wgsl", "s22-many-eyes", [480, 854], [720, 1280], [360, 640]],
+    [22, "./study_23_radiant_fissure.wgsl", "s23-fissure", [480, 854], [720, 1280], [360, 640]],
+    [23, "./study_24_vortex_wave_mesh.wgsl", "s24-wave-mesh", [720, 720], [1024, 1024], [480, 480]],
+    [24, "./study_25_blood_moon_pillar.wgsl", "s25-moon-pillar", [512, 768], [768, 1152], [384, 576]],
+    [25, "./study_26_crimson_storm_vortex.wgsl", "s26-storm", [512, 768], [768, 1152], [384, 576]],
+    [26, "./study_27_amethyst_root_portal.wgsl", "s27-root-portal", [720, 720], [1024, 1024], [480, 480]],
+    [27, "./study_28_star_rift_beacon.wgsl", "s28-star-rift", [512, 768], [768, 1152], [384, 576]],
+    [28, "./study_29_liquid_ruby_splash.wgsl", "s29-ruby-splash", [480, 854], [720, 1280], [360, 640]],
+    [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
+  ];
+  for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
+    try {
+      const code = await fetchWgsl(url);
+      const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
+      let cached = null, bg = null;
+      registry.set(id, {
+        gpu, gpuHi, evalSize,
+        postOverride: {
+          crtMask: 0,
+          grainStrength: 0.004,
+          selectiveBloom: true,
+          bloomThreshold: 0.85,
+          bloomStrength: 0.36,
+          caStrength: 0.0005,
+          exposure: 1.04,
+          agxLook: 1,
+        },
+        record(enc, sceneView, uBuf) {
+          if (cached !== uBuf) {
+            cached = uBuf;
+            bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          }
+          const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0006, a: 0 } }] });
+          p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        },
+      });
+    } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
+  }
+
   return registry;
 }
