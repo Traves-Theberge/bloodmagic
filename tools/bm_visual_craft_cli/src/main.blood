@@ -12,10 +12,17 @@ struct CraftArgs {
 }
 
 @derive(Eq, Show)
+struct AuditBatchArgs {
+    dir: str,
+    strict: bool,
+}
+
+@derive(Eq, Show)
 enum Command {
     LintWgsl(str),
     CheckMetrics(str),
     CheckCraft(CraftArgs),
+    AuditBatch(AuditBatchArgs),
     Help,
 }
 
@@ -120,12 +127,44 @@ fn parse_craft_args(args: [str]) -> Option<Command> {
     }))
 }
 
+fn parse_audit_batch_args(args: [str]) -> Option<Command> {
+    let dir = ""
+    let strict = false
+    let i = 0u64
+    if args[0u64] == "--audit-batch" {
+        if args.len() < 2u64 || args[1u64].is_empty() {
+            return .None
+        }
+        dir = args[1u64].clone()
+        i = 2u64
+    } else if args[0u64].starts_with("--audit-batch=") {
+        let val = args[0u64][14u64..args[0u64].len]
+        if val.is_empty() { return .None }
+        dir = val.clone()
+        i = 1u64
+    } else {
+        return .None
+    }
+    while i < args.len() {
+        if args[i] == "--strict" {
+            strict = true
+            i = i + 1u64
+        } else {
+            return .None
+        }
+    }
+    .Some(.AuditBatch(AuditBatchArgs { dir: dir, strict: strict }))
+}
+
 fn parse_args(args: [str]) -> Option<Command> {
     if args.is_empty() {
         return .None
     }
     if args[0u64] == "--check-craft" {
         return parse_craft_args(args)
+    }
+    if args[0u64] == "--audit-batch" || args[0u64].starts_with("--audit-batch=") {
+        return parse_audit_batch_args(args)
     }
     if args.len() == 1u64 {
         let a = args[0u64]
@@ -156,7 +195,232 @@ fn parse_args(args: [str]) -> Option<Command> {
 }
 
 fn usage() -> str {
-    "Usage: bm_visual_craft_cli --lint-wgsl <file.wgsl> | --check-metrics <metrics.json> | --check-craft --render <img|rgba> --ref <img|rgba> --metrics <metrics.json> [--crop-out <out.png>] [--render-size WxH] [--ref-size WxH] [--size WxH]"
+    "Usage: bm_visual_craft_cli --lint-wgsl <file.wgsl> | --check-metrics <metrics.json> | --check-craft --render <img|rgba> --ref <img|rgba> --metrics <metrics.json> [--crop-out <out.png>] [--render-size WxH] [--ref-size WxH] [--size WxH] | --audit-batch <dir> [--strict]"
+}
+
+fn path_leaf(p: str) -> str {
+    let last = 0u64
+    let found = false
+    for i in 0u64..p.len {
+        let b = p.byte(i)
+        if b == '/' || b == 92u8 {
+            last = i + 1u64
+            found = true
+        }
+    }
+    if found { p[last..p.len].clone() } else { p.clone() }
+}
+
+fn is_crop_match(name: str, iter_tag: str) -> bool {
+    if !name.ends_with(".png") {
+        return false
+    }
+    if name == "crop_hero_2x.png" {
+        return true
+    }
+    if iter_tag.is_empty() {
+        return name.starts_with("crop_hero_2x")
+    }
+    name == "crop_hero_2x_${iter_tag}.png" || name.starts_with("crop_hero_2x_${iter_tag}_")
+}
+
+struct Mp4MatchSpec {
+    slug: str,
+    iter_tag: str,
+    mp4_leaf: str,
+}
+
+fn is_mp4_match(name: str, spec: Mp4MatchSpec) -> bool {
+    if !name.ends_with(".mp4") {
+        return false
+    }
+    if !spec.mp4_leaf.is_empty() && name == spec.mp4_leaf {
+        return true
+    }
+    if !spec.slug.is_empty() && !spec.iter_tag.is_empty() && name == "${spec.slug}_${spec.iter_tag}.mp4" {
+        return true
+    }
+    if !spec.iter_tag.is_empty() {
+        return name.ends_with("_${spec.iter_tag}.mp4")
+    }
+    true
+}
+
+fn audit_batch_dir(cfg: AuditBatchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.dir.is_empty() {
+        std.sys.Stdio.eprintln("Empty batch directory")
+        return 1u8
+    }
+    let root_stat = try {
+        std.sys.Fs.stat(cfg.dir)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Cannot stat batch directory: ${cfg.dir}: ${err}")
+            return 1u8
+        }
+    }
+    if root_stat.kind != .Dir {
+        std.sys.Stdio.eprintln("Batch path is not a directory: ${cfg.dir}")
+        return 1u8
+    }
+    let root_entries = try {
+        std.sys.Fs.list(cfg.dir)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Cannot list batch directory: ${cfg.dir}: ${err}")
+            return 1u8
+        }
+    }
+    let subdirs: Vec<str> = []
+    for e in root_entries {
+        if e.hidden || e.kind != .Dir || !bm_visual_craft.is_safe_study_id(e.name) {
+            continue
+        }
+        subdirs.push(e.name.clone())
+    }
+    // Sort study subdirectories deterministically before reading artifacts.
+    let si = 1u64
+    while si < subdirs.len() {
+        let cur = subdirs[si].clone()
+        let sj = si
+        while sj > 0u64 && bm_visual_craft.ba_str_lt(cur, subdirs[sj - 1u64]) {
+            subdirs[sj] = subdirs[sj - 1u64].clone()
+            sj = sj - 1u64
+        }
+        subdirs[sj] = cur
+        si = si + 1u64
+    }
+    let inputs: Vec<bm_visual_craft.BatchStudyInput> = []
+    for dname in subdirs {
+        let sdir = std.path.join(cfg.dir, dname)
+        let entries = try {
+            std.sys.Fs.list(sdir)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("Cannot list study directory: ${sdir}: ${err}")
+                return 1u8
+            }
+        }
+        let best_metrics = ""
+        let best_ns = -9223372036854775807i64
+        for e in entries {
+            if e.hidden || e.kind != .File || !bm_visual_craft.is_safe_study_id(e.name) {
+                continue
+            }
+            if !e.name.starts_with("metrics_") || !e.name.ends_with(".json") {
+                continue
+            }
+            let mpath = std.path.join(sdir, e.name)
+            let mstat = try {
+                std.sys.Fs.stat(mpath)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("Cannot stat metrics file: ${mpath}: ${err}")
+                    return 1u8
+                }
+            }
+            let ns = mstat.modified.ns
+            let better = best_metrics.is_empty()
+                || ns > best_ns
+                || (ns == best_ns && bm_visual_craft.ba_str_lt(best_metrics, e.name))
+            if better {
+                best_metrics = e.name.clone()
+                best_ns = ns
+            }
+        }
+        if best_metrics.is_empty() {
+            continue
+        }
+        let mpath = std.path.join(sdir, best_metrics)
+        let .Ok(mbytes) = try std.sys.Fs.read(mpath) else {
+            std.sys.Stdio.eprintln("Cannot read metrics JSON: ${mpath}")
+            return 1u8
+        }
+        let parsed = bm_visual_craft.parse_batch_metrics_json(mbytes)
+        if !parsed.ok {
+            std.sys.Stdio.eprintln("${mpath}: ${parsed.error_message}")
+            return 1u8
+        }
+        let mp4_spec = Mp4MatchSpec {
+            slug: parsed.study_id.clone(),
+            iter_tag: parsed.iter_tag.clone(),
+            mp4_leaf: path_leaf(parsed.mp4_path),
+        }
+        let has_crop = false
+        let crop_file = ""
+        let has_mp4 = false
+        let mp4_file = ""
+        let mp4_bytes = 0u64
+        for e in entries {
+            if e.hidden || e.kind != .File || !bm_visual_craft.is_safe_study_id(e.name) {
+                continue
+            }
+            if !has_crop && is_crop_match(e.name, parsed.iter_tag) {
+                let cpath = std.path.join(sdir, e.name)
+                let cstat = try {
+                    std.sys.Fs.stat(cpath)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("Warning: cannot stat crop artifact: ${cpath}")
+                        continue
+                    }
+                }
+                if cstat.kind == .File && cstat.len > 0u64 {
+                    has_crop = true
+                    crop_file = e.name.clone()
+                }
+            }
+            if is_mp4_match(e.name, mp4_spec) {
+                let vpath = std.path.join(sdir, e.name)
+                let vstat = try {
+                    std.sys.Fs.stat(vpath)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("Warning: cannot stat mp4 artifact: ${vpath}")
+                        continue
+                    }
+                }
+                if vstat.kind == .File && (!has_mp4 || vstat.len > mp4_bytes) {
+                    has_mp4 = true
+                    mp4_file = e.name.clone()
+                    mp4_bytes = vstat.len
+                }
+            }
+        }
+        let eff_mp4_bytes = match parsed.mp4_bytes_reported {
+            .Some(b) => if b == 0u64 { 0u64 } else { mp4_bytes },
+            .None => mp4_bytes,
+        }
+        inputs.push(bm_visual_craft.BatchStudyInput {
+            study_id: dname.clone(),
+            iter_tag: parsed.iter_tag,
+            metrics_file: best_metrics,
+            detail_ratio: parsed.detail_ratio,
+            fg_dynamic_range: parsed.fg_dynamic_range,
+            fg_fill_render: parsed.fg_fill_render,
+            motion_delta: parsed.motion_delta,
+            comp: parsed.comp,
+            mae: parsed.mae,
+            has_crop_hero_2x: has_crop,
+            crop_file: crop_file,
+            has_mp4: has_mp4,
+            mp4_bytes: eff_mp4_bytes,
+            mp4_file: mp4_file,
+            errs: parsed.errs,
+        })
+    }
+    if inputs.is_empty() {
+        std.sys.Stdio.eprintln("No study subdirectories with metrics_*.json found in: ${cfg.dir}")
+        return 1u8
+    }
+    let summary = bm_visual_craft.evaluate_batch_audit(inputs)
+    if !summary.valid {
+        std.sys.Stdio.eprintln(summary.error_message)
+        return 1u8
+    }
+    let out_rc = write_stdout(bm_visual_craft.batch_audit_json(summary))
+    if out_rc != 0u8 { return out_rc }
+    if cfg.strict && !summary.ok { 1u8 } else { 0u8 }
 }
 
 fn load_rgba_image(path: str, size_hint: Option<(u32, u32)>) -> Result<bm_visual_craft.RgbaImage, str> needs { std.sys.Fs } {
@@ -284,5 +548,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             if out_rc != 0u8 { return out_rc }
             if report.ok { 0u8 } else { 1u8 }
         }
+        .AuditBatch(cfg) => audit_batch_dir(cfg),
     }
 }
