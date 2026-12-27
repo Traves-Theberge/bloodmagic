@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24 || id === 25) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24 || id === 25 || id === 26) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2478,6 +2478,317 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 26 GPU load failed:", e); }
+
+  // Study 27 (id=26): Amethyst Root Portal — 4x MSAA SDF sculpted trunk, cratered lunar orb, woven 3D briar cage, seam-free vortex rift
+  try {
+    const code = await fetchWgsl("./study_27_amethyst_root_portal.wgsl");
+    const voidPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_quad", fsEntry: "fs_void",
+      depthCompare: "always", depthWrite: false, label: "s27-void",
+    });
+    const trunkPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_trunk", fsEntry: "fs_trunk",
+      depthCompare: "less", depthWrite: true, label: "s27-trunk",
+    });
+    const orbPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_orb", fsEntry: "fs_orb",
+      depthCompare: "less", depthWrite: true, label: "s27-orb",
+    });
+    const segPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_seg", fsEntry: "fs_seg",
+      depthCompare: "less", depthWrite: true, label: "s27-seg",
+    });
+    const hazePipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_orb", fsEntry: "fs_haze",
+      depthCompare: "always", depthWrite: false, additive: true, label: "s27-haze",
+    });
+    const motePipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_mote", fsEntry: "fs_mote",
+      depthCompare: "always", depthWrite: false, additive: true, label: "s27-mote",
+    });
+
+    // Deterministic PRNG for continuous gnarled gothic tree skeleton.
+    let seedS = 0x27c9d417;
+    const rnd = () => {
+      seedS = (seedS + 0x6d2b79f5) | 0;
+      let z = Math.imul(seedS ^ (seedS >>> 15), 1 | seedS);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const ORB_X = 0.0, ORB_Y = 0.072, ORB_R = 0.256;
+    const P_X = 0.0, P_Y = 0.056;
+    const segData = [];
+
+    const pushSeg = (p0, r0, p1, r1, u0, u1, seed, role, swayW, aoBase, rimBoost, forkLvl) => {
+      segData.push(
+        p0[0], p0[1], p0[2], r0,
+        p1[0], p1[1], p1[2], r1,
+        u0, u1, seed, role,
+        swayW, aoBase, rimBoost, forkLvl
+      );
+    };
+
+    const orbFrontZ = (x, y) => {
+      const d2 = ORB_R * ORB_R - (x - ORB_X) * (x - ORB_X) - (y - ORB_Y) * (y - ORB_Y);
+      return d2 > 0 ? Math.sqrt(d2) : 0.0;
+    };
+
+    const pushChain = (pts, radii, role, swayW, aoBase, rimBoost, forkLvl, subdiv = 4, seedOpt = -1) => {
+      const seed = seedOpt >= 0 ? seedOpt : rnd();
+      const n = pts.length;
+      if (n < 2) return;
+      const samples = [];
+      for (let i = 0; i < n - 1; i++) {
+        const p0 = pts[Math.max(0, i - 1)];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[Math.min(n - 1, i + 2)];
+        const r1 = radii[i];
+        const r2 = radii[i + 1];
+        for (let k = 0; k < subdiv; k++) {
+          const s = k / subdiv;
+          const s2 = s * s, s3 = s2 * s;
+          const px = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * s + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * s2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * s3);
+          const py = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * s + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * s2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * s3);
+          const pz = 0.5 * ((2 * p1[2]) + (-p0[2] + p2[2]) * s + (2 * p0[2] - 5 * p1[2] + 4 * p2[2] - p3[2]) * s2 + (-p0[2] + 3 * p1[2] - 3 * p2[2] + p3[2]) * s3);
+          samples.push([px, py, pz, r1 + (r2 - r1) * s]);
+        }
+      }
+      samples.push([pts[n - 1][0], pts[n - 1][1], pts[n - 1][2], radii[n - 1]]);
+      const total = samples.length - 1;
+      for (let i = 0; i < total; i++) {
+        const a = samples[i];
+        const b = samples[i + 1];
+        pushSeg(a, a[3], b, b[3], i / total, (i + 1) / total, seed, role, swayW, aoBase, rimBoost, forkLvl);
+      }
+    };
+
+    // Grow gnarled curved limb continuously with wild gothic bends & clean forks.
+    const growLimb = (x, y, z, ang, len, rad, zDrift, depth, maxDepth, role, swayW, rimBoost) => {
+      const steps = depth === 0 ? 4 : 3;
+      const pts = [[x, y, z]];
+      const rads = [rad];
+      let cx = x, cy = y, cz = z, ca = ang, cr = rad;
+      const wobS = rnd() < 0.5 ? -1 : 1;
+      for (let i = 1; i <= steps; i++) {
+        const f = i / steps;
+        const sl = (len / steps) * (0.85 + rnd() * 0.28);
+        ca += (rnd() - 0.5) * (0.62 + depth * 0.16) + wobS * Math.sin(f * Math.PI * 1.3) * 0.22;
+        cx += Math.cos(ca) * sl;
+        cy += Math.sin(ca) * sl;
+        cz += zDrift * (sl / len) + (rnd() - 0.5) * 0.012;
+        // Soft inward spring away from outer canvas frame so tips taper naturally instead of flattening on borders.
+        if (Math.abs(cx) > 0.44) ca += (cx > 0 ? Math.PI - ca : -ca) * 0.18;
+        if (cy > 0.42) ca += (-Math.PI * 0.5 - ca) * 0.18;
+        cr *= depth === 0 ? 0.80 : 0.74;
+        pts.push([cx, cy, cz]);
+        rads.push(Math.max(cr, role === 0 ? 0.0022 : 0.0014));
+      }
+      pushChain(pts, rads, role, swayW, role === 3 ? 0.70 : 1.0, rimBoost, depth, 4);
+      if (depth >= maxDepth || cr < (role === 0 ? 0.0028 : 0.0020)) return;
+      const forks = depth === 0 ? 2 : (rnd() < 0.55 ? 2 : 1);
+      for (let f = 0; f < forks; f++) {
+        const side = forks === 1 ? (rnd() < 0.5 ? -1 : 1) : (f === 0 ? -1 : 1);
+        growLimb(cx, cy, cz, ca + side * (0.38 + rnd() * 0.44), len * (0.62 + rnd() * 0.20), cr * 0.88, zDrift * 0.4, depth + 1, maxDepth, role, Math.min(1.25, swayW * 1.12), rimBoost);
+      }
+      if (depth <= 1 && rnd() < 0.70) {
+        const mid = Math.max(1, Math.floor(pts.length * 0.5));
+        const mp = pts[mid], mr = rads[mid];
+        growLimb(mp[0], mp[1], mp[2], ang + (rnd() < 0.5 ? -1 : 1) * (0.62 + rnd() * 0.46), len * 0.52, mr * 0.74, zDrift * 0.3, depth + 1, maxDepth, role, Math.min(1.3, swayW * 1.15), rimBoost);
+      }
+    };
+
+    // 1. Fine gnarled ground rootlet toes buried cleanly inside the sculpted SDF buttresses!
+    const toeSpecs = [
+      [[-0.20, -0.402, 0.032], [-0.31, -0.418, 0.022], [-0.39, -0.422, 0.010], 0.0085, 0.0018],
+      [[-0.14, -0.412, 0.130], [-0.25, -0.424, 0.165], [-0.32, -0.426, 0.178], 0.0078, 0.0016],
+      [[-0.06, -0.418, 0.180], [-0.11, -0.427, 0.228], [-0.15, -0.428, 0.252], 0.0072, 0.0016],
+      [[ 0.06, -0.418, 0.178], [ 0.12, -0.427, 0.226], [ 0.17, -0.428, 0.248], 0.0072, 0.0016],
+      [[ 0.15, -0.410, 0.132], [ 0.27, -0.424, 0.166], [ 0.34, -0.425, 0.178], 0.0078, 0.0016],
+      [[ 0.21, -0.400, 0.028], [ 0.32, -0.416, 0.020], [ 0.40, -0.419, 0.008], 0.0085, 0.0018],
+      [[-0.18, -0.395, -0.025], [-0.29, -0.410, -0.048], [-0.37, -0.414, -0.056], 0.0074, 0.0016],
+      [[ 0.19, -0.393, -0.025], [ 0.30, -0.410, -0.048], [ 0.38, -0.414, -0.056], 0.0074, 0.0016],
+    ];
+    for (const [p0, p1, p2, r0, r1] of toeSpecs) {
+      pushChain([p0, p1, p2], [r0, r0 * 0.48, r1], 2, 0.04, 0.92, 0.18, 0, 3);
+    }
+
+    // 2. Asymmetric sweeping main cradle boughs rooted DEEP inside the trunk core (zero protruding hotdogs!).
+    const sideConfigs = [
+      { side: -1, bCount: 3, endSpans: [0.95, 1.38, 1.72], starts: [0.46, 0.62, 0.78], rScale: 1.02 },
+      { side:  1, bCount: 3, endSpans: [1.08, 1.48, 1.92], starts: [0.42, 0.66, 0.84], rScale: 1.00 },
+    ];
+    for (const cfg of sideConfigs) {
+      const side = cfg.side;
+      for (let b = 0; b < cfg.bCount; b++) {
+        const fb = b / (cfg.bCount - 1);
+        const pts = [];
+        const rads = [];
+        const sx = side * (0.030 + fb * 0.045);
+        const sy = -0.245 + fb * 0.030;
+        const sz = 0.006 + (1 - fb) * 0.016;
+        pts.push([sx, sy, sz]);
+        rads.push(0.020 - fb * 0.003);
+
+        const startA = -Math.PI * 0.5 + side * cfg.starts[b];
+        const sweepA = side * cfg.endSpans[b];
+        const segsN = 7;
+        for (let k = 1; k <= segsN; k++) {
+          const fk = k / segsN;
+          const ang = startA + sweepA * fk;
+          const rArc = ORB_R * (0.94 + fk * 0.14 + fb * 0.05) + Math.sin(fk * 5.2 + b * 2.1 + side) * 0.020;
+          const px = ORB_X + Math.cos(ang) * rArc;
+          const py = ORB_Y + Math.sin(ang) * rArc;
+          const pz = orbFrontZ(px, py) + 0.006 + (b % 2) * 0.011 - fk * 0.024;
+          pts.push([px, py, pz]);
+          rads.push(Math.max((0.019 - fb * 0.003) * (1.0 - fk * 0.80) * cfg.rScale, 0.0028));
+        }
+        pushChain(pts, rads, 0, 0.30 + fb * 0.22, 0.96, 0.52, 0, 4);
+
+        // Spawn bold asymmetric outer gnarled antlers cleanly off the cradle boughs!
+        const spawnIndices = b === 0 ? [3, 5, 7] : (b === 1 ? [2, 4, 6] : [3, 5]);
+        for (const idx of spawnIndices) {
+          const sp = pts[idx];
+          const sr = rads[idx];
+          const outAng = Math.atan2(sp[1] - ORB_Y, sp[0] - ORB_X) + (rnd() - 0.5) * 0.44 + (side < 0 ? 0.05 : -0.05);
+          const reach = (sp[1] > 0.12 ? 0.175 : 0.205) + rnd() * 0.050;
+          growLimb(sp[0], sp[1], sp[2], outAng, reach, Math.max(sr * 0.92, 0.0092), -0.042, 0, 2, 0, 0.65 + (sp[1] + 0.2) * 0.8, 0.46);
+        }
+
+        // Open sinuous spiral briar tendrils curving gracefully across the blazing vortex!
+        const tSet = b === 0 ? [4, 6] : (b === 1 ? [3, 5] : [4]);
+        for (const tIdx of tSet) {
+          const sp = pts[tIdx];
+          const sr = rads[tIdx];
+          const dx = sp[0] - P_X, dy = sp[1] - P_Y;
+          const curR = Math.hypot(dx, dy);
+          const curA = Math.atan2(dy, dx);
+          const cPts = [sp];
+          const cRads = [Math.max(Math.min(sr * 0.70, 0.0078), 0.0048)];
+          const wPh = rnd() * 6.283;
+          const rTarget = 0.028 + rnd() * 0.062;
+          const sweepIn = -(1.45 + rnd() * 1.15);
+          for (let m = 1; m <= 7; m++) {
+            const fm = m / 7;
+            const rr = curR + (rTarget - curR) * Math.pow(fm, 0.88) + Math.sin(fm * 5.2 + wPh) * 0.012;
+            const aa = curA + sweepIn * fm + Math.cos(fm * 4.4 + wPh) * 0.18;
+            const qx = P_X + Math.cos(aa) * rr;
+            const qy = P_Y + Math.sin(aa) * rr;
+            const qz = orbFrontZ(qx, qy) + 0.008 + ((b + tIdx) % 3) * 0.009;
+            cPts.push([qx, qy, qz]);
+            cRads.push(Math.max(cRads[0] * (1.0 - fm * 0.80), 0.0014));
+          }
+          pushChain(cPts, cRads, 1, 0.24, 0.98, 1.18, 1, 4);
+        }
+      }
+    }
+
+    // 3. Two asymmetric crowning antlers emerging cleanly from BEHIND the lunar rim (zero floating front stumps!).
+    growLimb(-0.185, 0.175, -0.055, Math.PI * 0.62, 0.23, 0.0115, -0.04, 0, 2, 0, 0.95, 0.55);
+    growLimb( 0.192, 0.190, -0.055, Math.PI * 0.36, 0.25, 0.0120, -0.04, 0, 2, 0, 0.96, 0.55);
+
+    // 4. Goldilocks-density vortex briar coils framing bright orchid spiral arcs (13 varied-depth strands!).
+    for (let i = 0; i < 13; i++) {
+      const baseA = (i / 13) * Math.PI * 2.0 + (rnd() - 0.5) * 0.30 + 0.25;
+      const isInner = i < 6;
+      const rStart = isInner ? (0.145 + rnd() * 0.055) : (ORB_R * 0.96);
+      const rEnd = isInner ? (0.018 + rnd() * 0.022) : (0.042 + rnd() * 0.055);
+      const sweep = -(1.55 + rnd() * 1.45);
+      const wPh = rnd() * 6.283;
+      const r0 = isInner ? (0.0046 + rnd() * 0.0024) : (0.0068 + rnd() * 0.0034);
+      const pts = [];
+      const rads = [];
+      const zOff = (i % 3) * 0.008 + (isInner ? 0.004 : 0.014);
+      for (let k = 0; k <= 7; k++) {
+        const fk = k / 7;
+        const rr = rStart + (rEnd - rStart) * Math.pow(fk, 0.85) + Math.sin(fk * 5.8 + wPh) * 0.011;
+        const aa = baseA + sweep * fk + Math.cos(fk * 4.6 + wPh) * 0.18;
+        const px = P_X + Math.cos(aa) * rr;
+        const py = P_Y + Math.sin(aa) * rr;
+        const zEdge = k === 0 && !isInner ? -0.025 : (orbFrontZ(px, py) + 0.008 + zOff);
+        pts.push([px, py, zEdge]);
+        const taper = isInner ? Math.sin(fk * Math.PI * 0.86 + 0.14) : (1.0 - fk * 0.82);
+        rads.push(Math.max(r0 * taper, 0.0013));
+      }
+      pushChain(pts, rads, 1, 0.25, 0.98, isInner ? 1.45 : 0.92, 1, 4);
+    }
+
+    // 5. Wispy backlit rear halo antlers anchored cleanly behind the upper lunar orb (z < 0).
+    const rearSpecs = [
+      [ 0.11,  0.22, -0.14, Math.PI * 0.30, 0.22, 0.0092, -0.05, 2, 0.90],
+      [ 0.18,  0.16, -0.15, 0.54,           0.22, 0.0088, -0.05, 2, 0.85],
+      [ 0.21,  0.06, -0.14, 0.16,           0.20, 0.0082, -0.04, 2, 0.78],
+      [-0.12,  0.21, -0.14, Math.PI * 0.70, 0.22, 0.0090, -0.05, 2, 0.88],
+      [-0.19,  0.14, -0.15, Math.PI - 0.48, 0.21, 0.0084, -0.05, 2, 0.82],
+      [-0.21,  0.02, -0.14, Math.PI - 0.14, 0.20, 0.0080, -0.04, 2, 0.76],
+    ];
+    for (const [sx, sy, sz, ang, len, rad, zd, maxD, sw] of rearSpecs) {
+      growLimb(sx, sy, sz, ang, len, rad, zd, 0, maxD, 3, sw, 0.46);
+    }
+
+    const segCount = segData.length / 16;
+    const segBuf = stage.createStorageBuffer(segData.length * 4, new Float32Array(segData));
+
+    let cached = null;
+    let voidBG = null, trunkBG = null, orbBG = null, segBG = null, hazeBG = null, moteBG = null;
+
+    registry.set(26, {
+      gpu: [720, 720],
+      gpuHi: [1024, 1024],
+      evalSize: [480, 480],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0028,
+        selectiveBloom: true,
+        bloomThreshold: 0.88,
+        bloomStrength: 0.28,
+        caStrength: 0.00032,
+        exposure: 1.00,
+        agxLook: 1,
+      },
+      record(enc, _sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          voidBG = dev.createBindGroup({ layout: voidPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          trunkBG = dev.createBindGroup({ layout: trunkPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          orbBG = dev.createBindGroup({ layout: orbPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          segBG = dev.createBindGroup({
+            layout: segPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: { buffer: segBuf } },
+            ],
+          });
+          hazeBG = dev.createBindGroup({ layout: hazePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          moteBG = dev.createBindGroup({ layout: motePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const ma = stage.getMsaaAttachments();
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: ma.colorView,
+            resolveTarget: ma.resolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0005, g: 0.0003, b: 0.0007, a: 0.0 },
+          }],
+          depthStencilAttachment: {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p.setPipeline(voidPipe); p.setBindGroup(0, voidBG); p.draw(3);
+        p.setPipeline(orbPipe); p.setBindGroup(0, orbBG); p.draw(3);
+        p.setPipeline(trunkPipe); p.setBindGroup(0, trunkBG); p.draw(6);
+        p.setPipeline(segPipe); p.setBindGroup(0, segBG); p.draw(6, segCount);
+        p.setPipeline(hazePipe); p.setBindGroup(0, hazeBG); p.draw(3);
+        p.setPipeline(motePipe); p.setBindGroup(0, moteBG); p.draw(6, 240);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 27 GPU load failed:", e); }
 
   return registry;
 }
