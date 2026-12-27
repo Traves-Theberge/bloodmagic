@@ -1,0 +1,250 @@
+namespace bm_kalman_pf
+
+// A particle filter over where a wheeled robot is. Each guess holds a position, a
+// heading, and how far the robot really moves when its wheels report one metre.
+// The caller scores the guesses, for example against a map.
+
+/// Random error added while moving.
+@derive(Copy)
+pub struct PoseNoise {
+    /// Metres along the way, for each square root of a metre driven.
+    pub along: f32 = 0.02f32
+    /// Metres sideways, for each square root of a metre driven.
+    pub across: f32 = 0.01f32
+    /// Radians, for each square root of a metre driven.
+    pub drift: f32 = 0.01f32
+    /// Radians, for each square root of a radian turned.
+    pub turn: f32 = 0.03f32
+    /// Change of the wheel ratio, for each square root of a metre driven.
+    pub ratio: f32 = 0.0f32
+}
+
+/// The middle and the size of a cloud of guesses.
+@derive(Copy)
+pub struct PoseSummary {
+    pub x: f32
+    pub y: f32
+    pub heading: f32
+    pub ratio: f32
+    /// Variances and covariance of the position, in m2.
+    pub xx: f32
+    pub xy: f32
+    pub yy: f32
+    /// 1 when all headings agree, near 0 when they point everywhere.
+    pub agree: f32
+}
+
+/// Standard deviation along the cloud's longest direction, in metres.
+pub fn PoseSummary.spread(s: PoseSummary) -> f32 {
+    let half = (s.xx - s.yy) * 0.5f32
+    std.f32.sqrt(std.f32.max((s.xx + s.yy) * 0.5f32 + std.f32.sqrt(half * half + s.xy * s.xy), 0.0f32))
+}
+
+/// Standard deviation across that direction, in metres.
+pub fn PoseSummary.width(s: PoseSummary) -> f32 {
+    let half = (s.xx - s.yy) * 0.5f32
+    std.f32.sqrt(std.f32.max((s.xx + s.yy) * 0.5f32 - std.f32.sqrt(half * half + s.xy * s.xy), 0.0f32))
+}
+
+/// Direction of the cloud's longest axis, in radians.
+pub fn PoseSummary.lean(s: PoseSummary) -> f32 { 0.5f32 * std.f32.atan2(2.0f32 * s.xy, s.xx - s.yy) }
+
+pub struct PoseCloud {
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub heading: Vec<f32>
+    /// Metres moved for each metre the wheels report.
+    pub ratio: Vec<f32>
+    /// Weights that sum to 1.
+    pub weight: Vec<f32>
+    pub rng: SplitMix64
+    priv from: Vec<u32>
+    priv spare: Vec<f32>
+}
+
+/// `n` equal guesses at the origin.
+pub fn PoseCloud.new(n: u64, seed: u64) -> PoseCloud {
+    let m = std.num.clamp(n, 1u64, 100000u64)
+    PoseCloud {
+        x: Vec.filled(m, 0.0f32), y: Vec.filled(m, 0.0f32), heading: Vec.filled(m, 0.0f32), ratio: Vec.filled(m, 1.0f32),
+        weight: Vec.filled(m, 1.0f32 / m.to_f32()), rng: SplitMix64.from_seed(seed), from: [], spare: [],
+    }
+}
+
+pub fn PoseCloud.len(c: PoseCloud) -> u64 { c.x.len() }
+
+/// Place every guess near one pose, with the given standard deviations.
+pub fn PoseCloud.gather(mut c: PoseCloud, x: f32, y: f32, heading: f32, wide: f32, twist: f32, slip: f32) {
+    let n = c.len()
+    for i in 0u64..n {
+        c.x[i] = x + wide * c.rng.next_gaussian_f64().to_f32()
+        c.y[i] = y + wide * c.rng.next_gaussian_f64().to_f32()
+        c.heading[i] = heading + twist * c.rng.next_gaussian_f64().to_f32()
+        c.ratio[i] = 1.0f32 + slip * c.rng.next_gaussian_f64().to_f32()
+        c.weight[i] = 1.0f32 / n.to_f32()
+    }
+}
+
+/// One movement, in the frame each guess starts from.
+@derive(Copy)
+pub struct PoseStep {
+    /// The step of a guess whose wheel ratio is `ratio`.
+    pub x: f32
+    pub y: f32
+    pub turn: f32
+    pub ratio: f32 = 1.0f32
+    /// Change of x, y and turn for each unit of wheel ratio.
+    pub slip: [f32; 3] = [0.0f32; 3]
+    /// Lower triangle of the noise: xx, yx, yy, tx, ty, tt.
+    pub root: [f32; 6] = [0.0f32; 6]
+    /// What the step says about the ratio: a guess d away from `ratio` gains
+    /// lean d - bend d d / 2 in log weight.
+    pub lean: f32 = 0.0f32
+    pub bend: f32 = 0.0f32
+    /// The ratio drifts back to 1 by this factor, with this much new noise.
+    pub keep: f32 = 1.0f32
+    pub wander: f32 = 0.0f32
+}
+
+/// Move every guess by one step, each with its own noise.
+pub fn PoseCloud.carry(mut c: PoseCloud, e: PoseStep) {
+    let n = c.len()
+    let most = -1.0e30f32
+    let judge = e.lean != 0.0f32 || e.bend != 0.0f32
+    if judge {
+        for r in c.ratio {
+            let d = r - e.ratio
+            most = std.f32.max(most, d * e.lean - 0.5f32 * e.bend * d * d)
+        }
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let a = c.rng.next_gaussian_f64().to_f32()
+        let b = c.rng.next_gaussian_f64().to_f32()
+        let t = c.rng.next_gaussian_f64().to_f32()
+        let d = c.ratio[i] - e.ratio
+        let x = e.x + d * e.slip[0u64] + a * e.root[0u64]
+        let y = e.y + d * e.slip[1u64] + a * e.root[1u64] + b * e.root[2u64]
+        let turn = e.turn + d * e.slip[2u64] + a * e.root[3u64] + b * e.root[4u64] + t * e.root[5u64]
+        let (s, k) = std.f32.sin_cos(c.heading[i])
+        c.x[i] = c.x[i] + x * k - y * s
+        c.y[i] = c.y[i] + x * s + y * k
+        c.heading[i] = c.heading[i] + turn
+        if judge {
+            let w = c.weight[i] * std.f32.exp(d * e.lean - 0.5f32 * e.bend * d * d - most)
+            c.weight[i] = w
+            sum += w.to_f64()
+        }
+        if e.wander > 0.0f32 || e.keep != 1.0f32 {
+            c.ratio[i] = 1.0f32 + (c.ratio[i] - 1.0f32) * e.keep + e.wander * c.rng.next_gaussian_f64().to_f32()
+        }
+    }
+    if judge {
+        let k = if sum > 1.0e-30 { (1.0 / sum).to_f32() } else { 0.0f32 }
+        for i in 0u64..n { c.weight[i] = if k > 0.0f32 { c.weight[i] * k } else { 1.0f32 / n.to_f32() } }
+    }
+}
+
+/// Move every guess by what the wheels report and nothing else.
+pub fn PoseCloud.drive(mut c: PoseCloud, forward: f32, turn: f32, e: PoseNoise) {
+    if !std.f32.is_finite(forward) || !std.f32.is_finite(turn) { return }
+    let far = std.f32.sqrt(std.f32.abs(forward))
+    let bent = std.f32.sqrt(std.f32.abs(turn))
+    // Along the middle of the turn.
+    let (s, k) = std.f32.sin_cos(turn * 0.5f32)
+    c.carry(PoseStep {
+        x: forward * k, y: forward * s, turn: turn, slip: [forward * k, forward * s, 0.0f32],
+        root: [e.along * far, 0.0f32, e.across * far, 0.0f32, 0.0f32, std.f32.sqrt(e.drift * e.drift * far * far + e.turn * e.turn * bent * bent)],
+        wander: e.ratio * far,
+    })
+}
+
+/// Multiply the weights by exp(score). Scores need no common scale. Returns the
+/// number of guesses that still count: all of them when the weights are equal,
+/// one when a single guess holds everything. Bad scores leave the cloud alone.
+pub fn PoseCloud.weigh(mut c: PoseCloud, score: [f32]) -> f32 {
+    let n = c.len()
+    if score.len < n { return c.effective() }
+    let best = -1.0e30f32
+    for i in 0u64..n { if c.weight[i] > 0.0f32 && score[i] > best { best = score[i] } }
+    if !std.f32.is_finite(best) || best <= -1.0e30f32 { return c.effective() }
+    let sum: f64 = 0.0
+    for i in 0u64..n {
+        let w = if std.f32.is_finite(score[i]) { c.weight[i] * std.f32.exp(score[i] - best) } else { 0.0f32 }
+        c.weight[i] = w
+        sum += w.to_f64()
+    }
+    let k = if sum > 1.0e-30 { (1.0 / sum).to_f32() } else { 0.0f32 }
+    for i in 0u64..n { c.weight[i] = if k > 0.0f32 { c.weight[i] * k } else { 1.0f32 / n.to_f32() } }
+    c.effective()
+}
+
+pub fn PoseCloud.effective(c: PoseCloud) -> f32 {
+    let sum = 0.0f32
+    for w in c.weight { sum += w * w }
+    if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+}
+
+/// Draw `n` guesses in proportion to their weights, evenly spaced through the
+/// total, and make the weights equal. `n` can differ from the present number.
+pub fn PoseCloud.resample(mut c: PoseCloud, n: u64) {
+    let m = std.num.clamp(n, 1u64, 100000u64)
+    let have = c.len()
+    let step: f64 = 1.0 / m.to_f64()
+    let at = c.rng.next_unit_f64() * step
+    let sum = c.weight[0u64].to_f64()
+    let j = 0u64
+    c.from.clear()
+    for _ in 0u64..m {
+        while at > sum && j + 1u64 < have {
+            j += 1u64
+            sum += c.weight[j].to_f64()
+        }
+        c.from.push(j.to_u32())
+        at += step
+    }
+    pick(mut c.x, c.from, mut c.spare)
+    pick(mut c.y, c.from, mut c.spare)
+    pick(mut c.heading, c.from, mut c.spare)
+    pick(mut c.ratio, c.from, mut c.spare)
+    c.weight.clear()
+    for _ in 0u64..m { c.weight.push(1.0f32 / m.to_f32()) }
+}
+
+priv fn pick(mut v: Vec<f32>, from: [u32], mut spare: Vec<f32>) {
+    spare.clear()
+    for j in from { spare.push(v[j.to_u64()]) }
+    std.mem.swap(mut v, mut spare)
+}
+
+pub fn PoseCloud.summary(c: PoseCloud) -> PoseSummary {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let s: f64 = 0.0
+    let k: f64 = 0.0
+    let r: f64 = 0.0
+    for i in 0u64..c.len() {
+        let w = c.weight[i].to_f64()
+        let (a, b) = std.f32.sin_cos(c.heading[i])
+        x += w * c.x[i].to_f64()
+        y += w * c.y[i].to_f64()
+        s += w * a.to_f64()
+        k += w * b.to_f64()
+        r += w * c.ratio[i].to_f64()
+    }
+    let xx: f64 = 0.0
+    let xy: f64 = 0.0
+    let yy: f64 = 0.0
+    for i in 0u64..c.len() {
+        let w = c.weight[i].to_f64()
+        let dx = c.x[i].to_f64() - x
+        let dy = c.y[i].to_f64() - y
+        xx += w * dx * dx
+        xy += w * dx * dy
+        yy += w * dy * dy
+    }
+    PoseSummary {
+        x: x.to_f32(), y: y.to_f32(), heading: std.f64.atan2(s, k).to_f32(), ratio: r.to_f32(),
+        xx: xx.to_f32(), xy: xy.to_f32(), yy: yy.to_f32(), agree: std.f64.sqrt(s * s + k * k).to_f32(),
+    }
+}
