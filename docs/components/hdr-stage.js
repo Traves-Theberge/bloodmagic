@@ -1062,6 +1062,411 @@ function packMeshStageUniforms(params, targetW, targetH, hasMicroAtlas) {
   ]);
 }
 
+const COMPACT_MESH_HEADER_BYTES = 20;
+const COMPACT_MESH_VERTEX_STRIDE = 48;
+const COMPACT_MESH_MAX_VERTS = 262144;
+const COMPACT_MESH_MAX_INDICES = 786432;
+const COMPACT_MESH_KNOWN_FLAGS = 7;
+
+const STRAND_HAIR_PRESETS = Object.freeze({
+  wet_porcelain_locks: { id: 0, strandCount: 192, segsPerStrand: 14, seed: 1, length: 1.52, width: 0.072, taper: 0.84, curlAmp: 0.12, curlFreq: 2.6, gravity: 0.88, parting: 0.26, crownRadius: 0.4, clumpSpread: 0.1 },
+  seraph_feather_plume: { id: 1, strandCount: 128, segsPerStrand: 12, seed: 2, length: 1.65, width: 0.165, taper: 0.72, curlAmp: 0.09, curlFreq: 1.4, gravity: -0.18, parting: 0.35, crownRadius: 0.28, clumpSpread: 0.24 },
+  silken_veil: { id: 2, strandCount: 256, segsPerStrand: 16, seed: 3, length: 1.78, width: 0.056, taper: 0.58, curlAmp: 0.11, curlFreq: 1.9, gravity: 0.96, parting: 0.1, crownRadius: 0.48, clumpSpread: 0.08 },
+  storm_tendrils: { id: 3, strandCount: 160, segsPerStrand: 18, seed: 4, length: 1.85, width: 0.064, taper: 0.9, curlAmp: 0.36, curlFreq: 4.2, gravity: 0.25, parting: 0.15, crownRadius: 0.34, clumpSpread: 0.28 },
+});
+
+const STRAND_HAIR_WGSL = `
+struct StrandHairUniforms {
+  cam: vec4<f32>,
+  viewport: vec4<f32>,
+  key_dir_rough: vec4<f32>,
+  key_col_metal: vec4<f32>,
+  rim_dir_sss: vec4<f32>,
+  rim_col_rim: vec4<f32>,
+  base_col_bloom: vec4<f32>,
+  emissive_pad: vec4<f32>,
+  sss_col_pad: vec4<f32>,
+  micro: vec4<f32>,
+  hair0: vec4<f32>,
+  hair1: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_strand: StrandHairUniforms;
+
+struct StrandVsIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) tangent: vec4<f32>,
+  @location(3) uv: vec2<f32>,
+};
+
+struct StrandVsOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) world_pos: vec3<f32>,
+  @location(1) world_normal: vec3<f32>,
+  @location(2) world_tangent: vec4<f32>,
+  @location(3) uv: vec2<f32>,
+  @location(4) cam_pos: vec3<f32>,
+};
+
+@vertex fn vs_strand(v: StrandVsIn) -> StrandVsOut {
+  let yaw = u_strand.cam.x;
+  let pitch = clamp(u_strand.cam.y, -1.45, 1.45);
+  let dist = max(u_strand.cam.z, 0.5);
+  let fov = clamp(u_strand.cam.w, 0.2, 2.2);
+  let aspect = max(u_strand.viewport.x, 1e-4);
+  let t = u_strand.viewport.w;
+  let cp = cos(pitch);
+  let sp = sin(pitch);
+  let sy = sin(yaw);
+  let cy = cos(yaw);
+  let cam_pos = vec3<f32>(sy * cp, sp, cy * cp) * dist;
+  let fwd = bm_safe_norm(-cam_pos);
+  let right = bm_safe_norm(cross(fwd, vec3<f32>(0.0, 1.0, 0.0)));
+  let up = bm_safe_norm(cross(right, fwd));
+  var wp = v.pos;
+  let wind = clamp(u_strand.hair1.w, 0.0, 1.0) * v.uv.y * v.uv.y;
+  if (wind > 0.0) {
+    wp.x = wp.x + sin(t * 2.1 + wp.z * 3.2 + v.uv.y * 4.0) * 0.14 * wind;
+    wp.z = wp.z + cos(t * 1.7 + wp.x * 2.8 + v.uv.y * 3.5) * 0.10 * wind;
+  }
+  let rel = wp - cam_pos;
+  let vx = dot(rel, right);
+  let vy = dot(rel, up);
+  let vz = dot(rel, fwd);
+  let f = 1.0 / tan(fov * 0.5);
+  let near_z = 0.1;
+  let far_z = 100.0;
+  let cz = (far_z / (far_z - near_z)) * vz - (far_z * near_z) / (far_z - near_z);
+  var out: StrandVsOut;
+  out.position = vec4<f32>(vx * f / aspect, vy * f, cz, vz);
+  out.world_pos = wp;
+  out.world_normal = v.normal;
+  out.world_tangent = v.tangent;
+  out.uv = v.uv;
+  out.cam_pos = cam_pos;
+  return out;
+}
+
+@fragment fn fs_strand(in: StrandVsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+  let alpha = bm_feather_barb_alpha(in.uv, u_strand.hair1.x, u_strand.hair1.y);
+  if (alpha < u_strand.hair1.z) {
+    discard;
+  }
+  let n = bm_safe_norm(in.world_normal) * select(-1.0, 1.0, front_facing);
+  let lp = BmMeshLightParams(
+    in.cam_pos - in.world_pos,
+    u_strand.key_dir_rough.xyz,
+    u_strand.key_col_metal.xyz,
+    u_strand.rim_dir_sss.xyz,
+    u_strand.rim_col_rim.xyz,
+    u_strand.base_col_bloom.xyz,
+    u_strand.emissive_pad.xyz,
+    u_strand.sss_col_pad.xyz,
+    u_strand.key_dir_rough.w,
+    u_strand.key_col_metal.w,
+    u_strand.rim_dir_sss.w,
+    u_strand.rim_col_rim.w,
+    u_strand.base_col_bloom.w,
+    clamp(0.72 + 0.28 * n.y, 0.35, 1.0)
+  );
+  let rgb = bm_kajiya_kay_hair(
+    lp,
+    n,
+    in.world_tangent.xyz,
+    in.uv,
+    u_strand.hair0.x,
+    u_strand.hair0.y,
+    u_strand.hair0.z,
+    u_strand.hair0.w,
+    u_strand.micro.x
+  );
+  return vec4<f32>(rgb, alpha);
+}
+`;
+
+function resolveStrandHairPreset(preset) {
+  if (typeof preset === "number" && Number.isInteger(preset) && preset >= 0 && preset <= 3) {
+    const entry = Object.entries(STRAND_HAIR_PRESETS).find(([, v]) => v.id === preset);
+    return [entry[0], entry[1]];
+  }
+  const key = String(preset ?? "wet_porcelain_locks")
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+  const spec = STRAND_HAIR_PRESETS[key];
+  if (!spec) throw new RangeError(`Unknown strand-hair preset: ${preset}`);
+  return [key, spec];
+}
+
+function shHashU32(xIn) {
+  let x = (xIn >>> 0);
+  x = Math.imul((x >>> 16) ^ x, 0x45d9f3b) >>> 0;
+  x = Math.imul((x >>> 16) ^ x, 0x45d9f3b) >>> 0;
+  return ((x >>> 16) ^ x) >>> 0;
+}
+
+function shRand01(seed, stream) {
+  const h = shHashU32((seed ^ Math.imul(stream >>> 0, 0x9e3779b9)) >>> 0);
+  return (h & 0x00ffffff) / 16777216;
+}
+
+function buildStrandHairData(opts = {}) {
+  const inRange = (x, lo, hi) => Number.isFinite(x) && x >= lo && x <= hi;
+  const [preset, spec] = resolveStrandHairPreset(opts.preset ?? "wet_porcelain_locks");
+  const strandCount = opts.strandCount === undefined ? spec.strandCount : Number(opts.strandCount);
+  if (!Number.isInteger(strandCount) || strandCount < 16 || strandCount > 4096) {
+    throw new RangeError(`strandCount must be an integer in 16..=4096 (got ${opts.strandCount})`);
+  }
+  const segsPerStrand = opts.segsPerStrand === undefined ? spec.segsPerStrand : Number(opts.segsPerStrand);
+  if (!Number.isInteger(segsPerStrand) || segsPerStrand < 4 || segsPerStrand > 24) {
+    throw new RangeError(`segsPerStrand must be an integer in 4..=24 (got ${opts.segsPerStrand})`);
+  }
+  const seed = opts.seed === undefined ? spec.seed : (Number(opts.seed) >>> 0);
+  const length = opts.length === undefined ? spec.length : Number(opts.length);
+  const width = opts.width === undefined ? spec.width : Number(opts.width);
+  const taper = opts.taper === undefined ? spec.taper : Number(opts.taper);
+  const curlAmp = opts.curlAmp === undefined ? spec.curlAmp : Number(opts.curlAmp);
+  const curlFreq = opts.curlFreq === undefined ? spec.curlFreq : Number(opts.curlFreq);
+  const gravity = opts.gravity === undefined ? spec.gravity : Number(opts.gravity);
+  const parting = opts.parting === undefined ? spec.parting : Number(opts.parting);
+  const crownRadius = opts.crownRadius === undefined ? spec.crownRadius : Number(opts.crownRadius);
+  const clumpSpread = opts.clumpSpread === undefined ? spec.clumpSpread : Number(opts.clumpSpread);
+  if (!inRange(length, 0.1, 4.0) || !inRange(width, 0.004, 0.5) || !inRange(taper, 0.0, 0.98)
+      || !inRange(curlAmp, 0.0, 1.5) || !inRange(curlFreq, 0.0, 12.0) || !inRange(gravity, -2.0, 4.0)
+      || !inRange(parting, 0.0, 1.0) || !inRange(crownRadius, 0.05, 2.0) || !inRange(clumpSpread, 0.0, 1.0)) {
+    throw new RangeError("strand-hair geometry parameters out of bounds");
+  }
+
+  const PI = Math.PI;
+  const TAU = Math.PI * 2;
+  const stations = segsPerStrand + 1;
+  const verts = [];
+  const idx = [];
+
+  function strandPt(theta, layer, lenS, phase, sideSign, v) {
+    const cs = Math.cos(theta), sn = Math.sin(theta);
+    const radX = sn, radZ = cs, tanX = cs, tanZ = -sn;
+    const l = length * lenS;
+    const curl = curlAmp * v * (0.35 + 0.65 * v);
+    const freq = curlFreq * TAU;
+    if (spec.id === 0) {
+      const rootR = crownRadius * (0.58 + 0.42 * layer);
+      const partOff = sideSign * parting * 0.34 * (1 - 0.5 * layer);
+      const flare = l * (0.18 + 0.16 * layer) * Math.sin(v * PI * 0.85);
+      const droop = gravity * l * v * (0.72 + 0.28 * v);
+      const waveR = curl * Math.sin(v * freq + phase);
+      const waveT = curl * 0.55 * Math.cos(v * freq + phase);
+      return [
+        radX * (rootR + flare + waveR) + tanX * waveT + sideSign * partOff * v * 0.5,
+        0.72 - 0.12 * layer - droop,
+        radZ * (rootR + flare + waveR) + tanZ * waveT,
+      ];
+    }
+    if (spec.id === 1) {
+      const fan = theta / PI;
+      const rootR = crownRadius * 0.45;
+      const span = (0.35 + 0.65 * layer) * l;
+      return [
+        sideSign * (rootR * (0.6 + 0.4 * layer) + span * (0.28 + 0.72 * Math.abs(fan)) * v) + sideSign * parting * 0.22,
+        (0.18 + 0.34 * layer) + l * 0.42 * Math.sin(v * PI * 0.78) - gravity * l * v * v * 0.55 + curl * 0.3 * Math.cos(v * freq + phase),
+        -0.18 * layer - l * 0.28 * v * v + 0.14 * Math.cos(fan * PI) + curl * 0.45 * Math.sin(v * freq + phase),
+      ];
+    }
+    if (spec.id === 2) {
+      const rootR = crownRadius * (0.85 + 0.22 * layer);
+      const ox = radX * rootR * 1.12, oz = radZ * rootR * 0.88;
+      const billow = l * 0.14 * Math.sin(v * PI) * (0.6 + 0.4 * cs);
+      const swayR = curl * 0.85 * Math.sin(v * freq * 0.75 + phase);
+      const swayT = curl * 0.45 * Math.sin(v * freq * 0.5 + phase * 1.3);
+      return [
+        ox + radX * (billow + swayR) + tanX * swayT,
+        0.82 - 0.08 * layer - gravity * l * v * (0.85 + 0.15 * v),
+        oz + radZ * (billow + swayR) + tanZ * swayT,
+      ];
+    }
+    const rootR = crownRadius * (0.45 + 0.55 * layer);
+    const swirl = theta + v * (1.2 + 1.8 * (0.4 + 0.6 * layer)) * sideSign;
+    const spread = rootR + l * (0.28 + 0.46 * v) + curl * Math.sin(v * freq + phase);
+    const lift = (0.35 - 0.35 * layer) + l * 0.35 * Math.sin(v * PI * 0.9) - gravity * l * v * v * 0.75 + curl * 0.55 * Math.cos(v * freq + phase);
+    return [Math.sin(swirl) * spread + sideSign * parting * 0.15 * v, lift, Math.cos(swirl) * spread];
+  }
+
+  for (let s = 0; s < strandCount; s++) {
+    const seedS = (seed ^ (Math.imul(s, 747796405) + 2891336453)) >>> 0;
+    const r1 = shRand01(seedS, 1), r2 = shRand01(seedS, 2), r3 = shRand01(seedS, 3), r4 = shRand01(seedS, 4);
+    const theta = (((s + 0.5) / strandCount) * 2 - 1) * PI + (r1 - 0.5) * clumpSpread * 1.4;
+    const sideSign = theta >= 0 ? 1 : -1;
+    const layer = r2, lenS = 0.78 + 0.34 * r3, phase = r4 * TAU;
+    const widthS = width * (0.78 + 0.44 * shRand01(seedS, 5));
+    const pts = [];
+    for (let i = 0; i < stations; i++) pts.push(strandPt(theta, layer, lenS, phase, sideSign, i / segsPerStrand));
+    let prevW = [1, 0, 0];
+    const baseV = s * stations * 2;
+    for (let i = 0; i < stations; i++) {
+      const v = i / segsPerStrand;
+      const pLo = pts[i === 0 ? 0 : i - 1], pHi = pts[i === segsPerStrand ? i : i + 1];
+      const t = msNorm3(pHi[0] - pLo[0], pHi[1] - pLo[1], pHi[2] - pLo[2]);
+      let w;
+      if (i === 0) {
+        const o = spec.id === 1 ? [0, 0.25, 1] : msNorm3(Math.sin(theta), 0.12, Math.cos(theta));
+        const cr = msCross3(t[0], t[1], t[2], o[0], o[1], o[2]);
+        w = cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2] >= 1e-8 ? msNorm3(cr[0], cr[1], cr[2]) : msOrthoTangent(t[0], t[1], t[2], 1, 0, 0);
+      } else {
+        w = msOrthoTangent(t[0], t[1], t[2], prevW[0], prevW[1], prevW[2]);
+      }
+      prevW = w;
+      const n = msNorm3(...msCross3(w[0], w[1], w[2], t[0], t[1], t[2]));
+      const hw = widthS * 0.5 * Math.max(1 - taper * v, 0.04);
+      const p = pts[i];
+      msPushVert(verts, p[0] - w[0] * hw, p[1] - w[1] * hw, p[2] - w[2] * hw, n[0], n[1], n[2], t[0], t[1], t[2], 0, v);
+      msPushVert(verts, p[0] + w[0] * hw, p[1] + w[1] * hw, p[2] + w[2] * hw, n[0], n[1], n[2], t[0], t[1], t[2], 1, v);
+    }
+    for (let i = 0; i < segsPerStrand; i++) {
+      const i0 = baseV + i * 2;
+      idx.push(i0, i0 + 1, i0 + 3, i0, i0 + 3, i0 + 2);
+    }
+  }
+
+  return {
+    preset,
+    presetId: spec.id,
+    vertexCount: verts.length / 12,
+    indexCount: idx.length,
+    strideBytes: 48,
+    vertices: new Float32Array(verts),
+    indices: new Uint32Array(idx),
+  };
+}
+
+function packStrandHairUniforms(params, targetW, targetH) {
+  const inRange = (x, lo, hi) => Number.isFinite(x) && x >= lo && x <= hi;
+  if (!Number.isInteger(targetW) || targetW < 16 || targetW > 4096 || !Number.isInteger(targetH) || targetH < 16 || targetH > 4096) {
+    throw new RangeError(`strand viewport must be integers in 16..=4096 (got ${targetW}x${targetH})`);
+  }
+  const shiftPrimary = params.shiftPrimary === undefined ? -0.1 : Number(params.shiftPrimary);
+  const shiftSecondary = params.shiftSecondary === undefined ? 0.2 : Number(params.shiftSecondary);
+  const expPrimary = params.expPrimary === undefined ? 96.0 : Number(params.expPrimary);
+  const expSecondary = params.expSecondary === undefined ? 22.0 : Number(params.expSecondary);
+  const featherMode = params.featherMode === undefined ? 0.0 : Number(params.featherMode);
+  const tipFade = params.tipFade === undefined ? 0.85 : Number(params.tipFade);
+  const alphaCutoff = params.alphaCutoff === undefined ? 0.04 : Number(params.alphaCutoff);
+  const windAmp = params.windAmp === undefined ? 0.0 : Number(params.windAmp);
+  const selfShadow = params.selfShadow === undefined ? 0.85 : Number(params.selfShadow);
+  if (!inRange(shiftPrimary, -1, 1) || !inRange(shiftSecondary, -1, 1) || !inRange(expPrimary, 2, 512)
+      || !inRange(expSecondary, 2, 256) || !inRange(featherMode, 0, 1) || !inRange(tipFade, 0, 1)
+      || !inRange(alphaCutoff, 0, 0.95) || !inRange(windAmp, 0, 1) || !inRange(selfShadow, 0, 1)) {
+    throw new RangeError("strand-hair shading parameters out of bounds");
+  }
+  const base = packMeshStageUniforms({
+    baseColor: [0.24, 0.18, 0.26],
+    emissiveColor: [0.18, 0.12, 0.24],
+    sssColor: [0.85, 0.34, 0.52],
+    roughness: 0.24,
+    metallic: 0.08,
+    sssStrength: 0.55,
+    rimStrength: 0.9,
+    emissiveBloomGain: 0.22,
+    ...params,
+    microDetailStrength: 0,
+    useMicroDetail: 0,
+  }, targetW, targetH, false);
+  const out = new Float32Array(48);
+  out.set(base, 0);
+  out[36] = selfShadow;
+  out[40] = shiftPrimary;
+  out[41] = shiftSecondary;
+  out[42] = expPrimary;
+  out[43] = expSecondary;
+  out[44] = featherMode;
+  out[45] = tipFade;
+  out[46] = alphaCutoff;
+  out[47] = windAmp;
+  return out;
+}
+
+function parseCompactMeshBlob(input) {
+  let bytes;
+  if (input instanceof ArrayBuffer) {
+    bytes = new Uint8Array(input);
+  } else if (ArrayBuffer.isView(input)) {
+    bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  } else {
+    throw new RangeError("loadCompactMesh expects an ArrayBuffer or TypedArray");
+  }
+  if (bytes.byteLength < COMPACT_MESH_HEADER_BYTES) {
+    throw new RangeError("compact mesh blob truncated (< 20 byte header)");
+  }
+  if (bytes[0] !== 0x42 || bytes[1] !== 0x4d || bytes[2] !== 0x45 || bytes[3] !== 0x53 || bytes[4] !== 0x48 || bytes[5] !== 0x01) {
+    throw new RangeError("compact mesh invalid BMESH\\x01 magic");
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const stride = dv.getUint16(6, true);
+  if (stride !== COMPACT_MESH_VERTEX_STRIDE) {
+    throw new RangeError(`compact mesh stride must be 48 bytes (got ${stride})`);
+  }
+  const vertexCount = dv.getUint32(8, true);
+  const indexCount = dv.getUint32(12, true);
+  const flags = dv.getUint32(16, true);
+  if (vertexCount < 3 || vertexCount > COMPACT_MESH_MAX_VERTS) {
+    throw new RangeError(`compact mesh vertexCount out of bounds (got ${vertexCount})`);
+  }
+  if (indexCount < 3 || indexCount > COMPACT_MESH_MAX_INDICES || (indexCount % 3) !== 0) {
+    throw new RangeError(`compact mesh indexCount out of bounds (got ${indexCount})`);
+  }
+  if ((flags & (~COMPACT_MESH_KNOWN_FLAGS)) !== 0) {
+    throw new RangeError(`compact mesh unknown flags (got ${flags})`);
+  }
+  const vBytes = vertexCount * COMPACT_MESH_VERTEX_STRIDE;
+  const iBytes = indexCount * 4;
+  const expected = COMPACT_MESH_HEADER_BYTES + vBytes + iBytes;
+  if (bytes.byteLength !== expected) {
+    throw new RangeError(`compact mesh size mismatch (expected ${expected}, got ${bytes.byteLength})`);
+  }
+
+  const vertices = new Float32Array(vertexCount * 12);
+  let off = COMPACT_MESH_HEADER_BYTES;
+  for (let v = 0; v < vertexCount; v++) {
+    const px = dv.getFloat32(off, true), py = dv.getFloat32(off + 4, true), pz = dv.getFloat32(off + 8, true);
+    const nxr = dv.getFloat32(off + 12, true), nyr = dv.getFloat32(off + 16, true), nzr = dv.getFloat32(off + 20, true);
+    const txr = dv.getFloat32(off + 24, true), tyr = dv.getFloat32(off + 28, true), tzr = dv.getFloat32(off + 32, true);
+    const twr = dv.getFloat32(off + 36, true), u = dv.getFloat32(off + 40, true), vv = dv.getFloat32(off + 44, true);
+    off += COMPACT_MESH_VERTEX_STRIDE;
+    if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)
+        || !Number.isFinite(nxr) || !Number.isFinite(nyr) || !Number.isFinite(nzr)
+        || !Number.isFinite(txr) || !Number.isFinite(tyr) || !Number.isFinite(tzr)
+        || !Number.isFinite(twr) || !Number.isFinite(u) || !Number.isFinite(vv)) {
+      throw new RangeError(`compact mesh vertex ${v} contains non-finite value`);
+    }
+    const nl2 = nxr * nxr + nyr * nyr + nzr * nzr;
+    if (!Number.isFinite(nl2) || nl2 <= 1e-8) {
+      throw new RangeError(`compact mesh vertex ${v} has zero normal`);
+    }
+    const [nx, ny, nz] = Math.abs(nl2 - 1) <= 1e-3 ? [nxr, nyr, nzr] : msNorm3(nxr, nyr, nzr);
+    const tl2 = txr * txr + tyr * tyr + tzr * tzr;
+    const ndt = Math.abs(nx * txr + ny * tyr + nz * tzr);
+    const [tx, ty, tz] = (Number.isFinite(tl2) && Math.abs(tl2 - 1) <= 1e-3 && ndt <= 1e-3)
+      ? [txr, tyr, tzr]
+      : msOrthoTangent(nx, ny, nz, txr, tyr, tzr);
+    const tw = twr < 0 ? -1 : 1;
+    const dst = v * 12;
+    vertices[dst] = px; vertices[dst + 1] = py; vertices[dst + 2] = pz;
+    vertices[dst + 3] = nx; vertices[dst + 4] = ny; vertices[dst + 5] = nz;
+    vertices[dst + 6] = tx; vertices[dst + 7] = ty; vertices[dst + 8] = tz;
+    vertices[dst + 9] = tw; vertices[dst + 10] = u; vertices[dst + 11] = vv;
+  }
+
+  const indices = new Uint32Array(indexCount);
+  const iBase = COMPACT_MESH_HEADER_BYTES + vBytes;
+  for (let i = 0; i < indexCount; i++) {
+    const val = dv.getUint32(iBase + i * 4, true);
+    if (val >= vertexCount) {
+      throw new RangeError(`compact mesh index ${i} out of bounds (${val} >= ${vertexCount})`);
+    }
+    indices[i] = val;
+  }
+  return { vertexCount, indexCount, flags, strideBytes: 48, vertices, indices };
+}
+
 const BLUR_PYRAMID_WGSL = `
 struct BlurParams { dir_step: vec4<f32>, };
 @group(0) @binding(0) var u_samp: sampler;
@@ -2514,6 +2919,159 @@ export async function createHdrStage(canvas, opts = {}) {
     };
   }
 
+  function loadCompactMesh(arrayBuffer) {
+    const data = parseCompactMeshBlob(arrayBuffer);
+    const vertexBuffer = createVertexBuffer(data.vertices);
+    const indexByteLen = Math.max(4, Math.ceil(data.indices.byteLength / 4) * 4);
+    const indexBuffer = device.createBuffer({
+      size: indexByteLen,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+      label: "bm-compact-mesh-ib",
+    });
+    device.queue.writeBuffer(indexBuffer, 0, data.indices.buffer, data.indices.byteOffset, data.indices.byteLength);
+    let destroyed = false;
+    return {
+      ...data,
+      vertexBuffer,
+      indexBuffer,
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        vertexBuffer.destroy();
+        indexBuffer.destroy();
+      },
+    };
+  }
+
+  function createStrandHairSystem(opts = {}) {
+    if (!stdlibCode || !stdlibCode.includes("bm_kajiya_kay_hair") || !stdlibCode.includes("bm_feather_barb_alpha")) {
+      throw new Error("createStrandHairSystem requires hdr-stdlib.wgsl with bm_kajiya_kay_hair and bm_feather_barb_alpha");
+    }
+    const data = buildStrandHairData(opts);
+    const format = opts.format || sceneFormat;
+    const sampleCount = opts.sampleCount || 1;
+    const vertexBuffer = createVertexBuffer(data.vertices);
+    const indexByteLen = Math.max(4, Math.ceil(data.indices.byteLength / 4) * 4);
+    const indexBuffer = device.createBuffer({
+      size: indexByteLen,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+      label: `bm-strand-hair-ib-${data.preset}`,
+    });
+    device.queue.writeBuffer(indexBuffer, 0, data.indices.buffer, data.indices.byteOffset, data.indices.byteLength);
+    const bglStrand = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 192 } },
+      ],
+    });
+    const mod = device.createShaderModule({ code: `${stdlibCode}\n${STRAND_HAIR_WGSL}`, label: opts.label || `bm-strand-hair-${data.preset}` });
+    const pipe = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglStrand] }),
+      vertex: {
+        module: mod,
+        entryPoint: "vs_strand",
+        buffers: [{
+          arrayStride: 48,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x3" },
+            { shaderLocation: 2, offset: 24, format: "float32x4" },
+            { shaderLocation: 3, offset: 40, format: "float32x2" },
+          ],
+        }],
+      },
+      fragment: {
+        module: mod,
+        entryPoint: "fs_strand",
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      multisample: { count: sampleCount },
+    });
+    let depthTex = null;
+    let depthView = null;
+    let depthW = 0;
+    let depthH = 0;
+    let cachedRingBuf = null;
+    let cachedBG = null;
+    let destroyed = false;
+
+    function ensureDepth(w, h) {
+      if (!depthTex || depthW !== w || depthH !== h) {
+        depthTex?.destroy();
+        depthW = w;
+        depthH = h;
+        depthTex = device.createTexture({
+          size: [w, h],
+          format: "depth24plus",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          label: "bm-strand-hair-depth",
+        });
+        depthView = depthTex.createView();
+      }
+    }
+
+    function render(encoder, targetView, params = {}) {
+      if (destroyed) throw new Error("strand-hair system has been destroyed");
+      const tw = Math.round(Number(params.width ?? width ?? 720));
+      const th = Math.round(Number(params.height ?? height ?? 720));
+      const fmode = params.featherMode === undefined ? (data.preset === "seraph_feather_plume" ? 1.0 : 0.0) : params.featherMode;
+      const uData = packStrandHairUniforms({ ...params, featherMode: fmode }, tw, th);
+      const slot = writeUniform(uData);
+      if (cachedRingBuf !== slot.buffer || !cachedBG) {
+        cachedRingBuf = slot.buffer;
+        cachedBG = device.createBindGroup({
+          layout: bglStrand,
+          entries: [{ binding: 0, resource: { buffer: slot.buffer, offset: 0, size: 192 } }],
+        });
+      }
+      ensureDepth(tw, th);
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: targetView,
+          loadOp: params.loadOp || "clear",
+          storeOp: "store",
+          clearValue: params.clearColor || { r: 0, g: 0, b: 0, a: 0 },
+        }],
+        depthStencilAttachment: {
+          view: depthView,
+          depthClearValue: 1.0,
+          depthLoadOp: params.depthLoadOp || "clear",
+          depthStoreOp: "discard",
+        },
+      });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, cachedBG, [slot.offset]);
+      pass.setVertexBuffer(0, vertexBuffer);
+      pass.setIndexBuffer(indexBuffer, "uint32");
+      pass.drawIndexed(data.indexCount);
+      pass.end();
+    }
+
+    return {
+      ...data,
+      vertexBuffer,
+      indexBuffer,
+      render,
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        vertexBuffer.destroy();
+        indexBuffer.destroy();
+        depthTex?.destroy();
+        depthTex = null;
+        depthView = null;
+        cachedBG = null;
+      },
+    };
+  }
+
   function encodePost(enc, targetView, compPipe, uFlags = 0, glareWeight = 0) {
     const useMaskMrt = (uFlags & 2) !== 0;
     const useRecvMaskTex = (uFlags & 4) !== 0 && (uFlags & 1) === 0;
@@ -2694,6 +3252,8 @@ export async function createHdrStage(canvas, opts = {}) {
     createCurlParticleSystem,
     createProceduralMesh,
     createMeshRenderPass,
+    createStrandHairSystem,
+    loadCompactMesh,
     renderFrame,
     readbackRgba,
     destroy() {

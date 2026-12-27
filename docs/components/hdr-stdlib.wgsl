@@ -747,3 +747,92 @@ fn bm_raymarch_ao(d1: f32, d2: f32, d3: f32, d4: f32, d5: f32, step_size: f32) -
   occ = occ + max(s * 5.0 - d5, 0.0) * 0.03125;
   return clamp(1.0 - occ / s * 0.95, 0.05, 1.0);
 }
+
+// Dual-lobe shifted Kajiya-Kay strand hair & feather vane shading (parity with MSL_STRAND_HAIR_LIB).
+fn bm_feather_barb_alpha(uv: vec2<f32>, feather_mode: f32, tip_fade: f32) -> f32 {
+  let u = clamp(uv.x, 0.0, 1.0);
+  let v = clamp(uv.y, 0.0, 1.0);
+  let x = u * 2.0 - 1.0;
+  let ax = abs(x);
+  let tf = clamp(tip_fade, 0.0, 1.0);
+  let tip_env = mix(1.0, smoothstep(1.0, 0.56, v), tf);
+  let root_env = smoothstep(0.0, 0.08, v);
+
+  let edge_hair = 1.0 - smoothstep(0.56, 0.98, ax + v * 0.24);
+  let f1 = 0.5 + 0.5 * sin(u * 44.0 + sin(v * 9.0) * 0.9);
+  let f2 = 0.5 + 0.5 * sin(u * 97.0 - v * 6.5);
+  let fiber_split = mix(1.0, smoothstep(0.18, 0.88, f1 * 0.62 + f2 * 0.38), smoothstep(0.15, 0.92, v) * 0.72);
+  let hair_alpha = clamp(edge_hair * fiber_split * tip_env * (0.35 + 0.65 * root_env), 0.0, 1.0);
+
+  let vane_w = sin(clamp(v, 0.0, 1.0) * BM_PI * 0.92) * (1.0 - 0.18 * v);
+  let rachis = 1.0 - smoothstep(0.025, 0.085, ax);
+  let barb_coord = ax * 22.0 - v * 28.0;
+  let barb_wave = 0.5 + 0.5 * sin(barb_coord * BM_PI);
+  let notch = smoothstep(0.12, 0.62, barb_wave + (1.0 - ax) * 0.35);
+  let vane_mask = 1.0 - smoothstep(max(vane_w - 0.26, 0.05), max(vane_w + 0.06, 0.12), ax);
+  let feather_alpha = clamp(max(rachis * tip_env, vane_mask * notch * tip_env) * (0.40 + 0.60 * root_env), 0.0, 1.0);
+
+  return mix(hair_alpha, feather_alpha, clamp(feather_mode, 0.0, 1.0));
+}
+
+fn bm_kajiya_kay_hair(
+  p: BmMeshLightParams,
+  n_in: vec3<f32>,
+  t_in: vec3<f32>,
+  uv: vec2<f32>,
+  shift_primary: f32,
+  shift_secondary: f32,
+  exp_primary: f32,
+  exp_secondary: f32,
+  self_shadow: f32,
+) -> vec3<f32> {
+  let nn = bm_safe_norm(n_in);
+  let v = bm_safe_norm(p.view_dir);
+  let kl = bm_safe_norm(p.key_dir);
+  let rl = bm_safe_norm(p.rim_dir);
+  let t_raw = t_in - nn * dot(t_in, nn);
+  let t_alt = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(nn.y) > 0.9);
+  let t = bm_safe_norm(select(t_raw, t_alt - nn * dot(t_alt, nn), dot(t_raw, t_raw) < 1e-8));
+
+  let jitter = (sin(uv.x * 37.7) * 0.5 + sin(uv.x * 89.3 + uv.y * 6.0) * 0.5) * 0.075;
+  let t1 = bm_safe_norm(t + nn * (clamp(shift_primary, -1.0, 1.0) + jitter));
+  let t2 = bm_safe_norm(t + nn * (clamp(shift_secondary, -1.0, 1.0) + jitter * 1.4));
+  let e1 = clamp(exp_primary, 2.0, 512.0);
+  let e2 = clamp(exp_secondary, 2.0, 256.0);
+
+  let hk = bm_safe_norm(v + kl);
+  let th1 = clamp(dot(t1, hk), -1.0, 1.0);
+  let th2 = clamp(dot(t2, hk), -1.0, 1.0);
+  let sin1 = sqrt(max(1.0 - th1 * th1, 0.0));
+  let sin2 = sqrt(max(1.0 - th2 * th2, 0.0));
+  let lobe1 = bm_pow_safe(sin1, e1);
+  let lobe2 = bm_pow_safe(sin2, e2);
+
+  let ndl = dot(nn, kl);
+  let wrap = 0.42 + clamp(p.sss_strength * 0.25, 0.0, 0.35);
+  let diff_w = clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0);
+  let ndv = clamp(dot(nn, v), 0.0, 1.0);
+  let root_ao = mix(0.32, 1.0, smoothstep(0.0, 0.74, clamp(uv.y, 0.0, 1.0)));
+  let shadow = mix(1.0, root_ao, clamp(self_shadow, 0.0, 1.0)) * clamp(p.cavity_ao, 0.05, 1.0);
+  let spec_gate = smoothstep(-0.35, 0.45, ndl);
+
+  let prim_col = mix(vec3<f32>(1.0), p.key_color, 0.28);
+  let sec_col = mix(p.base_color, p.sss_color, 0.45) * p.key_color;
+  let diff_term = p.base_color * (diff_w / BM_PI) * p.key_color * (1.0 - clamp(p.metallic, 0.0, 1.0));
+  let spec_term = (prim_col * lobe1 * (0.95 + 0.35 * (1.0 - clamp(p.roughness, 0.04, 1.0)))
+    + sec_col * lobe2 * 0.65) * spec_gate;
+
+  let hr = bm_safe_norm(v + rl);
+  let thr = clamp(dot(t1, hr), -1.0, 1.0);
+  let sin_r = sqrt(max(1.0 - thr * thr, 0.0));
+  let fresnel = bm_pow_safe(clamp(1.0 - ndv, 0.0, 1.0), 2.8);
+  let rim_term = p.rim_color * p.rim_strength * (fresnel * 0.55 + bm_pow_safe(sin_r, e2 * 1.4) * 0.45);
+
+  let back_sss = bm_pow_safe(clamp(dot(v, -kl), 0.0, 1.0), 3.0) * p.sss_strength;
+  let sss_term = p.sss_color * p.key_color * back_sss * (0.25 + 0.75 * clamp(uv.y, 0.0, 1.0)) * 0.38;
+  let hemi = mix(vec3<f32>(0.03, 0.035, 0.05), vec3<f32>(0.16, 0.18, 0.24), nn.y * 0.5 + 0.5);
+  let amb_term = hemi * p.base_color * shadow;
+  let em_term = p.emissive_color * p.emissive_bloom_gain * smoothstep(0.35, 1.0, clamp(uv.y, 0.0, 1.0));
+
+  return max((diff_term + spec_term) * shadow + rim_term + sss_term + amb_term + em_term, vec3<f32>(0.0));
+}
