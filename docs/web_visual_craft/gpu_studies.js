@@ -31,22 +31,51 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 01 GPU load failed:", e); }
 
-  // Study 03 (id=2): Gravity Dot Field (48,400 instanced spheres!)
+  // Study 03 (id=2): Gravity Dot Field (4x MSAA depth-occluded obsidian sheet + 37,888 optical-bokeh spheres)
   try {
     const code = await fetchWgsl("./study_03_gravity_dot_field.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_dot", fsEntry: "fs_dot", additive: true, label: "s03-dots" });
-    let cached = null, bg = null;
+    const sheetPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_sheet", fsEntry: "fs_sheet", depthCompare: "less", depthWrite: true, label: "s03-sheet" });
+    const dotPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_dot",
+      fsEntry: "fs_dot",
+      depthCompare: "less",
+      depthWrite: false,
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s03-dots",
+    });
+    let cached = null, sheetBG = null, dotBG = null;
     registry.set(2, {
       gpu: [720, 720],
       gpuHi: [1080, 1080],
       evalSize: [480, 480],
-      record(enc, sceneView, uBuf) {
+      record(enc, _sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sheetBG = dev.createBindGroup({ layout: sheetPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          dotBG = dev.createBindGroup({ layout: dotPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0008, g: 0.0008, b: 0.001, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(6, 168 * 168); p.end();
+        const ma = stage.getMsaaAttachments();
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: ma.colorView,
+            resolveTarget: ma.resolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0005, g: 0.0005, b: 0.0006, a: 1 },
+          }],
+          depthStencilAttachment: {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p.setPipeline(sheetPipe); p.setBindGroup(0, sheetBG); p.draw(6, 96 * 72);
+        p.setPipeline(dotPipe); p.setBindGroup(0, dotBG); p.draw(6, 256 * 148);
+        p.end();
       },
     });
   } catch (e) { console.warn("Study 03 GPU load failed:", e); }
@@ -71,21 +100,24 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 05 GPU load failed:", e); }
 
-  // Study 07 (id=6): Gyro Armillary (Hardware 4x MSAA + depth24plus hidden-line wireframe!)
+  // Study 07 (id=6): Gyro Armillary (4x MSAA depth24plus + studio backdrop + AA drafting wireframe + 3D trunnion axles)
   try {
     const code = await fetchWgsl("./study_07_gyro_armillary.wgsl");
+    const bgPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", depthCompare: "always", depthWrite: false, label: "s07-bg" });
     const fillPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_fill", fsEntry: "fs_fill", depthCompare: "less", label: "s07-fill" });
-    const wirePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_wire", fsEntry: "fs_wire", topology: "line-list", depthCompare: "less-equal", depthWrite: false, label: "s07-wire" });
-    let cached = null, fillBG = null, wireBG = null;
+    const pinPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_pin", fsEntry: "fs_pin", depthCompare: "less", label: "s07-pin" });
+    let cached = null, bgBG = null, fillBG = null, pinBG = null;
     registry.set(6, {
       gpu: [640, 480],
       gpuHi: [1024, 768],
       evalSize: [480, 360],
+      postOverride: { crtMask: 0, caStrength: 0.0003, grainStrength: 0.004 },
       record(enc, _sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
           fillBG = dev.createBindGroup({ layout: fillPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
-          wireBG = dev.createBindGroup({ layout: wirePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          pinBG = dev.createBindGroup({ layout: pinPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
         const ma = stage.getMsaaAttachments();
         const p = enc.beginRenderPass({
@@ -94,7 +126,7 @@ export async function loadGpuStudies(stage) {
             resolveTarget: ma.resolveView,
             loadOp: "clear",
             storeOp: "discard",
-            clearValue: { r: 0.0212, g: 0.0212, b: 0.0212, a: 1 },
+            clearValue: { r: 0.009, g: 0.009, b: 0.010, a: 1 },
           }],
           depthStencilAttachment: {
             view: ma.depthView,
@@ -103,17 +135,18 @@ export async function loadGpuStudies(stage) {
             depthStoreOp: "discard",
           },
         });
-        p.setPipeline(fillPipe); p.setBindGroup(0, fillBG); p.draw(6, 5 * 56 * 16);
-        p.setPipeline(wirePipe); p.setBindGroup(0, wireBG); p.draw(4, 5 * 56 * 16);
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        p.setPipeline(fillPipe); p.setBindGroup(0, fillBG); p.draw(6, 5 * 2464);
+        p.setPipeline(pinPipe); p.setBindGroup(0, pinBG); p.draw(6, 8 * 160);
         p.end();
       },
     });
   } catch (e) { console.warn("Study 07 GPU load failed:", e); }
 
-  // Study 02 (id=1): Chromatic Filament Torus
+  // Study 02 (id=1): Chromatic Filament Torus (2-pass offscreen HDR torus + 57,344 AA micro-filaments + live pixel-sort waterfall)
   try {
     const code = await fetchWgsl("./study_02_filament_torus.wgsl");
-    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", label: "s02-bg" });
+    const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_torus_bg", label: "s02-torus-bg" });
     const hairPipe = stage.createPipeline(code, {
       vsEntry: "vs_hair",
       fsEntry: "fs_hair",
@@ -123,28 +156,65 @@ export async function loadGpuStudies(stage) {
       },
       label: "s02-hair",
     });
-    let cached = null, bgBG = null, hairBG = null;
+    const sortPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_sort_composite", label: "s02-sort" });
+    const bgBGL = bgPipe.getBindGroupLayout(0);
+    const hairBGL = hairPipe.getBindGroupLayout(0);
+    const sortBGL = sortPipe.getBindGroupLayout(0);
+    let torusTex = null, torusView = null, tw = 0, th = 0;
+    let cached = null, bgBG = null, hairBG = null, sortBG = null;
     registry.set(1, {
       gpu: [480, 854],
       gpuHi: [768, 1366],
       evalSize: [360, 640],
-      record(enc, sceneView, uBuf) {
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        if (!torusTex || tw !== rw || th !== rh) {
+          torusTex?.destroy();
+          tw = rw;
+          th = rh;
+          torusTex = dev.createTexture({
+            size: [tw, th],
+            format: stage.sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            label: "s02-torus-hdr",
+          });
+          torusView = torusTex.createView();
+          sortBG = null;
+        }
         if (cached !== uBuf) {
           cached = uBuf;
-          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
-          hairBG = dev.createBindGroup({ layout: hairPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          bgBG = dev.createBindGroup({ layout: bgBGL, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          hairBG = dev.createBindGroup({ layout: hairBGL, entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sortBG = null;
         }
-        const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.001, g: 0.001, b: 0.0015, a: 1 } }],
+        if (!sortBG) {
+          sortBG = dev.createBindGroup({
+            layout: sortBGL,
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: torusView },
+            ],
+          });
+        }
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [{ view: torusView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
         });
-        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
-        p.setPipeline(hairPipe); p.setBindGroup(0, hairBG); p.draw(6, 3072 * 8);
-        p.end();
+        p1.setPipeline(bgPipe); p1.setBindGroup(0, bgBG); p1.draw(3);
+        p1.setPipeline(hairPipe); p1.setBindGroup(0, hairBG); p1.draw(6, 57344);
+        p1.end();
+
+        const p2 = enc.beginRenderPass({
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0006, a: 1 } }],
+        });
+        p2.setPipeline(sortPipe); p2.setBindGroup(0, sortBG); p2.draw(3);
+        p2.end();
       },
     });
   } catch (e) { console.warn("Study 02 GPU load failed:", e); }
 
-  // Study 04 (id=3): Crimson Vortex Astrolabe (512x512 ping-pong curl-noise advection!)
+  // Study 04 (id=3): Crimson Vortex Astrolabe (512x512 ping-pong curl-noise advection + native ferro-oil + embers)
   try {
     const code = await fetchWgsl("./study_04_crimson_vortex.wgsl");
     const advectPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_advect", label: "s04-advect" });
@@ -152,19 +222,46 @@ export async function loadGpuStudies(stage) {
     const emberPipe = stage.createPipeline(code, { vsEntry: "vs_ember", fsEntry: "fs_ember", additive: true, label: "s04-ember" });
     const pp = stage.createPingPong(512, 512);
     let warmed = false, cached = null, emberBG = null;
+    let advBGs = new WeakMap();
+    let scnBGs = new WeakMap();
     const advBGL = advectPipe.getBindGroupLayout(0);
     const scnBGL = scenePipe.getBindGroupLayout(0);
 
-    function stepAdvect(enc, uBuf, steps) {
-      for (let i = 0; i < steps; i++) {
-        const bg = dev.createBindGroup({
+    function getAdvBG(view, uBuf) {
+      let bg = advBGs.get(view);
+      if (!bg) {
+        bg = dev.createBindGroup({
           layout: advBGL,
           entries: [
             { binding: 0, resource: stage.sampler },
-            { binding: 1, resource: pp.readView },
+            { binding: 1, resource: view },
             { binding: 2, resource: { buffer: uBuf } },
           ],
         });
+        advBGs.set(view, bg);
+      }
+      return bg;
+    }
+
+    function getScnBG(view, uBuf) {
+      let bg = scnBGs.get(view);
+      if (!bg) {
+        bg = dev.createBindGroup({
+          layout: scnBGL,
+          entries: [
+            { binding: 0, resource: stage.sampler },
+            { binding: 1, resource: view },
+            { binding: 2, resource: { buffer: uBuf } },
+          ],
+        });
+        scnBGs.set(view, bg);
+      }
+      return bg;
+    }
+
+    function stepAdvect(enc, uBuf, steps) {
+      for (let i = 0; i < steps; i++) {
+        const bg = getAdvBG(pp.readView, uBuf);
         const p = enc.beginRenderPass({
           colorAttachments: [{ view: pp.writeView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
         });
@@ -179,41 +276,45 @@ export async function loadGpuStudies(stage) {
       gpuHi: [960, 960],
       evalSize: [480, 480],
       record(enc, sceneView, uBuf) {
-        if (!warmed) {
-          pp.clear(enc, { r: 0, g: 0, b: 0, a: 1 });
-          stepAdvect(enc, uBuf, 28);
-          warmed = true;
-        } else {
-          stepAdvect(enc, uBuf, 2);
-        }
         if (cached !== uBuf) {
           cached = uBuf;
+          advBGs = new WeakMap();
+          scnBGs = new WeakMap();
           emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 2, resource: { buffer: uBuf } }] });
         }
-        const scnBG = dev.createBindGroup({
-          layout: scnBGL,
-          entries: [
-            { binding: 0, resource: stage.sampler },
-            { binding: 1, resource: pp.readView },
-            { binding: 2, resource: { buffer: uBuf } },
-          ],
-        });
+        if (!warmed) {
+          pp.clear(enc, { r: 0, g: 0, b: 0, a: 1 });
+          stepAdvect(enc, uBuf, 18);
+          warmed = true;
+        } else {
+          stepAdvect(enc, uBuf, 1);
+        }
+        const scnBG = getScnBG(pp.readView, uBuf);
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.001, b: 0.002, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.00018, g: 0.00015, b: 0.00018, a: 1 } }],
         });
         p.setPipeline(scenePipe); p.setBindGroup(0, scnBG); p.draw(3);
-        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 384);
+        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 320);
         p.end();
       },
     });
   } catch (e) { console.warn("Study 04 GPU load failed:", e); }
 
-  // Study 06 (id=5): Singularity Plume (16,384 instanced stippled streamlines!)
+  // Study 06 (id=5): Singularity Plume (3-pass engraved horizon: lensed bg + 36,864 AA streamlines + occluded obsidian iris)
   try {
     const code = await fetchWgsl("./study_06_singularity_plume.wgsl");
     const bgPipe = stage.createPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", label: "s06-bg" });
     const streamPipe = stage.createPipeline(code, { vsEntry: "vs_stream", fsEntry: "fs_stream", additive: true, label: "s06-stream" });
-    let cached = null, bgBG = null, streamBG = null;
+    const eyePipe = stage.createPipeline(code, {
+      vsEntry: "vs_eye",
+      fsEntry: "fs_eye",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s06-eye",
+    });
+    let cached = null, bgBG = null, streamBG = null, eyeBG = null;
     registry.set(5, {
       gpu: [576, 720],
       gpuHi: [864, 1080],
@@ -223,12 +324,14 @@ export async function loadGpuStudies(stage) {
           cached = uBuf;
           bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
           streamBG = dev.createBindGroup({ layout: streamPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          eyeBG = dev.createBindGroup({ layout: eyePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.003, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0007, a: 1 } }],
         });
         p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
-        p.setPipeline(streamPipe); p.setBindGroup(0, streamBG); p.draw(6, 256 * 64);
+        p.setPipeline(streamPipe); p.setBindGroup(0, streamBG); p.draw(6, 448 * 88);
+        p.setPipeline(eyePipe); p.setBindGroup(0, eyeBG); p.draw(6);
         p.end();
       },
     });

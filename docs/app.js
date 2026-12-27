@@ -1714,13 +1714,13 @@ set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
     name: "Visual Craft Studio",
     tag: "15 GPU HDR STUDIES · CONTOUR / TORUS / VORTEX / REEF / GLYPHS / COMPASS / SPIRAL",
     primitive: "bm_visual_craft",
-    wasmSize: "85.5 KB",
-    wasmBytes: "87,541 B",
+    wasmSize: "95.0 KB",
+    wasmBytes: "97,274 B",
     gpuMs: "WebGPU HDR",
-    wgslLines: "All 15/15 studies on WebGPU rgba16float HDR + ping-pong advection + 4x MSAA + 4x RGSS + 5-mip Kawase bloom + AgX (2.1-14.0ms) + 15 Blood CPU fallbacks & MS-SSIM",
+    wgslLines: "All 15/15 studies on WebGPU rgba16float HDR + ping-pong advection + 4x MSAA + 4x RGSS + 5-mip Kawase bloom + AgX Punchy + bm_optical_lut (blue-noise + CIE + blackbody + thin-film)",
     href: "./web_visual_craft/",
-    tagline: "All fifteen procedural craft studies running live on a reusable WebGPU linear HDR + ping-pong simulation + 4x MSAA + 4x RGSS + AgX stage (2.1-14.0ms), paired with a zero-import Blood WASM uniform packer, 3-scale MS-SSIM evaluator, and instant CPU fallback.",
-    guarantees: "caps: [] · 0 WASM imports · 13 exports · 85.5 KB · WebGPU HDR + MS-SSIM · 15/15 GPU live",
+    tagline: "All fifteen procedural craft studies running live on a reusable WebGPU linear HDR + ping-pong simulation + 4x MSAA + 4x RGSS + AgX Punchy stage, paired with a zero-import Blood WASM uniform packer, optical LUT & blue-noise baker, 3-scale MS-SSIM evaluator, and instant CPU fallback.",
+    guarantees: "caps: [] · 0 WASM imports · 17 exports · 95.0 KB · WebGPU HDR + bm_optical_lut · 15/15 GPU live",
     code: `// web_visual_craft — 15 pure Blood studies + live diff heatmap
 vc_render(5, 432, 540, 0, 1.0, 1.0, 1.0); vc_eval_diff(216, 270);`
   }

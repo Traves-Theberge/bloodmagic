@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: MIT
+namespace bm_optical_lut
+
+/// Width of the tileable blue-noise mask texture.
+pub const BLUE_NOISE_SIZE: u32 = 64u32
+/// Width of the packed optical lookup texture.
+pub const OPTICAL_LUT_WIDTH: u32 = 256u32
+/// Row count of the packed optical lookup texture (CIE, Blackbody, Thin-Film, AgX Inverse).
+pub const OPTICAL_LUT_ROWS: u32 = 4u32
+/// Total float count for `bake_optical_lut_256x4_rgba32f`.
+pub const OPTICAL_LUT_FLOATS: u64 = 4096u64
+/// Total byte count for `bake_blue_noise_64x64_rgba8`.
+pub const BLUE_NOISE_BYTES: u64 = 16384u64
+/// Total byte count for `bake_optical_lut_256x4_rgba8`.
+pub const OPTICAL_LUT_BYTES: u64 = 4096u64
+
+const PI_F64: f64 = 3.14159265358979323846f64
+const TAU_F64: f64 = 6.28318530717958647692f64
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn to_u8_unit(x: f32) -> u8 {
+    let c = clamp_f32(x, 0.0f32, 1.0f32)
+    let v = (c * 255.0f32 + 0.5f32).to_u32()
+    if v > 255u32 { 255u8 } else { v.to_u8() }
+}
+
+@overflow(wrap)
+priv fn hash_u32(x: u32) -> u32 {
+    let h = x * 747796405u32 + 2891336453u32
+    let w = ((h >> ((h >> 28u32) + 4u32)) ^ h) * 277803737u32
+    (w >> 22u32) ^ w
+}
+
+priv fn unit_from_u32(h: u32) -> f64 {
+    (h & 0x00ff_ffffu32).to_f64() / 16777216.0f64
+}
+
+priv fn toroidal_dist2(x0: i32, y0: i32, x1: i32, y1: i32, n: i32) -> f64 {
+    let dx = x0 - x1
+    let dy = y0 - y1
+    let ax = if dx < 0 { -dx } else { dx }
+    let ay = if dy < 0 { -dy } else { dy }
+    let wx = if ax * 2 > n { n - ax } else { ax }
+    let wy = if ay * 2 > n { n - ay } else { ay }
+    (wx * wx + wy * wy).to_f64()
+}
+
+priv fn blue_channel_64(seed: u32) -> Vec<u8> {
+    let n = BLUE_NOISE_SIZE.to_u64()
+    let total = n * n
+    let vals: Vec<f64> = Vec.with_capacity(total)
+    let s = seed.to_f64()
+    let g1 = 0.7548776662466927f64
+    let g2 = 0.5698402909980532f64
+    // Seed with R2 low-discrepancy torus sequence plus subtle deterministic jitter,
+    // then run toroidal local Gaussian-energy rank refinement for blue-noise spectra.
+    let phase = unit_from_u32(hash_u32(seed ^ 0x9e37_79b9u32))
+    let y = 0u64
+    while y < n {
+        let x = 0u64
+        while x < n {
+            let idx = y * n + x
+            let r2 = phase + x.to_f64() * g1 + y.to_f64() * g2 + s * 0.0013f64
+            let j = (unit_from_u32(hash_u32(idx.to_u32() ^ seed)) - 0.5f64) * 0.04f64
+            let v = r2 + j
+            vals.push(v - std.f64.floor(v))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let ni = BLUE_NOISE_SIZE.to_i32()
+    // Toroidal swap relaxation reduces low-frequency clumping deterministically.
+    let iter = 0u32
+    while iter < 1536u32 {
+        let ia = (hash_u32(seed ^ (iter.wrapping_mul(2654435761u32))) % total.to_u32()).to_u64()
+        let ib = (hash_u32((seed + 17u32) ^ (iter.wrapping_mul(2246822519u32))) % total.to_u32()).to_u64()
+        if ia != ib {
+            let va = vals[ia]
+            let vb = vals[ib]
+            let ax = (ia % n).to_i32()
+            let ay = (ia / n).to_i32()
+            let bx = (ib % n).to_i32()
+            let by = (ib / n).to_i32()
+            let ea_old = 0.0f64
+            let ea_new = 0.0f64
+            let eb_old = 0.0f64
+            let eb_new = 0.0f64
+            let dy: i32 = -2
+            while dy <= 2i32 {
+                let dx: i32 = -2
+                while dx <= 2i32 {
+                    if dx != 0i32 || dy != 0i32 {
+                        let d2 = (dx * dx + dy * dy).to_f64()
+                        let w = std.f64.exp(-d2 / 4.5f64)
+                        let nax = ((ax + dx + ni) % ni).to_u64()
+                        let nay = ((ay + dy + ni) % ni).to_u64()
+                        let nbx = ((bx + dx + ni) % ni).to_u64()
+                        let nby = ((by + dy + ni) % ni).to_u64()
+                        let na = vals[nay * n + nax]
+                        let nb = vals[nby * n + nbx]
+                        let doa = va - na
+                        let dna = vb - na
+                        let dob = vb - nb
+                        let dnb = va - nb
+                        ea_old = ea_old - w * doa * doa
+                        ea_new = ea_new - w * dna * dna
+                        eb_old = eb_old - w * dob * dob
+                        eb_new = eb_new - w * dnb * dnb
+                    }
+                    dx = dx + 1i32
+                }
+                dy = dy + 1i32
+            }
+            if ea_new + eb_new < ea_old + eb_old {
+                vals[ia] = vb
+                vals[ib] = va
+            }
+        }
+        iter = iter + 1u32
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        out.push(to_u8_unit(vals[i].to_f32()))
+    }
+    out
+}
+
+/// Bakes a deterministic tileable 64x64 RGBA8 blue-noise mask (4 decorrelated channels).
+pub fn bake_blue_noise_64x64_rgba8(seed: u32) -> Vec<u8> {
+    let total = BLUE_NOISE_SIZE.to_u64() * BLUE_NOISE_SIZE.to_u64()
+    let c0 = blue_channel_64(seed ^ 0x1357_9bdfu32)
+    let c1 = blue_channel_64(seed ^ 0x2468_ace0u32)
+    let c2 = blue_channel_64(seed ^ 0x7f4a_7c15u32)
+    let c3 = blue_channel_64(seed ^ 0x85eb_ca6bu32)
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    for i in 0u64..total {
+        out.push(c0[i])
+        out.push(c1[i])
+        out.push(c2[i])
+        out.push(c3[i])
+    }
+    out
+}
+
+priv fn asym_gauss(x: f64, mu: f64, s1: f64, s2: f64) -> f64 {
+    let t = (x - mu) * (if x < mu { s1 } else { s2 })
+    std.f64.exp(-0.5f64 * t * t)
+}
+
+priv fn xyz_to_linear_rec709(x: f64, y: f64, z: f64) -> (f32, f32, f32) {
+    let r = 3.2406f64 * x - 1.5372f64 * y - 0.4986f64 * z
+    let g = -0.9689f64 * x + 1.8758f64 * y + 0.0415f64 * z
+    let b = 0.0557f64 * x - 0.2040f64 * y + 1.0570f64 * z
+    let cr = if r > 0.0f64 { r.to_f32() } else { 0.0f32 }
+    let cg = if g > 0.0f64 { g.to_f32() } else { 0.0f32 }
+    let cb = if b > 0.0f64 { b.to_f32() } else { 0.0f32 }
+    (cr, cg, cb)
+}
+
+/// Converts a visible wavelength in nanometers (380..750 nm) to linear Rec.709 RGB via Wyman CIE 1931 fit.
+pub fn cie_wavelength_to_linear_rgb(nm: f64) -> (f32, f32, f32) {
+    let w = clamp_f64(nm, 380.0f64, 750.0f64)
+    let x = 1.056f64 * asym_gauss(w, 599.8f64, 0.0264f64, 0.0323f64)
+        + 0.362f64 * asym_gauss(w, 442.0f64, 0.0624f64, 0.0374f64)
+        - 0.065f64 * asym_gauss(w, 501.1f64, 0.0490f64, 0.0382f64)
+    let y = 0.821f64 * asym_gauss(w, 568.8f64, 0.0213f64, 0.0247f64)
+        + 0.286f64 * asym_gauss(w, 530.9f64, 0.0613f64, 0.0322f64)
+    let z = 1.217f64 * asym_gauss(w, 437.0f64, 0.0845f64, 0.0278f64)
+        + 0.681f64 * asym_gauss(w, 459.0f64, 0.0385f64, 0.0725f64)
+    let (r, g, b) = xyz_to_linear_rec709(x, y, z)
+    let pk = if r >= g && r >= b { r } else if g >= b { g } else { b }
+    if pk > 1.0e-5f32 { (r / pk, g / pk, b / pk) } else { (0.0f32, 0.0f32, 0.0f32) }
+}
+
+/// Computes normalized Planckian blackbody emission in linear Rec.709 RGB for 1000..18000 K.
+pub fn planck_blackbody_linear_rgb(kelvin: f64) -> (f32, f32, f32) {
+    let temp = clamp_f64(kelvin, 1000.0f64, 18000.0f64)
+    let c2 = 1.438777e7f64
+    let xr = 0.0f64
+    let yg = 0.0f64
+    let zb = 0.0f64
+    // Integrate Planck radiance against CIE 1931 primaries over 20 spectral bands.
+    let i = 0u32
+    while i < 20u32 {
+        let nm = 390.0f64 + i.to_f64() * 18.0f64
+        let lm5 = nm * nm * nm * nm * nm * 1.0e-14f64
+        let expo = c2 / (nm * temp)
+        let denom = std.f64.exp(if expo > 80.0f64 { 80.0f64 } else { expo }) - 1.0f64
+        let rad = if denom > 1.0e-12f64 { 1.0f64 / (lm5 * denom) } else { 0.0f64 }
+        let x = 1.056f64 * asym_gauss(nm, 599.8f64, 0.0264f64, 0.0323f64)
+            + 0.362f64 * asym_gauss(nm, 442.0f64, 0.0624f64, 0.0374f64)
+            - 0.065f64 * asym_gauss(nm, 501.1f64, 0.0490f64, 0.0382f64)
+        let y = 0.821f64 * asym_gauss(nm, 568.8f64, 0.0213f64, 0.0247f64)
+            + 0.286f64 * asym_gauss(nm, 530.9f64, 0.0613f64, 0.0322f64)
+        let z = 1.217f64 * asym_gauss(nm, 437.0f64, 0.0845f64, 0.0278f64)
+            + 0.681f64 * asym_gauss(nm, 459.0f64, 0.0385f64, 0.0725f64)
+        xr = xr + rad * x
+        yg = yg + rad * y
+        zb = zb + rad * z
+        i = i + 1u32
+    }
+    let (r, g, b) = xyz_to_linear_rec709(xr, yg, zb)
+    let pk = if r >= g && r >= b { r } else if g >= b { g } else { b }
+    if pk > 1.0e-5f32 { (r / pk, g / pk, b / pk) } else { (1.0f32, 1.0f32, 1.0f32) }
+}
+
+/// Computes physical thin-film spectral interference color for optical path difference in nm (0..1800 nm).
+pub fn thin_film_interference_rgb(opd_nm: f64) -> (f32, f32, f32) {
+    let opd = clamp_f64(opd_nm, 0.0f64, 1800.0f64)
+    let xr = 0.0f64
+    let yg = 0.0f64
+    let zb = 0.0f64
+    let norm = 0.0f64
+    let i = 0u32
+    while i < 24u32 {
+        let nm = 385.0f64 + i.to_f64() * 15.2f64
+        let refl = 0.5f64 * (1.0f64 + std.f64.cos(TAU_F64 * opd / nm))
+        let x = 1.056f64 * asym_gauss(nm, 599.8f64, 0.0264f64, 0.0323f64)
+            + 0.362f64 * asym_gauss(nm, 442.0f64, 0.0624f64, 0.0374f64)
+            - 0.065f64 * asym_gauss(nm, 501.1f64, 0.0490f64, 0.0382f64)
+        let y = 0.821f64 * asym_gauss(nm, 568.8f64, 0.0213f64, 0.0247f64)
+            + 0.286f64 * asym_gauss(nm, 530.9f64, 0.0613f64, 0.0322f64)
+        let z = 1.217f64 * asym_gauss(nm, 437.0f64, 0.0845f64, 0.0278f64)
+            + 0.681f64 * asym_gauss(nm, 459.0f64, 0.0385f64, 0.0725f64)
+        xr = xr + refl * x
+        yg = yg + refl * y
+        zb = zb + refl * z
+        norm = norm + y
+        i = i + 1u32
+    }
+    let scale = if norm > 1.0e-5f64 { 1.0f64 / norm } else { 1.0f64 }
+    let (r, g, b) = xyz_to_linear_rec709(xr * scale, yg * scale, zb * scale)
+    (clamp_f32(r, 0.0f32, 1.0f32), clamp_f32(g, 0.0f32, 1.0f32), clamp_f32(b, 0.0f32, 1.0f32))
+}
+
+priv fn agx_default_poly(x: f64) -> f64 {
+    let t = clamp_f64(x, 0.0f64, 1.0f64)
+    let t2 = t * t
+    let t4 = t2 * t2
+    clamp_f64(
+        15.5f64 * t4 * t2
+            - 40.14f64 * t4 * t
+            + 31.96f64 * t4
+            - 6.868f64 * t2 * t
+            + 0.4298f64 * t2
+            + 0.1191f64 * t
+            - 0.00232f64,
+        0.0f64,
+        1.0f64,
+    )
+}
+
+priv fn linear_to_srgb_f64(c: f64) -> f64 {
+    let x = clamp_f64(c, 0.0f64, 1.0f64)
+    if x <= 0.0031308f64 {
+        x * 12.92f64
+    } else {
+        1.055f64 * std.f64.pow(x, 1.0f64 / 2.4f64) - 0.055f64
+    }
+}
+
+priv fn agx_scalar_srgb(lin: f64) -> f64 {
+    let lg = clamp_f64(std.f64.log2(if lin > 1.0e-10f64 { lin } else { 1.0e-10f64 }), -12.47393f64, 4.026069f64)
+    let norm = (lg + 12.47393f64) / 16.5f64
+    let curved = agx_default_poly(norm)
+    linear_to_srgb_f64(std.f64.pow(curved, 2.2f64))
+}
+
+/// Applies Blender canonical AgX Punchy CDL look (power 1.35 + saturation 1.40) to linear display-referred RGB.
+pub fn agx_punchy_grade(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let pr = std.f64.pow(clamp_f64(r.to_f64(), 0.0f64, 1.0f64), 1.35f64)
+    let pg = std.f64.pow(clamp_f64(g.to_f64(), 0.0f64, 1.0f64), 1.35f64)
+    let pb = std.f64.pow(clamp_f64(b.to_f64(), 0.0f64, 1.0f64), 1.35f64)
+    let luma = 0.2126f64 * pr + 0.7152f64 * pg + 0.0722f64 * pb
+    let sat = 1.40f64
+    (
+        clamp_f32((luma + (pr - luma) * sat).to_f32(), 0.0f32, 1.0f32),
+        clamp_f32((luma + (pg - luma) * sat).to_f32(), 0.0f32, 1.0f32),
+        clamp_f32((luma + (pb - luma) * sat).to_f32(), 0.0f32, 1.0f32),
+    )
+}
+
+/// Solves for the linear HDR channel value that maps to `target_srgb` under canonical AgX Default + sRGB encoding.
+pub fn agx_inverse_linear_channel(target_srgb: f32) -> f32 {
+    let target = clamp_f64(target_srgb.to_f64(), 0.0f64, 0.992f64)
+    let lo = 0.0f64
+    let hi = 16.0f64
+    let i = 0u32
+    while i < 28u32 {
+        let mid = 0.5f64 * (lo + hi)
+        if agx_scalar_srgb(mid) < target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        i = i + 1u32
+    }
+    (0.5f64 * (lo + hi)).to_f32()
+}
+
+/// Bakes the 256x4 RGBA32F optical LUT (Row 0 CIE, Row 1 Blackbody, Row 2 Thin-film, Row 3 AgX inverse).
+pub fn bake_optical_lut_256x4_rgba32f() -> Vec<f32> {
+    let w = OPTICAL_LUT_WIDTH.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(OPTICAL_LUT_FLOATS)
+    // Row 0: CIE 1931 spectral 380..750 nm.
+    for x in 0u64..w {
+        let t = x.to_f64() / 255.0f64
+        let (r, g, b) = cie_wavelength_to_linear_rgb(380.0f64 + t * 370.0f64)
+        out.push(r); out.push(g); out.push(b); out.push(1.0f32)
+    }
+    // Row 1: Planckian blackbody 1000..18000 K.
+    for x in 0u64..w {
+        let t = x.to_f64() / 255.0f64
+        let (r, g, b) = planck_blackbody_linear_rgb(1000.0f64 + t * 17000.0f64)
+        out.push(r); out.push(g); out.push(b); out.push(1.0f32)
+    }
+    // Row 2: Thin-film spectral interference 0..1800 nm OPD.
+    for x in 0u64..w {
+        let t = x.to_f64() / 255.0f64
+        let (r, g, b) = thin_film_interference_rgb(t * 1800.0f64)
+        out.push(r); out.push(g); out.push(b); out.push(1.0f32)
+    }
+    // Row 3: R = AgX inverse linear/8.0, G = Punchy curve response, B = crimson-safe ceiling, A = 1.
+    for x in 0u64..w {
+        let t = (x.to_f64() / 255.0f64).to_f32()
+        let inv = agx_inverse_linear_channel(t) / 8.0f32
+        let (pr, _, _) = agx_punchy_grade(t, t, t)
+        let crimson_safe = clamp_f32(t * 0.52f32, 0.0f32, 0.52f32)
+        out.push(clamp_f32(inv, 0.0f32, 1.0f32))
+        out.push(pr)
+        out.push(crimson_safe)
+        out.push(1.0f32)
+    }
+    out
+}
+
+/// Bakes a universally filterable 256x4 RGBA8 optical LUT (works without float32-filterable WebGPU feature).
+pub fn bake_optical_lut_256x4_rgba8() -> Vec<u8> {
+    let f = bake_optical_lut_256x4_rgba32f()
+    let out: Vec<u8> = Vec.with_capacity(OPTICAL_LUT_BYTES)
+    for i in 0u64..OPTICAL_LUT_FLOATS {
+        out.push(to_u8_unit(f[i]))
+    }
+    out
+}

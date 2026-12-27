@@ -40,11 +40,24 @@ export async function createHdrStage(canvas, opts = {}) {
   const postCode = await postResp.text();
   const postMod = device.createShaderModule({ code: postCode, label: "bm-hdr-postfx" });
 
+  let stdlibCode = "";
+  const stdlibUrl = opts.stdlibWgslUrl || new URL("./hdr-stdlib.wgsl", import.meta.url).href;
+  try {
+    const stdResp = await fetch(stdlibUrl);
+    if (stdResp.ok) stdlibCode = await stdResp.text();
+  } catch { /* optional stdlib */ }
+
   const sampler = device.createSampler({
     magFilter: "linear",
     minFilter: "linear",
     addressModeU: "clamp-to-edge",
     addressModeV: "clamp-to-edge",
+  });
+  const repeatSampler = device.createSampler({
+    magFilter: "linear",
+    minFilter: "linear",
+    addressModeU: "repeat",
+    addressModeV: "repeat",
   });
   const dummyTex = device.createTexture({
     size: [1, 1],
@@ -143,15 +156,39 @@ export async function createHdrStage(canvas, opts = {}) {
     });
   }
 
+  let tempTargets = new Map();
+
+  function destroyTempTargets() {
+    for (const entry of tempTargets.values()) entry.tex.destroy();
+    tempTargets.clear();
+  }
+
   function destroyTargets() {
     sceneTex?.destroy();
     msaaColorTex?.destroy(); msaaColorTex = null; msaaColorView = null;
     msaaDepthTex?.destroy(); msaaDepthTex = null; msaaDepthView = null;
     presentTex?.destroy();
+    destroyTempTargets();
     for (const t of bloomTexs) t.destroy();
     bloomTexs = [];
     bloomViews = [];
     bloomSizes = [];
+  }
+
+  function getTempTarget(label, tw, th, format = sceneFormat) {
+    const key = `${label}:${tw}x${th}:${format}`;
+    let entry = tempTargets.get(key);
+    if (!entry) {
+      const tex = device.createTexture({
+        size: [tw, th],
+        format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+        label,
+      });
+      entry = { tex, view: tex.createView(), width: tw, height: th, format };
+      tempTargets.set(key, entry);
+    }
+    return entry;
   }
 
   function resize(w, h) {
@@ -218,7 +255,8 @@ export async function createHdrStage(canvas, opts = {}) {
   }
 
   function createPipeline(wgslCode, desc = {}) {
-    const module = device.createShaderModule({ code: wgslCode, label: desc.label || "bm-hdr-study" });
+    const src = desc.stdlib && stdlibCode ? `${stdlibCode}\n${wgslCode}` : wgslCode;
+    const module = device.createShaderModule({ code: src, label: desc.label || "bm-hdr-study" });
     const blend = desc.additive
       ? {
           color: { srcFactor: "one", dstFactor: "one", operation: "add" },
@@ -226,7 +264,7 @@ export async function createHdrStage(canvas, opts = {}) {
         }
       : desc.blend;
     return device.createRenderPipeline({
-      layout: "auto",
+      layout: desc.layout || "auto",
       vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
       fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: desc.format || sceneFormat, blend }] },
       primitive: { topology: desc.topology || "triangle-list", cullMode: desc.cullMode || "none" },
@@ -234,7 +272,8 @@ export async function createHdrStage(canvas, opts = {}) {
   }
 
   function createMsaaPipeline(wgslCode, desc = {}) {
-    const module = device.createShaderModule({ code: wgslCode, label: desc.label || "bm-hdr-msaa" });
+    const src = desc.stdlib && stdlibCode ? `${stdlibCode}\n${wgslCode}` : wgslCode;
+    const module = device.createShaderModule({ code: src, label: desc.label || "bm-hdr-msaa" });
     const samples = desc.sampleCount || 4;
     const depthStencil = desc.depth === false ? undefined : {
       format: "depth24plus",
@@ -248,7 +287,7 @@ export async function createHdrStage(canvas, opts = {}) {
         }
       : desc.blend;
     return device.createRenderPipeline({
-      layout: "auto",
+      layout: desc.layout || "auto",
       vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
       fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: sceneFormat, blend }] },
       primitive: { topology: desc.topology || "triangle-list", cullMode: desc.cullMode || "none" },
@@ -324,6 +363,50 @@ export async function createHdrStage(canvas, opts = {}) {
     return buf;
   }
 
+  function createVertexBuffer(typedArray) {
+    const byteLength = Math.max(4, Math.ceil(typedArray.byteLength / 4) * 4);
+    const buf = device.createBuffer({
+      size: byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(buf, 0, typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
+    return buf;
+  }
+
+  function createTexture2D(w, h, format = "rgba8unorm", data = null, texOpts = {}) {
+    const tex = device.createTexture({
+      size: [w, h],
+      format,
+      usage: texOpts.usage || (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST),
+      label: texOpts.label || "bm-hdr-tex2d",
+    });
+    if (data) {
+      const bpp = format === "rgba32float" ? 16 : format === "rgba16float" ? 8 : 4;
+      device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * bpp, rowsPerImage: h }, [w, h]);
+    }
+    return tex;
+  }
+
+  function createTemporalHistory(tw, th) {
+    return createPingPong(tw, th);
+  }
+
+  function uploadBloodOpticalTables(lutRgba8, blueNoiseRgba8) {
+    const opticalLutTex = createTexture2D(256, 4, "rgba8unorm", lutRgba8, { label: "bm-optical-lut" });
+    const blueNoiseTex = createTexture2D(64, 64, "rgba8unorm", blueNoiseRgba8, { label: "bm-blue-noise" });
+    return {
+      opticalLutTex,
+      opticalLutView: opticalLutTex.createView(),
+      blueNoiseTex,
+      blueNoiseView: blueNoiseTex.createView(),
+      repeatSampler,
+      destroy() {
+        opticalLutTex.destroy();
+        blueNoiseTex.destroy();
+      },
+    };
+  }
+
   function encodePost(enc, targetView, compPipe) {
     // Prefilter scene -> bloom[0]
     let p = enc.beginRenderPass({
@@ -367,9 +450,29 @@ export async function createHdrStage(canvas, opts = {}) {
     p.end();
   }
 
+  function applyPostOverrides(uniformF32, postOverride) {
+    if (!postOverride) return uniformF32;
+    const copy = new Float32Array(uniformF32);
+    if (postOverride.bloomStrength !== undefined) copy[8] = postOverride.bloomStrength;
+    if (postOverride.bloomThreshold !== undefined) copy[9] = postOverride.bloomThreshold;
+    if (postOverride.caStrength !== undefined) copy[10] = postOverride.caStrength;
+    if (postOverride.exposure !== undefined) copy[11] = postOverride.exposure;
+    if (postOverride.grainStrength !== undefined) copy[12] = postOverride.grainStrength;
+    if (postOverride.crtMask !== undefined) copy[13] = postOverride.crtMask;
+    if (postOverride.agxEnabled !== undefined) copy[14] = postOverride.agxEnabled ? 1.0 : 0.0;
+    if (postOverride.agxLook !== undefined) copy[15] = postOverride.agxLook;
+    if (postOverride.selectiveBloom === true) {
+      copy[15] = copy[15] >= 9.5 ? copy[15] : copy[15] + 10.0;
+    } else if (postOverride.selectiveBloom === false && copy[15] >= 9.5) {
+      copy[15] -= 10.0;
+    }
+    return copy;
+  }
+
   function renderFrame(uniformF32, recordScenePassFn, optsFrame = {}) {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
-    device.queue.writeBuffer(postUniformBuf, 0, uniformF32.buffer, uniformF32.byteOffset, UNIFORM_BYTES);
+    const uArr = applyPostOverrides(uniformF32, optsFrame.postOverride);
+    device.queue.writeBuffer(postUniformBuf, 0, uArr.buffer, uArr.byteOffset, UNIFORM_BYTES);
     const enc = device.createCommandEncoder();
     recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
     encodePost(enc, ctx.getCurrentTexture().createView(), compCanvasPipe);
@@ -379,9 +482,10 @@ export async function createHdrStage(canvas, opts = {}) {
     device.queue.submit([enc.finish()]);
   }
 
-  async function readbackRgba(uniformF32, recordScenePassFn) {
+  async function readbackRgba(uniformF32, recordScenePassFn, optsFrame = {}) {
     if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
-    device.queue.writeBuffer(postUniformBuf, 0, uniformF32.buffer, uniformF32.byteOffset, UNIFORM_BYTES);
+    const uArr = applyPostOverrides(uniformF32, optsFrame.postOverride);
+    device.queue.writeBuffer(postUniformBuf, 0, uArr.buffer, uArr.byteOffset, UNIFORM_BYTES);
     const enc = device.createCommandEncoder();
     recordScenePassFn(enc, sceneView, postUniformBuf, width, height);
     encodePost(enc, presentView, compReadbackPipe);
@@ -411,6 +515,7 @@ export async function createHdrStage(canvas, opts = {}) {
   return {
     device,
     sampler,
+    repeatSampler,
     sceneFormat,
     presentFormat,
     get width() { return width; },
@@ -420,8 +525,13 @@ export async function createHdrStage(canvas, opts = {}) {
     createMsaaPipeline,
     getMsaaAttachments,
     createPingPong,
+    createTemporalHistory,
     createComputePipeline,
     createStorageBuffer,
+    createVertexBuffer,
+    createTexture2D,
+    getTempTarget,
+    uploadBloodOpticalTables,
     renderFrame,
     readbackRgba,
     destroy() {
