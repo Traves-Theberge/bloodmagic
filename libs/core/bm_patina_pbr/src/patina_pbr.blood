@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: MIT
+namespace bm_patina_pbr
+
+/// Minimum supported texture width or height in texels.
+pub const MIN_TEX_DIM: u32 = 1u32
+/// Maximum supported texture width or height in texels.
+pub const MAX_TEX_DIM: u32 = 512u32
+/// Maximum supported fBm octave count.
+pub const MAX_OCTAVES: u32 = 8u32
+/// Maximum periodic lattice frequency for procedural generators.
+pub const MAX_FREQ: u32 = 256u32
+
+priv const TAU: f32 = 6.283185307179586f32
+priv const EPS: f32 = 1.0e-6f32
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Fail-closed error returned by `bm_patina_pbr` synthesis and export routines.
+@derive(Copy, Eq, Show)
+pub enum PatinaError {
+    ZeroDimension,
+    DimensionTooLarge,
+    DimensionMismatch,
+    InvalidParameter,
+    NonFiniteInput,
+}
+
+/// Returns a stable lowercase snake_case label for `err`.
+pub fn PatinaError.label(err: PatinaError) -> str {
+    match err {
+        .ZeroDimension => "zero_dimension",
+        .DimensionTooLarge => "dimension_too_large",
+        .DimensionMismatch => "dimension_mismatch",
+        .InvalidParameter => "invalid_parameter",
+        .NonFiniteInput => "non_finite_input",
+    }
+}
+
+/// Built-in procedural PBR material presets.
+@derive(Copy, Eq, Show)
+pub enum PbrMaterialPreset {
+    AgedBronzePatina,
+    WeatheredCortensSteel,
+    BrushedTitanium,
+    MossyBasalt,
+    FlutedCeramicGlaze,
+}
+
+/// Returns a stable lowercase snake_case identifier for `preset`.
+pub fn PbrMaterialPreset.label(preset: PbrMaterialPreset) -> str {
+    match preset {
+        .AgedBronzePatina => "aged_bronze_patina",
+        .WeatheredCortensSteel => "weathered_cortens_steel",
+        .BrushedTitanium => "brushed_titanium",
+        .MossyBasalt => "mossy_basalt",
+        .FlutedCeramicGlaze => "fluted_ceramic_glaze",
+    }
+}
+
+/// Output sample of `tileable_worley`, containing closest and edge cellular distances.
+@derive(Copy)
+pub struct WorleySample {
+    pub f1: f32,
+    pub f2: f32,
+    pub f2_minus_f1: f32,
+}
+
+/// Declarative recipe configuring procedural PBR texture synthesis.
+@derive(Copy)
+pub struct PbrRecipe {
+    pub preset: PbrMaterialPreset,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub scale: u32,
+    pub octaves: u32,
+    pub patina_amount: f32,
+    pub wear_amount: f32,
+    pub roughness_floor: f32,
+    pub normal_strength: f32,
+    pub ao_strength: f32,
+}
+
+/// Returns a balanced default `PbrRecipe` for `preset` at `width x height`.
+pub fn PbrRecipe.default(preset: PbrMaterialPreset, width: u32, height: u32, seed: u64) -> PbrRecipe {
+    PbrRecipe {
+        preset: preset,
+        width: width,
+        height: height,
+        seed: seed,
+        scale: 4u32,
+        octaves: 4u32,
+        patina_amount: 0.45f32,
+        wear_amount: 0.25f32,
+        roughness_floor: 0.08f32,
+        normal_strength: 2.5f32,
+        ao_strength: 1.25f32,
+    }
+}
+
+/// Synthesized seamless tileable PBR texture map set.
+pub struct PbrMapSet {
+    pub width: u32,
+    pub height: u32,
+    pub albedo_rgba8: Vec<u8>,
+    pub normal_rgba8: Vec<u8>,
+    pub roughness_u8: Vec<u8>,
+    pub metallic_u8: Vec<u8>,
+    pub ao_u8: Vec<u8>,
+    pub height_f32: Vec<f32>,
+}
+
+@derive(Copy)
+priv struct Rgb {
+    r: f32,
+    g: f32,
+    b: f32,
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    clamp_f32(x, 0.0f32, 1.0f32)
+}
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let k = clamp01(t)
+    Rgb {
+        r: lerp(a.r, b.r, k),
+        g: lerp(a.g, b.g, k),
+        b: lerp(a.b, b.b, k),
+    }
+}
+
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let d = e1 - e0
+    if d.abs() <= EPS { return if x >= e1 { 1.0f32 } else { 0.0f32 } }
+    let t = clamp01((x - e0) / d)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn quintic(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+priv fn frac01(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0f32 }
+    let f = x - std.f32.floor(x)
+    if f < 0.0f32 || f >= 1.0f32 { 0.0f32 } else { f }
+}
+
+priv fn wrap_i64(x: i64, n: i64) -> i64 {
+    if n <= 0i64 { return 0i64 }
+    let m = x % n
+    if m < 0i64 { m + n } else { m }
+}
+
+priv fn to_u8_unit(x: f32) -> u8 {
+    let scaled = clamp01(x) * 255.0f32
+    clamp_f32(std.f32.floor(scaled + 0.5f32), 0.0f32, 255.0f32).to_u8()
+}
+
+priv fn clamp_freq(freq: u32) -> u32 {
+    if freq < 1u32 {
+        1u32
+    } else if freq > MAX_FREQ {
+        MAX_FREQ
+    } else {
+        freq
+    }
+}
+
+priv fn clamp_octaves(octaves: u32) -> u32 {
+    if octaves < 1u32 {
+        1u32
+    } else if octaves > MAX_OCTAVES {
+        MAX_OCTAVES
+    } else {
+        octaves
+    }
+}
+
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9E3779B97F4A7C15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn hash_cell(x: i64, y: i64, px: i64, py: i64, seed: u64, channel: u64) -> u64 {
+    let wx = wrap_i64(x, px).to_u64()
+    let wy = wrap_i64(y, py).to_u64()
+    let h0 = seed ^ channel.wrapping_mul(0xD1B54A32D192ED03u64)
+    let h1 = splitmix64(h0 ^ wx.wrapping_mul(0x94D049BB133111EBu64))
+    splitmix64(h1 ^ wy.wrapping_mul(0xBF58476D1CE4E5B9u64))
+}
+
+priv fn hash_unit_f32(h: u64) -> f32 {
+    let top24 = (h >> 40u64).to_u32()
+    top24.to_f32() / 16777216.0f32
+}
+
+priv fn grad_dot(h: u64, dx: f32, dy: f32) -> f32 {
+    let angle = hash_unit_f32(h) * TAU
+    std.f32.cos(angle) * dx + std.f32.sin(angle) * dy
+}
+
+priv fn periodic_gradient_2d(u: f32, v: f32, px_u: u32, py_u: u32, seed: u64) -> f32 {
+    let px = px_u.to_i64()
+    let py = py_u.to_i64()
+    let sx = frac01(u) * px_u.to_f32()
+    let sy = frac01(v) * py_u.to_f32()
+    let x0 = std.f32.floor(sx).to_i64()
+    let y0 = std.f32.floor(sy).to_i64()
+    let fx = sx - x0.to_f32()
+    let fy = sy - y0.to_f32()
+    let ux = quintic(fx)
+    let uy = quintic(fy)
+    let n00 = grad_dot(hash_cell(x0, y0, px, py, seed, 0u64), fx, fy)
+    let n10 = grad_dot(hash_cell(x0 + 1i64, y0, px, py, seed, 0u64), fx - 1.0f32, fy)
+    let n01 = grad_dot(hash_cell(x0, y0 + 1i64, px, py, seed, 0u64), fx, fy - 1.0f32)
+    let n11 = grad_dot(hash_cell(x0 + 1i64, y0 + 1i64, px, py, seed, 0u64), fx - 1.0f32, fy - 1.0f32)
+    let nx0 = lerp(n00, n10, ux)
+    let nx1 = lerp(n01, n11, ux)
+    lerp(nx0, nx1, uy)
+}
+
+/// Evaluates deterministic toroidal-periodic 2D gradient fBm in `[0, 1]` over `[0, 1)^2`.
+pub fn tileable_fbm(u: f32, v: f32, freq: u32, octaves: u32, seed: u64) -> f32 {
+    let base_freq = clamp_freq(freq)
+    let oct = clamp_octaves(octaves)
+    let sum = 0.0f32
+    let norm = 0.0f32
+    let amp = 0.5f32
+    let f = base_freq
+    for i in 0u32..oct {
+        let oct_seed = splitmix64(seed.wrapping_add(i.to_u64().wrapping_mul(0x517CC1B727220A95u64)))
+        let sample = periodic_gradient_2d(u, v, f, f, oct_seed)
+        sum = sum + sample * amp
+        norm = norm + amp
+        amp = amp * 0.5f32
+        f = if f <= MAX_FREQ / 2u32 { f * 2u32 } else { MAX_FREQ }
+    }
+    if norm <= EPS { return 0.5f32 }
+    clamp01((sum / norm) * 0.70710678f32 + 0.5f32)
+}
+
+/// Evaluates deterministic toroidal-periodic 2D Worley/Voronoi `F1`, `F2`, and `F2 - F1` over `[0, 1)^2`.
+pub fn tileable_worley(u: f32, v: f32, cells: u32, seed: u64) -> WorleySample {
+    let c = clamp_freq(cells)
+    let ci = c.to_i64()
+    let cf = c.to_f32()
+    let sx = frac01(u) * cf
+    let sy = frac01(v) * cf
+    let ix = std.f32.floor(sx).to_i64()
+    let iy = std.f32.floor(sy).to_i64()
+    let fx = sx - ix.to_f32()
+    let fy = sy - iy.to_f32()
+    let f1 = 100.0f32
+    let f2 = 100.0f32
+    for oy in -1i64..2i64 {
+        for ox in -1i64..2i64 {
+            let cx = ix + ox
+            let cy = iy + oy
+            let jx = 0.08f32 + 0.84f32 * hash_unit_f32(hash_cell(cx, cy, ci, ci, seed, 1u64))
+            let jy = 0.08f32 + 0.84f32 * hash_unit_f32(hash_cell(cx, cy, ci, ci, seed, 2u64))
+            let dx = ox.to_f32() + jx - fx
+            let dy = oy.to_f32() + jy - fy
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            if dist < f1 {
+                f2 = f1
+                f1 = dist
+            } else if dist < f2 {
+                f2 = dist
+            }
+        }
+    }
+    let nf1 = clamp01(f1)
+    let nf2 = clamp01(f2)
+    WorleySample {
+        f1: nf1,
+        f2: nf2,
+        f2_minus_f1: clamp01(nf2 - nf1),
+    }
+}
+
+/// Evaluates deterministic toroidal-periodic brushed anisotropic grain and micro-scratches in `[0, 1]`.
+pub fn anisotropic_brush(u: f32, v: f32, freq_u: u32, freq_v: u32, seed: u64) -> f32 {
+    let fu = clamp_freq(freq_u)
+    let fv = clamp_freq(freq_v)
+    let fu2 = if fu <= MAX_FREQ / 2u32 { fu * 2u32 } else { MAX_FREQ }
+    let fv2 = if fv <= MAX_FREQ / 2u32 { fv * 2u32 } else { MAX_FREQ }
+    let fu3 = if fu <= MAX_FREQ / 4u32 { fu * 4u32 } else { MAX_FREQ }
+    let fv3 = if fv <= MAX_FREQ / 4u32 { fv * 4u32 } else { MAX_FREQ }
+    let g1 = periodic_gradient_2d(u, v, fu, fv, splitmix64(seed ^ 0x1111111111111111u64))
+    let g2 = periodic_gradient_2d(u, v, fu2, fv2, splitmix64(seed ^ 0x2222222222222222u64))
+    let scratch_raw = periodic_gradient_2d(u, v, fu3, fv3, splitmix64(seed ^ 0x3333333333333333u64))
+    let grain = clamp01((g1 * 0.65f32 + g2 * 0.35f32) * 0.70710678f32 + 0.5f32)
+    let scratch = smoothstep(0.32f32, 0.72f32, scratch_raw.abs())
+    clamp01(grain * 0.82f32 + (1.0f32 - scratch) * 0.18f32)
+}
+
+priv fn validate_dims(width: u32, height: u32) -> Result<u64, PatinaError> {
+    if width < MIN_TEX_DIM || height < MIN_TEX_DIM {
+        return .Err(.ZeroDimension)
+    }
+    if width > MAX_TEX_DIM || height > MAX_TEX_DIM {
+        return .Err(.DimensionTooLarge)
+    }
+    .Ok(width.to_u64() * height.to_u64())
+}
+
+priv fn validate_unit_param(x: f32) -> Result<f32, PatinaError> {
+    if !std.f32.is_finite(x) {
+        return .Err(.NonFiniteInput)
+    }
+    if x < 0.0f32 || x > 1.0f32 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(x)
+}
+
+priv fn validate_nonneg_param(x: f32) -> Result<f32, PatinaError> {
+    if !std.f32.is_finite(x) {
+        return .Err(.NonFiniteInput)
+    }
+    if x < 0.0f32 {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(x)
+}
+
+priv fn height_at_wrap(height: [f32], w: u64, h: u64, x: i64, y: i64) -> f32 {
+    let wx = wrap_i64(x, w.to_i64()).to_u64()
+    let wy = wrap_i64(y, h.to_i64()).to_u64()
+    height[wy * w + wx]
+}
+
+/// Derives a seamless toroidal wrap-around tangent-space normal map (`RGBA8`, unit-length, `z > 0`) from `height`.
+pub fn normal_from_height(height: [f32], width: u32, height_px: u32, strength: f32) -> Result<Vec<u8>, PatinaError> {
+    let n = validate_dims(width, height_px)?
+    let st = validate_nonneg_param(strength)?
+    if height.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..n {
+        if !std.f32.is_finite(height[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    let w = width.to_u64()
+    let h = height_px.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    for y in 0u64..h {
+        let yi = y.to_i64()
+        for x in 0u64..w {
+            let xi = x.to_i64()
+            let tl = height_at_wrap(height, w, h, xi - 1i64, yi - 1i64)
+            let t = height_at_wrap(height, w, h, xi, yi - 1i64)
+            let tr = height_at_wrap(height, w, h, xi + 1i64, yi - 1i64)
+            let l = height_at_wrap(height, w, h, xi - 1i64, yi)
+            let r = height_at_wrap(height, w, h, xi + 1i64, yi)
+            let bl = height_at_wrap(height, w, h, xi - 1i64, yi + 1i64)
+            let b = height_at_wrap(height, w, h, xi, yi + 1i64)
+            let br = height_at_wrap(height, w, h, xi + 1i64, yi + 1i64)
+            let gx = (tr + 2.0f32 * r + br) - (tl + 2.0f32 * l + bl)
+            let gy = (bl + 2.0f32 * b + br) - (tl + 2.0f32 * t + tr)
+            let nx = -gx * st
+            let ny = -gy * st
+            let nz = 1.0f32
+            let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            let inv_len = if std.f32.is_finite(len) && len > EPS { 1.0f32 / len } else { 1.0f32 }
+            let unx = nx * inv_len
+            let uny = ny * inv_len
+            let unz = nz * inv_len
+            out.push(to_u8_unit(unx * 0.5f32 + 0.5f32))
+            out.push(to_u8_unit(uny * 0.5f32 + 0.5f32))
+            out.push(to_u8_unit(unz * 0.5f32 + 0.5f32))
+            out.push(255u8)
+        }
+    }
+    .Ok(out)
+}
+
+/// Derives a seamless toroidal wrap-around cavity ambient occlusion map (`u8`) from `height`.
+pub fn ao_from_height(height: [f32], width: u32, height_px: u32, strength: f32) -> Result<Vec<u8>, PatinaError> {
+    let n = validate_dims(width, height_px)?
+    let st = validate_nonneg_param(strength)?
+    if height.len() != n {
+        return .Err(.DimensionMismatch)
+    }
+    for i in 0u64..n {
+        if !std.f32.is_finite(height[i]) {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    let w = width.to_u64()
+    let h = height_px.to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for y in 0u64..h {
+        let yi = y.to_i64()
+        for x in 0u64..w {
+            let xi = x.to_i64()
+            let c = height_at_wrap(height, w, h, xi, yi)
+            let card_sum =
+                height_at_wrap(height, w, h, xi - 1i64, yi) +
+                height_at_wrap(height, w, h, xi + 1i64, yi) +
+                height_at_wrap(height, w, h, xi, yi - 1i64) +
+                height_at_wrap(height, w, h, xi, yi + 1i64)
+            let diag_sum =
+                height_at_wrap(height, w, h, xi - 1i64, yi - 1i64) +
+                height_at_wrap(height, w, h, xi + 1i64, yi - 1i64) +
+                height_at_wrap(height, w, h, xi - 1i64, yi + 1i64) +
+                height_at_wrap(height, w, h, xi + 1i64, yi + 1i64)
+            let far_sum =
+                height_at_wrap(height, w, h, xi - 2i64, yi) +
+                height_at_wrap(height, w, h, xi + 2i64, yi) +
+                height_at_wrap(height, w, h, xi, yi - 2i64) +
+                height_at_wrap(height, w, h, xi, yi + 2i64)
+            let d1 = card_sum * 0.25f32 - c
+            let d2 = diag_sum * 0.25f32 - c
+            let d3 = far_sum * 0.25f32 - c
+            let occ =
+                (if d1 > 0.0f32 { d1 * 1.35f32 } else { 0.0f32 }) +
+                (if d2 > 0.0f32 { d2 * 0.85f32 } else { 0.0f32 }) +
+                (if d3 > 0.0f32 { d3 * 0.70f32 } else { 0.0f32 })
+            let ao = clamp01(1.0f32 - occ * st)
+            out.push(to_u8_unit(ao))
+        }
+    }
+    .Ok(out)
+}
+
+@derive(Copy)
+priv struct PixelSample {
+    albedo: Rgb,
+    roughness: f32,
+    metallic: f32,
+    height: f32,
+}
+
+priv fn eval_aged_bronze(u: f32, v: f32, recipe: PbrRecipe) -> PixelSample {
+    let base_fbm = tileable_fbm(u, v, recipe.scale, recipe.octaves, recipe.seed)
+    let fine_fbm = tileable_fbm(u, v, clamp_freq(recipe.scale * 2u32), recipe.octaves, recipe.seed ^ 0xA1A1u64)
+    let w = tileable_worley(u, v, clamp_freq(recipe.scale + 2u32), recipe.seed ^ 0xB2B2u64)
+    let brush = anisotropic_brush(u, v, clamp_freq(recipe.scale), clamp_freq(recipe.scale * 4u32), recipe.seed ^ 0xC3C3u64)
+    let pit = 1.0f32 - smoothstep(0.08f32, 0.36f32, w.f1)
+    let height = clamp01(0.54f32 * base_fbm + 0.24f32 * brush + 0.22f32 * (1.0f32 - pit))
+    let crevice = clamp01(0.55f32 * (1.0f32 - height) + 0.45f32 * fine_fbm)
+    let patina_mask = clamp01(recipe.patina_amount * (0.40f32 + 0.60f32 * smoothstep(0.18f32, 0.82f32, crevice)))
+    let wear_mask = clamp01(recipe.wear_amount * smoothstep(0.52f32, 0.90f32, height) * (1.0f32 - patina_mask * 0.5f32))
+
+    let bronze_dark = Rgb { r: 0.42f32, g: 0.29f32, b: 0.16f32 }
+    let bronze_warm = Rgb { r: 0.56f32, g: 0.40f32, b: 0.23f32 }
+    let bronze_bright = Rgb { r: 0.76f32, g: 0.58f32, b: 0.35f32 }
+    let verdigris = Rgb { r: 0.23f32, g: 0.57f32, b: 0.49f32 }
+
+    let base_col = lerp_rgb(bronze_dark, bronze_warm, 0.5f32 * base_fbm + 0.5f32 * brush)
+    let patinated = lerp_rgb(base_col, verdigris, patina_mask)
+    let albedo = lerp_rgb(patinated, bronze_bright, wear_mask)
+
+    let raw_rough = lerp(0.24f32 + 0.14f32 * (1.0f32 - brush), 0.86f32, patina_mask)
+    let rough_worn = lerp(raw_rough, 0.16f32, wear_mask)
+    let roughness = clamp01(if rough_worn < recipe.roughness_floor { recipe.roughness_floor } else { rough_worn })
+    let metal_pat = lerp(0.92f32, 0.05f32, patina_mask)
+    let metallic = clamp01(lerp(metal_pat, 0.96f32, wear_mask))
+
+    PixelSample { albedo: albedo, roughness: roughness, metallic: metallic, height: height }
+}
+
+priv fn eval_weathered_corten(u: f32, v: f32, recipe: PbrRecipe) -> PixelSample {
+    let fbm = tileable_fbm(u, v, recipe.scale, recipe.octaves, recipe.seed)
+    let flakes = tileable_worley(u, v, clamp_freq(recipe.scale * 2u32), recipe.seed ^ 0x1010u64)
+    let grain = anisotropic_brush(u, v, clamp_freq(recipe.scale * 3u32), clamp_freq(recipe.scale), recipe.seed ^ 0x2020u64)
+    let scale_relief = smoothstep(0.04f32, 0.28f32, flakes.f2_minus_f1)
+    let height = clamp01(0.45f32 * fbm + 0.35f32 * scale_relief + 0.20f32 * grain)
+    let rust_mask = clamp01(recipe.patina_amount * (0.35f32 + 0.65f32 * smoothstep(0.20f32, 0.85f32, 0.6f32 * fbm + 0.4f32 * (1.0f32 - scale_relief))))
+    let wear_mask = clamp01(recipe.wear_amount * smoothstep(0.55f32, 0.92f32, grain))
+
+    let steel = Rgb { r: 0.27f32, g: 0.26f32, b: 0.25f32 }
+    let rust_deep = Rgb { r: 0.36f32, g: 0.14f32, b: 0.07f32 }
+    let rust_bright = Rgb { r: 0.61f32, g: 0.25f32, b: 0.09f32 }
+    let steel_worn = Rgb { r: 0.50f32, g: 0.49f32, b: 0.48f32 }
+
+    let rust_col = lerp_rgb(rust_deep, rust_bright, flakes.f1)
+    let weathered = lerp_rgb(steel, rust_col, rust_mask)
+    let albedo = lerp_rgb(weathered, steel_worn, wear_mask)
+
+    let raw_rough = lerp(0.38f32, 0.90f32, rust_mask)
+    let rough_worn = lerp(raw_rough, 0.28f32, wear_mask)
+    let roughness = clamp01(if rough_worn < recipe.roughness_floor { recipe.roughness_floor } else { rough_worn })
+    let metallic = clamp01(lerp(lerp(0.88f32, 0.06f32, rust_mask), 0.92f32, wear_mask))
+
+    PixelSample { albedo: albedo, roughness: roughness, metallic: metallic, height: height }
+}
+
+priv fn eval_brushed_titanium(u: f32, v: f32, recipe: PbrRecipe) -> PixelSample {
+    let fu = clamp_freq(recipe.scale)
+    let fv = clamp_freq(recipe.scale * 6u32)
+    let brush = anisotropic_brush(u, v, fu, fv, recipe.seed)
+    let fine = tileable_fbm(u, v, clamp_freq(recipe.scale * 2u32), recipe.octaves, recipe.seed ^ 0x3030u64)
+    let height = clamp01(0.72f32 * brush + 0.28f32 * fine)
+    let oxide_mask = clamp01(recipe.patina_amount * (0.30f32 + 0.70f32 * fine))
+    let scratch_mask = clamp01(recipe.wear_amount * smoothstep(0.64f32, 0.94f32, brush))
+
+    let ti_base = Rgb { r: 0.62f32, g: 0.65f32, b: 0.68f32 }
+    let ti_oxide = Rgb { r: 0.44f32, g: 0.49f32, b: 0.57f32 }
+    let ti_gleam = Rgb { r: 0.80f32, g: 0.82f32, b: 0.85f32 }
+
+    let oxidized = lerp_rgb(ti_base, ti_oxide, oxide_mask)
+    let albedo = lerp_rgb(oxidized, ti_gleam, scratch_mask)
+
+    let raw_rough = lerp(0.20f32 + 0.14f32 * (1.0f32 - brush), 0.56f32, oxide_mask)
+    let rough_worn = lerp(raw_rough, 0.14f32, scratch_mask)
+    let roughness = clamp01(if rough_worn < recipe.roughness_floor { recipe.roughness_floor } else { rough_worn })
+    let metallic = clamp01(lerp(lerp(0.95f32, 0.62f32, oxide_mask), 0.97f32, scratch_mask))
+
+    PixelSample { albedo: albedo, roughness: roughness, metallic: metallic, height: height }
+}
+
+priv fn eval_mossy_basalt(u: f32, v: f32, recipe: PbrRecipe) -> PixelSample {
+    let rock = tileable_fbm(u, v, recipe.scale, recipe.octaves, recipe.seed)
+    let crack = tileable_worley(u, v, clamp_freq(recipe.scale + 1u32), recipe.seed ^ 0x4040u64)
+    let moss_patch = tileable_fbm(u, v, clamp_freq(recipe.scale * 2u32), recipe.octaves, recipe.seed ^ 0x5050u64)
+    let crack_wall = smoothstep(0.03f32, 0.22f32, crack.f2_minus_f1)
+    let height = clamp01(0.58f32 * rock + 0.42f32 * crack_wall)
+    let crevice = clamp01(0.65f32 * (1.0f32 - crack_wall) + 0.35f32 * moss_patch)
+    let moss_mask = clamp01(recipe.patina_amount * (0.30f32 + 0.70f32 * smoothstep(0.25f32, 0.75f32, crevice)))
+    let wear_mask = clamp01(recipe.wear_amount * smoothstep(0.58f32, 0.92f32, height) * (1.0f32 - moss_mask))
+
+    let basalt_dark = Rgb { r: 0.14f32, g: 0.15f32, b: 0.17f32 }
+    let basalt_mid = Rgb { r: 0.24f32, g: 0.25f32, b: 0.27f32 }
+    let basalt_scuff = Rgb { r: 0.37f32, g: 0.38f32, b: 0.40f32 }
+    let moss_col = Rgb { r: 0.21f32, g: 0.39f32, b: 0.16f32 }
+
+    let stone = lerp_rgb(basalt_dark, basalt_mid, rock)
+    let mossy = lerp_rgb(stone, moss_col, moss_mask)
+    let albedo = lerp_rgb(mossy, basalt_scuff, wear_mask)
+
+    let raw_rough = lerp(0.76f32 + 0.12f32 * (1.0f32 - rock), 0.94f32, moss_mask)
+    let rough_worn = lerp(raw_rough, 0.66f32, wear_mask)
+    let roughness = clamp01(if rough_worn < recipe.roughness_floor { recipe.roughness_floor } else { rough_worn })
+    let metallic = clamp01(lerp(0.03f32, 0.0f32, moss_mask))
+
+    PixelSample { albedo: albedo, roughness: roughness, metallic: metallic, height: height }
+}
+
+priv fn eval_fluted_ceramic(u: f32, v: f32, recipe: PbrRecipe) -> PixelSample {
+    let flutes = clamp_freq(recipe.scale * 2u32).to_f32()
+    let flute_wave = 0.5f32 + 0.5f32 * std.f32.cos(TAU * flutes * frac01(u))
+    let kiln = tileable_fbm(u, v, recipe.scale, recipe.octaves, recipe.seed)
+    let craze = tileable_worley(u, v, clamp_freq(recipe.scale * 3u32), recipe.seed ^ 0x6060u64)
+    let crack_line = 1.0f32 - smoothstep(0.01f32, 0.08f32, craze.f2_minus_f1)
+    let height = clamp01(0.68f32 * flute_wave + 0.24f32 * kiln - 0.12f32 * crack_line + 0.08f32)
+    let pool_mask = clamp01(recipe.patina_amount * (0.35f32 + 0.65f32 * clamp01((1.0f32 - flute_wave) * 0.7f32 + crack_line * 0.5f32)))
+    let wear_mask = clamp01(recipe.wear_amount * smoothstep(0.72f32, 0.98f32, flute_wave))
+
+    let glaze = Rgb { r: 0.23f32, g: 0.47f32, b: 0.54f32 }
+    let glaze_pool = Rgb { r: 0.11f32, g: 0.26f32, b: 0.34f32 }
+    let stoneware = Rgb { r: 0.58f32, g: 0.50f32, b: 0.41f32 }
+
+    let pooled = lerp_rgb(glaze, glaze_pool, pool_mask)
+    let albedo = lerp_rgb(pooled, stoneware, wear_mask)
+
+    let raw_rough = lerp(0.14f32 + 0.08f32 * kiln, 0.34f32, pool_mask)
+    let rough_worn = lerp(raw_rough, 0.74f32, wear_mask)
+    let roughness = clamp01(if rough_worn < recipe.roughness_floor { recipe.roughness_floor } else { rough_worn })
+    let metallic = clamp01(lerp(0.04f32, 0.01f32, wear_mask))
+
+    PixelSample { albedo: albedo, roughness: roughness, metallic: metallic, height: height }
+}
+
+priv fn eval_pixel(u: f32, v: f32, recipe: PbrRecipe) -> PixelSample {
+    match recipe.preset {
+        .AgedBronzePatina => eval_aged_bronze(u, v, recipe),
+        .WeatheredCortensSteel => eval_weathered_corten(u, v, recipe),
+        .BrushedTitanium => eval_brushed_titanium(u, v, recipe),
+        .MossyBasalt => eval_mossy_basalt(u, v, recipe),
+        .FlutedCeramicGlaze => eval_fluted_ceramic(u, v, recipe),
+    }
+}
+
+/// Synthesizes a complete seamless tileable PBR map set for `recipe`.
+pub fn synthesize_pbr(recipe: PbrRecipe) -> Result<PbrMapSet, PatinaError> {
+    let n = validate_dims(recipe.width, recipe.height)?
+    if recipe.scale == 0u32 || recipe.scale > MAX_FREQ || recipe.octaves == 0u32 || recipe.octaves > MAX_OCTAVES {
+        return .Err(.InvalidParameter)
+    }
+    let _p = validate_unit_param(recipe.patina_amount)?
+    let _w = validate_unit_param(recipe.wear_amount)?
+    let _rf = validate_unit_param(recipe.roughness_floor)?
+    let _ns = validate_nonneg_param(recipe.normal_strength)?
+    let _ao = validate_nonneg_param(recipe.ao_strength)?
+
+    let w = recipe.width.to_u64()
+    let h = recipe.height.to_u64()
+    let inv_w = 1.0f32 / recipe.width.to_f32()
+    let inv_h = 1.0f32 / recipe.height.to_f32()
+
+    let albedo_rgba8: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    let roughness_u8: Vec<u8> = Vec.with_capacity<u8>(n)
+    let metallic_u8: Vec<u8> = Vec.with_capacity<u8>(n)
+    let height_f32: Vec<f32> = Vec.with_capacity<f32>(n)
+
+    for y in 0u64..h {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        for x in 0u64..w {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            let s = eval_pixel(u, v, recipe)
+            albedo_rgba8.push(to_u8_unit(s.albedo.r))
+            albedo_rgba8.push(to_u8_unit(s.albedo.g))
+            albedo_rgba8.push(to_u8_unit(s.albedo.b))
+            albedo_rgba8.push(255u8)
+            roughness_u8.push(to_u8_unit(s.roughness))
+            metallic_u8.push(to_u8_unit(s.metallic))
+            height_f32.push(s.height)
+        }
+    }
+
+    let h_slice: [f32] = height_f32.view_of()
+    let normal_rgba8 = normal_from_height(h_slice, recipe.width, recipe.height, recipe.normal_strength)?
+    let ao_u8 = ao_from_height(h_slice, recipe.width, recipe.height, recipe.ao_strength)?
+
+    .Ok(PbrMapSet {
+        width: recipe.width,
+        height: recipe.height,
+        albedo_rgba8: move albedo_rgba8,
+        normal_rgba8: move normal_rgba8,
+        roughness_u8: move roughness_u8,
+        metallic_u8: move metallic_u8,
+        ao_u8: move ao_u8,
+        height_f32: move height_f32,
+    })
+}
+
+priv fn push_u32_ascii(mut out: Vec<u8>, val: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(val.to_u64())
+    let view = b.view_of()
+    for i in 0u64..view.len() {
+        out.push(view[i])
+    }
+}
+
+/// Encodes an `RGBA8` map (`albedo_rgba8` or `normal_rgba8`) as deterministic binary PPM (`P6`) bytes.
+pub fn export_ppm_rgb(rgba8: [u8], width: u32, height: u32) -> Result<Vec<u8>, PatinaError> {
+    let n = validate_dims(width, height)?
+    if rgba8.len() != n * 4u64 {
+        return .Err(.DimensionMismatch)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 3u64 + 24u64)
+    out.push(80u8)
+    out.push(54u8)
+    out.push(10u8)
+    push_u32_ascii(mut out, width)
+    out.push(32u8)
+    push_u32_ascii(mut out, height)
+    out.push(10u8)
+    out.push(50u8)
+    out.push(53u8)
+    out.push(53u8)
+    out.push(10u8)
+    for i in 0u64..n {
+        let off = i * 4u64
+        out.push(rgba8[off])
+        out.push(rgba8[off + 1u64])
+        out.push(rgba8[off + 2u64])
+    }
+    .Ok(out)
+}
+
+/// Computes a deterministic FNV-1a 64-bit digest across all maps in `maps`.
+pub fn PbrMapSet.fnv1a_hash(maps: PbrMapSet) -> u64 {
+    let h = FNV64_OFFSET
+    h = (h ^ maps.width.to_u64()).wrapping_mul(FNV64_PRIME)
+    h = (h ^ maps.height.to_u64()).wrapping_mul(FNV64_PRIME)
+    for i in 0u64..maps.albedo_rgba8.len() {
+        h = (h ^ maps.albedo_rgba8[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    for i in 0u64..maps.normal_rgba8.len() {
+        h = (h ^ maps.normal_rgba8[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    for i in 0u64..maps.roughness_u8.len() {
+        h = (h ^ maps.roughness_u8[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    for i in 0u64..maps.metallic_u8.len() {
+        h = (h ^ maps.metallic_u8[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    for i in 0u64..maps.ao_u8.len() {
+        h = (h ^ maps.ao_u8[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    h
+}
