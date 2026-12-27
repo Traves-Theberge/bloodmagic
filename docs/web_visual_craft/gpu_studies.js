@@ -296,12 +296,21 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 04 GPU load failed:", e); }
 
-  // Study 06 (id=5): Singularity Plume (16,384 instanced stippled streamlines!)
+  // Study 06 (id=5): Singularity Plume (3-pass engraved horizon: lensed bg + 36,864 AA streamlines + occluded obsidian iris)
   try {
     const code = await fetchWgsl("./study_06_singularity_plume.wgsl");
     const bgPipe = stage.createPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", label: "s06-bg" });
     const streamPipe = stage.createPipeline(code, { vsEntry: "vs_stream", fsEntry: "fs_stream", additive: true, label: "s06-stream" });
-    let cached = null, bgBG = null, streamBG = null;
+    const eyePipe = stage.createPipeline(code, {
+      vsEntry: "vs_eye",
+      fsEntry: "fs_eye",
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s06-eye",
+    });
+    let cached = null, bgBG = null, streamBG = null, eyeBG = null;
     registry.set(5, {
       gpu: [576, 720],
       gpuHi: [864, 1080],
@@ -311,12 +320,14 @@ export async function loadGpuStudies(stage) {
           cached = uBuf;
           bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
           streamBG = dev.createBindGroup({ layout: streamPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          eyeBG = dev.createBindGroup({ layout: eyePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
         const p = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.003, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0007, a: 1 } }],
         });
         p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
-        p.setPipeline(streamPipe); p.setBindGroup(0, streamBG); p.draw(6, 256 * 64);
+        p.setPipeline(streamPipe); p.setBindGroup(0, streamBG); p.draw(6, 448 * 88);
+        p.setPipeline(eyePipe); p.setBindGroup(0, eyeBG); p.draw(6);
         p.end();
       },
     });
