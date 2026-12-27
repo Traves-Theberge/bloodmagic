@@ -1,0 +1,269 @@
+namespace night_rounds
+
+// Where to go next and how to get there. Routes are planned on the robot's own map
+// (bm_astar_grid). Steering looks only at the distances the laser reads right now.
+
+/// Map cells in one planning cell, and its size in metres.
+priv const BLOCK: u64 = 2u64
+pub const PW: u64 = MW / BLOCK
+pub const PH: u64 = MH / BLOCK
+pub const PCELL: f64 = CELL * 2.0
+
+/// Unknown cells around a goal that make it worth going to.
+priv const EDGE: u32 = 14u32
+
+pub struct Guide {
+    /// Corners of the route, in the robot's own map.
+    pub route: Vec<bm_folio.Point>
+    pub next: u64
+    pub goal: Option<bm_folio.Point>
+    /// Open, unknown or blocked, as last planned.
+    priv open: Vec<u8>
+    /// Goals that could not be reached.
+    priv shun: Vec<bm_folio.Point>
+    pub finished: bool
+    /// The goal is an edge of the known floor.
+    priv edge: bool
+    priv rng: bm_kalman_pf.SplitMix64
+}
+
+pub fn Guide.new(seed: u64) -> Guide {
+    Guide { route: [], next: 0u64, goal: .None, open: [], shun: [], finished: false, edge: false, rng: bm_kalman_pf.SplitMix64.from_seed(seed) }
+}
+
+pub fn Guide.stop(mut g: Guide) {
+    g.route.clear()
+    g.next = 0u64
+    g.goal = .None
+    g.edge = false
+}
+
+/// The planning grid from the map, with the present reading on top.
+priv fn Guide.grid(mut g: Guide, m: Mind, p: bm_lidar_slam.Pose2D, ranges: [f64], reach: f64) -> Option<bm_astar_grid.OccupancyGrid> {
+    let .Ok(grid) = bm_astar_grid.OccupancyGrid.new(PW, PH) else { return .None }
+    let cells = m.map.log_odds()
+    g.open.clear()
+    for y in 0u64..PH {
+        for x in 0u64..PW {
+            let wall = 0u32
+            let free = 0u32
+            for j in 0u64..BLOCK {
+                let row = (y * BLOCK + j) * MW + x * BLOCK
+                for i in 0u64..BLOCK {
+                    let l = cells[row + i]
+                    if l > 0.7 { wall += 1u32 } else if l < -0.3 { free += 1u32 }
+                }
+            }
+            let kind = if wall > 0u32 { 2u8 } else if free >= 2u32 { 0u8 } else { 1u8 }
+            g.open.push(kind)
+        }
+    }
+    let step = 6.283185307179586 / ranges.len().to_f64()
+    for i in 0u64..ranges.len() {
+        if ranges[i] >= std.f64.min(reach, 4.0) { continue }
+        let (s, c) = std.f64.sin_cos(p.theta + i.to_f64() * step)
+        let x = (p.x + (ranges[i] + 0.04) * c) / PCELL
+        let y = (p.y + (ranges[i] + 0.04) * s) / PCELL
+        if x >= 0.0 && y >= 0.0 && x < PW.to_f64() && y < PH.to_f64() { g.open[y.to_u64() * PW + x.to_u64()] = 2u8 }
+    }
+    for y in 0u64..PH {
+        for x in 0u64..PW {
+            let k = g.open[y * PW + x]
+            if k == 2u8 { let _ = grid.set_blocked(x, y, true) } else if k == 1u8 { let _ = grid.set_weight(x, y, 4.0) }
+        }
+    }
+    let _ = grid.inflate_obstacles(1u64)
+    let _ = grid.inflate_costs(4u64, 3.0)
+    .Some(move grid)
+}
+
+priv fn cell_of(x: f64, y: f64) -> bm_astar_grid.Cell {
+    bm_astar_grid.Cell.new(std.f64.clamp(x / PCELL, 0.0, PW.to_f64() - 1.0).to_u64(), std.f64.clamp(y / PCELL, 0.0, PH.to_f64() - 1.0).to_u64())
+}
+
+/// The nearest cell the robot fits in.
+priv fn near_free(grid: bm_astar_grid.OccupancyGrid, c: bm_astar_grid.Cell, far: i64) -> Option<bm_astar_grid.Cell> {
+    let best: Option<bm_astar_grid.Cell> = .None
+    let least = 1000000i64
+    for dy in -far..(far + 1i64) {
+        for dx in -far..(far + 1i64) {
+            let x = c.x.to_i64() + dx
+            let y = c.y.to_i64() + dy
+            if x < 0i64 || y < 0i64 || x >= PW.to_i64() || y >= PH.to_i64() { continue }
+            if dx * dx + dy * dy < least && !grid.is_blocked(x.to_u64(), y.to_u64()) {
+                least = dx * dx + dy * dy
+                best = .Some(bm_astar_grid.Cell.new(x.to_u64(), y.to_u64()))
+            }
+        }
+    }
+    best
+}
+
+/// Plan to `goal`. False when there is no way.
+pub fn Guide.plan(mut g: Guide, m: Mind, p: bm_lidar_slam.Pose2D, ranges: [f64], reach: f64, goal: bm_folio.Point) -> bool {
+    let .Some(grid) = g.grid(m, p, ranges, reach) else { return false }
+    // An edge that has been seen since is no longer worth the walk.
+    if g.edge && g.unseen(cell_of(goal.x, goal.y)) < EDGE { return false }
+    let was = g.length()
+    let edge = g.edge
+    if !g.go(grid, p, goal) { return false }
+    g.edge = edge
+    // The way turned out to be much longer than it looked.
+    !g.edge || g.length() < was * 1.5 + 6.0
+}
+
+/// Metres left on the route.
+pub fn Guide.length(g: Guide) -> f64 {
+    let sum = 0.0
+    for i in g.next + 1u64..std.num.max(g.route.len(), g.next + 1u64) { sum += g.route[i].distance(g.route[i - 1u64]) }
+    sum
+}
+
+/// Unknown cells around a cell.
+priv fn Guide.unseen(g: Guide, c: bm_astar_grid.Cell) -> u32 {
+    if c.x < 3u64 || c.y < 3u64 || c.x + 3u64 >= PW || c.y + 3u64 >= PH { return 0u32 }
+    let n = 0u32
+    for j in 0u64..7u64 { for i in 0u64..7u64 { if g.open[(c.y + j - 3u64) * PW + c.x + i - 3u64] == 1u8 { n += 1u32 } } }
+    n
+}
+
+priv fn Guide.go(mut g: Guide, grid: bm_astar_grid.OccupancyGrid, p: bm_lidar_slam.Pose2D, goal: bm_folio.Point) -> bool {
+    g.stop()
+    let .Some(from) = near_free(grid, cell_of(p.x, p.y), 7i64) else { return false }
+    let .Some(to) = near_free(grid, cell_of(goal.x, goal.y), 6i64) else { return false }
+    let .Ok(found) = bm_astar_grid.plan_astar(grid, from, to, .EightWay) else { return false }
+    let .Some(way) = found else { return false }
+    // Straighten only short pieces, so the route keeps its distance from walls.
+    let n = way.path.len()
+    let i = 0u64
+    while i < n {
+        let c = way.path[i]
+        g.route.push(bm_folio.pt((c.x.to_f64() + 0.5) * PCELL, (c.y.to_f64() + 0.5) * PCELL))
+        i += 1u64
+    }
+    ease(mut g.route)
+    g.next = 0u64
+    g.goal = .Some(goal)
+    true
+}
+
+/// Round the corners a grid route has.
+priv fn ease(mut r: Vec<bm_folio.Point>) {
+    for _ in 0u64..6u64 {
+        let was = if r.is_empty() { bm_folio.pt(0.0, 0.0) } else { r[0u64] }
+        for i in 1u64..std.num.max(r.len(), 2u64) - 1u64 {
+            let here = r[i]
+            r[i] = bm_folio.pt(was.x * 0.25 + here.x * 0.5 + r[i + 1u64].x * 0.25, was.y * 0.25 + here.y * 0.5 + r[i + 1u64].y * 0.25)
+            was = here
+        }
+    }
+}
+
+/// Choose the nearest edge of the known floor and go there. When none is left,
+/// walk the rounds: pick somewhere far away.
+pub fn Guide.explore(mut g: Guide, m: Mind, p: bm_lidar_slam.Pose2D, ranges: [f64], reach: f64) -> bool {
+    let .Some(grid) = g.grid(m, p, ranges, reach) else { return false }
+    let .Some(from) = near_free(grid, cell_of(p.x, p.y), 7i64) else { return false }
+    // Do not walk through what it has not seen.
+    for y in 0u64..PH { for x in 0u64..PW { if g.open[y * PW + x] == 1u8 { let _ = grid.set_blocked(x, y, true) } } }
+    let .Ok(flow) = bm_astar_grid.compute_flow_field(grid, from, .EightWay) else { return false }
+    let best: Option<bm_folio.Point> = .None
+    let least = 1.0e30
+    for y in 3u64..PH - 3u64 {
+        for x in 3u64..PW - 3u64 {
+            let .Some(d) = flow.distance_at(x, y) else { continue }
+            if d < 5u64 { continue }
+            let edge = g.unseen(bm_astar_grid.Cell.new(x, y))
+            if edge < EDGE { continue }
+            let at = bm_folio.pt((x.to_f64() + 0.5) * PCELL, (y.to_f64() + 0.5) * PCELL)
+            let bad = false
+            for s in g.shun { if s.distance(at) < 1.0 { bad = true } }
+            if bad { continue }
+            // Prefer to go on ahead.
+            let ahead = (at.x - p.x) * std.f64.cos(p.theta) + (at.y - p.y) * std.f64.sin(p.theta)
+            let cost = d.to_f64() * PCELL - (if ahead > 0.0 { 1.5 } else { 0.0 }) - std.num.min(edge, 24u32).to_f64() * 0.03
+            if cost < least {
+                least = cost
+                best = .Some(at)
+            }
+        }
+    }
+    g.finished = best.is_none()
+    if best is .Some(goal) {
+        g.edge = g.go(grid, p, goal)
+        return g.edge
+    }
+    for _ in 0u64..60u64 {
+        let x = g.rng.next_u64() % PW
+        let y = g.rng.next_u64() % PH
+        if flow.distance_at(x, y) is .Some(d) {
+            if d.to_f64() * PCELL > 12.0 { return g.go(grid, p, bm_folio.pt((x.to_f64() + 0.5) * PCELL, (y.to_f64() + 0.5) * PCELL)) }
+        }
+    }
+    false
+}
+
+/// Give up on the present goal and avoid it.
+pub fn Guide.refuse(mut g: Guide) {
+    if g.goal is .Some(p) {
+        if g.shun.len() >= 24u64 { g.shun.clear() }
+        g.shun.push(p)
+    }
+    g.stop()
+}
+
+/// The point to steer for, a little ahead on the route. None at the end.
+pub fn Guide.ahead(mut g: Guide, p: bm_lidar_slam.Pose2D) -> Option<bm_folio.Point> {
+    let n = g.route.len()
+    if n == 0u64 { return .None }
+    let here = bm_folio.pt(p.x, p.y)
+    // Skip to the nearest point within the next few metres.
+    let best = g.next
+    let least = 1.0e30
+    for i in g.next..std.num.min(g.next + 14u64, n) {
+        let d = g.route[i].distance(here)
+        if d < least {
+            least = d
+            best = i
+        }
+    }
+    g.next = best
+    if g.route[n - 1u64].distance(here) < 0.35 && best + 3u64 >= n { return .None }
+    let i = best
+    while i + 1u64 < n && g.route[i].distance(here) < 0.9 { i += 1u64 }
+    .Some(g.route[i])
+}
+
+/// Free distance for a robot driving along a bearing.
+priv fn lane(ranges: [f64], bearing: f64) -> f64 {
+    let step = 6.283185307179586 / ranges.len().to_f64()
+    let free = 4.0
+    for i in 0u64..ranges.len() {
+        if ranges[i] > 4.4 { continue }
+        let (s, c) = std.f64.sin_cos(i.to_f64() * step - bearing)
+        let f = ranges[i] * c
+        if f > 0.0 && std.f64.abs(ranges[i] * s) < RADIUS + 0.06 { free = std.f64.min(free, f - RADIUS) }
+    }
+    std.f64.max(free, 0.0)
+}
+
+/// Speed and spin toward a bearing, around whatever the laser sees.
+pub fn steer(ranges: [f64], bearing: f64) -> (f64, f64) {
+    let best = bearing
+    let least = 1.0e30
+    let open = 0.0
+    for k in -9i64..10i64 {
+        let b = bearing + k.to_f64() * 0.2
+        let free = lane(ranges, b)
+        let cost = std.f64.abs(k.to_f64()) * 0.2 + 2.6 * std.f64.max(0.0, 1.0 - free)
+        if cost < least {
+            least = cost
+            best = b
+            open = free
+        }
+    }
+    let off = bm_kalman_pf.wrap_angle_pi(best)
+    let ahead = lane(ranges, 0.0)
+    let speed = TOP_SPEED * std.f64.clamp(std.f64.min(ahead, open) / 0.9, 0.0, 1.0) * std.f64.max(std.f64.cos(off), 0.0)
+    (if std.f64.abs(off) > 1.0 { 0.0 } else { speed }, std.f64.clamp(off * 3.2, -2.4, 2.4))
+}

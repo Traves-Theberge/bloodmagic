@@ -1,0 +1,652 @@
+namespace night_rounds
+
+// What the robot believes. It gets wheel reports and laser readings, never the
+// building. Three parts work together:
+//   a cloud of guesses about where it is (bm_kalman_pf),
+//   a chain of remembered places, straightened when a loop closes (bm_lidar_slam),
+//   a map drawn from the readings kept at those places (bm_lidar_slam).
+// New readings are compared only with places passed more than LAG metres ago. So the
+// cloud grows honestly on new ground and tightens only where the robot has been.
+
+pub const CELL: f64 = 0.1
+pub const MW: u64 = 480u64
+pub const MH: u64 = 300u64
+priv const LAG: f64 = 13.0
+/// Metres between remembered places.
+priv const STRIDE: f64 = 1.0
+priv const MOST_PLACES: u64 = 1200u64
+priv const BEAMS: u64 = 60u64
+/// Readings on a wall share their errors, so each counts for less than one.
+priv const TRUST: f32 = 0.30f32
+/// Share of a reading that must fall on old ground before it counts.
+priv const OVERLAP: f32 = 0.3f32
+priv const LOST_GUESSES: u64 = 6000u64
+/// Metres of agreement before a lost robot trusts itself.
+priv const SURE: f64 = 4.0
+priv const UNKNOWN: u8 = 255u8
+
+/// One moment in the record.
+@derive(Copy)
+pub struct Mark { pub travel: f32, pub error: f32, pub claim: f32, pub wheels: f32, pub closed: bool, pub lost: bool }
+
+pub struct Mind {
+    pub cloud: bm_kalman_pf.PoseCloud
+    pub guesses: u64
+    /// The middle of the cloud, and its size, after the last reading.
+    pub now: bm_kalman_pf.PoseSummary
+    pub graph: bm_lidar_slam.PoseGraph2D
+    pub places: Vec<bm_lidar_slam.Pose2D>
+    priv scans: Vec<bm_lidar_slam.LaserScan>
+    priv when: Vec<f64>
+    pub map: bm_lidar_slam.LogOddsMap
+    /// The part of the map older than LAG, and the places in it.
+    priv old: bm_lidar_slam.LogOddsMap
+    priv aged: u64
+    /// Distance to the nearest old wall, in thirds of a cell, or UNKNOWN.
+    priv field: Vec<u8>
+    priv table: Vec<f32>
+    priv last: Option<bm_lidar_slam.LaserScan>
+    pub travel: f64
+    slip: f32
+    /// Movement since the last remembered place, and its variances.
+    priv chain: bm_lidar_slam.Pose2D
+    priv loose: [f64; 3]
+    priv since: f64
+    /// The chain is out of date, or has places not yet joined to a loop.
+    priv broken: bool
+    priv open: bool
+    /// The robot was carried and does not know where it is.
+    pub lost: bool
+    priv sure: f64
+    priv doubt: f64
+    /// Readings taken since it was lost.
+    priv looks: u32
+    /// The last two readings show corners or ends, and not only parallel walls.
+    priv telling: bool
+    /// Metres left in which a robot just found again keeps nothing new, in case it
+    /// is mistaken.
+    priv trial: f64
+    /// Share of the reading that falls on old ground, and share of that which agrees.
+    pub known: f32
+    pub agree: f32
+    pub loops: Vec<(u64, u64)>
+    /// Counts redrawings of the map.
+    pub version: u64
+    priv redo: Option<Redo>
+    /// A loop closed with the last reading.
+    pub closed: bool
+    /// Largest move of a place when it closed.
+    pub shifted: f64
+    priv score: Vec<f32>
+    /// The old place the cloud last leaned on, and how sure the map is of it.
+    priv anchor: u64
+    /// Never recognise a place. For comparison.
+    pub blind: bool
+    /// The place the cloud's size is measured from.
+    priv stand: u64
+    priv base: f32
+    /// Average score of a beam that meets the wall it should.
+    priv usual: f32
+}
+
+/// Standard deviation of its position in the building, in metres: the cloud's own
+/// size, and the uncertainty of the part of the map it leans on.
+pub fn Mind.claim(m: Mind) -> f32 {
+    let s = m.now.spread()
+    std.f32.sqrt(s * s + m.base * m.base)
+}
+
+/// The map being drawn again after the places moved.
+priv struct Redo { map: bm_lidar_slam.LogOddsMap, old: bm_lidar_slam.LogOddsMap, next: u64, aged: u64 }
+
+pub fn Mind.new(x: f64, y: f64, heading: f64, guesses: u64, slip: f64, seed: u64) -> Option<Mind> {
+    let .Ok(map) = bm_lidar_slam.LogOddsMap.with_params(MW, MH, CELL, 0.0, 0.0, 0.85, -0.35, -2.4, 3.2) else { return .None }
+    let old = map.emptied()
+    let c = bm_kalman_pf.PoseCloud.new(guesses, seed)
+    c.gather(x.to_f32(), y.to_f32(), heading.to_f32(), 0.02f32, 0.004f32, slip.to_f32())
+    let now = c.summary()
+    // Log of how well a reading fits, by distance to the nearest wall.
+    let table: Vec<f32> = []
+    for i in 0u64..256u64 {
+        let d = i.to_f32() * CELL.to_f32() / 3.0f32
+        table.push(TRUST * std.f32.ln(0.92f32 * std.f32.exp(-d * d / (2.0f32 * 0.13f32 * 0.13f32)) + 0.08f32))
+    }
+    .Some(Mind {
+        cloud: move c, guesses: guesses, now: now, graph: bm_lidar_slam.PoseGraph2D.new(), places: [], scans: [], when: [],
+        map: move map, old: move old, aged: 0u64, field: Vec.filled(MW * MH, UNKNOWN), table: move table, last: .None,
+        travel: 0.0, slip: slip.to_f32(), chain: bm_lidar_slam.Pose2D.identity(), loose: [0.0; 3], since: 0.0,
+        broken: false, open: false, lost: false, sure: 0.0, doubt: 0.0, looks: 0u32, telling: false, trial: 0.0, known: 0.0f32, agree: 0.0f32,
+        loops: [], version: 0u64, redo: .None, closed: false, shifted: 0.0, score: [], anchor: 0u64, blind: false, stand: 0u64, base: 0.0f32, usual: TRUST * -0.15f32,
+    })
+}
+
+pub fn Mind.pose(m: Mind) -> bm_lidar_slam.Pose2D {
+    bm_lidar_slam.Pose2D { x: m.now.x.to_f64(), y: m.now.y.to_f64(), theta: m.now.heading.to_f64() }
+}
+
+/// Draw a reading into a map. A bearing with no echo clears most of the reach.
+priv fn draw(mut map: bm_lidar_slam.LogOddsMap, p: bm_lidar_slam.Pose2D, scan: bm_lidar_slam.LaserScan) {
+    let .Ok(from) = map.world_to_grid(bm_lidar_slam.Vec2 { x: p.x, y: p.y }) else { return }
+    for i in 0u64..scan.ranges.len() {
+        if scan.ranges[i] <= scan.range_max { continue }
+        let (s, c) = std.f64.sin_cos(p.theta + i.to_f64() * scan.angle_inc)
+        let r = scan.range_max * 0.9
+        let gx = std.f64.floor((p.x + r * c) / CELL).to_i64()
+        let gy = std.f64.floor((p.y + r * s) / CELL).to_i64()
+        if map.in_bounds(gx, gy) { let _ = map.trace_ray(from.gx, from.gy, gx, gy, false) }
+    }
+    let _ = map.integrate_scan(p, scan)
+}
+
+/// Take one reading after moving `forward` metres and turning `turn` radians, as
+/// the wheels report it.
+pub fn Mind.sense(mut m: Mind, forward: f64, turn: f64, move scan: bm_lidar_slam.LaserScan) {
+    m.closed = false
+    m.travel += std.f64.abs(forward)
+    m.step(forward, turn, scan)
+    if m.lost {
+        // Everywhere at first, then a few fresh guesses now and again, in case the
+        // right place was missed.
+        if m.looks == 0u32 { m.search(scan, LOST_GUESSES) } else if m.looks % 6u32 == 0u32 {
+            m.cloud.resample(LOST_GUESSES)
+            m.search(scan, LOST_GUESSES / 8u64)
+        }
+        m.looks += 1u32
+    }
+    if m.aged > 0u64 {
+        m.now = m.cloud.summary()
+        m.judge(scan)
+        // A few beams on old ground, often through a doorway, prove little and can
+        // drag the cloud onto the wrong wall.
+        if m.lost || m.known > OVERLAP {
+            if !m.lost { m.reach() }
+            m.weigh(scan)
+        }
+    }
+    m.now = m.cloud.summary()
+    if m.cloud.effective() < 0.5f32 * m.cloud.len().to_f32() {
+        let n = if m.lost { LOST_GUESSES } else { m.guesses }
+        m.cloud.resample(n)
+    }
+    m.judge(scan)
+    // Old ground that does not fit means the cloud sits in the wrong spot. Loosen it.
+    if m.trial > 0.0 && !m.lost {
+        m.trial -= std.f64.abs(forward)
+        m.doubt = if m.agree < 0.85f32 { m.doubt + std.f64.abs(forward) } else { std.f64.max(m.doubt - 0.5 * std.f64.abs(forward), 0.0) }
+        if m.doubt > 2.0 { m.scatter() }
+    } else if !m.lost && m.known > 0.4f32 && m.agree < 0.6f32 {
+        let loose = 0.10f32
+        m.cloud.carry(bm_kalman_pf.PoseStep { x: 0.0f32, y: 0.0f32, turn: 0.0f32, root: [loose, 0.0f32, loose, 0.0f32, 0.0f32, 0.012f32] })
+        m.now = m.cloud.summary()
+        // It has not helped for a while, so it does not know where it is.
+        m.doubt += std.f64.abs(forward)
+        if m.doubt > 6.0 {
+            m.scatter()
+            return
+        }
+    } else if !m.lost { m.doubt = std.f64.max(m.doubt - std.f64.abs(forward), 0.0) }
+    if m.lost { m.find(std.f64.abs(forward)) } else { m.remember(scan) }
+    m.last = .Some(move scan)
+}
+
+/// Move the cloud by the wheels and the match with the last reading. Each direction
+/// takes from the match what the walls can show, and the rest from the wheels.
+priv fn Mind.step(mut m: Mind, forward: f64, turn: f64, scan: bm_lidar_slam.LaserScan) {
+    let far = std.f64.abs(forward)
+    let mean = 0.0
+    let square = 0.0
+    for i in 0u64..m.cloud.len() {
+        let w = m.cloud.weight[i].to_f64()
+        let r = m.cloud.ratio[i].to_f64()
+        mean += w * r
+        square += w * r * r
+    }
+    let vary = std.f64.max(square - mean * mean, 1.0e-8)
+    let (s, c) = std.f64.sin_cos(turn * 0.5)
+    let base: [f64; 3] = [forward * mean * c, forward * mean * s, turn]
+    // Noise of the wheels: along, across, turn. The wheel ratio is held by the guesses.
+    let sd: [f64; 3] = [0.003 + 0.008 * std.f64.sqrt(far), 0.003 + 0.012 * std.f64.sqrt(far), 0.001 + 0.006 * std.f64.sqrt(far) + 0.014 * std.f64.sqrt(std.f64.abs(turn))]
+    let q: [f64; 3] = [1.0 / (sd[0u64] * sd[0u64]), 1.0 / (sd[1u64] * sd[1u64]), 1.0 / (sd[2u64] * sd[2u64])]
+    let info: [f64; 6] = [0.0; 6]
+    let pull: [f64; 3] = [0.0; 3]
+    if m.last is .Some(was) {
+        let prior: [f64; 3] = [1.0 / (sd[0u64] * sd[0u64] + forward * forward * vary), q[1u64], q[2u64]]
+        let hit = bm_lidar_slam.match_scans_line(scan, was, bm_lidar_slam.Pose2D { x: base[0u64], y: base[1u64], theta: base[2u64] }, prior)
+        info = hit.info
+        pull = hit.pull
+    }
+    let mid = (info[0u64] + info[2u64]) * 0.5
+    let arm = std.f64.sqrt((info[0u64] - info[2u64]) * (info[0u64] - info[2u64]) * 0.25 + info[1u64] * info[1u64])
+    m.telling = mid - arm > 0.08 * (mid + arm)
+    let all: [f64; 6] = [info[0u64] + q[0u64], info[1u64], info[2u64] + q[1u64], info[3u64], info[4u64], info[5u64] + q[2u64]]
+    let .Some(v) = bm_lidar_slam.sym3_inverse(all) else { return }
+    let best = bm_lidar_slam.sym3_times(v, [q[0u64] * base[0u64] + pull[0u64], q[1u64] * base[1u64] + pull[1u64], q[2u64] * base[2u64] + pull[2u64]])
+    let along: [f64; 3] = [forward * c, forward * s, 0.0]
+    let press: [f64; 3] = [q[0u64] * along[0u64], q[1u64] * along[1u64], 0.0]
+    let slip = bm_lidar_slam.sym3_times(v, press)
+    let lean = 0.0
+    let bend = 0.0
+    for k in 0u64..3u64 {
+        lean += press[k] * (best[k] - base[k])
+        bend += press[k] * (along[k] - slip[k])
+    }
+    // Lower triangular root of the noise that is left.
+    let a = std.f64.sqrt(std.f64.max(v[0u64], 0.0))
+    let b = v[1u64] / a
+    let d = std.f64.sqrt(std.f64.max(v[2u64] - b * b, 0.0))
+    let e = v[3u64] / a
+    let f = if d > 0.0 { (v[4u64] - b * e) / d } else { 0.0 }
+    let g = std.f64.sqrt(std.f64.max(v[5u64] - e * e - f * f, 0.0))
+    let keep = std.f64.exp(-far / STRETCH)
+    m.cloud.carry(bm_kalman_pf.PoseStep {
+        x: best[0u64].to_f32(), y: best[1u64].to_f32(), turn: best[2u64].to_f32(), ratio: mean.to_f32(),
+        slip: [slip[0u64].to_f32(), slip[1u64].to_f32(), slip[2u64].to_f32()],
+        root: [a.to_f32(), b.to_f32(), d.to_f32(), e.to_f32(), f.to_f32(), g.to_f32()],
+        lean: lean.to_f32(), bend: std.f64.max(bend, 0.0).to_f32(),
+        keep: keep.to_f32(), wander: m.slip * std.f64.sqrt(1.0 - keep * keep).to_f32(),
+    })
+    // The same step, kept for the chain of places.
+    let hold = bm_lidar_slam.Pose2D { x: best[0u64], y: best[1u64], theta: best[2u64] }
+    let (cs, cc) = std.f64.sin_cos(m.chain.theta)
+    let vx = v[0u64] + slip[0u64] * slip[0u64] * vary
+    let vy = v[2u64] + slip[1u64] * slip[1u64] * vary
+    let l = m.loose
+    m.loose = [
+        l[0u64] + cc * cc * vx + cs * cs * vy, l[1u64] + cs * cs * vx + cc * cc * vy + l[2u64] * far * far, l[2u64] + v[5u64],
+    ]
+    m.chain = m.chain.compose(hold)
+    m.since += far + 0.35 * std.f64.abs(turn)
+}
+
+/// Coming to another old place: the cloud was sized against the last one it knew.
+/// Widen it by what the chain of places does not know between the two.
+priv fn Mind.reach(mut m: Mind) {
+    let near = m.nearest(m.aged)
+    if near == m.stand { return }
+    let dx = m.places[near].x - m.now.x.to_f64()
+    let dy = m.places[near].y - m.now.y.to_f64()
+    if dx * dx + dy * dy > 49.0 { return }
+    let was = m.stand
+    m.stand = near
+    let .Some(v) = m.graph.uncertainty(near, was) else { return }
+    let ax = std.f64.sqrt(std.f64.max(v[0u64] - m.now.xx.to_f64(), 0.0)).to_f32()
+    let ay = std.f64.sqrt(std.f64.max(v[2u64] - m.now.yy.to_f64(), 0.0)).to_f32()
+    let have = 2.0 * (1.0 - m.now.agree.to_f64())
+    let at = std.f64.sqrt(std.f64.max(v[5u64] - have, 0.0)).to_f32()
+    if ax + ay < 0.02f32 && at < 0.003f32 { return }
+    let n = m.cloud.len()
+    for i in 0u64..n {
+        m.cloud.x[i] = m.cloud.x[i] + ax * m.cloud.rng.next_gaussian_f64().to_f32()
+        m.cloud.y[i] = m.cloud.y[i] + ay * m.cloud.rng.next_gaussian_f64().to_f32()
+        m.cloud.heading[i] = m.cloud.heading[i] + at * m.cloud.rng.next_gaussian_f64().to_f32()
+    }
+}
+
+/// Compare the reading with the old map from where each guess stands.
+priv fn Mind.weigh(mut m: Mind, scan: bm_lidar_slam.LaserScan) {
+    let px: Vec<f32> = []
+    let py: Vec<f32> = []
+    let every = std.num.max(scan.ranges.len() / BEAMS, 1u64)
+    let i = m.version % every
+    while i < scan.ranges.len() {
+        let r = scan.ranges[i]
+        if r <= scan.range_max {
+            let (s, c) = std.f64.sin_cos(i.to_f64() * scan.angle_inc)
+            px.push((r * c / CELL).to_f32())
+            py.push((r * s / CELL).to_f32())
+        }
+        i += every
+    }
+    let n = m.cloud.len()
+    m.score.clear()
+    let k = 1.0f32 / CELL.to_f32()
+    let w = MW.to_f32()
+    let h = MH.to_f32()
+    // Ground it has not seen says nothing, so it scores like a usual fit: any less
+    // would hold the cloud back on old ground, any more would push it off. A lost
+    // robot has seen the building, so there it counts against a guess.
+    let none = if m.lost { TRUST * std.f32.ln(0.30f32) } else { m.usual }
+    m.table[UNKNOWN.to_u64()] = none
+    for g in 0u64..n {
+        let (s, c) = std.f32.sin_cos(m.cloud.heading[g])
+        let x = m.cloud.x[g] * k
+        let y = m.cloud.y[g] * k
+        let sum = 0.0f32
+        for j in 0u64..px.len() {
+            let ax = x + px[j] * c - py[j] * s
+            let ay = y + px[j] * s + py[j] * c
+            sum += if ax >= 0.0f32 && ay >= 0.0f32 && ax < w && ay < h { m.table[m.field[ay.to_u64() * MW + ax.to_u64()].to_u64()] } else { none }
+        }
+        m.score.push(sum)
+    }
+    let _ = m.cloud.weigh(m.score)
+}
+
+/// How much of the reading falls on old ground, and how much of that agrees,
+/// from the middle of the cloud.
+priv fn Mind.judge(mut m: Mind, scan: bm_lidar_slam.LaserScan) {
+    let p = m.pose()
+    let all = 0.0f32
+    let on = 0.0f32
+    let good = 0.0f32
+    let sum = 0.0f32
+    for i in 0u64..scan.ranges.len() {
+        let r = scan.ranges[i]
+        if r > scan.range_max { continue }
+        all += 1.0f32
+        let (s, c) = std.f64.sin_cos(p.theta + i.to_f64() * scan.angle_inc)
+        let x = (p.x + r * c) / CELL
+        let y = (p.y + r * s) / CELL
+        if x < 0.0 || y < 0.0 || x >= MW.to_f64() || y >= MH.to_f64() { continue }
+        let d = m.field[y.to_u64() * MW + x.to_u64()]
+        if d == UNKNOWN { continue }
+        on += 1.0f32
+        if d <= 7u8 {
+            good += 1.0f32
+            sum += m.table[d.to_u64()]
+        }
+    }
+    if good > 40.0f32 { m.usual += (sum / good - m.usual) * 0.1f32 }
+    m.known = if all > 0.0f32 { on / all } else { 0.0f32 }
+    m.agree = if on > 0.0f32 { good / on } else { 0.0f32 }
+}
+
+/// Keep this reading as a remembered place when it adds something.
+priv fn Mind.remember(mut m: Mind, scan: bm_lidar_slam.LaserScan) {
+    let n = m.places.len()
+    if n == 0u64 {
+        m.keep(scan)
+        return
+    }
+    m.age()
+    if m.known > OVERLAP && m.aged > 0u64 && m.since >= STRIDE * 0.5 { m.lean(m.nearest(m.aged)) }
+    let sure = m.known > 0.6f32 && m.agree > 0.75f32 && m.now.spread() < 0.30f32 && m.aged > 0u64
+    // An old place that no longer looks as it did. Look at it again sooner.
+    let changed = sure && m.agree < 0.90f32
+    if m.trial > 0.0 { return }
+    if m.since < (if changed { STRIDE * 0.5 } else { STRIDE }) || n >= MOST_PLACES { return }
+    if !sure {
+        let from = if m.broken { m.nearest(n) } else { n - 1u64 }
+        let step = if m.broken { m.places[from].between(m.pose()) } else { m.chain }
+        let info = if m.broken { m.firm() } else { [1.0 / m.loose[0u64], 0.0, 1.0 / m.loose[1u64], 0.0, 0.0, 1.0 / m.loose[2u64]] }
+        m.keep(scan)
+        let _ = m.graph.add_shaped_edge(from, n, step, info, .Odometry)
+        m.open = true
+        return
+    }
+    if !m.open && !changed {
+        // Nothing new here. Only the position matters.
+        m.broken = true
+        return
+    }
+    let near = m.nearest(m.aged)
+    // Measure the link by matching the two readings directly.
+    let guess = m.places[near].between(m.pose())
+    let hit = bm_lidar_slam.match_scans_line(scan, m.scans[near], guess, [400.0, 400.0, 2500.0])
+    let points = 0u64
+    for r in scan.ranges { if r <= scan.range_max { points += 1u64 } }
+    // Both directions must be known, by most of the reading.
+    let h = hit.info
+    let mid = (h[0u64] + h[2u64]) * 0.5
+    let arm = std.f64.sqrt((h[0u64] - h[2u64]) * (h[0u64] - h[2u64]) * 0.25 + h[1u64] * h[1u64])
+    if hit.used * 2u64 < points || mid - arm < 1500.0 { return }
+    let step = hit.step
+    // Walls are not perfectly sampled, so claim about two centimetres at best.
+    let firm: [f64; 6] = [h[0u64] * 0.05, h[1u64] * 0.05, h[2u64] * 0.05, h[3u64] * 0.05, h[4u64] * 0.05, h[5u64] * 0.05]
+    let link = !m.broken
+    let info: [f64; 6] = [1.0 / std.f64.max(m.loose[0u64], 1.0e-9), 0.0, 1.0 / std.f64.max(m.loose[1u64], 1.0e-9), 0.0, 0.0, 1.0 / std.f64.max(m.loose[2u64], 1.0e-9)]
+    let chain = m.chain
+    let was = m.open
+    m.keep(scan)
+    if link { let _ = m.graph.add_shaped_edge(n - 1u64, n, chain, info, .Odometry) }
+    let _ = m.graph.add_shaped_edge(near, n, step, firm, .LoopClosure)
+    if was { m.close(near, n) }
+}
+
+priv fn Mind.lean(mut m: Mind, place: u64) {
+    if place == m.anchor && !m.open { return }
+    m.anchor = place
+    if m.graph.uncertainty(place) is .Some(v) { m.base = longest(v) }
+}
+
+/// Deviation along the longest direction of a covariance.
+priv fn longest(v: [f64; 6]) -> f32 {
+    let half = (v[0u64] - v[2u64]) * 0.5
+    std.f64.sqrt(std.f64.max((v[0u64] + v[2u64]) * 0.5 + std.f64.sqrt(half * half + v[1u64] * v[1u64]), 0.0)).to_f32()
+}
+
+/// Information in the cloud as a link between two places.
+priv fn Mind.firm(m: Mind) -> [f64; 6] {
+    let v = std.f64.max((m.now.xx + m.now.yy).to_f64() * 0.5, 0.0) + 0.04 * 0.04
+    [1.0 / v, 0.0, 1.0 / v, 0.0, 0.0, 1.0 / (0.008 * 0.008)]
+}
+
+/// The nearest of the first `n` places.
+priv fn Mind.nearest(m: Mind, n: u64) -> u64 {
+    let best = 0u64
+    let least = 1.0e30
+    for i in 0u64..n {
+        let dx = m.places[i].x - m.now.x.to_f64()
+        let dy = m.places[i].y - m.now.y.to_f64()
+        if dx * dx + dy * dy < least {
+            least = dx * dx + dy * dy
+            best = i
+        }
+    }
+    best
+}
+
+priv fn Mind.keep(mut m: Mind, scan: bm_lidar_slam.LaserScan) {
+    let p = m.pose()
+    let _ = m.graph.add_node(p)
+    m.places.push(p)
+    m.scans.push(bm_lidar_slam.LaserScan { angle_min: scan.angle_min, angle_inc: scan.angle_inc, range_min: scan.range_min, range_max: scan.range_max, ranges: scan.ranges.clone() })
+    m.when.push(m.travel)
+    draw(mut m.map, p, scan)
+    m.version += 1u64
+    m.chain = bm_lidar_slam.Pose2D.identity()
+    m.loose = [0.0; 3]
+    m.since = 0.0
+    m.broken = false
+    if m.known <= OVERLAP { m.stand = m.places.len() - 1u64 }
+}
+
+/// Move places into the old map once they are LAG metres behind.
+priv fn Mind.age(mut m: Mind) {
+    if m.redo.is_some() || m.blind { return }
+    let was = m.aged
+    while m.aged < m.places.len() && (m.lost || m.when[m.aged] < m.travel - LAG) {
+        draw(mut m.old, m.places[m.aged], m.scans[m.aged])
+        m.aged += 1u64
+    }
+    if m.aged != was { m.spread_out() }
+}
+
+/// Fill in the distance to the nearest old wall.
+priv fn Mind.spread_out(mut m: Mind) {
+    let far = 60u8
+    let on: Vec<bool> = Vec.with_capacity(MW * MH)
+    let cells = m.old.log_odds()
+    for i in 0u64..MW * MH {
+        let l = cells[i]
+        m.field[i] = if l > 0.5 { 0u8 } else { far }
+        on.push(l < -0.2 || l > 0.5)
+    }
+    for y in 1u64..MH - 1u64 {
+        for x in 1u64..MW - 1u64 {
+            let i = y * MW + x
+            let a = std.num.min(m.field[i - 1u64], m.field[i - MW]) + 3u8
+            let b = std.num.min(m.field[i - MW - 1u64], m.field[i - MW + 1u64]) + 4u8
+            m.field[i] = std.num.min(m.field[i], std.num.min(a, b))
+        }
+    }
+    let y = MH - 1u64
+    while y > 1u64 {
+        y -= 1u64
+        let x = MW - 1u64
+        while x > 1u64 {
+            x -= 1u64
+            let i = y * MW + x
+            let a = std.num.min(m.field[i + 1u64], m.field[i + MW]) + 3u8
+            let b = std.num.min(m.field[i + MW + 1u64], m.field[i + MW - 1u64]) + 4u8
+            m.field[i] = std.num.min(m.field[i], std.num.min(a, b))
+        }
+    }
+    // Behind a wall is unknown. Its other face may be seen later from the next room.
+    for i in 0u64..MW * MH { if !on[i] && m.field[i] > 3u8 { m.field[i] = UNKNOWN } }
+}
+
+/// Straighten the chain and move the cloud with the place it stands on.
+priv fn Mind.close(mut m: Mind, near: u64, at: u64) {
+    let was = m.places[at]
+    if m.graph.solve(6u64).is_err() { return }
+    let most = 0.0
+    for i in 0u64..m.places.len() {
+        let .Ok(p) = m.graph.node_at(i) else { continue }
+        most = std.f64.max(most, std.f64.sqrt((p.x - m.places[i].x) * (p.x - m.places[i].x) + (p.y - m.places[i].y) * (p.y - m.places[i].y)))
+        m.places[i] = p
+    }
+    let to = m.places[at]
+    let (s, c) = std.f64.sin_cos(to.theta - was.theta)
+    for i in 0u64..m.cloud.len() {
+        let dx = m.cloud.x[i].to_f64() - was.x
+        let dy = m.cloud.y[i].to_f64() - was.y
+        m.cloud.x[i] = (to.x + c * dx - s * dy).to_f32()
+        m.cloud.y[i] = (to.y + s * dx + c * dy).to_f32()
+        m.cloud.heading[i] = m.cloud.heading[i] + (to.theta - was.theta).to_f32()
+    }
+    m.now = m.cloud.summary()
+    m.lean(near)
+    m.open = false
+    m.closed = true
+    m.shifted = most
+    m.loops.push((near, at))
+    // Small moves do not show.
+    if most > 0.02 { m.redo = .Some(Redo { map: m.map.emptied(), old: m.map.emptied(), next: 0u64, aged: m.aged }) }
+}
+
+/// Spend a little time on drawing the map again. Returns whether it finished.
+pub fn Mind.work(mut m: Mind, places: u64) -> bool {
+    let .Some(r) = std.mem.replace(mut m.redo, .None) else { return false }
+    let n = std.num.min(r.next + places, m.places.len())
+    for i in r.next..n {
+        draw(mut r.map, m.places[i], m.scans[i])
+        if i < r.aged { draw(mut r.old, m.places[i], m.scans[i]) }
+    }
+    r.next = n
+    if n < m.places.len() {
+        m.redo = .Some(move r)
+        return false
+    }
+    let Redo { map, old, next: _, aged: _ } = move r
+    m.map = move map
+    m.old = move old
+    m.spread_out()
+    m.version += 1u64
+    true
+}
+
+pub fn Mind.busy(m: Mind) -> bool { m.redo.is_some() }
+
+/// The robot was picked up. The guesses go wherever the next reading fits.
+pub fn Mind.scatter(mut m: Mind) {
+    while m.busy() { let _ = m.work(64u64) }
+    m.lost = true
+    m.sure = 0.0
+    m.doubt = 0.0
+    m.looks = 0u32
+    m.broken = true
+    m.last = .None
+    m.age()
+    m.cloud.resample(LOST_GUESSES)
+    for i in 0u64..m.cloud.len() { m.cloud.ratio[i] = 1.0f32 + m.slip * m.cloud.rng.next_gaussian_f64().to_f32() }
+}
+
+/// Try the reading everywhere on the known floor, every 0.4 m and 10 degrees, and
+/// move the first `count` guesses to places drawn in proportion to the fit.
+priv fn Mind.search(mut m: Mind, scan: bm_lidar_slam.LaserScan, count: u64) {
+    let wide: Vec<f32> = []
+    for i in 0u64..256u64 {
+        let d = i.to_f32() * CELL.to_f32() / 3.0f32
+        wide.push(0.5f32 * std.f32.ln(0.92f32 * std.f32.exp(-d * d / (2.0f32 * 0.24f32 * 0.24f32)) + 0.08f32))
+    }
+    wide[UNKNOWN.to_u64()] = 0.5f32 * std.f32.ln(0.25f32)
+    // Beams turned to each heading, in cells.
+    let bx: Vec<i32> = []
+    let by: Vec<i32> = []
+    let beams = 0u64
+    for i in 0u64..scan.ranges.len() / 10u64 { if scan.ranges[i * 10u64] <= scan.range_max { beams += 1u64 } }
+    if beams < 6u64 { return }
+    for h in 0u64..36u64 {
+        for i in 0u64..scan.ranges.len() / 10u64 {
+            let r = scan.ranges[i * 10u64]
+            if r > scan.range_max { continue }
+            let (s, c) = std.f64.sin_cos((i * 10u64).to_f64() * scan.angle_inc + h.to_f64() * 0.17453292519943295)
+            bx.push(std.f64.round(r * c / CELL).to_i32())
+            by.push(std.f64.round(r * s / CELL).to_i32())
+        }
+    }
+    let spots: Vec<(u32, u32, u32)> = []
+    let fit: Vec<f32> = []
+    let best = -1.0e30f32
+    let cells = m.map.log_odds()
+    for gy in 0u64..MH / 4u64 {
+        for gx in 0u64..MW / 4u64 {
+            let x = (gx * 4u64 + 2u64).to_i32()
+            let y = (gy * 4u64 + 2u64).to_i32()
+            if cells[y.to_u64() * MW + x.to_u64()] > -0.6 { continue }
+            for h in 0u64..36u64 {
+                let sum = 0.0f32
+                for j in h * beams..(h + 1u64) * beams {
+                    let ax = x + bx[j]
+                    let ay = y + by[j]
+                    let k = if ax >= 0i32 && ay >= 0i32 && ax < MW.to_i32() && ay < MH.to_i32() { m.field[ay.to_u64() * MW + ax.to_u64()] } else { UNKNOWN }
+                    sum += wide[k.to_u64()]
+                }
+                if sum > best { best = sum }
+                if sum > best - 8.0f32 {
+                    spots.push((x.to_u32(), y.to_u32(), h.to_u32()))
+                    fit.push(sum)
+                }
+            }
+        }
+    }
+    if spots.is_empty() { return }
+    let total: f64 = 0.0
+    for i in 0u64..fit.len() {
+        fit[i] = std.f32.exp(fit[i] - best)
+        total += fit[i].to_f64()
+    }
+    let n = std.num.min(count, m.cloud.len())
+    let step = total / n.to_f64()
+    let at = m.cloud.rng.next_unit_f64() * step
+    let j = 0u64
+    let sum = fit[0u64].to_f64()
+    for i in 0u64..n {
+        while at > sum && j + 1u64 < fit.len() {
+            j += 1u64
+            sum += fit[j].to_f64()
+        }
+        let (x, y, h) = spots[j]
+        m.cloud.x[i] = ((x.to_f64() + 4.0 * (m.cloud.rng.next_unit_f64() - 0.5)) * CELL).to_f32()
+        m.cloud.y[i] = ((y.to_f64() + 4.0 * (m.cloud.rng.next_unit_f64() - 0.5)) * CELL).to_f32()
+        m.cloud.heading[i] = ((h.to_f64() + m.cloud.rng.next_unit_f64() - 0.5) * 0.17453292519943295).to_f32()
+        at += step
+    }
+}
+
+/// While lost: found again once the cloud is small and the view has fitted the map
+/// for SURE metres. A small cloud that does not fit is wrong, so start over.
+priv fn Mind.find(mut m: Mind, moved: f64) {
+    let small = m.now.spread() < 0.35f32 && m.now.agree > 0.99f32
+    if small && m.known > 0.75f32 && m.agree > 0.90f32 { if m.telling { m.sure += moved } } else { m.sure = std.f64.max(m.sure - moved * 2.0, 0.0) }
+    if small && m.agree < 0.75f32 { m.doubt += moved } else { m.doubt = std.f64.max(m.doubt - moved, 0.0) }
+    if m.sure > SURE {
+        m.lost = false
+        m.trial = 25.0
+        m.doubt = 0.0
+        m.cloud.resample(m.guesses)
+        m.since = 0.0
+        m.stand = m.nearest(m.aged)
+    } else if m.doubt > 1.5 { m.scatter() }
+}

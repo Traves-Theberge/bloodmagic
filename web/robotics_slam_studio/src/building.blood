@@ -1,0 +1,243 @@
+namespace night_rounds
+
+// The real building: thick walls and round columns, in metres. The robot never
+// reads this. Only the laser and the bumper touch it.
+
+pub const WIDE: f64 = 48.0
+pub const DEEP: f64 = 30.0
+
+@derive(Copy, Eq)
+pub enum Place { Cloister, Offices, Tunnels }
+
+pub const PLACES: [Place; 3] = [.Cloister, .Offices, .Tunnels]
+
+pub fn Place.name(p: Place) -> str { match p { .Cloister => "Cloister", .Offices => "Offices", .Tunnels => "Tunnels" } }
+pub fn Place.tag(p: Place) -> str { match p { .Cloister => "cloister", .Offices => "offices", .Tunnels => "tunnels" } }
+pub fn Place.index(p: Place) -> u64 { match p { .Cloister => 0u64, .Offices => 1u64, .Tunnels => 2u64 } }
+
+@derive(Copy)
+pub struct Wall {
+    pub x: f64
+    pub y: f64
+    /// Direction of the long side, and half sizes along and across it.
+    pub ux: f64
+    pub uy: f64
+    pub along: f64
+    pub across: f64
+    /// A column of radius `along`.
+    pub round: bool
+    /// The outer walls stay.
+    pub fixed: bool
+    /// Dropped by the person at the desk.
+    pub placed: bool
+}
+
+pub const THICK: f64 = 0.13
+
+pub fn Wall.between(x0: f64, y0: f64, x1: f64, y1: f64) -> Wall {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let l = std.f64.max(std.f64.sqrt(dx * dx + dy * dy), 1.0e-6)
+    Wall { x: (x0 + x1) * 0.5, y: (y0 + y1) * 0.5, ux: dx / l, uy: dy / l, along: l * 0.5 + THICK, across: THICK, round: false, fixed: false, placed: false }
+}
+
+pub fn Wall.column(x: f64, y: f64, r: f64) -> Wall {
+    Wall { x: x, y: y, ux: 1.0, uy: 0.0, along: r, across: r, round: true, fixed: false, placed: false }
+}
+
+/// Distance from a point to the surface, zero inside.
+pub fn Wall.distance(w: Wall, x: f64, y: f64) -> f64 {
+    let dx = x - w.x
+    let dy = y - w.y
+    if w.round { return std.f64.max(std.f64.sqrt(dx * dx + dy * dy) - w.along, 0.0) }
+    let a = std.f64.max(std.f64.abs(dx * w.ux + dy * w.uy) - w.along, 0.0)
+    let b = std.f64.max(std.f64.abs(dy * w.ux - dx * w.uy) - w.across, 0.0)
+    std.f64.sqrt(a * a + b * b)
+}
+
+/// Distance along a ray to the wall, or a large number.
+@inline
+priv fn Wall.hit(w: Wall, x: f64, y: f64, c: f64, s: f64) -> f64 {
+    let dx = x - w.x
+    let dy = y - w.y
+    if w.round {
+        let b = dx * c + dy * s
+        let d = b * b - (dx * dx + dy * dy - w.along * w.along)
+        if d < 0.0 { return 1.0e9 }
+        let t = -b - std.f64.sqrt(d)
+        return if t > 0.0 { t } else { 1.0e9 }
+    }
+    let px = dx * w.ux + dy * w.uy
+    let py = dy * w.ux - dx * w.uy
+    let vx = c * w.ux + s * w.uy
+    let vy = s * w.ux - c * w.uy
+    let ix = 1.0 / (if std.f64.abs(vx) < 1.0e-12 { 1.0e-12 } else { vx })
+    let iy = 1.0 / (if std.f64.abs(vy) < 1.0e-12 { 1.0e-12 } else { vy })
+    let ex = w.along * std.f64.abs(ix)
+    let ey = w.across * std.f64.abs(iy)
+    let near = std.f64.max(-px * ix - ex, -py * iy - ey)
+    let far = std.f64.min(-px * ix + ex, -py * iy + ey)
+    if near > far || far < 0.0 { 1.0e9 } else { std.f64.max(near, 0.0) }
+}
+
+pub struct Building {
+    pub place: Place
+    pub walls: Vec<Wall>
+    /// Where the robot starts.
+    pub sx: f64
+    pub sy: f64
+    pub facing: f64
+}
+
+/// Real distances from a point along `out.len()` even bearings, starting at `angle`.
+/// Nothing within `reach` gives a distance above it.
+pub fn Building.scan(b: Building, x: f64, y: f64, angle: f64, reach: f64, mut out: Vec<f64>) {
+    let n = out.len()
+    for i in 0u64..n { out[i] = 1.0e9 }
+    let step = 6.283185307179586 / n.to_f64()
+    let turn: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0u64..n { turn.push(std.f64.sin_cos(angle + i.to_f64() * step)) }
+    for w in b.walls {
+        if w.distance(x, y) > reach { continue }
+        for i in 0u64..n {
+            let (s, c) = turn[i]
+            let t = w.hit(x, y, c, s)
+            if t < out[i] { out[i] = t }
+        }
+    }
+}
+
+/// Distance from a point to the nearest wall.
+pub fn Building.clear(b: Building, x: f64, y: f64) -> f64 {
+    let d = 1.0e9
+    for w in b.walls { d = std.f64.min(d, w.distance(x, y)) }
+    d
+}
+
+/// A straight wall with doorways. Doors are given by their middle, along the wall.
+priv fn Building.run(mut b: Building, x0: f64, y0: f64, x1: f64, y1: f64, doors: [f64], gap: f64 = 1.3) {
+    let l = std.f64.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))
+    let ux = (x1 - x0) / l
+    let uy = (y1 - y0) / l
+    let at = 0.0
+    for d in doors {
+        let end = d - gap * 0.5 - THICK
+        if end > at { b.walls.push(Wall.between(x0 + ux * at, y0 + uy * at, x0 + ux * end, y0 + uy * end)) }
+        at = d + gap * 0.5 + THICK
+    }
+    if l > at { b.walls.push(Wall.between(x0 + ux * at, y0 + uy * at, x1, y1)) }
+}
+
+/// A free-standing box, such as a crate or a desk.
+priv fn Building.crate(mut b: Building, x: f64, y: f64, w: f64, h: f64, angle: f64 = 0.0) {
+    let (s, c) = std.f64.sin_cos(angle)
+    b.walls.push(Wall { x: x, y: y, ux: c, uy: s, along: w * 0.5, across: h * 0.5, round: false, fixed: false, placed: false })
+}
+
+pub fn Building.of(place: Place) -> Building {
+    let b = Building { place: place, walls: [], sx: 3.0, sy: 3.0, facing: 0.0 }
+    for w in [Wall.between(1.0, 1.0, 47.0, 1.0), Wall.between(47.0, 1.0, 47.0, 29.0), Wall.between(47.0, 29.0, 1.0, 29.0), Wall.between(1.0, 29.0, 1.0, 1.0)] {
+        let f = w
+        f.fixed = true
+        b.walls.push(f)
+    }
+    match place {
+        .Cloister => cloister(mut b)
+        .Offices => offices(mut b)
+        .Tunnels => tunnels(mut b)
+    }
+    b
+}
+
+/// A plain corridor round a block of rooms and an open court with columns.
+priv fn cloister(mut b: Building) {
+    b.sx = 2.6
+    b.sy = 2.6
+    b.run(4.2, 4.2, 43.8, 4.2, [5.0, 33.5])
+    b.run(43.8, 4.2, 43.8, 25.8, [15.0])
+    b.run(4.2, 25.8, 43.8, 25.8, [11.0, 34.6])
+    b.run(4.2, 4.2, 4.2, 25.8, [13.0])
+    // The court.
+    b.run(15.0, 10.0, 33.0, 10.0, [9.0], 2.2)
+    b.run(15.0, 20.0, 33.0, 20.0, [4.0, 14.0], 1.6)
+    b.run(15.0, 10.0, 15.0, 20.0, [5.0], 1.6)
+    b.run(33.0, 10.0, 33.0, 20.0, [5.0], 1.6)
+    for i in 0u64..5u64 {
+        let x = 18.0 + 3.0 * i.to_f64()
+        b.walls.push(Wall.column(x, 12.3, 0.24))
+        b.walls.push(Wall.column(x, 17.7, 0.24))
+    }
+    // Rooms around it.
+    b.run(15.0, 4.2, 15.0, 10.0, [3.2])
+    b.run(24.0, 4.2, 24.0, 10.0, [])
+    b.run(33.0, 4.2, 33.0, 10.0, [2.2])
+    b.run(33.0, 20.0, 33.0, 25.8, [3.0])
+    b.run(22.0, 20.0, 22.0, 25.8, [])
+    b.run(12.0, 20.0, 12.0, 25.8, [2.6])
+    b.run(4.2, 15.0, 15.0, 15.0, [7.6])
+    b.run(33.0, 14.0, 43.8, 14.0, [5.0])
+    b.crate(7.0, 8.2, 1.6, 0.8, 0.5)
+    b.crate(38.6, 9.4, 2.4, 1.0)
+    b.crate(39.0, 21.4, 1.0, 2.6)
+    b.crate(27.6, 23.2, 2.2, 0.8, -0.3)
+    b.crate(17.4, 23.6, 0.9, 0.9, 0.7)
+    b.walls.push(Wall.column(8.4, 20.6, 0.5))
+}
+
+/// Rooms on both sides of two corridors, joined at the ends and in the middle.
+priv fn offices(mut b: Building) {
+    b.sx = 2.6
+    b.sy = 9.2
+    // Lower rooms and their corridor.
+    b.run(1.0, 7.8, 47.0, 7.8, [5.5, 13.0, 21.8, 30.4, 38.0, 43.6], 1.2)
+    b.run(4.2, 10.8, 43.8, 10.8, [6.4, 21.0, 34.4], 1.4)
+    b.run(4.2, 19.2, 43.8, 19.2, [3.6, 17.2, 30.0], 1.4)
+    b.run(1.0, 22.2, 47.0, 22.2, [4.4, 11.6, 20.0, 27.8, 35.2, 43.0], 1.2)
+    for x in [9.0f64, 16.5, 25.4, 33.6, 40.6] { b.run(x, 1.0, x, 7.8, []) }
+    for x in [8.0f64, 15.4, 24.0, 32.6, 39.0] { b.run(x, 22.2, x, 29.0, []) }
+    // The middle block.
+    b.run(4.2, 10.8, 4.2, 19.2, [])
+    b.run(43.8, 10.8, 43.8, 19.2, [])
+    b.run(14.0, 10.8, 14.0, 19.2, [])
+    b.run(24.0, 10.8, 24.0, 19.2, [5.6], 1.4)
+    b.run(34.0, 10.8, 34.0, 19.2, [])
+    b.crate(6.0, 3.0, 1.8, 0.8)
+    b.crate(12.6, 4.4, 0.8, 1.8)
+    b.crate(20.6, 2.6, 2.6, 0.8)
+    b.crate(29.8, 4.6, 1.2, 1.2, 0.6)
+    b.crate(37.4, 2.4, 1.8, 0.8)
+    b.crate(44.2, 3.6, 0.8, 2.0)
+    b.crate(4.6, 26.8, 2.0, 0.8, 0.2)
+    b.crate(11.4, 26.2, 0.8, 0.8)
+    b.crate(19.6, 27.2, 3.0, 0.8)
+    b.crate(28.6, 25.6, 0.9, 1.9)
+    b.crate(36.0, 27.0, 1.4, 0.9, -0.4)
+    b.crate(43.4, 26.4, 2.4, 0.8)
+    b.crate(9.6, 15.4, 2.6, 1.2)
+    b.crate(19.0, 14.0, 1.0, 1.0, 0.8)
+    b.crate(29.4, 16.0, 3.2, 1.2)
+    b.crate(39.0, 14.6, 1.2, 2.6)
+}
+
+/// Long bare passages that fold back on themselves.
+priv fn tunnels(mut b: Building) {
+    b.sx = 2.8
+    b.sy = 3.0
+    b.run(5.0, 5.0, 43.0, 5.0, [])
+    b.run(1.0, 9.0, 21.0, 9.0, [])
+    b.run(25.0, 9.0, 43.0, 9.0, [])
+    b.run(5.0, 13.0, 21.0, 13.0, [])
+    b.run(25.0, 13.0, 47.0, 13.0, [20.2], 1.6)
+    b.run(5.0, 17.0, 21.0, 17.0, [])
+    b.run(25.0, 17.0, 43.0, 17.0, [])
+    b.run(5.0, 21.0, 43.0, 21.0, [])
+    b.run(1.0, 25.0, 19.0, 25.0, [])
+    b.run(23.0, 25.0, 43.0, 25.0, [])
+    b.run(5.0, 13.0, 5.0, 21.0, [])
+    b.run(43.0, 5.0, 43.0, 9.0, [])
+    b.run(43.0, 17.0, 43.0, 25.0, [])
+    b.run(21.0, 9.0, 21.0, 17.0, [])
+    b.run(25.0, 9.0, 25.0, 17.0, [])
+    b.walls.push(Wall.column(9.0, 27.0, 0.35))
+    b.walls.push(Wall.column(45.0, 15.0, 0.35))
+}

@@ -1,0 +1,225 @@
+namespace night_rounds
+
+// One run: the real robot in the real building, the mind that has to work out
+// where it is, and the record of how wrong it was.
+
+priv const TICK: f64 = 0.025
+
+@derive(Copy)
+pub struct Options {
+    /// Usual wheel error, as a share.
+    pub slip: f64 = 0.08
+    /// Reach of the laser, in metres.
+    pub reach: f64 = 8.0
+    pub guesses: u64 = 1500u64
+}
+
+pub struct World {
+    pub building: Building
+    pub robot: Robot
+    pub mind: Mind
+    pub guide: Guide
+    pub options: Options
+    pub seed: u64
+    pub time: f64
+    /// Explore without being told to.
+    pub auto: bool
+    /// Where the wheels alone would put it.
+    pub wheels: bm_lidar_slam.Pose2D
+    pub marks: Vec<Mark>
+    /// Real path and believed path, a point every quarter metre.
+    pub real: Vec<bm_folio.Point>
+    pub thought: Vec<bm_folio.Point>
+    priv owed: f64
+    priv idle: f64
+    priv still: f64
+    priv last_x: f64
+    priv last_y: f64
+    priv since: f64
+    /// Being held in the air.
+    pub held: bool
+    priv wait: f64
+    /// Seconds left of following open space instead of a route.
+    priv stray: f64
+}
+
+pub fn World.new(place: Place, options: Options, seed: u64) -> Option<World> {
+    let b = Building.of(place)
+    let r = Robot.new(b, options.slip, options.reach, seed)
+    let .Some(m) = Mind.new(b.sx, b.sy, b.facing, options.guesses, options.slip, seed + 1000u64) else { return .None }
+    let w = World {
+        building: move b, robot: move r, mind: move m, guide: Guide.new(seed + 2000u64), options: options, seed: seed, time: 0.0, auto: true,
+        wheels: bm_lidar_slam.Pose2D.identity(), marks: [], real: [], thought: [], owed: 0.0, idle: 0.0, still: 0.0, last_x: 0.0, last_y: 0.0, since: 0.0,
+        held: false, wait: 0.0, stray: 0.0,
+    }
+    w.wheels = bm_lidar_slam.Pose2D { x: w.robot.x, y: w.robot.y, theta: w.robot.heading }
+    w.sense()
+    .Some(w)
+}
+
+/// The believed pose now: the last reading plus what the wheels added since.
+pub fn World.pose(w: World) -> bm_lidar_slam.Pose2D {
+    let (s, c) = std.f64.sin_cos(w.robot.turn * 0.5)
+    let f = w.robot.forward * w.mind.now.ratio.to_f64()
+    w.mind.pose().compose(bm_lidar_slam.Pose2D { x: f * c, y: f * s, theta: w.robot.turn })
+}
+
+/// Distance between the believed and the real position.
+pub fn World.error(w: World) -> f64 {
+    let p = w.pose()
+    std.f64.sqrt((p.x - w.robot.x) * (p.x - w.robot.x) + (p.y - w.robot.y) * (p.y - w.robot.y))
+}
+
+pub fn World.wheel_error(w: World) -> f64 {
+    std.f64.sqrt((w.wheels.x - w.robot.x) * (w.wheels.x - w.robot.x) + (w.wheels.y - w.robot.y) * (w.wheels.y - w.robot.y))
+}
+
+/// Run for `dt` seconds.
+pub fn World.advance(mut w: World, dt: f64) {
+    if w.held { return }
+    w.owed = std.f64.min(w.owed + dt, 0.5)
+    while w.owed >= TICK {
+        w.owed -= TICK
+        w.tick()
+    }
+    let _ = w.mind.work(6u64)
+}
+
+priv fn World.tick(mut w: World) {
+    w.time += TICK
+    w.idle += TICK
+    w.wait = std.f64.max(w.wait - TICK, 0.0)
+    let p = w.pose()
+    let speed = 0.0
+    let spin = 0.0
+    if w.mind.lost || w.stray > 0.0 {
+        w.stray = std.f64.max(w.stray - TICK, 0.0)
+        // No map to plan on. Follow the open space until a place looks familiar.
+        let (v, t) = wander(w.robot.ranges)
+        speed = v * 0.8
+        spin = t
+    } else {
+        w.choose(p)
+        if w.guide.ahead(p) is .Some(to) {
+            let bearing = bm_kalman_pf.wrap_angle_pi(std.f64.atan2(to.y - p.y, to.x - p.x) - p.theta)
+            let (v, t) = steer(w.robot.ranges, bearing)
+            speed = v
+            spin = t
+        } else if w.guide.goal.is_some() {
+            w.guide.stop()
+            w.wait = 0.3
+        }
+    }
+    let f = w.robot.forward
+    let t = w.robot.turn
+    let was = w.robot.travel
+    w.robot.advance(w.building, speed, spin, TICK)
+    w.robot.look(w.building)
+    let df = w.robot.forward - f
+    let dt = w.robot.turn - t
+    w.wheels = w.wheels.compose(bm_lidar_slam.Pose2D { x: df, y: 0.0, theta: dt })
+    w.since += w.robot.travel - was
+    if std.f64.abs(w.robot.forward) >= 0.28 || std.f64.abs(w.robot.turn) >= 0.16 { w.sense() }
+    if w.since >= 0.25 {
+        w.since = 0.0
+        w.note(false)
+    }
+}
+
+/// Plan when there is nothing to do, when the way is old, or when stuck.
+priv fn World.choose(mut w: World, p: bm_lidar_slam.Pose2D) {
+    let reach = w.robot.reach
+    if w.guide.goal is .Some(goal) {
+        let dx = w.robot.x - w.last_x
+        let dy = w.robot.y - w.last_y
+        if dx * dx + dy * dy > 0.09 {
+            w.last_x = w.robot.x
+            w.last_y = w.robot.y
+            w.still = 0.0
+        } else { w.still += TICK }
+        if w.still > 4.0 {
+            w.still = 0.0
+            w.guide.refuse()
+            w.stray = 1.0
+            return
+        }
+        // Look again now and then, because the map moves.
+        if w.idle < 1.2 { return }
+        w.idle = 0.0
+        if w.guide.plan(w.mind, p, w.robot.ranges, reach, goal) { return }
+        w.guide.stop()
+        return
+    }
+    if !w.auto || w.wait > 0.0 { return }
+    w.idle = 0.0
+    if !w.guide.explore(w.mind, p, w.robot.ranges, reach) { w.stray = 2.0 }
+}
+
+/// Go straight on where it is open, and turn to the widest opening where it is not.
+priv fn wander(ranges: [f64]) -> (f64, f64) {
+    let n = ranges.len()
+    let best = 0.0
+    let most = -1.0
+    for k in -12i64..13i64 {
+        let b = k.to_f64() * 0.25
+        let score = lane(ranges, b) - std.f64.abs(b) * 0.9
+        if score > most {
+            most = score
+            best = b
+        }
+    }
+    steer(ranges, if n == 0u64 { 0.0 } else { best })
+}
+
+/// Take a reading and think about it.
+priv fn World.sense(mut w: World) {
+    let f = w.robot.forward
+    let t = w.robot.turn
+    w.robot.forward = 0.0
+    w.robot.turn = 0.0
+    let scan = w.robot.reading()
+    let lost = w.mind.lost
+    w.mind.sense(f, t, move scan)
+    if w.mind.closed || lost != w.mind.lost {
+        w.note(w.mind.closed)
+        // The map moved under the route.
+        w.idle = 10.0
+    }
+}
+
+priv fn World.note(mut w: World, closed: bool) {
+    if w.marks.len() >= 6000u64 { return }
+    let p = w.pose()
+    w.marks.push(Mark {
+        travel: w.robot.travel.to_f32(), error: w.error().to_f32(), claim: w.mind.claim(), wheels: w.wheel_error().to_f32(), closed: closed, lost: w.mind.lost,
+    })
+    w.real.push(bm_folio.pt(w.robot.x, w.robot.y))
+    w.thought.push(bm_folio.pt(p.x, p.y))
+}
+
+/// Send the robot to a point on its own map.
+pub fn World.send(mut w: World, x: f64, y: f64) -> bool {
+    if w.mind.lost { return false }
+    let p = w.pose()
+    w.still = 0.0
+    w.idle = 0.0
+    w.guide.plan(w.mind, p, w.robot.ranges, w.robot.reach, bm_folio.pt(x, y))
+}
+
+/// Pick the robot up and put it somewhere else, without telling it where.
+pub fn World.lift(mut w: World, x: f64, y: f64, heading: f64) -> bool {
+    if w.building.clear(x, y) < RADIUS + 0.05 || x < 1.0 || y < 1.0 || x > 47.0 || y > 29.0 { return false }
+    w.robot.x = x
+    w.robot.y = y
+    w.robot.heading = heading
+    w.robot.forward = 0.0
+    w.robot.turn = 0.0
+    w.robot.speed = 0.0
+    w.robot.look(w.building)
+    w.wheels = bm_lidar_slam.Pose2D { x: x, y: y, theta: heading }
+    w.guide.stop()
+    w.mind.scatter()
+    w.sense()
+    w.note(false)
+    true
+}
