@@ -6,7 +6,7 @@ struct PostUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
   u1: vec4<f32>, // p0, p1, p2, study_id
   u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
-  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden)
+  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden; +10 enables sceneTex.a selective bloom mask)
 };
 
 struct PassParams {
@@ -57,10 +57,15 @@ fn soft_threshold(c: vec3<f32>, thresh: f32) -> vec3<f32> {
 @fragment
 fn fs_prefilter(in: VsOut) -> @location(0) vec4<f32> {
   let t = pass_p.texel * 0.5;
-  let s0 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x, -t.y)).rgb);
-  let s1 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x, -t.y)).rgb);
-  let s2 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x,  t.y)).rgb);
-  let s3 = safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x,  t.y)).rgb);
+  let selective = post_u.u3.w >= 9.5;
+  let r0 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x, -t.y));
+  let r1 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x, -t.y));
+  let r2 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x,  t.y));
+  let r3 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x,  t.y));
+  let s0 = safe_hdr(r0.rgb) * select(1.0, clamp(r0.a, 0.0, 1.0), selective);
+  let s1 = safe_hdr(r1.rgb) * select(1.0, clamp(r1.a, 0.0, 1.0), selective);
+  let s2 = safe_hdr(r2.rgb) * select(1.0, clamp(r2.a, 0.0, 1.0), selective);
+  let s3 = safe_hdr(r3.rgb) * select(1.0, clamp(r3.a, 0.0, 1.0), selective);
   let w0 = 1.0 / (1.0 + luma_rec709(s0));
   let w1 = 1.0 / (1.0 + luma_rec709(s1));
   let w2 = 1.0 / (1.0 + luma_rec709(s2));
@@ -182,7 +187,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
   let grain_str = post_u.u3.x;
   let crt_mask = post_u.u3.y;
   let agx_on = post_u.u3.z > 0.5;
-  let agx_look = post_u.u3.w;
+  let agx_look = post_u.u3.w - select(0.0, 10.0, post_u.u3.w >= 9.5);
 
   // Radial spectral chromatic aberration.
   let ctr = uv - vec2<f32>(0.5);

@@ -264,7 +264,7 @@ export async function createHdrStage(canvas, opts = {}) {
         }
       : desc.blend;
     return device.createRenderPipeline({
-      layout: "auto",
+      layout: desc.layout || "auto",
       vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
       fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: desc.format || sceneFormat, blend }] },
       primitive: { topology: desc.topology || "triangle-list", cullMode: desc.cullMode || "none" },
@@ -272,7 +272,8 @@ export async function createHdrStage(canvas, opts = {}) {
   }
 
   function createMsaaPipeline(wgslCode, desc = {}) {
-    const module = device.createShaderModule({ code: wgslCode, label: desc.label || "bm-hdr-msaa" });
+    const src = desc.stdlib && stdlibCode ? `${stdlibCode}\n${wgslCode}` : wgslCode;
+    const module = device.createShaderModule({ code: src, label: desc.label || "bm-hdr-msaa" });
     const samples = desc.sampleCount || 4;
     const depthStencil = desc.depth === false ? undefined : {
       format: "depth24plus",
@@ -286,7 +287,7 @@ export async function createHdrStage(canvas, opts = {}) {
         }
       : desc.blend;
     return device.createRenderPipeline({
-      layout: "auto",
+      layout: desc.layout || "auto",
       vertex: { module, entryPoint: desc.vsEntry || "vs_main" },
       fragment: { module, entryPoint: desc.fsEntry || "fs_main", targets: [{ format: sceneFormat, blend }] },
       primitive: { topology: desc.topology || "triangle-list", cullMode: desc.cullMode || "none" },
@@ -460,6 +461,11 @@ export async function createHdrStage(canvas, opts = {}) {
     if (postOverride.crtMask !== undefined) copy[13] = postOverride.crtMask;
     if (postOverride.agxEnabled !== undefined) copy[14] = postOverride.agxEnabled ? 1.0 : 0.0;
     if (postOverride.agxLook !== undefined) copy[15] = postOverride.agxLook;
+    if (postOverride.selectiveBloom === true) {
+      copy[15] = copy[15] >= 9.5 ? copy[15] : copy[15] + 10.0;
+    } else if (postOverride.selectiveBloom === false && copy[15] >= 9.5) {
+      copy[15] -= 10.0;
+    }
     return copy;
   }
 
