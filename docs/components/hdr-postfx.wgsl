@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Reusable Linear HDR Post-FX pipeline for BloodMagic WebGPU studios.
-// Layout matches bm_visual_craft.pack_gpu_uniforms (16 x f32 = 64 bytes).
+// Layout matches bm_visual_craft.pack_gpu_uniforms / bm_postfx.pack_postfx_uniforms (16 x f32 = 64 bytes).
 
 struct PostUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
   u1: vec4<f32>, // p0, p1, p2, study_id
   u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
-  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, pad
+  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden)
 };
 
 struct PassParams {
@@ -146,6 +146,22 @@ fn agx_tonemap(color: vec3<f32>) -> vec3<f32> {
   return clamp(pow(max(val, vec3<f32>(0.0)), vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Blender canonical AgX CDL look (u3.w: 0=Default, 1=Punchy, 2=Golden).
+fn apply_agx_look(c: vec3<f32>, look_code: f32) -> vec3<f32> {
+  if (look_code > 1.5) {
+    let p = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let gld = vec3<f32>(pow(p.r, 1.25) * 1.04, pow(p.g, 1.32), pow(p.b, 1.48) * 0.90);
+    let lw = luma_rec709(gld);
+    return clamp(vec3<f32>(lw) + (gld - vec3<f32>(lw)) * 1.28, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  if (look_code > 0.5) {
+    let p = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.35));
+    let lw = luma_rec709(p);
+    return clamp(vec3<f32>(lw) + (p - vec3<f32>(lw)) * 1.40, vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  return c;
+}
+
 fn ign(p: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
@@ -166,6 +182,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
   let grain_str = post_u.u3.x;
   let crt_mask = post_u.u3.y;
   let agx_on = post_u.u3.z > 0.5;
+  let agx_look = post_u.u3.w;
 
   // Radial spectral chromatic aberration.
   let ctr = uv - vec2<f32>(0.5);
@@ -177,9 +194,9 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
   let scene_col = vec3<f32>(scene_r, scene_g, scene_b);
 
   let bloom_col = safe_hdr(textureSample(bloom_tex, u_sampler, uv).rgb);
-  var hdr = (scene_col + bloom_col * bloom_str) * exposure;
+  let hdr = (scene_col + bloom_col * bloom_str) * exposure;
 
-  var mapped = select(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)), agx_tonemap(hdr), agx_on);
+  var mapped = select(clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0)), apply_agx_look(agx_tonemap(hdr), agx_look), agx_on);
   let out_luma = luma_rec709(mapped);
 
   // Subtle phosphor dot/grille mask attenuated in highlights so white cores stay silky.
@@ -198,5 +215,9 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     mapped = clamp(mapped + vec3<f32>(g), vec3<f32>(0.0), vec3<f32>(1.0));
   }
 
-  return vec4<f32>(linear_to_srgb(mapped), 1.0);
+  // Triangular-PDF dither (+/- 0.5 / 255) suppresses 8-bit dark-gradient banding cleanly.
+  let d0 = ign(in.pos.xy);
+  let d1 = ign(in.pos.xy + vec2<f32>(17.13, 31.47));
+  let tri = (d0 - d1) * (0.5 / 255.0);
+  return vec4<f32>(clamp(linear_to_srgb(mapped) + vec3<f32>(tri), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

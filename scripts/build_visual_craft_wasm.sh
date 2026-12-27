@@ -6,11 +6,12 @@ out="$PWD/docs/web_visual_craft/visual_craft.wasm"
 mkdir -p "$PWD/docs/web_visual_craft"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-vcraft.XXXXXX")
 trap 'find "$tmp" -depth -delete' EXIT
-mkdir -p "$tmp/web" "$tmp/libs/ui"
+mkdir -p "$tmp/web" "$tmp/libs/ui" "$tmp/libs/gpu"
 cp -R web/visual_craft_wasm "$tmp/web/"
 cp -R libs/ui/bm_visual_craft "$tmp/libs/ui/"
+cp -R libs/gpu/bm_optical_lut "$tmp/libs/gpu/"
 cd "$tmp"
-echo 'Workspace { members: ["libs/ui/bm_visual_craft", "web/visual_craft_wasm"] }' > workspace.blood
+echo 'Workspace { members: ["libs/gpu/bm_optical_lut", "libs/ui/bm_visual_craft", "web/visual_craft_wasm"] }' > workspace.blood
 blood build visual_craft_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o visual_craft.wasm
 node -e '
 const bytes = require("node:fs").readFileSync("visual_craft.wasm");

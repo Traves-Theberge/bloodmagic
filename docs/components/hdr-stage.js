@@ -40,11 +40,24 @@ export async function createHdrStage(canvas, opts = {}) {
   const postCode = await postResp.text();
   const postMod = device.createShaderModule({ code: postCode, label: "bm-hdr-postfx" });
 
+  let stdlibCode = "";
+  const stdlibUrl = opts.stdlibWgslUrl || new URL("./hdr-stdlib.wgsl", import.meta.url).href;
+  try {
+    const stdResp = await fetch(stdlibUrl);
+    if (stdResp.ok) stdlibCode = await stdResp.text();
+  } catch { /* optional stdlib */ }
+
   const sampler = device.createSampler({
     magFilter: "linear",
     minFilter: "linear",
     addressModeU: "clamp-to-edge",
     addressModeV: "clamp-to-edge",
+  });
+  const repeatSampler = device.createSampler({
+    magFilter: "linear",
+    minFilter: "linear",
+    addressModeU: "repeat",
+    addressModeV: "repeat",
   });
   const dummyTex = device.createTexture({
     size: [1, 1],
@@ -218,7 +231,8 @@ export async function createHdrStage(canvas, opts = {}) {
   }
 
   function createPipeline(wgslCode, desc = {}) {
-    const module = device.createShaderModule({ code: wgslCode, label: desc.label || "bm-hdr-study" });
+    const src = desc.stdlib && stdlibCode ? `${stdlibCode}\n${wgslCode}` : wgslCode;
+    const module = device.createShaderModule({ code: src, label: desc.label || "bm-hdr-study" });
     const blend = desc.additive
       ? {
           color: { srcFactor: "one", dstFactor: "one", operation: "add" },
@@ -324,6 +338,50 @@ export async function createHdrStage(canvas, opts = {}) {
     return buf;
   }
 
+  function createVertexBuffer(typedArray) {
+    const byteLength = Math.max(4, Math.ceil(typedArray.byteLength / 4) * 4);
+    const buf = device.createBuffer({
+      size: byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(buf, 0, typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
+    return buf;
+  }
+
+  function createTexture2D(w, h, format = "rgba8unorm", data = null, texOpts = {}) {
+    const tex = device.createTexture({
+      size: [w, h],
+      format,
+      usage: texOpts.usage || (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST),
+      label: texOpts.label || "bm-hdr-tex2d",
+    });
+    if (data) {
+      const bpp = format === "rgba32float" ? 16 : format === "rgba16float" ? 8 : 4;
+      device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * bpp, rowsPerImage: h }, [w, h]);
+    }
+    return tex;
+  }
+
+  function createTemporalHistory(tw, th) {
+    return createPingPong(tw, th);
+  }
+
+  function uploadBloodOpticalTables(lutRgba8, blueNoiseRgba8) {
+    const opticalLutTex = createTexture2D(256, 4, "rgba8unorm", lutRgba8, { label: "bm-optical-lut" });
+    const blueNoiseTex = createTexture2D(64, 64, "rgba8unorm", blueNoiseRgba8, { label: "bm-blue-noise" });
+    return {
+      opticalLutTex,
+      opticalLutView: opticalLutTex.createView(),
+      blueNoiseTex,
+      blueNoiseView: blueNoiseTex.createView(),
+      repeatSampler,
+      destroy() {
+        opticalLutTex.destroy();
+        blueNoiseTex.destroy();
+      },
+    };
+  }
+
   function encodePost(enc, targetView, compPipe) {
     // Prefilter scene -> bloom[0]
     let p = enc.beginRenderPass({
@@ -411,6 +469,7 @@ export async function createHdrStage(canvas, opts = {}) {
   return {
     device,
     sampler,
+    repeatSampler,
     sceneFormat,
     presentFormat,
     get width() { return width; },
@@ -420,8 +479,12 @@ export async function createHdrStage(canvas, opts = {}) {
     createMsaaPipeline,
     getMsaaAttachments,
     createPingPong,
+    createTemporalHistory,
     createComputePipeline,
     createStorageBuffer,
+    createVertexBuffer,
+    createTexture2D,
+    uploadBloodOpticalTables,
     renderFrame,
     readbackRgba,
     destroy() {

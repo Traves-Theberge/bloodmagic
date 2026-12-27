@@ -45,8 +45,9 @@ The reusable optical stage splits responsibility cleanly between deterministic B
 1. **Shared `bm_postfx` GPU/CPU Parity Contract:** **Shipped** (`pack_postfx_uniforms` + canonical `libs/gpu/bm_postfx/shaders/bm_postfx_hdr.wgsl`, shared with `docs/components/hdr-postfx.wgsl`).
 2. **Multi-Pass Engine (`docs/components/hdr-stage.js`):** **Shipped** (`createPingPong`, `createMsaaPipeline` / `4× MSAA` + `depth24plus`, `createComputePipeline`, `createStorageBuffer`).
 3. **Perceptual Visual Critique Harness:** **Shipped** (`evaluate_perceptual_rgba`: 3-scale MS-SSIM, highlight energy match, and RMS contrast ratio written alongside `vc_eval_diff` metrics).
-4. **Typed Blood-to-WGSL/Metal Shader Pipeline:** lower pure-Blood GPU kernels directly through `bnaga` (`libs/gpu/bm_platform_gpu`).
-5. **WASM SIMD (`v128` / `f32x4`) & Native SIMD Intrinsics:** accelerate pure-CPU fallback and offline rendering by `4×–8×`.
+4. **Optical LUTs, Blue-Noise, AgX Looks & Shader Stdlib:** **Shipped** (`libs/gpu/bm_optical_lut`, `caps: []`, zero deps): deterministic tileable `64×64` RGBA8 blue-noise mask, CIE 1931 spectral fit (`380..750 nm`), Planckian blackbody (`1000..18000 K`), thin-film interference (`0..1800 nm`), canonical AgX inverse calibration, and `256×4` packed filterable LUTs exported via `visual_craft.wasm` (`97,274 B / 17 exports / 0 imports`); `bm_postfx` `AgXLook` (`Default` / `Punchy` / `Golden` packed into `u3.w`) + triangular-PDF sRGB dither in `bm_postfx_hdr.wgsl` and `docs/components/hdr-postfx.wgsl`; reusable `docs/components/hdr-stdlib.wgsl` and `hdr-stage.js` helpers (`createTexture2D`, `createVertexBuffer`, `createTemporalHistory`, `uploadBloodOpticalTables`, `{ stdlib: true }`).
+5. **Typed Blood-to-WGSL/Metal Shader Pipeline:** lower pure-Blood GPU kernels directly through `bnaga` (`libs/gpu/bm_platform_gpu`).
+6. **WASM SIMD (`v128` / `f32x4`) & Native SIMD Intrinsics:** accelerate pure-CPU fallback and offline rendering by `4×–8×`.
 
 ## Further Reading
 
