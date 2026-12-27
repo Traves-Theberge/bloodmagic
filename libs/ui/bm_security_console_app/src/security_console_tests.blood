@@ -105,17 +105,19 @@ test "1. Five-panel curved layout, bookmarks, and non-overlapping raycasts" {
     assert !app.rig.is_in_inspect()
 }
 
-test "2. Cross-panel click-to-inspect raycast fans out atomically via SpatialIntentBus" {
+test "2. Cross-panel click-to-inspect direct 2D hit fans out atomically and pulses updated panels" {
     let app = SecurityConsoleApp.new()
+    assert app.rig.is_in_primary()
+    assert approx_f32(app.rig.glass_glare_factor(), 0.0f32, 1.0e-6f32)
     // Select RELAY-04 first so clicking DOOR-B2 proves full transition across all panels.
     select_entity(mut app, 1u32, PANEL_HEALTH)
     assert app.selected_entity == 1u32
     let _j0 = step(mut app, 0.016f32)
 
-    // Compute exact NDC projection of DOOR-B2 on the Blueprint cylindrical arc and click it.
+    // Compute exact direct 2D NDC projection of DOOR-B2 in PrimaryFull(0) and click it.
     let (bx, by) = blueprint_node_pos(app, 0u32)
-    let world_door = bp_local_to_world(bx, by)
-    let (nx, ny) = world_point_to_ndc(app, world_door)
+    let nx = (bx / BP_LOGICAL_W) * 2.0f32 - 1.0f32
+    let ny = 1.0f32 - (by / BP_LOGICAL_H) * 2.0f32
     let emitted_before = app.intent_emitted
     let delivered_before = app.intent_delivered
     let hit_panel = pointer_down_ndc(mut app, nx, ny)
@@ -132,6 +134,11 @@ test "2. Cross-panel click-to-inspect raycast fans out atomically via SpatialInt
     assert app.panel_stats[PANEL_SCHEMATIC.to_u64()].dirty
     assert app.panel_stats[PANEL_HEALTH.to_u64()].dirty
     assert app.panel_stats[PANEL_LOGS.to_u64()].dirty
+    assert approx_f32(app.updated_ttl[PANEL_BLUEPRINT.to_u64()], 0.0f32, 1.0e-3f32)
+    assert app.updated_ttl[PANEL_SCHEMATIC.to_u64()] > 0.0f32
+    assert app.updated_ttl[PANEL_HEALTH.to_u64()] > 0.0f32
+    assert app.updated_ttl[PANEL_CAMERAS.to_u64()] > 0.0f32
+    assert app.updated_ttl[PANEL_LOGS.to_u64()] > 0.0f32
 
     // Filtered logs should show only DOOR-B2 records.
     let fl = filtered_logs(app)
@@ -280,4 +287,71 @@ test "7. Bounded log ring cap, deterministic snapshot JSON, and state codec roun
     app.reset()
     let fresh = SecurityConsoleApp.new()
     assert snapshot_json(app) == snapshot_json(fresh)
+}
+
+test "8. PrimaryFull default, swipe wrap/inertia, toggle_overview, agent parity, and codec round-trip" {
+    let app = SecurityConsoleApp.new()
+    let s0 = snapshot_json(app)
+    assert json_has_substr(s0, "\"mode\":\"primary\"")
+    assert json_has_substr(s0, "\"primary_panel\":0")
+    assert json_has_substr(s0, "\"glare\":0.000")
+    assert json_has_substr(s0, "\"updated_panels\":[0.000,0.000,0.000,0.000,0.000]")
+
+    // ArrowLeft wraps 0 -> 4, ArrowRight wraps 4 -> 0.
+    assert key_input(mut app, 37u32, true, 0u32)
+    assert match app.rig.primary_panel_id() { .Some(4u32) => true, _ => false }
+    assert key_input(mut app, 39u32, true, 0u32)
+    assert match app.rig.primary_panel_id() { .Some(0u32) => true, _ => false }
+
+    // Multi-tick horizontal trackpad flick advances exactly 1 panel under inertia cooldown.
+    let _p0 = scroll_input(mut app, 30.0f32, 0.0f32)
+    let _j0 = step(mut app, 0.016f32)
+    let _p1 = scroll_input(mut app, 30.0f32, 0.0f32)
+    assert match app.rig.primary_panel_id() { .Some(1u32) => true, _ => false }
+    for _i in 0u32..5u32 {
+        let _j = step(mut app, 0.016f32)
+        let _p = scroll_input(mut app, 50.0f32, 0.0f32)
+    }
+    assert match app.rig.primary_panel_id() { .Some(1u32) => true, _ => false }
+
+    // Mid-swipe state_codec round-trip preserves exact JSON including swipe progress and updated_ttl.
+    select_entity(mut app, 2u32, PANEL_BLUEPRINT)
+    let mid_snap = snapshot_json(app)
+    assert json_has_substr(mid_snap, "\"swipe\":{\"active\":true")
+    let words = pack_state_words(app)
+    assert words.len() == STATE_WORD_COUNT
+    match unpack_state_words(words) {
+        .Some(restored) => { assert snapshot_json(restored) == mid_snap }
+        .None => { assert false }
+    }
+
+    // W and 0 toggle between PrimaryFull and SwivelFree overview arc.
+    assert key_input(mut app, 87u32, true, 0u32)
+    assert app.rig.mode == .SwivelFree
+    assert json_has_substr(snapshot_json(app), "\"mode\":\"swivel\"")
+    assert key_input(mut app, 87u32, true, 0u32)
+    assert match app.rig.primary_panel_id() { .Some(1u32) => true, _ => false }
+    assert key_input(mut app, 48u32, true, 0u32)
+    assert app.rig.mode == .SwivelFree
+
+    // Settle overview arc spring to center, then click panel 0 in SwivelFree to zoom into PrimaryFull(0).
+    for _i in 0u32..30u32 {
+        let _j = step(mut app, 0.05f32)
+    }
+    let hit = pointer_down_ndc(mut app, 0.0f32, 0.0f32)
+    let _up = pointer_up_ndc(mut app, 0.0f32, 0.0f32)
+    assert hit == 0 && match app.rig.primary_panel_id() { .Some(0u32) => true, _ => false }
+
+    // Agent control JSON parity for all 4 new actions.
+    assert dispatch_agent_json(mut app, "{\"action\":\"primary\",\"panel_id\":2}").accepted
+    assert match app.rig.primary_panel_id() { .Some(2u32) => true, _ => false }
+    assert dispatch_agent_json(mut app, "{\"action\":\"swipe_next\"}").accepted
+    assert match app.rig.primary_panel_id() { .Some(3u32) => true, _ => false }
+    assert dispatch_agent_json(mut app, "{\"action\":\"swipe_prev\"}").accepted
+    assert match app.rig.primary_panel_id() { .Some(2u32) => true, _ => false }
+    assert dispatch_agent_json(mut app, "{\"action\":\"toggle_overview\"}").accepted
+    assert app.rig.mode == .SwivelFree
+    assert dispatch_agent_json(mut app, "{\"action\":\"toggle_overview\"}").accepted
+    assert match app.rig.primary_panel_id() { .Some(2u32) => true, _ => false }
+    assert !dispatch_agent_json(mut app, "{\"action\":\"primary\",\"panel_id\":9}").accepted
 }

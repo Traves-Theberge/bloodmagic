@@ -14,6 +14,14 @@ pub const NECK_MAX_PITCH_RAD: f32 = 0.6632251f32
 pub const GLARE_FREE_SWIVEL: f32 = 1.0f32
 /// Reduced glass glare factor while leaning into `InspectDetent`.
 pub const GLARE_INSPECT_DETENT: f32 = 0.15f32
+/// Zero glass glare factor in edge-to-edge `PrimaryFull` mode.
+pub const GLARE_PRIMARY_FULL: f32 = 0.0f32
+/// Horizontal trackpad swipe distance threshold (`px`) to switch one panel.
+pub const SWIPE_THRESHOLD_PX: f32 = 42.0f32
+/// Post-trigger inertia cooldown (`ms`) ensuring one flick advances at most one panel.
+pub const SWIPE_COOLDOWN_MS: f32 = 280.0f32
+/// Duration (`s`) of a smoothstepped horizontal swipe transition.
+pub const SWIPE_DURATION_S: f32 = 0.24f32
 /// Maximum simulation step accepted per `SwivelChairRig.step` call.
 pub const RIG_MAX_DT_S: f32 = 0.1f32
 /// Default critically damped spring angular frequency (`rad/s`).
@@ -25,6 +33,19 @@ pub enum OperatorMode {
     SwivelFree,
     BookmarkFocus(u32),
     InspectDetent(u32),
+    PrimaryFull(u32),
+}
+
+/// Smoothstepped horizontal panel swipe transition state with inertia cooldown.
+@derive(Copy, Show)
+pub struct SwipeTransition {
+    pub active: bool,
+    pub from_panel: u32,
+    pub to_panel: u32,
+    pub progress: f32,
+    pub dir: i32,
+    pub accum_dx: f32,
+    pub cooldown_ms: f32,
 }
 
 /// Non-hijacking ambient alert severity delivered to the operator rig.
@@ -192,6 +213,9 @@ pub struct SwivelChairRig {
     pub dist_m: f32,
     pub fov_rad: f32,
     pub omega: f32,
+    pub swipe: SwipeTransition,
+    pub last_primary_panel: u32,
+    swipe_raw_t: f64,
     target_yaw: f64,
     target_pitch: f64,
     target_dist: f64,
@@ -219,6 +243,17 @@ pub fn SwivelChairRig.new() -> SwivelChairRig {
         dist_m: 1.8f32,
         fov_rad: default_fov,
         omega: DEFAULT_RIG_OMEGA,
+        swipe: SwipeTransition {
+            active: false,
+            from_panel: 0u32,
+            to_panel: 0u32,
+            progress: 1.0f32,
+            dir: 0,
+            accum_dx: 0.0f32,
+            cooldown_ms: 0.0f32,
+        },
+        last_primary_panel: 0u32,
+        swipe_raw_t: 1.0f64,
         target_yaw: 0.0f64,
         target_pitch: 0.0f64,
         target_dist: 1.8f64,
@@ -391,7 +426,211 @@ pub fn SwivelChairRig.exit_inspect(mut rig: SwivelChairRig) {
     }
 }
 
-/// Advances the critically damped spring state and alert pulse decay with `dt_s` clamped to `<= 0.1`.
+priv fn snap_primary_target(mut rig: SwivelChairRig, panel_id: u32) {
+    rig.dragging = false
+    rig.mode = .PrimaryFull(panel_id)
+    rig.last_primary_panel = panel_id
+    match find_bookmark_index(rig, panel_id) {
+        .Some(idx) => {
+            let bm = rig.bookmarks[idx]
+            rig.yaw_rad = bm.yaw_rad
+            rig.pitch_rad = bm.pitch_rad
+            rig.dist_m = bm.focus_dist_m
+            rig.fov_rad = bm.fov_rad
+            rig.target_yaw = bm.yaw_rad.to_f64()
+            rig.target_pitch = bm.pitch_rad.to_f64()
+            rig.target_dist = bm.focus_dist_m.to_f64()
+            rig.target_fov = bm.fov_rad.to_f64()
+        }
+        .None => {
+            rig.target_yaw = rig.yaw_rad.to_f64()
+            rig.target_pitch = rig.pitch_rad.to_f64()
+            rig.target_dist = rig.dist_m.to_f64()
+            rig.target_fov = rig.fov_rad.to_f64()
+        }
+    }
+    rig.glare_factor = GLARE_PRIMARY_FULL.to_f64()
+    rig.target_glare = GLARE_PRIMARY_FULL.to_f64()
+    zero_velocities(mut rig)
+}
+
+priv fn active_panel_mod(rig: SwivelChairRig, panel_count: u32) -> u32 {
+    let raw = match rig.mode {
+        .PrimaryFull(pid) => pid,
+        .BookmarkFocus(pid) => pid,
+        .InspectDetent(pid) => pid,
+        .SwivelFree => rig.last_primary_panel,
+    }
+    raw % panel_count
+}
+
+priv fn begin_swipe(mut rig: SwivelChairRig, from_panel: u32, to_panel: u32, dir: i32) {
+    snap_primary_target(mut rig, to_panel)
+    rig.swipe.active = true
+    rig.swipe.from_panel = from_panel
+    rig.swipe.to_panel = to_panel
+    rig.swipe.progress = 0.0f32
+    rig.swipe.dir = dir
+    rig.swipe_raw_t = 0.0f64
+}
+
+/// Enters edge-to-edge `PrimaryFull(panel_id)`, zeroes glare, and cancels any active spring or swipe.
+pub fn SwivelChairRig.enter_primary(mut rig: SwivelChairRig, panel_id: u32) -> bool {
+    snap_primary_target(mut rig, panel_id)
+    rig.swipe = SwipeTransition {
+        active: false,
+        from_panel: panel_id,
+        to_panel: panel_id,
+        progress: 1.0f32,
+        dir: 0,
+        accum_dx: 0.0f32,
+        cooldown_ms: 0.0f32,
+    }
+    rig.swipe_raw_t = 1.0f64
+    true
+}
+
+/// Returns smoothly from `PrimaryFull` to the centered `SwivelFree` overview arc.
+pub fn SwivelChairRig.exit_primary_to_arc(mut rig: SwivelChairRig) {
+    match rig.mode {
+        .PrimaryFull(pid) => { rig.last_primary_panel = pid }
+        .BookmarkFocus(pid) => { rig.last_primary_panel = pid }
+        .InspectDetent(pid) => { rig.last_primary_panel = pid }
+        .SwivelFree => {}
+    }
+    rig.dragging = false
+    rig.mode = .SwivelFree
+    rig.target_yaw = 0.0f64
+    rig.target_pitch = 0.0f64
+    rig.target_dist = 1.8f64
+    rig.target_fov = 55.0f64 * RIG_DEG_TO_RAD
+    rig.target_glare = GLARE_FREE_SWIVEL.to_f64()
+    rig.swipe.active = false
+    rig.swipe.dir = 0
+    rig.swipe.progress = 1.0f32
+    rig.swipe_raw_t = 1.0f64
+    rig.swipe.accum_dx = 0.0f32
+    zero_velocities(mut rig)
+}
+
+/// Returns true when the rig is currently in `PrimaryFull`.
+pub fn SwivelChairRig.is_in_primary(rig: SwivelChairRig) -> bool {
+    match rig.mode {
+        .PrimaryFull(_) => true,
+        _ => false,
+    }
+}
+
+/// Returns the active panel ID when in `PrimaryFull`, or `None` otherwise.
+pub fn SwivelChairRig.primary_panel_id(rig: SwivelChairRig) -> Option<u32> {
+    match rig.mode {
+        .PrimaryFull(pid) => .Some(pid),
+        _ => .None,
+    }
+}
+
+/// Advances to `(cur + 1) % panel_count` with a `SwipeTransition` (`dir = +1`).
+pub fn SwivelChairRig.swipe_next(mut rig: SwivelChairRig, panel_count: u32) -> bool {
+    if panel_count < 2u32 {
+        return false
+    }
+    let cur = active_panel_mod(rig, panel_count)
+    let next = (cur + 1u32) % panel_count
+    begin_swipe(mut rig, cur, next, 1)
+    true
+}
+
+/// Steps to `(cur + panel_count - 1) % panel_count` with a `SwipeTransition` (`dir = -1`).
+pub fn SwivelChairRig.swipe_prev(mut rig: SwivelChairRig, panel_count: u32) -> bool {
+    if panel_count < 2u32 {
+        return false
+    }
+    let cur = active_panel_mod(rig, panel_count)
+    let prev = (cur + panel_count - 1u32) % panel_count
+    begin_swipe(mut rig, cur, prev, -1)
+    true
+}
+
+/// Accumulates horizontal swipe delta against `SWIPE_THRESHOLD_PX`, switching at most one panel
+/// per flick with `SWIPE_COOLDOWN_MS` inertia protection. Pass `dt_ms = 0.0` when `step` owns decay.
+pub fn SwivelChairRig.feed_horizontal_swipe(
+    mut rig: SwivelChairRig,
+    dx: f32,
+    dt_ms: f32,
+    panel_count: u32,
+) -> Option<u32> {
+    if panel_count < 2u32 {
+        return .None
+    }
+    if std.f32.is_finite(dt_ms) && dt_ms > 0.0f32 {
+        let clamped_dt = std.f32.min(dt_ms, RIG_MAX_DT_S * 1000.0f32)
+        if rig.swipe.cooldown_ms > 0.0f32 {
+            rig.swipe.cooldown_ms = std.f32.max(0.0f32, rig.swipe.cooldown_ms - clamped_dt)
+        }
+        if !std.f32.is_finite(dx) || std.f32.abs(dx) < 0.5f32 {
+            let decay = std.f64.exp(0.0f64 - clamped_dt.to_f64() / 120.0f64)
+            let next_acc = rig.swipe.accum_dx.to_f64() * decay
+            rig.swipe.accum_dx = if std.f64.abs(next_acc) < 0.25f64 { 0.0f32 } else { next_acc.to_f32() }
+        }
+    }
+    if !std.f32.is_finite(dx) {
+        return .None
+    }
+    if rig.swipe.cooldown_ms > 0.0f32 {
+        rig.swipe.accum_dx = 0.0f32
+        return .None
+    }
+    if (dx > 1.0f32 && rig.swipe.accum_dx < 0.0f32) || (dx < -1.0f32 && rig.swipe.accum_dx > 0.0f32) {
+        rig.swipe.accum_dx = dx
+    } else {
+        rig.swipe.accum_dx = rig.swipe.accum_dx + dx
+    }
+    if rig.swipe.accum_dx >= SWIPE_THRESHOLD_PX {
+        rig.swipe.accum_dx = 0.0f32
+        let _ok = rig.swipe_next(panel_count)
+        rig.swipe.cooldown_ms = SWIPE_COOLDOWN_MS
+        return rig.primary_panel_id()
+    }
+    if rig.swipe.accum_dx <= 0.0f32 - SWIPE_THRESHOLD_PX {
+        rig.swipe.accum_dx = 0.0f32
+        let _ok = rig.swipe_prev(panel_count)
+        rig.swipe.cooldown_ms = SWIPE_COOLDOWN_MS
+        return rig.primary_panel_id()
+    }
+    .None
+}
+
+/// Returns the internal linear swipe parameter (`0.0..=1.0`) for deterministic serialization.
+pub fn SwivelChairRig.swipe_raw_t(rig: SwivelChairRig) -> f32 {
+    rig.swipe_raw_t.to_f32()
+}
+
+/// Restores a serialized `SwipeTransition` verbatim.
+pub fn SwivelChairRig.restore_swipe(
+    mut rig: SwivelChairRig,
+    active: bool,
+    from_panel: u32,
+    to_panel: u32,
+    progress: f32,
+    raw_t: f32,
+    dir: i32,
+    accum_dx: f32,
+    cooldown_ms: f32,
+) {
+    rig.swipe = SwipeTransition {
+        active: active,
+        from_panel: from_panel,
+        to_panel: to_panel,
+        progress: if std.f32.is_finite(progress) { std.f32.clamp(progress, 0.0f32, 1.0f32) } else { 1.0f32 },
+        dir: if dir > 0 { 1 } else if dir < 0 { -1 } else { 0 },
+        accum_dx: if std.f32.is_finite(accum_dx) { accum_dx } else { 0.0f32 },
+        cooldown_ms: if std.f32.is_finite(cooldown_ms) { std.f32.max(0.0f32, cooldown_ms) } else { 0.0f32 },
+    }
+    rig.swipe_raw_t = if std.f32.is_finite(raw_t) { std.f64.clamp(raw_t.to_f64(), 0.0f64, 1.0f64) } else { 1.0f64 }
+}
+
+/// Advances the critically damped spring state, swipe transition, cooldown decay, and alert pulse
+/// decay with `dt_s` clamped to `<= 0.1`.
 pub fn SwivelChairRig.step(mut rig: SwivelChairRig, dt_s: f32) {
     if !std.f32.is_finite(dt_s) || dt_s <= 0.0f32 {
         return
@@ -413,12 +652,34 @@ pub fn SwivelChairRig.step(mut rig: SwivelChairRig, dt_s: f32) {
     rig.pitch_rad = clamp_pitch(np.to_f32())
     rig.dist_m = std.f64.max(0.05f64, nd).to_f32()
     rig.fov_rad = clamp_fov(nf.to_f32())
-    rig.glare_factor = std.f64.clamp(ng, GLARE_INSPECT_DETENT.to_f64(), GLARE_FREE_SWIVEL.to_f64())
+    rig.glare_factor = match rig.mode {
+        .PrimaryFull(_) => GLARE_PRIMARY_FULL.to_f64(),
+        _ => std.f64.clamp(ng, GLARE_PRIMARY_FULL.to_f64(), GLARE_FREE_SWIVEL.to_f64()),
+    }
     rig.vel_yaw = vy
     rig.vel_pitch = vp
     rig.vel_dist = vd
     rig.vel_fov = vf
     rig.vel_glare = vg
+
+    if rig.swipe.cooldown_ms > 0.0f32 {
+        rig.swipe.cooldown_ms = std.f32.max(0.0f32, rig.swipe.cooldown_ms - dt.to_f32() * 1000.0f32)
+    }
+    if std.f32.abs(rig.swipe.accum_dx) > 0.0f32 {
+        let decay = std.f64.exp(0.0f64 - dt / 0.12f64)
+        let next_acc = rig.swipe.accum_dx.to_f64() * decay
+        rig.swipe.accum_dx = if std.f64.abs(next_acc) < 0.25f64 { 0.0f32 } else { next_acc.to_f32() }
+    }
+    if rig.swipe.active {
+        rig.swipe_raw_t = std.f64.min(1.0f64, rig.swipe_raw_t + dt / SWIPE_DURATION_S.to_f64())
+        let t = rig.swipe_raw_t
+        rig.swipe.progress = (t * t * (3.0f64 - 2.0f64 * t)).to_f32()
+        if t >= 1.0f64 {
+            rig.swipe.active = false
+            rig.swipe.progress = 1.0f32
+            rig.swipe.dir = 0
+        }
+    }
 
     if rig.alert_pulse > 0.0f64 {
         rig.alert_pulse = std.f64.max(0.0f64, rig.alert_pulse - dt * 0.5f64)
@@ -464,9 +725,12 @@ pub fn SwivelChairRig.clear_alert_hint(mut rig: SwivelChairRig) {
     rig.alert_pulse = 0.0f64
 }
 
-/// Returns the dielectric glass glare multiplier (`1.0` free swivel -> `0.15` in `InspectDetent`).
+/// Returns the dielectric glass glare multiplier (`1.0` free swivel, `0.15` inspect, `0.0` primary).
 pub fn SwivelChairRig.glass_glare_factor(rig: SwivelChairRig) -> f32 {
-    rig.glare_factor.to_f32()
+    match rig.mode {
+        .PrimaryFull(_) => GLARE_PRIMARY_FULL,
+        _ => rig.glare_factor.to_f32(),
+    }
 }
 
 /// Returns the current active or decaying alert hint, if any.

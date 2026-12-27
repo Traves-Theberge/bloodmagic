@@ -2,9 +2,9 @@
 namespace bm_security_console_app
 
 /// Fixed-layout word count required for `pack_state_words` / `unpack_state_words`.
-/// 32 header + 5*8 panel stats + 6*16 entity words + 4 camera tallies + 64*6 log words = 556 words.
-pub const STATE_MAGIC: u32 = 0x53433031u32
-pub const STATE_WORD_COUNT: u64 = 562u64
+/// 562 base words + 1 last_primary + 7 swipe words + 5 updated_ttl + 3 primary_hover = 578 words.
+pub const STATE_MAGIC: u32 = 0x53433032u32
+pub const STATE_WORD_COUNT: u64 = 578u64
 
 priv fn f32_bits(x: f32) -> u32 {
     x.to_bits()
@@ -141,6 +141,22 @@ pub fn pack_state_words(app: SecurityConsoleApp) -> Vec<u32> {
     w.push(match app.router.captured_panel() { .Some(p) => p + 1u32, .None => 0u32 })
     w.push(match app.router.focus_mode() { .PanelFocused { panel_id } => panel_id + 1u32, .ConsoleMode => 0u32 })
     w.push(f32_bits(app.rig_start_fov))
+    let sw = app.rig.swipe
+    let sw_flags = (if sw.active { 1u32 } else { 0u32 }) | (((sw.dir + 1) & 3).to_u32() << 4u32)
+    w.push(app.last_primary_panel)
+    w.push(sw_flags)
+    w.push(sw.from_panel)
+    w.push(sw.to_panel)
+    w.push(f32_bits(sw.progress))
+    w.push(f32_bits(app.rig.swipe_raw_t()))
+    w.push(f32_bits(sw.accum_dx))
+    w.push(f32_bits(sw.cooldown_ms))
+    for i in 0u64..PANEL_COUNT {
+        w.push(f32_bits(app.updated_ttl[i]))
+    }
+    w.push(if app.primary_hover_active { app.primary_hover_panel + 1u32 } else { 0u32 })
+    w.push(f32_bits(app.primary_hover_u))
+    w.push(f32_bits(app.primary_hover_v))
     w
 }
 
@@ -269,6 +285,37 @@ pub fn unpack_state_words(words: [u32]) -> Option<SecurityConsoleApp> {
     if std.f32.is_finite(sfov) && sfov >= 0.25f32 && sfov <= 2.2f32 {
         app.rig_start_fov = sfov
     }
+    let qoff = roff + 6u64
+    app.last_primary_panel = min_u32(words[qoff], PANEL_COUNT.to_u32() - 1u32)
+    let sw_flags = words[qoff + 1u64]
+    let sw_active = (sw_flags & 1u32) != 0u32
+    let sw_dir = (((sw_flags >> 4u32) & 3u32).to_i32()) - 1
+    let sw_from = min_u32(words[qoff + 2u64], PANEL_COUNT.to_u32() - 1u32)
+    let sw_to = min_u32(words[qoff + 3u64], PANEL_COUNT.to_u32() - 1u32)
+    let sw_prog = bits_f32(words[qoff + 4u64])
+    let sw_raw_t = bits_f32(words[qoff + 5u64])
+    let sw_accum = bits_f32(words[qoff + 6u64])
+    let sw_cool = bits_f32(words[qoff + 7u64])
+    let ttl: Vec<f32> = []
+    for i in 0u64..PANEL_COUNT {
+        let v = bits_f32(words[qoff + 8u64 + i])
+        ttl.push(if std.f32.is_finite(v) && v > 0.0f32 { std.f32.min(v, UPDATED_PULSE_TTL_MS) } else { 0.0f32 })
+    }
+    app.updated_ttl = ttl
+    let ph_code = words[qoff + 13u64]
+    if ph_code > 0u32 && ph_code <= PANEL_COUNT.to_u32() {
+        app.primary_hover_active = true
+        app.primary_hover_panel = ph_code - 1u32
+        let pu = bits_f32(words[qoff + 14u64])
+        let pv = bits_f32(words[qoff + 15u64])
+        app.primary_hover_u = if std.f32.is_finite(pu) { std.f32.clamp(pu, 0.0f32, 1.0f32) } else { 0.5f32 }
+        app.primary_hover_v = if std.f32.is_finite(pv) { std.f32.clamp(pv, 0.0f32, 1.0f32) } else { 0.5f32 }
+    } else {
+        app.primary_hover_active = false
+        app.primary_hover_panel = 0u32
+        app.primary_hover_u = 0.5f32
+        app.primary_hover_v = 0.5f32
+    }
 
     // Replay rig mode transition deterministically so spring position, velocity, and glare match native execution.
     app.rig.swivel_by(app.rig_start_yaw, app.rig_start_pitch)
@@ -279,6 +326,8 @@ pub fn unpack_state_words(words: [u32]) -> Option<SecurityConsoleApp> {
         let (pw, ph) = panel_physical_size(app.rig_mode_panel)
         let asp = if app.viewport_h > 1.0f32 { app.viewport_w / app.viewport_h } else { 16.0f32 / 9.0f32 }
         let _ok = app.rig.enter_inspect(app.rig_mode_panel, pw, ph, asp, 0.85f32)
+    } else if app.rig_mode_kind == 3u8 {
+        let _ok = app.rig.enter_primary(app.rig_mode_panel)
     }
     let rem = app.rig_mode_elapsed_s
     while rem > 0.0f32 {
@@ -286,6 +335,8 @@ pub fn unpack_state_words(words: [u32]) -> Option<SecurityConsoleApp> {
         app.rig.step(chunk)
         rem = rem - chunk
     }
+    app.rig.last_primary_panel = app.last_primary_panel
+    app.rig.restore_swipe(sw_active, sw_from, sw_to, sw_prog, sw_raw_t, sw_dir, sw_accum, sw_cool)
     if app.alert_active {
         app.rig.on_alert_hint(app.alert_panel, alert_sev_from_u8(app.alert_severity))
     }
