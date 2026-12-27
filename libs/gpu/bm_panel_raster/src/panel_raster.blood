@@ -1973,4 +1973,414 @@ fragment float4 panel_progress_fs(
     }
     return panel_finish_color(c, params);
 }
+
+struct UiMicroBevel {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float corner_radius;
+    float bevel_width;
+    uint base_rgba;
+    uint highlight_rgba;
+    uint shadow_rgba;
+    uint trim_rgba;
+    uint material;
+    float tiling;
+    float strength;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+static_assert(sizeof(UiMicroBevel) == 64, "UiMicroBevel size mismatch");
+
+constant uint MICRO_BEVEL_FLAG_CLIP = 1u;
+constant uint MICRO_BEVEL_FLAG_ATLAS = 2u;
+constant uint MICRO_BEVEL_FLAG_CAVITY_AO = 4u;
+constant uint MICRO_BEVEL_FLAG_SPECULAR = 8u;
+
+constant uint PANEL_MAT_FLAT = 0u;
+constant uint PANEL_MAT_BRUSHED_GUNMETAL = 1u;
+constant uint PANEL_MAT_ANODIZED_SLATE = 2u;
+constant uint PANEL_MAT_FINE_ENGRAVING = 3u;
+constant uint PANEL_MAT_FRACTURED_PORCELAIN = 4u;
+constant uint PANEL_MAT_OBSIDIAN_STONE = 5u;
+constant uint PANEL_MAT_WOVEN_SILK = 6u;
+constant uint PANEL_MAT_MAX_ID = 6u;
+
+struct PanelMicroSample {
+    float height;
+    float ao;
+    float curvature;
+    float roughness;
+    float2 normal_xy;
+    float aniso_angle;
+    float grain_mask;
+};
+
+static inline uint pm_wrap_u(int v, uint period) {
+    int p = int(max(period, 1u));
+    return uint(((v % p) + p) % p);
+}
+
+static inline float pm_hash21(int2 cell, uint px, uint py, uint seed) {
+    uint x = pm_wrap_u(cell.x, px);
+    uint y = pm_wrap_u(cell.y, py);
+    uint h = x * 374761393u + y * 668265263u + seed * 2246822519u + px * 1442695041u + py * 3266489917u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return float(h & 0x00ffffffu) * (1.0f / 16777216.0f);
+}
+
+static inline float2 pm_hash22(int2 cell, uint period, uint seed) {
+    return float2(
+        pm_hash21(cell, period, period, seed),
+        pm_hash21(cell, period, period, seed + 0x9e3779b9u)
+    );
+}
+
+static inline float pm_vnoise_aniso(float2 uv, uint px, uint py, uint seed) {
+    uint ppx = max(px, 1u);
+    uint ppy = max(py, 1u);
+    float2 p = float2(uv.x * float(ppx), uv.y * float(ppy));
+    float2 fl = floor(p);
+    int2 i = int2(int(fl.x), int(fl.y));
+    float2 f = p - fl;
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float a = pm_hash21(i + int2(0, 0), ppx, ppy, seed);
+    float b = pm_hash21(i + int2(1, 0), ppx, ppy, seed);
+    float c = pm_hash21(i + int2(0, 1), ppx, ppy, seed);
+    float d = pm_hash21(i + int2(1, 1), ppx, ppy, seed);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+static inline float pm_fbm_tile(float2 uv, uint base_period, uint octaves, uint seed) {
+    float acc = 0.0f;
+    float norm = 0.0f;
+    float amp = 0.5f;
+    uint per = max(base_period, 1u);
+    uint oct = clamp(octaves, 1u, 4u);
+    for (uint i = 0u; i < oct; i = i + 1u) {
+        acc += amp * pm_vnoise_aniso(uv, per, per, seed + i * 1013u);
+        norm += amp;
+        amp *= 0.5f;
+        per = min(per * 2u, 1024u);
+    }
+    return acc / max(norm, 1e-6f);
+}
+
+static inline float3 pm_voro_tile(float2 uv, uint period, uint seed) {
+    uint per = max(period, 1u);
+    float2 p = uv * float(per);
+    float2 fl = floor(p);
+    int2 i = int2(int(fl.x), int(fl.y));
+    float2 f = p - fl;
+    float f1 = 8.0f;
+    float f2 = 8.0f;
+    float cid = 0.0f;
+    for (int dy = -1; dy <= 1; dy = dy + 1) {
+        for (int dx = -1; dx <= 1; dx = dx + 1) {
+            int2 g = int2(dx, dy);
+            float2 o = 0.15f + 0.70f * pm_hash22(i + g, per, seed);
+            float d = length(float2(float(dx), float(dy)) + o - f);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+                cid = pm_hash21(i + g, per, per, seed + 0x7f4a7c15u);
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    return float3(f1, f2 - f1, cid);
+}
+
+static inline float pm_eval_height_raw(uint mat, float2 uv, uint base_p, thread float& rough, thread float& aniso, thread float& grain) {
+    const float PI = 3.14159265359f;
+    const float TAU = 6.28318530718f;
+    if (mat == PANEL_MAT_BRUSHED_GUNMETAL) {
+        uint px0 = max(base_p / 2u, 1u);
+        uint py0 = min(base_p * 8u, 512u);
+        float s0 = pm_vnoise_aniso(uv, px0, py0, 17u);
+        float s1 = pm_vnoise_aniso(uv, min(px0 * 2u, 256u), min(py0 * 2u, 1024u), 61u);
+        float s_hi = pm_vnoise_aniso(uv, base_p, min(base_p * 16u, 1024u), 103u);
+        float g = pm_fbm_tile(uv, base_p, 3u, 211u);
+        float s = s0 * 0.55f + s1 * 0.45f;
+        rough = clamp(0.20f + (1.0f - s_hi) * 0.28f + g * 0.14f, 0.08f, 1.0f);
+        aniso = fract(0.0f + 0.02f * (g - 0.5f));
+        grain = clamp(0.32f + fabs(s - s_hi) * 1.15f + s_hi * 0.20f, 0.0f, 1.0f);
+        return clamp(0.18f + s * 0.58f + s_hi * 0.22f + (g - 0.5f) * 0.14f, 0.0f, 1.0f);
+    }
+    if (mat == PANEL_MAT_ANODIZED_SLATE) {
+        float fine = pm_fbm_tile(uv, min(base_p * 4u, 256u), 3u, 37u);
+        float med = pm_fbm_tile(uv, base_p, 3u, 149u);
+        float bead = pm_vnoise_aniso(uv, min(base_p * 8u, 512u), min(base_p * 8u, 512u), 277u);
+        rough = clamp(0.36f + (1.0f - fine) * 0.24f + bead * 0.14f, 0.18f, 1.0f);
+        aniso = fract(med * 0.35f);
+        grain = clamp(0.20f + fabs(bead - 0.5f) * 1.4f, 0.0f, 1.0f);
+        return clamp(0.32f + fine * 0.42f + (bead - 0.5f) * 0.24f + (med - 0.5f) * 0.12f, 0.0f, 1.0f);
+    }
+    if (mat == PANEL_MAT_FINE_ENGRAVING) {
+        float warp = (pm_fbm_tile(uv, base_p, 3u, 19u) - 0.5f) * 0.20f;
+        float up = float(base_p) * uv.x;
+        float vp = float(base_p) * uv.y;
+        float ga = smoothstep(0.62f, 0.95f, fabs(sin(TAU * (up + vp + warp))));
+        float gb = smoothstep(0.70f, 0.96f, fabs(sin(TAU * (up - vp - warp * 0.7f))));
+        float tooth = pm_fbm_tile(uv, min(base_p * 2u, 128u), 3u, 131u);
+        float groove = max(ga, gb * 0.78f);
+        rough = clamp(0.22f + groove * 0.48f + tooth * 0.14f, 0.08f, 1.0f);
+        aniso = (ga >= gb * 0.78f) ? 0.125f : 0.375f;
+        grain = clamp(0.15f + groove * 0.85f, 0.0f, 1.0f);
+        return clamp(0.84f - groove * 0.64f + (tooth - 0.5f) * 0.12f, 0.0f, 1.0f);
+    }
+    if (mat == PANEL_MAT_FRACTURED_PORCELAIN) {
+        float3 v1 = pm_voro_tile(uv, base_p, 11u);
+        float3 v2 = pm_voro_tile(uv, min(base_p * 2u, 128u), 173u);
+        float glaze = pm_fbm_tile(uv, base_p, 3u, 307u);
+        float c1 = 1.0f - smoothstep(0.015f, 0.070f, v1.y);
+        float c2 = (1.0f - smoothstep(0.010f, 0.048f, v2.y)) * 0.50f * smoothstep(0.25f, 0.75f, v1.z);
+        float crack = max(c1, c2);
+        rough = clamp(0.08f + crack * 0.74f + glaze * 0.08f, 0.04f, 1.0f);
+        aniso = fract(v1.z);
+        grain = clamp(crack, 0.0f, 1.0f);
+        return clamp(0.88f + (glaze - 0.5f) * 0.08f + (v1.z - 0.5f) * 0.08f - crack * 0.76f, 0.0f, 1.0f);
+    }
+    if (mat == PANEL_MAT_OBSIDIAN_STONE) {
+        float hb = pm_fbm_tile(uv, base_p, 4u, 29u);
+        float hr = 1.0f - fabs(pm_fbm_tile(uv, min(base_p * 2u, 128u), 3u, 71u) * 2.0f - 1.0f);
+        float3 voro = pm_voro_tile(uv, min(base_p * 2u, 128u), 193u);
+        float pit = (1.0f - smoothstep(0.08f, 0.28f, voro.x)) * smoothstep(0.48f, 0.62f, voro.z);
+        rough = clamp(0.16f + (1.0f - hr) * 0.34f + pit * 0.40f, 0.04f, 1.0f);
+        aniso = fract(voro.z * 0.73f + hb * 0.15f);
+        grain = clamp(0.25f + 0.55f * hr * hr + 0.20f * pit, 0.0f, 1.0f);
+        return clamp(hb * 0.55f + hr * hr * 0.35f - pit * 0.30f, 0.0f, 1.0f);
+    }
+    if (mat == PANEL_MAT_WOVEN_SILK) {
+        uint nt = min(base_p * 2u, 128u);
+        float fx = uv.x * float(nt);
+        float fy = uv.y * float(nt);
+        float ix = floor(fx);
+        float iy = floor(fy);
+        float lx = (fx - ix) - 0.5f;
+        float ly = (fy - iy) - 0.5f;
+        float px_m = ix - 2.0f * floor(ix * 0.5f);
+        float py_m = (iy + 1.0f) - 2.0f * floor((iy + 1.0f) * 0.5f);
+        float hw = sqrt(max(1.0f - min(lx * lx * 4.2f, 1.0f), 0.0f)) * (0.5f + 0.35f * sin(PI * (fy + px_m)));
+        float hf = sqrt(max(1.0f - min(ly * ly * 4.2f, 1.0f), 0.0f)) * (0.5f + 0.35f * sin(PI * (fx + py_m)));
+        float top = max(hw, hf);
+        float fuzz = pm_fbm_tile(uv, nt, 3u, 59u);
+        rough = clamp(0.26f + (1.0f - top) * 0.36f + fuzz * 0.12f, 0.10f, 1.0f);
+        aniso = (hw >= hf) ? 0.25f : 0.0f;
+        grain = clamp(top, 0.0f, 1.0f);
+        return clamp(top * 0.90f + (fuzz - 0.5f) * 0.10f, 0.0f, 1.0f);
+    }
+    rough = 0.5f;
+    aniso = 0.0f;
+    grain = 0.0f;
+    return 0.5f;
+}
+
+static inline PanelMicroSample pm_eval_micro_procedural(uint mat, float2 uv, float tiling) {
+    PanelMicroSample s;
+    if (mat == PANEL_MAT_FLAT || mat > PANEL_MAT_MAX_ID) {
+        s.height = 0.5f;
+        s.ao = 1.0f;
+        s.curvature = 0.5f;
+        s.roughness = 0.5f;
+        s.normal_xy = float2(0.0f);
+        s.aniso_angle = 0.0f;
+        s.grain_mask = 0.0f;
+        return s;
+    }
+    uint base_p = uint(clamp(round(max(tiling, 0.25f) * 2.0f), 1.0f, 64.0f));
+    float eps = 1.0f / max(float(base_p) * 16.0f, 64.0f);
+    float rough = 0.5f;
+    float aniso = 0.0f;
+    float grain = 0.0f;
+    float hc = pm_eval_height_raw(mat, uv, base_p, rough, aniso, grain);
+    float r0 = 0.0f;
+    float a0 = 0.0f;
+    float g0 = 0.0f;
+    float hl = pm_eval_height_raw(mat, uv - float2(eps, 0.0f), base_p, r0, a0, g0);
+    float hr = pm_eval_height_raw(mat, uv + float2(eps, 0.0f), base_p, r0, a0, g0);
+    float hu = pm_eval_height_raw(mat, uv - float2(0.0f, eps), base_p, r0, a0, g0);
+    float hd = pm_eval_height_raw(mat, uv + float2(0.0f, eps), base_p, r0, a0, g0);
+    float dx = (hr - hl) * 2.6f;
+    float dy = (hd - hu) * 2.6f;
+    float occ = max(hl - hc, 0.0f) + max(hr - hc, 0.0f) + max(hu - hc, 0.0f) + max(hd - hc, 0.0f);
+    s.height = hc;
+    s.ao = clamp(1.0f - occ * 1.4f, 0.15f, 1.0f);
+    s.curvature = clamp(0.5f + (hc - 0.25f * (hl + hr + hu + hd)) * 4.5f, 0.0f, 1.0f);
+    s.roughness = rough;
+    s.normal_xy = clamp(float2(-dx, -dy), float2(-1.0f), float2(1.0f));
+    s.aniso_angle = aniso;
+    s.grain_mask = grain;
+    return s;
+}
+
+static inline float4 pm_shade_micro_bevel(
+    UiMicroBevel b,
+    float2 pt,
+    float frame_scale,
+    PanelMicroSample ms,
+    constant PanelRenderParams& params
+) {
+    if ((b.flags & MICRO_BEVEL_FLAG_CLIP) != 0u && panel_clip_packed(pt, b.clip_x, b.clip_y)) {
+        discard_fragment();
+    }
+    if (b.rect_w <= 0.0f || b.rect_h <= 0.0f) {
+        discard_fragment();
+    }
+    float2 half_size = float2(b.rect_w, b.rect_h) * 0.5f;
+    float min_hs = min(half_size.x, half_size.y);
+    float r = clamp(b.corner_radius, 0.0f, min_hs);
+    float bw = clamp(b.bevel_width, 0.0f, min_hs);
+    float2 p = pt - float2(b.rect_x, b.rect_y) - half_size;
+    float d = panel_rounded_box_sdf(p, half_size, r);
+    float sc = max(frame_scale, 1.0f);
+    float outer_cov = clamp(0.5f - d * sc, 0.0f, 1.0f);
+    if (outer_cov <= 0.001f) {
+        discard_fragment();
+    }
+
+    float2 q = abs(p) - half_size + float2(r, r);
+    float2 sgn = select(float2(-1.0f), float2(1.0f), p >= float2(0.0f));
+    float2 n2;
+    if (q.x > 0.0f && q.y > 0.0f) {
+        n2 = normalize(q) * sgn;
+    } else if (q.x > q.y) {
+        n2 = float2(sgn.x, 0.0f);
+    } else {
+        n2 = float2(0.0f, sgn.y);
+    }
+    float ndotl_flat = dot(n2, float2(-0.70710678f, -0.70710678f));
+    float in_d = max(-d, 0.0f);
+    float bevel_t = bw > 1e-4f ? clamp(1.0f - in_d / bw, 0.0f, 1.0f) : 0.0f;
+
+    float4 base_col = panel_unpack_rgba8(b.base_rgba);
+    float4 hi_col = panel_unpack_rgba8(b.highlight_rgba);
+    float4 sh_col = panel_unpack_rgba8(b.shadow_rgba);
+    float4 body = ndotl_flat >= 0.0f
+        ? mix(base_col, hi_col, ndotl_flat * bevel_t)
+        : mix(base_col, sh_col, (-ndotl_flat) * bevel_t);
+
+    float str = clamp(isfinite(b.strength) ? b.strength : 0.0f, 0.0f, 4.0f);
+    bool use_ao = (b.flags & MICRO_BEVEL_FLAG_CAVITY_AO) != 0u;
+    bool use_spec = (b.flags & MICRO_BEVEL_FLAG_SPECULAR) != 0u;
+    bool active = (b.material != PANEL_MAT_FLAT || (b.flags & MICRO_BEVEL_FLAG_ATLAS) != 0u) && (str > 1e-4f || use_ao || use_spec);
+
+    if (active) {
+        float slope = bevel_t * 0.72f;
+        float3 n_base = normalize(float3(n2 * slope, sqrt(max(1.0f - slope * slope, 0.04f))));
+        float2 pert = ms.normal_xy * (str * 0.48f);
+        float3 n_raw = n_base + float3(pert.x, pert.y, 0.0f);
+        float3 n3 = n_raw * rsqrt(max(dot(n_raw, n_raw), 1e-10f));
+
+        float a = body.w;
+        float3 rgb = body.xyz;
+        float grain_mod = clamp(1.0f + (ms.height - 0.5f) * 0.28f * str + (ms.curvature - 0.5f) * 0.16f * str, 0.65f, 1.35f);
+        rgb = rgb * grain_mod;
+
+        if (use_ao) {
+            float seam_w = max(bw * 0.42f, 1.0f);
+            float seam_d = (in_d - bw) / seam_w;
+            float chamfer_seam = bw > 1e-4f ? exp(-seam_d * seam_d) : 0.0f;
+            float micro_ao = mix(1.0f, ms.ao, clamp(str * 0.65f, 0.0f, 1.0f));
+            float cavity_ao = clamp(micro_ao * (1.0f - 0.30f * chamfer_seam * clamp(str, 0.0f, 1.5f)), 0.30f, 1.0f);
+            rgb = rgb * cavity_ao;
+        }
+
+        if (use_spec) {
+            float3 L = float3(-0.58f, -0.58f, 0.57201398f);
+            float3 V = float3(0.0f, 0.0f, 1.0f);
+            float3 H = normalize(L + V);
+            float ndh = max(dot(n3, H), 0.0f);
+            float rough = clamp(ms.roughness + (1.0f - ms.grain_mask) * 0.06f, 0.06f, 1.0f);
+            float shininess = mix(48.0f, 6.0f, rough);
+            float ang = ms.aniso_angle * 6.2831853f;
+            float3 t_dir = float3(cos(ang), sin(ang), 0.0f);
+            float3 t_proj = t_dir - n3 * dot(t_dir, n3);
+            t_proj = t_proj * rsqrt(max(dot(t_proj, t_proj), 1e-8f));
+            float ht = dot(H, t_proj);
+            float aniso_band = exp(-ht * ht * mix(10.0f, 2.5f, rough));
+            float spec_core = pow(ndh, shininess) * mix(0.60f, 1.15f, bevel_t);
+            float edge_catch = smoothstep(0.0f, 0.85f, bevel_t) * max(dot(n3, L), 0.0f) * 0.24f;
+            float spec = (spec_core * 0.32f + aniso_band * bevel_t * 0.14f + edge_catch) * clamp(str, 0.0f, 2.0f);
+            rgb = rgb + hi_col.xyz * spec;
+        }
+
+        body = float4(clamp(rgb, 0.0f, a), a);
+    }
+
+    float4 body_c = body * outer_cov;
+    float trim_w = 1.0f / sc;
+    float inner_trim = clamp(0.5f - (d + trim_w) * sc, 0.0f, 1.0f);
+    float trim_mask = max(outer_cov - inner_trim, 0.0f);
+    float4 trim_c = panel_unpack_rgba8(b.trim_rgba) * trim_mask;
+    float4 c = trim_c + body_c * (1.0f - trim_c.w);
+    if (c.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(c, params);
+}
+
+vertex PanelBoxOut panel_micro_bevel_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiMicroBevel* bevels [[buffer(11)]]
+) {
+    UiMicroBevel b = bevels[i];
+    float pad = 1.5f;
+    float2 lo = float2(b.rect_x - pad, b.rect_y - pad);
+    float2 sz = float2(b.rect_w + 2.0f * pad, b.rect_h + 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_micro_bevel_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiMicroBevel* bevels [[buffer(11)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiMicroBevel b = bevels[in.idx];
+    float2 uv = (in.pt - float2(b.rect_x, b.rect_y)) / max(float2(b.rect_w, b.rect_h), float2(1.0f));
+    PanelMicroSample ms = pm_eval_micro_procedural(b.material, uv, b.tiling);
+    return pm_shade_micro_bevel(b, in.pt, frame.scale, ms, params);
+}
+
+fragment float4 panel_micro_bevel_atlas_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiMicroBevel* bevels [[buffer(11)]],
+    constant PanelRenderParams& params [[buffer(4)]],
+    texture2d<float> height_ao_curv_rough [[texture(1)]],
+    texture2d<float> normal_aniso [[texture(2)]],
+    sampler detail_sampler [[sampler(1)]]
+) {
+    UiMicroBevel b = bevels[in.idx];
+    float2 uv = (in.pt - float2(b.rect_x, b.rect_y)) / max(float2(b.rect_w, b.rect_h), float2(1.0f));
+    PanelMicroSample ms;
+    if ((b.flags & MICRO_BEVEL_FLAG_ATLAS) != 0u) {
+        float2 tuv = uv * clamp(isfinite(b.tiling) ? b.tiling : 1.0f, 0.25f, 64.0f);
+        float4 m0 = height_ao_curv_rough.sample(detail_sampler, tuv, level(0.0f));
+        float4 m1 = normal_aniso.sample(detail_sampler, tuv, level(0.0f));
+        ms.height = m0.r;
+        ms.ao = m0.g;
+        ms.curvature = m0.b;
+        ms.roughness = m0.a;
+        ms.normal_xy = m1.rg * 2.0f - float2(1.0f);
+        ms.aniso_angle = m1.b;
+        ms.grain_mask = m1.a;
+    } else {
+        ms = pm_eval_micro_procedural(b.material, uv, b.tiling);
+    }
+    return pm_shade_micro_bevel(b, in.pt, frame.scale, ms, params);
+}
 """
