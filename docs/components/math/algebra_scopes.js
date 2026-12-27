@@ -2,6 +2,8 @@
 // PostIndustrial Canvas 2D Computer Algebra, Radix-2 NTT & Certified Interval Arithmetic Scopes
 // Zero-dependency ES2022 · 0px square geometry · Local fonts only
 
+import "../agent-bridge.js";
+
 export const PAL = {
   bed: "#050607",
   stage: "#050607",

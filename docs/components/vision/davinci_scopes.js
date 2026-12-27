@@ -2,6 +2,7 @@
 // PostIndustrial Computer Vision & DaVinci Optical Scopes (0px square plates, flat crisp optics)
 
 import { computeDaVinciScopes, evalToneOperator, gradeRgbaFrame } from "./vision_io.js";
+import "../agent-bridge.js";
 
 export const PAL = {
   bed: "#050607",

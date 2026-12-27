@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // PostIndustrial Canvas 2D On-Device Neural Inference & Edge ML Scopes (0px square plates, zero-dependency ES2022)
 
+import "../agent-bridge.js";
+
 export const PAL = {
   bed: "#050607",
   stage: "#050607",

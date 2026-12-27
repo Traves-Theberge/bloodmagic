@@ -2,6 +2,7 @@
 // PostIndustrial Canvas 2D Audio Instrumentation Scopes (0px square drafting plates, zero shadowBlur)
 
 import { freqToNote } from "./audio_io.js";
+import "../agent-bridge.js";
 
 export const PAL = {
   bed: "#050607",

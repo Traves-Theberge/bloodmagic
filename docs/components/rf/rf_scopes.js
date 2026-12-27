@@ -2,6 +2,7 @@
 // PostIndustrial Canvas 2D RF/SIGINT Scopes (0px square plates, zero shadowBlur, calm 60 FPS)
 
 import { buildFieldSignalsLut } from "./iq_io.js";
+import "../agent-bridge.js";
 
 export const PAL = {
   bed: "#050607",

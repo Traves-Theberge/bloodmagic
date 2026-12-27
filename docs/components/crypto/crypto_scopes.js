@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // PostIndustrial Canvas 2D Cryptography & Wire Protocol Visualization Scopes (0px square plates, flat crisp optics)
 
+import "../agent-bridge.js";
+
 export const PAL = {
   bed: "#050607",
   stage: "#050607",

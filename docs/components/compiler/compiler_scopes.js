@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // PostIndustrial Canvas 2D SSA Compiler, Register Allocator & Bytecode VM Visualization Scopes
 
+import "../agent-bridge.js";
+
 export const PAL = {
   bed: "#050607",
   stage: "#050607",

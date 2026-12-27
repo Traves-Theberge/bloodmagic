@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // PostIndustrial Canvas 2D Quantitative Finance, Ledger, L2 Orderbook & FIX 4.4 Scopes (0px square plates)
 
+import "../agent-bridge.js";
+
 export const PAL = {
   bed: "#050607",
   stage: "#030507",
