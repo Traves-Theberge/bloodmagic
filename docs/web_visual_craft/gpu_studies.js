@@ -800,22 +800,49 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 10 GPU load failed:", e); }
 
-  // Study 11 (id=10): Glyph Matrix
+  // Study 11 (id=10): Obsidian Grimoire Monolith (2-pass carved SDF sigil matrix + crepuscular incense atmosphere)
   try {
     const code = await fetchWgsl("./study_11_glyph_matrix.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s11-glyphs" });
-    let cached = null, bg = null;
+    const monoPipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_monolith", stdlib: true, label: "s11-monolith" });
+    const atmoPipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_atmosphere", stdlib: true, label: "s11-atmosphere" });
+    let cachedU = null, cachedSlabView = null, monoBG = null, atmoBG = null;
     registry.set(10, {
       gpu: [720, 720],
       gpuHi: [1024, 1024],
       evalSize: [480, 480],
-      record(enc, sceneView, uBuf) {
-        if (cached !== uBuf) {
-          cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.92,
+        bloomStrength: 0.29,
+        caStrength: 0.0005,
+        exposure: 1.0,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const slab = stage.getTempTarget("s11-slab", w, h);
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          monoBG = dev.createBindGroup({ layout: monoPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          cachedSlabView = null;
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.002, g: 0.002, b: 0.003, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        if (cachedSlabView !== slab.view) {
+          cachedSlabView = slab.view;
+          atmoBG = dev.createBindGroup({
+            layout: atmoPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: slab.view },
+              { binding: 2, resource: stage.sampler },
+            ],
+          });
+        }
+        const p1 = enc.beginRenderPass({ colorAttachments: [{ view: slab.view, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.00045, b: 0.00075, a: 0 } }] });
+        p1.setPipeline(monoPipe); p1.setBindGroup(0, monoBG); p1.draw(3); p1.end();
+
+        const p2 = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.00045, b: 0.00075, a: 0 } }] });
+        p2.setPipeline(atmoPipe); p2.setBindGroup(0, atmoBG); p2.draw(3); p2.end();
       },
     });
   } catch (e) { console.warn("Study 11 GPU load failed:", e); }
