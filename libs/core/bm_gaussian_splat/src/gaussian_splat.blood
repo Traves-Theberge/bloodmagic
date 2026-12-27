@@ -1,0 +1,1917 @@
+// SPDX-License-Identifier: MIT
+namespace bm_gaussian_splat
+
+pub const MAX_IMAGE_WIDTH: u64 = 2048u64
+pub const MAX_IMAGE_HEIGHT: u64 = 2048u64
+pub const MAX_IMAGE_PIXELS: u64 = 4194304u64
+pub const MAX_SPLATS: u64 = 131072u64
+pub const MAX_PLY_BYTES: u64 = 67108864u64
+pub const TILE_SIZE: u64 = 16u64
+pub const EWA_LOWPASS_EPS: f64 = 0.3f64
+pub const TRANSMITTANCE_EPS: f64 = 0.001f64
+pub const SH_C0: f64 = 0.28209479177387814f64
+pub const SH_C1: f64 = 0.4886025119029199f64
+pub const PSNR_IDENTICAL_DB: f64 = 100.0f64
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const LN10_F64: f64 = 2.30258509299404568402f64
+priv const FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV64_PRIME: u64 = 1099511628211u64
+priv const B_TAB: u8 = 9u8
+priv const B_LF: u8 = 10u8
+priv const B_CR: u8 = 13u8
+priv const B_SPACE: u8 = 32u8
+priv const B_MINUS: u8 = 45u8
+priv const B_DOT: u8 = 46u8
+priv const B_ZERO: u8 = 48u8
+priv const B_LOWER_E: u8 = 101u8
+
+@derive(Copy, Eq, Show)
+pub enum GaussianSplatError {
+    NonFiniteInput,
+    InvalidCamera,
+    InvalidDimensions,
+    DimensionsTooLarge,
+    TooManySplats,
+    InvalidGaussian,
+    InvalidPly,
+    BufferSizeMismatch,
+}
+
+pub fn GaussianSplatError.label(err: GaussianSplatError) -> str {
+    match err {
+        .NonFiniteInput => "non_finite_input",
+        .InvalidCamera => "invalid_camera",
+        .InvalidDimensions => "invalid_dimensions",
+        .DimensionsTooLarge => "dimensions_too_large",
+        .TooManySplats => "too_many_splats",
+        .InvalidGaussian => "invalid_gaussian",
+        .InvalidPly => "invalid_ply",
+        .BufferSizeMismatch => "buffer_size_mismatch",
+    }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        return lo
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    clamp_f64(x, 0.0f64, 1.0f64)
+}
+
+priv fn ceil_f64(x: f64) -> f64 {
+    let fl = std.f64.floor(x)
+    if fl < x {
+        fl + 1.0f64
+    } else {
+        fl
+    }
+}
+
+priv fn unit_to_u8(x: f64) -> u8 {
+    let scaled = clamp01(x) * 255.0f64
+    clamp_f64(std.f64.floor(scaled + 0.5f64), 0.0f64, 255.0f64).to_u8()
+}
+
+priv fn clamp_f64_to_u64(x: f64, hi: u64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0f64 {
+        return 0u64
+    }
+    let hi_f = hi.to_f64()
+    if x >= hi_f {
+        return hi
+    }
+    x.to_u64()
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+pub fn Vec3.splat(v: f64) -> Vec3 {
+    Vec3 { x: v, y: v, z: v }
+}
+
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.neg(a: Vec3) -> Vec3 {
+    Vec3 { x: 0.0f64 - a.x, y: 0.0f64 - a.y, z: 0.0f64 - a.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.length_sq(a: Vec3) -> f64 {
+    a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+pub fn Vec3.length(a: Vec3) -> f64 {
+    std.f64.sqrt(Vec3.length_sq(a))
+}
+
+pub fn Vec3.normalize_or(a: Vec3, fallback: Vec3) -> Vec3 {
+    let lsq = Vec3.length_sq(a)
+    if !std.f64.is_finite(lsq) || lsq <= 1.0e-24f64 {
+        return fallback
+    }
+    let inv = 1.0f64 / std.f64.sqrt(lsq)
+    Vec3.scale(a, inv)
+}
+
+pub fn Vec3.clamp01(a: Vec3) -> Vec3 {
+    Vec3 { x: clamp01(a.x), y: clamp01(a.y), z: clamp01(a.z) }
+}
+
+@derive(Copy)
+pub struct Quat {
+    pub w: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub fn Quat.new(w: f64, x: f64, y: f64, z: f64) -> Quat {
+    Quat { w: w, x: x, y: y, z: z }
+}
+
+pub fn Quat.identity() -> Quat {
+    Quat { w: 1.0f64, x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+pub fn Quat.is_finite(q: Quat) -> bool {
+    std.f64.is_finite(q.w) && std.f64.is_finite(q.x) && std.f64.is_finite(q.y) && std.f64.is_finite(q.z)
+}
+
+pub fn Quat.norm_sq(q: Quat) -> f64 {
+    q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+}
+
+pub fn Quat.norm(q: Quat) -> f64 {
+    std.f64.sqrt(Quat.norm_sq(q))
+}
+
+pub fn Quat.normalize(q: Quat) -> Result<Quat, GaussianSplatError> {
+    if !Quat.is_finite(q) {
+        return .Err(.NonFiniteInput)
+    }
+    let nsq = Quat.norm_sq(q)
+    if !std.f64.is_finite(nsq) || nsq <= 1.0e-24f64 {
+        return .Err(.InvalidGaussian)
+    }
+    let inv = 1.0f64 / std.f64.sqrt(nsq)
+    .Ok(Quat { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv })
+}
+
+pub fn Quat.from_axis_angle(axis: Vec3, angle_rad: f64) -> Result<Quat, GaussianSplatError> {
+    if !Vec3.is_finite(axis) || !std.f64.is_finite(angle_rad) {
+        return .Err(.NonFiniteInput)
+    }
+    let lsq = Vec3.length_sq(axis)
+    if !std.f64.is_finite(lsq) || lsq <= 1.0e-24f64 {
+        return .Err(.InvalidGaussian)
+    }
+    let inv = 1.0f64 / std.f64.sqrt(lsq)
+    let half = 0.5f64 * angle_rad
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    .Ok(Quat { w: c, x: axis.x * inv * s, y: axis.y * inv * s, z: axis.z * inv * s })
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+pub fn Quat.conjugate(q: Quat) -> Quat {
+    Quat { w: q.w, x: 0.0f64 - q.x, y: 0.0f64 - q.y, z: 0.0f64 - q.z }
+}
+
+pub struct Mat3 {
+    pub m00: f64,
+    pub m01: f64,
+    pub m02: f64,
+    pub m10: f64,
+    pub m11: f64,
+    pub m12: f64,
+    pub m20: f64,
+    pub m21: f64,
+    pub m22: f64,
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 {
+        m00: 1.0f64, m01: 0.0f64, m02: 0.0f64,
+        m10: 0.0f64, m11: 1.0f64, m12: 0.0f64,
+        m20: 0.0f64, m21: 0.0f64, m22: 1.0f64,
+    }
+}
+
+pub fn Mat3.from_diag(dx: f64, dy: f64, dz: f64) -> Mat3 {
+    Mat3 {
+        m00: dx, m01: 0.0f64, m02: 0.0f64,
+        m10: 0.0f64, m11: dy, m12: 0.0f64,
+        m20: 0.0f64, m21: 0.0f64, m22: dz,
+    }
+}
+
+pub fn Mat3.from_rows(r0: Vec3, r1: Vec3, r2: Vec3) -> Mat3 {
+    Mat3 {
+        m00: r0.x, m01: r0.y, m02: r0.z,
+        m10: r1.x, m11: r1.y, m12: r1.z,
+        m20: r2.x, m21: r2.y, m22: r2.z,
+    }
+}
+
+pub fn Mat3.is_finite(m: Mat3) -> bool {
+    std.f64.is_finite(m.m00) && std.f64.is_finite(m.m01) && std.f64.is_finite(m.m02)
+        && std.f64.is_finite(m.m10) && std.f64.is_finite(m.m11) && std.f64.is_finite(m.m12)
+        && std.f64.is_finite(m.m20) && std.f64.is_finite(m.m21) && std.f64.is_finite(m.m22)
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m10, m02: m.m20,
+        m10: m.m01, m11: m.m11, m12: m.m21,
+        m20: m.m02, m21: m.m12, m22: m.m22,
+    }
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+
+pub fn Mat3.mul_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z,
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z,
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z,
+    }
+}
+
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+        - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+        + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20)
+}
+
+pub fn Mat3.trace(m: Mat3) -> f64 {
+    m.m00 + m.m11 + m.m22
+}
+
+pub fn Mat3.is_symmetric(m: Mat3, tol: f64) -> bool {
+    std.f64.abs(m.m01 - m.m10) <= tol
+        && std.f64.abs(m.m02 - m.m20) <= tol
+        && std.f64.abs(m.m12 - m.m21) <= tol
+}
+
+pub fn Quat.to_mat3(q: Quat) -> Mat3 {
+    let u = match Quat.normalize(q) {
+        .Ok(nq) => nq,
+        .Err(_) => Quat.identity(),
+    }
+    let xx = u.x * u.x
+    let yy = u.y * u.y
+    let zz = u.z * u.z
+    let xy = u.x * u.y
+    let xz = u.x * u.z
+    let yz = u.y * u.z
+    let wx = u.w * u.x
+    let wy = u.w * u.y
+    let wz = u.w * u.z
+    Mat3 {
+        m00: 1.0f64 - 2.0f64 * (yy + zz),
+        m01: 2.0f64 * (xy - wz),
+        m02: 2.0f64 * (xz + wy),
+        m10: 2.0f64 * (xy + wz),
+        m11: 1.0f64 - 2.0f64 * (xx + zz),
+        m12: 2.0f64 * (yz - wx),
+        m20: 2.0f64 * (xz - wy),
+        m21: 2.0f64 * (yz + wx),
+        m22: 1.0f64 - 2.0f64 * (xx + yy),
+    }
+}
+
+pub fn Quat.rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    Mat3.mul_vec3(Quat.to_mat3(q), v)
+}
+
+priv fn copy_mat3(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m01, m02: m.m02,
+        m10: m.m10, m11: m.m11, m12: m.m12,
+        m20: m.m20, m21: m.m21, m22: m.m22,
+    }
+}
+
+pub struct CameraPose {
+    pub rot_wc: Mat3,
+    pub trans_wc: Vec3,
+}
+
+priv fn copy_pose(p: CameraPose) -> CameraPose {
+    CameraPose {
+        rot_wc: copy_mat3(p.rot_wc),
+        trans_wc: p.trans_wc,
+    }
+}
+
+// Right-handed CV/3DGS camera frame: +X right, +Y down, +Z forward (det(rot_wc) = +1).
+pub fn CameraPose.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Result<CameraPose, GaussianSplatError> {
+    if !Vec3.is_finite(eye) || !Vec3.is_finite(target) || !Vec3.is_finite(up) {
+        return .Err(.NonFiniteInput)
+    }
+    let f_raw = Vec3.sub(target, eye)
+    let f_lsq = Vec3.length_sq(f_raw)
+    if !std.f64.is_finite(f_lsq) || f_lsq <= 1.0e-18f64 {
+        return .Err(.InvalidCamera)
+    }
+    let forward = Vec3.scale(f_raw, 1.0f64 / std.f64.sqrt(f_lsq))
+    let r_raw = Vec3.cross(forward, up)
+    let r_lsq = Vec3.length_sq(r_raw)
+    if !std.f64.is_finite(r_lsq) || r_lsq <= 1.0e-18f64 {
+        return .Err(.InvalidCamera)
+    }
+    let right = Vec3.scale(r_raw, 1.0f64 / std.f64.sqrt(r_lsq))
+    let down = Vec3.cross(forward, right)
+    let rot_wc = Mat3.from_rows(right, down, forward)
+    let trans_wc = Vec3.neg(Mat3.mul_vec3(rot_wc, eye))
+    .Ok(CameraPose { rot_wc: rot_wc, trans_wc: trans_wc })
+}
+
+pub fn CameraPose.world_to_camera(pose: CameraPose, p_world: Vec3) -> Vec3 {
+    Vec3.add(Mat3.mul_vec3(pose.rot_wc, p_world), pose.trans_wc)
+}
+
+pub fn CameraPose.camera_to_world(pose: CameraPose, p_cam: Vec3) -> Vec3 {
+    Mat3.mul_vec3(Mat3.transpose(pose.rot_wc), Vec3.sub(p_cam, pose.trans_wc))
+}
+
+pub fn CameraPose.camera_center_world(pose: CameraPose) -> Vec3 {
+    CameraPose.camera_to_world(pose, Vec3.zero())
+}
+
+pub struct PinholeCamera {
+    pub pose: CameraPose,
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub width: u64,
+    pub height: u64,
+    pub near: f64,
+    pub far: f64,
+}
+
+priv fn validate_camera(cam: PinholeCamera) -> Result<u64, GaussianSplatError> {
+    if cam.width == 0u64 || cam.height == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if cam.width > MAX_IMAGE_WIDTH || cam.height > MAX_IMAGE_HEIGHT {
+        return .Err(.DimensionsTooLarge)
+    }
+    let pixels = cam.width * cam.height
+    if pixels > MAX_IMAGE_PIXELS {
+        return .Err(.DimensionsTooLarge)
+    }
+    if !Mat3.is_finite(cam.pose.rot_wc) || !Vec3.is_finite(cam.pose.trans_wc) {
+        return .Err(.NonFiniteInput)
+    }
+    if !std.f64.is_finite(cam.fx) || !std.f64.is_finite(cam.fy)
+        || !std.f64.is_finite(cam.cx) || !std.f64.is_finite(cam.cy)
+        || !std.f64.is_finite(cam.near) || !std.f64.is_finite(cam.far)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    if cam.fx <= 0.0f64 || cam.fy <= 0.0f64 || cam.near <= 0.0f64 || cam.far <= cam.near {
+        return .Err(.InvalidCamera)
+    }
+    .Ok(pixels)
+}
+
+pub fn PinholeCamera.new(
+    pose: CameraPose,
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    width: u64,
+    height: u64,
+    near: f64,
+    far: f64,
+) -> Result<PinholeCamera, GaussianSplatError> {
+    let cam = PinholeCamera {
+        pose: copy_pose(pose),
+        fx: fx,
+        fy: fy,
+        cx: cx,
+        cy: cy,
+        width: width,
+        height: height,
+        near: near,
+        far: far,
+    }
+    let _ = validate_camera(cam)?
+    .Ok(cam)
+}
+
+pub fn PinholeCamera.from_fov_y(
+    pose: CameraPose,
+    fov_y_rad: f64,
+    width: u64,
+    height: u64,
+    near: f64,
+    far: f64,
+) -> Result<PinholeCamera, GaussianSplatError> {
+    if !std.f64.is_finite(fov_y_rad) {
+        return .Err(.NonFiniteInput)
+    }
+    if fov_y_rad <= 1.0e-4f64 || fov_y_rad >= PI_F64 - 1.0e-4f64 {
+        return .Err(.InvalidCamera)
+    }
+    let half = 0.5f64 * fov_y_rad
+    let tan_half = std.f64.sin(half) / std.f64.cos(half)
+    let fy = (0.5f64 * height.to_f64()) / tan_half
+    PinholeCamera.new(
+        pose,
+        fy,
+        fy,
+        0.5f64 * width.to_f64(),
+        0.5f64 * height.to_f64(),
+        width,
+        height,
+        near,
+        far,
+    )
+}
+
+pub fn PinholeCamera.project_point(cam: PinholeCamera, p_world: Vec3) -> Option<Vec3> {
+    if !Vec3.is_finite(p_world) {
+        return .None
+    }
+    match validate_camera(cam) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let pc = CameraPose.world_to_camera(cam.pose, p_world)
+    if !Vec3.is_finite(pc) || pc.z <= cam.near || pc.z > cam.far {
+        return .None
+    }
+    let inv_z = 1.0f64 / pc.z
+    let u = cam.fx * pc.x * inv_z + cam.cx
+    let v = cam.fy * pc.y * inv_z + cam.cy
+    if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(Vec3.new(u, v, pc.z))
+}
+
+pub struct Gaussian3D {
+    pub pos: Vec3,
+    pub scale: Vec3,
+    pub rot: Quat,
+    pub opacity: f64,
+    pub color_rgb: Vec3,
+    pub sh_dc: Vec3,
+    pub sh_1x: Vec3,
+    pub sh_1y: Vec3,
+    pub sh_1z: Vec3,
+}
+
+pub fn sh_dc_from_rgb(rgb: Vec3) -> Vec3 {
+    let inv_c0 = 1.0f64 / SH_C0
+    Vec3 {
+        x: (clamp01(rgb.x) - 0.5f64) * inv_c0,
+        y: (clamp01(rgb.y) - 0.5f64) * inv_c0,
+        z: (clamp01(rgb.z) - 0.5f64) * inv_c0,
+    }
+}
+
+pub fn rgb_from_sh_dc(sh_dc: Vec3) -> Vec3 {
+    Vec3 {
+        x: clamp01(0.5f64 + SH_C0 * sh_dc.x),
+        y: clamp01(0.5f64 + SH_C0 * sh_dc.y),
+        z: clamp01(0.5f64 + SH_C0 * sh_dc.z),
+    }
+}
+
+priv fn validate_gaussian(g: Gaussian3D) -> Result<Gaussian3D, GaussianSplatError> {
+    if !Vec3.is_finite(g.pos)
+        || !Vec3.is_finite(g.scale)
+        || !Quat.is_finite(g.rot)
+        || !std.f64.is_finite(g.opacity)
+        || !Vec3.is_finite(g.color_rgb)
+        || !Vec3.is_finite(g.sh_dc)
+        || !Vec3.is_finite(g.sh_1x)
+        || !Vec3.is_finite(g.sh_1y)
+        || !Vec3.is_finite(g.sh_1z)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    if g.scale.x < 0.0f64 || g.scale.y < 0.0f64 || g.scale.z < 0.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    if g.opacity < 0.0f64 || g.opacity > 1.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    let nrot = Quat.normalize(g.rot)?
+    .Ok(Gaussian3D {
+        pos: g.pos,
+        scale: g.scale,
+        rot: nrot,
+        opacity: g.opacity,
+        color_rgb: Vec3.clamp01(g.color_rgb),
+        sh_dc: g.sh_dc,
+        sh_1x: g.sh_1x,
+        sh_1y: g.sh_1y,
+        sh_1z: g.sh_1z,
+    })
+}
+
+pub fn Gaussian3D.new(
+    pos: Vec3,
+    scale: Vec3,
+    rot: Quat,
+    opacity: f64,
+    color_rgb: Vec3,
+) -> Result<Gaussian3D, GaussianSplatError> {
+    if !Vec3.is_finite(color_rgb) {
+        return .Err(.NonFiniteInput)
+    }
+    let clamped_rgb = Vec3.clamp01(color_rgb)
+    validate_gaussian(Gaussian3D {
+        pos: pos,
+        scale: scale,
+        rot: rot,
+        opacity: opacity,
+        color_rgb: clamped_rgb,
+        sh_dc: sh_dc_from_rgb(clamped_rgb),
+        sh_1x: Vec3.zero(),
+        sh_1y: Vec3.zero(),
+        sh_1z: Vec3.zero(),
+    })
+}
+
+pub fn Gaussian3D.with_sh1(
+    g: Gaussian3D,
+    sh_1x: Vec3,
+    sh_1y: Vec3,
+    sh_1z: Vec3,
+) -> Result<Gaussian3D, GaussianSplatError> {
+    validate_gaussian(Gaussian3D {
+        pos: g.pos,
+        scale: g.scale,
+        rot: g.rot,
+        opacity: g.opacity,
+        color_rgb: g.color_rgb,
+        sh_dc: g.sh_dc,
+        sh_1x: sh_1x,
+        sh_1y: sh_1y,
+        sh_1z: sh_1z,
+    })
+}
+
+pub fn eval_sh_color(g: Gaussian3D, view_dir_world: Vec3) -> Vec3 {
+    let base = Vec3.add(Vec3.splat(0.5f64), Vec3.scale(g.sh_dc, SH_C0))
+    let d = Vec3.normalize_or(view_dir_world, Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let c = Vec3.sub(base, Vec3.scale(g.sh_1y, SH_C1 * d.y))
+    c = Vec3.add(c, Vec3.scale(g.sh_1z, SH_C1 * d.z))
+    c = Vec3.sub(c, Vec3.scale(g.sh_1x, SH_C1 * d.x))
+    Vec3.clamp01(c)
+}
+
+pub fn cov3d_from_scale_rot(scale: Vec3, rot: Quat) -> Result<Mat3, GaussianSplatError> {
+    if !Vec3.is_finite(scale) || !Quat.is_finite(rot) {
+        return .Err(.NonFiniteInput)
+    }
+    if scale.x < 0.0f64 || scale.y < 0.0f64 || scale.z < 0.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    let u = Quat.normalize(rot)?
+    let r = Quat.to_mat3(u)
+    let m = Mat3.mul(r, Mat3.from_diag(scale.x, scale.y, scale.z))
+    let s = Mat3.mul(m, Mat3.transpose(m))
+    let s01 = 0.5f64 * (s.m01 + s.m10)
+    let s02 = 0.5f64 * (s.m02 + s.m20)
+    let s12 = 0.5f64 * (s.m12 + s.m21)
+    .Ok(Mat3 {
+        m00: s.m00, m01: s01, m02: s02,
+        m10: s01, m11: s.m11, m12: s12,
+        m20: s02, m21: s12, m22: s.m22,
+    })
+}
+
+priv fn copy_gaussian(g: Gaussian3D) -> Gaussian3D {
+    Gaussian3D {
+        pos: g.pos,
+        scale: g.scale,
+        rot: g.rot,
+        opacity: g.opacity,
+        color_rgb: g.color_rgb,
+        sh_dc: g.sh_dc,
+        sh_1x: g.sh_1x,
+        sh_1y: g.sh_1y,
+        sh_1z: g.sh_1z,
+    }
+}
+
+pub struct ProjectedSplat2D {
+    pub splat_index: u64,
+    pub mean_x: f64,
+    pub mean_y: f64,
+    pub depth: f64,
+    pub cov_xx: f64,
+    pub cov_xy: f64,
+    pub cov_yy: f64,
+    pub conic_a: f64,
+    pub conic_b: f64,
+    pub conic_c: f64,
+    pub det: f64,
+    pub lambda_max: f64,
+    pub lambda_min: f64,
+    pub radius_px: f64,
+    pub min_x: u64,
+    pub max_x: u64,
+    pub min_y: u64,
+    pub max_y: u64,
+    pub tile_min_x: u64,
+    pub tile_max_x: u64,
+    pub tile_min_y: u64,
+    pub tile_max_y: u64,
+    pub opacity: f64,
+    pub color_rgb: Vec3,
+}
+
+priv fn project_gaussian_2d_indexed(g: Gaussian3D, splat_index: u64, cam: PinholeCamera) -> Option<ProjectedSplat2D> {
+    let vg = match validate_gaussian(g) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if vg.opacity <= 0.0f64 {
+        return .None
+    }
+    match validate_camera(cam) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let t = CameraPose.world_to_camera(cam.pose, vg.pos)
+    if !Vec3.is_finite(t) || t.z <= cam.near || t.z > cam.far {
+        return .None
+    }
+    let cov3d = match cov3d_from_scale_rot(vg.scale, vg.rot) {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let tz = t.z
+    let inv_z = 1.0f64 / tz
+    let inv_z2 = inv_z * inv_z
+    let lim_x = 1.3f64 * (0.5f64 * cam.width.to_f64() / cam.fx) * tz
+    let lim_y = 1.3f64 * (0.5f64 * cam.height.to_f64() / cam.fy) * tz
+    let tx = clamp_f64(t.x, 0.0f64 - lim_x, lim_x)
+    let ty = clamp_f64(t.y, 0.0f64 - lim_y, lim_y)
+
+    // EWA pinhole Jacobian J (2x3) multiplied by world-to-camera rotation W.
+    let j00 = cam.fx * inv_z
+    let j02 = (0.0f64 - cam.fx) * tx * inv_z2
+    let j11 = cam.fy * inv_z
+    let j12 = (0.0f64 - cam.fy) * ty * inv_z2
+
+    let t00 = j00 * cam.pose.rot_wc.m00 + j02 * cam.pose.rot_wc.m20
+    let t01 = j00 * cam.pose.rot_wc.m01 + j02 * cam.pose.rot_wc.m21
+    let t02 = j00 * cam.pose.rot_wc.m02 + j02 * cam.pose.rot_wc.m22
+    let t10 = j11 * cam.pose.rot_wc.m10 + j12 * cam.pose.rot_wc.m20
+    let t11 = j11 * cam.pose.rot_wc.m11 + j12 * cam.pose.rot_wc.m21
+    let t12 = j11 * cam.pose.rot_wc.m12 + j12 * cam.pose.rot_wc.m22
+
+    // Sigma_2d = (J W) Sigma_3d (J W)^T + EWA_LOWPASS_EPS * I_2
+    let ts00 = t00 * cov3d.m00 + t01 * cov3d.m10 + t02 * cov3d.m20
+    let ts01 = t00 * cov3d.m01 + t01 * cov3d.m11 + t02 * cov3d.m21
+    let ts02 = t00 * cov3d.m02 + t01 * cov3d.m12 + t02 * cov3d.m22
+    let ts10 = t10 * cov3d.m00 + t11 * cov3d.m10 + t12 * cov3d.m20
+    let ts11 = t10 * cov3d.m01 + t11 * cov3d.m11 + t12 * cov3d.m21
+    let ts12 = t10 * cov3d.m02 + t11 * cov3d.m12 + t12 * cov3d.m22
+
+    let cov_xx = ts00 * t00 + ts01 * t01 + ts02 * t02 + EWA_LOWPASS_EPS
+    let cov_xy = ts00 * t10 + ts01 * t11 + ts02 * t12
+    let cov_yy = ts10 * t10 + ts11 * t11 + ts12 * t12 + EWA_LOWPASS_EPS
+
+    let det = cov_xx * cov_yy - cov_xy * cov_xy
+    if !std.f64.is_finite(det) || det <= 1.0e-12f64 {
+        return .None
+    }
+    let inv_det = 1.0f64 / det
+    let conic_a = cov_yy * inv_det
+    let conic_b = (0.0f64 - cov_xy) * inv_det
+    let conic_c = cov_xx * inv_det
+
+    let mid = 0.5f64 * (cov_xx + cov_yy)
+    let half_diff = 0.5f64 * (cov_xx - cov_yy)
+    let rad_eig = std.f64.sqrt(half_diff * half_diff + cov_xy * cov_xy)
+    let lambda_max = mid + rad_eig
+    let lambda_min_raw = mid - rad_eig
+    let lambda_min = if lambda_min_raw < 0.0f64 { 0.0f64 } else { lambda_min_raw }
+    if !std.f64.is_finite(lambda_max) || lambda_max <= 0.0f64 {
+        return .None
+    }
+    let radius_px = ceil_f64(3.0f64 * std.f64.sqrt(lambda_max))
+    let mean_x = cam.fx * t.x * inv_z + cam.cx
+    let mean_y = cam.fy * t.y * inv_z + cam.cy
+    if !std.f64.is_finite(mean_x) || !std.f64.is_finite(mean_y) {
+        return .None
+    }
+
+    let min_xf = std.f64.floor(mean_x - radius_px)
+    let max_xf = ceil_f64(mean_x + radius_px)
+    let min_yf = std.f64.floor(mean_y - radius_px)
+    let max_yf = ceil_f64(mean_y + radius_px)
+    if max_xf <= 0.0f64 || min_xf >= cam.width.to_f64() || max_yf <= 0.0f64 || min_yf >= cam.height.to_f64() {
+        return .None
+    }
+
+    let min_x = clamp_f64_to_u64(min_xf, cam.width)
+    let max_x = clamp_f64_to_u64(max_xf, cam.width)
+    let min_y = clamp_f64_to_u64(min_yf, cam.height)
+    let max_y = clamp_f64_to_u64(max_yf, cam.height)
+    if min_x >= max_x || min_y >= max_y {
+        return .None
+    }
+
+    let tile_min_x = min_x / TILE_SIZE
+    let tile_max_x = (max_x + TILE_SIZE - 1u64) / TILE_SIZE
+    let tile_min_y = min_y / TILE_SIZE
+    let tile_max_y = (max_y + TILE_SIZE - 1u64) / TILE_SIZE
+
+    let cam_center = CameraPose.camera_center_world(cam.pose)
+    let view_dir = Vec3.normalize_or(Vec3.sub(vg.pos, cam_center), Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let shaded = eval_sh_color(vg, view_dir)
+
+    .Some(ProjectedSplat2D {
+        splat_index: splat_index,
+        mean_x: mean_x,
+        mean_y: mean_y,
+        depth: tz,
+        cov_xx: cov_xx,
+        cov_xy: cov_xy,
+        cov_yy: cov_yy,
+        conic_a: conic_a,
+        conic_b: conic_b,
+        conic_c: conic_c,
+        det: det,
+        lambda_max: lambda_max,
+        lambda_min: lambda_min,
+        radius_px: radius_px,
+        min_x: min_x,
+        max_x: max_x,
+        min_y: min_y,
+        max_y: max_y,
+        tile_min_x: tile_min_x,
+        tile_max_x: tile_max_x,
+        tile_min_y: tile_min_y,
+        tile_max_y: tile_max_y,
+        opacity: vg.opacity,
+        color_rgb: shaded,
+    })
+}
+
+pub fn project_gaussian_2d(g: Gaussian3D, cam: PinholeCamera) -> Option<ProjectedSplat2D> {
+    project_gaussian_2d_indexed(g, 0u64, cam)
+}
+
+@derive(Copy)
+pub struct Aabb3 {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+pub struct SplatScene {
+    pub splats: Vec<Gaussian3D>,
+}
+
+pub fn SplatScene.new() -> SplatScene {
+    SplatScene { splats: [] }
+}
+
+pub fn SplatScene.len(scene: SplatScene) -> u64 {
+    scene.splats.len()
+}
+
+pub fn SplatScene.is_empty(scene: SplatScene) -> bool {
+    scene.splats.len() == 0u64
+}
+
+pub fn SplatScene.add_gaussian(mut scene: SplatScene, g: Gaussian3D) -> Result<(), GaussianSplatError> {
+    if scene.splats.len() >= MAX_SPLATS {
+        return .Err(.TooManySplats)
+    }
+    let vg = validate_gaussian(g)?
+    scene.splats.push(vg)
+    .Ok(())
+}
+
+pub fn SplatScene.add_point_cloud_splats(
+    mut scene: SplatScene,
+    points: [Vec3],
+    colors: [Vec3],
+    radius: f64,
+    opacity: f64,
+) -> Result<u64, GaussianSplatError> {
+    if points.len() != colors.len() {
+        return .Err(.BufferSizeMismatch)
+    }
+    if !std.f64.is_finite(radius) || !std.f64.is_finite(opacity) {
+        return .Err(.NonFiniteInput)
+    }
+    if radius <= 0.0f64 || opacity < 0.0f64 || opacity > 1.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    let n = points.len()
+    if scene.splats.len() > MAX_SPLATS || n > MAX_SPLATS - scene.splats.len() {
+        return .Err(.TooManySplats)
+    }
+    let sc = Vec3.splat(radius)
+    let id = Quat.identity()
+    for i in 0u64..n {
+        let g = Gaussian3D.new(points[i], sc, id, opacity, colors[i])?
+        scene.splats.push(g)
+    }
+    .Ok(n)
+}
+
+pub fn SplatScene.prune_low_opacity(mut scene: SplatScene, min_opacity: f64) -> Result<u64, GaussianSplatError> {
+    if !std.f64.is_finite(min_opacity) {
+        return .Err(.NonFiniteInput)
+    }
+    let kept: Vec<Gaussian3D> = Vec.with_capacity<Gaussian3D>(scene.splats.len())
+    let pruned = 0u64
+    for i in 0u64..scene.splats.len() {
+        if scene.splats[i].opacity >= min_opacity {
+            kept.push(copy_gaussian(scene.splats[i]))
+        } else {
+            pruned += 1u64
+        }
+    }
+    scene.splats = move kept
+    .Ok(pruned)
+}
+
+pub fn SplatScene.bounds(scene: SplatScene) -> Option<Aabb3> {
+    let n = scene.splats.len()
+    if n == 0u64 {
+        return .None
+    }
+    let p0 = scene.splats[0u64].pos
+    let min_x = p0.x
+    let min_y = p0.y
+    let min_z = p0.z
+    let max_x = p0.x
+    let max_y = p0.y
+    let max_z = p0.z
+    for i in 1u64..n {
+        let p = scene.splats[i].pos
+        if p.x < min_x { min_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.x > max_x { max_x = p.x }
+        if p.y > max_y { max_y = p.y }
+        if p.z > max_z { max_z = p.z }
+    }
+    .Some(Aabb3 {
+        min: Vec3.new(min_x, min_y, min_z),
+        max: Vec3.new(max_x, max_y, max_z),
+    })
+}
+
+priv fn projected_le(a: ProjectedSplat2D, b: ProjectedSplat2D) -> bool {
+    if a.depth < b.depth {
+        true
+    } else if a.depth > b.depth {
+        false
+    } else {
+        a.splat_index <= b.splat_index
+    }
+}
+
+priv fn copy_projected(sp: ProjectedSplat2D) -> ProjectedSplat2D {
+    ProjectedSplat2D {
+        splat_index: sp.splat_index,
+        mean_x: sp.mean_x,
+        mean_y: sp.mean_y,
+        depth: sp.depth,
+        cov_xx: sp.cov_xx,
+        cov_xy: sp.cov_xy,
+        cov_yy: sp.cov_yy,
+        conic_a: sp.conic_a,
+        conic_b: sp.conic_b,
+        conic_c: sp.conic_c,
+        det: sp.det,
+        lambda_max: sp.lambda_max,
+        lambda_min: sp.lambda_min,
+        radius_px: sp.radius_px,
+        min_x: sp.min_x,
+        max_x: sp.max_x,
+        min_y: sp.min_y,
+        max_y: sp.max_y,
+        tile_min_x: sp.tile_min_x,
+        tile_max_x: sp.tile_max_x,
+        tile_min_y: sp.tile_min_y,
+        tile_max_y: sp.tile_max_y,
+        opacity: sp.opacity,
+        color_rgb: sp.color_rgb,
+    }
+}
+
+priv fn sort_projected_splats(mut items: Vec<ProjectedSplat2D>) {
+    let n = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let aux: Vec<ProjectedSplat2D> = Vec.with_capacity<ProjectedSplat2D>(n)
+    for i in 0u64..n {
+        aux.push(copy_projected(items[i]))
+    }
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = left + width
+            if mid > n {
+                mid = n
+            }
+            let right = mid + width
+            if right > n {
+                right = n
+            }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if projected_le(items[i], items[j]) {
+                    aux[k] = copy_projected(items[i])
+                    i += 1u64
+                } else {
+                    aux[k] = copy_projected(items[j])
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                aux[k] = copy_projected(items[i])
+                i += 1u64
+                k += 1u64
+            }
+            while j < right {
+                aux[k] = copy_projected(items[j])
+                j += 1u64
+                k += 1u64
+            }
+            left = right
+        }
+        for p in 0u64..n {
+            items[p] = copy_projected(aux[p])
+        }
+        width = width * 2u64
+    }
+}
+
+priv struct TileBins {
+    tiles_x: u64,
+    tiles_y: u64,
+    offsets: Vec<u64>,
+    indices: Vec<u64>,
+}
+
+priv fn build_tile_bins(projected: [ProjectedSplat2D], width: u64, height: u64) -> TileBins {
+    let tiles_x = (width + TILE_SIZE - 1u64) / TILE_SIZE
+    let tiles_y = (height + TILE_SIZE - 1u64) / TILE_SIZE
+    let tile_count = tiles_x * tiles_y
+    let counts: Vec<u64> = Vec.with_capacity<u64>(tile_count)
+    for _t in 0u64..tile_count {
+        counts.push(0u64)
+    }
+    let total_refs = 0u64
+    for si in 0u64..projected.len() {
+        for ty in projected[si].tile_min_y..projected[si].tile_max_y {
+            let row_base = ty * tiles_x
+            for tx in projected[si].tile_min_x..projected[si].tile_max_x {
+                counts[row_base + tx] += 1u64
+                total_refs += 1u64
+            }
+        }
+    }
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(tile_count + 1u64)
+    let cursors: Vec<u64> = Vec.with_capacity<u64>(tile_count)
+    let acc = 0u64
+    for t in 0u64..tile_count {
+        offsets.push(acc)
+        cursors.push(acc)
+        acc += counts[t]
+    }
+    offsets.push(acc)
+
+    let indices: Vec<u64> = Vec.with_capacity<u64>(total_refs)
+    for _r in 0u64..total_refs {
+        indices.push(0u64)
+    }
+    for si in 0u64..projected.len() {
+        for ty in projected[si].tile_min_y..projected[si].tile_max_y {
+            let row_base = ty * tiles_x
+            for tx in projected[si].tile_min_x..projected[si].tile_max_x {
+                let tid = row_base + tx
+                let pos = cursors[tid]
+                indices[pos] = si
+                cursors[tid] = pos + 1u64
+            }
+        }
+    }
+    TileBins {
+        tiles_x: tiles_x,
+        tiles_y: tiles_y,
+        offsets: move offsets,
+        indices: move indices,
+    }
+}
+
+priv fn project_and_sort_scene(scene: SplatScene, cam: PinholeCamera) -> Result<Vec<ProjectedSplat2D>, GaussianSplatError> {
+    let _ = validate_camera(cam)?
+    if scene.splats.len() > MAX_SPLATS {
+        return .Err(.TooManySplats)
+    }
+    let projected: Vec<ProjectedSplat2D> = []
+    for i in 0u64..scene.splats.len() {
+        match project_gaussian_2d_indexed(scene.splats[i], i, cam) {
+            .Some(sp) => projected.push(sp),
+            .None => {},
+        }
+    }
+    sort_projected_splats(mut projected)
+    .Ok(move projected)
+}
+
+pub fn render_splats_rgba(scene: SplatScene, cam: PinholeCamera, bg_rgb: Vec3) -> Result<Vec<u8>, GaussianSplatError> {
+    if !Vec3.is_finite(bg_rgb) {
+        return .Err(.NonFiniteInput)
+    }
+    let pixels = validate_camera(cam)?
+    let bg = Vec3.clamp01(bg_rgb)
+    let projected = project_and_sort_scene(scene, cam)?
+    let bins = build_tile_bins(projected, cam.width, cam.height)
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(pixels * 4u64)
+    let bg_r = unit_to_u8(bg.x)
+    let bg_g = unit_to_u8(bg.y)
+    let bg_b = unit_to_u8(bg.z)
+    for _p in 0u64..pixels {
+        out.push(bg_r)
+        out.push(bg_g)
+        out.push(bg_b)
+        out.push(255u8)
+    }
+
+    for ty in 0u64..bins.tiles_y {
+        let y0 = ty * TILE_SIZE
+        let y1 = y0 + TILE_SIZE
+        if y1 > cam.height {
+            y1 = cam.height
+        }
+        for tx in 0u64..bins.tiles_x {
+            let tid = ty * bins.tiles_x + tx
+            let start = bins.offsets[tid]
+            let end = bins.offsets[tid + 1u64]
+            if start >= end {
+                continue
+            }
+            let x0 = tx * TILE_SIZE
+            let x1 = x0 + TILE_SIZE
+            if x1 > cam.width {
+                x1 = cam.width
+            }
+            for py in y0..y1 {
+                let fy = py.to_f64() + 0.5f64
+                let row_off = py * cam.width
+                for px in x0..x1 {
+                    let fx = px.to_f64() + 0.5f64
+                    let acc_r = 0.0f64
+                    let acc_g = 0.0f64
+                    let acc_b = 0.0f64
+                    let trans = 1.0f64
+                    for k in start..end {
+                        let si = bins.indices[k]
+                        if px < projected[si].min_x || px >= projected[si].max_x
+                            || py < projected[si].min_y || py >= projected[si].max_y
+                        {
+                            continue
+                        }
+                        let dx = fx - projected[si].mean_x
+                        let dy = fy - projected[si].mean_y
+                        let power = -0.5f64 * (
+                            projected[si].conic_a * dx * dx
+                            + 2.0f64 * projected[si].conic_b * dx * dy
+                            + projected[si].conic_c * dy * dy
+                        )
+                        if power > 0.0f64 || power < -9.0f64 {
+                            continue
+                        }
+                        let alpha = clamp01(projected[si].opacity * std.f64.exp(power))
+                        if alpha < (1.0f64 / 255.0f64) {
+                            continue
+                        }
+                        let weight = alpha * trans
+                        acc_r += weight * projected[si].color_rgb.x
+                        acc_g += weight * projected[si].color_rgb.y
+                        acc_b += weight * projected[si].color_rgb.z
+                        trans = trans * (1.0f64 - alpha)
+                        if trans < TRANSMITTANCE_EPS {
+                            break
+                        }
+                    }
+                    let off = (row_off + px) * 4u64
+                    out[off] = unit_to_u8(acc_r + trans * bg.x)
+                    out[off + 1u64] = unit_to_u8(acc_g + trans * bg.y)
+                    out[off + 2u64] = unit_to_u8(acc_b + trans * bg.z)
+                    out[off + 3u64] = 255u8
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn push_u64_ascii_vec(mut out: Vec<u8>, v: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_u64(v)
+    let raw = tmp.view_of()
+    for i in 0u64..raw.len() {
+        out.push(raw[i])
+    }
+}
+
+pub fn render_splats_ppm(scene: SplatScene, cam: PinholeCamera, bg_rgb: Vec3) -> Result<Vec<u8>, GaussianSplatError> {
+    let rgba = render_splats_rgba(scene, cam, bg_rgb)?
+    let pixels = cam.width * cam.height
+    let out: Vec<u8> = Vec.with_capacity<u8>(pixels * 3u64 + 32u64)
+    out.push(80u8)
+    out.push(54u8)
+    out.push(10u8)
+    push_u64_ascii_vec(mut out, cam.width)
+    out.push(32u8)
+    push_u64_ascii_vec(mut out, cam.height)
+    out.push(10u8)
+    out.push(50u8)
+    out.push(53u8)
+    out.push(53u8)
+    out.push(10u8)
+    for i in 0u64..pixels {
+        let off = i * 4u64
+        out.push(rgba[off])
+        out.push(rgba[off + 1u64])
+        out.push(rgba[off + 2u64])
+    }
+    .Ok(move out)
+}
+
+pub fn render_depth_map(scene: SplatScene, cam: PinholeCamera) -> Result<Vec<f64>, GaussianSplatError> {
+    let pixels = validate_camera(cam)?
+    let projected = project_and_sort_scene(scene, cam)?
+    let bins = build_tile_bins(projected, cam.width, cam.height)
+
+    let out: Vec<f64> = Vec.with_capacity<f64>(pixels)
+    for _p in 0u64..pixels {
+        out.push(cam.far)
+    }
+
+    for ty in 0u64..bins.tiles_y {
+        let y0 = ty * TILE_SIZE
+        let y1 = y0 + TILE_SIZE
+        if y1 > cam.height {
+            y1 = cam.height
+        }
+        for tx in 0u64..bins.tiles_x {
+            let tid = ty * bins.tiles_x + tx
+            let start = bins.offsets[tid]
+            let end = bins.offsets[tid + 1u64]
+            if start >= end {
+                continue
+            }
+            let x0 = tx * TILE_SIZE
+            let x1 = x0 + TILE_SIZE
+            if x1 > cam.width {
+                x1 = cam.width
+            }
+            for py in y0..y1 {
+                let fy = py.to_f64() + 0.5f64
+                let row_off = py * cam.width
+                for px in x0..x1 {
+                    let fx = px.to_f64() + 0.5f64
+                    let acc_depth = 0.0f64
+                    let acc_weight = 0.0f64
+                    let trans = 1.0f64
+                    for k in start..end {
+                        let si = bins.indices[k]
+                        if px < projected[si].min_x || px >= projected[si].max_x
+                            || py < projected[si].min_y || py >= projected[si].max_y
+                        {
+                            continue
+                        }
+                        let dx = fx - projected[si].mean_x
+                        let dy = fy - projected[si].mean_y
+                        let power = -0.5f64 * (
+                            projected[si].conic_a * dx * dx
+                            + 2.0f64 * projected[si].conic_b * dx * dy
+                            + projected[si].conic_c * dy * dy
+                        )
+                        if power > 0.0f64 || power < -9.0f64 {
+                            continue
+                        }
+                        let alpha = clamp01(projected[si].opacity * std.f64.exp(power))
+                        if alpha < (1.0f64 / 255.0f64) {
+                            continue
+                        }
+                        let weight = alpha * trans
+                        acc_depth += weight * projected[si].depth
+                        acc_weight += weight
+                        trans = trans * (1.0f64 - alpha)
+                        if trans < TRANSMITTANCE_EPS {
+                            break
+                        }
+                    }
+                    if acc_weight > 1.0e-6f64 {
+                        out[row_off + px] = acc_depth / acc_weight
+                    }
+                }
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_fixed_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let last_nonzero = 0u64
+    let tmp = frac
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn push_f64_fmt(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) {
+        out.push_byte(B_ZERO)
+        return
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(B_ZERO)
+        return
+    }
+    if val < 0.0f64 {
+        out.push_byte(B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-5f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        let scaled = std.f64.round(mant * 1.0e9f64).to_u64()
+        let whole = scaled / 1000000000u64
+        let frac = scaled % 1000000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        push_fixed_digits(mut out, frac, 9u64)
+        out.push_byte(B_LOWER_E)
+        push_i64_dec(mut out, exp)
+        return
+    }
+    let scaled = std.f64.round(ax * 1.0e9f64).to_u64()
+    let whole = scaled / 1000000000u64
+    let frac = scaled % 1000000000u64
+    out.push_u64(whole)
+    push_fixed_digits(mut out, frac, 9u64)
+}
+
+priv fn bytes_to_str(out: std.bytes.Bytes) -> Result<str, GaussianSplatError> {
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidPly),
+    }
+}
+
+priv fn push_f64_space(mut out: std.bytes.Bytes, v: f64) {
+    push_f64_fmt(mut out, v)
+    out.push_byte(B_SPACE)
+}
+
+// Serializes linear scales, unit quaternion (w, x, y, z), linear opacity in [0, 1], and SH DC + degree-1 coefficients.
+pub fn encode_splats_ply_ascii(scene: SplatScene) -> Result<str, GaussianSplatError> {
+    let n = scene.splats.len()
+    if n > MAX_SPLATS {
+        return .Err(.TooManySplats)
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64 + n * 160u64)
+    out.push_str("ply\nformat ascii 1.0\nelement vertex ")
+    out.push_u64(n)
+    out.push_str("\nproperty float x\nproperty float y\nproperty float z\n")
+    out.push_str("property float scale_0\nproperty float scale_1\nproperty float scale_2\n")
+    out.push_str("property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n")
+    out.push_str("property float opacity\n")
+    out.push_str("property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n")
+    out.push_str("property float f_rest_0\nproperty float f_rest_1\nproperty float f_rest_2\n")
+    out.push_str("property float f_rest_3\nproperty float f_rest_4\nproperty float f_rest_5\n")
+    out.push_str("property float f_rest_6\nproperty float f_rest_7\nproperty float f_rest_8\n")
+    out.push_str("end_header\n")
+    for i in 0u64..n {
+        let g = validate_gaussian(scene.splats[i])?
+        push_f64_space(mut out, g.pos.x)
+        push_f64_space(mut out, g.pos.y)
+        push_f64_space(mut out, g.pos.z)
+        push_f64_space(mut out, g.scale.x)
+        push_f64_space(mut out, g.scale.y)
+        push_f64_space(mut out, g.scale.z)
+        push_f64_space(mut out, g.rot.w)
+        push_f64_space(mut out, g.rot.x)
+        push_f64_space(mut out, g.rot.y)
+        push_f64_space(mut out, g.rot.z)
+        push_f64_space(mut out, g.opacity)
+        push_f64_space(mut out, g.sh_dc.x)
+        push_f64_space(mut out, g.sh_dc.y)
+        push_f64_space(mut out, g.sh_dc.z)
+        push_f64_space(mut out, g.sh_1x.x)
+        push_f64_space(mut out, g.sh_1x.y)
+        push_f64_space(mut out, g.sh_1x.z)
+        push_f64_space(mut out, g.sh_1y.x)
+        push_f64_space(mut out, g.sh_1y.y)
+        push_f64_space(mut out, g.sh_1y.z)
+        push_f64_space(mut out, g.sh_1z.x)
+        push_f64_space(mut out, g.sh_1z.y)
+        push_f64_fmt(mut out, g.sh_1z.z)
+        out.push_byte(B_LF)
+    }
+    bytes_to_str(out)
+}
+
+priv fn is_hws(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_CR
+}
+
+priv fn span_eq(bytes: [u8], sp: std.bytes.Span, lit: str) -> bool {
+    let lb: [u8] = lit
+    let n = sp.len.to_u64()
+    let off = sp.off.to_u64()
+    if n != lb.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if bytes[off + i] != lb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn span_to_str(bytes: [u8], sp: std.bytes.Span) -> Result<str, GaussianSplatError> {
+    let n = sp.len.to_u64()
+    if n == 0u64 {
+        return .Ok("")
+    }
+    let off = sp.off.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(bytes[off + i])
+    }
+    bytes_to_str(out)
+}
+
+priv fn split_line_tokens(bytes: [u8], start: u64, end: u64) -> Vec<std.bytes.Span> {
+    let toks: Vec<std.bytes.Span> = []
+    let i = start
+    while i < end {
+        while i < end && is_hws(bytes[i]) {
+            i += 1u64
+        }
+        if i >= end {
+            break
+        }
+        let s = i
+        while i < end && !is_hws(bytes[i]) {
+            i += 1u64
+        }
+        toks.push(std.bytes.Span { off: s.to_u32(), len: (i - s).to_u32() })
+    }
+    move toks
+}
+
+priv fn parse_u64_span(bytes: [u8], sp: std.bytes.Span) -> Result<u64, GaussianSplatError> {
+    if sp.len == 0u32 {
+        return .Err(.InvalidPly)
+    }
+    let s = span_to_str(bytes, sp)?
+    try {
+        .Ok(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidPly),
+        std.Overflow { .. } => .Err(.TooManySplats),
+    }
+}
+
+priv fn parse_f64_span(bytes: [u8], sp: std.bytes.Span) -> Result<f64, GaussianSplatError> {
+    if sp.len == 0u32 {
+        return .Err(.InvalidPly)
+    }
+    let s = span_to_str(bytes, sp)?
+    let v = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidPly),
+    }
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(v)
+}
+
+priv fn next_line_end(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() && bytes[i] != B_LF {
+        i += 1u64
+    }
+    i
+}
+
+// Property codes for PLY vertex columns.
+priv const PROP_IGNORE: u64 = 0u64
+priv const PROP_X: u64 = 1u64
+priv const PROP_Y: u64 = 2u64
+priv const PROP_Z: u64 = 3u64
+priv const PROP_SX: u64 = 4u64
+priv const PROP_SY: u64 = 5u64
+priv const PROP_SZ: u64 = 6u64
+priv const PROP_RW: u64 = 7u64
+priv const PROP_RX: u64 = 8u64
+priv const PROP_RY: u64 = 9u64
+priv const PROP_RZ: u64 = 10u64
+priv const PROP_OPACITY: u64 = 11u64
+priv const PROP_DC0: u64 = 12u64
+priv const PROP_DC1: u64 = 13u64
+priv const PROP_DC2: u64 = 14u64
+priv const PROP_R0: u64 = 15u64
+priv const PROP_R1: u64 = 16u64
+priv const PROP_R2: u64 = 17u64
+priv const PROP_R3: u64 = 18u64
+priv const PROP_R4: u64 = 19u64
+priv const PROP_R5: u64 = 20u64
+priv const PROP_R6: u64 = 21u64
+priv const PROP_R7: u64 = 22u64
+priv const PROP_R8: u64 = 23u64
+priv const PROP_RED: u64 = 24u64
+priv const PROP_GREEN: u64 = 25u64
+priv const PROP_BLUE: u64 = 26u64
+
+priv fn classify_ply_prop(bytes: [u8], sp: std.bytes.Span) -> u64 {
+    if span_eq(bytes, sp, "x") { return PROP_X }
+    if span_eq(bytes, sp, "y") { return PROP_Y }
+    if span_eq(bytes, sp, "z") { return PROP_Z }
+    if span_eq(bytes, sp, "scale_0") { return PROP_SX }
+    if span_eq(bytes, sp, "scale_1") { return PROP_SY }
+    if span_eq(bytes, sp, "scale_2") { return PROP_SZ }
+    if span_eq(bytes, sp, "rot_0") { return PROP_RW }
+    if span_eq(bytes, sp, "rot_1") { return PROP_RX }
+    if span_eq(bytes, sp, "rot_2") { return PROP_RY }
+    if span_eq(bytes, sp, "rot_3") { return PROP_RZ }
+    if span_eq(bytes, sp, "opacity") { return PROP_OPACITY }
+    if span_eq(bytes, sp, "f_dc_0") { return PROP_DC0 }
+    if span_eq(bytes, sp, "f_dc_1") { return PROP_DC1 }
+    if span_eq(bytes, sp, "f_dc_2") { return PROP_DC2 }
+    if span_eq(bytes, sp, "f_rest_0") { return PROP_R0 }
+    if span_eq(bytes, sp, "f_rest_1") { return PROP_R1 }
+    if span_eq(bytes, sp, "f_rest_2") { return PROP_R2 }
+    if span_eq(bytes, sp, "f_rest_3") { return PROP_R3 }
+    if span_eq(bytes, sp, "f_rest_4") { return PROP_R4 }
+    if span_eq(bytes, sp, "f_rest_5") { return PROP_R5 }
+    if span_eq(bytes, sp, "f_rest_6") { return PROP_R6 }
+    if span_eq(bytes, sp, "f_rest_7") { return PROP_R7 }
+    if span_eq(bytes, sp, "f_rest_8") { return PROP_R8 }
+    if span_eq(bytes, sp, "red") || span_eq(bytes, sp, "r") { return PROP_RED }
+    if span_eq(bytes, sp, "green") || span_eq(bytes, sp, "g") { return PROP_GREEN }
+    if span_eq(bytes, sp, "blue") || span_eq(bytes, sp, "b") { return PROP_BLUE }
+    PROP_IGNORE
+}
+
+pub fn parse_splats_ply_ascii(text: str) -> Result<SplatScene, GaussianSplatError> {
+    let bytes: [u8] = text
+    if bytes.len() == 0u64 || bytes.len() > MAX_PLY_BYTES {
+        return .Err(.InvalidPly)
+    }
+    let pos = 0u64
+    let seen_magic = false
+    let seen_format = false
+    let seen_vertex = false
+    let in_vertex = false
+    let ended_header = false
+    let vertex_count = 0u64
+    let props: Vec<u64> = []
+    let has_x = false
+    let has_y = false
+    let has_z = false
+    let has_dc = false
+    let has_rgb = false
+
+    while pos < bytes.len() {
+        let line_end = next_line_end(bytes, pos)
+        let toks = split_line_tokens(bytes, pos, line_end)
+        pos = if line_end < bytes.len() { line_end + 1u64 } else { bytes.len() }
+        if toks.len() == 0u64 {
+            continue
+        }
+        if !seen_magic {
+            if toks.len() != 1u64 || !span_eq(bytes, toks[0u64], "ply") {
+                return .Err(.InvalidPly)
+            }
+            seen_magic = true
+            continue
+        }
+        if span_eq(bytes, toks[0u64], "comment") {
+            continue
+        }
+        if span_eq(bytes, toks[0u64], "format") {
+            if toks.len() != 3u64 || !span_eq(bytes, toks[1u64], "ascii") || !span_eq(bytes, toks[2u64], "1.0") {
+                return .Err(.InvalidPly)
+            }
+            seen_format = true
+            continue
+        }
+        if span_eq(bytes, toks[0u64], "element") {
+            if toks.len() != 3u64 {
+                return .Err(.InvalidPly)
+            }
+            if span_eq(bytes, toks[1u64], "vertex") {
+                if seen_vertex {
+                    return .Err(.InvalidPly)
+                }
+                let cnt = parse_u64_span(bytes, toks[2u64])?
+                if cnt > MAX_SPLATS {
+                    return .Err(.TooManySplats)
+                }
+                vertex_count = cnt
+                seen_vertex = true
+                in_vertex = true
+            } else {
+                in_vertex = false
+            }
+            continue
+        }
+        if span_eq(bytes, toks[0u64], "property") {
+            if toks.len() < 3u64 {
+                return .Err(.InvalidPly)
+            }
+            if in_vertex {
+                if span_eq(bytes, toks[1u64], "list") {
+                    return .Err(.InvalidPly)
+                }
+                let kind = classify_ply_prop(bytes, toks[2u64])
+                if kind == PROP_X { has_x = true }
+                if kind == PROP_Y { has_y = true }
+                if kind == PROP_Z { has_z = true }
+                if kind == PROP_DC0 || kind == PROP_DC1 || kind == PROP_DC2 { has_dc = true }
+                if kind == PROP_RED || kind == PROP_GREEN || kind == PROP_BLUE { has_rgb = true }
+                props.push(kind)
+            }
+            continue
+        }
+        if span_eq(bytes, toks[0u64], "end_header") {
+            ended_header = true
+            break
+        }
+        return .Err(.InvalidPly)
+    }
+
+    if !seen_magic || !seen_format || !seen_vertex || !ended_header || !has_x || !has_y || !has_z || props.len() == 0u64 {
+        return .Err(.InvalidPly)
+    }
+
+    let scene = SplatScene.new()
+    let parsed = 0u64
+    let ncols = props.len()
+    while parsed < vertex_count {
+        if pos >= bytes.len() {
+            return .Err(.InvalidPly)
+        }
+        let line_end = next_line_end(bytes, pos)
+        let toks = split_line_tokens(bytes, pos, line_end)
+        pos = if line_end < bytes.len() { line_end + 1u64 } else { bytes.len() }
+        if toks.len() == 0u64 {
+            continue
+        }
+        if toks.len() != ncols {
+            return .Err(.InvalidPly)
+        }
+        let px = 0.0f64
+        let py = 0.0f64
+        let pz = 0.0f64
+        let sx = 0.05f64
+        let sy = 0.05f64
+        let sz = 0.05f64
+        let rw = 1.0f64
+        let rx = 0.0f64
+        let ry = 0.0f64
+        let rz = 0.0f64
+        let opacity = 1.0f64
+        let dc0 = 0.0f64
+        let dc1 = 0.0f64
+        let dc2 = 0.0f64
+        let r0 = 0.0f64
+        let r1 = 0.0f64
+        let r2 = 0.0f64
+        let r3 = 0.0f64
+        let r4 = 0.0f64
+        let r5 = 0.0f64
+        let r6 = 0.0f64
+        let r7 = 0.0f64
+        let r8 = 0.0f64
+        let col_r = 0.5f64
+        let col_g = 0.5f64
+        let col_b = 0.5f64
+
+        for c in 0u64..ncols {
+            let v = parse_f64_span(bytes, toks[c])?
+            let k = props[c]
+            if k == PROP_X { px = v }
+            else if k == PROP_Y { py = v }
+            else if k == PROP_Z { pz = v }
+            else if k == PROP_SX { sx = v }
+            else if k == PROP_SY { sy = v }
+            else if k == PROP_SZ { sz = v }
+            else if k == PROP_RW { rw = v }
+            else if k == PROP_RX { rx = v }
+            else if k == PROP_RY { ry = v }
+            else if k == PROP_RZ { rz = v }
+            else if k == PROP_OPACITY { opacity = v }
+            else if k == PROP_DC0 { dc0 = v }
+            else if k == PROP_DC1 { dc1 = v }
+            else if k == PROP_DC2 { dc2 = v }
+            else if k == PROP_R0 { r0 = v }
+            else if k == PROP_R1 { r1 = v }
+            else if k == PROP_R2 { r2 = v }
+            else if k == PROP_R3 { r3 = v }
+            else if k == PROP_R4 { r4 = v }
+            else if k == PROP_R5 { r5 = v }
+            else if k == PROP_R6 { r6 = v }
+            else if k == PROP_R7 { r7 = v }
+            else if k == PROP_R8 { r8 = v }
+            else if k == PROP_RED { col_r = if v > 1.0f64 { v / 255.0f64 } else { v } }
+            else if k == PROP_GREEN { col_g = if v > 1.0f64 { v / 255.0f64 } else { v } }
+            else if k == PROP_BLUE { col_b = if v > 1.0f64 { v / 255.0f64 } else { v } }
+        }
+
+        let sh_dc = if has_dc {
+            Vec3.new(dc0, dc1, dc2)
+        } else if has_rgb {
+            sh_dc_from_rgb(Vec3.new(col_r, col_g, col_b))
+        } else {
+            Vec3.zero()
+        }
+        let rgb = if has_dc {
+            rgb_from_sh_dc(sh_dc)
+        } else {
+            Vec3.clamp01(Vec3.new(col_r, col_g, col_b))
+        }
+        let g = validate_gaussian(Gaussian3D {
+            pos: Vec3.new(px, py, pz),
+            scale: Vec3.new(sx, sy, sz),
+            rot: Quat.new(rw, rx, ry, rz),
+            opacity: opacity,
+            color_rgb: rgb,
+            sh_dc: sh_dc,
+            sh_1x: Vec3.new(r0, r1, r2),
+            sh_1y: Vec3.new(r3, r4, r5),
+            sh_1z: Vec3.new(r6, r7, r8),
+        })?
+        SplatScene.add_gaussian(mut scene, g)?
+        parsed += 1u64
+    }
+    .Ok(move scene)
+}
+
+@derive(Copy)
+pub struct ImageLossMetrics {
+    pub l1: f64,
+    pub mse: f64,
+    pub psnr_db: f64,
+    pub pixel_count: u64,
+}
+
+pub fn compute_psnr_and_l1(rendered_rgba: [u8], target_rgba: [u8]) -> Result<ImageLossMetrics, GaussianSplatError> {
+    let n = rendered_rgba.len()
+    if n == 0u64 || n != target_rgba.len() || (n % 4u64) != 0u64 {
+        return .Err(.BufferSizeMismatch)
+    }
+    let pixel_count = n / 4u64
+    let sum_l1 = 0.0f64
+    let sum_sq = 0.0f64
+    let inv255 = 1.0f64 / 255.0f64
+    for i in 0u64..pixel_count {
+        let off = i * 4u64
+        for c in 0u64..3u64 {
+            let a = rendered_rgba[off + c].to_f64() * inv255
+            let b = target_rgba[off + c].to_f64() * inv255
+            let d = a - b
+            sum_l1 += std.f64.abs(d)
+            sum_sq += d * d
+        }
+    }
+    let denom = (pixel_count * 3u64).to_f64()
+    let l1 = sum_l1 / denom
+    let mse = sum_sq / denom
+    let psnr_db = if mse <= 1.0e-12f64 {
+        PSNR_IDENTICAL_DB
+    } else {
+        10.0f64 * std.f64.ln(1.0f64 / mse) / LN10_F64
+    }
+    .Ok(ImageLossMetrics {
+        l1: l1,
+        mse: mse,
+        psnr_db: psnr_db,
+        pixel_count: pixel_count,
+    })
+}
+
+pub fn l1_rgb_grad(rendered_rgb: Vec3, target_rgb: Vec3) -> Vec3 {
+    let gx = if rendered_rgb.x > target_rgb.x { 1.0f64 / 3.0f64 } else if rendered_rgb.x < target_rgb.x { -1.0f64 / 3.0f64 } else { 0.0f64 }
+    let gy = if rendered_rgb.y > target_rgb.y { 1.0f64 / 3.0f64 } else if rendered_rgb.y < target_rgb.y { -1.0f64 / 3.0f64 } else { 0.0f64 }
+    let gz = if rendered_rgb.z > target_rgb.z { 1.0f64 / 3.0f64 } else if rendered_rgb.z < target_rgb.z { -1.0f64 / 3.0f64 } else { 0.0f64 }
+    Vec3.new(gx, gy, gz)
+}
+
+pub struct RenderStats {
+    pub total_splats: u64,
+    pub visible_splats: u64,
+    pub culled_splats: u64,
+    pub width: u64,
+    pub height: u64,
+    pub mean_radius_px: f64,
+    pub max_radius_px: f64,
+    pub min_depth: f64,
+    pub max_depth: f64,
+}
+
+pub fn compute_render_stats(scene: SplatScene, cam: PinholeCamera) -> Result<RenderStats, GaussianSplatError> {
+    let total = scene.splats.len()
+    let projected = project_and_sort_scene(scene, cam)?
+    let visible = projected.len()
+    let culled = total - visible
+    let sum_rad = 0.0f64
+    let max_rad = 0.0f64
+    let min_d = if visible > 0u64 { projected[0u64].depth } else { 0.0f64 }
+    let max_d = if visible > 0u64 { projected[visible - 1u64].depth } else { 0.0f64 }
+    for i in 0u64..visible {
+        let r = projected[i].radius_px
+        sum_rad += r
+        if r > max_rad {
+            max_rad = r
+        }
+    }
+    let mean_rad = if visible > 0u64 { sum_rad / visible.to_f64() } else { 0.0f64 }
+    .Ok(RenderStats {
+        total_splats: total,
+        visible_splats: visible,
+        culled_splats: culled,
+        width: cam.width,
+        height: cam.height,
+        mean_radius_px: mean_rad,
+        max_radius_px: max_rad,
+        min_depth: min_d,
+        max_depth: max_d,
+    })
+}
+
+pub fn render_stats_json(scene: SplatScene, cam: PinholeCamera) -> Result<str, GaussianSplatError> {
+    let st = compute_render_stats(scene, cam)?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"total_splats\":")
+    out.push_u64(st.total_splats)
+    out.push_str(",\"visible_splats\":")
+    out.push_u64(st.visible_splats)
+    out.push_str(",\"culled_splats\":")
+    out.push_u64(st.culled_splats)
+    out.push_str(",\"width\":")
+    out.push_u64(st.width)
+    out.push_str(",\"height\":")
+    out.push_u64(st.height)
+    out.push_str(",\"mean_radius_px\":")
+    push_f64_fmt(mut out, st.mean_radius_px)
+    out.push_str(",\"max_radius_px\":")
+    push_f64_fmt(mut out, st.max_radius_px)
+    out.push_str(",\"min_depth\":")
+    push_f64_fmt(mut out, st.min_depth)
+    out.push_str(",\"max_depth\":")
+    push_f64_fmt(mut out, st.max_depth)
+    out.push_str("}")
+    bytes_to_str(out)
+}
+
+pub fn fnv1a_bytes(data: [u8]) -> u64 {
+    let h = FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()).wrapping_mul(FNV64_PRIME)
+    }
+    h
+}
