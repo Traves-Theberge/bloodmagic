@@ -76,7 +76,11 @@ function parseArgs(argv) {
       else if (i + 1 < argv.length && /^(true|false|0|1)$/i.test(argv[i + 1])) opts.noMp4 = parseBoolArg(argv[++i], false);
       else opts.noMp4 = true;
     } else if (key === "chrome") opts.chrome = nextVal();
-    else if (key === "lint-wgsl") opts.lintWgsl = nextVal();
+    else if (key === "craft-gate") {
+      if (hasInline) opts.craftGate = parseBoolArg(arg.slice(eq + 1), false);
+      else if (i + 1 < argv.length && /^(true|false|0|1)$/i.test(argv[i + 1])) opts.craftGate = parseBoolArg(argv[++i], false);
+      else opts.craftGate = true;
+    } else if (key === "lint-wgsl") opts.lintWgsl = nextVal();
     else if (key === "help") opts.help = true;
     else throw new Error(`Unknown flag: --${key}`);
   }
@@ -86,7 +90,7 @@ function parseArgs(argv) {
 function usage() {
   console.error(
     "Usage: node scripts/eval_visual_craft.mjs --study <id> --ref <ref.jpg> --out <dir> --iter <tag> " +
-    "[--frames 90 --fps 30 --no-mp4=false] | --lint-wgsl <file.wgsl>"
+    "[--frames 90 --fps 30 --no-mp4=false --craft-gate] | --lint-wgsl <file.wgsl>"
   );
 }
 
@@ -307,6 +311,8 @@ async function main() {
   const endIdx = opts.frames - 1;
   const mp4Path = opts.noMp4 ? null : path.join(outDir, `${slug}_${opts.iter}.mp4`);
   const errs = [];
+  const craftRefPath = path.join(tmpProfile, "craft_ref.rgba");
+  const craftRenPath = path.join(tmpProfile, "craft_ren.rgba");
   const allowedUploads = new Set([
     `hdr_${opts.iter}_${slug}.png`,
     `compare_${opts.iter}_${slug}.png`,
@@ -334,6 +340,19 @@ async function main() {
           }
           const body = await readBody(req);
           fs.writeFileSync(path.join(outDir, name), body);
+          res.writeHead(200);
+          res.end("ok");
+          return;
+        }
+        if (req.method === "POST" && reqUrl.pathname === "/__craft_rgba") {
+          const kind = reqUrl.searchParams.get("kind") || "";
+          if (kind !== "ref" && kind !== "ren") {
+            res.writeHead(400);
+            res.end("Invalid craft rgba kind");
+            return;
+          }
+          const body = await readBody(req);
+          fs.writeFileSync(kind === "ref" ? craftRefPath : craftRenPath, body);
           res.writeHead(200);
           res.end("ok");
           return;
@@ -473,6 +492,16 @@ async function main() {
       if (!ev) throw new Error("__readbackGpu returned null at evalSize");
       const diff = window.__evalDiffRaw(refData, ev.data, ${evalW}, ${evalH});
       if (!diff.ok) throw new Error("vc_eval_diff failed");
+      if (${opts.craftGate ? "true" : "false"}) {
+        const refBytes = new Uint8Array(refData.buffer, refData.byteOffset, refData.byteLength);
+        const renBytes = ev.data instanceof Uint8ClampedArray
+          ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+          : new Uint8Array(ev.data);
+        const r1 = await fetch("/__craft_rgba?kind=ref", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: refBytes });
+        if (!r1.ok) throw new Error("Craft ref upload failed: HTTP " + r1.status);
+        const r2 = await fetch("/__craft_rgba?kind=ren", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: renBytes });
+        if (!r2.ok) throw new Error("Craft render upload failed: HTTP " + r2.status);
+      }
 
       const renC = rgbaToCanvas(ev.data, ${evalW}, ${evalH});
       const hmC = rgbaToCanvas(diff.hm, ${evalW}, ${evalH});
@@ -580,7 +609,23 @@ async function main() {
     fs.writeFileSync(metricsPath, JSON.stringify(metrics, null, 2) + "\n");
     console.log(JSON.stringify(metrics));
 
-    if (opts.noMp4) {
+    if (opts.craftGate) {
+      const cropOutPath = path.join(outDir, `crop_hero_2x_${opts.iter}_${slug}.png`);
+      const craftRes = runBloodTool([
+        "--check-craft",
+        "--render", craftRenPath,
+        "--ref", craftRefPath,
+        "--render-size", `${evalW}x${evalH}`,
+        "--ref-size", `${evalW}x${evalH}`,
+        "--metrics", metricsPath,
+        "--crop-out", cropOutPath,
+      ]);
+      if (craftRes.stdout) process.stdout.write(craftRes.stdout);
+      if (craftRes.status !== 0) {
+        const msg = (craftRes.stderr || craftRes.stdout || "").trim() || `exit ${craftRes.status ?? 1}`;
+        throw new Error(`Craft gate failed: ${msg}`);
+      }
+    } else if (opts.noMp4) {
       if (errs.length > 0) {
         throw new Error(`Console/WebGPU validation errors detected (${errs.length}): ${errs[0]}`);
       }
