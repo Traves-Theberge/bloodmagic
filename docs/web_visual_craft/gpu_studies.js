@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24 || id === 25 || id === 26 || id === 27 || id === 28) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19 || id === 20 || id === 21 || id === 22 || id === 23 || id === 24 || id === 25 || id === 26 || id === 27 || id === 28 || id === 29) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -2861,6 +2861,47 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 29 GPU load failed:", e); }
+
+  // Study 30 (id=29): Crimson Sigil Codex (4x4 carved obsidian grimoire of 16 original analytic SDF seals + drifting ash embers)
+  try {
+    const code = await fetchWgsl("./study_30_crimson_sigil_codex.wgsl");
+    const codexPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_codex", stdlib: true, label: "s30-codex" });
+    const emberPipe = stage.createPipeline(code, { vsEntry: "vs_ember", fsEntry: "fs_ember", stdlib: true, additive: true, label: "s30-ember" });
+    let cached = null, codexBG = null, emberBG = null;
+    registry.set(29, {
+      gpu: [648, 720],
+      gpuHi: [900, 1000],
+      evalSize: [450, 500],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0024,
+        selectiveBloom: true,
+        bloomThreshold: 0.90,
+        bloomStrength: 0.24,
+        caStrength: 0.00032,
+        exposure: 0.98,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          codexBG = dev.createBindGroup({ layout: codexPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: sceneView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0.00025, g: 0.00024, b: 0.00032, a: 0.0 },
+          }],
+        });
+        p.setPipeline(codexPipe); p.setBindGroup(0, codexBG); p.draw(3);
+        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 110);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 30 GPU load failed:", e); }
 
   return registry;
 }
