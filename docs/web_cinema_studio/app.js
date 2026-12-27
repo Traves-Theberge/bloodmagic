@@ -712,13 +712,12 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
     bindEvents();
     updateButtons();
 
     try {
-      const resp = await fetch("cinema_studio.wasm");
+      const [resp] = await Promise.all([fetch("cinema_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await resp.arrayBuffer();
       wasmBytes = bytes.byteLength;

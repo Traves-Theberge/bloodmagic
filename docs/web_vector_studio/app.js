@@ -36,8 +36,7 @@ const ICONS = [
 
 (async () => {
   const {palette} = StudioUI;
-  await StudioUI.loadFonts();
-  const res = await fetch("vector_studio.wasm");
+  const [res] = await Promise.all([fetch("vector_studio.wasm"), StudioUI.loadFonts()]);
   const bytes = await res.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;
