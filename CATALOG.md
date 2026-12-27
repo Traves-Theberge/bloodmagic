@@ -1,6 +1,6 @@
 # Package catalog
 
-434 libraries and 10 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+436 libraries and 11 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-82 packages in `libs/ui`: components, editors, charts and complete workspaces.
+84 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -385,6 +385,8 @@
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
+| [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
+| [`bm_strata_view`](libs/ui/bm_strata_view/) | App | Orbit a survey, follow equipment and print spatial sections |
 | [`bm_section_view`](libs/ui/bm_section_view/) | App | Terrain, path and point-cloud sections |
 | [`bm_point_view`](libs/ui/bm_point_view/) | App | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | App | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
@@ -564,7 +566,7 @@
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Core | Station series, LiDAR and radar geometry |
 | [`bm_field_data`](libs/maps/bm_field_data/) | App | Radar volumes and station observations |
-| [`bm_laz`](libs/maps/bm_laz/) | Core | Compressed LAZ point clouds |
+| [`bm_laz`](libs/maps/bm_laz/) | Core | Stream LASzip records and decode COPC nodes |
 | [`bm_point_cloud`](libs/maps/bm_point_cloud/) | Core | LAS and LAZ sampling, selection and export |
 | [`bm_cloud_section`](libs/maps/bm_cloud_section/) | App | Cross sections through point clouds |
 | [`bm_route_profile`](libs/maps/bm_route_profile/) | App | GPX and GeoJSON routes with elevation |
@@ -606,7 +608,7 @@
 
 ## Integration and tools
 
-13 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+14 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -629,4 +631,5 @@
 | [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Tool | Compile WGSL to Metal, SPIR-V and HLSL |
 | [`bm_benchmark`](tools/bm_benchmark/) | Tool | Shared workloads for native and WASM comparisons |
 | [`bm_measure`](tools/bm_measure/) | Tool | Native timing runner for those workloads |
+| [`bm_wasm_limit`](tools/bm_wasm_limit/) | Tool | Set a memory limit on standalone Blood WebAssembly workers |
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |

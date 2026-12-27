@@ -4,33 +4,66 @@ namespace bm_laz
 // LASzip and laz-rs 0.14.0, with checked buffers and bounded models.
 // See NOTICE and LICENSE-APACHE in this package for attribution.
 
+// Cumulative probabilities use 15 bits. After rescaling there are at most
+// 32,768 observations. The largest 516-symbol GPS model can add at
+// most (516 + 6) * 8 before the next refresh, so counts fit in u16.
+@derive(Copy)
+struct Interval {count:u16,lower:u16}
+
 struct Distribution {
-    counts:Vec<u32>
-    lower:Vec<u32>
+    // Share one allocation between the n adaptive symbols and the
+    // optional lookup table. For each lookup cell, lower is the first
+    // candidate symbol and count is the number of candidates.
+    bins:Vec<Interval>
     cycle:u32 = 0
     remaining:u32 = 0
     total:u32 = 0
+    shift:u32 = 0
 }
 
 // Contexts such as the previous classification often occur only once within
 // a chunk. Allocate a model on first use, retaining counts between symbols.
-fn Distribution.empty() -> Distribution {Distribution {counts:[],lower:[]}}
+fn Distribution.empty() -> Distribution {Distribution {bins:[]}}
 
-fn Distribution.refresh(mut m:Distribution) {
-    let n=m.counts.len()
+// Aim for two symbols per lookup cell. Small alphabets are cheap to
+// search directly. Resolve the shift once, on first use of the model.
+fn shift_for(n:u64) -> u32 {
+    if n>=256 {return 8}
+    if n>=128 {return 9}
+    if n>=64 {return 10}
+    if n>=32 {return 11}
+    if n>=16 {return 12}
+    0
+}
+
+@inline(never)
+fn Distribution.refresh(mut m:Distribution,n:u64) {
     if m.total>32768 {
         m.total=0
         for i in 0u64..n {
-            let v=(m.counts[i]+1)>>1u32
-            m.counts[i]=v
+            let v=(m.bins[i].count.to_u32()+1)>>1u32
+            m.bins[i].count=v.to_u16()
             m.total+=v
         }
     }
     let step=2147483648u32/m.total
     let sum=0u32
     for i in 0u64..n {
-        m.lower[i]=(sum*step)>>16u32
-        sum+=m.counts[i]
+        m.bins[i].lower=((sum*step)>>16u32).to_u16()
+        sum+=m.bins[i].count.to_u32()
+    }
+    // Visit each edge once. A symbol crossing a cell boundary must
+    // appear on both sides. An edge exactly on it starts the next cell.
+    if m.shift!=0 {
+        let shift=m.shift
+        let next=0u64
+        for i in n..m.bins.len() {
+            let first=next
+            let stop=(i+1-n).to_u32()<<shift
+            while next+1<n && m.bins[next+1].lower.to_u32()<stop {next+=1}
+            m.bins[i]=Interval {lower:first.to_u16(),count:(next+1-first).to_u16()}
+            if next+1<n && m.bins[next+1].lower.to_u32()==stop {next+=1}
+        }
     }
     let limit=(n.to_u32()+6)*8
     let next=(m.cycle*5)>>2u32
@@ -38,17 +71,20 @@ fn Distribution.refresh(mut m:Distribution) {
     m.remaining=m.cycle
 }
 
+@inline(never)
 fn Distribution.init(mut m:Distribution,n:u64) {
-    m.counts=Vec.filled(n,1u32)
-    m.lower=Vec.filled(n,0u32)
+    let shift=shift_for(n)
+    m.shift=shift
+    let size=if shift==0 {0u64} else {32768u64>>shift.to_u64()}
+    m.bins=Vec.filled(n+size,Interval {count:1,lower:0})
     m.total=n.to_u32()
-    m.refresh()
+    m.refresh(n)
     m.cycle=(n.to_u32()+6)>>1u32
     m.remaining=m.cycle
 }
 
 fn models(n:u64) -> Vec<Distribution> {
-    let v:Vec<Distribution> = []
+    let v:Vec<Distribution> = Vec.with_capacity(n)
     for i in 0u64..n {v.push(Distribution.empty())}
     move v
 }
@@ -91,6 +127,7 @@ fn Decoder.open(b:[u8],at:u64,end:u64) -> Decoder fails {Error} {
     Decoder {next:at+4,end,value:v}
 }
 
+@inline(always)
 fn Decoder.fill(mut d:Decoder,b:[u8]) fails {Error} {
     while d.span<16777216 {
         if d.next>=d.end {fail Error.Truncated}
@@ -100,29 +137,41 @@ fn Decoder.fill(mut d:Decoder,b:[u8]) fails {Error} {
     }
 }
 
+@inline(always)
 fn Decoder.symbol(mut d:Decoder,b:[u8],mut m:Distribution,n:u64) -> u32 fails {Error} {
     if m.total==0 {m.init(n)}
     let factor=d.span>>15u32
     let lo=0u64
     let hi=n
-    let a=0u32
-    let z=d.span
+    let code=d.value/factor
+    if m.shift!=0 {
+        // The original span can have a remainder after dividing by
+        // 32768. That tail belongs to the last symbol.
+        let j=n+(code>>m.shift).to_u64()
+        if j<m.bins.len() {
+            let group=m.bins[j]
+            lo=group.lower.to_u64()
+            hi=lo+group.count.to_u64()
+        } else {lo=n-1}
+    }
     while hi-lo>1 {
         let j=(lo+hi)>>1u64
-        let edge=m.lower[j]*factor
-        if edge>d.value {hi=j;z=edge}
-        else {lo=j;a=edge}
+        if m.bins[j].lower.to_u32()>code {hi=j}
+        else {lo=j}
     }
+    let a=m.bins[lo].lower.to_u32()*factor
+    let z=if hi==n {d.span} else {m.bins[hi].lower.to_u32()*factor}
     d.span=z-a
     d.value-=a
     if d.span<16777216 {d.fill(b)?}
-    m.counts[lo]+=1
+    m.bins[lo].count+=1
     m.total+=1
     m.remaining-=1
-    if m.remaining==0 {m.refresh()}
+    if m.remaining==0 {m.refresh(n)}
     lo.to_u32()
 }
 
+@inline(always)
 fn Decoder.bit(mut d:Decoder,b:[u8],mut m:Bit) -> u32 fails {Error} {
     let edge=m.split*(d.span>>13u32)
     let v=if d.value>=edge {
@@ -140,6 +189,7 @@ fn Decoder.bit(mut d:Decoder,b:[u8],mut m:Bit) -> u32 fails {Error} {
     v
 }
 
+@inline(always)
 fn Decoder.raw(mut d:Decoder,b:[u8],bits:u32) -> u32 fails {Error} {
     let span=d.span>>bits
     let v=d.value/span
@@ -150,6 +200,7 @@ fn Decoder.raw(mut d:Decoder,b:[u8],bits:u32) -> u32 fails {Error} {
     v
 }
 
+@inline(always)
 fn Decoder.bits(mut d:Decoder,b:[u8],bits:u32) -> u32 fails {Error} {
     if bits<=19 {return d.raw(b,bits)?}
     let lower=d.raw(b,16)?

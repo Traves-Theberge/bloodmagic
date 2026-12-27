@@ -1,0 +1,90 @@
+namespace bm_wasm_limit
+
+// Blood 0.0.24 emits a single wasm32 memory with no maximum. Add one
+// after linking. Accept only that layout. A linker change should fail
+// the build rather than silently changing a worker's memory budget.
+@derive(Copy)
+enum Error { Format }
+
+fn number(data:[u8],mut at:u64) -> u64 fails {Error} {
+    let value=0u64
+    for i in 0u64..5 {
+        if at>=data.len() {fail Error.Format}
+        let b=data[at]
+        at+=1
+        if i==4 && b>15 {fail Error.Format}
+        value|=(b&127).to_u64()<<(i*7)
+        if b<128 {return value}
+    }
+    fail Error.Format
+}
+
+fn append(mut out:Vec<u8>,value:u64) {
+    let v=value
+    while v>=128 {
+        out.push((128|(v&127)).to_u8())
+        v=v>>7u64
+    }
+    out.push(v.to_u8())
+}
+
+fn limit(data:[u8],pages:u64) -> Vec<u8> fails {Error} {
+    let magic=[0u8,97,115,109,1,0,0,0]
+    if pages==0 || pages>65536 || data.len()<8 {fail Error.Format}
+    for i in 0u64..8 {if magic[i]!=data[i] {fail Error.Format}}
+    let out:Vec<u8>=[]
+    let at=8u64
+    let last=0u64
+    while at<data.len() {
+        let begin=at
+        let id=data[at]
+        at+=1
+        let size=number(data,mut at)?
+        if size>data.len()-at {fail Error.Format}
+        let end=at+size
+        // A standalone worker must not depend on any imported symbol.
+        if id==2 && (number(data,mut at)?!=0 || at!=end) {fail Error.Format}
+        if id==5 {
+            if last!=0 || number(data,mut at)?!=1 || number(data,mut at)?!=0 {fail Error.Format}
+            let initial=number(data,mut at)?
+            if initial>pages || at!=end {fail Error.Format}
+            let body:Vec<u8>=[1,1]
+            append(mut body,initial)
+            append(mut body,pages)
+            for i in 0u64..begin {out.push(data[i])}
+            out.push(5)
+            append(mut out,body.len())
+            for b in body {out.push(b)}
+            last=end
+        }
+        at=end
+    }
+    if last==0 {fail Error.Format}
+    for i in last..data.len() {out.push(data[i])}
+    move out
+}
+
+pub fn main() -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+    let args=std.os.args()
+    if args.len()!=3 {
+        std.sys.Stdio.eprintln("Usage: bm_wasm_limit INPUT.wasm OUTPUT.wasm MAX_PAGES")
+        return 2
+    }
+    let pages=try {std.num.parse_u64(args[2])?} catch {_=>{
+        std.sys.Stdio.eprintln("MAX_PAGES must be a whole number from 1 to 65536.")
+        return 2
+    }}
+    let .Ok(src)=try std.sys.Fs.read(args[0]) else {
+        std.sys.Stdio.eprintln("Cannot read input module.")
+        return 1
+    }
+    let .Ok(out)=try limit(src,pages) else {
+        std.sys.Stdio.eprintln("Expected a standalone worker with a single uncapped wasm32 memory within the requested page budget.")
+        return 1
+    }
+    try {std.sys.Fs.write_atomic(args[1],out)?} catch {_=>{
+        std.sys.Stdio.eprintln("Cannot write bounded module.")
+        return 1
+    }}
+    0
+}

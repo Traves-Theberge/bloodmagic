@@ -1,31 +1,20 @@
 #!/bin/sh
-# Optional compressed point reader. The normal survey only needs Blood.
-# Install the wasm32-unknown-unknown target for the active Rust toolchain.
+# Rebuild the disposable Atlas worker and cap it at 4096 × 64 KiB.
 set -eu
 cd "$(dirname "$0")/.."
-target="${CARGO_TARGET_DIR:-$PWD/rust/map-laz/target}"
-# Panic locations otherwise embed absolute build paths, even after stripping.
-sep=$(printf '\037')
-flags=${CARGO_ENCODED_RUSTFLAGS:-$(printf '%s' "${RUSTFLAGS:-}" | tr ' ' '\037')}
-flags="${flags:+$flags$sep}-Clink-arg=--max-memory=268435456"
-flags="$flags$sep--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"
-export CARGO_ENCODED_RUSTFLAGS="$flags$sep--remap-path-prefix=$PWD=."
-cargo build --manifest-path rust/map-laz/Cargo.toml --target-dir "$target" \
-  --target wasm32-unknown-unknown --release --locked
-module="$target/wasm32-unknown-unknown/release/map_laz.wasm"
-node -e '
-const bytes = require("node:fs").readFileSync(process.argv[1]);
-for (const dir of [process.cwd(), process.env.HOME, process.env.CARGO_HOME]) {
-  if (dir && dir.startsWith("/") && dir !== "/" && bytes.includes(dir + "/")) {
-    throw Error("Unexpected build path in LAZ module");
-  }
-}
-const mod = new WebAssembly.Module(bytes);
-if (WebAssembly.Module.imports(mod).length) throw Error("LAZ codec must be standalone");
-const api = WebAssembly.Module.exports(mod);
-for (const name of ["reserve", "decode", "decode_node"]) {
-  if (!api.some(e => e.kind === "function" && e.name === name)) throw Error("Missing LAZ export " + name);
-}
-console.log(bytes.length + " bytes / no imports");
-' "$module"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-laz.XXXXXX")
+trap 'rm -f "$tmp/worker.wasm" "$tmp/map_laz.wasm"; rmdir "$tmp"' EXIT
+blood build map_laz --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o "$tmp/worker.wasm"
+module="$tmp/map_laz.wasm"
+blood run bm_wasm_limit.main -- "$tmp/worker.wasm" "$module" 4096
+# The browser smoke suite also checks the exports and memory ceiling.
+for dir in "$PWD" "$tmp" "${HOME:-}"; do
+  case "$dir" in
+    /?*) if LC_ALL=C grep -aFq "$dir/" "$module"; then
+           echo "Unexpected build path in LAZ module" >&2
+           exit 1
+         fi ;;
+  esac
+done
 cp "$module" docs/web_map_studio/map_laz.wasm
+wc -c docs/web_map_studio/map_laz.wasm

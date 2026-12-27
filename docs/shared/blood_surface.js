@@ -265,10 +265,12 @@ async function run() {
     let p = 0, used = 0, status = 0;
     try {
       const n = api.get_url(id, buffer, Math.min(length, 4096));
-      const url = new URL(new TextDecoder().decode(bytes(buffer, n)));
-      if (url.protocol !== "https:" || url.origin !== canvas.dataset.getOrigin) return;
+      const url = new URL(new TextDecoder().decode(bytes(buffer, n)), location.href);
+      const local = canvas.dataset.getOrigin === "self";
+      if (local ? url.origin !== location.origin || !/^https?:$/.test(url.protocol)
+                : url.protocol !== "https:" || url.origin !== canvas.dataset.getOrigin) return;
       const reply = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer",
-        redirect: "error", cache: "no-store", signal: controller.signal });
+        redirect: "error", cache: local ? "default" : "no-store", signal: controller.signal });
       if (reply.status !== 200) { status = reply.status; return; }
       if (+reply.headers.get("Content-Length") > limit) { status = 413; return; }
       const reader = reply.body.getReader();
@@ -288,6 +290,7 @@ async function run() {
         if (request?.serial === serial) {
           request = undefined;
           api.reply(id, serial, status, p || buffer, status === 200 ? used : 0, Date.now());
+          if (canvas.dataset.getOrigin === "self") queueMicrotask(syncRequest);
         }
       } finally { if (p) api.blood_free(p, limit); }
     }
@@ -356,13 +359,16 @@ async function run() {
   }
   const input = document.querySelector("[data-blood-input]");
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
-  function route() {
-    if (api.route) send(encoder.encode(location.search + location.hash), (p, n) => api.route(id, p, n));
+  let reduceFromLink = false;
+  function route(event) {
+    reduceFromLink = new URLSearchParams(location.search).get("reduced") === "1";
+    if (api.route && (event || !api.query_string)) send(encoder.encode(location.search + location.hash), (p, n) => api.route(id, p, n));
     syncRequest();
     focus();
   }
   route();
   addEventListener("hashchange", route);
+  if (api.query_string) addEventListener("popstate", route);
 
   // Match a module-requested, one-use reply port to this window's opener.
   const count = api.inbox?.(id, buffer, 256);
@@ -526,9 +532,10 @@ async function run() {
   function paint(time) {
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
     if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
+    const quiet = reduceFromLink || reduced.matches;
     const changed = api.present
-      ? api.present(id, time / 1000, reduced.matches, clock, Date.now())
-      : api.frame(id, time / 1000, reduced.matches, buffer, length, clock, Date.now());
+      ? api.present(id, time / 1000, quiet, clock, Date.now())
+      : api.frame(id, time / 1000, quiet, buffer, length, clock, Date.now());
     if (device) { sound(); fill(clock); }
     if (changed) {
       if (!api.present) present(buffer, length);
@@ -543,6 +550,16 @@ async function run() {
         if (n) {
           const label = new TextDecoder().decode(bytes(buffer, n));
           if (live.textContent !== label) live.textContent = label;
+        }
+      }
+      // Combine the module's query with the host motion preference.
+      if (api.query_string) {
+        const n = api.query_string(id, buffer, Math.min(length, 4096));
+        if (n) {
+          const url = new URL(location.href);
+          url.search = new TextDecoder().decode(bytes(buffer, n));
+          if (reduceFromLink) url.searchParams.set("reduced", "1");
+          if (url.search !== location.search) history.replaceState(history.state, "", url);
         }
       }
       const mode = api.mode?.(id);

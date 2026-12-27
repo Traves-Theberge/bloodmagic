@@ -1455,20 +1455,20 @@ let segments = bm_schematic.section(
     id: "strata_studio",
     cmdId: 74,
     name: "Strata Studio",
-    primitive: "bm_strata + bm_plot",
-    wasmSize: "91.6 KB",
-    wasmBytes: "93,787 B",
+    primitive: "bm_strata_view + bm_relief",
+    preview: "./web_strata_studio/cover.png",
+    wasmSize: "1.55 MB",
+    wasmBytes: "1,550,730 B",
     summary: "Spatial plates · Terrain · Flow",
     metrics: [["Plates", "5"], ["Export", "PNG + SVG"]],
     wgslLines: "Relief · Sections · Halftone",
     href: "./web_strata_studio/",
     tagline: "Orbit a forest of points, cut a section through a city or follow a device through six floors. Open a local GeoTIFF and print a section.",
-    guarantees: "0 WASM imports · WebGL 2 + Canvas",
-    code: `let camera = bm_strata.orbit(-0.58f32, 0.665f32)
-let point = bm_strata.Point {
-    x: 0.2f32, y: 0.1f32, z: 0.3f32
-}
-let screen = camera.project(point)`
+    guarantees: "Blood renderer · Native + WASM",
+    code: `let stage = bm_strata_view.Stage.blackpine(.Layers)
+let _ = stage.move_to(0.30f32, 0.45f32)
+let metres = stage.height()
+let print = stage.svg(true)`
   },
   {
     id: "vision_cv",
@@ -1588,8 +1588,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 90,
     name: "Cloud Section",
     primitive: "bm_cloud_section",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "LiDAR · Cutting plane · Cross sections",
     metrics: [["Returns", "327,263"], ["Views", "05"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1609,8 +1609,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 89,
     name: "Trail Survey",
     primitive: "bm_section_view",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Terrain · Elevation · Field notes",
     metrics: [["Sections", "09"], ["Stations", "8,907"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1630,8 +1630,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 88,
     name: "Layer Inspector",
     primitive: "bm_blueprint_view",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Layer tree · Plan · Wireframe",
     metrics: [["Placements", "256"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1652,8 +1652,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 86,
     name: "Project Workspace",
     primitive: "bm_map_workspace",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Site survey · Sources · Field notes",
     metrics: [["Examples", "05"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",

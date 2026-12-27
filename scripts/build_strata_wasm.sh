@@ -1,25 +1,18 @@
 #!/bin/sh
-# Build the same camera and relief kernels consumed by native callers.
+# Build the viewer from the same packages as the desktop host.
 set -eu
 cd "$(dirname "$0")/.."
 out="$PWD/docs/web_strata_studio"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-strata.XXXXXX")
-trap 'find "$tmp" -depth -delete' EXIT
-mkdir -p "$tmp/web" "$tmp/libs/ui"
-cp -R web/strata_studio "$tmp/web/"
-cp web/strata_modules.lock "$tmp/package.lock"
-cp -R libs/ui/bm_plot libs/ui/bm_strata "$tmp/libs/ui/"
-cat > "$tmp/workspace.blood" <<'EOF'
-Workspace {
-    members: ["libs/ui/bm_plot", "libs/ui/bm_strata", "web/strata_studio"]
-}
-EOF
-cd "$tmp"
-blood build strata_studio --target wasm32-unknown-unknown --emit cdylib --release --opt z -o strata.wasm
-node -e '
-const bytes = require("node:fs").readFileSync("strata.wasm");
-const mod = new WebAssembly.Module(bytes);
-if (WebAssembly.Module.imports(mod).length) throw Error("Expected freestanding Strata module");
-console.log(bytes.length, "bytes, no imports");
-'
-cp strata.wasm "$out/"
+trap 'rm -f "$tmp/plates.wasm"; rmdir "$tmp"' EXIT
+blood build spatial_plates_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o "$tmp/plates.wasm"
+for dir in "$PWD" "$tmp" "${HOME:-}"; do
+  case "$dir" in
+    /?*) if LC_ALL=C grep -aFq "$dir/" "$tmp/plates.wasm"; then
+           echo "Unexpected build path in Strata module" >&2
+           exit 1
+         fi ;;
+  esac
+done
+cp "$tmp/plates.wasm" "$out/plates.wasm"
+wc -c "$out/plates.wasm"
