@@ -1,0 +1,132 @@
+namespace bm_field_signals
+
+fn single_reading() -> Vec<u8> {
+    let f=r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[-122.840833333333,46.335]},"properties":{"monitoring_location_id":"USGS-14242580","parameter_code":"00060","unit_of_measure":"ft^3/s","statistic_id":"00011","time_series_id":"example","approval_status":"Provisional","qualifier":["A","B"],"time":"2023-12-05T22:15:00Z","value":"13700"}}"#
+    let text="{\"type\":\"FeatureCollection\",\"numberReturned\":1,\"features\":[${f}]}"
+    std.bytes.of_str(text)
+}
+
+test "read requests have one owner and late replies cannot replace a recording" {
+    provide {std.sys.Host} {
+        let .Some(a)=test_console()? else {assert false;return}
+        let now=1701814512000u64
+        assert a.frame(0.0,false,now)
+        let before=a.session.report()
+        a.key("d")
+        assert tap(mut a,INPUT)
+        a.key("bad",false,true)
+        a.key("Enter")
+        assert a.request_id()==0 && a.message!=""
+        assert tap(mut a,INPUT)
+        a.key("USGS-14242580",false,true)
+        assert tap(mut a,HOURS,6) && tap(mut a,READ)
+        let id=a.request_id()
+        assert id!=0 && !a.typing
+        let .Some(r)=a.pending else {assert false;return}
+        assert r.hours==6 && r.url.starts_with("https://api.waterdata.usgs.gov/")
+        assert tap(mut a,CLOSE)
+        assert a.request_id()==0 && !a.reply(id,200,single_reading(),now)
+        for code in [429u32,408,413,503,200] {
+            assert a.refresh()
+            let second=a.request_id()
+            assert second!=0 && second!=id
+            assert !a.reply(id,200,single_reading(),now) && a.request_id()==second
+            assert !a.reply(second,code,[],now)
+            assert a.dialog==.Data && a.message!="" && a.session.report()==before
+        }
+        assert a.refresh()
+        let hidden=a.request_id()
+        a.hidden()
+        assert !a.reply(hidden,200,single_reading(),now)
+        assert a.refresh()
+        let ok=a.request_id()
+        assert a.reply(ok,200,single_reading(),now) && !a.reply(ok,200,single_reading(),now)
+        assert a.session.origin==.Live && a.session.checked==now && a.session.hours==6
+        assert a.session.report().contains("\"freshness\":\"Current\"")
+        assert !a.route("?event=boulder&mode=1")
+        assert a.frame(1.0,false,now+7200000)
+        assert a.session.report().contains("\"freshness\":\"Stale\"")
+        assert tap(mut a,REFRESH)
+        let stale=a.request_id()
+        assert stale!=0
+        assert a.upload("new.csv",std.bytes.of_str("time,station,channel,value\n2023-12-05T22:00Z,Pier,Rain,0"))
+        assert !a.reply(stale,200,single_reading(),now)
+        assert a.session.data.stations[0].id=="Pier"
+    }
+}
+
+test "local data preserves missing values, unsigned identifiers and unlinked radar" {
+    provide {std.sys.Host} {
+        let .Some(a)=test_console()? else {assert false;return}
+        let rows="time,station,channel,value,unit,quality,seq\n2023-12-05T22:10Z,Pier,Range,0,m,Test,0\n2023-12-05T22:15Z,Pier,Range,,m,Test,1\n2023-12-05T22:20Z,Pier,Range,3,m,Test,18446744073709551615\n"
+        assert a.upload("pier.CSV",std.bytes.of_str(rows))
+        let saved=a.session.report()
+        assert saved.contains("\"seq\":\"18446744073709551615\"") && a.session.ray() is .None
+        assert tap(mut a,STEP)
+        assert a.session.report().contains("\"value\":null")
+        assert tap(mut a,STEP,1) && a.session.report()==saved
+        for file in ["bad.csv","bad.ndjson","bad.geojson","bad.radar.gz","bad.tif","bad.exe"] {
+            assert !a.upload(file,std.bytes.of_str("truncated"))
+            assert a.session.report()==saved && a.message!=""
+        }
+        assert !a.upload("large.csv",[],1) && a.message.contains("32 MiB")
+        assert !a.route("?view=volume")
+        a.key("Escape")
+        assert tap(mut a,NAV)
+        assert a.session.linked() && a.session.ray() is .Some(_)
+        assert tap(mut a,JUMP)
+        assert a.session.cursor.ms==1701814500000
+        let wire=r#"{"topic":"section/level","ts_ms":0,"value":11,"unit":"m"}
+{"topic":"section/level","ts_ms":1,"value":12,"unit":"m","seq":"18446744073709551615"}
+{"topic":"section/temp","ts_ms":1,"value":8,"unit":"C"}"#
+        assert a.upload("sensor.ndjson",std.bytes.of_str(wire))
+        assert tap(mut a,MATRIX,0,0.05)
+        a.key("ArrowRight")
+        assert a.session.cursor.ms==1
+        a.key("ArrowDown")
+        assert a.session.cursor.channel==1 && a.announcement().contains("section/temp")
+        assert tap(mut a,NAV)
+        assert !a.session.linked() && a.session.report().contains("\"site\":null")
+        assert tap(mut a,EXPORT)
+        assert !tap(mut a,SAVE,3)
+        a.key("Escape")
+        assert a.upload("input.radar.gz",std.sys.Fs.read("docs/web_signals_studio/data/krtx.bin")?)
+        assert a.session.scan==.Local && a.session.report().contains("Local Level II")
+    }
+}
+
+test "subsecond handles preserve precision through wheel, selection and Apply" {
+    provide {std.sys.Host} {
+        let .Some(a)=test_console()? else {assert false;return}
+        let single="time,station,channel,value\n2023-12-05T22:15:00Z,Lab,Reading,0\n"
+        assert a.upload("single.csv",std.bytes.of_str(single))
+        assert !tap(mut a,MEASURE) && !a.session.measure()
+        let extra="2023-12-05T22:15:00.001Z,Lab,Reading,2\n2023-12-05T22:15:00.094Z,Lab,Reading,4\n2023-12-05T22:15:00.750Z,Lab,Reading,6\n"
+        assert a.upload("samples.csv",std.bytes.of_str("${single}${extra}"))
+        assert tap(mut a,MEASURE)
+        a.draw()
+        let .Some(index)=a.lookup(DIAL,0) else {assert false;return}
+        let p=a.board.targets()[index].area.at(0.5,0.5)
+        a.wheel(p.x,p.y,-1.0)
+        assert elapsed(a.session.compare.span.last-a.session.compare.span.first)=="749 ms"
+        assert tap(mut a,APPLY)
+        assert a.session.cursor.span.first==1701814500001 && a.session.cursor.span.last==1701814500750
+    }
+}
+
+test "print leaves screen pixels, hover, hit areas and the original source intact" {
+    provide {std.sys.Host} {
+        let .Some(a)=test_console(680,1170)? else {assert false;return}
+        a.draw(.Some(bm_folio.pt(129.0,216.0)))
+        let crc=std.hash.crc32(a.board.c.pixels)
+        let saved=a.board.targets().to_vec()
+        let report=a.session.report()
+        let png=a.plate()
+        assert png.len()>24 && png[0]==137
+        assert png[16]==0 && png[17]==0 && png[18]==15 && png[19]==0
+        assert png[20]==0 && png[21]==0 && png[22]==8 && png[23]==112
+        assert crc==std.hash.crc32(a.board.c.pixels)
+        assert a.session.report()==report && saved.len()==a.board.targets().len()
+        for i in 0u64..saved.len() {assert a.board.targets()[i]==saved[i]}
+    }
+}

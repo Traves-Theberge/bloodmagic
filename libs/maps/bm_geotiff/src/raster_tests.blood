@@ -1,0 +1,110 @@
+namespace bm_geotiff
+
+test "cross-block survey windows agree with independent GDAL samples" {
+    provide {std.sys.Host} {
+        {
+            let raw=std.sys.Fs.read("docs/web_map_studio/data/rim-elevation.tif")?
+            let t=elevation(raw)?
+            assert t.reference.epsg==26910 && t.reference.metres()==.Some(1.0)
+            let a=t.read(raw,Window {x:235,y:224,width:369,height:101})?
+            assert a.len()==37269
+            assert a[0]==2265.747802734375 && a[1]==2265.68798828125
+            assert a[a.len()/2]==2273.72412109375 && a[a.len()-1]==2274.465087890625
+        }
+        {
+            let raw=std.sys.Fs.read("docs/web_project_studio/data/terrain.tif")?
+            let t=elevation(raw)?
+            assert t.reference.epsg==32610 && t.reference.metres()==.Some(1.0)
+            let a=t.read(raw,Window {x:1268,y:1278,width:332,height:322})?
+            assert a.len()==106904
+            assert a[0]==872.8000000000001 && a[1]==872.0
+            assert a[a.len()/2]==818.4000000000001 && a[a.len()-1]==873.2
+        }
+        {
+            let raw=std.sys.Fs.read("docs/web_blueprint_studio/samples/rim-dem.cog.tif")?
+            let t=elevation(raw)?
+            assert t.reference.epsg==26910 && t.reference.metres()==.Some(1.0)
+            let a=t.read(raw,Window {x:126,y:236,width:269,height:170})?
+            assert a.len()==45730
+            assert a[0]==2264.074951171875 && a[1]==2264.109130859375
+            assert a[a.len()/2]==2311.9814453125 && a[a.len()-1]==2296.811767578125
+        }
+        {
+            let raw=std.sys.Fs.read("docs/web_blueprint_studio/samples/cascade-ground.tif")?
+            let t=elevation(raw)?
+            assert t.reference.epsg==26910 && t.reference.metres()==.Some(1.0)
+            let a=t.read(raw,Window {x:3,y:7,width:178,height:146})?
+            assert a.len()==25988
+            assert a[0]==2271.010498046875 && a[1]==2271.314697265625
+            assert a[a.len()/2]==2246.493896484375 && a[a.len()-1]==2248.02001953125
+        }
+    }
+}
+
+test "a window cannot select an absent block or borrow a shorter source" {
+    provide {std.sys.Host} {
+        let raw=std.sys.Fs.read("docs/web_blueprint_studio/samples/rim-dem.cog.tif")?
+        let t=elevation(raw)?
+        assert t.width()==768 && t.height()==768
+        assert t.reference.vertical==5703
+        let w=Window {x:767,y:767,width:1,height:1}
+        assert t.read(raw,w)?.len()==1
+        assert (try t.read(raw[0u64..raw.len()-1],w)) is .Err
+        assert (try t.read(raw,Window {x:0,y:0,width:0,height:1})) is .Err
+        assert (try t.read(raw,Window {x:0,y:768,width:1,height:1})) is .Err
+        assert (try t.read(raw,Window {x:0,y:0,width:1,height:0xffffffffffffffffu64})) is .Err
+        assert (try t.read(raw,Window {x:0xffffffffffffffffu64,y:0,width:1,height:1})) is .Err
+        let table=t.base.offsets
+        let index=table.start+(table.count-1)*table.width
+        for j in 0u64..table.width {raw[index+j]=255}
+        assert (try t.read(raw,w)) is .Err
+        // An unrelated, readable block can still be selected.
+        assert t.read(raw,Window {x:0,y:0,width:1,height:1})?.len()==1
+    }
+}
+
+test "malformed TIFF, cyclic directories and orthophotos cannot become elevation" {
+    provide {std.sys.Host} {
+        let rgb=std.sys.Fs.read("docs/web_blueprint_studio/samples/rim-aerial.cog.tif")?
+        assert (try elevation(rgb)) is .Err
+        let raw=std.sys.Fs.read("docs/web_blueprint_studio/samples/cascade-ground.tif")?
+        for n in 0u64..64 {assert (try elevation(raw[0u64..n])) is .Err}
+        let f=Format.parse(raw)?
+        assert !f.big
+        let offset=f.first(raw)
+        let end=offset+2+integer(raw,offset,2,f.le)*12
+        for i in 0u64..4 {raw[end+i]=raw[4+i]}
+        assert (try elevation(raw)) is .Err
+    }
+}
+
+test "LZW handles dictionary self-reference, end codes and output limits" {
+    let stream:[u8;7] = [128,16,72,80,40,36,4]
+    let out=decompress(stream,5,7)?
+    assert out==std.bytes.of_str("ABABABA")
+    assert (try decompress(stream,5,6)) is .Err
+    assert (try decompress(stream,5,8)) is .Err
+    assert (try decompress(stream[0u64..6u64],5,7)) is .Err
+    assert (try decompress(stream,8,67108865)) is .Err
+}
+
+test "mask rows are most significant bit first and signed no-data precedes scaling" {
+    let f=Field {code:273,kind:4,width:4,start:0,count:1,le:false}
+    let t=Image {width:9,height:1,columns:9,rows:1,across:1,tiled:false,offsets:f,lengths:f,
+        codec:1,predictor:1,sample:2,bytes:2,mask:false,nodata: -32768.0}
+    let .Some(g)=bm_geo.GeoTransform.from_gdal([0.0f64,1.0,0.0,0.0,0.0,-1.0]) else {assert false;return}
+    let r=Reference {transform:g,scale:0.5,offset:100.0}
+    let raw:[u8;4] = [255,252,128,0]
+    assert t.value(raw,0,r)==98.0 && !std.f64.is_finite(t.value(raw,2,r))
+    let w=Window {x:1,y:0,width:8,height:1}
+    let out:Vec<f64> = Vec.filled(8,9.0)
+    t.mask=true
+    t.copy_block([0x41u8,0x80u8],r,w,0,0,2,mut out)
+    assert out[0]==9.0 && out[6]==9.0 && out[7]==9.0
+    for i in 1u64..6 {assert !std.f64.is_finite(out[i])}
+    let meta=r
+    meta.band("<Item name='UNITTYPE' sample='0'>US survey foot</Item>")?
+    assert meta.metres()==.Some(1200.0/3937.0)
+    assert (try meta.band("<Item name='UNITTYPE' sample='0'>ft</Item>")) is .Err
+    assert (try meta.band("<Item role='scale' sample='0'>0</Item>")) is .Err
+}

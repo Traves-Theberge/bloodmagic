@@ -1,0 +1,157 @@
+namespace bm_field_signals
+
+const DIAL:u32 = 35
+const EDIT:u32 = 36
+const COMPARE:u32 = 37
+const COLUMNS:u32 = 38
+const SPAN:u32 = 39
+const PRESET:u32 = 40
+const QUIET:u32 = 41
+const APPLY:u32 = 42
+const CLOSE:u32 = 43
+const SAVE_ROWS:u32 = 44
+const TABLE_PAGE:u32 = 45
+
+/// A non-destructive comparison. Only Apply changes the playback window.
+pub struct Comparison {
+    pub span:bm_field_data.Interval = bm_field_data.Interval {first:0,last:0}
+    pub channel:u64 = 0
+    pub side:u64 = 1
+    pub columns:u64 = 0
+    pub page:u64 = 0
+    pub quiet:bool = false
+    pub moving:bool = false
+    priv dials:Vec<bm_instruments.LightDial>
+    priv optics:bm_instruments.DialOptics
+}
+
+pub fn Comparison.new() -> Comparison {
+    Comparison {optics:bm_instruments.DialOptics.new(),dials:[bm_instruments.LightDial.new(),bm_instruments.LightDial.new()]}
+}
+
+pub fn Comparison.time(a:Comparison,side:u64) -> u64 {
+    if side==0 {a.span.first} else {a.span.last}
+}
+
+pub fn Comparison.limits(a:Comparison,clock:[u64],side:u64) -> bm_field_data.Interval {
+    if side==0 {bm_field_data.Interval {first:0,last:bm_field_data.nearest(clock,a.span.last)-1}}
+    else {bm_field_data.Interval {first:bm_field_data.nearest(clock,a.span.first)+1,last:clock.len()-1}}
+}
+
+/// Both ends are observed timestamps. A dial can stop next to the other
+/// handle, but it cannot cross over it or leave the station clock.
+pub fn Comparison.seek(mut a:Comparison,clock:[u64],side:u64,ms:u64) {
+    let w=a.limits(clock,side)
+    let index=bm_field_data.nearest(clock,ms)
+    let next=clock[if index<w.first {w.first} else if index>w.last {w.last} else {index}]
+    a.side=side
+    if side==0 {a.span.first=next} else {a.span.last=next}
+}
+
+fn Comparison.range(mut a:Comparison,s:bm_field_data.Station,anchor:u64,ms:u64) {
+    let first=if ms<anchor {ms} else {anchor}
+    let last=if ms<anchor {anchor} else {ms}
+    if s.fit(bm_field_data.Interval {first,last}) is .Some(w) {
+        a.span=w
+        a.side=if ms<anchor {0u64} else {1u64}
+    }
+}
+
+/// The edit preview never mutates the endpoints. A valid timestamp must land
+/// inside the recording before it can be rounded to the nearest clock stop.
+@derive(Copy,Eq,Show)
+pub enum EditIssue {Invalid, Outside, Start, End}
+
+pub fn EditIssue.message(e:EditIssue) -> str {
+    match e {
+        .Invalid=>"Use HH:MM, HH:MM:SS.sss or a date and time.",
+        .Outside=>"That time is outside this recording.",
+        .Start=>"Choose a reading before the end.",
+        .End=>"Choose a reading after the start."
+    }
+}
+
+@derive(Copy,Show)
+pub struct Preview {pub value:u64,pub exact:bool}
+
+pub fn Comparison.preview(a:Comparison,s:bm_field_data.Station,side:u64,text:str) -> Preview fails {EditIssue} {
+    let t=try {bm_field_data.endpoint(text,a.time(side))?} catch {_=>{fail EditIssue.Invalid}}
+    let w=s.span()
+    if t<w.first || t>w.last {fail EditIssue.Outside}
+    let value=s.clock[bm_field_data.nearest(s.clock,t)]
+    if side==0 && value>=a.span.last {fail EditIssue.Start}
+    if side==1 && value<=a.span.first {fail EditIssue.End}
+    Preview {value,exact:value==t}
+}
+
+pub fn Session.channel(mut a:Session,index:u64) {
+    let s=a.data.stations[a.cursor.site]
+    if index>=s.channels.len() {return}
+    if a.screen==.Interval {
+        a.compare.channel=index
+        a.compare.page=index/3
+    } else {
+        a.cursor.channel=index
+        a.cursor.page=index/3
+    }
+}
+
+pub fn Session.measure(mut a:Session,peak:bool=false) -> bool {
+    if !a.has_data() {return false}
+    let s=a.data.stations[a.cursor.site]
+    let .Some(w)=s.fit(a.cursor.span) else {return false}
+    a.screen=.Interval
+    a.details=false
+    a.cursor.playing=false
+    a.compare.span=w
+    a.compare.channel=a.cursor.channel
+    a.compare.page=a.cursor.channel/3
+    a.compare.side=1
+    if peak && a.ray() is .Some(ms) && s.channels[a.compare.channel].to_peak(ms) is .Some(fit) {
+        a.compare.span=fit
+    }
+    true
+}
+
+pub fn Session.apply(mut a:Session) {
+    if a.screen!=.Interval {return}
+    let w=a.compare.span
+    let full=a.data.stations[a.cursor.site].span()
+    a.screen=.Channels
+    a.cursor.span=w
+    a.cursor.period=if w.first==full.first && w.last==full.last {0u64} else {w.last-w.first}
+    a.cursor.ms=w.last
+    a.channel(a.compare.channel)
+}
+
+fn timestamp(ms:u64) -> str {
+    "${bm_recording.date(ms)} ${label_time(ms)}"
+}
+
+fn elapsed(ms:u64) -> str {
+    let left=ms
+    let text=""
+    let steps=[86400000u64,3600000,60000,1000,1]
+    for i in 0u64..5 {
+        let n=left/steps[i]
+        if n==0 {continue}
+        let unit=["d","h","min","s","ms"][i]
+        if text!="" {text.push(" ")}
+        text.push("${n} ${unit}")
+        left=left%steps[i]
+    }
+    text
+}
+
+fn change(c:bm_field_data.Channel,w:bm_field_data.Interval) -> str {
+    let .Some(n)=c.change(w) else {return "—"}
+    if n>0.0 {"+${compact(n,3)}"} else {compact(n,3)}
+}
+
+fn at_fraction(w:bm_field_data.Interval,t:f64) -> u64 {
+    w.first+std.f64.round((w.last-w.first).to_f64()*cap(t)).to_u64()
+}
+
+fn dial_scale(w:bm_field_data.Interval) -> bm_light_controls.Scale {
+    bm_light_controls.Scale {low:w.first.to_f64(),high:w.last.to_f64(),step:1.0}
+}

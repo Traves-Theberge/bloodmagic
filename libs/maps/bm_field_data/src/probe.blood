@@ -1,0 +1,100 @@
+namespace bm_field_data
+
+/// Code zero means an absent return. Code 66 is a measured zero dBZ.
+pub fn reflectivity(code:u8) -> Option<f64> {
+    if code==0 {.None} else {.Some(code.to_f64()*0.5-33.0)}
+}
+
+pub fn wrap(degrees:f64) -> f64 {
+    if !std.f64.is_finite(degrees) {return 0.0}
+    let angle=degrees-360.0*std.f64.floor(degrees/360.0)
+    if angle>=0.0 && angle<360.0 {angle} else {0.0}
+}
+
+/// Binary search on acquired azimuths. Break ties clockwise across north too.
+pub fn Sweep.nearest(s:Sweep,bearing:f64) -> u64 {
+    let b=wrap(bearing)
+    let lo=0u64
+    let n=s.rays.len()
+    let hi=n
+    while lo<hi {
+        let m=(lo+hi)/2
+        if s.rays[m].azimuth<b {lo=m+1} else {hi=m}
+    }
+    let left=if lo==0 {n-1} else {lo-1}
+    let right=if lo==n {0u64} else {lo}
+    let dl=b-s.rays[left].azimuth+(if lo==0 {360.0} else {0.0})
+    let dr=s.rays[right].azimuth-b+(if lo==n {360.0} else {0.0})
+    if dl<dr {left} else {right}
+}
+
+@derive(Copy, Show)
+pub struct Gate {
+    pub index:u64
+    pub slant:f64
+    pub ground:f64
+    pub height:f64
+    pub code:u8
+}
+
+@derive(Copy, Show)
+pub struct Probe {
+    pub ray:Ray
+    pub gate:Option<Gate>
+}
+
+pub fn Probe.dbz(p:Probe) -> Option<f64> {
+    let .Some(g)=p.gate else {return .None}
+    reflectivity(g.code)
+}
+
+/// The requested range is ground distance. The nearest gate is located
+/// along the actual ray, distinct from the sweep's median elevation.
+pub fn Sweep.probe(s:Sweep,bearing:f64,ground:f64) -> Probe {
+    let i=s.nearest(bearing)
+    let ray=s.rays[i]
+    let out=Probe {ray,gate:.None}
+    let .Some(r)=bm_map_signals.slant_range(ray.elevation,ground) else {return out}
+    let index=(r-s.offset)/s.step+0.5
+    if index<0.0 || index>=s.cols.to_f64() {return out}
+    let j=index.to_u64()
+    let slant=s.offset+s.step*j.to_f64()
+    let .Some(b)=bm_map_signals.beam_point(ray.elevation,slant) else {return out}
+    out.gate=.Some(Gate {index:j,slant,ground:b.ground_km,height:b.height_km,code:s.codes[i*s.cols+j]})
+    out
+}
+
+pub fn Radar.locate(r:Radar,p:Position) -> Option<bm_map_signals.StationOffset> {
+    bm_map_signals.station_offset(r.position.lon,r.position.lat,p.lon,p.lat)
+}
+
+pub fn iso(ms:u64) -> str {
+    if ms>LAST_MS {return ""}
+    "${bm_recording.date(ms)}T${bm_recording.clock(ms)}Z"
+}
+
+/// Export the complete section, including weak, empty and off-screen gates.
+/// Each tilt contains the opposite side from far to near, then the chosen side.
+pub fn Radar.section(r:Radar,bearing:f64) -> Vec<u8> {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str("station,sweep,ray_utc,azimuth_deg,elevation_deg,gate,slant_km,signed_ground_km,above_antenna_km,reflectivity_dBZ\r\n")
+    for k in 0u64..r.sweeps.len() {
+        let s=r.sweeps[k]
+        for half in 0u64..2 {
+            let i=s.nearest(if half==0 {bearing+180.0} else {bearing})
+            let ray=s.rays[i]
+            let prefix="${r.station},${s.id},${iso(ray.ms)},${ray.azimuth},${ray.elevation},"
+            for n in 0u64..s.cols {
+                let j=if half==0 {s.cols-1-n} else {n}
+                let km=s.offset+s.step*j.to_f64()
+                let .Some(b)=bm_map_signals.beam_point(ray.elevation,km) else {continue}
+                let x=if half==0 {0.0-b.ground_km} else {b.ground_km}
+                bytes.push_str(prefix)
+                bytes.push_str("${j},${km},${x},${b.height_km},")
+                if reflectivity(s.codes[i*s.cols+j]) is .Some(v) {bytes.push_str("${v}")}
+                bytes.push_str("\r\n")
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}

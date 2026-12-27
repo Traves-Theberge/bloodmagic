@@ -181,6 +181,10 @@ async function main() {
         const mode = searchParams.get("mode");
         if (mode !== null) {
           await page.waitForFunction(index => {
+            if (document.querySelector('canvas[data-blood="./signals.wasm"]')) {
+              const label = document.querySelector("[data-blood-live]")?.textContent;
+              return label?.startsWith(["Radar ", "Channels.", "ADD DATA"][index]);
+            }
             const tabs = document.querySelectorAll('.tabs [role="tab"], .mode-btn, .page-btn, nav button[data-mode]');
             // IDs are stable across layouts. Map Atlas places its newer
             // LiDAR and Control tabs before Globe and Galaxy.

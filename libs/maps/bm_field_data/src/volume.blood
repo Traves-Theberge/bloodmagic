@@ -1,0 +1,134 @@
+namespace bm_field_data
+
+// The portable radar exchange is one JSON header line, then an exact
+// concatenation of row-major reflectivity grids. No URLs or external buffers.
+@derive(std.Json)
+struct Reference {name:str, lon:f64, lat:f64, b:f64, d:f64}
+@derive(std.Json)
+struct Slice {
+    id:u64, tilt:f64, cols:u64, offset:f64, step:f64
+    az:Vec<f64>, el:Vec<f64>, ms:Vec<u64>
+}
+@derive(std.Json)
+struct Header {
+    version:u64, station:str, lon:f64, lat:f64
+    start:u64, end:u64, points:Vec<Reference>, slices:Vec<Slice>
+}
+
+@derive(Copy, Show)
+pub struct Position {
+    pub lon: f64
+    pub lat: f64
+}
+
+pub fn Position.valid(p:Position) -> bool {
+    p.lon>= -180.0 && p.lon<=180.0 && p.lat>= -90.0 && p.lat<=90.0
+}
+
+pub struct Landmark {
+    pub name:str
+    pub position:Position
+    pub bearing:f64
+    pub km:f64
+}
+
+@derive(Copy, Show)
+pub struct Ray {
+    pub azimuth:f64
+    pub elevation:f64
+    pub ms:u64
+}
+
+pub struct Sweep {
+    pub id:u64
+    pub tilt:f64
+    pub offset:f64
+    pub step:f64
+    pub cols:u64
+    pub rays:Vec<Ray>
+    pub codes:Vec<u8>
+}
+
+pub struct Radar {
+    pub station:str
+    pub position:Position
+    pub start:u64
+    pub end:u64
+    pub points:Vec<Landmark>
+    pub sweeps:Vec<Sweep>
+}
+
+fn named(s:str, station:bool) -> bool {
+    if (station && s.len()!=4) || s.len()==0 || s.len()>24 {return false}
+    for i in 0u64..s.len() {
+        let c=s.byte(i)
+        if (c>='0' && c<='9') || (c>='A' && c<='Z') {continue}
+        if station || !((c>='a' && c<='z') || c==' ' || c=='.' || c=='-' || c=='_') {return false}
+    }
+    true
+}
+
+fn tilt_ok(d:f64) -> bool {d>= -5.0 && d<=85.0}
+
+fn read_sweep(s:Slice, start:u64, end:u64, last:u64, bytes:[u8]) -> Sweep fails {Issue} {
+    if !(s.id>last && s.id<=1024 && s.cols>=1 && s.cols<=4096 && tilt_ok(s.tilt) &&
+        s.step>=0.01 && s.step<=10.0 && s.offset>=0.0 &&
+        s.offset+(s.cols-1).to_f64()*s.step<=150.000001) {fail Issue.Sweep}
+    let n=s.az.len()
+    if n<90 || n>2048 || s.el.len()!=n || s.ms.len()!=n {fail Issue.Rays}
+    let size=s.cols*n
+    if bytes.len()<size {fail Issue.Gates}
+    let rays:Vec<Ray> = Vec.with_capacity(n)
+    let prev=s.az[n-1]-360.0
+    for i in 0u64..n {
+        let a=s.az[i]
+        if !(a>=0.0 && a<=360.0 && a>prev && a-prev<=2.1 && tilt_ok(s.el[i]) &&
+            s.ms[i]>=start && s.ms[i]<=end) {fail Issue.Rays}
+        prev=a
+        rays.push(Ray {azimuth:a,elevation:s.el[i],ms:s.ms[i]})
+    }
+    Sweep {id:s.id,tilt:s.tilt,offset:s.offset,step:s.step,cols:s.cols,
+        rays:move rays,codes:bytes[0u64..size].to_vec()}
+}
+
+/// Read an uncompressed version 1 record with up to 16 MiB of gates.
+/// Validate the last-to-first azimuth interval as well as the internal gaps.
+pub fn unpack_radar(bytes:[u8]) -> Radar fails {Issue} {
+    let n=0u64
+    while n<bytes.len() && bytes[n]!=10 && n<=1048576 {n+=1}
+    if n==0 || n>1048576 || n>=bytes.len() {fail Issue.Radar}
+    if bytes.len()-n-1>16777216 {fail Issue.Gates}
+    let line=bytes[0u64..n]
+    budget(line,200000)?
+    let h=try {std.json.decode_bytes<Header>(line)?} catch {_=>{fail Issue.Radar}}
+    let position=Position {lon:h.lon,lat:h.lat}
+    if h.version!=1 || !named(h.station,true) || !position.valid() ||
+        h.start>h.end || h.end>LAST_MS || h.end-h.start>3600000 ||
+        h.slices.is_empty() || h.slices.len()>32 || h.points.len()>12 {fail Issue.Radar}
+    let points:Vec<Landmark> = []
+    for i in 0u64..h.points.len() {
+        let p=h.points[i]
+        let pos=Position {lon:p.lon,lat:p.lat}
+        if !named(p.name,false) || !pos.valid() ||
+            !(p.b>=0.0 && p.b<=360.0 && p.d>=0.0 && p.d<=150.0) {fail Issue.Radar}
+        points.push(Landmark {name:p.name.clone(),position:pos,bearing:p.b,km:p.d})
+    }
+    let at=n+1
+    let last=0u64
+    let sweeps:Vec<Sweep> = []
+    for i in 0u64..h.slices.len() {
+        let s=read_sweep(h.slices[i],h.start,h.end,last,bytes[at..bytes.len()])?
+        at+=s.codes.len()
+        last=s.id
+        sweeps.push(move s)
+    }
+    if at!=bytes.len() {fail Issue.Gates}
+    Radar {station:h.station.clone(),position,start:h.start,end:h.end,points:move points,sweeps:move sweeps}
+}
+
+/// Open a Field Signals gzip recording such as krtx.bin or a local .radar.gz.
+pub fn radar(bytes:[u8]) -> Radar fails {Issue} {
+    if bytes.len()>MAX_BYTES {fail Issue.File}
+    let raw=try {std.compress.gzip.decompress(bytes,17825793)?} catch {_=>{fail Issue.Compression}}
+    unpack_radar(raw)?
+}

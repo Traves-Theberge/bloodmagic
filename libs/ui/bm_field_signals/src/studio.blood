@@ -1,0 +1,216 @@
+namespace bm_field_signals
+
+@derive(Copy,Eq)
+pub enum Screen {Radar, Channels, Interval}
+
+@derive(Copy,Eq)
+pub enum Dialog {None, Data, Export, Tilt, Channel, Station, Time, Settings, Help, Landmark}
+
+@derive(Copy,Eq)
+pub enum Origin {Tower, Creek, Local, Live}
+
+@derive(Copy)
+pub struct Cursor {
+    pub site:u64 = 0
+    pub channel:u64 = 0
+    pub ms:u64 = 0
+    pub page:u64 = 0
+    pub playing:bool = false
+    pub span:bm_field_data.Interval = bm_field_data.Interval {first:0,last:0}
+    pub period:u64 = 0
+}
+
+/// Holds original bytes for the two public recordings. The session only
+/// expands the active pair, and a failed replacement leaves it untouched.
+struct Archive {radar:Vec<u8>, gauges:Vec<u8>, terrain:Vec<u8>}
+
+pub struct Session {
+    pub radar:bm_field_data.Radar
+    pub data:bm_field_data.Observations
+    pub cursor:Cursor = Cursor {}
+    pub screen:Screen = .Radar
+    pub origin:Origin = .Tower
+    pub scan:Origin = .Tower
+    pub view:RadarView
+    pub dragging:bool = false
+    pub details:bool = false
+    pub checked:u64 = 0
+    pub now:u64 = 0
+    pub hours:u64 = 24
+    pub url:str = ""
+    pub paired:bool = true
+    pub compare:Comparison
+    pub locator:Locator
+    pub matrix:Matrix
+    pub surfaces:Vec<Option<bm_field_data.Terrain>>
+    priv plots:Vec<Chart>
+}
+
+pub struct Studio {
+    pub board:bm_surface.Board
+    pub session:Session
+    pub dialog:Dialog = .None
+    pub web:bool = false
+    pub message:str = ""
+    pub download:Option<Download> = .None
+    pub pending:Option<Request> = .None
+    pub hours:u64 = 24
+    pub station_text:str = "14242580"
+    pub typing:bool = false
+    priv edit:str = ""
+    priv replace:bool = true
+    priv reduced:bool = false
+    priv page:u64 = 0
+    priv tick:f64 = -1.0
+    priv link:str = ""
+    pub generation:u32 = 0
+    priv serial:u32 = 0
+    priv browse:bool = false
+    priv focus:Option<bm_surface.Target> = .None
+    priv gauge_only:bool = false
+    priv miniature:bool = false
+    priv marker:Option<u64> = .None
+    priv keyboard:bool = false
+    priv hover:Option<bm_folio.Point> = .None
+    priv held:Option<Drag> = .None
+    priv archives:Vec<Archive>
+    priv dirty:bool = true
+}
+
+pub fn Session.has_data(a:Session) -> bool {!a.data.stations.is_empty()}
+pub fn Session.has_scan(a:Session) -> bool {!a.radar.sweeps.is_empty()}
+
+fn Session.available(a:Session) -> bool {a.has_scan() || a.has_data()}
+
+pub fn Session.linked(a:Session) -> bool {
+    if !a.has_scan() || !a.has_data() {return false}
+    let w=a.data.stations[a.cursor.site].span()
+    w.first<=a.radar.end && w.last>=a.radar.start
+}
+
+pub fn Session.ray(a:Session) -> Option<u64> {
+    if a.paired && a.linked() {.Some(a.view.aim.sample(a.radar).ray.ms)} else {.None}
+}
+
+pub fn Session.seek(mut a:Session,ms:u64) {
+    let times=a.data.stations[a.cursor.site].clock
+    a.cursor.ms=times[bm_field_data.nearest(times,ms)]
+    let w=a.cursor.span
+    if a.cursor.ms<w.first || a.cursor.ms>w.last {a.window(a.cursor.period)}
+}
+
+pub fn Session.window(mut a:Session,width:u64) {
+    let w=a.data.stations[a.cursor.site].span()
+    let t=a.cursor.ms
+    if width==0 || width>=w.last-w.first {
+        a.cursor.period=0
+        a.cursor.span=w
+        return
+    }
+    let first=if t-w.first<width/2 {w.first} else {t-width/2}
+    if first>w.last-width {first=w.last-width}
+    a.cursor.period=width
+    a.cursor.span=bm_field_data.Interval {first,last:first+width}
+}
+
+pub fn Session.station(mut a:Session,index:u64) {
+    if index>=a.data.stations.len() {
+        if !a.has_data() {a.view.points.clear();a.view.landmarks(a.radar)}
+        return
+    }
+    let s=a.data.stations[index]
+    // An overlapping upload is only paired after the user visits Radar.
+    a.paired=a.scan==a.origin && (a.origin==.Tower || a.origin==.Creek)
+    a.cursor=Cursor {site:index,span:s.span(),ms:s.span().last}
+    if a.has_scan() {a.view.attach(a.radar,s)}
+    a.matrix=Matrix.new()
+    a.locator=Locator.new()
+    if index<a.surfaces.len() && a.surfaces[index] is .Some(t) {a.locator.center(t)}
+    if a.ray() is .Some(ms) {
+        let t=s.channels[0].times
+        a.cursor.ms=t[bm_field_data.nearest(t,ms)]
+    }
+    for i in 0u64..a.plots.len() {a.plots[i].invalidate()}
+}
+
+// The three assets can fail independently. An unavailable source never
+// contributes a probe, a displayed value or a credit to an export.
+fn from_archive(raw:Archive,creek:bool) -> Session {
+    let source:Origin=if creek {.Creek} else {.Tower}
+    let survey:bm_field_data.Survey=if creek {.Creek} else {.Tower}
+    let r=try {bm_field_data.radar(raw.radar)?} catch {_=>{
+        bm_field_data.Radar {station:"",position:bm_field_data.Position {lat:0.0,lon:0.0},start:0,end:0,points:[],sweeps:[]}
+    }}
+    let data=try {bm_field_data.csv(raw.gauges)?} catch {_=>{bm_field_data.Observations {stations:[]}}}
+    let surfaces:Vec<Option<bm_field_data.Terrain>> = []
+    for i in 0u64..data.stations.len() {
+        let ground:Option<bm_field_data.Terrain> = .None
+        if data.stations[i].survey()==.Some(survey) && (try bm_field_data.Terrain.archive(survey,raw.terrain)) is .Ok(t) {
+            ground=.Some(move t)
+        }
+        surfaces.push(move ground)
+    }
+    let a=Session {compare:Comparison.new(),locator:Locator.new(),matrix:Matrix.new(),surfaces:move surfaces,
+        radar:move r,data:move data,view:RadarView.new(),plots:[Chart.new(),Chart.new(),Chart.new()],origin:source,scan:source}
+    if !a.has_scan() {a.screen=.Channels}
+    a.station(0)
+    move a
+}
+
+pub fn Studio.example(mut a:Studio,creek:bool) -> bool {
+    let i=if creek {1u64} else {0u64}
+    let next=from_archive(a.archives[i],creek)
+    if !next.available() {return false}
+    next.now=a.session.now
+    next.compare.quiet=a.session.compare.quiet
+    a.station_text=if creek {"06730200"} else {"14242580"}
+    a.session=move next
+    a.panel(.None)
+    true
+}
+
+/// Fonts, then Washington and Colorado recording triples in radar, CSV,
+/// terrain order. Supply just the three fonts and one CSV to open a gauge.
+/// No filesystem, network, or clock dependency inside the view.
+pub fn Studio.load(move files:Vec<Vec<u8>>,w:u64,h:u64,density:f64=1.0,creek:bool=false) -> Option<Studio> {
+    let mini=files.len()==4
+    if mini {
+        let data=std.mem.replace(mut files[3],[])
+        files.push(move data)
+        for i in 0u64..4 {files.push([])}
+    }
+    if files.len()!=9 || (mini && creek) {return .None}
+    let .Some(canvas)=bm_folio.Canvas.new(w,h) else {return .None}
+    let fonts=try {bm_folio.Type.load(files[0],files[1],files[2])?} catch {_=>{return .None}}
+    let archives:Vec<Archive> = []
+    for i in [3u64,6u64] {
+        archives.push(Archive {radar:std.mem.replace(mut files[i],[]),
+            gauges:std.mem.replace(mut files[i+1],[]),terrain:std.mem.replace(mut files[i+2],[])})
+    }
+    let session=from_archive(archives[if creek {1u64} else {0u64}],creek)
+    if mini && !session.has_data() {return .None}
+    .Some(Studio {gauge_only:mini,miniature:mini,station_text:if creek {"06730200"} else {"14242580"},board:bm_surface.Board.new(move canvas,move fonts,density),archives:move archives,session:move session})
+}
+
+pub fn Studio.invalidate(mut a:Studio) {a.dirty=true}
+
+pub fn Studio.resize(mut a:Studio,w:u64,h:u64,density:f64) -> bool {
+    if !a.board.resize(w,h,density) {return false}
+    a.held=.None
+    a.hover=.None
+    a.session.dragging=false
+    a.session.compare.moving=false
+    a.session.view.cached=32
+    for i in 0u64..a.session.plots.len() {a.session.plots[i].invalidate()}
+    a.dirty=true
+    true
+}
+
+/// Location of the data control for the native input round trip.
+pub fn Studio.open_button(a:Studio) -> Option<bm_folio.Point> {
+    if a.lookup(DATA,0) is .Some(i) {
+        let r=a.board.targets()[i].area
+        return .Some(bm_folio.pt(r.x+0.5*r.w,r.y+0.5*r.h))
+    }
+    .None
+}

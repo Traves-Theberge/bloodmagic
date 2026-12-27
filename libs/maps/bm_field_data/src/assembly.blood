@@ -1,0 +1,162 @@
+namespace bm_field_data
+
+struct Observation {
+    station:str
+    channel:str
+    unit:str = ""
+    ms:u64
+    value:f64
+    quality:str = ""
+    qualifier:str = ""
+    sequence:Option<u64> = .None
+    position:Option<Position> = .None
+    series:str = ""
+}
+
+@derive(Copy)
+struct Pending {ms:u64, value:f64, flags:Flags}
+
+struct Queue {
+    series:str
+    rows:Vec<Pending>
+}
+
+struct Lookup {
+    words:Map<str,u32>
+    channels:Vec<Queue>
+}
+
+struct Builder {
+    data:Observations
+    lookup:Vec<Lookup>
+    total:u64 = 0
+}
+
+fn Builder.new() -> Builder {
+    Builder {data:Observations {stations:[]},lookup:[]}
+}
+
+fn word(s:str,optional:bool=true,limit:u64=96) -> str fails {Issue} {
+    let t=s.trim()
+    if t.len()==0 {
+        if optional {return ""}
+        fail Issue.Label
+    }
+    let a=t.byte(0)
+    if a=='=' || a=='+' || a=='-' || a=='@' || t.len()>limit*4 {fail Issue.Label}
+    let size=0u64
+    for c in t.chars() {
+        if c<32u32 || c==127u32 {fail Issue.Label}
+        size+=if c>65535u32 {2u64} else {1u64}
+    }
+    if size>limit {fail Issue.Label}
+    t.clone()
+}
+
+fn intern(mut index:Map<str,u32>,mut list:Vec<str>,s:str) -> u32 {
+    if index.get_cloned(s) is .Some(n) {return n}
+    let n=list.len().to_u32()
+    index.insert(s.clone(),n)
+    list.push(s.clone())
+    n
+}
+
+fn Builder.site(mut b:Builder,id:str,pos:Option<Position>) -> u64 fails {Issue} {
+    if pos is .Some(p) {if !p.valid() {fail Issue.Position}}
+    let n=b.data.stations.len()
+    for i in 0u64..n {
+        if b.data.stations[i].id==id {
+            if pos is .Some(a) {
+                if b.data.stations[i].position is .Some(q) {
+                    if a.lat!=q.lat || a.lon!=q.lon {fail Issue.Position}
+                } else {b.data.stations[i].position=pos}
+            }
+            return i
+        }
+    }
+    if n>=32 {fail Issue.Channel}
+    b.data.stations.push(Station {id:id.clone(),position:pos,channels:[],words:[],clock:[]})
+    b.lookup.push(Lookup {words:Map.new(),channels:[]})
+    n
+}
+
+fn Builder.channel(mut b:Builder,site:u64,label:str,unit:str,series:str) -> u64 fails {Issue} {
+    let n=b.data.stations[site].channels.len()
+    for j in 0u64..n {
+        if b.data.stations[site].channels[j].label==label {
+            if b.data.stations[site].channels[j].unit!=unit {fail Issue.Unit}
+            if b.lookup[site].channels[j].series!=series {fail Issue.Series}
+            return j
+        }
+    }
+    if n>=24 || b.total>=128 {fail Issue.Channel}
+    b.total+=1
+    b.data.stations[site].channels.push(Channel {label:label.clone(),unit:unit.clone(),
+        times:[],values:[],flags:[],index:[]})
+    b.lookup[site].channels.push(Queue {series:series.clone(),rows:[]})
+    n
+}
+
+fn Builder.add(mut b:Builder,row:Observation) fails {Issue} {
+    if b.data.count>=MAX_ROWS {fail Issue.Limit}
+    if row.ms>LAST_MS {fail Issue.Clock}
+    let site=b.site(word(row.station,false)?,row.position)?
+    let ch=b.channel(site,word(row.channel,false,128)?,word(row.unit)?,row.series)?
+    let quality=intern(mut b.lookup[site].words,mut b.data.stations[site].words,word(row.quality)?)
+    let qualifier=intern(mut b.lookup[site].words,mut b.data.stations[site].words,word(row.qualifier)?)
+    let flags=Flags {quality,qualifier,sequence:row.sequence}
+    b.lookup[site].channels[ch].rows.push(Pending {ms:row.ms,value:row.value,flags})
+    b.data.stations[site].count+=1
+    b.data.count+=1
+}
+
+fn order(a:u64,b:u64) -> Ordering {
+    if a<b {.Less} else if a>b {.Greater} else {.Equal}
+}
+
+fn Channel.prepare(mut c:Channel,mut q:Queue,mut stamps:Vec<u64>) fails {Issue} {
+    q.rows.sort_by(|a,b| order(a.ms,b.ms))
+    let n=q.rows.len()
+    c.times=Vec.with_capacity(n)
+    c.values=Vec.with_capacity(n)
+    c.flags=Vec.with_capacity(n)
+    let diffs:Vec<u64> = Vec.with_capacity(n-1)
+    for i in 0u64..n {
+        let r=q.rows[i]
+        if i>0 {
+            let dt=r.ms-c.times[i-1]
+            if dt==0 {fail Issue.Duplicate}
+            diffs.push(dt)
+        }
+        c.times.push(r.ms)
+        stamps.push(r.ms)
+        c.values.push(r.value)
+        c.flags.push(r.flags)
+        if std.f64.is_finite(r.value) {c.latest=.Some(i)}
+    }
+    q.rows=[]
+    if n>1 {
+        diffs.sort_by(|a,b| order(a,b))
+        c.interval=diffs[(n-2)/2]
+        c.gap=c.interval+c.interval/2
+    }
+    c.index=Vec.filled(bm_map_signals.signal_index_words(n),0u32)
+    if !bm_map_signals.index_signals(c.times,c.values,c.gap,mut c.index) {fail Issue.Value}
+}
+
+fn Station.prepare(mut s:Station,mut l:Lookup) fails {Issue} {
+    let stamps:Vec<u64> = Vec.with_capacity(s.count)
+    for j in 0u64..s.channels.len() {
+        s.channels[j].prepare(mut l.channels[j],mut stamps)?
+    }
+    stamps.sort_by(|a,b| order(a,b))
+    for i in 0u64..stamps.len() {
+        if i==0 || stamps[i]!=stamps[i-1] {s.clock.push(stamps[i])}
+    }
+}
+
+fn finish(move b:Builder) -> Observations fails {Issue} {
+    if b.data.count==0 {fail Issue.Empty}
+    for i in 0u64..b.lookup.len() {b.data.stations[i].prepare(mut b.lookup[i])?}
+    move b.data
+}

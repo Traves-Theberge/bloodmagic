@@ -1,0 +1,160 @@
+namespace bm_geotiff
+
+/// Horizontal registration uses the upper-left pixel corner, including a
+/// half-cell correction for images whose reference is the sample centre.
+/// Vertical sample conversion precedes the optional conversion to metres.
+@derive(Copy, Show)
+pub struct Reference {
+    pub epsg:u32 = 0
+    pub vertical:u32 = 0
+    pub unit:u32 = 0
+    pub scale:f64 = 1.0
+    pub offset:f64 = 0.0
+    pub transform:bm_geo.GeoTransform
+}
+
+pub fn Reference.metres(r:Reference) -> Option<f64> {
+    match r.unit {
+        9001=>.Some(1.0),
+        9002=>.Some(0.3048),
+        9003=>.Some(1200.0/3937.0),
+        _=>.None
+    }
+}
+
+fn unit_code(label:str) -> u32 fails {Issue} {
+    match label.lower() {
+        "m" | "metre" | "meter" | "metres" | "meters"=>9001,
+        "ft" | "foot" | "feet"=>9002,
+        "us survey foot" | "us survey feet" | "ftus" | "us-ft" | "ft_us"=>9003,
+        _=>{fail Issue.Units}
+    }
+}
+
+fn whitespace(c:u8) -> bool {c==' ' || c==9 || c==10 || c==13}
+
+fn attribute(s:str,name:str) -> str fails {Issue} {
+    let i=0u64
+    let found=false
+    let result=""
+    while i<s.len() {
+        while i<s.len() && whitespace(s.byte(i)) {i+=1}
+        if i==s.len() {break}
+        let begin=i
+        while i<s.len() && s.byte(i)!='=' && !whitespace(s.byte(i)) {i+=1}
+        let key=s[begin..i]
+        while i<s.len() && whitespace(s.byte(i)) {i+=1}
+        if i==s.len() || s.byte(i)!='=' {fail Issue.Units}
+        i+=1
+        while i<s.len() && whitespace(s.byte(i)) {i+=1}
+        if i==s.len() || (s.byte(i)!=34 && s.byte(i)!=39) {fail Issue.Units}
+        let quote=s.byte(i)
+        i+=1
+        let start=i
+        while i<s.len() && s.byte(i)!=quote {i+=1}
+        if i==s.len() {fail Issue.Units}
+        if key==name {
+            if found {fail Issue.Units}
+            result=s[start..i].clone()
+            found=true
+        }
+        i+=1
+    }
+    result
+}
+
+// Only scalar band-zero Item values. Never resolve external resources or
+// interpret horizontal units as the unit of the measured elevation.
+fn Reference.band(mut r:Reference,text:str) fails {Issue} {
+    if text.contains("<!") {fail Issue.Units}
+    let seen:Set<str> = Set.new()
+    let items=text.split("<Item")
+    for i in 1u64..items.len() {
+        let item=items[i]
+        let n=0u64
+        while n<item.len() && item.byte(n)!='>' {n+=1}
+        if n==item.len() {fail Issue.Units}
+        let head=item[0u64..n]
+        if attribute(head,"sample")?!="0" {continue}
+        let role=attribute(head,"role")?
+        let key=if role=="" {attribute(head,"name")?.lower()} else {role.lower()}
+        if key!="scale" && key!="offset" && key!="unittype" {continue}
+        if !seen.insert(key.clone()) {fail Issue.Units}
+        let tail=item[n+1..item.len()].clone()
+        let body=tail.split("</Item>")
+        if body.len()<2 {fail Issue.Units}
+        let s=body[0].trim()
+        if key=="unittype" {
+            if s=="" {continue}
+            let n=unit_code(s)?
+            if r.unit!=0 && n!=r.unit {fail Issue.Units}
+            r.unit=n
+        } else {
+            let v=try {std.num.parse_f64(s)?} catch {_=>{fail Issue.Units}}
+            if !std.f64.is_finite(v) || (key=="scale" && v==0.0) {fail Issue.Units}
+            if key=="scale" {r.scale=v} else {r.offset=v}
+        }
+    }
+}
+
+fn key(tag:Field,raw:[u8],code:u64,fallback:u32=0) -> u32 fails {Issue} {
+    let value=fallback
+    let seen=false
+    for i in 0u64..tag.element(raw,3) {
+        let p=4+i*4
+        if tag.element(raw,p)!=code {continue}
+        if seen || tag.element(raw,p+1)!=0 || tag.element(raw,p+2)!=1 {fail Issue.Reference}
+        value=tag.element(raw,p+3).to_u32()
+        seen=true
+    }
+    value
+}
+
+fn reference(d:Directory,raw:[u8]) -> Reference fails {Issue} {
+    let .Some(keys)=d.field(34735) else {fail Issue.Reference}
+    if keys.kind!=3 || keys.count<4 || keys.element(raw,0)!=1 || keys.count<4+keys.element(raw,3)*4 {fail Issue.Reference}
+    let model=key(keys,raw,1024)?
+    let point=key(keys,raw,1025,1)?
+    if (model!=1 && model!=2) || (point!=1 && point!=2) {fail Issue.Reference}
+    let epsg=key(keys,raw,if model==1 {3072u64} else {2048u64})?
+    if epsg==0 || epsg==32767 || (model==2)!=(epsg==4326) || key(keys,raw,3076,9001)?!=9001 ||
+        key(keys,raw,2054,9102)?!=9102 {fail Issue.Reference}
+    let vertical=key(keys,raw,4096)?
+    let unit=key(keys,raw,4099)?
+    let g:[f64;6] = [0.0f64;6]
+    let scale=1.0f64
+    let offset=0.0f64
+    if d.field(34264) is .Some(m) {
+        if m.count!=16 || m.number(raw,12)?!=0.0 || m.number(raw,13)?!=0.0 ||
+            m.number(raw,14)?!=0.0 || m.number(raw,15)?!=1.0 {fail Issue.Reference}
+        let cells=[3u64,0,1,7,4,5]
+        for j in 0u64..6 {g[j]=m.number(raw,cells[j])?}
+    } else {
+        let .Some(t)=d.field(33922) else {fail Issue.Reference}
+        let .Some(s)=d.field(33550) else {fail Issue.Reference}
+        if t.count!=6 || s.count<2 {fail Issue.Reference}
+        g[1]=s.number(raw,0)?
+        g[5]=0.0-s.number(raw,1)?
+        g[0]=t.number(raw,3)?-t.number(raw,0)?*g[1]
+        g[3]=t.number(raw,4)?-t.number(raw,1)?*g[5]
+        if s.count>=3 && s.number(raw,2)?!=0.0 {
+            scale=s.number(raw,2)?
+            offset=t.number(raw,5)?-scale*t.number(raw,2)?
+        }
+    }
+    if point==2 {
+        g[0]-=(g[1]+g[2])*0.5
+        g[3]-=(g[4]+g[5])*0.5
+    }
+    let .Some(transform)=bm_geo.GeoTransform.from_gdal(g) else {fail Issue.Reference}
+    let r=Reference {epsg,vertical:if vertical==32767 {0u32} else {vertical},unit,scale,offset,transform}
+    r.band(d.string(raw,42112)?)?
+    if !std.f64.is_finite(r.offset) {fail Issue.Units}
+    // NAVD88 height (EPSG 5703) declares metres even when the optional
+    // VerticalUnitsGeoKey and sample metadata are absent.
+    if r.vertical==5703 {
+        if r.unit!=0 && r.unit!=9001 {fail Issue.Units}
+        r.unit=9001
+    }
+    r
+}

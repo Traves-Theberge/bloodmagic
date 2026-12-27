@@ -1,0 +1,150 @@
+namespace bm_field_data
+
+// No traversal of links. Reject pagination so no station or parameter can
+// silently look complete after a partial network response.
+fn check_links(v:std.json.Value) fails {Issue} {
+    let .List {items}=v else {fail Issue.Response}
+    for i in 0u64..items.len() {
+        let .Object {keys,values}=items.get(i) else {fail Issue.Response}
+        for j in 0u64..keys.len() {
+            if keys.get(j)=="rel" && json_text(values.get(j))?=="next" {fail Issue.Response}
+        }
+    }
+}
+
+fn geometry(v:std.json.Value) -> Position fails {Issue} {
+    let .Object {keys,values}=v else {fail Issue.Position}
+    let point=false
+    let result=Position {lon:181.0,lat:91.0}
+    for i in 0u64..keys.len() {
+        match keys.get(i) {
+            "type"=>{point=json_text(values.get(i))?=="Point"},
+            "coordinates"=>{
+                let .List {items}=values.get(i) else {fail Issue.Position}
+                if items.len()<2 {fail Issue.Position}
+                result.lon=json_real(items.get(0))?
+                result.lat=json_real(items.get(1))?
+            },
+            _=>{}
+        }
+    }
+    if !point || !result.valid() {fail Issue.Position}
+    result
+}
+
+fn qualifier(v:std.json.Value) -> str fails {Issue} {
+    match v {
+        .Null=>"",
+        .Str {value}=>value.clone(),
+        .List {items}=>{
+            let out=""
+            for i in 0u64..items.len() {
+                if i>0 {out.push(", ")}
+                out.push(json_text(items.get(i))?)
+                if out.len()>384 {fail Issue.Label}
+            }
+            out
+        },
+        _=>{fail Issue.Series}
+    }
+}
+
+fn properties(v:std.json.Value,expected:str) -> Observation fails {Issue} {
+    let .Object {keys,values}=v else {fail Issue.Series}
+    let row=Observation {station:"",channel:"",ms:LAST_MS+1,value:missing()}
+    let code=""
+    let unit=""
+    let instant=false
+    let present=false
+    let seen:Set<str> = Set.new()
+    for i in 0u64..keys.len() {
+        let key=keys.get(i)
+        if !seen.insert(key.clone()) {fail Issue.Json}
+        match key {
+            "parameter_code"=>{code=json_text(values.get(i))?},
+            "unit_of_measure"=>{unit=json_text(values.get(i))?},
+            "statistic_id"=>{instant=json_text(values.get(i))?=="00011"},
+            "monitoring_location_id"=>{row.station=json_text(values.get(i))?},
+            "time_series_id"=>{row.series=json_text(values.get(i))?},
+            "approval_status"=>{if !(values.get(i) is .Null) {row.quality=json_text(values.get(i))?}},
+            "qualifier"=>{row.qualifier=qualifier(values.get(i))?},
+            "time"=>{row.ms=timestamp(json_text(values.get(i))?)?},
+            "value"=>{
+                present=true
+                row.value=match values.get(i) {
+                    .Null=>missing(),
+                    .Str {value}=>if value=="" {missing()} else {numeric(value)?},
+                    .Number {value}=>numeric(value.text)?,
+                    _=>{fail Issue.Value}
+                }
+            },
+            _=>{}
+        }
+    }
+    if !instant || !present || row.series.trim()=="" || row.series.len()>256 || row.station=="" ||
+        row.ms>LAST_MS || (expected!="" && row.station!=expected) {fail Issue.Series}
+    if code=="00060" && unit=="ft^3/s" {row.channel="Discharge";row.unit="ft³/s"}
+    else if code=="00065" && unit=="ft" {row.channel="Gauge height";row.unit="ft"}
+    else if code=="63680" && unit=="_FNU" {row.channel="Turbidity";row.unit="FNU"}
+    else {fail Issue.Series}
+    move row
+}
+
+fn feature(v:std.json.Value,expected:str) -> Observation fails {Issue} {
+    let .Object {keys,values}=v else {fail Issue.Series}
+    let pos:Option<Position> = .None
+    let row:Option<Observation> = .None
+    let valid=false
+    for i in 0u64..keys.len() {
+        match keys.get(i) {
+            "type"=>{valid=json_text(values.get(i))?=="Feature"},
+            "geometry"=>{pos=.Some(geometry(values.get(i))?)},
+            "properties"=>{row=.Some(properties(values.get(i),expected)?)},
+            _=>{}
+        }
+    }
+    let .Some(r)=row else {fail Issue.Series}
+    if !valid || pos is .None {fail Issue.Series}
+    r.position=pos
+    move r
+}
+
+/// Parse the three supported USGS instantaneous parameters. Pass the
+/// expected full station ID for a connected read. Local files may contain
+/// several stations. Both paths validate the observed series independently.
+pub fn usgs(bytes:[u8],expected:str="") -> Observations fails {Issue} {
+    if bytes.len()>MAX_BYTES {fail Issue.File}
+    if expected!="" && bytes.len()>8388608 {fail Issue.Response}
+    let start=if bytes.len()>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191 {3u64} else {0u64}
+    let text=bytes[start..bytes.len()]
+    budget(text,500000)?
+    let root=try {std.json.decode_bytes<std.json.Value>(text)?} catch {_=>{fail Issue.Json}}
+    let .Object {keys,values}=root else {fail Issue.Response}
+    let index=keys.len()
+    let size:Option<u64> = .None
+    let collection=false
+    for i in 0u64..keys.len() {
+        match keys.get(i) {
+            "type"=>{collection=json_text(values.get(i))?=="FeatureCollection"},
+            "features"=>{if index!=keys.len() {fail Issue.Response};index=i},
+            "links"=>{check_links(values.get(i))?},
+            "numberReturned"=>{size=.Some(json_unsigned(values.get(i))?)},
+            _=>{}
+        }
+    }
+    if !collection || index==keys.len() {fail Issue.Response}
+    let .List {items}=values.get(index) else {fail Issue.Response}
+    if expected!="" && items.len()>5000 {fail Issue.Response}
+    if size is .Some(n) {if n!=items.len() {fail Issue.Response}}
+    let groups:Vec<Vec<Observation>> = [[],[],[]]
+    for i in 0u64..items.len() {
+        let r=feature(items.get(i),expected)?
+        let group=if r.channel=="Discharge" {0u64} else if r.channel=="Gauge height" {1u64} else {2u64}
+        groups[group].push(move r)
+    }
+    let data=Builder.new()
+    for k in 0u64..3 {
+        for i in 0u64..groups[k].len() {data.add(groups[k][i])?}
+    }
+    finish(move data)?
+}

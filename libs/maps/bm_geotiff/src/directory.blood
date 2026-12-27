@@ -1,0 +1,147 @@
+namespace bm_geotiff
+
+@derive(Copy, Eq, Show)
+pub enum Issue {
+    Header, Directory, Field, Bounds, Size, Reference, Band, Units, Block, Codec, Predictor, Window
+}
+
+pub fn Issue.message(e:Issue) -> str {
+    match e {
+        .Header=>"Expected TIFF or BigTIFF with a valid byte order.",
+        .Directory=>"Invalid or cyclic image directory.",
+        .Field=>"Check TIFF tag types, sizes and duplicates.",
+        .Bounds=>"Truncated TIFF field or block.",
+        .Size=>"The selected TIFF blocks exceed the read budget.",
+        .Reference=>"Missing or inconsistent GeoTIFF coordinates.",
+        .Band=>"Choose a single elevation band with numeric samples.",
+        .Units=>"Check the elevation units, scale and offset.",
+        .Block=>"Check the tile or strip table and raster dimensions.",
+        .Codec=>"Choose uncompressed, LZW or Deflate samples.",
+        .Predictor=>"The samples do not match the TIFF predictor.",
+        .Window=>"Choose a smaller window within the raster."
+    }
+}
+
+@derive(Copy)
+struct Format {le:bool,big:bool}
+
+@derive(Copy)
+struct Field {
+    code:u64
+    kind:u64
+    width:u64
+    start:u64
+    count:u64
+    le:bool
+}
+
+struct Directory {
+    fields:Vec<Field>
+    next:u64
+}
+
+@inline
+fn fits(length:u64,at:u64,n:u64) -> bool {
+    at<=length && n<=length-at
+}
+
+// Callers validate the entire contiguous field before iterating components.
+@inline
+fn integer(raw:[u8],i:u64,bytes:u64,le:bool) -> u64 {
+    let v=0u64
+    if le {
+        for j in 0u64..bytes {v=(v<<8u64) | raw[i+bytes-1-j].to_u64()}
+    } else {
+        for j in 0u64..bytes {v=(v<<8u64) | raw[i+j].to_u64()}
+    }
+    v
+}
+
+fn Format.parse(raw:[u8]) -> Format fails {Issue} {
+    if raw.len()<16 || raw[0]!=raw[1] || (raw[0]!='I' && raw[0]!='M') {fail Issue.Header}
+    let le=raw[0]=='I'
+    let magic=integer(raw,2,2,le)
+    if magic!=42 && !(magic==43 && integer(raw,4,2,le)==8 && integer(raw,6,2,le)==0) {fail Issue.Header}
+    Format {le,big:magic==43}
+}
+
+fn Format.first(f:Format,raw:[u8]) -> u64 {
+    if f.big {integer(raw,8,8,f.le)} else {integer(raw,4,4,f.le)}
+}
+
+fn Directory.field(d:Directory,code:u64) -> Option<Field> {
+    for i in 0u64..d.fields.len() {if d.fields[i].code==code {return .Some(d.fields[i])}}
+    .None
+}
+
+fn wanted(code:u64) -> bool {
+    match code {
+        254 | 256 | 257 | 258 | 259 | 262 | 266 | 270 | 273 | 274 | 277 | 278 | 279 | 284 |
+        317 | 322 | 323 | 324 | 325 | 330 | 338 | 339 | 33550 | 33922 | 34264 | 34735 |
+        42112 | 42113=>true,
+        _=>false
+    }
+}
+
+fn Format.directory(f:Format,raw:[u8],at:u64) -> Directory fails {Issue} {
+    let link=if f.big {8u64} else {4u64}
+    let prefix=if f.big {8u64} else {2u64}
+    let stride=4+link*2
+    if at<link*2 || !fits(raw.len(),at,prefix) {fail Issue.Directory}
+    let count=integer(raw,at,prefix,f.le)
+    if count==0 || count>2048 || !fits(raw.len(),at+prefix,count*stride+link) {fail Issue.Directory}
+    let next=integer(raw,at+prefix+count*stride,link,f.le)
+    let d=Directory {fields:[],next}
+    for j in 0u64..count {
+        let i=at+prefix+j*stride
+        let code=integer(raw,i,2,f.le)
+        if !wanted(code) {continue}
+        if d.field(code) is .Some(_) {fail Issue.Field}
+        let kind=integer(raw,i+2,2,f.le)
+        let n=integer(raw,i+4,link,f.le)
+        if code==270 && (kind!=2 || n>1025) {continue}
+        let width=match kind {
+            1 | 2 | 7=>1u64,
+            3=>2u64,
+            4 | 13=>4u64,
+            12 | 16 | 18=>8u64,
+            _=>{fail Issue.Field}
+        }
+        let table=code==273 || code==279 || code==324 || code==325
+        if n==0 || n>1073741824 || (!table && n>65536) {fail Issue.Field}
+        if table && kind!=3 && kind!=4 && kind!=16 {fail Issue.Field}
+        let bytes=width*n
+        let inline_at=i+4+link
+        let off=if bytes<=link {inline_at} else {integer(raw,inline_at,link,f.le)}
+        if off==0 || !fits(raw.len(),off,bytes) {fail Issue.Bounds}
+        d.fields.push(Field {code,kind,width,start:off,count:n,le:f.le})
+    }
+    move d
+}
+
+@inline
+fn Field.element(f:Field,raw:[u8],i:u64) -> u64 {
+    integer(raw,f.start+i*f.width,f.width,f.le)
+}
+
+fn Field.number(f:Field,raw:[u8],i:u64) -> f64 fails {Issue} {
+    if f.kind!=12 || i>=f.count {fail Issue.Reference}
+    let v=std.f64.from_bits(f.element(raw,i))
+    if !std.f64.is_finite(v) {fail Issue.Reference}
+    v
+}
+
+fn Directory.uint(d:Directory,raw:[u8],code:u64,fallback:u64=0) -> u64 fails {Issue} {
+    let .Some(tag)=d.field(code) else {return fallback}
+    if tag.count!=1 || (tag.kind!=1 && tag.kind!=3 && tag.kind!=4 && tag.kind!=16) {fail Issue.Field}
+    tag.element(raw,0)
+}
+
+fn Directory.string(d:Directory,raw:[u8],code:u64) -> str fails {Issue} {
+    let .Some(tag)=d.field(code) else {return ""}
+    if tag.kind!=2 {fail Issue.Field}
+    let end=tag.start
+    while end<tag.start+tag.count && raw[end]!=0 {end+=1}
+    let text=try {std.text.from_utf8_slice(raw[tag.start..end])?} catch {_=>{fail Issue.Field}}
+    text.trim().clone()
+}

@@ -1,0 +1,64 @@
+namespace field_signals
+
+// A bounded anonymous HTTPS read via the system transfer service. Keep
+// handling native input while waiting for bytes. No shell, configuration
+// files, redirects or ambient sign-in are involved.
+fn receive(mut app:bm_field_signals.Studio,mut window:ui.Window,mut state:Display)
+    needs {std.sys.Process,std.sys.Clock,ui.WindowHost} {
+    let .Some(request)=app.pending else {return}
+    let id=request.id
+    let limit=bm_field_signals.NETWORK_LIMIT.to_u64()
+    let command=std.sys.Command {
+        program:"/usr/bin/curl",
+        args:["--disable","--proto","=https","--silent","--max-filesize","${limit}","--connect-timeout","8",
+            "--max-time","25","--write-out","%{http_code}","--",request.url.clone()],
+        cwd:"",stdout:.Capture,stderr:.Null,timeout_ns:30_000_000_000u64
+    }
+    let child=try {std.sys.spawn_io(command,std.sys.SpawnOptions.piped())?} catch {_=>{
+        let _=app.reply(id,0u32,[],utc_ms())
+        return
+    }}
+    child.close_stdin()
+    let started=ui.WindowHost.now_ns()
+    let chunk=std.bytes.Bytes.with_capacity(32768)
+    let body=std.bytes.Bytes.with_capacity(32768)
+    let status=0u32
+    let complete=false
+    while state.open && app.request_id()==id {
+        dispatch(mut window,mut app,mut state,0)
+        if !state.open || app.request_id()!=id {break}
+        if ui.WindowHost.now_ns()-started>30_000_000_000u64 {status=408;break}
+        chunk.clear()
+        match try child.read_stdout_within(mut chunk,12_000_000u64) {
+            .Ok(n)=>{
+                if n==0 {complete=true;break}
+                if body.len()+n>limit+3 {status=413;break}
+                body.push_bytes(chunk.view_of())
+            },
+            .Err(e)=>{if e.kind!=.TimedOut {break}}
+        }
+    }
+    if complete {
+        if (try child.close()) is .Ok(result) && result.status is .Code {code} {
+            if code==63 {status=413}
+            else if code==28 {status=408}
+            else if code==0 && body.len()>=3 {
+                let n=body.len()-3
+                status=http_status(body.view_of()[n..body.len()])
+                let _=app.reply(id,status,body.view_of()[0u64..n],utc_ms())
+                return
+            }
+        }
+    } else {child.abort()}
+    if state.open {let _=app.reply(id,status,[],utc_ms())}
+}
+
+fn http_status(raw:[u8]) -> u32 {
+    if raw.len()!=3 {return 0}
+    let status=0u32
+    for c in raw {
+        if c<'0' || c>'9' {return 0}
+        status=status*10+(c-'0').to_u32()
+    }
+    status
+}

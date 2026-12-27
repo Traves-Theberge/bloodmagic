@@ -1,0 +1,198 @@
+namespace bm_field_data
+
+fn numeric(text:str) -> f64 fails {Issue} {
+    if text.len()==0 || text.len()>128 {fail Issue.Value}
+    for i in 0u64..text.len() {
+        let c=text.byte(i)
+        if (c<'0' || c>'9') && c!='+' && c!='-' && c!='e' && c!='E' && c!='.' {fail Issue.Value}
+    }
+    let v=try {std.num.parse_f64(text)?} catch {_=>{fail Issue.Value}}
+    if !(std.f64.abs(v)<=1.0e100) {fail Issue.Value}
+    v
+}
+
+fn missing() -> f64 {std.f64.from_bits(0x7ff8000000000000u64)}
+
+fn unsigned(text:str) -> u64 fails {Issue} {
+    if text.len()==0 || text.len()>20 {fail Issue.Sequence}
+    for i in 0u64..text.len() {
+        if text.byte(i)<'0' || text.byte(i)>'9' {fail Issue.Sequence}
+    }
+    try {std.num.parse_u64(text)?} catch {_=>{fail Issue.Sequence}}
+}
+
+// One physical UTF-8 line at a time. Quoting a cell does not permit
+// embedded newlines, and a short row cannot inherit the preceding values.
+struct Lines {offset:u64 = 0, count:u64 = 0}
+
+fn Lines.next(mut l:Lines,bytes:[u8]) -> str fails {Issue} {
+    if l.count==0 && bytes.len()>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191 {l.offset=3}
+    let start=l.offset
+    while l.offset<bytes.len() && bytes[l.offset]!=10 {l.offset+=1}
+    let end=l.offset
+    l.offset+=1
+    l.count+=1
+    if end-start>65536 || l.count>MAX_ROWS+1000 {fail Issue.Limit}
+    if end>start && bytes[end-1]==13 {end-=1}
+    try {std.text.from_utf8_slice(bytes[start..end])?} catch {_=>{fail Issue.Encoding}}
+}
+
+// A non-whitespace ASCII prefix covers normal timestamps and quoted data.
+// Keep the standard trim semantics for indentation and Unicode whitespace.
+fn blank(line:str) -> bool {
+    if line.len()==0 {return true}
+    let first=line.byte(0)
+    if first>32 && first<127 {return false}
+    line.trim()==""
+}
+
+fn fields(line:str,mut result:Vec<str>) fails {Issue} {
+    result.clear()
+    let i=0u64
+    while i<=line.len() {
+        if result.len()>=10 {fail Issue.Row}
+        let start=i
+        if i<line.len() && line.byte(i)=='"' {
+            i+=1
+            let cell=""
+            let mark=i
+            loop {
+                while i<line.len() && line.byte(i)!='"' {i+=1}
+                if i>=line.len() {fail Issue.Row}
+                cell.push(line[mark..i])
+                i+=1
+                if i>=line.len() || line.byte(i)!='"' {break}
+                cell.push("\"")
+                i+=1
+                mark=i
+            }
+            if i<line.len() && line.byte(i)!=',' {fail Issue.Row}
+            result.push(cell.trim().clone())
+        } else {
+            while i<line.len() && line.byte(i)!=',' {
+                if line.byte(i)=='"' {fail Issue.Row}
+                i+=1
+            }
+            result.push(line[start..i].trim().clone())
+        }
+        i+=1
+    }
+}
+
+struct Columns {offset:[u64;10], count:u64}
+
+fn header(line:str) -> Columns fails {Issue} {
+    let accepted=["time","station","channel","value","unit","quality","latitude","longitude","qualifier","seq"]
+    let keys:Vec<str> = Vec.with_capacity(10)
+    fields(line,mut keys)?
+    let offsets:[u64;10] = [10u64;10]
+    for i in 0u64..keys.len() {
+        let key=keys[i].lower()
+        let j=0u64
+        while j<10 && accepted[j]!=key {j+=1}
+        if j==10 || offsets[j]!=10 {fail Issue.Header}
+        offsets[j]=i
+    }
+    for j in 0u64..4 {if offsets[j]==10 {fail Issue.Header}}
+    Columns {offset:offsets,count:keys.len()}
+}
+
+fn Columns.cell(c:Columns,items:[str],i:u64) -> str {
+    if c.offset[i]>=items.len() {""} else {items[c.offset[i]].clone()}
+}
+
+fn Columns.parse(c:Columns,r:[str]) -> Observation fails {Issue} {
+    if r.len()!=c.count {fail Issue.Row}
+    let ms=timestamp(r[c.offset[0]])?
+    let lat=c.cell(r,6)
+    let lon=c.cell(r,7)
+    let pos:Option<Position> = .None
+    if lat!="" || lon!="" {
+        if lat=="" || lon=="" {fail Issue.Position}
+        pos=.Some(Position {lat:numeric(lat)?,lon:numeric(lon)?})
+    }
+    let raw=r[c.offset[3]]
+    let v=if raw=="" {missing()} else {numeric(raw)?}
+    let seq=c.cell(r,9)
+    let sequence:Option<u64> = if seq=="" {.None} else {.Some(unsigned(seq)?)}
+    Observation {station:c.cell(r,1),channel:c.cell(r,2),unit:c.cell(r,4),ms,value:v,
+        quality:c.cell(r,5),qualifier:c.cell(r,8),position:pos,sequence}
+}
+
+/// Read one or more fixed stations. Each channel has its own cadence,
+/// sorted independently before the station clock is assembled.
+pub fn csv(bytes:[u8]) -> Observations fails {Issue} {
+    if bytes.len()>MAX_BYTES {fail Issue.File}
+    let l=Lines {}
+    let cols=header(l.next(bytes)?)?
+    let data=Builder.new()
+    let cells:Vec<str> = Vec.with_capacity(10)
+    // Validate UTF-8 in bounded groups of whole lines. Slices borrow the
+    // current group. Only unescaped fields and stored labels need ownership.
+    while l.offset<bytes.len() {
+        let begin=l.offset
+        let end=begin+65536
+        if end>bytes.len() {end=bytes.len()}
+        while end<bytes.len() && bytes[end-1]!=10 {
+            if end-begin>131072 {fail Issue.Limit}
+            end+=1
+        }
+        let text=try {std.text.from_utf8_slice(bytes[begin..end])?} catch {_=>{fail Issue.Encoding}}
+        let i=0u64
+        while i<text.len() {
+            let start=i
+            let stop=std.bytes.next_line(text,mut i)
+            l.count+=1
+            if stop-start>65536 || l.count>MAX_ROWS+1000 {fail Issue.Limit}
+            let line=text[start..stop]
+            if !blank(line) {
+                fields(line,mut cells)?
+                data.add(cols.parse(cells)?)?
+            }
+        }
+        l.offset=end
+    }
+    finish(move data)?
+}
+
+fn comma(mut out:std.bytes.Bytes,s:str) {
+    out.push_byte(',')
+    if s.contains(",") || s.contains("\"") {
+        out.push_byte('"')
+        out.push_str(s.replace("\"","\"\""))
+        out.push_byte('"')
+    } else {out.push_str(s)}
+}
+
+/// Export every observation at or between the limits, including explicit
+/// missing readings and provider qualifiers. Sequence zero is retained.
+pub fn Station.csv(s:Station,w:Interval) -> Vec<u8> fails {Issue} {
+    if w.first>w.last {fail Issue.Window}
+    let out=std.bytes.Bytes.new()
+    out.push_str("time,station,channel,unit,value,quality,latitude,longitude,qualifier,seq\r\n")
+    let written=false
+    let position=if s.position is .Some(p) {",${p.lat},${p.lon}"} else {",,"}
+    for j in 0u64..s.channels.len() {
+        let c=s.channels[j]
+        for i in 0u64..c.times.len() {
+            let t=c.times[i]
+            if t<w.first || t>w.last {continue}
+            written=true
+            out.push_str(iso(t))
+            comma(mut out,s.id)
+            comma(mut out,c.label)
+            comma(mut out,c.unit)
+            out.push_byte(',')
+            if std.f64.is_finite(c.values[i]) {out.push_str("${c.values[i]}")}
+            let f=c.flags[i]
+            comma(mut out,s.words[f.quality.to_u64()])
+            out.push_str(position)
+            comma(mut out,s.words[f.qualifier.to_u64()])
+            out.push_byte(',')
+            if f.sequence is .Some(seq) {out.push_u64(seq)}
+            out.push_str("\r\n")
+        }
+    }
+    if !written {fail Issue.Window}
+    std.bytes.Bytes.into_vec(move out)
+}

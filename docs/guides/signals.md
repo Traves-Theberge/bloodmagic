@@ -4,21 +4,56 @@
 
 Start at [Tower Road in Storybook](../storybook/?story=bm_map_signals). Choose **Peak**, then **Open channels**. At 15:00 UTC on 6 December 2023 the [USGS Toutle River station](https://waterdata.usgs.gov/monitoring-location/USGS-14242580/) recorded 20,500 ft³/s, a gauge height of 131.23 ft and turbidity of 2,640 FNU. **Scan time** selects the observation nearest the radar ray through Tower Road.
 
-Choose **Export → Workspace** in the recorder to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For a local survey, confirm sending the entire file to a same-site tab. For a device recording, choose which rows and optional location or camera data to transfer.
+In the web recorder choose **Export → All flight strips** for a survey or **Export → Open selected rows** for devices to [save a view or annotate a return](./workspace.md). A public example opens at the selected time. For a local survey, confirm sending the entire file to a same-site tab. For a device recording, choose which rows and optional location or camera data to transfer.
+
+## Run the field console
+
+The macOS window, browser studio and embedded gauge share [bm_field_signals](../api/bm_field_signals.html). Blood draws each view and handles selections, measurements and exports. The browser uses a shared canvas host and one WASM module. The gauge loads only the fonts and the Tower Road observations. A missing radar file leaves its station usable. A missing terrain grid falls back to the signal matrix. You can still open local data if both example recordings are unavailable.
+
+Run from the repository root with Blood 0.0.24. The first command builds the native example. Choose one of the launches that follow it.
+
+```sh
+blood build field_signals.main --release --opt 3 -o ./field_signals
+./field_signals
+./field_signals --query '?event=boulder&view=volume'
+./field_signals --open station.csv --terrain surface.tif
+./field_signals --query '?mode=1&time=1701874800000' --png peak.png --report peak.json
+./field_signals --smoke
+```
+
+Use `--assets path/to/docs` if the current directory is elsewhere. `--png` renders the current window at its requested `--width` and `--height`. `--report` writes the same inspection JSON as the export menu. These outputs and `--cover radar.png` run without opening a window. The cover is a 1080 × 540 crop for the gallery. The native **Recorder** and **Field guide** links open the hosted pages. To run the recorder locally see the recorder commands below.
+
+| Keys | Action |
+|---|---|
+| **1**, **2**, **3** | Radar, channels, radar volume |
+| **P**, **T**, **R** in radar | Return to plan, choose a tilt, reset the view |
+| **C**, **Z**, **+**, **−** in the volume | Cut, change vertical scale, zoom in or out |
+| **M** in channels | Measure an interval |
+| **A**, **B**, **Q** while measuring | Edit the start, edit the end, toggle quiet dials |
+| **D**, **E**, **H** | Add data, export, show help |
+| **Tab**, **Shift+Tab**, **Enter**, **Escape** | Move focus, go back, activate, cancel |
+
+Embed the [Tower Road gauge](../web_signals_studio/gauge.html?ray=1701814378377) as an iframe. The ray is a UTC timestamp in milliseconds. Choose **Peak** or press **P** for the maximum and **Scan time** or **S** for the nearest observation. **Open channels** preserves the cursor.
+
+```html
+<iframe title="Toutle River at Tower Road" width="720" height="404"
+  style="border:0;max-width:100%"
+  src="https://voidfab.github.io/bloodmagic/web_signals_studio/gauge.html?ray=1701814378377"></iframe>
+```
 
 ## Follow one storm
 
 1. Open **Radar** and choose **Tower Road**. The plan shows a sweep from NOAA's KRTX radar on 5 December 2023. North is up. The rings are 25 km apart. The orange line cuts through the radar and the probe.
 2. Drag to rotate the section and change ground range. In the plan, use Left and Right to change bearing and Up and Down to change range. Choose a tilt or select a beam in the section. On the section, Left and Right change range and Up and Down step through tilts.
 3. The right half of the section follows the selected bearing. The left half looks the opposite way. Read the height of each beam centre above the antenna. The display stops at 12 km. Selecting a location uses the nearest measured ray and range gate. The number beside **Reflectivity** is its value in dBZ.
-4. Choose **3D** to see the returns in space. Drag or use the arrow keys to orbit. Scroll or use the plus and minus keys to zoom. **Z** exaggerates height, **Cut** removes the near side and the slider sets the minimum reflectivity drawn. **Reset** restores the camera, floor and cut. The section and exports of measured data retain the weaker returns. The plan works without WebGL 2.
+4. Choose **3D** to see the returns in space. Drag or use the arrow keys to orbit. Scroll or use the plus and minus keys to zoom. **Z** exaggerates height, **Cut** removes the near side and the slider sets the minimum reflectivity drawn. **Reset** restores the camera, floor and cut. The section and exports of measured data retain the weaker returns. Both views work without WebGL.
 5. Choose **Nearest to ray** to move the gauge cursor. The low ray through Tower Road was measured at 22:12:58.377 UTC. The nearest 15-minute sample is 22:15 UTC. These are independent observations. The orange **RAY** line and the channel cursor can move separately.
 
 Each recording contains one archived radar volume. The Washington scan took nearly seven minutes. The plan labels a sweep by its median elevation. Its pixels, the probe, section and 3D points use individual ray elevations. The four-thirds effective Earth radius model approximates beam propagation. See [NOAA radar principles](https://www.weather.gov/media/erh/ta/ta73-7-2.pdf). Blank gates lack a retained measurement. Reflectivity alone gives neither a rainfall rate nor a measure of river flow.
 
 ## Try a second site
 
-Choose **+ Data → N 75th St** for the [September 2013 Colorado storm](https://www.weather.gov/bou/Number1September2013Floods). The [Boulder Creek station](https://waterdata.usgs.gov/monitoring-location/USGS-06730200/) is 61.57 km from KFTG. The viewer computes the bearing and selects the lowest tilt. The closest gate measured 36.5 dBZ at 04:25:25 UTC on September 12. The gauge recorded 1,010 ft³/s at 04:30. In **Channels**, select the high reading to visit [the 8,400 ft³/s sample](../web_signals_studio/?event=boulder&mode=1&time=1379062800000) the next day. Use **+ Data → Tower Road** to return to Washington.
+Choose **+ Data → Boulder Creek** for the [September 2013 Colorado storm](https://www.weather.gov/bou/Number1September2013Floods). The [Boulder Creek station](https://waterdata.usgs.gov/monitoring-location/USGS-06730200/) is 61.57 km from KFTG. The viewer computes the bearing and selects the lowest tilt. The closest gate measured 36.5 dBZ at 04:25:25 UTC on September 12. The gauge recorded 1,010 ft³/s at 04:30. In **Channels**, select the high reading to visit [the 8,400 ft³/s sample](../web_signals_studio/?event=boulder&mode=1&time=1379062800000) the next day. Use **+ Data → Toutle River** to return to Washington.
 
 ## Inspect the channels
 
@@ -167,7 +202,7 @@ time,station,channel,value,unit,quality,latitude,longitude,qualifier,seq
 - Supply **time**, **station**, **channel** and **value**. Optional columns are **unit**, **quality**, **latitude**, **longitude**, **qualifier** and **seq**. UTF-8, one record per line. Quoted fields support commas and doubled quotes. Leave a missing value empty. Zero is a reading.
 - Give an ISO time with Z or an explicit UTC offset, up to millisecond precision, from 1970 onward. Rows may arrive out of order. Duplicate times within a channel are rejected. Keep the same unit per channel and one fixed coordinate pair in decimal degrees per station. Omit both coordinates when unknown.
 - Labels must be free of control characters and leading spreadsheet operators. Limit station names to 96 characters and channel names to 128. Sequence numbers are unsigned 64-bit integers.
-- Files can contain up to 250,000 rows, 32 stations and 128 channels, with at most 24 per station. Each file has a 32 MiB limit. The station menu and channel page controls appear as needed. Large files are parsed in a worker where supported.
+- Files can contain up to 250,000 rows, 32 stations and 128 channels, with at most 24 per station. Each file has a 32 MiB limit. The station menu and channel page controls appear as needed. The Blood parser reads the file in memory with a 64 KiB row limit. A large import can briefly pause drawing.
 
 For scalar sensor messages, use one JSON object per line in `.ndjson` or `.jsonl`. The required fields are **topic**, integer **ts_ms** since the Unix epoch and a finite numeric **value**. Optional **quality** is between 0 and 1. Use a decimal string for a **seq** larger than 9,007,199,254,740,991 so every reader can recover the exact sequence. **station** and **unit** are optional recording metadata. This is a file reader for scalar `bm_sensor_bus` messages. Keep acquisition and device configuration in the host adapter.
 
@@ -182,7 +217,7 @@ Saved USGS continuous responses can be opened as `.geojson` or `.json` using the
 1. Select a station with latitude and longitude. Choose **+ Data → Choose file** and pick an elevation GeoTIFF (`.tif` or `.tiff`). The terrain replaces the matrix or bundled locator for that station. The time cursor and measurements stay in place. A file outside the station or a failed read leaves the previous survey intact.
 2. Use a north-up single elevation band with square cells. Supply a projected WGS 84, NAD83 or NAD83(2011) UTM code and height units in metres, feet or US survey feet. The station's geographic coordinates must use the grid's datum. The viewer projects them on the corresponding ellipsoid without a datum or epoch shift.
 3. Select a file under the 32 MiB limit with at least 32 rows and columns. The reader takes a square native window around the station, up to 2,048 cells on each side, and shifts the window at a raster edge. For a larger source, export a crop in [Map Studio](../web_map_studio/). Missing pixels leave gaps. Values displayed in metres are means of complete blocks up to 4 × 4 cells.
-4. Move the locator to sample the terrain. **Centre station** selects the cell containing the station. Export a probe report for the cell coordinates, spacing, horizontal EPSG code and available vertical reference. Load another observation set to release its attached surfaces.
+4. Move the locator to sample the terrain. **Center station** selects the cell containing the station. Export an inspection report for the cell coordinates, spacing, horizontal EPSG code and available vertical reference. Load another observation set to release its attached surfaces.
 
 ## Convert another radar scan
 
@@ -198,9 +233,11 @@ A matching station time range enables a comparison beside the radar. A positione
 
 ## Export the selection
 
-Press **E** or choose **Export**. **4K plate** renders the active view at 3840 × 2160. **Observations** writes the full selected station and all its channels as CSV. **Radial section** includes every range gate for the two nearest opposing rays at each tilt, even above 12 km. Ground distance is signed. Slant distance is positive. Empty reflectivity cells are missing. **Probe report** includes the selected measurements, timestamps, sources, units and view settings in JSON. Reports and plates can contain station coordinates or names. Review them before sharing.
+Press **E** or choose **Export**. **4K image** renders the active view at 3840 × 2160. **Station observations** writes the full selected station and all its channels as CSV. **Radar section** includes every range gate for the two nearest opposing rays at each tilt, even above 12 km. Ground distance is signed. Slant distance is positive. Empty reflectivity cells are missing. **Inspection report** includes the selected measurements, timestamps, sources, units and view settings in JSON. Reports and plates can contain station coordinates or names. Review them before sharing.
 
 ## Use the Blood library
+
+Use [bm_field_data](../api/bm_field_data.html) to parse observations, index stations and pair a radar volume with a time series. [bm_geotiff](../api/bm_geotiff.html) reads an elevation window for the selected station. Both libraries accept bytes from the caller. [bm_field_signals](../api/bm_field_signals.html) owns the interactive view. The [native example](https://github.com/voidfab/bloodmagic/tree/main/examples/field_signals) and [WASM entry points](https://github.com/voidfab/bloodmagic/tree/main/web/field_signals) show how to pass files and input events into it.
 
 [`bm_map_signals`](../api/bm_map_signals.html) has no dependencies or capabilities. Pass sorted UTC milliseconds, scalar values and five words per display column. Use NaN for an explicit gap. For each column read the first, minimum, maximum and last sample indices, then the break flags. An unused index is `0xffffffff`. Flag 1 marks a break before this column and flag 2 marks a break inside it.
 
@@ -216,7 +253,7 @@ assert stats is .Some
 assert bins[2]==1u32
 ```
 
-The first column peaks at sample index 1. The window contains three readings and one break. Ties keep the earliest extreme. Discard the output on `.None`. The browser module exposes the same envelope, freshness and radar geometry and the station bearing through [atlas_signals](https://github.com/voidfab/bloodmagic/tree/main/web/atlas_signals).
+The first column peaks at sample index 1. The window contains three readings and one break. Ties keep the earliest extreme. Discard the output on `.None`. The field console calls the library directly. Project Workspace still uses the smaller [atlas_signals](https://github.com/voidfab/bloodmagic/tree/main/web/atlas_signals) module.
 
 For a dial or brush that moves through a long recording, prepare an index once per channel. It keeps the first and last readings, extrema, finite counts and interruptions in blocks of 128 rows. Each query combines whole blocks and reads only the two partial edges. The original sample indices and tie rules match `envelope`.
 
@@ -235,14 +272,16 @@ The second query covers two readings and one break. Keep the index with the exac
 ## Rebuild and verify
 
 ```sh
+blood test bm_field_data bm_geotiff bm_field_signals field_signals field_signals_wasm --timeout 180
+blood test bm_geo bm_laz bm_point_cloud bm_point_view bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
+sh scripts/build_field_signals.sh
+sh scripts/build_field_recorder.sh
 sh scripts/build_map_wasm.sh map_atlas_studio atlas_signals
 sh scripts/build_map_laz.sh
-blood test bm_geo bm_laz bm_point_cloud bm_point_view bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
-sh scripts/build_field_recorder.sh
 node --test scripts/check_signals_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
 
 The Blood tests cover the input, selection, device and export paths using fixtures. Use `./field_recorder --smoke` and `./field_recorder --bench --smoke` for offscreen native window checks. In a browser, open a strip, select a small time window and export CSV. Check the row count against the footer. Open the same survey in Workspace to check its strip and time.
 
-With the server running and `playwright-core` and Chrome available, run `node scripts/check_signals_browser.cjs http://127.0.0.1:8080/`. By default the checks use a simulated public response. Set `SIGNALS_USGS=1` for one real read or `SIGNALS_STRESS=1` for a 249,999-row load test. With `SIGNALS_BENCH=1` the script also reports median, 95th and 99th percentile frame callback intervals and event dispatch times in milliseconds. Compare repeated runs on the same machine. Combine the stress and benchmark flags to include 90 repeated interval edits in each dial mode. The timings exclude GPU presentation. Set `ATLAS_WEBKIT=1` and, if needed, `ATLAS_WEBKIT_BIN` to check a Playwright WebKit build.
+With the server running and `playwright-core` and Chrome available, run `node scripts/check_signals_browser.cjs http://127.0.0.1:8080/`. By default the checks use a simulated public response. Set `SIGNALS_USGS=1` for one real read or `SIGNALS_STRESS=1` for a 249,999-row load test. See [native and WASM performance](https://github.com/voidfab/bloodmagic/tree/main/tools/bm_benchmark) for matched timing runs, memory profiles and the separate 250,000-row import benchmark. Set `ATLAS_WEBKIT=1` and, if needed, `ATLAS_WEBKIT_BIN` to check a Playwright WebKit build.

@@ -1,0 +1,171 @@
+namespace bm_field_signals
+
+fn pointer_y(h:bm_surface.Target,p:bm_folio.Point) -> f64 {
+    cap((p.y-h.area.y)/h.area.h)
+}
+
+fn Camera.rotate(mut c:Camera,yaw:f64,pitch:f64) {
+    c.yaw=bm_field_data.wrap(c.yaw/RAD+yaw)*RAD
+    c.pitch=cap(c.pitch+pitch*RAD,7.0*RAD,83.0*RAD)
+}
+
+fn Camera.scale_by(mut c:Camera,factor:f64) {
+    c.zoom=cap(c.zoom*factor,0.65,3.0)
+}
+
+fn Session.scrub(mut a:Session,index:u64,x:f64) {
+    let s=a.data.stations[a.cursor.site]
+    let w=if a.screen==.Radar {s.span()} else {a.cursor.span}
+    let c=s.channels[index]
+    let ms=at_fraction(w,x)
+    let next=c.times[bm_field_data.nearest(c.times,ms)]
+    a.channel(index)
+    a.seek(if next>=w.first && next<=w.last {next} else {ms})
+}
+
+fn Session.tile(mut a:Session,i:u64,index:u64) {
+    let ms=a.data.stations[a.cursor.site].channels[i].times[index]
+    a.channel(i)
+    a.seek(ms)
+}
+
+fn Session.interval_drag(mut a:Session,h:Drag,p:bm_folio.Point,release:bool) {
+    let s=a.data.stations[a.cursor.site]
+    let w=s.span()
+    a.compare.moving=h.moved && !release
+    if h.hit.id==DIAL {
+        let u=bm_instruments.turn(dial_scale(w),a.compare.time(h.side).to_f64(),h.hit,p)
+        a.compare.seek(s.clock,h.side,u.to_u64())
+    } else {
+        let target=at_fraction(w,h.hit.fraction(p))
+        if h.shift {
+            if h.moved {a.compare.range(s,at_fraction(w,h.hit.fraction(h.start)),target)}
+        } else {
+            a.compare.seek(s.clock,h.side,target)
+        }
+    }
+}
+
+fn Studio.drag(mut a:Studio,hold:Drag,p:bm_folio.Point,release:bool) {
+    let h=hold.hit
+    let u=h.fraction(p)
+    let v=pointer_y(h,p)
+    a.dirty=true
+    match h.id {
+        PLAN=>{
+            if a.session.view.spatial {
+                let dpi=frame_area(a.board).scale
+                let cam=hold.camera
+                cam.rotate((hold.start.x-p.x)*0.35/dpi,(p.y-hold.start.y)*0.22/dpi)
+                a.session.view.camera=cam
+                a.session.dragging=hold.moved && !release
+            } else {
+                let east=(p.x-h.area.x)*2.0/h.area.w-1.0
+                let north=1.0-(p.y-h.area.y)*2.0/h.area.h
+                let m=std.f64.hypot(north,east)
+                if m>0.00001 {a.session.view.aim.bearing=bm_field_data.wrap(std.f64.atan2(east,north)/RAD)}
+                a.session.view.aim.km=150.0*cap(m)
+            }
+        },
+        SLICE=>a.session.view.aim.section(a.session.radar,hold.aim.bearing,300.0*(u-0.5),12.0*(1.0-v)),
+        FLOOR=>{
+            a.session.view.camera.floor=std.f64.round(50.0*u).to_u64()
+            a.session.dragging=hold.moved && !release
+        },
+        SLIDER=>{
+            a.pause()
+            let clock=a.session.data.stations[a.session.cursor.site].clock
+            a.session.seek(clock[std.f64.round(u*(clock.len()-1).to_f64()).to_u64()])
+        },
+        CHART=>{a.pause();a.session.scrub(h.index,u)},
+        GROUND | PROFILE=>{
+            let i=a.session.cursor.site
+            if a.session.surfaces[i] is .Some(t) {
+                let y=if h.id==PROFILE {(a.session.locator.row.to_f64()+0.5)/t.size.to_f64()} else {v}
+                a.session.locator.seek(t,u,y)
+            }
+        },
+        MATRIX=>{
+            a.pause()
+            if a.session.matrix.point(h.index,u,v) is .Some(j) {a.session.tile(h.index,j)}
+        },
+        DIAL | SPAN=>a.session.interval_drag(hold,p,release),
+        _=>{if release && !hold.moved && h.has(p) {a.activate(h.id,h.index)}}
+    }
+}
+
+fn Studio.release(mut a:Studio) {
+    a.held=.None
+    a.session.dragging=false
+    a.session.compare.moving=false
+}
+
+/// Move, press, release, cancel and leave use the shared surface phases
+/// 0–4. A button only activates on a matching release. Dragging a section
+/// remembers the bearing at press time across the radar origin.
+pub fn Studio.pointer(mut a:Studio,phase:u32,x:f64,y:f64,shift:bool=false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || phase>4 {return}
+    let p=bm_folio.pt(x,y)
+    if phase>=3 {
+        a.hover=.None
+        if phase==3 {a.release()}
+        a.dirty=true
+        return
+    }
+    if phase==1 && a.dirty {a.draw(a.hover)}
+    let hit=a.board.hit(p)
+    let prev:Option<bm_surface.Target> = if a.hover is .Some(q) {a.board.hit(q)} else {.None}
+    if prev!=hit || (hit is .Some(h) && h.id==MATRIX) {a.dirty=true}
+    a.hover=.Some(p)
+    if phase==1 {
+        a.release()
+        a.focus=.None
+        a.keyboard=false
+        a.dirty=true
+        if hit is .Some(h) {
+            let side=h.index
+            if h.id==SPAN {
+                let s=a.session.data.stations[a.session.cursor.site]
+                let u=h.fraction(p)
+                let left=std.f64.abs(u-across(s.span(),a.session.compare.span.first))
+                let right=std.f64.abs(u-across(s.span(),a.session.compare.span.last))
+                side=if left<right {0u64} else {1u64}
+            }
+            if h.id==SPAN || h.id==PLAN || h.id==SLICE || h.id==MATRIX || h.id==INPUT ||
+                h.id==DIAL || h.id==CHART || h.id==FLOOR || h.id==GROUND || h.id==PROFILE || h.id==SLIDER {
+                a.focus=.Some(h)
+            }
+            let drag=Drag {hit:h,start:p,aim:a.session.view.aim,camera:a.session.view.camera,shift,side}
+            a.held=.Some(drag)
+            a.drag(drag,p,false)
+        }
+    } else if a.held is .Some(d) {
+        let hold=d
+        if p.distance(hold.start)>3.0*frame_area(a.board).scale {hold.moved=true}
+        if phase==2 {a.release()} else {a.held=.Some(hold)}
+        a.drag(hold,p,phase==2)
+    }
+}
+
+pub fn Studio.wheel(mut a:Studio,x:f64,y:f64,dy:f64,mode:u32=0u32) {
+    if !std.f64.is_finite(dy) || dy==0.0 {return}
+    let .Some(h)=a.board.hit(bm_folio.pt(x,y)) else {return}
+    let scale=if mode==0 {1.0f64} else if mode==1 {16.0f64} else {250.0f64}
+    if h.id==PLAN && a.session.view.spatial {
+        a.session.view.camera.scale_by(std.f64.exp(cap(-0.0016*dy*scale,-1.0,1.0)))
+        a.dirty=true
+    } else if h.id==DIAL || h.id==SPAN {
+        let side=if h.id==DIAL {h.index} else {a.session.compare.side}
+        a.session.nudge(side,if dy<0.0 {1.0} else { -1.0})
+        a.dirty=true
+    } else if h.id==CHART || h.id==SLIDER {
+        a.step(if dy<0.0 { -1.0} else {1.0})
+    }
+}
+
+fn Session.nudge(mut a:Session,side:u64,by:f64) {
+    let s=a.data.stations[a.cursor.site]
+    let current=bm_field_data.nearest(s.clock,a.compare.time(side))
+    let next=cap(current.to_f64()+by,0.0,(s.clock.len()-1).to_f64()).to_u64()
+    a.compare.seek(s.clock,side,s.clock[next])
+}

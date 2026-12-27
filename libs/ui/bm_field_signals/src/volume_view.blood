@@ -1,0 +1,118 @@
+namespace bm_field_signals
+
+@derive(Copy)
+struct Lens {
+    origin:bm_folio.Point
+    scale:f64
+    co:f64
+    si:f64
+    depth:f64
+    lift:f64
+    east:f64
+    north:f64
+}
+
+fn Lens.new(p:bm_folio.Panel,cam:Camera,bearing:f64) -> Lens {
+    let co=std.f64.cos(cam.yaw)
+    let si=std.f64.sin(cam.yaw)
+    let depth=std.f64.sin(cam.pitch)
+    let lift=std.f64.cos(cam.pitch)*cam.exaggeration.to_f64()
+    let width=(p.w-50.0)/314.0
+    let height=(p.h-167.0)/(320.0*depth+12.0*lift)
+    let unit=cam.zoom*std.f64.max(0.05,std.f64.min(width,height))
+    let origin=p.pt(p.w*0.5,p.h*0.51+unit*5.1*lift)
+    let sign=if !cam.cut {0.0} else if std.f64.sin(cam.yaw-bearing*RAD)>=0.0 {1.0} else {-1.0}
+    Lens {origin,scale:p.scale*unit,co,si,depth,lift,
+        east:std.f64.cos(bearing*RAD)*sign,north: -std.f64.sin(bearing*RAD)*sign}
+}
+
+fn Lens.point(l:Lens,degrees:f64,km:f64,up:f64=0.0) -> bm_folio.Point {
+    let east=km*std.f64.sin(degrees*RAD)
+    let north=km*std.f64.cos(degrees*RAD)
+    bm_folio.pt(l.origin.x+l.scale*(east*l.co-north*l.si),
+        l.origin.y-l.scale*((east*l.si+north*l.co)*l.depth+up*l.lift))
+}
+
+// Per-pixel maximum reflectivity and integrated coverage. Keep the peak
+// even when many weak beams cross a small, stronger one. Saturate density
+// independently so sample order does not change the finished image.
+@inline
+fn deposit(mut cells:[u32],i:u64,tint:u32,amount:f64) {
+    let x=amount.to_u32()
+    if x==0 {return}
+    let prev=cells[i]
+    let max=prev & 0xff000000u32
+    let density=(prev & 0x00ffffffu32)+x
+    cells[i]=(if tint>max {tint} else {max}) | (if density>65535 {65535u32} else {density})
+}
+
+fn integrate(mut cells:[u32],cols:u64,rows:u64,points:[Echo],count:u64,l:Lens,
+    x0:f64,y0:f64,factor:f64,drag:bool) {
+    let x=(l.origin.x-x0)/factor-0.5
+    let y=(l.origin.y-y0)/factor-0.5
+    let d=l.scale/(200.0*factor)
+    let up=l.scale*l.lift/(5000.0*factor)
+    let w=(cols-1).to_f64()
+    let h=(rows-1).to_f64()
+    let skip=if drag && count>210000 {count/210000+1} else {1u64}
+    let i=0u64
+    while i<count {
+        let v=points[i]
+        let stride=if v.code>=136 {1u64} else {skip}
+        i+=stride
+        if v.up>60000 {continue}
+        let a=v.east.to_f64()
+        let b=v.north.to_f64()
+        if a*l.east+b*l.north< -70.0 {continue}
+        let depth=a*l.si+b*l.co
+        let px=x+(a*l.co-b*l.si)*d
+        let py=y-depth*d*l.depth-v.up.to_f64()*up
+        if px<0.0 || py<0.0 || px>=w || py>=h {continue}
+        let col=px.to_u64()
+        let row=py.to_u64()
+        let fx=px-col.to_f64()
+        let fy=py-row.to_f64()
+        let strength=cap((v.code.to_f64()-93.0)/49.0)
+        let diameter=cap(v.width.to_f64()*l.scale/(64.0*factor),1.0,3.2)
+        let amount=(105.0+strength*strength*555.0)*diameter*(0.9-depth*0.000011)*stride.to_f64()
+        let tint=v.code.to_u32()<<24u32
+        let n=row*cols+col
+        deposit(mut cells,n,tint,amount*(1.0-fy)*(1.0-fx))
+        deposit(mut cells,n+1,tint,amount*(1.0-fy)*fx)
+        deposit(mut cells,n+cols,tint,amount*fy*(1.0-fx))
+        deposit(mut cells,n+cols+1,tint,amount*fy*fx)
+    }
+}
+
+fn Echoes.draw(mut cache:Echoes,mut c:bm_folio.Canvas,p:bm_folio.Panel,l:Lens,
+    colors:[u32],floor:u64,drag:bool) {
+    let bounds=c.scissor()
+    let width=bounds.w.to_u64()
+    let height=bounds.h.to_u64()
+    // Reserve the settled size on first use. Drag uses a smaller prefix.
+    // Every cell touched in either path is zeroed while resolving color.
+    let full=if width*height>6500000 {3u64} else if width*height>3000000 {2u64} else {1u64}
+    let step=if drag && width>600 && full==1 {2u64} else {full}
+    let capacity=(width/full+1)*(height/full+1)
+    let cols=width/step+1
+    let rows=height/step+1
+    if cols<2 || rows<2 {return}
+    if cache.pixels.len()!=capacity {cache.pixels=Vec.filled(capacity,0u32)}
+    let n=cache.end[66+2*floor].to_u64()
+    integrate(mut cache.pixels,cols,rows,cache.points,n,l,bounds.x,bounds.y,step.to_f64(),drag)
+    for y in 0u64..rows {
+        for x in 0u64..cols {
+            let i=y*cols+x
+            let cell=cache.pixels[i]
+            if cell==0 {continue}
+            cache.pixels[i]=0
+            let code=(cell>>24u32).to_u64()
+            let u=(cell & 65535u32).to_f64()/1024.0
+            let alpha=1.0-1.0/(1.0+u*(1.0+u*0.5))
+            let px=bounds.x+(x*step).to_f64()
+            let py=bounds.y+(y*step).to_f64()
+            if step==1 {c.pixel(px.to_i64(),py.to_i64(),colors[code],alpha)}
+            else {c.fill(bm_folio.rect(px,py,step.to_f64(),step.to_f64()),colors[code],alpha)}
+        }
+    }
+}

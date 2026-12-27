@@ -1,0 +1,128 @@
+namespace bm_field_data
+
+@derive(Copy, Eq, Show)
+pub enum Survey {Tower, Creek, Local}
+
+/// Match both the identifier and the recorded position before offering an
+/// example surface. Reusing an ID alone does not locate a new instrument.
+pub fn Station.survey(s:Station) -> Option<Survey> {
+    let .Some(p)=s.position else {return .None}
+    let tol=0.00001f64
+    if s.id=="USGS-14242580" && std.f64.abs(p.lat-46.335)<tol && std.f64.abs(p.lon+122.840833333333)<tol {
+        return .Some(.Tower)
+    }
+    if s.id=="USGS-06730200" && std.f64.abs(p.lat-40.051667)<tol && std.f64.abs(p.lon+105.178333)<tol {
+        return .Some(.Creek)
+    }
+    .None
+}
+
+/// The station is at a fractional grid coordinate. The origin is the
+/// upper-left corner. Heights and distances are in metres.
+pub struct Terrain {
+    pub survey:Survey
+    pub size:u64
+    pub epsg:u32
+    pub vertical:u32 = 0
+    pub step:f64
+    pub left:f64
+    pub top:f64
+    pub cx:f64
+    pub cy:f64
+    pub z:Vec<f32>
+}
+
+pub fn Terrain.center(t:Terrain,col:u64,row:u64) -> bm_geo.XY {
+    bm_geo.XY {x:t.left+(col.to_f64()+0.5)*t.step,y:t.top-(row.to_f64()+0.5)*t.step}
+}
+
+pub fn Terrain.height(t:Terrain,col:u64,row:u64) -> Option<f64> {
+    if col>=t.size || row>=t.size {return .None}
+    let n=t.z[row*t.size+col].to_f64()
+    if std.f64.is_finite(n) {.Some(n)} else {.None}
+}
+
+/// Read the two 512 × 512 signed, little-endian decimetre recordings.
+pub fn Terrain.archive(survey:Survey,bytes:[u8]) -> Terrain fails {Issue} {
+    if survey==.Local {fail Issue.Terrain}
+    let data=try {std.compress.gzip.decompress(bytes,524288)?} catch {_=>{fail Issue.Compression}}
+    if data.len()!=524288 {fail Issue.Terrain}
+    let z:Vec<f32> = Vec.with_capacity(262144)
+    for i in 0u64..262144 {
+        let n=data[2*i].to_i32()+256*data[2*i+1].to_i32()
+        if n>=32768 {n-=65536}
+        z.push(n.to_f32()/10.0)
+    }
+    let tower=survey==.Tower
+    Terrain {survey,size:512,epsg:if tower {26910u32} else {26913u32},step:if tower {4.0} else {2.0},
+        left:if tower {511226.0} else {484277.0},top:if tower {5132306.0} else {4434020.0},
+        cx:256.0,cy:256.0,z:move z}
+}
+
+// Project in the native datum of the grid. No datum or epoch shift.
+// Original NAD83 UTM zones 1–19 use the same GRS 80 parameters.
+fn project(p:Position,code:u32) -> Option<bm_geo.XY> {
+    let ll=bm_geo.LonLat {lon:p.lon,lat:p.lat}
+    if bm_geo.UtmZone.from_epsg(code) is .Some(zone) {return zone.project(ll)}
+    let id=if code>=26901 && code<=26919 {6329u32+(code-26900u32)} else {code}
+    let .Some(zone)=bm_geo.UtmZone.from_nad83_epsg(id) else {return .None}
+    zone.project_grs80(ll)
+}
+
+fn start_pixel(c:f64,side:u64,limit:u64) -> u64 {
+    if c.to_u64()<side/2 {return 0}
+    let pos=c.to_u64()-side/2
+    if pos>limit-side {limit-side} else {pos}
+}
+
+fn aggregate(samples:[f64],size:u64,factor:u64,unit:f64) -> Vec<f32> fails {Issue} {
+    let z:Vec<f32> = Vec.with_capacity(size*size)
+    let hits=0u64
+    for y in 0u64..size {
+        for x in 0u64..size {
+            let sum=0.0f64
+            for v in 0u64..factor {
+                let begin=((y*factor+v)*size+x)*factor
+                for u in 0u64..factor {
+                    let h=samples[begin+u]*unit
+                    if h==h && (!std.f64.is_finite(h) || std.f64.abs(h)>100000.0) {fail Issue.Height}
+                    sum+=h
+                }
+            }
+            // A missing constituent invalidates the entire displayed cell.
+            if std.f64.is_finite(sum) {hits+=1}
+            z.push((sum/(factor*factor).to_f64()).to_f32())
+        }
+    }
+    if hits==0 {fail Issue.Height}
+    move z
+}
+
+/// Extract at most 2048 × 2048 source cells around the station. A complete
+/// block average preserves registration down to the last row and column.
+pub fn Terrain.open(raw:[u8],position:Option<Position>) -> Terrain fails {Issue} {
+    let .Some(p)=position else {fail Issue.Position}
+    let t=try {bm_geotiff.elevation(raw)?} catch {reason=>{fail Issue.Surface {reason}}}
+    let r=t.reference
+    let g=r.transform
+    let dx=g.column.x
+    let short=if t.width()<t.height() {t.width()} else {t.height()}
+    if short<32 || dx<0.001 || dx>10000.0 || g.column.y!=0.0 || g.row.x!=0.0 ||
+        std.f64.abs(dx+g.row.y)>0.00000001*dx {fail Issue.Terrain}
+    let .Some(unit)=r.metres() else {fail Issue.Vertical}
+    let .Some(xy)=project(p,r.epsg) else {fail Issue.Grid}
+    let .Some(c)=g.pixel(xy) else {fail Issue.Grid}
+    if c.x<0.0 || c.y<0.0 || c.x>=t.width().to_f64() || c.y>=t.height().to_f64() {fail Issue.Coverage}
+    let size=if short<512 {short} else {512u64}
+    let factor=if short>=2048 {4u64} else {short/size}
+    let side=size*factor
+    let x=start_pixel(c.x,side,t.width())
+    let y=start_pixel(c.y,side,t.height())
+    let w=bm_geotiff.Window {x,y,width:side,height:side}
+    let values=try {t.read(raw,w)?} catch {reason=>{fail Issue.Surface {reason}}}
+    let z=aggregate(values,size,factor,unit)?
+    let step=dx*factor.to_f64()
+    let corner=g.world(x.to_f64(),y.to_f64())
+    Terrain {survey:.Local,size,epsg:r.epsg,vertical:r.vertical,step,left:corner.x,top:corner.y,
+        cx:(c.x-x.to_f64())/factor.to_f64(),cy:(c.y-y.to_f64())/factor.to_f64(),z:move z}
+}

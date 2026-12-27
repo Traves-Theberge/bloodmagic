@@ -1,0 +1,134 @@
+namespace bm_field_signals
+
+pub const LIMIT:u32 = 33554432
+pub const NETWORK_LIMIT:u32 = 8388608
+
+pub struct Download {pub name:str,pub data:Vec<u8>}
+
+/// Host services receive a generated HTTPS URL and single-use request ID.
+/// Late replies, including a cancelled response to the same station, are ignored.
+pub struct Request {
+    pub id:u32
+    pub url:str
+    pub station:str
+    pub hours:u64
+}
+
+fn Studio.install(mut a:Studio,move data:bm_field_data.Observations,source:Origin,checked:u64=0,url:str="") {
+    let surfaces:Vec<Option<bm_field_data.Terrain>> = []
+    for i in 0u64..data.stations.len() {
+        let terrain:Option<bm_field_data.Terrain> = .None
+        if data.stations[i].survey() is .Some(site) {
+            let index=if site==.Tower {0u64} else {1u64}
+            if (try bm_field_data.Terrain.archive(site,a.archives[index].terrain)) is .Ok(t) {
+                terrain=.Some(move t)
+            }
+        }
+        surfaces.push(move terrain)
+    }
+    a.session.surfaces=move surfaces
+    a.session.data=move data
+    a.session.origin=source
+    a.session.checked=checked
+    a.session.url=url.clone()
+    a.session.screen=.Channels
+    a.session.details=false
+    a.session.station(0)
+    a.panel(.None)
+}
+
+pub fn Studio.reject(mut a:Studio,notice:str) -> bool {
+    a.message=notice.clone()
+    a.dirty=true
+    false
+}
+
+pub fn Studio.open_file(mut a:Studio) -> u32 {
+    if !a.browse {return 0}
+    a.browse=false
+    LIMIT
+}
+
+fn observations(ext:str,data:[u8]) -> bm_field_data.Observations fails {bm_field_data.Issue} {
+    if ext.ends_with(".csv") {return bm_field_data.csv(data)?}
+    if ext.ends_with(".ndjson") || ext.ends_with(".jsonl") {return bm_field_data.sensors(data)?}
+    if ext.ends_with(".geojson") || ext.ends_with(".json") {return bm_field_data.usgs(data)?}
+    fail bm_field_data.Issue.Format
+}
+
+/// Replace one source only after a complete parse. Terrain belongs to its
+/// station. A new radar leaves local and recorded station data intact.
+pub fn Studio.upload(mut a:Studio,name:str,data:[u8],failure:u32=0u32) -> bool {
+    if a.gauge_only {return false}
+    a.miniature=false
+    if a.dialog!=.Data {a.panel(.Data)}
+    a.pending=.None
+    if failure==1 || data.len()>LIMIT.to_u64() {return a.reject("Choose a file up to 32 MiB.")}
+    if failure!=0 || data.len()==0 {return a.reject("Could not read the file or it was empty.")}
+    let ext=name.lower()
+    if ext.ends_with(".tif") || ext.ends_with(".tiff") {
+        if !a.session.has_data() {return a.reject("First open a station file with coordinates.")}
+        let i=a.session.cursor.site
+        let pos=a.session.data.stations[i].position
+        if pos is .None {return a.reject("First choose a station with coordinates.")}
+        let t=try {bm_field_data.Terrain.open(data,pos)?} catch {e=>{return a.reject(e.message())}}
+        a.session.locator=Locator.new()
+        a.session.locator.center(t)
+        a.session.surfaces[i]=.Some(move t)
+        a.session.screen=.Channels
+        a.session.details=portrait(frame_area(a.board))
+        a.panel(.None)
+    } else if ext.ends_with(".radar.gz") {
+        let r=try {bm_field_data.radar(data)?} catch {e=>{return a.reject(e.message())}}
+        a.session.radar=move r
+        a.session.scan=.Local
+        a.session.screen=.Radar
+        a.session.details=false
+        a.session.paired=true
+        a.session.view=RadarView.new()
+        if a.session.has_data() {a.session.view.attach(a.session.radar,a.session.data.stations[a.session.cursor.site])}
+        else {a.session.view.landmarks(a.session.radar)}
+        if a.session.ray() is .Some(ms) {a.session.seek(ms)}
+        a.panel(.None)
+    } else {
+        let next=try {observations(ext,data)?} catch {e=>{return a.reject(e.message())}}
+        a.install(move next,.Local)
+    }
+    true
+}
+
+pub fn Studio.refresh(mut a:Studio) -> bool {
+    let t=a.session.now
+    let id=try {bm_field_data.station_id(a.station_text)?} catch {e=>{return a.reject(e.message())}}
+    let url=try {bm_field_data.station_url(id,t,a.hours)?} catch {e=>{return a.reject(e.message())}}
+    a.panel(.Data)
+    a.serial=a.serial.wrapping_add(1u32)
+    if a.serial==0 {a.serial=1}
+    a.pending=.Some(Request {id:a.serial,station:id,url,hours:a.hours})
+    true
+}
+
+pub fn Studio.request_id(a:Studio) -> u32 {
+    if a.pending is .Some(r) {r.id} else {0u32}
+}
+
+pub fn Studio.reply(mut a:Studio,id:u32,status:u32,bytes:[u8],utc:u64) -> bool {
+    if a.dialog!=.Data || id==0 || id!=a.request_id() {return false}
+    let .Some(req)=std.mem.replace(mut a.pending,.None) else {return false}
+    if status==429 {return a.reject("USGS request limit reached. Try later or open a recording.")}
+    if status==408 {return a.reject("The request timed out. Try a shorter period.")}
+    if status==413 || bytes.len()>NETWORK_LIMIT.to_u64() {return a.reject("The response exceeded 8 MiB. Choose a shorter period.")}
+    if status!=200 {return a.reject("Could not read USGS. Check the connection or open a recording.")}
+    let next=try {bm_field_data.usgs(bytes,req.station)?} catch {e=>{return a.reject(e.message())}}
+    a.session.now=utc
+    a.session.hours=req.hours
+    a.install(move next,.Live,utc,req.url)
+    true
+}
+
+pub fn Studio.take_link(mut a:Studio) -> str {std.mem.replace(mut a.link,"")}
+
+pub fn Studio.saved(mut a:Studio,ok:bool) {
+    a.download=.None
+    if !ok {let _=a.reject("The file was not saved.")}
+}

@@ -11,9 +11,13 @@ blood build bm_benchmark --release --opt 3 --target wasm32-unknown-unknown --emi
 ./bm_measure --survey > survey.csv
 ./bm_measure --memory > components-memory.csv
 ./bm_measure --survey --memory > survey-memory.csv
+./bm_measure --signals > signals.csv
+./bm_measure --signals --memory > signals-memory.csv
+./bm_measure --ingest > ingest.csv
+./bm_measure --ingest --memory > ingest-memory.csv
 ```
 
-Select one or more named timing cases with `./bm_measure new_orbit pick_4096` or `./bm_measure --survey survey_frame`. Every timing row has the workload name, zero-based sample, elapsed nanoseconds and one final result check for the case. Compute median and p95 separately per workload using nearest rank. Record compiler and engine versions, CPU, power state and whether other work was running. Use multiple rounds on the same machine, alternating which target runs first.
+Select one or more named timing cases with `./bm_measure new_orbit pick_4096` or `./bm_measure --survey survey_frame` or `./bm_measure --signals drag_radar dials`. Every timing row has the workload name, zero-based sample, elapsed nanoseconds and one final result check for the case. Compute median and p95 separately per workload using nearest rank. Record compiler and engine versions, CPU, power state and whether other work was running. Use multiple rounds on the same machine, alternating which target runs first.
 
 | Index | Case | Operation | Warmup | Timed |
 |---:|---|---|---:|---:|
@@ -26,8 +30,20 @@ Select one or more named timing cases with `./bm_measure new_orbit pick_4096` or
 | 6 | survey_frame | Seek and draw the 1504 × 945 survey with footprint, profile and timeline | 12 | 121 |
 | 7 | drag_orbit | Reset the view, scrub, press and drag the camera, then draw the interactive view | 12 | 121 |
 | 8 | release_orbit | Same input with a release before drawing, including full resolution and cache refresh | 12 | 61 |
+| 9 | radar_probe | Change the bearing in plan and redraw the section and clock | 12 | 121 |
+| 10 | new_tilt | Select the next of 15 elevations and redraw the plan | 12 | 31 |
+| 11 | drag_radar | Rotate the volume at interactive detail | 12 | 121 |
+| 12 | orbit_radar | Rotate and draw at full detail | 12 | 61 |
+| 13 | cut_radar | Rotate the cut volume at full detail | 12 | 61 |
+| 14 | channels | Seek three aligned traces and move the terrain probe | 12 | 121 |
+| 15 | dials | Advance the interval with both optical dials | 12 | 61 |
+| 16 | quiet_dials | Advance the same interval in quiet mode | 12 | 121 |
+| 17 | drag_dials | Advance it with a handle held down | 12 | 61 |
+| 18 | csv_250k | Parse, validate, index and replace 250,000 rows from resident CSV | 2 | 9 |
 
 Cases 0–5 keep one survey, a point renderer and a device recorder live. Opening another cloud briefly holds two. **Use the isolated survey group (6–8) to estimate memory during single-survey interaction.** The sample is [655,613 real returns at Mount St. Helens](../../docs/web_signals_studio/data/README.md). The [device take](../../docs/guides/signals.md) is a simulated loopback.
+
+Cases 9–17 draw the complete 1504 × 945 [Field Signals](../../docs/guides/signals.md) console with the recorded KRTX storm, Tower Road gauges and 3DEP grid. Case 18 is a separate synthetic capacity test. Blood generates a station with four channels on 62,500 one-second ticks before timing. A replacement retains the previous observations until the new file passes validation. Report this import separately from frame time. With only nine samples per round, a one-round p95 is the maximum.
 
 ## Browser protocol
 
@@ -39,15 +55,17 @@ Start each group in a fresh instance. Read the following assets as binary, in or
 4. `docs/web_signals_studio/data/bench.bin`
 5. `docs/web_signals_studio/data/rim-passes.laz`
 
-Call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. Pass the handle to `start` for indices from 0 up to `count()` exclusive, or to `survey` for indices from `count()` up to `total()` exclusive. Both operations consume the input handle and return a 64-bit run handle. Reject zero handles and failed calls.
+The list above is for cases 0–8. For 9–17 take the same three fonts followed by `krtx.bin`, `toutle.csv`, `tower.bin`, `kftg.bin`, `boulder.csv` and `creek.bin` in that order from `docs/web_signals_studio/data/`. For case 18 call `ingest()` directly to create a run handle, skipping asset loading.
 
-For each index, call `run(handle, index, j)` for `j` from zero up to `warmup(index)` exclusive. Restart `j` at zero and time each of `samples(index)` calls using the browser's monotonic clock. Store the raw durations and the unsigned 32-bit `result(handle, index)` after the final call. Finish the group with `stop(handle)`. Results for views are CRC32 of the final RGBA buffer. Picking returns an ID sum. Decode and open return counts plus a data probe. These are lightweight comparisons. Run the independent decoder and view tests for correctness.
+For the groups that use assets, call `inputs()` for a 64-bit handle. For each asset allocate with `blood_alloc(byteLength, 16)`, copy into the current memory buffer, call `append(inputs, ptr, byteLength)`, then `blood_free(ptr, byteLength)`. Renew any memory views after a call that can grow memory. For indices below `count()` pass the input handle to `start`. For indices from `count()` up to `total()` exclusive use `survey`. From `total()` up to `signal_end()` exclusive use `signals`. Each consumes its input handle and returns a 64-bit run handle. The import case has index `signal_end()`. Reject zero handles and failed calls.
+
+For each index, call `run(handle, index, j)` for `j` from zero up to `warmup(index)` exclusive. Restart `j` at zero and time each of `samples(index)` calls using the browser's monotonic clock. Store the raw durations and the unsigned 32-bit `result(handle, index)` after the final call. Finish the group with `stop(handle)`. Results for views are CRC32 of the final RGBA buffer. Picking returns an ID sum. Decode and open return counts plus a data probe. The CSV check covers every timestamp, value and sequence number. These are lightweight comparisons. Run the independent decoder and view tests for correctness.
 
 These measurements exclude asset reads, WASM compilation, startup, warmup, checksums, the final display copy, browser compositing and refresh. Browser timer resolution may be coarser than a millisecond. Record that resolution and avoid inferring screen frame rate from reciprocal compute times.
 
 ## Memory
 
-A memory run uses 12 cycles in one process or instance. Create a new input set and handle, run each case once using the cycle index as the step, then release the handle. Compare stage boundaries and check for growth after the first few cycles. Keep memory profiling separate from timing.
+A memory run uses 12 cycles in one process or instance. Create a new input set and handle, run each case with the cycle index as the step, then release the handle. For 9–18, immediately repeat each case with step `cycle + 1` before moving on. These second calls expose buffer reuse and the cost of replacing a dataset. The native driver labels these rows with `_next` or `replace`. Compare stage boundaries and check for growth after the first few cycles. Keep memory profiling separate from timing.
 
 - The exported `allocs()`, `bytes()` and `copies()` and the corresponding `std.perf` counters are cumulative per-thread traffic. Take a difference around each call. A buffer may be freed or reused during the call.
 - WASM linear memory size measures capacity. A browser may keep the buffer after objects have been released. Record browser renderer RSS separately when the host exposes it.
@@ -56,5 +74,8 @@ A memory run uses 12 cycles in one process or instance. Create a new input set a
 ```sh
 blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --survey --memory
 blood profile bm_measure.main --lines --release --no-checksum -- --survey drag_orbit
+blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --signals --memory
+blood profile bm_measure.main --heap-live --release --warmup 0 --runs 1 -- --ingest --memory
+blood test bm_field_data bm_field_signals field_signals_wasm bm_benchmark bm_measure --timeout 180
 blood test bm_laz bm_point_cloud bm_point_view bm_field_recorder field_recorder_wasm bm_folio --timeout 180
 ```

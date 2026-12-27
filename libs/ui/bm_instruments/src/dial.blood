@@ -4,6 +4,7 @@ namespace bm_instruments
 /// should not require integrating another sheet of rays.
 pub struct LightDial {
     priv side: u64
+    priv exposure: u64 = 0
     priv cursor: f64
     priv reference: f64
     priv aperture: f64
@@ -15,27 +16,79 @@ pub fn LightDial.new() -> LightDial {
     LightDial {side:0,cursor:0.0,reference:0.0,aperture:0.0,quiet:false,pixels:[]}
 }
 
-fn LightDial.render(mut cache: LightDial, dial: bm_light_controls.Dial, side: u64, quiet: bool) -> bool {
+/// One optical workspace can serve several dials in sequence. Each dial
+/// retains only its own final pixels. Allocate the shared lattice lazily.
+pub struct DialOptics {
+    priv film: bm_caustics.Film
+    priv grid: Vec<f32>
+    priv small: Vec<u8>
+    /// Use fewer rays only during direct manipulation. Tick marks and
+    /// text retain the target resolution, including while moving.
+    pub moving: bool = false
+}
+
+pub fn DialOptics.new() -> DialOptics {
+    DialOptics {film:bm_caustics.Film.new(),grid:[],small:[]}
+}
+
+// Magnify only the illumination, before compositing calibrated marks.
+fn magnify_light(source: [u8], n: u64, mut dest: [u8], side: u64) {
+    let last=(n-1)*256
+    for y in 0u64..side {
+        let v=y*last/(side-1)
+        let top=v/256
+        let b=if top+1<n {top+1} else {top}
+        let fy=(v%256).to_u32()
+        for x in 0u64..side {
+            let u=x*last/(side-1)
+            let l=u/256
+            let r=if l+1<n {l+1} else {l}
+            let fx=(u%256).to_u32()
+            let i=(y*side+x)*4
+            for k in 0u64..3 {
+                let first=source[(top*n+l)*4+k].to_u32()*(256u32-fx)+source[(top*n+r)*4+k].to_u32()*fx
+                let last_row=source[(b*n+l)*4+k].to_u32()*(256u32-fx)+source[(b*n+r)*4+k].to_u32()*fx
+                dest[i+k]=((first*(256u32-fy)+last_row*fy+32768u32)>>16u32).to_u8()
+            }
+            dest[i+3]=255u8
+        }
+    }
+}
+
+fn LightDial.render(mut cache: LightDial, mut work: DialOptics, dial: bm_light_controls.Dial, side: u64, quiet: bool) -> bool {
     let cursor=dial.scale.fraction(dial.value)
     let reference=dial.scale.fraction(dial.reference)
-    if side==cache.side && cache.cursor==cursor && cache.reference==reference &&
+    let n=if work.moving && !quiet && side>192 {192u64} else {side}
+    if side==cache.side && cache.exposure==n && cache.cursor==cursor && cache.reference==reference &&
         cache.aperture==dial.aperture && cache.quiet==quiet {return true}
-    let px: Vec<u8> = Vec.filled(4*side*side,0u8)
+    cache.side=0
+    if cache.pixels.len()!=4*side*side {
+        cache.pixels=Vec.filled(4*side*side,0u8)
+    } else if quiet {
+        for i in 0u64..cache.pixels.len() {cache.pixels[i]=0u8}
+    }
     if !quiet {
-        let lens=bm_caustics.Projector {width:side.to_u32(),height:side.to_u32(),
-            columns:128u32,rows:40u32,samples:(side*side*2).to_u32()}
+        let lens=bm_caustics.Projector {width:n.to_u32(),height:n.to_u32(),
+            columns:128u32,rows:40u32,samples:(n*n*2).to_u32()}
         let c=[0.0f32;44]
-        let g: Vec<f32> = Vec.filled(128*40*8,0.0f32)
-        if !dial.frame(lens,mut c,mut g) || !lens.expose(c,g,mut px) {return false}
+        if work.grid.is_empty() {work.grid=Vec.filled(128*40*8,0.0f32)}
+        if !dial.frame(lens,mut c,mut work.grid) {return false}
+        if n==side {
+            if !work.film.expose(lens,c,work.grid,mut cache.pixels) {return false}
+        } else {
+            if work.small.len()!=4*n*n {work.small=Vec.filled(4*n*n,0u8)}
+            if !work.film.expose(lens,c,work.grid,mut work.small) {return false}
+            magnify_light(work.small,n,mut cache.pixels,side)
+        }
     }
     let marks=bm_light_controls.Marks.graphite(side.to_u32(),side.to_u32())
-    if !dial.marks(marks,mut px) {return false}
+    if !dial.marks(marks,mut cache.pixels) {return false}
     cache.side=side
+    cache.exposure=n
     cache.cursor=cursor
     cache.reference=reference
     cache.aperture=dial.aperture
     cache.quiet=quiet
-    cache.pixels=move px
     true
 }
 
@@ -49,13 +102,21 @@ fn lift(x: u8, floor: u8) -> u8 {
 pub fn LightDial.paint(mut cache: LightDial, mut d: bm_surface.Board, b: bm_folio.Panel,
                        dial: bm_light_controls.Dial, label: str, unit: str,
                        id: u32, quiet: bool = false, index: u64 = 0u64) {
+    let work=DialOptics.new()
+    cache.paint_with(mut work,mut d,b,dial,label,unit,id,quiet,index)
+}
+
+/// Retain the working buffers across frames or share them between dials.
+pub fn LightDial.paint_with(mut cache: LightDial, mut work: DialOptics, mut d: bm_surface.Board,
+                            b: bm_folio.Panel, dial: bm_light_controls.Dial, label: str, unit: str,
+                            id: u32, quiet: bool = false, index: u64 = 0u64) {
     let size=std.f64.min(b.w,b.h)
     let r=size*0.5
     let cx=b.w*0.5
     let cy=b.h*0.5
     let area=b.box(cx-r,cy-r,size,size)
     let n=std.f64.max(8.0,std.f64.min(640.0,area.w+0.5)).to_u64()
-    if !cache.render(dial,n,quiet) {return}
+    if !cache.render(mut work,dial,n,quiet) {return}
     let clip=d.c.scissor()
     let x0=std.f64.max(clip.x,std.f64.floor(area.x)).to_u64()
     let y0=std.f64.max(clip.y,std.f64.floor(area.y)).to_u64()

@@ -1,0 +1,111 @@
+namespace bm_geotiff
+
+// TIFF LZW codes are packed MSB first. Increase the width one code early.
+// At most 4,096 dictionary entries can exist between reset markers.
+fn lzw(input:[u8],size:u64) -> Vec<u8> fails {Issue} {
+    let prefix:[u16;4096] = [0u16;4096]
+    let suffix:[u8;4096] = [0u8;4096]
+    let stack:[u8;4096] = [0u8;4096]
+    let output:Vec<u8> = Vec.with_capacity(size)
+    let word=0u32
+    let bits=0u32
+    let offset=0u64
+    let next=258u64
+    let width=9u32
+    let last=4096u64
+    let first=0u8
+    loop {
+        while bits<width {
+            if offset>=input.len() {fail Issue.Block}
+            word=(word<<8u32) | input[offset].to_u32()
+            bits+=8
+            offset+=1
+        }
+        bits-=width
+        let code=((word>>bits)&((1u32<<width)-1u32)).to_u64()
+        if code==257 {break}
+        if code==256 {next=258;width=9;last=4096;continue}
+        if code>next || (code==next && last==4096) {fail Issue.Block}
+        let j=code
+        let n=0u64
+        if j==next {stack[n]=first;n+=1;j=last}
+        while j>=258 {
+            if n>=4095 || j>=next {fail Issue.Block}
+            stack[n]=suffix[j]
+            n+=1
+            j=prefix[j].to_u64()
+        }
+        if j>255 || output.len()+n>=size {fail Issue.Block}
+        first=j.to_u8()
+        output.push(first)
+        while n>0 {n-=1;output.push(stack[n])}
+        if last!=4096 && next<4096 {
+            prefix[next]=last.to_u16()
+            suffix[next]=first
+            next+=1
+            if next==(1u64<<width.to_u64())-1 && width<12 {width+=1}
+        }
+        last=code
+    }
+    if output.len()!=size {fail Issue.Block}
+    move output
+}
+
+fn decompress(input:[u8],codec:u64,size:u64) -> Vec<u8> fails {Issue} {
+    if size==0 || size>67108864 || input.len()>67108864 {fail Issue.Size}
+    match codec {
+        1=>{
+            if input.len()!=size {fail Issue.Block}
+            input.to_vec()
+        },
+        5=>lzw(input,size)?,
+        8 | 32946=>{
+            let options=std.compress.deflate.Options {max_out:size,size_hint:size}
+            let bytes=try {std.compress.deflate.inflate_zlib(input,options)?} catch {_=>{fail Issue.Block}}
+            if bytes.len()!=size {fail Issue.Block}
+            move bytes
+        },
+        _=>{fail Issue.Codec}
+    }
+}
+
+// Restore the byte planes in place per row. Floating-point differencing
+// spans plane boundaries, in the significance order of the original strip.
+fn predict(mut data:[u8],kind:u64,w:u64,rows:u64,bps:u64,le:bool) fails {Issue} {
+    if kind==1 {return}
+    let stride=w*bps
+    if data.len()!=stride*rows || bps==0 {fail Issue.Block}
+    if kind==2 {
+        if bps>4 {fail Issue.Predictor}
+        for y in 0u64..rows {
+            let at=y*stride
+            let prev=integer(data,at,bps,le)
+            for x in 1u64..w {
+                let i=at+x*bps
+                let sum=prev+integer(data,i,bps,le)
+                for j in 0u64..bps {
+                    let k=if le {j} else {bps-1-j}
+                    data[i+k]=((sum>>(8u64*j))&255u64).to_u8()
+                }
+                prev=sum & 0xffffffffu64
+            }
+        }
+    } else if kind==3 {
+        if bps!=4 && bps!=8 {fail Issue.Predictor}
+        let row:Vec<u8> = Vec.filled(stride,0u8)
+        for y in 0u64..rows {
+            let at=y*stride
+            let prev=0u8
+            for i in 0u64..stride {
+                prev=prev.wrapping_add(data[at+i])
+                row[i]=prev
+            }
+            for x in 0u64..w {
+                for j in 0u64..bps {
+                    let k=if le {bps-1-j} else {j}
+                    data[at+x*bps+j]=row[x+k*w]
+                }
+            }
+        }
+    } else {fail Issue.Predictor}
+}

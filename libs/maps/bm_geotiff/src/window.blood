@@ -1,0 +1,95 @@
+namespace bm_geotiff
+
+/// A rectangular, zero-based pixel window. The origin is inclusive.
+@derive(Copy, Show)
+pub struct Window {
+    pub x:u64
+    pub y:u64
+    pub width:u64
+    pub height:u64
+}
+
+@inline
+fn smaller(a:u64,b:u64) -> u64 {if a<b {a} else {b}}
+
+@inline
+fn larger(a:u64,b:u64) -> u64 {if a>b {a} else {b}}
+
+@inline
+fn Image.value(t:Image,bytes:[u8],i:u64,r:Reference) -> f64 {
+    let bits=integer(bytes,i,t.bytes,t.offsets.le)
+    let n=if t.sample==3 {
+        if t.bytes==4 {std.f32.from_bits(bits.to_u32()).to_f64()} else {std.f64.from_bits(bits)}
+    } else if t.sample==2 && bits>=(1u64<<(t.bytes*8-1)) {
+        bits.to_f64()-(1u64<<(t.bytes*8)).to_f64()
+    } else {bits.to_f64()}
+    if n==t.nodata || !std.f64.is_finite(n) {return nan()}
+    n*r.scale+r.offset
+}
+
+fn Image.copy_block(t:Image,bytes:[u8],r:Reference,w:Window,left:u64,top:u64,stride:u64,mut out:[f64]) {
+    let x0=larger(left,w.x)
+    let x1=smaller(left+t.columns,w.x+w.width)
+    let y0=larger(top,w.y)
+    let y1=smaller(top+t.rows,w.y+w.height)
+    for y in y0..y1 {
+        let at=(y-top)*stride
+        let row=(y-w.y)*w.width
+        if t.mask {
+            for x in x0..x1 {
+                let j=x-left
+                if (bytes[at+j/8].to_u64() & (128u64>>(j%8)))==0 {out[row+(x-w.x)]=nan()}
+            }
+        } else {
+            for x in x0..x1 {out[row+(x-w.x)]=t.value(bytes,at+(x-left)*t.bytes,r)}
+        }
+    }
+}
+
+struct Budget {remaining:u64=268435456,blocks:u64=65536}
+
+// Bound both the input scanned and the reconstructed samples, including
+// repeated references to the same on-disk block and internal mask reads.
+fn Image.read(t:Image,raw:[u8],r:Reference,w:Window,mut budget:Budget,mut out:[f64]) fails {Issue} {
+    let stride=if t.mask {(t.columns+7)/8} else {t.columns*t.bytes}
+    let x1=(w.x+w.width-1)/t.columns+1
+    let y1=(w.y+w.height-1)/t.rows+1
+    for ty in (w.y/t.rows)..y1 {
+        let top=ty*t.rows
+        let rows=if t.tiled {t.rows} else {smaller(t.rows,t.height-top)}
+        let size=stride*rows
+        for tx in (w.x/t.columns)..x1 {
+            let i=ty*t.across+tx
+            let offset=t.offsets.element(raw,i)
+            let length=t.lengths.element(raw,i)
+            if offset==0 || length==0 || !fits(raw.len(),offset,length) {fail Issue.Bounds}
+            let cost=larger(size,length)
+            if budget.blocks==0 || cost>67108864 || cost>budget.remaining {fail Issue.Size}
+            budget.blocks-=1
+            budget.remaining-=cost
+            let bytes=raw[offset..offset+length]
+            if t.codec==1 && t.predictor==1 {
+                if length!=size {fail Issue.Block}
+                t.copy_block(bytes,r,w,tx*t.columns,top,stride,mut out)
+            } else {
+                let data=decompress(bytes,t.codec,size)?
+                predict(mut data,t.predictor,t.columns,rows,t.bytes,t.offsets.le)?
+                t.copy_block(data,r,w,tx*t.columns,top,stride,mut out)
+            }
+        }
+    }
+}
+
+/// Read at most 4,194,304 cells, decoding only intersecting strips or tiles.
+/// Values include band scale and offset in the declared vertical unit.
+/// Non-finite, no-data and invalid mask samples are returned as NaN.
+pub fn Elevation.read(t:Elevation,raw:[u8],w:Window) -> Vec<f64> fails {Issue} {
+    if raw.len()!=t.length {fail Issue.Bounds}
+    if w.width==0 || w.height==0 || !fits(t.base.width,w.x,w.width) ||
+        !fits(t.base.height,w.y,w.height) || w.width*w.height>4194304 {fail Issue.Window}
+    let out:Vec<f64> = Vec.filled(w.width*w.height,nan())
+    let budget=Budget {}
+    t.base.read(raw,t.reference,w,mut budget,mut out)?
+    if t.mask is .Some(m) {m.read(raw,t.reference,w,mut budget,mut out)?}
+    move out
+}

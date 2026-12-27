@@ -1,0 +1,113 @@
+namespace bm_geotiff
+
+@derive(Copy)
+struct Image {
+    width:u64
+    height:u64
+    columns:u64
+    rows:u64
+    across:u64
+    tiled:bool
+    offsets:Field
+    lengths:Field
+    codec:u64
+    predictor:u64
+    sample:u64
+    bytes:u64
+    mask:bool
+    nodata:f64
+}
+
+/// Metadata for the full resolution elevation band and optional validity
+/// mask. Pass the original input slice to each window request.
+pub struct Elevation {
+    pub reference:Reference
+    priv base:Image
+    priv mask:Option<Image>
+    priv length:u64
+}
+
+pub fn Elevation.width(t:Elevation) -> u64 {t.base.width}
+pub fn Elevation.height(t:Elevation) -> u64 {t.base.height}
+pub fn Elevation.masked(t:Elevation) -> bool {t.mask is .Some(_)}
+
+fn nan() -> f64 {std.f64.from_bits(0x7ff8000000000000u64)}
+
+fn describe(d:Directory,raw:[u8],mask:bool) -> Image fails {Issue} {
+    let width=d.uint(raw,256)?
+    let height=d.uint(raw,257)?
+    if width==0 || height==0 || width>2147483647 || height>2147483647 {fail Issue.Size}
+    let bits=d.uint(raw,258)?
+    let sample=d.uint(raw,339,1)?
+    let codec=d.uint(raw,259,1)?
+    let pred=d.uint(raw,317,1)?
+    if d.uint(raw,274,1)?!=1 || d.uint(raw,284,1)?!=1 || d.uint(raw,277,1)?!=1 {fail Issue.Band}
+    if mask {
+        if bits!=1 || d.uint(raw,266,1)?!=1 || pred!=1 {fail Issue.Band}
+    } else {
+        if d.uint(raw,262,1)?!=1 || (d.uint(raw,254)? & 4u64)!=0 {fail Issue.Band}
+        if sample==3 {
+            if bits!=32 && bits!=64 {fail Issue.Band}
+        } else if (sample!=1 && sample!=2) || (bits!=8 && bits!=16 && bits!=32) {fail Issue.Band}
+    }
+    if codec!=1 && codec!=5 && codec!=8 && codec!=32946 {fail Issue.Codec}
+    if pred!=1 && !(pred==2 && sample!=3) && !(pred==3 && sample==3) {fail Issue.Predictor}
+    let tiled=d.field(324) is .Some(_)
+    let .Some(offsets)=d.field(if tiled {324u64} else {273u64}) else {fail Issue.Block}
+    let .Some(lengths)=d.field(if tiled {325u64} else {279u64}) else {fail Issue.Block}
+    let columns=if tiled {d.uint(raw,322)?} else {width}
+    let rows=if tiled {d.uint(raw,323)?} else {d.uint(raw,278,height)?}
+    if !tiled && rows>height {rows=height}
+    if rows==0 || columns==0 || columns>67108864 || rows>67108864 {fail Issue.Block}
+    let across=(width+columns-1)/columns
+    let down=(height+rows-1)/rows
+    if offsets.count!=across*down || offsets.count!=lengths.count {fail Issue.Block}
+    let nodata=nan()
+    let tag=d.string(raw,42113)?
+    if tag!="" && tag.lower()!="nan" {
+        nodata=try {std.num.parse_f64(tag)?} catch {_=>{fail Issue.Field}}
+        if sample==3 && bits==32 {nodata=nodata.to_f32().to_f64()}
+    }
+    Image {width,height,columns,rows,across,tiled,offsets,lengths,codec,predictor:pred,sample,bytes:bits/8,mask,nodata}
+}
+
+fn children(d:Directory,raw:[u8],mut pending:Vec<u64>) fails {Issue} {
+    if d.next!=0 {pending.push(d.next)}
+    if d.field(330) is .Some(t) {
+        if t.count>48 || (t.width!=4 && t.width!=8) {fail Issue.Directory}
+        for i in 0u64..t.count {
+            let at=t.element(raw,i)
+            if at!=0 {pending.push(at)}
+        }
+    }
+    if pending.len()>=48 {fail Issue.Directory}
+}
+
+/// Validate the base directory, registration and block tables. Follow local
+/// directory offsets to find a matching mask without decoding any overviews.
+pub fn elevation(raw:[u8]) -> Elevation fails {Issue} {
+    let f=Format.parse(raw)?
+    let first=f.first(raw)
+    let d=f.directory(raw,first)?
+    if d.string(raw,270)?.starts_with("BloodMagic analysis | ") {fail Issue.Band}
+    let base=describe(d,raw,false)?
+    let info=reference(d,raw)?
+    let mask:Option<Image> = .None
+    let pending:Vec<u64> = []
+    children(d,raw,mut pending)?
+    let seen:Set<u64> = Set.new()
+    let _=seen.insert(first)
+    let i=0u64
+    while i<pending.len() {
+        let at=pending[i]
+        if !seen.insert(at) {fail Issue.Directory}
+        let item=f.directory(raw,at)?
+        children(item,raw,mut pending)?
+        if (item.uint(raw,254)? & 4u64)!=0 && item.uint(raw,256)?==base.width && item.uint(raw,257)?==base.height {
+            if mask is .Some(_) {fail Issue.Directory}
+            mask=.Some(describe(item,raw,true)?)
+        }
+        i+=1
+    }
+    Elevation {reference:info,base,mask,length:raw.len()}
+}

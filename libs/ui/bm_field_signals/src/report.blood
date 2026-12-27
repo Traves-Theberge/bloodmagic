@@ -1,0 +1,172 @@
+namespace bm_field_signals
+
+// Preserve the version 1 exchange names. A sequence remains a decimal
+// string, including values above the exact integer range of a browser.
+@derive(std.Json)
+struct PositionRecord {lat:f64,lon:f64}
+@derive(std.Json)
+struct LinkRecord {bearingDeg:f64,groundKm:f64}
+@derive(std.Json)
+struct WindowRecord {first:u64,last:u64,page:u64}
+@derive(std.Json)
+struct ViewRecord {yaw:f64,pitch:f64,zoom:f64,min:u64,cut:bool,vertical:u64,ceilingKm:u64}
+@derive(std.Json)
+struct GroundRecord {
+    epsg:u32, vertical:Option<u32>, cellMetres:f64, size:u64
+    east:f64, north:f64, elevationMetres:Option<f64>
+}
+@derive(std.Json)
+struct RayRecord {
+    k:u64, theta:f64, dist:f64, ray:u64, bearing:f64, tilt:f64, time:u64
+    gate:Option<u64> = .None
+    dbz:Option<f64> = .None
+    slant:Option<f64> = .None
+    ground:Option<f64> = .None
+    height:Option<f64> = .None
+}
+@derive(std.Json)
+struct ValueRecord {
+    label:str, unit:str, intervalMs:u64, latest:Option<u64>, freshness:str
+    t:Option<u64> = .None
+    value:Option<f64> = .None
+    quality:Option<str> = .None
+    qualifier:Option<str> = .None
+    seq:Option<str> = .None
+}
+@derive(std.Json)
+struct Credits {observations:Option<str>,radar:Option<str>,radarInterval:Option<Vec<u64>>,terrain:Option<str>}
+@derive(std.Json)
+struct Units {
+    timestamps:str = "Unix ms"
+    angles:str = "degrees"
+    distances:str = "km"
+    height:str = "km above antenna"
+    reflectivity:str = "dBZ"
+    terrain:str = "m"
+}
+@derive(std.Json)
+struct Report {
+    format:str = "BloodMagic Field Signals 1"
+    mode:u32,view:str,radar:Option<str> = .None,radarOrigin:Option<PositionRecord> = .None,field:Option<RayRecord> = .None
+    sources:Credits,channels:Vec<ValueRecord>,recorded:bool
+    units:Units = Units {}
+    site:Option<str> = .None
+    source:Option<str> = .None
+    checked:Option<u64> = .None
+    t:Option<u64> = .None
+    position:Option<PositionRecord> = .None
+    stationOffset:Option<LinkRecord> = .None
+    window:Option<WindowRecord> = .None
+    camera:Option<ViewRecord> = .None
+    terrain:Option<GroundRecord> = .None
+}
+
+fn station_credit(a:Session) -> str {
+    match a.origin {
+        .Tower=>"USGS-14242580 · 2023-12-03 to 2023-12-10 UTC",
+        .Creek=>"USGS-06730200 · 2013-09-10 to 2013-09-16 UTC",
+        .Live=>a.url.clone(),
+        .Local=>"Local file"
+    }
+}
+
+fn scan_credit(a:Session) -> str {
+    match a.scan {
+        .Tower=>"NOAA KRTX20231205_221249_V06",
+        .Creek=>"NOAA KFTG20130912_042509_V06",
+        _=>"Local Level II"
+    }
+}
+
+fn ground_credit(t:bm_field_data.Terrain) -> str {
+    match t.survey {
+        .Tower=>"USGS 3DEP Western South 2016",
+        .Creek=>"USGS 3DEP South Platte River Lot 2a 2013",
+        .Local=>"Local GeoTIFF"
+    }
+}
+
+fn ray_record(a:Session) -> RayRecord {
+    let aim=a.view.aim
+    let p=aim.sample(a.radar)
+    let field=RayRecord {k:aim.tilt,theta:aim.bearing,dist:aim.km,ray:a.radar.sweeps[aim.tilt].nearest(aim.bearing),
+        bearing:p.ray.azimuth,tilt:p.ray.elevation,time:p.ray.ms,dbz:p.dbz()}
+    if p.gate is .Some(g) {
+        field.gate=.Some(g.index)
+        field.slant=.Some(g.slant)
+        field.ground=.Some(g.ground)
+        field.height=.Some(g.height)
+    }
+    field
+}
+
+fn value_record(s:bm_field_data.Station,c:bm_field_data.Channel,ms:u64,live:bool,now:u64) -> ValueRecord {
+    let last=observed(c)
+    let state=match health(live,last,now) {
+        "CURRENT"=>"Current","STALE"=>"Stale","FUTURE"=>"Future","RECORDED"=>"Recorded",_=>"Missing"
+    }
+    let row=ValueRecord {label:c.label.clone(),unit:c.unit.clone(),intervalMs:c.interval,latest:last,freshness:state}
+    if c.sample(ms) is .Some(i) {
+        row.t=.Some(c.times[i])
+        if std.f64.is_finite(c.values[i]) {row.value=.Some(c.values[i])}
+        let f=c.flags[i]
+        let quality=s.words[f.quality.to_u64()]
+        let note=s.words[f.qualifier.to_u64()]
+        if quality!="" {row.quality=.Some(quality.clone())}
+        if note!="" {row.qualifier=.Some(note.clone())}
+        if f.sequence is .Some(n) {row.seq=.Some("${n}")}
+    }
+    move row
+}
+
+/// A versioned probe report with source references, units and real acquisition
+/// times. Local paths and filenames are excluded, even from the source credit.
+pub fn Session.report(a:Session) -> str {
+    let radar=a.screen==.Radar
+    let visible=a.has_data() && (!radar || a.linked())
+    let live=visible && a.origin==.Live
+    let r=a.radar
+    let credits=Credits {observations:.None,radar:.None,radarInterval:.None,terrain:.None}
+    let out=Report {mode:if radar {0u32} else {1u32},view:if radar {"radar"} else if visible {"channels"} else {"empty"},
+        sources:move credits,channels:[],recorded:!live}
+    if a.has_scan() {
+        out.radar=.Some(r.station.clone())
+        out.radarOrigin=.Some(PositionRecord {lat:r.position.lat,lon:r.position.lon})
+        out.field=.Some(ray_record(a))
+        out.sources.radar=.Some(scan_credit(a))
+        out.sources.radarInterval=.Some([r.start,r.end])
+    }
+    if a.view.spatial && a.has_scan() {
+        let c=a.view.camera
+        out.camera=.Some(ViewRecord {yaw:bm_field_data.wrap(c.yaw/RAD),pitch:c.pitch/RAD,zoom:c.zoom,
+            min:c.floor,cut:c.cut,vertical:c.exaggeration,ceilingKm:12})
+    }
+    if visible {
+        let s=a.data.stations[a.cursor.site]
+        out.site=.Some(s.id.clone())
+        out.source=.Some(if a.origin==.Local {"Local file"} else {"USGS"})
+        out.sources.observations=.Some(station_credit(a))
+        out.t=.Some(a.cursor.ms)
+        if live {out.checked=.Some(a.checked)}
+        if s.position is .Some(p) {
+            out.position=.Some(PositionRecord {lat:p.lat,lon:p.lon})
+            if a.has_scan() && r.locate(p) is .Some(v) {
+                out.stationOffset=.Some(LinkRecord {bearingDeg:v.bearing_deg,groundKm:v.ground_km})
+            }
+        }
+        if !radar {
+            let w=a.cursor.span
+            out.window=.Some(WindowRecord {first:w.first,last:w.last,page:a.cursor.page+1})
+            if a.surfaces[a.cursor.site] is .Some(t) {
+                let q=t.center(a.locator.col,a.locator.row)
+                out.terrain=.Some(GroundRecord {epsg:t.epsg,vertical:if t.vertical==0 {.None} else {.Some(t.vertical)},
+                    cellMetres:t.step,size:t.size,east:q.x,north:q.y,elevationMetres:t.height(a.locator.col,a.locator.row)})
+                out.sources.terrain=.Some(ground_credit(t))
+            }
+        }
+        for i in 0u64..s.channels.len() {
+            out.channels.push(value_record(s,s.channels[i],a.cursor.ms,live,a.now))
+        }
+    }
+    std.json.encode(out)
+}

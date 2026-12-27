@@ -13,7 +13,8 @@ async function read(url) {
 async function run() {
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const [binary, ...assets] = await Promise.all(
-    [canvas.dataset.blood, ...paths].map(read)
+    [...[canvas.dataset.blood, ...paths].map(read),
+      ...(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []).map(path => read(path).catch(() => new Uint8Array()))]
   );
   const { instance } = await WebAssembly.instantiate(binary, {});
   const api = instance.exports;
@@ -48,6 +49,7 @@ async function run() {
   for (const file of assets) {
     if (!send(file, (p, n) => api.append(files, p, n))) throw new Error("Asset upload failed");
   }
+  assets.length = 0;
   resize();
   id = send(encoder.encode(location.search + location.hash), (p, n) =>
     api.start(files, canvas.width, canvas.height, density, p, n));
@@ -228,12 +230,60 @@ async function run() {
   const picker = document.querySelector("input[data-blood-file]");
   const live = document.querySelector("[data-blood-live]");
   let limit = api.file_limit?.() ?? 0;
+  // Optional bounded read. Blood chooses the URL, byte limit and request
+  // lifetime. A replacement or a closed panel cancels the previous stream.
+  let request;
+  function syncRequest() {
+    if (!api.get_id) return;
+    const serial = api.get_id(id);
+    if (serial === request?.serial) return;
+    request?.abort();
+    request = undefined;
+    if (serial) {
+      const controller = new AbortController();
+      request = { serial, abort: () => controller.abort() };
+      receive(serial, controller);
+    }
+  }
+  async function receive(serial, controller) {
+    const limit = api.get_limit(), timer = setTimeout(() => controller.abort(), 30000);
+    let p = 0, used = 0, status = 0;
+    try {
+      const n = api.get_url(id, buffer, Math.min(length, 4096));
+      const url = new URL(new TextDecoder().decode(bytes(buffer, n)));
+      if (url.protocol !== "https:" || url.origin !== canvas.dataset.getOrigin) return;
+      const reply = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer",
+        redirect: "error", cache: "no-store", signal: controller.signal });
+      if (reply.status !== 200) { status = reply.status; return; }
+      if (+reply.headers.get("Content-Length") > limit) { status = 413; return; }
+      const reader = reply.body.getReader();
+      p = alloc(limit);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) { status = 200; break; }
+        if (used + value.length > limit) { status = 413; break; }
+        bytes(p + used, value.length).set(value);
+        used += value.length;
+      }
+    } catch { status = controller.signal.aborted ? 408 : 0; }
+    finally {
+      clearTimeout(timer);
+      controller.abort();
+      try {
+        if (request?.serial === serial) {
+          request = undefined;
+          api.reply(id, serial, status, p || buffer, status === 200 ? used : 0, Date.now());
+        }
+      } finally { if (p) api.blood_free(p, limit); }
+    }
+  }
   function actions() {
+    syncRequest();
     sound();
     syncDevices(true);
     if (api.transfer) download();
     const requested = picker && api.open_file?.(id);
-    if (requested) { limit = requested; picker.click(); }
+    if (requested) { limit = requested; selected = api.file_id?.(id); picker.click(); }
     if (api.navigate && length >= 2048) {
       const n = api.navigate(id, buffer, 2048);
       if (n) {
@@ -242,17 +292,18 @@ async function run() {
       }
     }
   }
-  let ticket = 0;
-  async function upload(file, limit) {
-    if (!file) return;
+  let ticket = 0, selected;
+  async function upload(file, limit, generation = api.file_id?.(id)) {
+    if (!file || generation !== api.file_id?.(id)) return;
     const current = ++ticket, name = encoder.encode(file.name);
     let data = new Uint8Array(), error = file.size > limit ? 1 : 0;
     if (!error) {
       try { data = new Uint8Array(await file.arrayBuffer()); }
       catch { error = 2; }
     }
-    if (ticket !== current) return;
+    if (ticket !== current || generation !== api.file_id?.(id)) return;
     const accepted = send(name, (p, n) => send(data, (q, m) => api.upload(id, p, n, q, m, error)));
+    syncRequest();
     const rate = !accepted && !error && data.length && api.decode_rate?.(id);
     if (rate) {
       // Only ask the platform for a codec when the module cannot read the file.
@@ -271,8 +322,13 @@ async function run() {
     }
     focus();
   }
-  picker?.addEventListener("change", () => { upload(picker.files[0], limit); picker.value = ""; });
-  if (api.file_limit) {
+  picker?.addEventListener("change", () => {
+    const generation = selected;
+    selected = undefined;
+    upload(picker.files[0], limit, generation);
+    picker.value = "";
+  });
+  if (picker && api.file_limit) {
     addEventListener("dragover", e => e.preventDefault());
     addEventListener("drop", e => { e.preventDefault(); upload(e.dataTransfer.files[0], api.file_limit()); });
   }
@@ -280,6 +336,7 @@ async function run() {
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
   function route() {
     if (api.route) send(encoder.encode(location.search + location.hash), (p, n) => api.route(id, p, n));
+    syncRequest();
     focus();
   }
   route();
@@ -309,7 +366,7 @@ async function run() {
   }
   for (const el of [canvas, input]) el?.addEventListener("keydown", e => {
     if (e.altKey || e.metaKey || e.ctrlKey || e.isComposing) return;
-    if (e.key === "Tab") { if (api.tab?.(id, e.shiftKey)) e.preventDefault(); return; }
+    if (e.key === "Tab") { if (api.tab?.(id, e.shiftKey)) { e.preventDefault(); focus(); } return; }
     if (el === input && (e.key.length === 1 || e.key === "Unidentified")) return;
     e.preventDefault();
     key(e.key, false, e.shiftKey);
@@ -349,7 +406,10 @@ async function run() {
       download();
       if (live && api.announce) {
         const n = api.announce(id, buffer, Math.min(length, 1024));
-        if (n) live.textContent = new TextDecoder().decode(bytes(buffer, n));
+        if (n) {
+          const label = new TextDecoder().decode(bytes(buffer, n));
+          if (live.textContent !== label) live.textContent = label;
+        }
       }
       const mode = api.mode?.(id);
       if (mode !== active) {
@@ -361,11 +421,12 @@ async function run() {
   }
   paint(performance.now());
   if (api.hidden) document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { api.hidden(id); syncDevices(); sound(); }
+    if (document.hidden) { api.hidden(id); syncRequest(); syncDevices(); sound(); }
   });
   addEventListener("pagehide", e => {
     ++ticket;
     api.hidden?.(id);
+    syncRequest();
     api.disconnect?.(id);
     for (const key of devices.keys()) release(key);
     if (!e.persisted && device) {

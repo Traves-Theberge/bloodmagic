@@ -11,7 +11,7 @@ The USGS Water Data continuous measurements service supplied these instantaneous
 | `toutle.csv` | [Toutle River at Tower Road, WA](https://waterdata.usgs.gov/monitoring-location/USGS-14242580/) · [data](<https://api.waterdata.usgs.gov/ogcapi/v1/collections/continuous/items?monitoring_location_id=USGS-14242580&parameter_code=00060,00065,63680&datetime=2023-12-03T00%3A00%3A00Z%2F2023-12-10T00%3A00%3A00Z&f=json&limit=3000>) | 3–10 Dec 2023. 673 each of discharge in ft³/s (00060), gauge height in ft (00065) and turbidity in FNU (63680). |
 | `boulder.csv` | [Boulder Creek at North 75th St, CO](https://waterdata.usgs.gov/monitoring-location/USGS-06730200/) · [data](<https://api.waterdata.usgs.gov/ogcapi/v1/collections/continuous/items?monitoring_location_id=USGS-06730200&parameter_code=00060,00065,63680&datetime=2013-09-10T00%3A00%3A00Z%2F2013-09-16T00%3A00%3A00Z&f=json&limit=5000>) | 10–16 Sep 2013. 577 discharge readings in ft³/s (00060). |
 
-`discharge.js` contains the 673 original Toutle discharge values for the Storybook and playground miniatures. Gauge datum, terrain elevation and radar beam height have separate references.
+The Storybook gauge and studio use the same `toutle.csv`. The playground cover is rendered from `krtx.bin` by the native Blood app. Gauge datum, terrain elevation and radar beam height have separate references.
 
 ## Radar observations
 
@@ -52,7 +52,7 @@ Use an empty working directory for downloaded inputs. These commands request onl
 work=$(mktemp -d)
 curl -fsSL 'https://api.waterdata.usgs.gov/ogcapi/v1/collections/continuous/items?monitoring_location_id=USGS-14242580&parameter_code=00060,00065,63680&datetime=2023-12-03T00%3A00%3A00Z%2F2023-12-10T00%3A00%3A00Z&f=json&limit=3000' -o "$work/toutle.geojson"
 curl -fsSL 'https://api.waterdata.usgs.gov/ogcapi/v1/collections/continuous/items?monitoring_location_id=USGS-06730200&parameter_code=00060,00065,63680&datetime=2013-09-10T00%3A00%3A00Z%2F2013-09-16T00%3A00%3A00Z&f=json&limit=5000' -o "$work/boulder.geojson"
-node scripts/build_signals_gauges.mjs "$work/toutle.geojson" "$work/toutle.csv" "$work/discharge.js"
+node scripts/build_signals_gauges.mjs "$work/toutle.geojson" "$work/toutle.csv"
 node scripts/build_signals_gauges.mjs "$work/boulder.geojson" "$work/boulder.csv" --boulder
 curl -fsSL 'https://unidata-nexrad-level2.s3.amazonaws.com/2023/12/05/KRTX/KRTX20231205_221249_V06' -o "$work/KRTX20231205_221249_V06"
 curl -fsSL 'https://unidata-nexrad-level2.s3.amazonaws.com/2013/09/12/KFTG/KFTG20130912_042509_V06.gz' -o "$work/KFTG20130912_042509_V06.gz"
@@ -60,7 +60,7 @@ uv run --python 3.12 --script scripts/build_signals_radar.py "$work/KRTX20231205
 uv run --python 3.12 --script scripts/build_signals_radar.py "$work/KFTG20130912_042509_V06.gz" "$work/kftg.bin"
 uv run --python 3.12 --script scripts/build_signals_site.py "$work/tower.bin" --crop "$work/tower.tif"
 uv run --python 3.12 --script scripts/build_signals_site.py "$work/creek.bin" --boulder --crop "$work/creek.tif"
-for asset in toutle.csv boulder.csv discharge.js
+for asset in toutle.csv boulder.csv
 do
   cmp "$work/$asset" "docs/web_signals_studio/data/$asset" || exit 1
 done
