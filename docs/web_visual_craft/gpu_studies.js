@@ -3161,6 +3161,106 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 32 GPU load failed:", e); }
 
+  // Study 31 (id=30): Celestial Veil Halo (MSAA 4x MRT + bloomMaskMrt + alphaToCoverage gothic filigree + anamorphicGlare)
+  try {
+    const code = await fetchWgsl("./study_31_celestial_veil_halo.wgsl");
+    const mrtTargets = [{ format: stage.sceneFormat }, { format: "r8unorm" }];
+    const addMrtTargets = [
+      {
+        format: stage.sceneFormat,
+        blend: {
+          color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        },
+      },
+      {
+        format: "r8unorm",
+        blend: {
+          color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        },
+      },
+    ];
+    const bgDepthPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_backdrop", stdlib: true, depth: true, depthWrite: false, depthCompare: "always", targets: mrtTargets, label: "s31-bg-d" });
+    const tendrilPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_tendrils", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-tendril" });
+    const ringPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_halo_ring", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-ring" });
+    const lacePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_halo_lace", fsEntry: "fs_halo_lace", stdlib: true, alphaToCoverage: true, targets: mrtTargets, label: "s31-lace" });
+    const spikePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_halo_spikes", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-spike" });
+    const shardPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_halo_shards", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-shard" });
+    const silkPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_silk", fsEntry: "fs_silk", stdlib: true, targets: mrtTargets, label: "s31-silk" });
+    const bustPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_obsidian_bust", fsEntry: "fs_obsidian_bust", stdlib: true, targets: mrtTargets, label: "s31-bust" });
+    const facePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_face_void", fsEntry: "fs_face_void", stdlib: true, targets: mrtTargets, label: "s31-face" });
+    const beadPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_face_beads", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-bead" });
+    const dripPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_drips", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-drip" });
+    const chainPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_chains", fsEntry: "fs_iron", stdlib: true, targets: mrtTargets, label: "s31-chain" });
+    const spritePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_sprites", fsEntry: "fs_sprites", stdlib: true, depthWrite: false, depthCompare: "less-equal", targets: addMrtTargets, label: "s31-sprites" });
+    let cached = null, bgs = null;
+    registry.set(30, {
+      gpu: [480, 856],
+      gpuHi: [718, 1280],
+      evalSize: [358, 638],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0026,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.78,
+        bloomStrength: 0.30,
+        anamorphicGlare: 0.16,
+        caStrength: 0.00040,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, _sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          const mk = (pl) => dev.createBindGroup({ layout: pl.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          bgs = {
+            bg: mk(bgDepthPipe),
+            tendril: mk(tendrilPipe),
+            ring: mk(ringPipe),
+            lace: mk(lacePipe),
+            spike: mk(spikePipe),
+            shard: mk(shardPipe),
+            silk: mk(silkPipe),
+            bust: mk(bustPipe),
+            face: mk(facePipe),
+            bead: mk(beadPipe),
+            drip: mk(dripPipe),
+            chain: mk(chainPipe),
+            sprite: mk(spritePipe),
+          };
+        }
+        const att = stage.getMsaaBloomMaskAttachments();
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: att.colorView, resolveTarget: att.resolveView, loadOp: "clear", storeOp: "discard", clearValue: { r: 0.002, g: 0.003, b: 0.006, a: 1.0 } },
+            { view: att.bloomMaskMsaaView, resolveTarget: att.bloomMaskResolveView, loadOp: "clear", storeOp: "discard", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+          depthStencilAttachment: {
+            view: att.depthView,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+            depthClearValue: 1.0,
+          },
+        });
+        p.setPipeline(bgDepthPipe); p.setBindGroup(0, bgs.bg); p.draw(3);
+        p.setPipeline(tendrilPipe); p.setBindGroup(0, bgs.tendril); p.draw(40 * 6, 9);
+        p.setPipeline(ringPipe); p.setBindGroup(0, bgs.ring); p.draw(144 * 10 * 6, 2);
+        p.setPipeline(lacePipe); p.setBindGroup(0, bgs.lace); p.draw(160 * 6, 1);
+        p.setPipeline(spikePipe); p.setBindGroup(0, bgs.spike); p.draw(18 * 6 * 6, 32);
+        p.setPipeline(shardPipe); p.setBindGroup(0, bgs.shard); p.draw(24, 180);
+        p.setPipeline(bustPipe); p.setBindGroup(0, bgs.bust); p.draw(56 * 48 * 6, 2);
+        p.setPipeline(facePipe); p.setBindGroup(0, bgs.face); p.draw(48 * 32 * 6, 1);
+        p.setPipeline(silkPipe); p.setBindGroup(0, bgs.silk); p.draw(80 * 52 * 6, 7);
+        p.setPipeline(beadPipe); p.setBindGroup(0, bgs.bead); p.draw(8 * 6 * 6, 160);
+        p.setPipeline(dripPipe); p.setBindGroup(0, bgs.drip); p.draw(20 * 6, 22);
+        p.setPipeline(chainPipe); p.setBindGroup(0, bgs.chain); p.draw(8 * 4 * 6, 144);
+        p.setPipeline(spritePipe); p.setBindGroup(0, bgs.sprite); p.draw(6, 138);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 31 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
