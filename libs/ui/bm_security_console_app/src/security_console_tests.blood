@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+namespace bm_security_console_app
+
+priv fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn tally_code(t: bm_video_surface.TallyState) -> u8 {
+    match t {
+        .Off => 0u8,
+        .Preview => 1u8,
+        .Program => 2u8,
+        .Fault => 3u8,
+    }
+}
+
+priv fn tally_eq(a: bm_video_surface.TallyState, b: bm_video_surface.TallyState) -> bool {
+    tally_code(a) == tally_code(b)
+}
+
+priv fn world_point_to_ndc(app: SecurityConsoleApp, target: bm_scene3d.Vec3) -> (f32, f32) {
+    let pose = camera_pose(app)
+    let fwd = bm_scene3d.Vec3.normalize(bm_scene3d.Vec3.sub(pose.target, pose.eye))
+    let up_ref = if std.f32.abs(fwd.y) > 0.99f32 { bm_scene3d.Vec3.unit_z() } else { bm_scene3d.Vec3.unit_y() }
+    let right = bm_scene3d.Vec3.normalize(bm_scene3d.Vec3.cross(fwd, up_ref))
+    let up = bm_scene3d.Vec3.cross(right, fwd)
+    let to_pt = bm_scene3d.Vec3.sub(target, pose.eye)
+    let z = bm_scene3d.Vec3.dot(to_pt, fwd)
+    let half_h = std.f64.tan(pose.fov_rad.to_f64() * 0.5f64).to_f32()
+    let aspect = app.viewport_w / app.viewport_h
+    let ndc_x = bm_scene3d.Vec3.dot(to_pt, right) / (z * aspect * half_h)
+    let ndc_y = bm_scene3d.Vec3.dot(to_pt, up) / (z * half_h)
+    (ndc_x, ndc_y)
+}
+
+priv fn bp_local_to_world(lx: f32, ly: f32) -> bm_scene3d.Vec3 {
+    let u = lx / BP_LOGICAL_W
+    let v = ly / BP_LOGICAL_H
+    let theta = (u - 0.5f32) * 0.68f32
+    let y = (0.5f32 - v) * 0.86f32
+    let r = 1.80f64
+    bm_scene3d.Vec3.new(
+        (r * std.f64.sin(theta.to_f64())).to_f32(),
+        y,
+        (0.0f64 - r * std.f64.cos(theta.to_f64())).to_f32(),
+    )
+}
+
+priv fn json_has_substr(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "1. Five-panel curved layout, bookmarks, and non-overlapping raycasts" {
+    let app = SecurityConsoleApp.new()
+    assert app.panels.len() == PANEL_COUNT
+    assert app.entities.len() == ENTITY_COUNT
+    assert app.camera_tallies.len() == CAMERA_COUNT
+
+    // Aim directly at each panel center using its bookmark/normal and verify unambiguous hit.
+    for pid in 0u32..PANEL_COUNT.to_u32() {
+        let (center, _norm) = panel_center_and_normal(pid)
+        let dir = bm_scene3d.Vec3.normalize(center)
+        match bm_spatial_console.raycast_panels(bm_scene3d.Vec3.zero(), dir, app.panels) {
+            .Some(hit) => {
+                assert hit.panel_id == pid
+                assert approx_f32(hit.u, 0.5f32, 0.02f32)
+                assert approx_f32(hit.v, 0.5f32, 0.02f32)
+            }
+            .None => { assert false }
+        }
+    }
+
+    // Verify bookmark transition converges with glare staying at 1.0, then inspect fades glare to 0.15.
+    assert set_operator_mode(mut app, 1u32, PANEL_SCHEMATIC)
+    for _i in 0u32..30u32 {
+        let _j = step(mut app, 0.05f32)
+    }
+    let bm_pose = camera_pose(app)
+    assert approx_f32(bm_pose.yaw_rad, 0.68f32, 0.02f32)
+    assert approx_f32(bm_pose.glare_factor, 1.0f32, 0.01f32)
+
+    assert set_operator_mode(mut app, 2u32, PANEL_SCHEMATIC)
+    for _i in 0u32..30u32 {
+        let _j = step(mut app, 0.05f32)
+    }
+    let insp_pose = camera_pose(app)
+    assert insp_pose.dist_m < bm_pose.dist_m
+    assert approx_f32(insp_pose.glare_factor, 0.15f32, 0.02f32)
+
+    // Esc exits inspect detent cleanly back to bookmark focus.
+    assert key_input(mut app, 27u32, true, 0u32)
+    assert !app.rig.is_in_inspect()
+}
+
+test "2. Cross-panel click-to-inspect raycast fans out atomically via SpatialIntentBus" {
+    let app = SecurityConsoleApp.new()
+    // Select RELAY-04 first so clicking DOOR-B2 proves full transition across all panels.
+    select_entity(mut app, 1u32, PANEL_HEALTH)
+    assert app.selected_entity == 1u32
+    let _j0 = step(mut app, 0.016f32)
+
+    // Compute exact NDC projection of DOOR-B2 on the Blueprint cylindrical arc and click it.
+    let (bx, by) = blueprint_node_pos(app, 0u32)
+    let world_door = bp_local_to_world(bx, by)
+    let (nx, ny) = world_point_to_ndc(app, world_door)
+    let emitted_before = app.intent_emitted
+    let delivered_before = app.intent_delivered
+    let hit_panel = pointer_down_ndc(mut app, nx, ny)
+    let _up = pointer_up_ndc(mut app, nx, ny)
+
+    assert hit_panel == PANEL_BLUEPRINT.to_i32()
+    assert app.selected_entity == 0u32
+    assert app.last_intent_entity == 0u32
+    assert app.log_entity_scoped
+    assert app.intent_emitted == emitted_before + 1u64
+    // Broadcast FocusEntity from panel 0 fans out to panels 1, 2, 3, 4 (no echo to source 0).
+    assert app.intent_delivered == delivered_before + 4u64
+    assert tally_eq(app.camera_tallies[0u64], bm_video_surface.TallyState.Fault)
+    assert app.panel_stats[PANEL_SCHEMATIC.to_u64()].dirty
+    assert app.panel_stats[PANEL_HEALTH.to_u64()].dirty
+    assert app.panel_stats[PANEL_LOGS.to_u64()].dirty
+
+    // Filtered logs should show only DOOR-B2 records.
+    let fl = filtered_logs(app)
+    assert fl.len() > 0u64
+    for i in 0u64..fl.len() {
+        assert fl[i].entity_idx == 0u8
+    }
+}
+
+test "3. Breaker isolate toggle, alert acknowledge, and severity counts" {
+    let app = SecurityConsoleApp.new()
+    let c0 = severity_counts(app)
+    assert c0.critical == 1u32
+    assert c0.degraded == 2u32
+    assert c0.nominal == 3u32
+    assert c0.isolated == 0u32
+    assert c0.unacked_alerts == 3u32
+
+    // Acknowledge DOOR-B2 alert and verify unacked count and camera tally update.
+    ack_alert(mut app, 0u32, PANEL_HEALTH)
+    let c1 = severity_counts(app)
+    assert c1.unacked_alerts == 2u32
+    assert app.entities[0u64].alert_acked
+    assert tally_eq(app.camera_tallies[0u64], bm_video_surface.TallyState.Program)
+
+    // Isolate DOOR-B2 breaker -> voltage/current/load drop to 0, pins become Isolated, status Isolated.
+    set_isolated(mut app, 0u32, true, PANEL_SCHEMATIC)
+    let c2 = severity_counts(app)
+    assert c2.critical == 0u32
+    assert c2.isolated == 1u32
+    assert approx_f32(app.entities[0u64].voltage_v, 0.0f32, 0.001f32)
+    let pins_iso = entity_pin_states(app, 0u32)
+    assert pins_iso[0u64] == PinState.Isolated
+
+    // Restore breaker -> underlying Critical status and nominal telemetry return.
+    set_isolated(mut app, 0u32, false, PANEL_SCHEMATIC)
+    let c3 = severity_counts(app)
+    assert c3.critical == 1u32
+    assert c3.isolated == 0u32
+    assert app.entities[0u64].voltage_v > 10.0f32
+}
+
+test "4. Camera wall quad to click-to-solo and back to quad" {
+    let app = SecurityConsoleApp.new()
+    assert match camera_multiview_preset(app) { .Grid2x2 => true, _ => false }
+    let quad = camera_tiles(app)
+    assert quad.len() == 4u64
+
+    // Pivot to cameras and click top-right tile (tile 1).
+    let _ok = set_operator_mode(mut app, 1u32, PANEL_CAMERAS)
+    for _i in 0u32..30u32 { let _j = step(mut app, 0.05f32) }
+    let _p = pointer_down_ndc(mut app, 0.20f32, 0.14f32)
+    let _u = pointer_up_ndc(mut app, 0.20f32, 0.14f32)
+    assert match app.solo_camera { .Some(1u32) => true, _ => false }
+    assert match camera_multiview_preset(app) { .Single => true, _ => false }
+    assert camera_tiles(app).len() == 1u64
+
+    // Clicking while soloed returns to quad view.
+    let _p2 = pointer_down_ndc(mut app, 0.0f32, 0.0f32)
+    let _u2 = pointer_up_ndc(mut app, 0.0f32, 0.0f32)
+    assert match app.solo_camera { .None => true, _ => false }
+}
+
+test "5. Agent control and JSON dispatch parity matches direct interactions" {
+    let a = SecurityConsoleApp.new()
+    let b = SecurityConsoleApp.new()
+
+    // Drive app A via direct intent helpers.
+    select_entity(mut a, 2u32, PANEL_BLUEPRINT)
+    set_exploded(mut a, true, PANEL_BLUEPRINT)
+    set_isolated(mut a, 2u32, true, PANEL_SCHEMATIC)
+    set_solo_camera(mut a, .Some(2u32), PANEL_CAMERAS)
+    set_log_filter(mut a, .Crit, PANEL_LOGS)
+
+    // Drive app B via bm_agent_control JSON dispatch.
+    assert dispatch_agent_json(mut b, "{\"action\":\"select_entity\",\"entity\":\"VAULT-01\"}").accepted
+    assert dispatch_agent_json(mut b, "{\"action\":\"toggle_explode\",\"on\":true}").accepted
+    assert dispatch_agent_json(mut b, "{\"action\":\"toggle_isolate\",\"on\":true}").accepted
+    assert dispatch_agent_json(mut b, "{\"action\":\"solo_camera\",\"tile\":2}").accepted
+    assert dispatch_agent_json(mut b, "{\"action\":\"log_filter\",\"severity\":\"crit\"}").accepted
+
+    assert a.selected_entity == b.selected_entity
+    assert a.exploded == b.exploded
+    assert a.entities[2u64].isolated == b.entities[2u64].isolated
+    assert a.solo_camera == b.solo_camera
+    assert a.log_filter == b.log_filter
+    assert a.log_entity_scoped == b.log_entity_scoped
+    assert tally_eq(a.camera_tallies[2u64], b.camera_tallies[2u64])
+    assert b.agent_accepted == 5u64
+
+    // Reject malformed, unknown, and out-of-range JSON actions fail-closed.
+    assert !dispatch_agent_json(mut b, "{\"action\":\"bogus\"}").accepted
+    assert !dispatch_agent_json(mut b, "{\"action\":\"select_entity\",\"idx\":99}").accepted
+    assert !dispatch_agent_json(mut b, "{\"action\":\"bookmark\",\"panel_id\":7}").accepted
+    assert !dispatch_agent_json(mut b, "not json").accepted
+    assert b.agent_rejected == 4u64
+}
+
+test "6. Surface scheduler sleeps idle panels while keeping cameras continuous" {
+    let app = SecurityConsoleApp.new()
+    // Drain initial dirty wave (max 3 repaints per frame -> takes 2 frames).
+    let _j1 = step(mut app, 0.016f32)
+    let _j2 = step(mut app, 0.016f32)
+    let j3 = step(mut app, 0.016f32)
+    // On an idle 16 ms tick (< 250 ms health interval, < 1500 ms synth log interval), only cameras repaint.
+    assert j3.len() == 1u64
+    assert j3[0u64].id == PANEL_CAMERAS
+    let bp_paints = app.panel_stats[PANEL_BLUEPRINT.to_u64()].paint_count
+    let _j4 = step(mut app, 0.016f32)
+    assert app.panel_stats[PANEL_BLUEPRINT.to_u64()].paint_count == bp_paints
+    assert app.panel_stats[PANEL_CAMERAS.to_u64()].paint_count > bp_paints
+
+    // Explode toggle wakes Blueprint and steps kinematics smoothly.
+    set_exploded(mut app, true, PANEL_BLUEPRINT)
+    let x0 = blueprint_node_pos(app, 0u32).0
+    let _j5 = step(mut app, 0.05f32)
+    assert app.explode_t > 0.0f64
+    let x1 = blueprint_node_pos(app, 0u32).0
+    assert x1 != x0
+}
+
+test "7. Bounded log ring cap, deterministic snapshot JSON, and state codec round-trip" {
+    let app = SecurityConsoleApp.new()
+    for i in 0u32..80u32 {
+        push_log(mut app, (i % 6u32).to_u8(), .Warn, EVT_RIPPLE_WARN, i.to_i32())
+    }
+    assert app.logs.len() == LOG_CAP
+    assert app.logs[0u64].seq > 10u32
+
+    let s1 = snapshot_json(app)
+    assert json_has_substr(s1, "\"selected\":{\"idx\":0,\"id\":\"DOOR-B2\"")
+    assert json_has_substr(s1, "\"cameras\":{\"solo\":null,\"preset\":\"grid2x2\"")
+    assert json_has_substr(s1, "\"intents\":{\"emitted\":")
+
+    // Pack -> unpack round-trip produces identical snapshot JSON.
+    let words = pack_state_words(app)
+    assert words.len() == STATE_WORD_COUNT
+    match unpack_state_words(words) {
+        .Some(restored) => {
+            assert snapshot_json(restored) == s1
+        }
+        .None => { assert false }
+    }
+
+    // Reset restores exact fresh snapshot.
+    app.reset()
+    let fresh = SecurityConsoleApp.new()
+    assert snapshot_json(app) == snapshot_json(fresh)
+}

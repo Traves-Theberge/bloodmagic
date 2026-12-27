@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MIT
+namespace bm_security_console_app
+
+/// Fixed-layout word count required for `pack_state_words` / `unpack_state_words`.
+/// 32 header + 5*8 panel stats + 6*16 entity words + 4 camera tallies + 64*6 log words = 556 words.
+pub const STATE_MAGIC: u32 = 0x53433031u32
+pub const STATE_WORD_COUNT: u64 = 562u64
+
+priv fn f32_bits(x: f32) -> u32 {
+    x.to_bits()
+}
+
+priv fn bits_f32(b: u32) -> f32 {
+    std.f32.from_bits(b)
+}
+
+priv fn tally_to_u32(t: bm_video_surface.TallyState) -> u32 {
+    match t { .Off => 0u32, .Preview => 1u32, .Program => 2u32, .Fault => 3u32 }
+}
+
+priv fn u32_to_tally(v: u32) -> bm_video_surface.TallyState {
+    if v == 1u32 { .Preview }
+    else if v == 2u32 { .Program }
+    else if v == 3u32 { .Fault }
+    else { .Off }
+}
+
+priv fn alert_sev_from_u8(v: u8) -> bm_spatial_console.AlertSeverity {
+    if v == 3u8 { .Critical } else if v == 2u8 { .Warning } else { .Info }
+}
+
+/// Packs the entire deterministic console state into a fixed-length vector of `STATE_WORD_COUNT` `u32` words.
+pub fn pack_state_words(app: SecurityConsoleApp) -> Vec<u32> {
+    let w: Vec<u32> = Vec.with_capacity(STATE_WORD_COUNT)
+    w.push(STATE_MAGIC)
+    w.push(app.now_ms.to_u32())
+    w.push((app.now_ms >> 32u64).to_u32())
+    w.push(app.frame_count.to_u32())
+    w.push((app.frame_count >> 32u64).to_u32())
+    w.push(app.rng_state)
+    w.push(app.next_log_seq)
+    w.push(app.next_synth_ms.to_u32())
+    w.push(app.next_spark_ms.to_u32())
+    w.push(app.selected_entity)
+    w.push(app.active_panel)
+    let flags = (if app.exploded { 1u32 } else { 0u32 })
+        | (if app.log_entity_scoped { 2u32 } else { 0u32 })
+        | (if app.alert_active { 4u32 } else { 0u32 })
+    w.push(flags)
+    w.push(f32_bits(app.explode_t.to_f32()))
+    w.push(f32_bits(app.bp_zoom))
+    w.push(f32_bits(app.bp_pan_x))
+    w.push(f32_bits(app.bp_pan_y))
+    w.push(LogSeverity.to_code(app.log_filter).to_u32())
+    w.push(match app.solo_camera { .Some(t) => t + 1u32, .None => 0u32 })
+    w.push(f32_bits(app.viewport_w))
+    w.push(f32_bits(app.viewport_h))
+    w.push(app.intent_emitted.to_u32())
+    w.push(app.intent_delivered.to_u32())
+    w.push(app.intent_dropped.to_u32())
+    w.push(app.last_intent_seq.to_u32())
+    w.push(app.agent_accepted.to_u32())
+    w.push(app.agent_rejected.to_u32())
+    w.push(f32_bits(app.rig_start_yaw))
+    w.push(f32_bits(app.rig_start_pitch))
+    w.push(f32_bits(app.rig_start_dist))
+    w.push(f32_bits(app.rig_start_glare))
+    w.push(f32_bits(app.rig_mode_elapsed_s))
+    let rig_meta = app.rig_mode_kind.to_u32()
+        | (app.rig_mode_panel << 4u32)
+        | (app.alert_panel << 8u32)
+        | (app.alert_severity.to_u32() << 12u32)
+        | (app.logs.len().to_u32() << 16u32)
+    w.push(rig_meta)
+
+    for i in 0u64..PANEL_COUNT {
+        let ps = app.panel_stats[i]
+        let pflags = (if ps.dirty { 1u32 } else { 0u32 })
+            | (if ps.visible { 2u32 } else { 0u32 })
+            | (ps.alert_priority.to_u32() << 8u32)
+        w.push(ps.id)
+        w.push(pflags)
+        w.push(ps.last_paint_ms.to_u32())
+        w.push((ps.last_paint_ms >> 32u64).to_u32())
+        w.push(ps.paint_count.to_u32())
+        w.push(ps.skip_count.to_u32())
+        w.push(ps.age_ticks.to_u32())
+        w.push(0u32)
+    }
+
+    for i in 0u64..ENTITY_COUNT {
+        let e = app.entities[i]
+        let eflags = HealthStatus.to_code(e.base_status).to_u32()
+            | (HealthStatus.to_code(e.status).to_u32() << 4u32)
+            | (if e.isolated { 256u32 } else { 0u32 })
+            | (if e.alert_acked { 512u32 } else { 0u32 })
+        w.push(e.idx)
+        w.push(eflags)
+        w.push(e.uptime_s)
+        w.push(f32_bits(e.voltage_v))
+        w.push(f32_bits(e.current_a))
+        w.push(f32_bits(e.latency_ms))
+        w.push(f32_bits(e.temp_c))
+        w.push(f32_bits(e.load_pct))
+        for j in 0u64..SPARK_LEN {
+            w.push(f32_bits(e.spark[j]))
+        }
+    }
+
+    for i in 0u64..CAMERA_COUNT {
+        w.push(tally_to_u32(app.camera_tallies[i]))
+    }
+
+    for i in 0u64..LOG_CAP {
+        if i < app.logs.len() {
+            let r = app.logs[i]
+            let meta = r.entity_idx.to_u32()
+                | (LogSeverity.to_code(r.severity).to_u32() << 8u32)
+                | (r.code.to_u32() << 16u32)
+            w.push(r.seq)
+            w.push(r.time_ms)
+            w.push(meta)
+            w.push(r.value_i32.to_u32())
+            w.push(0u32)
+            w.push(0u32)
+        } else {
+            w.push(0u32); w.push(0u32); w.push(0u32)
+            w.push(0u32); w.push(0u32); w.push(0u32)
+        }
+    }
+    match app.router.hovered_cursor() {
+        .Some(h) => {
+            w.push(h.panel_id + 1u32)
+            w.push(f32_bits(h.u))
+            w.push(f32_bits(h.v))
+        }
+        .None => {
+            w.push(0u32); w.push(0u32); w.push(0u32)
+        }
+    }
+    w.push(match app.router.captured_panel() { .Some(p) => p + 1u32, .None => 0u32 })
+    w.push(match app.router.focus_mode() { .PanelFocused { panel_id } => panel_id + 1u32, .ConsoleMode => 0u32 })
+    w.push(f32_bits(app.rig_start_fov))
+    w
+}
+
+/// Reconstructs a `SecurityConsoleApp` from `STATE_WORD_COUNT` packed `u32` words.
+pub fn unpack_state_words(words: [u32]) -> Option<SecurityConsoleApp> {
+    if words.len() < STATE_WORD_COUNT || words[0u64] != STATE_MAGIC {
+        return .None
+    }
+    let app = SecurityConsoleApp.new()
+    app.now_ms = words[1u64].to_u64() | (words[2u64].to_u64() << 32u64)
+    app.frame_count = words[3u64].to_u64() | (words[4u64].to_u64() << 32u64)
+    app.rng_state = words[5u64]
+    app.next_log_seq = words[6u64]
+    app.next_synth_ms = words[7u64].to_u64()
+    app.next_spark_ms = words[8u64].to_u64()
+    app.selected_entity = min_u32(words[9u64], ENTITY_COUNT.to_u32() - 1u32)
+    app.active_panel = min_u32(words[10u64], PANEL_COUNT.to_u32() - 1u32)
+    let flags = words[11u64]
+    app.exploded = (flags & 1u32) != 0u32
+    app.log_entity_scoped = (flags & 2u32) != 0u32
+    app.alert_active = (flags & 4u32) != 0u32
+    app.explode_t = std.f64.clamp(bits_f32(words[12u64]).to_f64(), 0.0f64, 1.0f64)
+    app.bp_zoom = std.f32.clamp(bits_f32(words[13u64]), 0.6f32, 2.5f32)
+    app.bp_pan_x = std.f32.clamp(bits_f32(words[14u64]), -320.0f32, 320.0f32)
+    app.bp_pan_y = std.f32.clamp(bits_f32(words[15u64]), -320.0f32, 320.0f32)
+    app.log_filter = LogSeverity.from_code(words[16u64].to_u8())
+    let sc = words[17u64]
+    app.solo_camera = if sc > 0u32 && sc <= CAMERA_COUNT.to_u32() { .Some(sc - 1u32) } else { .None }
+    let vw = bits_f32(words[18u64])
+    let vh = bits_f32(words[19u64])
+    app.viewport_w = if std.f32.is_finite(vw) && vw > 1.0f32 { vw } else { 1280.0f32 }
+    app.viewport_h = if std.f32.is_finite(vh) && vh > 1.0f32 { vh } else { 720.0f32 }
+    app.intent_emitted = words[20u64].to_u64()
+    app.intent_delivered = words[21u64].to_u64()
+    app.intent_dropped = words[22u64].to_u64()
+    app.last_intent_seq = words[23u64].to_u64()
+    app.agent_accepted = words[24u64].to_u64()
+    app.agent_rejected = words[25u64].to_u64()
+    app.rig_start_yaw = bits_f32(words[26u64])
+    app.rig_start_pitch = bits_f32(words[27u64])
+    app.rig_start_dist = bits_f32(words[28u64])
+    app.rig_start_glare = bits_f32(words[29u64])
+    app.rig_mode_elapsed_s = std.f32.clamp(bits_f32(words[30u64]), 0.0f32, 3.0f32)
+    let rig_meta = words[31u64]
+    app.rig_mode_kind = (rig_meta & 0xFu32).to_u8()
+    app.rig_mode_panel = min_u32((rig_meta >> 4u32) & 0xFu32, PANEL_COUNT.to_u32() - 1u32)
+    app.alert_panel = min_u32((rig_meta >> 8u32) & 0xFu32, PANEL_COUNT.to_u32() - 1u32)
+    app.alert_severity = ((rig_meta >> 12u32) & 0xFu32).to_u8()
+    let log_len = min_u64((rig_meta >> 16u32).to_u64(), LOG_CAP)
+
+    let off = 32u64
+    let stats: Vec<PanelPaintStat> = []
+    for i in 0u64..PANEL_COUNT {
+        let id = words[off]
+        let pflags = words[off + 1u64]
+        let lp = words[off + 2u64].to_u64() | (words[off + 3u64].to_u64() << 32u64)
+        let pc = words[off + 4u64].to_u64()
+        let sk = words[off + 5u64].to_u64()
+        let age = words[off + 6u64].to_u64()
+        stats.push(PanelPaintStat {
+            id: id,
+            dirty: (pflags & 1u32) != 0u32,
+            visible: (pflags & 2u32) != 0u32,
+            last_paint_ms: lp,
+            paint_count: pc,
+            skip_count: sk,
+            age_ticks: age,
+            alert_priority: ((pflags >> 8u32) & 0xFFu32).to_u8(),
+        })
+        off = off + 8u64
+    }
+    app.panel_stats = stats
+
+    let ents: Vec<SecurityEntity> = []
+    for i in 0u64..ENTITY_COUNT {
+        let eidx = words[off]
+        let eflags = words[off + 1u64]
+        let spark: Vec<f32> = []
+        for j in 0u64..SPARK_LEN {
+            spark.push(bits_f32(words[off + 8u64 + j]))
+        }
+        ents.push(SecurityEntity {
+            idx: eidx,
+            base_status: HealthStatus.from_code((eflags & 0xFu32).to_u8()),
+            status: HealthStatus.from_code(((eflags >> 4u32) & 0xFu32).to_u8()),
+            isolated: (eflags & 256u32) != 0u32,
+            alert_acked: (eflags & 512u32) != 0u32,
+            uptime_s: words[off + 2u64],
+            voltage_v: bits_f32(words[off + 3u64]),
+            current_a: bits_f32(words[off + 4u64]),
+            latency_ms: bits_f32(words[off + 5u64]),
+            temp_c: bits_f32(words[off + 6u64]),
+            load_pct: bits_f32(words[off + 7u64]),
+            spark: spark,
+        })
+        off = off + 16u64
+    }
+    app.entities = ents
+
+    let tallies: Vec<bm_video_surface.TallyState> = []
+    for i in 0u64..CAMERA_COUNT {
+        tallies.push(u32_to_tally(words[off + i]))
+    }
+    app.camera_tallies = tallies
+    off = off + CAMERA_COUNT
+
+    let logs: Vec<LogRecord> = []
+    for i in 0u64..log_len {
+        let meta = words[off + i * 6u64 + 2u64]
+        logs.push(LogRecord {
+            seq: words[off + i * 6u64],
+            time_ms: words[off + i * 6u64 + 1u64],
+            entity_idx: (meta & 0xFFu32).to_u8(),
+            severity: LogSeverity.from_code(((meta >> 8u32) & 0xFFu32).to_u8()),
+            code: ((meta >> 16u32) & 0xFFu32).to_u8(),
+            value_i32: words[off + i * 6u64 + 3u64].to_i32(),
+        })
+    }
+    app.logs = logs
+    let roff = off + LOG_CAP * 6u64
+    let focus_code = words[roff + 4u64]
+    if focus_code > 0u32 && focus_code <= PANEL_COUNT.to_u32() {
+        app.router.set_panel_focus(focus_code - 1u32)
+    }
+    let sfov = bits_f32(words[roff + 5u64])
+    if std.f32.is_finite(sfov) && sfov >= 0.25f32 && sfov <= 2.2f32 {
+        app.rig_start_fov = sfov
+    }
+
+    // Replay rig mode transition deterministically so spring position, velocity, and glare match native execution.
+    app.rig.swivel_by(app.rig_start_yaw, app.rig_start_pitch)
+    app.rig.dist_m = if std.f32.is_finite(app.rig_start_dist) && app.rig_start_dist > 0.05f32 { app.rig_start_dist } else { 1.8f32 }
+    if app.rig_mode_kind == 1u8 {
+        let _ok = app.rig.focus_bookmark(app.rig_mode_panel)
+    } else if app.rig_mode_kind == 2u8 {
+        let (pw, ph) = panel_physical_size(app.rig_mode_panel)
+        let asp = if app.viewport_h > 1.0f32 { app.viewport_w / app.viewport_h } else { 16.0f32 / 9.0f32 }
+        let _ok = app.rig.enter_inspect(app.rig_mode_panel, pw, ph, asp, 0.85f32)
+    }
+    let rem = app.rig_mode_elapsed_s
+    while rem > 0.0f32 {
+        let chunk = if rem > 0.05f32 { 0.05f32 } else { rem }
+        app.rig.step(chunk)
+        rem = rem - chunk
+    }
+    if app.alert_active {
+        app.rig.on_alert_hint(app.alert_panel, alert_sev_from_u8(app.alert_severity))
+    }
+
+    // Reconstruct pool dirty flags cleanly from saved stats.
+    let fresh_pool = bm_spatial_console.PanelSurfacePool.new()
+    for i in 0u32..PANEL_COUNT.to_u32() {
+        let (lw, lh) = panel_logical_size(i)
+        let cad = if i == PANEL_CAMERAS { bm_spatial_console.PanelCadence.Continuous }
+            else if i == PANEL_HEALTH { bm_spatial_console.PanelCadence.CappedHz(4u32) }
+            else { bm_spatial_console.PanelCadence.EventDriven }
+        let _r = fresh_pool.register(bm_spatial_console.PanelSurfaceDesc {
+            id: i, title: panel_name(i),
+            logical_w: lw.to_u32(), logical_h: lh.to_u32(), dpr: 1.0f32,
+            cadence: cad, max_vram_bytes: 0u64, mipmapped: true,
+        })
+        if app.panel_stats[i.to_u64()].paint_count > 0u64 {
+            let _seed = fresh_pool.plan_frame(
+                app.panel_stats[i.to_u64()].last_paint_ms,
+                [i],
+                1u32,
+                bm_spatial_console.DEFAULT_TOTAL_VRAM_BUDGET,
+            )
+        }
+        if app.panel_stats[i.to_u64()].dirty {
+            let _d = fresh_pool.mark_dirty(
+                i,
+                bm_spatial_console.PanelDirtyRect.full_rect(lw.to_u32(), lh.to_u32()),
+                app.panel_stats[i.to_u64()].alert_priority,
+            )
+        }
+    }
+    app.pool = fresh_pool
+    .Some(app)
+}
