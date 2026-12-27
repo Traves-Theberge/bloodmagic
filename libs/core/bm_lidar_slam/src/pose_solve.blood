@@ -1,0 +1,232 @@
+namespace bm_lidar_slam
+
+// Least squares over a whole pose graph: Gauss-Newton steps, each solved by
+// conjugate gradients. The chain of consecutive nodes is solved exactly as the
+// preconditioner, so the work grows with the number of loops and not with the
+// length of the path. `relax` needs many more sweeps on a long loop.
+
+@derive(Copy)
+priv struct Row { from: u64, to: u64, c: f64, s: f64, a: f64, b: f64, info: [f64; 6] }
+
+/// Adds an edge whose information is a full symmetric matrix in the frame of
+/// `from`: xx, xy, yy, xt, yt, tt.
+pub fn PoseGraph2D.add_shaped_edge(mut g: PoseGraph2D, from: u64, to: u64, measurement: Pose2D, info: [f64; 6], kind: EdgeKind) -> Result<u64, SlamError> {
+    if sym3_inverse(info).is_none() || info[0u64] <= 0.0f64 || info[0u64] * info[2u64] <= info[1u64] * info[1u64] { return .Err(.InvalidParameter) }
+    let id = g.add_edge(from, to, measurement, (info[0u64] + info[2u64]) * 0.5f64, info[5u64], kind)?
+    g.shapes[id] = info
+    .Ok(id)
+}
+
+@inline
+priv fn Row.of(e: PoseEdge2D, info: [f64; 6], p: Pose2D, q: Pose2D) -> (Row, [f64; 3]) {
+    let (s, c) = std.f64.sin_cos(p.theta)
+    let dx = q.x - p.x
+    let dy = q.y - p.y
+    let fx = c * dx + s * dy
+    let fy = c * dy - s * dx
+    let r: [f64; 3] = [fx - e.measurement.x, fy - e.measurement.y, wrap_angle(q.theta - p.theta - e.measurement.theta)]
+    (Row { from: e.from, to: e.to, c: c, s: s, a: fy, b: -fx, info: info }, r)
+}
+
+/// Add Jt w to `out`.
+@inline
+priv fn Row.spread(r: Row, w: [f64; 3], mut out: Vec<f64>) {
+    let x = r.c * w[0u64] - r.s * w[1u64]
+    let y = r.s * w[0u64] + r.c * w[1u64]
+    let i = r.from * 3u64
+    let j = r.to * 3u64
+    out[i] = out[i] - x
+    out[i + 1u64] = out[i + 1u64] - y
+    out[i + 2u64] = out[i + 2u64] + r.a * w[0u64] + r.b * w[1u64] - w[2u64]
+    out[j] = out[j] + x
+    out[j + 1u64] = out[j + 1u64] + y
+    out[j + 2u64] = out[j + 2u64] + w[2u64]
+}
+
+@inline
+priv fn Row.across(r: Row, v: [f64]) -> [f64; 3] {
+    let i = r.from * 3u64
+    let j = r.to * 3u64
+    let dx = v[j] - v[i]
+    let dy = v[j + 1u64] - v[i + 1u64]
+    [r.c * dx + r.s * dy + r.a * v[i + 2u64], r.c * dy - r.s * dx + r.b * v[i + 2u64], v[j + 2u64] - v[i + 2u64]]
+}
+
+/// The cost with every edge's full information. Equal to `total_cost` when all
+/// edges came from `add_edge`.
+pub fn PoseGraph2D.shaped_cost(g: PoseGraph2D) -> f64 {
+    let sum = 0.0f64
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        let (_, r) = Row.of(e, g.shapes[i], g.nodes[e.from], g.nodes[e.to])
+        let w = sym3_times(g.shapes[i], r)
+        sum += r[0u64] * w[0u64] + r[1u64] * w[1u64] + r[2u64] * w[2u64]
+    }
+    sum
+}
+
+/// Blocks of the chain, factored. `up` couples node i to node i - 1.
+priv struct Chain { inv: Vec<[f64; 6]>, up: Vec<[f64; 9]> }
+
+/// a Jacobian column block, transposed, times info, times another: Jp' W Jq.
+priv fn block(r: Row, first: bool, second: bool) -> [f64; 9] {
+    // Columns of J for the `from` node and for the `to` node.
+    let jf: [f64; 9] = [-r.c, -r.s, r.a, r.s, -r.c, r.b, 0.0f64, 0.0f64, -1.0f64]
+    let jt: [f64; 9] = [r.c, r.s, 0.0f64, -r.s, r.c, 0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    let p = if first { jf } else { jt }
+    let q = if second { jf } else { jt }
+    let out: [f64; 9] = [0.0f64; 9]
+    for k in 0u64..3u64 {
+        let w = sym3_times(r.info, [q[k], q[3u64 + k], q[6u64 + k]])
+        for i in 0u64..3u64 { out[i * 3u64 + k] = p[i] * w[0u64] + p[3u64 + i] * w[1u64] + p[6u64 + i] * w[2u64] }
+    }
+    out
+}
+
+priv fn Chain.of(rows: [Row], n: u64) -> Option<Chain> {
+    let d: Vec<[f64; 6]> = Vec.filled(n, [1.0e-9f64, 0.0f64, 1.0e-9f64, 0.0f64, 0.0f64, 1.0e-9f64])
+    let up: Vec<[f64; 9]> = Vec.filled(n, [0.0f64; 9])
+    for r in rows {
+        for side in 0u64..2u64 {
+            let f = side == 0u64
+            let b = block(r, f, f)
+            let i = if f { r.from } else { r.to }
+            let o = d[i]
+            d[i] = [o[0u64] + b[0u64], o[1u64] + b[1u64], o[2u64] + b[4u64], o[3u64] + b[2u64], o[4u64] + b[5u64], o[5u64] + b[8u64]]
+        }
+        // Rows of the later node, columns of the earlier.
+        let later = r.to == r.from + 1u64
+        if later || r.from == r.to + 1u64 {
+            let b = block(r, !later, later)
+            let i = std.num.max(r.from, r.to)
+            let o = up[i]
+            for k in 0u64..9u64 { o[k] = o[k] + b[k] }
+            up[i] = o
+        }
+    }
+    // Node 0 stays where it is, so nothing couples to it.
+    let inv: Vec<[f64; 6]> = Vec.filled(n, [0.0f64; 6])
+    for i in 1u64..n {
+        let m = d[i]
+        if i > 1u64 {
+            let u = up[i]
+            let a = sym3_times(inv[i - 1u64], [u[0u64], u[1u64], u[2u64]])
+            let b = sym3_times(inv[i - 1u64], [u[3u64], u[4u64], u[5u64]])
+            let c = sym3_times(inv[i - 1u64], [u[6u64], u[7u64], u[8u64]])
+            m[0u64] = m[0u64] - (u[0u64] * a[0u64] + u[1u64] * a[1u64] + u[2u64] * a[2u64])
+            m[1u64] = m[1u64] - (u[3u64] * a[0u64] + u[4u64] * a[1u64] + u[5u64] * a[2u64])
+            m[2u64] = m[2u64] - (u[3u64] * b[0u64] + u[4u64] * b[1u64] + u[5u64] * b[2u64])
+            m[3u64] = m[3u64] - (u[6u64] * a[0u64] + u[7u64] * a[1u64] + u[8u64] * a[2u64])
+            m[4u64] = m[4u64] - (u[6u64] * b[0u64] + u[7u64] * b[1u64] + u[8u64] * b[2u64])
+            m[5u64] = m[5u64] - (u[6u64] * c[0u64] + u[7u64] * c[1u64] + u[8u64] * c[2u64])
+        }
+        let .Some(v) = sym3_inverse(m) else { return .None }
+        inv[i] = v
+    }
+    .Some(Chain { inv: move inv, up: move up })
+}
+
+priv fn Chain.solve(h: Chain, r: [f64], mut z: Vec<f64>) {
+    let n = h.inv.len()
+    for k in 0u64..3u64 { z[k] = 0.0f64 }
+    for i in 1u64..n {
+        let t: [f64; 3] = [r[i * 3u64], r[i * 3u64 + 1u64], r[i * 3u64 + 2u64]]
+        if i > 1u64 {
+            let u = h.up[i]
+            let b = i * 3u64 - 3u64
+            let v = sym3_times(h.inv[i - 1u64], [z[b], z[b + 1u64], z[b + 2u64]])
+            for k in 0u64..3u64 { t[k] = t[k] - (u[k * 3u64] * v[0u64] + u[k * 3u64 + 1u64] * v[1u64] + u[k * 3u64 + 2u64] * v[2u64]) }
+        }
+        for k in 0u64..3u64 { z[i * 3u64 + k] = t[k] }
+    }
+    let i = n
+    while i > 1u64 {
+        i -= 1u64
+        let t: [f64; 3] = [z[i * 3u64], z[i * 3u64 + 1u64], z[i * 3u64 + 2u64]]
+        if i + 1u64 < n {
+            let u = h.up[i + 1u64]
+            let b = i * 3u64 + 3u64
+            for k in 0u64..3u64 { t[k] = t[k] - (u[k] * z[b] + u[3u64 + k] * z[b + 1u64] + u[6u64 + k] * z[b + 2u64]) }
+        }
+        let v = sym3_times(h.inv[i], t)
+        for k in 0u64..3u64 { z[i * 3u64 + k] = v[k] }
+    }
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let s = 0.0f64
+    for i in 0u64..a.len { s += a[i] * b[i] }
+    s
+}
+
+/// Find the poses that best satisfy every edge, with node 0 held in place. Stops
+/// when a step no longer helps. Every node must be joined to node 0 by edges.
+pub fn PoseGraph2D.solve(mut g: PoseGraph2D, steps: u64 = 8u64) -> Result<RelaxResult, SlamError> {
+    let n = g.nodes.len()
+    let first = g.shaped_cost()
+    let cost = first
+    let done = 0u64
+    if n < 2u64 || g.edges.is_empty() { return .Ok(RelaxResult { iterations: 0u64, initial_cost: first, final_cost: first, converged: true }) }
+    let settled = false
+    while done < steps && !settled {
+        let rows: Vec<Row> = Vec.with_capacity(g.edges.len())
+        let r: Vec<f64> = Vec.filled(n * 3u64, 0.0f64)
+        for i in 0u64..g.edges.len() {
+            let e = g.edges[i]
+            let (row, off) = Row.of(e, g.shapes[i], g.nodes[e.from], g.nodes[e.to])
+            let w = sym3_times(row.info, off)
+            row.spread([-w[0u64], -w[1u64], -w[2u64]], mut r)
+            rows.push(row)
+        }
+        for k in 0u64..3u64 { r[k] = 0.0f64 }
+        let .Some(chain) = Chain.of(rows, n) else { return .Err(.InvalidParameter) }
+        let x: Vec<f64> = Vec.filled(n * 3u64, 0.0f64)
+        let z: Vec<f64> = Vec.filled(n * 3u64, 0.0f64)
+        let y: Vec<f64> = Vec.filled(n * 3u64, 0.0f64)
+        chain.solve(r, mut z)
+        let p = z.clone()
+        let rz = dot(r, z)
+        let goal = rz * 1.0e-14f64
+        let turns = 0u64
+        while rz > goal && rz > 1.0e-24f64 && turns < 3u64 * n {
+            for i in 0u64..y.len() { y[i] = 0.0f64 }
+            for row in rows { row.spread(sym3_times(row.info, row.across(p)), mut y) }
+            for k in 0u64..3u64 { y[k] = 0.0f64 }
+            let bend = dot(p, y)
+            if bend <= 0.0f64 { break }
+            let a = rz / bend
+            for i in 0u64..x.len() {
+                x[i] = x[i] + a * p[i]
+                r[i] = r[i] - a * y[i]
+            }
+            chain.solve(r, mut z)
+            let next = dot(r, z)
+            let b = next / rz
+            for i in 0u64..p.len() { p[i] = z[i] + b * p[i] }
+            rz = next
+            turns += 1u64
+        }
+        // Take the step, or a part of it, that lowers the cost.
+        let before = g.nodes.clone()
+        let part = 1.0f64
+        settled = true
+        for _ in 0u64..6u64 {
+            for i in 1u64..n {
+                g.nodes[i] = Pose2D {
+                    x: before[i].x + part * x[i * 3u64], y: before[i].y + part * x[i * 3u64 + 1u64],
+                    theta: wrap_angle(before[i].theta + part * x[i * 3u64 + 2u64]),
+                }
+            }
+            let now = g.shaped_cost()
+            if std.f64.is_finite(now) && now <= cost {
+                settled = cost - now <= 1.0e-6f64 * (1.0f64 + now)
+                cost = now
+                break
+            }
+            part *= 0.4f64
+            for i in 1u64..n { g.nodes[i] = before[i] }
+        }
+        done += 1u64
+    }
+    .Ok(RelaxResult { iterations: done, initial_cost: first, final_cost: cost, converged: settled })
+}

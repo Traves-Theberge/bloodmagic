@@ -1,0 +1,186 @@
+namespace bm_lidar_slam
+
+// Point-to-line matching of two scans. It also says how much the scans know about
+// each direction: two plain parallel walls say nothing about movement along them.
+
+/// The step from an earlier scan to a later one, and what supports it.
+@derive(Copy)
+pub struct StepMatch {
+    /// Pose of the later scanner in the frame of the earlier one.
+    pub step: Pose2D
+    /// Information from the scans alone, in the earlier frame: xx, xy, yy, xt, yt, tt.
+    pub info: [f64; 6]
+    /// That information times the step the scans alone ask for.
+    pub pull: [f64; 3]
+    /// Points that found a line, and their root mean square distance from it.
+    pub used: u64
+    pub rmse: f64
+}
+
+@derive(Copy)
+pub struct LineConfig {
+    /// Deviation of one point from its line, in metres. Larger than the scanner's
+    /// own noise, because neighbouring points share their errors.
+    pub sigma: f64 = 0.06f64
+    /// Points further than this from their line are left out.
+    pub gate: f64 = 0.35f64
+    pub iters: u64 = 6u64
+}
+
+@derive(Copy)
+priv struct Facet { on: bool, cx: f64, cy: f64, nx: f64, ny: f64, half: f64 }
+
+/// Fit a line to the points around each ray.
+priv fn facets(s: LaserScan) -> Vec<Facet> {
+    let n = s.ranges.len()
+    let px: Vec<f64> = Vec.with_capacity(n)
+    let py: Vec<f64> = Vec.with_capacity(n)
+    let on: Vec<bool> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let r = s.ranges[i]
+        let (a, b) = std.f64.sin_cos(s.angle_min + i.to_f64() * s.angle_inc)
+        let ok = std.f64.is_finite(r) && r >= s.range_min && r <= s.range_max
+        px.push(if ok { r * b } else { 0.0f64 })
+        py.push(if ok { r * a } else { 0.0f64 })
+        on.push(ok)
+    }
+    let round = std.f64.abs(n.to_f64() * std.f64.abs(s.angle_inc) - TWO_PI) < 0.5f64 * std.f64.abs(s.angle_inc)
+    let out: Vec<Facet> = Vec.filled(n, Facet { on: false, cx: 0.0f64, cy: 0.0f64, nx: 0.0f64, ny: 0.0f64, half: 0.0f64 })
+    for i in 0u64..n {
+        if !on[i] { continue }
+        // About a quarter of a metre to each side.
+        let gap = std.f64.max(s.ranges[i] * std.f64.abs(s.angle_inc), 1.0e-6f64)
+        let k = std.f64.clamp(std.f64.ceil(0.25f64 / gap), 1.0f64, 8.0f64).to_u64()
+        if !round && (i < k || i + k >= n) { continue }
+        if 2u64 * k + 1u64 > n { continue }
+        let sx = 0.0f64
+        let sy = 0.0f64
+        let whole = true
+        for j in 0u64..(2u64 * k + 1u64) {
+            let m = (i + n + j - k) % n
+            if !on[m] { whole = false }
+            sx += px[m]
+            sy += py[m]
+        }
+        if !whole { continue }
+        let count = (2u64 * k + 1u64).to_f64()
+        let cx = sx / count
+        let cy = sy / count
+        let xx = 0.0f64
+        let xy = 0.0f64
+        let yy = 0.0f64
+        for j in 0u64..(2u64 * k + 1u64) {
+            let m = (i + n + j - k) % n
+            let dx = px[m] - cx
+            let dy = py[m] - cy
+            xx += dx * dx
+            xy += dx * dy
+            yy += dy * dy
+        }
+        let mid = (xx + yy) * 0.5f64
+        let arm = std.f64.sqrt((xx - yy) * (xx - yy) * 0.25f64 + xy * xy)
+        let thin = std.f64.max(mid - arm, 0.0f64) / count
+        let long = std.f64.sqrt((mid + arm) / count) * 1.75f64
+        // Corners and gaps are not lines.
+        if thin > 0.0016f64 || long < 0.05f64 || long > 1.6f64 { continue }
+        let (a, b) = std.f64.sin_cos(0.5f64 * std.f64.atan2(2.0f64 * xy, xx - yy))
+        out[i] = Facet { on: true, cx: cx, cy: cy, nx: -a, ny: b, half: long }
+    }
+    move out
+}
+
+/// Find the step between two scans, starting from `start`. `prior` holds the
+/// information in `start` along x, y and heading. Scans that share nothing give
+/// zero information and return `start`.
+pub fn match_scans_line(now: LaserScan, was: LaserScan, start: Pose2D, prior: [f64; 3], cfg: LineConfig = LineConfig {}) -> StepMatch {
+    let lines = facets(was)
+    let pts = now.to_points_2d()
+    let n = was.ranges.len()
+    let at = start
+    let out = StepMatch { step: start, info: [0.0f64; 6], pull: [0.0f64; 3], used: 0u64, rmse: 0.0f64 }
+    let w0 = 1.0f64 / (cfg.sigma * cfg.sigma)
+    for round in 0u64..(cfg.iters + 1u64) {
+        let (s, c) = std.f64.sin_cos(at.theta)
+        let h: [f64; 6] = [0.0f64; 6]
+        let g: [f64; 3] = [0.0f64; 3]
+        let used = 0u64
+        let sum = 0.0f64
+        // Start wide, then keep only close pairs.
+        let gate = if round < 2u64 { cfg.gate } else { cfg.gate * 0.6f64 }
+        for q in pts {
+            let rx = c * q.x - s * q.y
+            let ry = s * q.x + c * q.y
+            let x = rx + at.x
+            let y = ry + at.y
+            let turn = (std.f64.atan2(y, x) - was.angle_min) / was.angle_inc
+            let full = TWO_PI / std.f64.abs(was.angle_inc)
+            turn = turn - std.f64.floor(turn / full) * full
+            let j = std.f64.round(turn).to_u64()
+            if j >= n { if j > n || full < n.to_f64() - 0.5f64 { continue } }
+            let f = lines[j % n]
+            if !f.on { continue }
+            let dx = x - f.cx
+            let dy = y - f.cy
+            let d = f.nx * dx + f.ny * dy
+            if std.f64.abs(d) > gate || std.f64.abs(f.nx * dy - f.ny * dx) > f.half + 0.3f64 { continue }
+            let t = f.ny * rx - f.nx * ry
+            let k = d / (2.0f64 * cfg.sigma)
+            let w = w0 / (1.0f64 + k * k)
+            h[0u64] = h[0u64] + w * f.nx * f.nx
+            h[1u64] = h[1u64] + w * f.nx * f.ny
+            h[2u64] = h[2u64] + w * f.ny * f.ny
+            h[3u64] = h[3u64] + w * f.nx * t
+            h[4u64] = h[4u64] + w * f.ny * t
+            h[5u64] = h[5u64] + w * t * t
+            g[0u64] = g[0u64] - w * f.nx * d
+            g[1u64] = g[1u64] - w * f.ny * d
+            g[2u64] = g[2u64] - w * t * d
+            used += 1u64
+            sum += d * d
+        }
+        if used < 8u64 { return StepMatch { step: start, info: [0.0f64; 6], pull: [0.0f64; 3], used: 0u64, rmse: 0.0f64 } }
+        let turned = wrap_angle(at.theta)
+        out = StepMatch {
+            step: Pose2D { x: at.x, y: at.y, theta: turned }, info: h,
+            pull: [
+                g[0u64] + h[0u64] * at.x + h[1u64] * at.y + h[3u64] * turned,
+                g[1u64] + h[1u64] * at.x + h[2u64] * at.y + h[4u64] * turned,
+                g[2u64] + h[3u64] * at.x + h[4u64] * at.y + h[5u64] * turned,
+            ],
+            used: used, rmse: std.f64.sqrt(sum / used.to_f64()),
+        }
+        if round == cfg.iters { break }
+        let m: [f64; 6] = [h[0u64] + prior[0u64], h[1u64], h[2u64] + prior[1u64], h[3u64], h[4u64], h[5u64] + prior[2u64]]
+        let r: [f64; 3] = [
+            g[0u64] + prior[0u64] * (start.x - at.x), g[1u64] + prior[1u64] * (start.y - at.y),
+            g[2u64] + prior[2u64] * wrap_angle(start.theta - at.theta),
+        ]
+        let .Some(v) = sym3_inverse(m) else { break }
+        let d = sym3_times(v, r)
+        at = Pose2D { x: at.x + d[0u64], y: at.y + d[1u64], theta: at.theta + d[2u64] }
+    }
+    out
+}
+
+/// Inverse of a symmetric 3x3 matrix stored as xx, xy, yy, xt, yt, tt.
+pub fn sym3_inverse(m: [f64; 6]) -> Option<[f64; 6]> {
+    let a = m[2u64] * m[5u64] - m[4u64] * m[4u64]
+    let b = m[3u64] * m[4u64] - m[1u64] * m[5u64]
+    let c = m[1u64] * m[4u64] - m[2u64] * m[3u64]
+    let det = m[0u64] * a + m[1u64] * b + m[3u64] * c
+    if !std.f64.is_finite(det) || det <= 1.0e-200f64 { return .None }
+    let k = 1.0f64 / det
+    .Some([
+        a * k, b * k, (m[0u64] * m[5u64] - m[3u64] * m[3u64]) * k,
+        c * k, (m[1u64] * m[3u64] - m[0u64] * m[4u64]) * k, (m[0u64] * m[2u64] - m[1u64] * m[1u64]) * k,
+    ])
+}
+
+@inline
+pub fn sym3_times(m: [f64; 6], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0u64] * v[0u64] + m[1u64] * v[1u64] + m[3u64] * v[2u64],
+        m[1u64] * v[0u64] + m[2u64] * v[1u64] + m[4u64] * v[2u64],
+        m[3u64] * v[0u64] + m[4u64] * v[1u64] + m[5u64] * v[2u64],
+    ]
+}
