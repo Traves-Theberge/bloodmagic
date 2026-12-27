@@ -1,0 +1,646 @@
+namespace bm_xpbd
+
+// A rectangular cloth solver for dense meshes. It uses the same compliance rule
+// as `step_xpbd`, one Gauss-Seidel pass per substep, and no constraint lists.
+//
+// Columns are split into four equal strips and each SIMD lane carries one strip.
+// Links inside a strip are solved four at a time in every direction. Only the
+// links that cross between strips are scalar.
+
+pub const SHEET_LANES: u64 = 4u64
+
+/// How a woven sheet behaves. Mass is in kg/m2, compliances in m/N.
+@derive(Copy)
+pub struct SheetFabric {
+    pub density: f32 = 0.2f32
+    pub stretch: f32 = 1.0e-5f32
+    pub shear: f32 = 1.0f32
+    pub bend: f32 = 1.0f32
+    /// Air resistance along the surface normal, in N s/m3.
+    pub air: f32 = 0.35f32
+    /// Fraction of velocity lost per second.
+    pub damping: f32 = 0.4f32
+    /// Fraction of a sharp bend that becomes permanent per second. Zero is elastic.
+    pub crease: f32 = 0.0f32
+}
+
+@derive(Copy)
+pub struct SheetPeg {
+    pub row: u64
+    pub col: u64
+    pub at: math.Vec3
+    pub on: bool
+}
+
+@derive(Copy)
+priv struct SheetHeld {
+    slot: u64
+    dx: f32
+    dy: f32
+    dz: f32
+}
+
+pub struct Sheet {
+    pub rows: u64
+    pub cols: u64
+    pub spacing: f32
+    pub fabric: SheetFabric
+    pub gravity: f32
+    /// The sheet stays in front of the plane z = wall.
+    pub wall: f32
+    /// Closest approach between parts of the sheet that are not neighbours.
+    pub thickness: f32
+    pub pegs: Vec<SheetPeg>
+    /// Row-major positions and normals, refreshed by `Sheet.publish`.
+    pub px: Vec<f32>
+    pub py: Vec<f32>
+    pub pz: Vec<f32>
+    pub nx: Vec<f32>
+    pub ny: Vec<f32>
+    pub nz: Vec<f32>
+    /// Air velocity at each row-major vertex.
+    pub ax: Vec<f32>
+    pub ay: Vec<f32>
+    pub az: Vec<f32>
+    pub contacts: u64
+    priv x: Vec<f32>
+    priv y: Vec<f32>
+    priv z: Vec<f32>
+    priv ox: Vec<f32>
+    priv oy: Vec<f32>
+    priv oz: Vec<f32>
+    priv vx: Vec<f32>
+    priv vy: Vec<f32>
+    priv vz: Vec<f32>
+    priv free: Vec<f32>
+    priv sn: Vec<f32>
+    priv sa: Vec<f32>
+    priv ru: Vec<f32>
+    priv rv: Vec<f32>
+    priv bend_h: Vec<f32>
+    priv bend_v: Vec<f32>
+    priv held: Vec<SheetHeld>
+    priv hold: math.Vec3
+    priv goal: math.Vec3
+    priv hold_uv: math.Vec3
+    priv pairs: Vec<u32>
+    priv head: Vec<u32>
+    priv cell: Vec<u32>
+    priv order: Vec<u32>
+    /// Substeps until the contact list is rebuilt.
+    priv stale: u32
+}
+
+/// Build a flat sheet in the xy plane. `cols` is rounded up to a multiple of four.
+pub fn Sheet.new(rows: u64, cols: u64, spacing: f32) -> Sheet {
+    let r = std.num.max(rows, 4u64)
+    let c = std.num.max((cols + 3u64) / 4u64 * 4u64, 16u64)
+    let d = clamp_f32(spacing, 1.0e-3f32, 10.0f32)
+    let n = r * c
+    let s = Sheet {
+        rows: r, cols: c, spacing: d,
+        fabric: SheetFabric {}, gravity: 9.81f32, wall: 0.0f32, thickness: d * 0.72f32,
+        pegs: [],
+        px: Vec.filled(n, 0.0f32), py: Vec.filled(n, 0.0f32), pz: Vec.filled(n, 0.0f32),
+        nx: Vec.filled(n, 0.0f32), ny: Vec.filled(n, 0.0f32), nz: Vec.filled(n, 1.0f32),
+        ax: Vec.filled(n, 0.0f32), ay: Vec.filled(n, 0.0f32), az: Vec.filled(n, 0.0f32),
+        contacts: 0u64,
+        x: Vec.filled(n, 0.0f32), y: Vec.filled(n, 0.0f32), z: Vec.filled(n, 0.0f32),
+        ox: Vec.filled(n, 0.0f32), oy: Vec.filled(n, 0.0f32), oz: Vec.filled(n, 0.0f32),
+        vx: Vec.filled(n, 0.0f32), vy: Vec.filled(n, 0.0f32), vz: Vec.filled(n, 0.0f32),
+        free: Vec.filled(n, 1.0f32),
+        sn: Vec.filled(n * 3u64, 0.0f32), sa: Vec.filled(n * 3u64, 0.0f32),
+        ru: Vec.filled(n, 0.0f32), rv: Vec.filled(n, 0.0f32),
+        bend_h: Vec.filled(n, d * 2.0f32), bend_v: Vec.filled(n, d * 2.0f32),
+        held: [], hold: math.Vec3.ZERO, goal: math.Vec3.ZERO, hold_uv: math.Vec3.ZERO,
+        pairs: [],
+        head: Vec.filled(HASH_SIZE + 1u64, 0u32), cell: Vec.filled(n, 0u32), order: Vec.filled(n, 0u32), stale: 0u32,
+    }
+    for row in 0u64..r {
+        for col in 0u64..c {
+            let i = s.slot(row, col)
+            let u = col.to_f32() * d
+            let v = row.to_f32() * d
+            s.ru[i] = u
+            s.rv[i] = v
+            s.x[i] = u
+            s.y[i] = -v
+        }
+    }
+    s.publish()
+    s
+}
+
+/// Index of a vertex in the solver's strip order.
+@inline
+priv fn Sheet.slot(s: Sheet, row: u64, col: u64) -> u64 {
+    let w = s.cols / SHEET_LANES
+    (row * w + col % w) * SHEET_LANES + col / w
+}
+
+pub fn Sheet.count(s: Sheet) -> u64 { s.rows * s.cols }
+
+pub fn Sheet.position(s: Sheet, row: u64, col: u64) -> math.Vec3 {
+    let i = s.slot(row, col)
+    math.Vec3.new(s.x[i], s.y[i], s.z[i])
+}
+
+/// Place a vertex and clear its velocity.
+pub fn Sheet.place(mut s: Sheet, row: u64, col: u64, p: math.Vec3) {
+    let i = s.slot(row, col)
+    let q = clamp_vec3_finite(p, MAX_COORD)
+    s.x[i] = q.x
+    s.y[i] = q.y
+    s.z[i] = q.z
+    s.ox[i] = q.x
+    s.oy[i] = q.y
+    s.oz[i] = q.z
+    s.vx[i] = 0.0f32
+    s.vy[i] = 0.0f32
+    s.vz[i] = 0.0f32
+}
+
+/// Change the material in place. Creases left by the old one are removed.
+pub fn Sheet.set_fabric(mut s: Sheet, f: SheetFabric) {
+    s.fabric = f
+    let rest = s.spacing * 2.0f32
+    for i in 0u64..s.count() {
+        s.bend_h[i] = rest
+        s.bend_v[i] = rest
+    }
+}
+
+pub fn Sheet.add_peg(mut s: Sheet, row: u64, col: u64, at: math.Vec3) -> u64 {
+    let r = std.num.min(row, s.rows - 1u64)
+    let c = std.num.min(col, s.cols - 1u64)
+    s.pegs.push(SheetPeg { row: r, col: c, at: at, on: true })
+    s.place(r, c, at)
+    s.refresh_free()
+    s.pegs.len() - 1u64
+}
+
+/// Open or close a peg. A closed peg pulls its vertex back over a few frames.
+pub fn Sheet.set_peg(mut s: Sheet, index: u64, on: bool) {
+    if index >= s.pegs.len() { return }
+    s.pegs[index].on = on
+    s.refresh_free()
+}
+
+pub fn Sheet.pegs_on(s: Sheet) -> u64 {
+    let n = 0u64
+    for p in s.pegs { if p.on { n += 1u64 } }
+    n
+}
+
+priv fn Sheet.refresh_free(mut s: Sheet) {
+    for i in 0u64..s.count() { s.free[i] = 1.0f32 }
+    for k in 0u64..s.pegs.len() {
+        let p = s.pegs[k]
+        if p.on {
+            let i = s.slot(p.row, p.col)
+            s.free[i] = 0.0f32
+        }
+    }
+    for k in 0u64..s.held.len() {
+        let i = s.held[k].slot
+        s.free[i] = 0.0f32
+    }
+}
+
+/// Take hold of the patch around a vertex.
+pub fn Sheet.grab(mut s: Sheet, row: u64, col: u64, radius: f32) {
+    s.held.clear()
+    let r0 = std.num.min(row, s.rows - 1u64)
+    let c0 = std.num.min(col, s.cols - 1u64)
+    let at = s.position(r0, c0)
+    let reach = clamp_f32(radius, 0.0f32, s.spacing * 6.0f32)
+    let k = (reach / s.spacing).to_u64()
+    for r in r0.saturating_sub(k)..std.num.min(r0 + k + 1u64, s.rows) {
+        for c in c0.saturating_sub(k)..std.num.min(c0 + k + 1u64, s.cols) {
+            let dr = (r.to_f32() - r0.to_f32()) * s.spacing
+            let dc = (c.to_f32() - c0.to_f32()) * s.spacing
+            if dr * dr + dc * dc > reach * reach + 1.0e-8f32 { continue }
+            let q = s.position(r, c).sub(at)
+            let i = s.slot(r, c)
+            s.held.push(SheetHeld { slot: i, dx: q.x, dy: q.y, dz: q.z })
+        }
+    }
+    s.hold = at
+    s.goal = at
+    s.hold_uv = math.Vec3.new(c0.to_f32() * s.spacing, r0.to_f32() * s.spacing, 0.0f32)
+    s.refresh_free()
+}
+
+/// Where the hand wants the held patch. Closed pegs limit how far it can go.
+pub fn Sheet.pull(mut s: Sheet, to: math.Vec3) {
+    if s.held.is_empty() { return }
+    let g = clamp_vec3_finite(to, MAX_COORD)
+    g.z = std.f32.max(g.z, s.wall + 0.01f32)
+    for _ in 0u32..4u32 {
+        for k in 0u64..s.pegs.len() {
+            let p = s.pegs[k]
+            if !p.on { continue }
+            let du = p.col.to_f32() * s.spacing - s.hold_uv.x
+            let dv = p.row.to_f32() * s.spacing - s.hold_uv.y
+            let most = std.f32.sqrt(du * du + dv * dv)
+            let d = g.sub(p.at)
+            let l = d.length()
+            if l > most && l > EPS { g = p.at.add(d.scale(most / l)) }
+        }
+    }
+    s.goal = g
+}
+
+/// Let go. The patch keeps the velocity of the hand.
+pub fn Sheet.release(mut s: Sheet) {
+    s.held.clear()
+    s.refresh_free()
+}
+
+pub fn Sheet.holding(s: Sheet) -> bool { !s.held.is_empty() }
+
+/// Four links from slots i.. to slots j.. .
+@inline(always)
+priv fn link4(
+    mut x: [f32], mut y: [f32], mut z: [f32], w: [f32], i: u64, j: u64,
+    rest: simd<f32, 4>, alpha: simd<f32, 4>,
+) {
+    let xi = std.simd.f32x4.load_slice(x, i)
+    let yi = std.simd.f32x4.load_slice(y, i)
+    let zi = std.simd.f32x4.load_slice(z, i)
+    let xj = std.simd.f32x4.load_slice(x, j)
+    let yj = std.simd.f32x4.load_slice(y, j)
+    let zj = std.simd.f32x4.load_slice(z, j)
+    let wi = std.simd.f32x4.load_slice(w, i)
+    let wj = std.simd.f32x4.load_slice(w, j)
+    let dx = xj - xi
+    let dy = yj - yi
+    let dz = zj - zi
+    let len = std.simd.f32x4.sqrt(dx * dx + dy * dy + dz * dz + std.simd.f32x4.splat(1.0e-12f32))
+    let k = (len - rest) / (len * (wi + wj + alpha))
+    let ki = k * wi
+    let kj = k * wj
+    std.simd.f32x4.store_slice(xi + dx * ki, mut x, i)
+    std.simd.f32x4.store_slice(yi + dy * ki, mut y, i)
+    std.simd.f32x4.store_slice(zi + dz * ki, mut z, i)
+    std.simd.f32x4.store_slice(xj - dx * kj, mut x, j)
+    std.simd.f32x4.store_slice(yj - dy * kj, mut y, j)
+    std.simd.f32x4.store_slice(zj - dz * kj, mut z, j)
+}
+
+@inline
+priv fn link1(
+    mut x: [f32], mut y: [f32], mut z: [f32], w: [f32], i: u64, j: u64, rest: f32, alpha: f32,
+) {
+    let dx = x[j] - x[i]
+    let dy = y[j] - y[i]
+    let dz = z[j] - z[i]
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz + 1.0e-12f32)
+    let k = (len - rest) / (len * (w[i] + w[j] + alpha))
+    let ki = k * w[i]
+    let kj = k * w[j]
+    x[i] = x[i] + dx * ki
+    y[i] = y[i] + dy * ki
+    z[i] = z[i] + dz * ki
+    x[j] = x[j] - dx * kj
+    y[j] = y[j] - dy * kj
+    z[j] = z[j] - dz * kj
+}
+
+/// Links that share one rest length: along rows, along columns and both diagonals.
+priv fn solve_links(
+    mut x: [f32], mut y: [f32], mut z: [f32], w: [f32], rows: u64, cols: u64,
+    d: f32, stretch: f32, shear: f32,
+) {
+    let n = cols / SHEET_LANES
+    let row = cols
+    let rest = std.simd.f32x4.splat(d)
+    let diag = d * 1.41421356f32
+    let rest_d = std.simd.f32x4.splat(diag)
+    let a = std.simd.f32x4.splat(stretch)
+    let b = std.simd.f32x4.splat(shear)
+    let last = (n - 1u64) * SHEET_LANES
+    for r in 0u64..rows {
+        let at = r * row
+        for c in 0u64..(n - 1u64) {
+            let i = at + c * SHEET_LANES
+            link4(mut x, mut y, mut z, w, i, i + SHEET_LANES, rest, a)
+        }
+        for k in 0u64..3u64 {
+            link1(mut x, mut y, mut z, w, at + last + k, at + k + 1u64, d, stretch)
+        }
+        if r + 1u64 == rows { continue }
+        for c in 0u64..n {
+            let i = at + c * SHEET_LANES
+            link4(mut x, mut y, mut z, w, i, i + row, rest, a)
+        }
+        for c in 0u64..(n - 1u64) {
+            let i = at + c * SHEET_LANES
+            link4(mut x, mut y, mut z, w, i, i + row + SHEET_LANES, rest_d, b)
+            link4(mut x, mut y, mut z, w, i + SHEET_LANES, i + row, rest_d, b)
+        }
+        for k in 0u64..3u64 {
+            link1(mut x, mut y, mut z, w, at + last + k, at + row + k + 1u64, diag, shear)
+            link1(mut x, mut y, mut z, w, at + k + 1u64, at + row + last + k, diag, shear)
+        }
+    }
+}
+
+/// Links that skip one vertex. They shorten when the sheet folds.
+priv fn solve_bends(
+    mut x: [f32], mut y: [f32], mut z: [f32], w: [f32], rows: u64, cols: u64,
+    rest_h: [f32], rest_v: [f32], alpha: f32,
+) {
+    let n = cols / SHEET_LANES
+    // The side hems are double cloth, so they fold less easily.
+    let hem = alpha * 0.08f32
+    let inner = std.simd.f32x4.splat(alpha)
+    let first = std.simd.f32x4.from_array([hem, alpha, alpha, alpha])
+    let last = std.simd.f32x4.from_array([alpha, alpha, alpha, hem])
+    for r in 0u64..rows {
+        let at = r * cols
+        for c in 0u64..(n - 2u64) {
+            let i = at + c * SHEET_LANES
+            let a = if c < 3u64 { first } else if c + 5u64 >= n { last } else { inner }
+            link4(mut x, mut y, mut z, w, i, i + 2u64 * SHEET_LANES, std.simd.f32x4.load_slice(rest_h, i), a)
+        }
+        for c in (n - 2u64)..n {
+            for k in 0u64..3u64 {
+                let i = at + c * SHEET_LANES + k
+                link1(mut x, mut y, mut z, w, i, at + (c + 2u64 - n) * SHEET_LANES + k + 1u64, rest_h[i], alpha)
+            }
+        }
+        if r + 2u64 >= rows { continue }
+        for c in 0u64..n {
+            let i = at + c * SHEET_LANES
+            link4(mut x, mut y, mut z, w, i, i + 2u64 * cols, std.simd.f32x4.load_slice(rest_v, i), inner)
+        }
+    }
+}
+
+/// A folded link that has shortened past a threshold keeps part of the fold.
+priv fn set_creases(
+    x: [f32], y: [f32], z: [f32], cols: u64, d: f32, rate: f32, mut rest_h: [f32], mut rest_v: [f32],
+) {
+    let n = x.len
+    let flat = std.simd.f32x4.splat(d * 2.0f32)
+    let yields = std.simd.f32x4.splat(d * 1.80f32)
+    let floor = std.simd.f32x4.splat(d * 0.9f32)
+    let k = std.simd.f32x4.splat(rate)
+    for pass in 0u64..2u64 {
+        let step = if pass == 0u64 { 2u64 * SHEET_LANES } else { 2u64 * cols }
+        let i = 0u64
+        while i + step + 4u64 <= n {
+            let dx = std.simd.f32x4.load_slice(x, i + step) - std.simd.f32x4.load_slice(x, i)
+            let dy = std.simd.f32x4.load_slice(y, i + step) - std.simd.f32x4.load_slice(y, i)
+            let dz = std.simd.f32x4.load_slice(z, i + step) - std.simd.f32x4.load_slice(z, i)
+            let len = std.simd.f32x4.sqrt(dx * dx + dy * dy + dz * dz)
+            let inside = (i / SHEET_LANES) % (cols / SHEET_LANES) + 2u64 < cols / SHEET_LANES
+            if pass == 1u64 || inside {
+                let old = if pass == 0u64 { std.simd.f32x4.load_slice(rest_h, i) } else { std.simd.f32x4.load_slice(rest_v, i) }
+                let aim = std.simd.f32x4.max(floor, len)
+                let next = std.simd.f32x4.select(len < yields, old + (aim - old) * k, old + (flat - old) * k * std.simd.f32x4.splat(0.02f32))
+                if pass == 0u64 { std.simd.f32x4.store_slice(next, mut rest_h, i) } else { std.simd.f32x4.store_slice(next, mut rest_v, i) }
+            }
+            i += 4u64
+        }
+    }
+}
+
+/// Integrate velocities: gravity, air resistance along the normal, damping.
+priv fn Sheet.integrate(mut s: Sheet, h: f32) {
+    let n = s.count()
+    let f = s.fabric
+    let gain = 1.0f32 - std.f32.exp(-f.air / std.f32.max(f.density, 1.0e-3f32) * h)
+    let g = std.simd.f32x4.splat(gain)
+    let skin = std.simd.f32x4.splat(gain * 0.06f32)
+    let keep = std.simd.f32x4.splat(std.f32.exp(-f.damping * h))
+    let fall = std.simd.f32x4.splat(s.gravity * h)
+    let vh = std.simd.f32x4.splat(h)
+    let i = 0u64
+    while i < n {
+        let w = std.simd.f32x4.load_slice(s.free, i)
+        let vx = std.simd.f32x4.load_slice(s.vx, i)
+        let vy = std.simd.f32x4.load_slice(s.vy, i) - fall
+        let vz = std.simd.f32x4.load_slice(s.vz, i)
+        let nx = std.simd.f32x4.load_slice(s.sn, i * 3u64)
+        let ny = std.simd.f32x4.load_slice(s.sn, i * 3u64 + 4u64)
+        let nz = std.simd.f32x4.load_slice(s.sn, i * 3u64 + 8u64)
+        let rx = std.simd.f32x4.load_slice(s.sa, i * 3u64) - vx
+        let ry = std.simd.f32x4.load_slice(s.sa, i * 3u64 + 4u64) - vy
+        let rz = std.simd.f32x4.load_slice(s.sa, i * 3u64 + 8u64) - vz
+        let push = (rx * nx + ry * ny + rz * nz) * g
+        let ux = (vx + nx * push + rx * skin) * keep * w
+        let uy = (vy + ny * push + ry * skin) * keep * w
+        let uz = (vz + nz * push + rz * skin) * keep * w
+        let x = std.simd.f32x4.load_slice(s.x, i)
+        let y = std.simd.f32x4.load_slice(s.y, i)
+        let z = std.simd.f32x4.load_slice(s.z, i)
+        std.simd.f32x4.store_slice(x, mut s.ox, i)
+        std.simd.f32x4.store_slice(y, mut s.oy, i)
+        std.simd.f32x4.store_slice(z, mut s.oz, i)
+        std.simd.f32x4.store_slice(x + ux * vh, mut s.x, i)
+        std.simd.f32x4.store_slice(y + uy * vh, mut s.y, i)
+        std.simd.f32x4.store_slice(z + uz * vh, mut s.z, i)
+        i += 4u64
+    }
+}
+
+/// Move pegged and held vertices to where they must be at the end of a substep.
+priv fn Sheet.drive(mut s: Sheet, h: f32) {
+    let ease = 1.0f32 - std.f32.exp(-14.0f32 * h)
+    for k in 0u64..s.pegs.len() {
+        let p = s.pegs[k]
+        if !p.on { continue }
+        let i = s.slot(p.row, p.col)
+        // An exact hold once close, an ease while a reopened peg returns.
+        let d = p.at.sub(math.Vec3.new(s.x[i], s.y[i], s.z[i]))
+        let t = if d.length() < 1.0e-4f32 { 1.0f32 } else { ease }
+        s.x[i] = s.x[i] + d.x * t
+        s.y[i] = s.y[i] + d.y * t
+        s.z[i] = s.z[i] + d.z * t
+    }
+    if s.held.is_empty() { return }
+    let follow = 1.0f32 - std.f32.exp(-28.0f32 * h)
+    s.hold = s.hold.add(s.goal.sub(s.hold).scale(follow))
+    for k in 0u64..s.held.len() {
+        let q = s.held[k]
+        s.x[q.slot] = s.hold.x + q.dx
+        s.y[q.slot] = s.hold.y + q.dy
+        s.z[q.slot] = std.f32.max(s.hold.z + q.dz, s.wall + 0.002f32)
+    }
+}
+
+/// No vertex may be farther from a closed peg than the cloth between them.
+/// Pegs take turns: even ones on even passes.
+priv fn Sheet.tethers(mut s: Sheet, pass: u32) {
+    let n = s.count()
+    for k in 0u64..s.pegs.len() {
+        let p = s.pegs[k]
+        if !p.on || (k & 1u64) != (pass & 1u32).to_u64() { continue }
+        let root = s.slot(p.row, p.col)
+        let cx = std.simd.f32x4.splat(s.x[root])
+        let cy = std.simd.f32x4.splat(s.y[root])
+        let cz = std.simd.f32x4.splat(s.z[root])
+        let u = std.simd.f32x4.splat(p.col.to_f32() * s.spacing)
+        let v = std.simd.f32x4.splat(p.row.to_f32() * s.spacing)
+        let slack = std.simd.f32x4.splat(1.02f32)
+        let i = 0u64
+        while i < n {
+            let dx = std.simd.f32x4.load_slice(s.x, i) - cx
+            let dy = std.simd.f32x4.load_slice(s.y, i) - cy
+            let dz = std.simd.f32x4.load_slice(s.z, i) - cz
+            let du = std.simd.f32x4.load_slice(s.ru, i) - u
+            let dv = std.simd.f32x4.load_slice(s.rv, i) - v
+            let l2 = dx * dx + dy * dy + dz * dz
+            let m2 = (du * du + dv * dv) * slack
+            let far = l2 > m2
+            if std.simd.boolx4.any(far) {
+                let w = std.simd.f32x4.load_slice(s.free, i)
+                let t = std.simd.f32x4.sqrt(m2 / std.simd.f32x4.max(l2, std.simd.f32x4.splat(1.0e-12f32)))
+                let on = std.simd.f32x4.select(far & (w > std.simd.f32x4.splat(0.0f32)), t, std.simd.f32x4.splat(1.0f32))
+                std.simd.f32x4.store_slice(cx + dx * on, mut s.x, i)
+                std.simd.f32x4.store_slice(cy + dy * on, mut s.y, i)
+                std.simd.f32x4.store_slice(cz + dz * on, mut s.z, i)
+            }
+            i += 4u64
+        }
+    }
+}
+
+/// Resolve the wall and turn displacement into velocity.
+priv fn Sheet.finish(mut s: Sheet, h: f32) {
+    let n = s.count()
+    let wall = std.simd.f32x4.splat(s.wall + 0.002f32)
+    let rub = std.simd.f32x4.splat(0.35f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let inv = std.simd.f32x4.splat(1.0f32 / h)
+    let i = 0u64
+    while i < n {
+        let z0 = std.simd.f32x4.load_slice(s.z, i)
+        let hit = z0 < wall
+        let z = std.simd.f32x4.max(z0, wall)
+        let slide = std.simd.f32x4.select(hit, one - rub, one)
+        let ox = std.simd.f32x4.load_slice(s.ox, i)
+        let oy = std.simd.f32x4.load_slice(s.oy, i)
+        let dx = (std.simd.f32x4.load_slice(s.x, i) - ox) * slide
+        let dy = (std.simd.f32x4.load_slice(s.y, i) - oy) * slide
+        std.simd.f32x4.store_slice(ox + dx, mut s.x, i)
+        std.simd.f32x4.store_slice(oy + dy, mut s.y, i)
+        std.simd.f32x4.store_slice(z, mut s.z, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp(dx * inv, -20.0f32, 20.0f32), mut s.vx, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp(dy * inv, -20.0f32, 20.0f32), mut s.vy, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp((z - std.simd.f32x4.load_slice(s.oz, i)) * inv, -20.0f32, 20.0f32), mut s.vz, i)
+        i += 4u64
+    }
+}
+
+/// Advance by `substeps` steps of `h` seconds, then publish positions and normals.
+/// Contacts between folds are found every 8 substeps in fast cloth, every 24 in slow cloth, and enforced in each one.
+pub fn Sheet.step(mut s: Sheet, h: f32, substeps: u32) {
+    let dt = clamp_f32(h, 1.0e-5f32, 0.02f32)
+    let f = s.fabric
+    let mass = std.f32.max(f.density, 1.0e-3f32) * s.spacing * s.spacing
+    let stretch = xpbd_alpha_tilde(f.stretch, dt) * mass
+    let shear = xpbd_alpha_tilde(f.shear, dt) * mass
+    let bend = xpbd_alpha_tilde(f.bend, dt) * mass
+    if s.thickness <= 0.0f32 {
+        s.pairs.clear()
+    } else if s.stale == 0u32 {
+        find_contacts(mut s)
+        // Fast cloth covers the search margin sooner.
+        s.stale = if s.max_speed() * dt * 16.0f32 > s.thickness * 2.4f32 { 8u32 } else { 24u32 }
+    }
+    s.stale = s.stale.saturating_sub(substeps)
+    s.contacts = 0u64
+    for pass in 0u32..std.num.min(substeps, MAX_SUBSTEPS) {
+        s.integrate(dt)
+        s.drive(dt)
+        solve_bends(mut s.x, mut s.y, mut s.z, s.free, s.rows, s.cols, s.bend_h, s.bend_v, bend)
+        solve_links(mut s.x, mut s.y, mut s.z, s.free, s.rows, s.cols, s.spacing, stretch, shear)
+        s.tethers(pass)
+        s.contacts = push_contacts(mut s)
+        s.finish(dt)
+    }
+    if f.crease > 0.0f32 {
+        let rate = 1.0f32 - std.f32.exp(-f.crease * dt * substeps.to_f32())
+        set_creases(s.x, s.y, s.z, s.cols, s.spacing, rate, mut s.bend_h, mut s.bend_v)
+    }
+    s.publish()
+}
+
+/// Copy positions to row-major order and rebuild the vertex normals.
+pub fn Sheet.publish(mut s: Sheet) {
+    let w = s.cols / SHEET_LANES
+    for r in 0u64..s.rows {
+        for c in 0u64..w {
+            let i = (r * w + c) * SHEET_LANES
+            for k in 0u64..SHEET_LANES {
+                let j = r * s.cols + k * w + c
+                s.px[j] = s.x[i + k]
+                s.py[j] = s.y[i + k]
+                s.pz[j] = s.z[i + k]
+                s.sa[i * 3u64 + k] = s.ax[j]
+                s.sa[i * 3u64 + 4u64 + k] = s.ay[j]
+                s.sa[i * 3u64 + 8u64 + k] = s.az[j]
+            }
+        }
+    }
+    for r in 0u64..s.rows {
+        let up = r.saturating_sub(1u64) * s.cols
+        let down = std.num.min(r + 1u64, s.rows - 1u64) * s.cols
+        for c in 0u64..s.cols {
+            let l = r * s.cols + c.saturating_sub(1u64)
+            let e = r * s.cols + std.num.min(c + 1u64, s.cols - 1u64)
+            let ux = s.px[e] - s.px[l]
+            let uy = s.py[e] - s.py[l]
+            let uz = s.pz[e] - s.pz[l]
+            let vx = s.px[up + c] - s.px[down + c]
+            let vy = s.py[up + c] - s.py[down + c]
+            let vz = s.pz[up + c] - s.pz[down + c]
+            let nx = uy * vz - uz * vy
+            let ny = uz * vx - ux * vz
+            let nz = ux * vy - uy * vx
+            let k = 1.0f32 / std.f32.sqrt(nx * nx + ny * ny + nz * nz + 1.0e-20f32)
+            let j = r * s.cols + c
+            s.nx[j] = nx * k
+            s.ny[j] = ny * k
+            s.nz[j] = nz * k
+            let i = (r * w + c % w) * SHEET_LANES
+            s.sn[i * 3u64 + c / w] = nx * k
+            s.sn[i * 3u64 + 4u64 + c / w] = ny * k
+            s.sn[i * 3u64 + 8u64 + c / w] = nz * k
+        }
+    }
+}
+
+/// Largest relative stretch over the row and column links.
+pub fn Sheet.max_stretch(s: Sheet) -> f32 {
+    let worst = 0.0f32
+    for r in 0u64..s.rows {
+        for c in 0u64..s.cols {
+            let p = s.position(r, c)
+            if c + 1u64 < s.cols {
+                worst = std.f32.max(worst, p.distance(s.position(r, c + 1u64)) / s.spacing - 1.0f32)
+            }
+            if r + 1u64 < s.rows {
+                worst = std.f32.max(worst, p.distance(s.position(r + 1u64, c)) / s.spacing - 1.0f32)
+            }
+        }
+    }
+    worst
+}
+
+/// Fastest vertex, in m/s.
+pub fn Sheet.max_speed(s: Sheet) -> f32 {
+    let best = 0.0f32
+    for i in 0u64..s.count() {
+        best = std.f32.max(best, s.vx[i] * s.vx[i] + s.vy[i] * s.vy[i] + s.vz[i] * s.vz[i])
+    }
+    std.f32.sqrt(best)
+}
+
+/// Mass of the whole sheet in kg.
+pub fn Sheet.mass(s: Sheet) -> f32 {
+    s.fabric.density * (s.cols - 1u64).to_f32() * (s.rows - 1u64).to_f32() * s.spacing * s.spacing
+}
