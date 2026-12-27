@@ -40,7 +40,7 @@ priv const REFERENCE_RATE: f64 = 48000.0f64
 
 /// Rejected input from the checked meter and normalization functions.
 @derive(Copy, Eq, Show)
-pub enum MeterError {
+pub enum LufsError {
     InvalidSampleRate
     InvalidChannelCount
     EmptyBuffer
@@ -50,7 +50,7 @@ pub enum MeterError {
 }
 
 /// Stable lowercase identifier for `err`.
-pub fn MeterError.as_str(err: MeterError) -> str {
+pub fn LufsError.as_str(err: LufsError) -> str {
     match err {
         .InvalidSampleRate => "invalid_sample_rate"
         .InvalidChannelCount => "invalid_channel_count"
@@ -66,6 +66,8 @@ pub enum LoudnessTarget {
     EbuR128
     AtscA85
     Streaming
+    /// Stereo podcast at -16 LUFS; `PodcastStereo` is the same target.
+    Podcast
     PodcastStereo
     PodcastMono
     VoiceAssistant
@@ -83,9 +85,22 @@ pub struct ComplianceReport {
     pub compliant: bool
 }
 
-/// Snapshot of every measurement a `LoudnessMeter` holds. Levels with no data read `MIN_DB`.
+/// How a `LoudnessReport` compares with one target. `delta_lu` is `-inf` when nothing passed the gates.
+@derive(Copy)
+pub struct ComplianceStatus {
+    pub target: LoudnessTarget
+    pub target_lufs: f64
+    pub max_true_peak_dbtp: f64
+    pub delta_lu: f64
+    pub loudness_ok: bool
+    pub peak_ok: bool
+    pub compliant: bool
+}
+
+/// Snapshot of every measurement a `LoudnessMeter` holds. A level with nothing to measure is `-inf`, where the
+/// meter's own accessors read `MIN_DB`.
 pub struct LoudnessReport {
-    pub sample_rate: f64
+    pub sample_rate: u64
     pub channels: u64
     pub frame_count: u64
     pub integrated_lufs: f64
@@ -349,6 +364,7 @@ pub fn LoudnessTarget.target_lufs(t: LoudnessTarget) -> f64 {
         LoudnessTarget.EbuR128 => -23.0f64
         LoudnessTarget.AtscA85 => -24.0f64
         LoudnessTarget.Streaming => -14.0f64
+        LoudnessTarget.Podcast => -16.0f64
         LoudnessTarget.PodcastStereo => -16.0f64
         LoudnessTarget.PodcastMono => -19.0f64
         LoudnessTarget.VoiceAssistant => -18.0f64
@@ -360,6 +376,7 @@ pub fn LoudnessTarget.max_true_peak_dbtp(t: LoudnessTarget) -> f64 {
         LoudnessTarget.EbuR128 => -1.0f64
         LoudnessTarget.AtscA85 => -2.0f64
         LoudnessTarget.Streaming => -1.0f64
+        LoudnessTarget.Podcast => -1.0f64
         LoudnessTarget.PodcastStereo => -1.0f64
         LoudnessTarget.PodcastMono => -1.0f64
         LoudnessTarget.VoiceAssistant => -1.5f64
@@ -380,6 +397,7 @@ pub fn LoudnessTarget.as_str(t: LoudnessTarget) -> str {
         .EbuR128 => "ebu_r128"
         .AtscA85 => "atsc_a85"
         .Streaming => "streaming"
+        .Podcast => "podcast"
         .PodcastStereo => "podcast_stereo"
         .PodcastMono => "podcast_mono"
         .VoiceAssistant => "voice_assistant"
@@ -564,14 +582,14 @@ pub fn LoudnessMeter.new(sample_rate: f64, channels: u64) -> LoudnessMeter {
 }
 
 /// Like `new`, but refuses rates outside 8..384 kHz and layouts beyond 5.1 instead of adjusting them.
-pub fn LoudnessMeter.new_checked(sample_rate: f64, channels: u64) -> Result<LoudnessMeter, MeterError> {
-    if !std.f64.is_finite(sample_rate) || sample_rate < 8000.0f64 || sample_rate > 384000.0f64 {
+pub fn LoudnessMeter.new_checked(sample_rate: u64, channels: u64) -> Result<LoudnessMeter, LufsError> {
+    if sample_rate < 8000u64 || sample_rate > 384000u64 {
         return .Err(.InvalidSampleRate)
     }
     if channels == 0u64 || channels > MAX_CHECKED_CHANNELS {
         return .Err(.InvalidChannelCount)
     }
-    .Ok(LoudnessMeter.new(sample_rate, channels))
+    .Ok(LoudnessMeter.new(sample_rate.to_f64(), channels))
 }
 
 /// Frame at which slice `index` ends. Rates that 100 does not divide (22050 Hz) alternate slice lengths.
@@ -649,7 +667,7 @@ pub fn LoudnessMeter.process_interleaved(mut m: LoudnessMeter, samples: [f32]) {
 }
 
 /// Feeds interleaved `f64` samples and returns the frame count. A rejected buffer leaves `m` unchanged.
-pub fn LoudnessMeter.process_interleaved_f64(mut m: LoudnessMeter, samples: [f64]) -> Result<u64, MeterError> {
+pub fn LoudnessMeter.process_interleaved_f64(mut m: LoudnessMeter, samples: [f64]) -> Result<u64, LufsError> {
     let ch_count = m.channels
     if samples.len() == 0u64 { return .Err(.EmptyBuffer) }
     if samples.len() % ch_count != 0u64 { return .Err(.MisalignedBuffer) }
@@ -774,22 +792,26 @@ pub fn LoudnessMeter.true_peak_dbtp(m: LoudnessMeter) -> f64 {
     best
 }
 
+priv fn level_or_neg_inf(db: f64) -> f64 {
+    if db <= MIN_DB { -std.f64.INFINITY } else { db }
+}
+
 /// Snapshot of the current measurements.
 pub fn LoudnessMeter.report(m: LoudnessMeter) -> LoudnessReport {
     let (integrated, gated_count) = integrated_with_count(m)
     let tp = m.true_peak_dbtp()
     LoudnessReport {
-        sample_rate: m.sample_rate
+        sample_rate: std.f64.round(m.sample_rate).to_u64()
         channels: m.channels
         frame_count: m.total_frames
-        integrated_lufs: integrated
-        momentary_lufs: m.momentary_lufs()
-        momentary_max_lufs: m.momentary_max_lufs()
-        short_term_lufs: m.short_term_lufs()
-        short_term_max_lufs: m.short_term_max_lufs()
+        integrated_lufs: level_or_neg_inf(integrated)
+        momentary_lufs: level_or_neg_inf(m.momentary_lufs())
+        momentary_max_lufs: level_or_neg_inf(m.momentary_max_lufs())
+        short_term_lufs: level_or_neg_inf(m.short_term_lufs())
+        short_term_max_lufs: level_or_neg_inf(m.short_term_max_lufs())
         lra_lu: m.loudness_range_lu()
-        sample_peak_dbfs: m.sample_peak_dbfs()
-        true_peak_dbtp: tp
+        sample_peak_dbfs: level_or_neg_inf(m.sample_peak_dbfs())
+        true_peak_dbtp: level_or_neg_inf(tp)
         plr_lu: if gated_count == 0u64 { 0.0f64 } else { tp - integrated }
         gated_block_count: gated_count
         gated_empty: gated_count == 0u64
@@ -798,29 +820,42 @@ pub fn LoudnessMeter.report(m: LoudnessMeter) -> LoudnessReport {
 
 /// Measures one interleaved buffer.
 pub fn LoudnessMeter.measure_buffer(
-    sample_rate: f64,
+    sample_rate: u64,
     channels: u64,
     samples: [f64]
-) -> Result<LoudnessReport, MeterError> {
+) -> Result<LoudnessReport, LufsError> {
     let meter = LoudnessMeter.new_checked(sample_rate, channels)?
     let _ = meter.process_interleaved_f64(samples)?
     .Ok(meter.report())
 }
 
+/// Checks the audio so far against `target`. Levels with nothing to measure read `MIN_DB`.
 pub fn LoudnessMeter.audit_compliance(m: LoudnessMeter, target: LoudnessTarget) -> ComplianceReport {
-    m.report().check_compliance(target)
+    let status = m.report().check_compliance(target)
+    let integrated = m.integrated_lufs()
+    ComplianceReport {
+        target: target
+        integrated_lufs: integrated
+        lra_lu: m.loudness_range_lu()
+        true_peak_dbtp: m.true_peak_dbtp()
+        delta_lu: integrated - status.target_lufs
+        loudness_ok: status.loudness_ok
+        peak_ok: status.peak_ok
+        compliant: status.compliant
+    }
 }
 
 /// Checks the report against `target`'s loudness tolerance and true-peak ceiling.
-pub fn LoudnessReport.check_compliance(r: LoudnessReport, target: LoudnessTarget) -> ComplianceReport {
-    let delta = r.integrated_lufs - target.target_lufs()
+pub fn LoudnessReport.check_compliance(r: LoudnessReport, target: LoudnessTarget) -> ComplianceStatus {
+    let target_lufs = target.target_lufs()
+    let max_tp = target.max_true_peak_dbtp()
+    let delta = r.integrated_lufs - target_lufs
     let loudness_ok = !r.gated_empty && abs_f64(delta) <= target.tolerance_lu()
-    let peak_ok = r.true_peak_dbtp <= target.max_true_peak_dbtp()
-    ComplianceReport {
+    let peak_ok = r.true_peak_dbtp <= max_tp
+    ComplianceStatus {
         target: target
-        integrated_lufs: r.integrated_lufs
-        lra_lu: r.lra_lu
-        true_peak_dbtp: r.true_peak_dbtp
+        target_lufs: target_lufs
+        max_true_peak_dbtp: max_tp
         delta_lu: delta
         loudness_ok: loudness_ok
         peak_ok: peak_ok
