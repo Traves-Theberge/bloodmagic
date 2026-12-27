@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+/// Minimum mean RGB frame delta required for an animated reel to pass the motion gate.
+pub const MOTION_THRESHOLD: f64 = 0.005f64
+
+const WGSL_RESERVED_WORDS: [str; 141] = [
+    "active", "alignas", "alignof", "as", "asm", "asm_fragment", "async",
+    "attribute", "auto", "await", "become", "binding_array", "cast", "catch",
+    "class", "co_await", "co_return", "co_yield", "coherent", "column_major",
+    "common", "compile", "compile_fragment", "concept", "const_cast", "debugger",
+    "decltype", "delete", "demote", "demote_to_helper", "do", "dynamic_cast",
+    "enum", "explicit", "export", "extends", "extern", "external", "fallthrough",
+    "filter", "final", "finally", "friend", "from", "fxgroup", "get", "goto",
+    "groupshared", "highp", "impl", "implements", "import", "inline", "input",
+    "instanceof", "interface", "layout", "lowp", "macro", "macro_rules", "match",
+    "mediump", "meta", "mod", "module", "move", "mut", "mutable", "namespace",
+    "new", "nil", "noexcept", "noinline", "nointerpolation", "noperspective",
+    "null", "nullptr", "of", "operator", "output", "package", "packoffset",
+    "partition", "patch", "pixelfragment", "precise", "precision", "premerge",
+    "priv", "protected", "pub", "public", "readonly", "ref", "regardless",
+    "register", "reinterpret_cast", "require", "resource", "restrict", "sample",
+    "self", "set", "shared", "sizeof", "smooth", "snorm", "static",
+    "static_assert", "static_cast", "std", "subroutine", "super", "target",
+    "template", "this", "thread_local", "throw", "trait", "try", "type",
+    "typedef", "typeid", "typename", "typeof", "uniform", "union", "unless",
+    "unorm", "unsafe", "unsized", "use", "using", "varying", "virtual",
+    "volatile", "wgsl", "where", "with", "writeonly", "yield",
+]
+
+/// Single WGSL reserved-word violation with 1-based line number.
+@derive(Eq, Show)
+pub struct WgslLintHit {
+    pub file: str,
+    pub line: u64,
+    pub word: str,
+}
+
+/// Summary of checking a serialized `metrics_*.json` document against the visual-craft gate.
+@derive(Show)
+pub struct MetricsGateResult {
+    pub ok: bool,
+    pub comp: f64,
+    pub motion_delta: f64,
+    pub err_count: u64,
+    pub message: str,
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns `true` if `word` is a WGSL reserved word.
+pub fn is_wgsl_reserved_word(word: str) -> bool {
+    for reserved in WGSL_RESERVED_WORDS {
+        if word == reserved {
+            return true
+        }
+    }
+    false
+}
+
+/// Replaces WGSL line comments, nested block comments, and string literals with spaces while preserving line breaks.
+pub fn strip_wgsl_comments_and_strings(src: str) -> str {
+    let n = src.len
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i = 0u64
+    let block_depth = 0u64
+    let in_string = false
+    while i < n {
+        let ch = src.byte(i)
+        let has_next = i + 1u64 < n
+        let nx = if has_next { src.byte(i + 1u64) } else { 0u8 }
+        if in_string {
+            if ch == 92u8 && has_next {
+                out.push(' ')
+                out.push(if nx == '\n' { '\n' } else { ' ' })
+                i = i + 2u64
+            } else if ch == '"' {
+                in_string = false
+                out.push(' ')
+                i = i + 1u64
+            } else {
+                out.push(if ch == '\n' { '\n' } else { ' ' })
+                i = i + 1u64
+            }
+            continue
+        }
+        if block_depth > 0u64 {
+            if ch == '/' && has_next && nx == '*' {
+                block_depth = block_depth + 1u64
+                out.push(' ')
+                out.push(' ')
+                i = i + 2u64
+            } else if ch == '*' && has_next && nx == '/' {
+                block_depth = block_depth - 1u64
+                out.push(' ')
+                out.push(' ')
+                i = i + 2u64
+            } else {
+                out.push(if ch == '\n' { '\n' } else { ' ' })
+                i = i + 1u64
+            }
+            continue
+        }
+        if ch == '/' && has_next && nx == '/' {
+            while i < n && src.byte(i) != '\n' {
+                out.push(' ')
+                i = i + 1u64
+            }
+            continue
+        }
+        if ch == '/' && has_next && nx == '*' {
+            block_depth = 1u64
+            out.push(' ')
+            out.push(' ')
+            i = i + 2u64
+            continue
+        }
+        if ch == '"' {
+            in_string = true
+            out.push(' ')
+            i = i + 1u64
+            continue
+        }
+        out.push(ch)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_inside_address_space(clean: str, start: u64, end: u64) -> bool {
+    let lo = if start > 24u64 { start - 24u64 } else { 0u64 }
+    let hi = if end + 8u64 < clean.len { end + 8u64 } else { clean.len }
+    let p = start
+    while p > lo && is_ws(clean.byte(p - 1u64)) {
+        p = p - 1u64
+    }
+    if p <= lo || clean.byte(p - 1u64) != '<' {
+        return false
+    }
+    p = p - 1u64
+    while p > lo && is_ws(clean.byte(p - 1u64)) {
+        p = p - 1u64
+    }
+    if p < lo + 3u64 {
+        return false
+    }
+    let kw = clean[(p - 3u64)..p]
+    if kw != "var" && kw != "ptr" {
+        return false
+    }
+    let kw_start = p - 3u64
+    if kw_start > lo && is_ident_cont(clean.byte(kw_start - 1u64)) {
+        return false
+    }
+    let q = end
+    while q < hi && is_ws(clean.byte(q)) {
+        q = q + 1u64
+    }
+    q < hi && (clean.byte(q) == ',' || clean.byte(q) == '>')
+}
+
+priv fn is_inside_interpolate(clean: str, start: u64) -> bool {
+    let lo = if start > 48u64 { start - 48u64 } else { 0u64 }
+    let p = start
+    while p > lo {
+        let b = clean.byte(p - 1u64)
+        if b == ')' {
+            return false
+        }
+        if b == '(' {
+            let q = p - 1u64
+            while q > lo && is_ws(clean.byte(q - 1u64)) {
+                q = q - 1u64
+            }
+            return q >= lo + 12u64 && clean[(q - 12u64)..q] == "@interpolate"
+        }
+        p = p - 1u64
+    }
+    false
+}
+
+/// Scans `src` for disallowed WGSL reserved words, reporting violations with 1-based line numbers.
+pub fn lint_wgsl_reserved_words(src: str, label: str) -> Vec<WgslLintHit> {
+    let clean = strip_wgsl_comments_and_strings(src)
+    let hits: Vec<WgslLintHit> = []
+    let n = clean.len
+    let i = 0u64
+    let line = 1u64
+    while i < n {
+        let b = clean.byte(i)
+        if b == '\n' {
+            line = line + 1u64
+            i = i + 1u64
+            continue
+        }
+        if !is_ident_start(b) {
+            i = i + 1u64
+            continue
+        }
+        let start = i
+        i = i + 1u64
+        while i < n && is_ident_cont(clean.byte(i)) {
+            i = i + 1u64
+        }
+        let end = i
+        let word = clean[start..end]
+        if !is_wgsl_reserved_word(word) {
+            continue
+        }
+        if word == "uniform" && is_inside_address_space(clean, start, end) {
+            continue
+        }
+        if word == "sample" && is_inside_interpolate(clean, start) {
+            continue
+        }
+        if start > 0u64 && clean.byte(start - 1u64) == '@' {
+            continue
+        }
+        hits.push(WgslLintHit {
+            file: label.clone(),
+            line: line,
+            word: word.clone(),
+        })
+    }
+    hits
+}
+
+priv fn gate_fail(comp: f64, motion_delta: f64, err_count: u64, message: str) -> MetricsGateResult {
+    MetricsGateResult {
+        ok: false,
+        comp: comp,
+        motion_delta: motion_delta,
+        err_count: err_count,
+        message: message.clone(),
+    }
+}
+
+/// Validates a visual-craft `metrics_*.json` summary (`comp`, `motionDelta > 0.005`, `errs == []`).
+pub fn check_metrics_json(bytes: [u8]) -> MetricsGateResult {
+    try {
+        let cursor = std.json.Cursor.new(bytes)
+        let .Some(root) = cursor.next_doc()? else {
+            return gate_fail(0.0f64, 0.0f64, 0u64, "Invalid metrics JSON: empty input")
+        }
+        if cursor.next_doc()? is .Some(_) {
+            return gate_fail(0.0f64, 0.0f64, 0u64, "Invalid metrics JSON: trailing document")
+        }
+        if root.kind()? != .Object {
+            return gate_fail(0.0f64, 0.0f64, 0u64, "Invalid metrics JSON: root must be an object")
+        }
+        let .Some(comp_c) = root.get_field("comp")? else {
+            return gate_fail(0.0f64, 0.0f64, 0u64, "Missing required metrics field: comp")
+        }
+        let comp = comp_c.as_f64()?
+        let .Some(motion_c) = root.get_field("motionDelta")? else {
+            return gate_fail(comp, 0.0f64, 0u64, "Missing required metrics field: motionDelta")
+        }
+        let motion_delta = motion_c.as_f64()?
+        let .Some(errs_c) = root.get_field("errs")? else {
+            return gate_fail(comp, motion_delta, 0u64, "Missing required metrics field: errs")
+        }
+        if errs_c.kind()? != .Array {
+            return gate_fail(comp, motion_delta, 0u64, "Invalid metrics field: errs must be an array")
+        }
+        let err_count = 0u64
+        let first_err = ""
+        let list = errs_c
+        loop {
+            let .Some(item) = list.next_elem()? else { break }
+            if err_count == 0u64 {
+                if item.kind()? == .Str {
+                    first_err = item.as_str()?
+                } else {
+                    first_err = "non-string error entry"
+                }
+            }
+            err_count = err_count + 1u64
+        }
+        if !std.f64.is_finite(comp) || comp < 0.0f64 || comp > 100.0f64 {
+            return gate_fail(comp, motion_delta, err_count, "Invalid comp metric: must be finite in [0, 100]")
+        }
+        if !std.f64.is_finite(motion_delta) {
+            return gate_fail(comp, motion_delta, err_count, "Invalid motionDelta metric: must be finite")
+        }
+        if err_count > 0u64 {
+            return gate_fail(
+                comp,
+                motion_delta,
+                err_count,
+                "Console/WebGPU validation errors detected (${err_count}): ${first_err}",
+            )
+        }
+        if motion_delta <= MOTION_THRESHOLD {
+            return gate_fail(
+                comp,
+                motion_delta,
+                err_count,
+                "Static animation rejected: motionDelta=${motion_delta} <= ${MOTION_THRESHOLD}",
+            )
+        }
+        MetricsGateResult {
+            ok: true,
+            comp: comp,
+            motion_delta: motion_delta,
+            err_count: 0u64,
+            message: "Metrics gate passed: comp=${comp} motionDelta=${motion_delta} errs=0",
+        }
+    } catch {
+        std.json.Bad { .. } => gate_fail(0.0f64, 0.0f64, 0u64, "Invalid metrics JSON syntax or field type"),
+    }
+}

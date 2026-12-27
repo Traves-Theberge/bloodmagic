@@ -651,7 +651,7 @@
     el("studio-direct-link").href = url;
   }
 
-  function setView(view) {
+  function showTab(view) {
     state.view = view;
     if (view !== "studio") state.studioOverride = null;
     document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -663,7 +663,12 @@
     document.querySelectorAll(".view-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `view-${view}`);
     });
+  }
+
+  function setView(view) {
+    showTab(view);
     StoryPreview.unmount();
+    el("mini-stage").replaceChildren();
     renderStory();
     if (view === "diff") runDiff();
   }
@@ -867,8 +872,9 @@
   renderCategories();
   renderStoryList();
   setupDiff();
+  // Resolve deep links before the first render can mount an embedded demo.
+  const view = params.get("view");
+  if (["api", "diff", "studios", "studio"].includes(view)) showTab(view);
   applyTheme();
   el("story-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
-  const view = params.get("view");
-  if (["api", "diff", "studios", "studio"].includes(view)) setView(view);
 })();

@@ -2131,7 +2131,7 @@ function updateStudioLinks() {
 
 function studioPlaceholder(sc) {
   return `
-    ${sc.preview ? `<img class="preview-canvas" loading="lazy" alt="" src="${sc.preview}">` :
+    ${sc.preview ? `<img class="preview-canvas" loading="lazy" fetchpriority="low" decoding="async" alt="" src="${sc.preview}">` :
       `<canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>`}
     <div class="preview-overlay">
       <div class="overlay-top">
@@ -3142,7 +3142,7 @@ function bindEvents() {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
+  const fonts = StudioUI.loadFonts();
   buildSwatches();
   buildShowcaseCards();
   renderArchitectureTable();
@@ -3181,6 +3181,7 @@ async function boot() {
   setStatus(`Blood 0.0.19 &middot; ${SHOWCASES.length} studios`);
   renderInlineFuzzy("");
   schedule();
+  fonts.then(schedule);
 }
 
 boot().catch((err) => {

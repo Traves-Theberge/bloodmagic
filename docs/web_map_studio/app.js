@@ -89,8 +89,7 @@ import {FieldSurvey} from "./field.js";
 
   async function boot(){
     try{
-      await StudioUI.loadFonts();
-      const resp=await fetch("map_atlas_studio.wasm?site=1");
+      const [resp] = await Promise.all([fetch("map_atlas_studio.wasm?site=1"), StudioUI.loadFonts()]);
       if(!resp.ok)throw Error("Missing Atlas module ("+resp.status+")");
       const mod=await WebAssembly.compile(await resp.arrayBuffer());
       wasm=(await WebAssembly.instantiate(mod,{})).exports;
