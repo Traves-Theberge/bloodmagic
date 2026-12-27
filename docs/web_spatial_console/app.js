@@ -6,7 +6,8 @@ const PANEL_DPR = 1.5;
 const CAM_ANIM_INTERVAL_MS = 32;
 const SPARK_CAP = 16;
 const PRIMARY_SWIPE_STEP_PX = 1;
-const PRIMARY_FADE_MS = 260;
+const PRIMARY_FADE_MS = 220;
+const LOG_SEARCH_RECT = { x: 616, y: 16, w: 328, h: 42 };
 
 const PANEL_BG = ["#080b0f", "#0a0d11", "#0a0d11", "#050607", "#080a0d"];
 
@@ -1458,7 +1459,22 @@ function drawCamerasPanel(ctx, snap, grainCanvas, timeS, hoverHit) {
   }
 }
 
-function drawLogsPanel(ctx, snap, logScroll, hoverHit) {
+function filterLogItems(items, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return items;
+  return items.filter((it) => {
+    const sev = String(it.sev || "").toLowerCase();
+    const sevLabel = it.sev === "All" ? "info" : sev;
+    return (
+      String(it.entity || "").toLowerCase().includes(q) ||
+      sevLabel.includes(q) ||
+      sev.includes(q) ||
+      String(it.msg || "").toLowerCase().includes(q)
+    );
+  });
+}
+
+function drawLogsPanel(ctx, snap, logScroll, hoverHit, logQuery = "", logSearchFocused = false) {
   const W = 960, H = 440;
   ctx.fillStyle = "#080a0d";
   ctx.fillRect(0, 0, W, H);
@@ -1493,10 +1509,64 @@ function drawLogsPanel(ctx, snap, logScroll, hoverHit) {
     ctx.fillText(tab.label, tab.x + tab.w * 0.5, 37.5);
   }
 
-  ctx.textAlign = "right";
-  ctx.fillStyle = PALETTE.muted;
-  ctx.font = `500 12px ${FONT_MONO}`;
-  ctx.fillText(`${snap.logs.total} EVENTS`, W - 22, 37.5);
+  const allItems = snap.logs.items;
+  const trimmedQ = String(logQuery || "").trim();
+  const items = filterLogItems(allItems, trimmedQ);
+
+  // Canvas-mirrored search bar chrome (covered seamlessly by live DOM input in PrimaryFull).
+  const sb = LOG_SEARCH_RECT;
+  const sbHover = hoverHit?.panelId === 4 && hitRect(hoverHit.lx, hoverHit.ly, sb.x, sb.y, sb.w, sb.h);
+  roundRect(ctx, sb.x, sb.y, sb.w, sb.h, 3);
+  ctx.fillStyle = logSearchFocused ? "#131922" : "#10151c";
+  ctx.fill();
+  ctx.strokeStyle = logSearchFocused
+    ? PALETTE.accent
+    : trimmedQ ? "rgba(255, 113, 61, 0.52)" : sbHover ? PALETTE.lineStrong : "#26313d";
+  ctx.lineWidth = logSearchFocused ? 1.6 : 1;
+  ctx.stroke();
+
+  roundRect(ctx, sb.x + 10, sb.y + 11, 18, 20, 2);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.03)";
+  ctx.fill();
+  ctx.strokeStyle = logSearchFocused ? "rgba(255, 113, 61, 0.55)" : "#2f3a47";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = logSearchFocused ? PALETTE.accent : PALETTE.muted;
+  ctx.font = `500 11px ${FONT_MONO}`;
+  ctx.fillText("/", sb.x + 19, sb.y + 21.5);
+
+  const countLabel = trimmedQ ? `${items.length}/${allItems.length}` : `${allItems.length} EVT`;
+  ctx.textAlign = "left";
+  ctx.font = `400 13px ${FONT_MONO}`;
+  ctx.fillStyle = trimmedQ ? PALETTE.ink : PALETTE.dim;
+  ctx.fillText((trimmedQ ? logQuery : "Filter logs…").slice(0, 22), sb.x + 36, sb.y + 21.5);
+
+  const badgeW = Math.max(54, countLabel.length * 8 + 14);
+  const badgeX = sb.x + sb.w - 10 - badgeW - (trimmedQ ? 26 : 0);
+  roundRect(ctx, badgeX, sb.y + 10, badgeW, 22, 2);
+  ctx.fillStyle = trimmedQ ? "rgba(255, 113, 61, 0.14)" : "rgba(255, 255, 255, 0.04)";
+  ctx.fill();
+  ctx.strokeStyle = trimmedQ ? "rgba(255, 113, 61, 0.36)" : "rgba(255, 255, 255, 0.09)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = "center";
+  ctx.fillStyle = trimmedQ ? PALETTE.accent : PALETTE.muted;
+  ctx.font = `500 11px ${FONT_MONO}`;
+  ctx.fillText(countLabel, badgeX + badgeW * 0.5, sb.y + 21.5);
+
+  if (trimmedQ) {
+    const cx = sb.x + sb.w - 28;
+    roundRect(ctx, cx, sb.y + 10, 20, 22, 2);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.04)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.muted;
+    ctx.font = `500 13px ${FONT_MONO}`;
+    ctx.fillText("×", cx + 10, sb.y + 21.5);
+  }
 
   // Column labels
   ctx.textAlign = "left";
@@ -1508,12 +1578,11 @@ function drawLogsPanel(ctx, snap, logScroll, hoverHit) {
   ctx.fillText("SEV", 336, 90);
   ctx.fillText("EVENT", 422, 90);
 
-  const items = snap.logs.items;
   if (!items.length) {
     ctx.textAlign = "center";
     ctx.fillStyle = PALETTE.dim;
     ctx.font = `500 16px ${FONT_MONO}`;
-    ctx.fillText("NO MATCHING EVENTS", W * 0.5, 250);
+    ctx.fillText(trimmedQ ? `NO EVENTS MATCH "${trimmedQ.toUpperCase().slice(0, 24)}"` : "NO MATCHING EVENTS", W * 0.5, 250);
   } else {
     const visible = 10;
     const maxOffset = Math.max(0, items.length - visible);
@@ -1728,6 +1797,8 @@ async function boot() {
   let lastCamAnimMs = 0;
   let forceAllRepaint = true;
   let logScroll = 0;
+  let logQuery = "";
+  let logSearchFocused = false;
 
   // Sparkline history seeded gently from initial WASM entity temps
   const sparkHistory = snap.health.entities.map((e) => {
@@ -1783,6 +1854,65 @@ async function boot() {
   const dockButtons = Array.from(document.querySelectorAll(".dock-btn[data-bm]"));
   const prevBtn = document.getElementById("btn-prev");
   const nextBtn = document.getElementById("btn-next");
+  const logSearchWrap = document.getElementById("log-search-wrap");
+  const logSearchInput = document.getElementById("log-search-input");
+  const logSearchCount = document.getElementById("log-search-count");
+  const logSearchClear = document.getElementById("log-search-clear");
+
+  function getAugmentedSnapshot() {
+    const filtered = filterLogItems(snap.logs.items, logQuery);
+    return {
+      ...snap,
+      logs: {
+        ...snap.logs,
+        query: logQuery,
+        filtered_total: filtered.length,
+      },
+    };
+  }
+
+  function syncLogSearchUi() {
+    if (!logSearchWrap || !logSearchInput) return;
+    const sw = snap.swipe;
+    const show = viewMode === "primary" && snap.primary_panel === 4 && !(sw && sw.active);
+    logSearchWrap.hidden = !show;
+    if (!show) {
+      if (document.activeElement === logSearchInput) logSearchInput.blur();
+      return;
+    }
+    const pr = getPrimaryPanelRect(4, primaryCssW, primaryCssH);
+    const s = pr.scale;
+    logSearchWrap.style.left = `${(pr.x + LOG_SEARCH_RECT.x * s).toFixed(1)}px`;
+    logSearchWrap.style.top = `${(pr.y + LOG_SEARCH_RECT.y * s).toFixed(1)}px`;
+    logSearchWrap.style.width = `${(LOG_SEARCH_RECT.w * s).toFixed(1)}px`;
+    logSearchWrap.style.height = `${(LOG_SEARCH_RECT.h * s).toFixed(1)}px`;
+    logSearchWrap.style.setProperty("--log-search-fs", `${Math.min(18, Math.max(12, Math.round(13 * s)))}px`);
+    const trimmed = logQuery.trim();
+    const filtered = filterLogItems(snap.logs.items, trimmed);
+    logSearchWrap.classList.toggle("has-query", trimmed.length > 0);
+    if (logSearchCount) {
+      logSearchCount.textContent = trimmed ? `${filtered.length}/${snap.logs.items.length}` : `${snap.logs.items.length} EVT`;
+    }
+    if (logSearchClear) logSearchClear.hidden = logQuery.length === 0;
+  }
+
+  function setLogSearch(nextQuery, { focus = false, syncInput = true } = {}) {
+    logQuery = String(nextQuery ?? "").slice(0, 128);
+    logScroll = 0;
+    if (syncInput && logSearchInput && logSearchInput.value !== logQuery) {
+      logSearchInput.value = logQuery;
+    }
+    primaryDirty = true;
+    gpuDirty = true;
+    hoverDirtyPanel = 4;
+    if (focus && (viewMode !== "primary" || snap.primary_panel !== 4)) {
+      executeConsoleAction({ action: "primary", panel_id: 4 });
+    }
+    syncLogSearchUi();
+    if (focus && logSearchInput) {
+      logSearchInput.focus({ preventScroll: true });
+    }
+  }
 
   function syncViewModeFromSnap() {
     const nextMode = snap.mode === "primary" ? "primary" : snap.mode === "swivel" ? "overview" : "wasm";
@@ -1829,9 +1959,14 @@ async function boot() {
     const isArc = !isPrimary;
     primaryStage.classList.toggle("is-hidden", isArc);
     stageRoot.classList.toggle("is-arc", isArc);
-    if (arcTopLabel) arcTopLabel.hidden = isPrimary;
+    if (arcTopLabel) {
+      arcTopLabel.classList.toggle("is-visible", isArc);
+      arcTopLabel.setAttribute("aria-hidden", isPrimary ? "true" : "false");
+    }
 
     const activePid = isPrimary ? snap.primary_panel : snap.camera.active_panel;
+    const activeBezelId = viewMode === "wasm" ? snap.camera.active_panel : snap.primary_panel;
+    stage.setActivePanel(activeBezelId);
     const activeBm = viewMode === "overview" ? "overview" : String(activePid);
     const updated = snap.updated_panels || [0, 0, 0, 0, 0];
     for (const btn of dockButtons) {
@@ -1857,6 +1992,7 @@ async function boot() {
         inspectChipLabel.textContent = `Inspect · ${PANEL_SPECS[snap.camera.active_panel]?.title ?? ""}`;
       }
     }
+    syncLogSearchUi();
   }
 
   function updateAlerts() {
@@ -1868,7 +2004,7 @@ async function boot() {
     else if (id === 1) drawSchematicPanel(ctx, snap, hoverHit);
     else if (id === 2) drawHealthPanel(ctx, snap, sparkHistory, hoverHit);
     else if (id === 3) drawCamerasPanel(ctx, snap, grainCanvas, timeS, hoverHit);
-    else if (id === 4) drawLogsPanel(ctx, snap, logScroll, hoverHit);
+    else if (id === 4) drawLogsPanel(ctx, snap, logScroll, hoverHit, logQuery, logSearchFocused);
   }
 
   function drawPanel(id, timeS, immediate) {
@@ -1940,6 +2076,7 @@ async function boot() {
     const timeS = nowMs * 0.001;
     const sw = snap.swipe;
     const needGpu = immediate || gpuDirty || viewMode !== "primary";
+    const uploadImm = immediate || (forceAllRepaint && viewMode !== "primary");
     let anyWasmPaint = false;
 
     for (let id = 0; id < PANEL_SPECS.length; id++) {
@@ -1951,11 +2088,11 @@ async function boot() {
           if (forceAllRepaint || (nowMs - lastCamAnimMs >= CAM_ANIM_INTERVAL_MS)) {
             lastCamAnimMs = nowMs;
             lastPaints[id] = p.paints;
-            drawPanel(id, timeS, immediate);
+            drawPanel(id, timeS, uploadImm);
           }
         } else if (forceAllRepaint || wasmPainted || hoverDirtyPanel === id) {
           lastPaints[id] = p.paints;
-          drawPanel(id, timeS, immediate);
+          drawPanel(id, timeS, uploadImm);
         }
       } else if (wasmPainted) {
         lastPaints[id] = p.paints;
@@ -1971,7 +2108,7 @@ async function boot() {
     const camTick = activeCamVisible && (nowMs - lastPrimaryCamMs >= CAM_ANIM_INTERVAL_MS);
     if (camTick) lastPrimaryCamMs = nowMs;
 
-    const pKey = `${snap.primary_panel}|${sw?.active ? 1 : 0}|${sw?.from}|${sw?.to}|${sw?.progress?.toFixed(3)}|${snap.selected.idx}|${snap.selected.isolated ? 1 : 0}|${snap.selected.alert_acked ? 1 : 0}|${snap.blueprint.exploded ? 1 : 0}|${snap.blueprint.explode_t?.toFixed(3)}|${snap.blueprint.zoom?.toFixed(3)}|${snap.cameras.solo}|${snap.logs.filter}|${snap.logs.entity_scoped ? 1 : 0}|${snap.logs.total}|${logScroll}|${hoverHit?.panelId ?? -1}`;
+    const pKey = `${snap.primary_panel}|${sw?.active ? 1 : 0}|${sw?.from}|${sw?.to}|${sw?.progress?.toFixed(3)}|${snap.selected.idx}|${snap.selected.isolated ? 1 : 0}|${snap.selected.alert_acked ? 1 : 0}|${snap.blueprint.exploded ? 1 : 0}|${snap.blueprint.explode_t?.toFixed(3)}|${snap.blueprint.zoom?.toFixed(3)}|${snap.cameras.solo}|${snap.logs.filter}|${snap.logs.entity_scoped ? 1 : 0}|${snap.logs.total}|${logScroll}|${logQuery}|${logSearchFocused ? 1 : 0}|${hoverHit?.panelId ?? -1}`;
     if (pKey !== lastPrimaryKey || anyWasmPaint || hoverDirtyPanel >= 0) {
       lastPrimaryKey = pKey;
       primaryDirty = true;
@@ -2023,6 +2160,9 @@ async function boot() {
     }
     dispCam.fov += (goal.fov - dispCam.fov) * k;
     dispCam.glare += (goal.glare - dispCam.glare) * k;
+    if (viewMode === "primary" && performance.now() >= arcTransitionUntilMs) {
+      dispCam.glare = 0;
+    }
 
     const aspect = canvas.width / Math.max(1, canvas.height);
     const vp = mulMat4(perspective(dispCam.fov, aspect, 0.08, 32), lookAt(dispCam.eye, dispCam.target));
@@ -2032,6 +2172,13 @@ async function boot() {
   function executeConsoleAction(actionObj) {
     if (!actionObj || typeof actionObj !== "object") return { accepted: false, code: "invalid_action" };
     const name = String(actionObj.action || "");
+    if (name === "log_search") {
+      const nextQ = typeof actionObj.query === "string"
+        ? actionObj.query
+        : actionObj.clear ? "" : "";
+      setLogSearch(nextQ, { focus: Boolean(actionObj.focus), syncInput: true });
+      return { accepted: true, code: "ok", snapshot: getAugmentedSnapshot() };
+    }
     if (name === "overview") {
       if (snap.camera.mode === "inspect") wasm.dispatchAgentJson({ action: "exit_inspect" });
       wasm.setMode(0, snap.primary_panel);
@@ -2044,7 +2191,7 @@ async function boot() {
       forceAllRepaint = true;
       updateAlerts();
       syncHud();
-      return { accepted: true, code: "ok", snapshot: snap };
+      return { accepted: true, code: "ok", snapshot: getAugmentedSnapshot() };
     }
     let payload = actionObj;
     if (name === "pivot_panel") {
@@ -2056,6 +2203,7 @@ async function boot() {
         overviewYaw = 0;
         overviewPitch = 0;
         logScroll = 0;
+        setLogSearch("", { focus: false, syncInput: true });
       }
       const isSwipe = payload.action === "swipe_next" || payload.action === "swipe_prev";
       if (!isSwipe) {
@@ -2076,7 +2224,7 @@ async function boot() {
         liveStatus.textContent = `${snap.selected.id} ${snap.selected.status}`;
       }
     }
-    return { accepted: ok, code: ok ? "ok" : "rejected", snapshot: snap };
+    return { accepted: ok, code: ok ? "ok" : "rejected", snapshot: getAugmentedSnapshot() };
   }
 
   function handleCanvasClick(hit) {
@@ -2133,6 +2281,9 @@ async function boot() {
       else if (hitRect(lx, ly, 148, 16, 120, 42)) executeConsoleAction({ action: "log_filter", severity: "warn" });
       else if (hitRect(lx, ly, 280, 16, 120, 42)) executeConsoleAction({ action: "log_filter", severity: "crit" });
       else if (hitRect(lx, ly, 420, 16, 180, 42)) executeConsoleAction({ action: "log_filter", entity_scoped: !snap.logs.entity_scoped });
+      else if (hitRect(lx, ly, LOG_SEARCH_RECT.x, LOG_SEARCH_RECT.y, LOG_SEARCH_RECT.w, LOG_SEARCH_RECT.h)) {
+        setLogSearch(logQuery, { focus: true, syncInput: true });
+      }
     }
   }
 
@@ -2361,8 +2512,46 @@ async function boot() {
     syncHud();
   }
 
+  logSearchInput?.addEventListener("focus", () => {
+    logSearchFocused = true;
+    primaryDirty = true;
+    syncLogSearchUi();
+  });
+  logSearchInput?.addEventListener("blur", () => {
+    logSearchFocused = false;
+    primaryDirty = true;
+    syncLogSearchUi();
+  });
+  logSearchInput?.addEventListener("input", () => {
+    setLogSearch(logSearchInput.value, { focus: false, syncInput: false });
+  });
+  logSearchInput?.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      logSearchInput.blur();
+      primaryCanvas.focus({ preventScroll: true });
+      return;
+    }
+    ev.stopPropagation();
+  });
+  logSearchClear?.addEventListener("click", () => {
+    setLogSearch("", { focus: true, syncInput: true });
+  });
+
   window.addEventListener("keydown", (ev) => {
-    if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA")) return;
+    const target = ev.target;
+    if (ev.isComposing || (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable))) return;
+    if (ev.key === "/" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      if (viewMode !== "primary" || snap.primary_panel !== 4) {
+        executeConsoleAction({ action: "primary", panel_id: 4 });
+      }
+      syncLogSearchUi();
+      logSearchInput?.focus({ preventScroll: true });
+      return;
+    }
     if (ev.key === "ArrowLeft") {
       ev.preventDefault();
       if (viewMode === "primary") dispatchKeyToWasm(37, true);
@@ -2431,13 +2620,13 @@ async function boot() {
   const consoleActions = new Set([
     "pivot_panel", "bookmark", "inspect_panel", "exit_inspect",
     "select_entity", "toggle_explode", "toggle_isolate", "ack_alert",
-    "solo_camera", "log_filter", "swivel", "reset_console", "overview",
+    "solo_camera", "log_filter", "log_search", "swivel", "reset_console", "overview",
     "primary", "swipe_next", "swipe_prev", "toggle_overview",
   ]);
   const api = {
     version: "1.0",
     dispatch: (actionObj) => executeConsoleAction(actionObj),
-    getSnapshot: () => snap,
+    getSnapshot: () => getAugmentedSnapshot(),
     getStats: () => ({
       stage: stage.getStats(),
       uploadCounts: [...uploadCounts],
@@ -2446,7 +2635,13 @@ async function boot() {
       primaryPanel: snap.primary_panel,
       swipe: snap.swipe,
       updatedPanels: snap.updated_panels,
-      glare: snap.camera.glare,
+      glare: viewMode === "primary" && performance.now() >= arcTransitionUntilMs ? 0 : snap.camera.glare,
+      logSearch: {
+        query: logQuery,
+        focused: logSearchFocused,
+        filteredCount: filterLogItems(snap.logs.items, logQuery).length,
+        totalCount: snap.logs.items.length,
+      },
       avgFrameMs: frameTimes.length ? +(frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length).toFixed(2) : 0,
       avgFps: frameTimes.length ? +(1000 / Math.max(0.1, frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length)).toFixed(1) : 0,
       camera: { ...dispCam },
@@ -2502,6 +2697,7 @@ async function boot() {
   if (window.__bmAgent) {
     const origDispatch = window.__bmAgent.dispatch.bind(window.__bmAgent);
     window.__bmAgent.consoleAction = (actionObj) => executeConsoleAction(actionObj);
+    window.__bmAgent.logSearch = (query, opts) => setLogSearch(query, opts);
     window.__bmAgent.dispatch = (req) => {
       if (req && typeof req === "object" && consoleActions.has(req.action)) {
         const res = executeConsoleAction(req);
