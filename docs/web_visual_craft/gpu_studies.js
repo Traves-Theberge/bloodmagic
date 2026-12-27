@@ -2903,5 +2903,52 @@ export async function loadGpuStudies(stage) {
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
 
+  const BATCH3_SPECS = [
+    [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
+    [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
+    [32, "./study_33_astral_void_hand.wgsl", "s33-void-hand", [640, 778], [888, 1080], [444, 540]],
+    [33, "./study_34_sapphire_moon_warden.wgsl", "s34-moon-warden", [480, 856], [718, 1280], [360, 642]],
+    [34, "./study_35_abyssal_monolith_tear.wgsl", "s35-monolith-tear", [480, 854], [720, 1280], [360, 640]],
+    [35, "./study_36_monochrome_moon_mirror.wgsl", "s36-moon-mirror", [480, 876], [702, 1280], [352, 642]],
+    [36, "./study_37_magenta_chasm_eye.wgsl", "s37-chasm-eye", [512, 762], [774, 1152], [386, 576]],
+    [37, "./study_38_glacier_star_grasp.wgsl", "s38-star-grasp", [640, 746], [926, 1080], [464, 540]],
+    [38, "./study_39_prismatic_drift_form.wgsl", "s39-drift-form", [480, 854], [720, 1280], [360, 640]],
+    [39, "./study_40_cosmic_nebula_vessel.wgsl", "s40-nebula-vessel", [720, 720], [1024, 1024], [480, 480]],
+    [40, "./study_41_halftone_marble_bust.wgsl", "s41-marble-bust", [576, 768], [900, 1200], [450, 600]],
+    [41, "./study_42_ritual_ring_altar.wgsl", "s42-ring-altar", [480, 856], [718, 1280], [360, 642]],
+    [42, "./study_43_amber_eclipse_strider.wgsl", "s43-eclipse-strider", [480, 840], [720, 1260], [360, 630]],
+    [43, "./study_44_crimson_frosted_door.wgsl", "s44-frosted-door", [480, 854], [720, 1280], [360, 640]],
+    [44, "./study_45_weeping_slate_bust.wgsl", "s45-slate-bust", [552, 732], [920, 1220], [368, 488]],
+  ];
+  for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH3_SPECS) {
+    if (registry.has(id)) continue;
+    try {
+      const code = await fetchWgsl(url);
+      const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
+      let cached = null, bg = null;
+      registry.set(id, {
+        gpu, gpuHi, evalSize,
+        postOverride: {
+          crtMask: 0,
+          grainStrength: 0.004,
+          selectiveBloom: true,
+          bloomThreshold: 0.85,
+          bloomStrength: 0.36,
+          caStrength: 0.0005,
+          exposure: 1.04,
+          agxLook: 1,
+        },
+        record(enc, sceneView, uBuf) {
+          if (cached !== uBuf) {
+            cached = uBuf;
+            bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          }
+          const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0006, a: 0 } }] });
+          p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        },
+      });
+    } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
+  }
+
   return registry;
 }
