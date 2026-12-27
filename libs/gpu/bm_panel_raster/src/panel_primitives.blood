@@ -858,3 +858,493 @@ pub fn pack_bevels(
     }
     .Ok(move out)
 }
+
+/// Maximum `UiProgressBar` records permitted in a single progress-bar batch.
+pub const MAX_PROGRESS_BARS_PER_PANEL: u64 = 256u64
+/// Maximum LED segments permitted in a single segmented `UiProgressBar`.
+pub const MAX_PROGRESS_BAR_SEGMENTS: u32 = 128u32
+/// Exact serialized byte size of `UiProgressBar` (64 bytes, `[[buffer(10)]]`).
+pub const PACKED_PROGRESS_BAR_BYTES: u64 = 64u64
+/// `UiProgressBar.flags` bit enabling packed scissor clipping (`clip_x`, `clip_y`).
+pub const PROGRESS_BAR_FLAG_CLIP: u32 = 1u32
+/// Maximum combined overlay primitives across all 5 layers in a `PanelOverlayBatch`.
+pub const MAX_OVERLAY_PRIMITIVES_PER_PANEL: u64 = 1024u64
+/// Deterministic z-order index for the bevel background layer (`UiBevel`).
+pub const OVERLAY_LAYER_BEVELS: u32 = 0u32
+/// Deterministic z-order index for the progress-bar layer (`UiProgressBar`).
+pub const OVERLAY_LAYER_PROGRESS: u32 = 1u32
+/// Deterministic z-order index for the radial gauge/arc layer (`UiArc`).
+pub const OVERLAY_LAYER_ARCS: u32 = 2u32
+/// Deterministic z-order index for the sparkline layer (`UiSparkline`).
+pub const OVERLAY_LAYER_SPARKLINES: u32 = 3u32
+/// Deterministic z-order index for the glyph overlay layer (`UiGlyph`).
+pub const OVERLAY_LAYER_GLYPHS: u32 = 4u32
+
+/// Fail-closed validation error returned when compiling or packing `UiProgressBar` or `PanelOverlayBatch`.
+@derive(Copy, Eq, Show)
+pub enum PanelOverlayError {
+    InvalidPanelSize,
+    InvalidScissor,
+    OutOfBoundsRecord,
+    InvalidRecordValue,
+    InvalidAtlasHandle,
+    TooManyProgressBars,
+    TooManyBevels,
+    TooManyArcs,
+    TooManySparklines,
+    TooManySparklinePoints,
+    InvalidSparkline,
+    TooManyGlyphs,
+    TooManyOverlayPrimitives,
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn PanelOverlayError.code(err: PanelOverlayError) -> str {
+    match err {
+        .InvalidPanelSize => "invalid_panel_size",
+        .InvalidScissor => "invalid_scissor",
+        .OutOfBoundsRecord => "out_of_bounds_record",
+        .InvalidRecordValue => "invalid_record_value",
+        .InvalidAtlasHandle => "invalid_atlas_handle",
+        .TooManyProgressBars => "too_many_progress_bars",
+        .TooManyBevels => "too_many_bevels",
+        .TooManyArcs => "too_many_arcs",
+        .TooManySparklines => "too_many_sparklines",
+        .TooManySparklinePoints => "too_many_sparkline_points",
+        .InvalidSparkline => "invalid_sparkline",
+        .TooManyGlyphs => "too_many_glyphs",
+        .TooManyOverlayPrimitives => "too_many_overlay_primitives",
+    }
+}
+
+priv fn overlay_map_prim_err(err: PanelPrimitiveError) -> PanelOverlayError {
+    match err {
+        .InvalidPanelSize => .InvalidPanelSize,
+        .InvalidScissor => .InvalidScissor,
+        .OutOfBoundsRecord => .OutOfBoundsRecord,
+        .InvalidRecordValue => .InvalidRecordValue,
+        .InvalidAtlasHandle => .InvalidAtlasHandle,
+        .TooManyGlyphs => .TooManyGlyphs,
+        .TooManySparklines => .TooManySparklines,
+        .TooManySparklinePoints => .TooManySparklinePoints,
+        .InvalidSparkline => .InvalidSparkline,
+    }
+}
+
+priv fn overlay_map_shape_err(err: PanelShapeError) -> PanelOverlayError {
+    match err {
+        .InvalidPanelSize => .InvalidPanelSize,
+        .InvalidScissor => .InvalidScissor,
+        .OutOfBoundsRecord => .OutOfBoundsRecord,
+        .InvalidRecordValue => .InvalidRecordValue,
+        .TooManyArcs => .TooManyArcs,
+        .TooManyBevels => .TooManyBevels,
+    }
+}
+
+priv fn overlay_validate_logical_dims(logical_w: u32, logical_h: u32) -> Result<(), PanelOverlayError> {
+    match prim_validate_logical_dims(logical_w, logical_h) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(overlay_map_prim_err(e)),
+    }
+}
+
+priv fn overlay_validate_packed_clip(clip_x: u32, clip_y: u32) -> Result<(), PanelOverlayError> {
+    match prim_validate_packed_clip(clip_x, clip_y) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(overlay_map_prim_err(e)),
+    }
+}
+
+/// GPU-instanced anti-aliased continuous or segmented LED progress/status bar matching
+/// `MSL_PANEL_RASTER_LIB` `[[buffer(10)]]` (64B). All colors are premultiplied RGBA8.
+@derive(Copy)
+pub struct UiProgressBar {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub corner_radius: f32,
+    pub fill_fraction: f32,
+    pub segments: u32,
+    pub fill_rgba: u32,
+    pub track_rgba: u32,
+    pub border_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+/// Constructs a continuous (`segments == 0`) or segmented LED (`segments > 0`) progress bar descriptor.
+pub fn UiProgressBar.new(
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    corner_radius: f32,
+    fill_fraction: f32,
+    segments: u32,
+    fill_rgba: u32,
+    track_rgba: u32,
+    border_rgba: u32,
+) -> UiProgressBar {
+    UiProgressBar {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        corner_radius: corner_radius,
+        fill_fraction: fill_fraction,
+        segments: segments,
+        fill_rgba: fill_rgba,
+        track_rgba: track_rgba,
+        border_rgba: border_rgba,
+        flags: 0u32,
+        clip_x: 0u32,
+        clip_y: 0u32,
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+    }
+}
+
+/// Returns a copy of `p` with packed scissor clipping enabled for `[x, x + w] x [y, y + h]`.
+pub fn UiProgressBar.with_clip(p: UiProgressBar, x: f32, y: f32, w: f32, h: f32) -> UiProgressBar {
+    UiProgressBar {
+        rect_x: p.rect_x,
+        rect_y: p.rect_y,
+        rect_w: p.rect_w,
+        rect_h: p.rect_h,
+        corner_radius: p.corner_radius,
+        fill_fraction: p.fill_fraction,
+        segments: p.segments,
+        fill_rgba: p.fill_rgba,
+        track_rgba: p.track_rgba,
+        border_rgba: p.border_rgba,
+        flags: p.flags | PROGRESS_BAR_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+        pad0: 0u32,
+        pad1: 0u32,
+        pad2: 0u32,
+    }
+}
+
+/// Validates progress-bar geometry, finite `[0, 1]` fill fraction, segment cap, bounds, and scissor clip.
+pub fn validate_progress_bar(p: UiProgressBar, logical_w: u32, logical_h: u32) -> Result<(), PanelOverlayError> {
+    overlay_validate_logical_dims(logical_w, logical_h)?
+    if !prim_finite_f32(p.rect_x) || !prim_finite_f32(p.rect_y)
+        || !prim_finite_f32(p.rect_w) || !prim_finite_f32(p.rect_h)
+        || !prim_finite_f32(p.corner_radius) || !prim_finite_f32(p.fill_fraction)
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if p.rect_w < 0.0f32 || p.rect_h < 0.0f32 || p.corner_radius < 0.0f32
+        || p.fill_fraction < 0.0f32 || p.fill_fraction > 1.0f32
+        || p.segments > MAX_PROGRESS_BAR_SEGMENTS
+        || p.flags > PROGRESS_BAR_FLAG_CLIP
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (p.flags & PROGRESS_BAR_FLAG_CLIP) != 0u32 {
+        overlay_validate_packed_clip(p.clip_x, p.clip_y)?
+    }
+    if p.rect_w > 0.0f32 && p.rect_h > 0.0f32 {
+        if !prim_overlaps_panel(
+            p.rect_x.to_f64(),
+            p.rect_y.to_f64(),
+            p.rect_x.to_f64() + p.rect_w.to_f64(),
+            p.rect_y.to_f64() + p.rect_h.to_f64(),
+            logical_w,
+            logical_h,
+        ) {
+            return .Err(.OutOfBoundsRecord)
+        }
+    }
+    .Ok(())
+}
+
+/// Validates and packs `bars` into a little-endian buffer matching `[[buffer(10)]]` (64B each).
+pub fn pack_progress_bars(
+    bars: [UiProgressBar],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<std.bytes.Bytes, PanelOverlayError> {
+    overlay_validate_logical_dims(logical_w, logical_h)?
+    if bars.len() > MAX_PROGRESS_BARS_PER_PANEL {
+        return .Err(.TooManyProgressBars)
+    }
+    let out = std.bytes.Bytes.with_capacity(bars.len() * PACKED_PROGRESS_BAR_BYTES)
+    for i in 0u64..bars.len() {
+        let p = bars[i]
+        validate_progress_bar(p, logical_w, logical_h)?
+        prim_push_f32_le(mut out, p.rect_x)
+        prim_push_f32_le(mut out, p.rect_y)
+        prim_push_f32_le(mut out, p.rect_w)
+        prim_push_f32_le(mut out, p.rect_h)
+        prim_push_f32_le(mut out, p.corner_radius)
+        prim_push_f32_le(mut out, p.fill_fraction)
+        prim_push_u32_le(mut out, p.segments)
+        prim_push_u32_le(mut out, p.fill_rgba)
+        prim_push_u32_le(mut out, p.track_rgba)
+        prim_push_u32_le(mut out, p.border_rgba)
+        prim_push_u32_le(mut out, p.flags)
+        prim_push_u32_le(mut out, p.clip_x)
+        prim_push_u32_le(mut out, p.clip_y)
+        prim_push_u32_le(mut out, p.pad0)
+        prim_push_u32_le(mut out, p.pad1)
+        prim_push_u32_le(mut out, p.pad2)
+    }
+    .Ok(move out)
+}
+
+/// Combined overlay primitive batch packed in deterministic z-order:
+/// `bevels -> progress -> arcs -> sparklines -> glyphs`.
+pub struct PanelOverlayBatch {
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub bevels: Vec<UiBevel>,
+    pub progress_bars: Vec<UiProgressBar>,
+    pub arcs: Vec<UiArc>,
+    pub sparklines: Vec<UiSparkline>,
+    pub sparkline_points: Vec<SparklinePoint>,
+    pub glyphs: Vec<UiGlyph>,
+}
+
+/// Ready-to-bind little-endian GPU byte buffers emitted by `PanelOverlayBatch.pack`.
+pub struct PackedPanelOverlayBuffers {
+    pub bevel_bytes: std.bytes.Bytes,
+    pub progress_bytes: std.bytes.Bytes,
+    pub arc_bytes: std.bytes.Bytes,
+    pub sparkline_bytes: std.bytes.Bytes,
+    pub sparkline_point_bytes: std.bytes.Bytes,
+    pub glyph_bytes: std.bytes.Bytes,
+    pub bevel_count: u32,
+    pub progress_count: u32,
+    pub arc_count: u32,
+    pub sparkline_count: u32,
+    pub sparkline_point_count: u32,
+    pub glyph_count: u32,
+    pub total_primitives: u32,
+    pub total_bytes: u64,
+    pub layer_order: [u32; 5],
+}
+
+/// Creates an empty validated overlay batch for a `(logical_w, logical_h)` panel.
+pub fn PanelOverlayBatch.new(logical_w: u32, logical_h: u32) -> Result<PanelOverlayBatch, PanelOverlayError> {
+    overlay_validate_logical_dims(logical_w, logical_h)?
+    .Ok(PanelOverlayBatch {
+        logical_w: logical_w,
+        logical_h: logical_h,
+        bevels: [],
+        progress_bars: [],
+        arcs: [],
+        sparklines: [],
+        sparkline_points: [],
+        glyphs: [],
+    })
+}
+
+/// Returns total queued primitive count across all 5 overlay layers.
+pub fn PanelOverlayBatch.total_primitives(b: PanelOverlayBatch) -> u64 {
+    b.bevels.len()
+        + b.progress_bars.len()
+        + b.arcs.len()
+        + b.sparklines.len()
+        + b.glyphs.len()
+}
+
+/// Validates and appends a `UiBevel` record to layer 0 (`OVERLAY_LAYER_BEVELS`).
+pub fn PanelOverlayBatch.push_bevel(mut b: PanelOverlayBatch, bevel: UiBevel) -> Result<(), PanelOverlayError> {
+    if b.bevels.len() >= MAX_BEVELS_PER_PANEL {
+        return .Err(.TooManyBevels)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    match validate_bevel(bevel, b.logical_w, b.logical_h) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(overlay_map_shape_err(e)) }
+    }
+    b.bevels.push(bevel)
+    .Ok(())
+}
+
+/// Validates and appends a `UiProgressBar` record to layer 1 (`OVERLAY_LAYER_PROGRESS`).
+pub fn PanelOverlayBatch.push_progress_bar(mut b: PanelOverlayBatch, bar: UiProgressBar) -> Result<(), PanelOverlayError> {
+    if b.progress_bars.len() >= MAX_PROGRESS_BARS_PER_PANEL {
+        return .Err(.TooManyProgressBars)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    validate_progress_bar(bar, b.logical_w, b.logical_h)?
+    b.progress_bars.push(bar)
+    .Ok(())
+}
+
+/// Validates and appends a `UiArc` record to layer 2 (`OVERLAY_LAYER_ARCS`).
+pub fn PanelOverlayBatch.push_arc(mut b: PanelOverlayBatch, arc: UiArc) -> Result<(), PanelOverlayError> {
+    if b.arcs.len() >= MAX_ARCS_PER_PANEL {
+        return .Err(.TooManyArcs)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    match validate_arc(arc, b.logical_w, b.logical_h) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(overlay_map_shape_err(e)) }
+    }
+    b.arcs.push(arc)
+    .Ok(())
+}
+
+/// Validates and appends a `UiSparkline` and its control points to layer 3 (`OVERLAY_LAYER_SPARKLINES`),
+/// rebasing `point_offset` into the batch's contiguous point buffer.
+pub fn PanelOverlayBatch.push_sparkline(
+    mut b: PanelOverlayBatch,
+    sp: UiSparkline,
+    points: [SparklinePoint],
+) -> Result<(), PanelOverlayError> {
+    if b.sparklines.len() >= MAX_SPARKLINES_PER_PANEL {
+        return .Err(.TooManySparklines)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    if points.len() < 2u64 || points.len() != sp.point_count.to_u64() {
+        return .Err(.InvalidSparkline)
+    }
+    if points.len() > MAX_SPARKLINE_POINTS
+        || b.sparkline_points.len() > MAX_SPARKLINE_TOTAL_POINTS
+        || points.len() > MAX_SPARKLINE_TOTAL_POINTS - b.sparkline_points.len()
+    {
+        return .Err(.TooManySparklinePoints)
+    }
+    for i in 0u64..points.len() {
+        if !prim_finite_f32(points[i].x) || !prim_finite_f32(points[i].y) {
+            return .Err(.InvalidRecordValue)
+        }
+    }
+    let rebased = UiSparkline {
+        bounds_x0: sp.bounds_x0,
+        bounds_y0: sp.bounds_y0,
+        bounds_x1: sp.bounds_x1,
+        bounds_y1: sp.bounds_y1,
+        baseline_y: sp.baseline_y,
+        stroke_width: sp.stroke_width,
+        point_offset: b.sparkline_points.len().to_u32(),
+        point_count: sp.point_count,
+        stroke_rgba: sp.stroke_rgba,
+        fill_top_rgba: sp.fill_top_rgba,
+        fill_bot_rgba: sp.fill_bot_rgba,
+        flags: sp.flags,
+        clip_x: sp.clip_x,
+        clip_y: sp.clip_y,
+        pad0: sp.pad0,
+        pad1: sp.pad1,
+    }
+    match validate_sparkline(rebased, b.sparkline_points.len() + points.len(), b.logical_w, b.logical_h) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(overlay_map_prim_err(e)) }
+    }
+    for i in 0u64..points.len() {
+        b.sparkline_points.push(points[i])
+    }
+    b.sparklines.push(rebased)
+    .Ok(())
+}
+
+/// Validates and appends a `UiGlyph` record to layer 4 (`OVERLAY_LAYER_GLYPHS`).
+pub fn PanelOverlayBatch.push_glyph(mut b: PanelOverlayBatch, glyph: UiGlyph) -> Result<(), PanelOverlayError> {
+    if b.glyphs.len() >= MAX_GLYPHS_PER_PANEL {
+        return .Err(.TooManyGlyphs)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    match validate_glyph(glyph, b.logical_w, b.logical_h) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(overlay_map_prim_err(e)) }
+    }
+    b.glyphs.push(glyph)
+    .Ok(())
+}
+
+/// Fail-closed validation and packing of all 5 layers in deterministic z-order:
+/// `bevels -> progress -> arcs -> sparklines -> glyphs`.
+pub fn PanelOverlayBatch.pack(b: PanelOverlayBatch) -> Result<PackedPanelOverlayBuffers, PanelOverlayError> {
+    overlay_validate_logical_dims(b.logical_w, b.logical_h)?
+    if b.bevels.len() > MAX_BEVELS_PER_PANEL {
+        return .Err(.TooManyBevels)
+    }
+    if b.progress_bars.len() > MAX_PROGRESS_BARS_PER_PANEL {
+        return .Err(.TooManyProgressBars)
+    }
+    if b.arcs.len() > MAX_ARCS_PER_PANEL {
+        return .Err(.TooManyArcs)
+    }
+    if b.sparklines.len() > MAX_SPARKLINES_PER_PANEL {
+        return .Err(.TooManySparklines)
+    }
+    if b.sparkline_points.len() > MAX_SPARKLINE_TOTAL_POINTS {
+        return .Err(.TooManySparklinePoints)
+    }
+    if b.glyphs.len() > MAX_GLYPHS_PER_PANEL {
+        return .Err(.TooManyGlyphs)
+    }
+    // Per-kind caps above bound the sum to <= 2048, so addition cannot overflow u64.
+    let total_prims = b.total_primitives()
+    if total_prims > MAX_OVERLAY_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    let bevel_bytes = match pack_bevels(b.bevels.view_of(), b.logical_w, b.logical_h) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(overlay_map_shape_err(e)) }
+    }
+    let progress_bytes = pack_progress_bars(b.progress_bars.view_of(), b.logical_w, b.logical_h)?
+    let arc_bytes = match pack_arcs(b.arcs.view_of(), b.logical_w, b.logical_h) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(overlay_map_shape_err(e)) }
+    }
+    let sp_packed = match pack_sparkline_buffers(b.sparklines.view_of(), b.sparkline_points.view_of(), b.logical_w, b.logical_h) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(overlay_map_prim_err(e)) }
+    }
+    let glyph_bytes = match pack_glyphs(b.glyphs.view_of(), b.logical_w, b.logical_h) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(overlay_map_prim_err(e)) }
+    }
+    let total_bytes = bevel_bytes.len()
+        + progress_bytes.len()
+        + arc_bytes.len()
+        + sp_packed.sparkline_bytes.len()
+        + sp_packed.point_bytes.len()
+        + glyph_bytes.len()
+    .Ok(PackedPanelOverlayBuffers {
+        bevel_bytes: move bevel_bytes,
+        progress_bytes: move progress_bytes,
+        arc_bytes: move arc_bytes,
+        sparkline_bytes: move sp_packed.sparkline_bytes,
+        sparkline_point_bytes: move sp_packed.point_bytes,
+        glyph_bytes: move glyph_bytes,
+        bevel_count: b.bevels.len().to_u32(),
+        progress_count: b.progress_bars.len().to_u32(),
+        arc_count: b.arcs.len().to_u32(),
+        sparkline_count: sp_packed.sparkline_count,
+        sparkline_point_count: sp_packed.point_count,
+        glyph_count: b.glyphs.len().to_u32(),
+        total_primitives: total_prims.to_u32(),
+        total_bytes: total_bytes,
+        layer_order: [
+            OVERLAY_LAYER_BEVELS,
+            OVERLAY_LAYER_PROGRESS,
+            OVERLAY_LAYER_ARCS,
+            OVERLAY_LAYER_SPARKLINES,
+            OVERLAY_LAYER_GLYPHS,
+        ],
+    })
+}
