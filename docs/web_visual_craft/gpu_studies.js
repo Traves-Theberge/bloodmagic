@@ -1202,7 +1202,7 @@ export async function loadGpuStudies(stage) {
     [29, "./study_30_crimson_sigil_codex.wgsl", "s30-codex", [648, 720], [900, 1000], [450, 500]],
   ];
   for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH2_SPECS) {
-    if (id === 15 || id === 16 || id === 17 || id === 18) continue;
+    if (id === 15 || id === 16 || id === 17 || id === 18 || id === 19) continue;
     try {
       const code = await fetchWgsl(url);
       const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
@@ -1733,6 +1733,75 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 18 GPU load failed:", e); }
+
+  // Study 20 (id=19): Ember Helix (4x MSAA true 3D braided double-helix + volumetric dual-temperature nebula + depth-tested embers)
+  try {
+    const code = await fetchWgsl("./study_20_ember_helix.wgsl");
+    const bgPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_bg", fsEntry: "fs_bg", stdlib: true, depthCompare: "always", depthWrite: false, label: "s20-bg" });
+    const helixPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_helix", fsEntry: "fs_tube", stdlib: true, depthCompare: "less", depthWrite: true, label: "s20-helix" });
+    const rungPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_rung", fsEntry: "fs_tube", stdlib: true, depthCompare: "less", depthWrite: true, label: "s20-rung" });
+    const branchPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_branch", fsEntry: "fs_tube", stdlib: true, depthCompare: "less", depthWrite: true, label: "s20-branch" });
+    const featherBlend = {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+    };
+    const foliagePipe = stage.createMsaaPipeline(code, { vsEntry: "vs_foliage", fsEntry: "fs_foliage", stdlib: true, depthCompare: "less", depthWrite: false, blend: featherBlend, label: "s20-foliage" });
+    const emberPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_ember", fsEntry: "fs_ember", stdlib: true, depthCompare: "less", depthWrite: false, additive: true, label: "s20-ember" });
+    const mistPipe = stage.createMsaaPipeline(code, { vsEntry: "vs_mist", fsEntry: "fs_mist", stdlib: true, depthCompare: "always", depthWrite: false, blend: featherBlend, label: "s20-mist" });
+    let cached = null;
+    let bgBG = null, helixBG = null, rungBG = null, branchBG = null, foliageBG = null, emberBG = null, mistBG = null;
+    registry.set(19, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0032,
+        selectiveBloom: true,
+        bloomThreshold: 0.78,
+        bloomStrength: 0.30,
+        caStrength: 0.00038,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, _sceneView, uBuf) {
+        if (cached !== uBuf) {
+          cached = uBuf;
+          bgBG = dev.createBindGroup({ layout: bgPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          helixBG = dev.createBindGroup({ layout: helixPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          rungBG = dev.createBindGroup({ layout: rungPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          branchBG = dev.createBindGroup({ layout: branchPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          foliageBG = dev.createBindGroup({ layout: foliagePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          mistBG = dev.createBindGroup({ layout: mistPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+        }
+        const ma = stage.getMsaaAttachments();
+        const p = enc.beginRenderPass({
+          colorAttachments: [{
+            view: ma.colorView,
+            resolveTarget: ma.resolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: { r: 0.0004, g: 0.0004, b: 0.0006, a: 0.0 },
+          }],
+          depthStencilAttachment: {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          },
+        });
+        p.setPipeline(bgPipe); p.setBindGroup(0, bgBG); p.draw(3);
+        p.setPipeline(helixPipe); p.setBindGroup(0, helixBG); p.draw(6, 2 * 4 * 96 * 16);
+        p.setPipeline(rungPipe); p.setBindGroup(0, rungBG); p.draw(6, 16 * 18 * 12);
+        p.setPipeline(branchPipe); p.setBindGroup(0, branchBG); p.draw(6, 26 * 20 * 10);
+        p.setPipeline(foliagePipe); p.setBindGroup(0, foliageBG); p.draw(6, 800);
+        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 308);
+        p.setPipeline(mistPipe); p.setBindGroup(0, mistBG); p.draw(3);
+        p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 20 GPU load failed:", e); }
 
   return registry;
 }
