@@ -11,21 +11,31 @@ export async function loadGpuStudies(stage) {
     return r.text();
   }
 
-  // Study 01 (id=0): Thermal Topographic Bezel
+  // Study 01 (id=0): Abyssal Reliquary Caldera (full-bleed gothic topographic sanctuary, selective bloom)
   try {
     const code = await fetchWgsl("./study_01_thermal_bezel.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s01-bezel" });
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s01-caldera" });
     let cached = null, bg = null;
     registry.set(0, {
       gpu: [504, 896],
       gpuHi: [756, 1344],
       evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.85,
+        bloomStrength: 0.36,
+        caStrength: 0.0005,
+        exposure: 1.0,
+        agxLook: 1,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
           bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.005, g: 0.008, b: 0.012, a: 1 } }] });
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0007, b: 0.0014, a: 0 } }] });
         p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
       },
     });
