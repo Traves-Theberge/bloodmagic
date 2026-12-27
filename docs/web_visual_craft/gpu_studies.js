@@ -4653,6 +4653,53 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 40 GPU load failed:", e); }
+  // Study 42 (id=41): Ritual Ring Altar — non-MSAA MRT r8unorm bloom mask + AgX Punchy zero-G/B arterial crimson.
+  try {
+    const s42Code = await fetchWgsl("./study_42_ritual_ring_altar.wgsl");
+    const s42Pipe = stage.createMsaaPipeline(s42Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      label: "s42-ring-altar",
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+    });
+    let s42Cached = null, s42BG = null;
+    registry.set(41, {
+      gpu: [480, 856],
+      gpuHi: [718, 1280],
+      evalSize: [358, 638],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0045,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.74,
+        bloomStrength: 0.28,
+        anamorphicGlare: 0.015,
+        caStrength: 0.00035,
+        exposure: 1.08,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        const maskView = stage.getBloomMaskView();
+        if (s42Cached !== uBuf) {
+          s42Cached = uBuf;
+          s42BG = dev.createBindGroup({
+            layout: s42Pipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(s42Pipe); p.setBindGroup(0, s42BG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 42 GPU load failed:", e); }
 
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
