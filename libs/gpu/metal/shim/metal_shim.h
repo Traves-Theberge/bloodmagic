@@ -376,6 +376,25 @@ int32_t bm_layer_next_drawable(uint64_t layer, uint64_t *out_drawable);
 int32_t bm_drawable_texture(uint64_t drawable, uint64_t *out_texture);
 int32_t bm_cb_present_drawable(uint64_t cb, uint64_t drawable);
 
+// IOSurface zero-copy planar & BGRA8 surfaces
+int32_t bm_iosurface_new_planar_nv12(uint64_t width, uint64_t height, int32_t full_range, uint64_t *out_surface);
+int32_t bm_iosurface_new_bgra8(uint64_t width, uint64_t height, uint64_t *out_surface);
+int32_t bm_iosurface_from_ptr(uint64_t surface_ptr, uint64_t *out_surface);
+int32_t bm_iosurface_from_id(uint32_t global_id, uint64_t *out_surface);
+uint32_t bm_iosurface_id(uint64_t surface);
+uint64_t bm_iosurface_plane_count(uint64_t surface);
+uint64_t bm_iosurface_plane_width(uint64_t surface, uint64_t plane);
+uint64_t bm_iosurface_plane_height(uint64_t surface, uint64_t plane);
+uint64_t bm_iosurface_plane_bytes_per_row(uint64_t surface, uint64_t plane);
+int32_t bm_iosurface_lock(uint64_t surface, int32_t read_only);
+int32_t bm_iosurface_unlock(uint64_t surface);
+int32_t bm_iosurface_write_plane(uint64_t surface, uint64_t plane, const uint8_t *src, size_t len);
+int32_t bm_iosurface_read_plane(uint64_t surface, uint64_t plane, uint8_t *dst, size_t len);
+int32_t bm_device_new_texture_from_iosurface(
+    uint64_t device, uint64_t surface, uint64_t plane,
+    uint32_t format, uint64_t width, uint64_t height,
+    uint64_t *out_texture);
+
 // Capture
 int32_t bm_capture_supported(void);
 int32_t bm_device_start_capture(uint64_t device, const uint8_t *path, size_t path_len);

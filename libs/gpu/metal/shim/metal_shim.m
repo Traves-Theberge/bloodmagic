@@ -1,7 +1,9 @@
 // blood-metal Objective-C shim. Compiled with -fobjc-arc by the Blood package manifest.
 // Handles are __bridge_retained object pointers; bm_release transfers ownership back to ARC.
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
@@ -3418,6 +3420,477 @@ int32_t bm_cb_present_drawable(uint64_t cb, uint64_t drawable) {
             return BM_ERR_INVALID;
         }
         [cmd presentDrawable:d];
+    }
+    return BM_OK;
+}
+
+// --- IOSurface zero-copy surfaces ----------------------------------------------------------
+
+static const uint32_t BM_IOSURFACE_PIXFMT_NV12_VIDEO = UINT32_C(0x34323076); // '420v'
+static const uint32_t BM_IOSURFACE_PIXFMT_NV12_FULL  = UINT32_C(0x34323066); // '420f'
+static const uint32_t BM_IOSURFACE_PIXFMT_BGRA8      = UINT32_C(0x42475241); // 'BGRA'
+static const uint64_t BM_IOSURFACE_MAX_DIM = 4096;
+
+@interface BmIoSurfaceBox : NSObject {
+@public
+    IOSurfaceRef _surface;
+    BOOL _locked;
+    IOSurfaceLockOptions _lockOptions;
+}
+- (instancetype)initWithRetainedSurface:(IOSurfaceRef)surface;
+@end
+
+@implementation BmIoSurfaceBox
+- (instancetype)initWithRetainedSurface:(IOSurfaceRef)surface {
+    self = [super init];
+    if (self != nil) {
+        _surface = surface;
+        _locked = NO;
+        _lockOptions = 0;
+    }
+    return self;
+}
+- (void)dealloc {
+    if (_surface != NULL) {
+        if (_locked) {
+            IOSurfaceUnlock(_surface, _lockOptions, NULL);
+            _locked = NO;
+        }
+        CFRelease(_surface);
+        _surface = NULL;
+    }
+}
+@end
+
+static size_t bm_align_up(size_t value, size_t align) {
+    size_t rem = value % align;
+    return rem == 0 ? value : (value + (align - rem));
+}
+
+static uint64_t bm_iosurface_effective_plane_count(IOSurfaceRef surface) {
+    size_t n = IOSurfaceGetPlaneCount(surface);
+    return n == 0 ? 1 : (uint64_t)n;
+}
+
+static BOOL bm_iosurface_plane_info(
+    IOSurfaceRef surface,
+    uint64_t plane,
+    size_t *out_w,
+    size_t *out_h,
+    size_t *out_bpr,
+    size_t *out_bpe) {
+    if (surface == NULL) return NO;
+    size_t raw_count = IOSurfaceGetPlaneCount(surface);
+    if (raw_count == 0) {
+        if (plane != 0) return NO;
+        if (out_w != NULL) *out_w = IOSurfaceGetWidth(surface);
+        if (out_h != NULL) *out_h = IOSurfaceGetHeight(surface);
+        if (out_bpr != NULL) *out_bpr = IOSurfaceGetBytesPerRow(surface);
+        if (out_bpe != NULL) *out_bpe = IOSurfaceGetBytesPerElement(surface);
+        return YES;
+    }
+    if (plane >= (uint64_t)raw_count) return NO;
+    if (out_w != NULL) *out_w = IOSurfaceGetWidthOfPlane(surface, (size_t)plane);
+    if (out_h != NULL) *out_h = IOSurfaceGetHeightOfPlane(surface, (size_t)plane);
+    if (out_bpr != NULL) *out_bpr = IOSurfaceGetBytesPerRowOfPlane(surface, (size_t)plane);
+    if (out_bpe != NULL) *out_bpe = IOSurfaceGetBytesPerElementOfPlane(surface, (size_t)plane);
+    return YES;
+}
+
+static void *bm_iosurface_plane_base(IOSurfaceRef surface, uint64_t plane) {
+    if (IOSurfaceGetPlaneCount(surface) == 0) {
+        return IOSurfaceGetBaseAddress(surface);
+    }
+    return IOSurfaceGetBaseAddressOfPlane(surface, (size_t)plane);
+}
+
+int32_t bm_iosurface_new_planar_nv12(uint64_t width, uint64_t height, int32_t full_range, uint64_t *out_surface) {
+    if (out_surface == NULL) {
+        bm_set_error("bm_iosurface_new_planar_nv12: null out_surface");
+        return BM_ERR_INVALID;
+    }
+    *out_surface = 0;
+    if (width < 2 || height < 2 || width > BM_IOSURFACE_MAX_DIM || height > BM_IOSURFACE_MAX_DIM) {
+        bm_set_error("NV12 IOSurface dimensions must be in 2..=4096");
+        return BM_ERR_RANGE;
+    }
+    if ((width & 1u) != 0 || (height & 1u) != 0) {
+        bm_set_error("NV12 IOSurface dimensions must be even");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        size_t y_w = (size_t)width;
+        size_t y_h = (size_t)height;
+        size_t uv_w = y_w / 2;
+        size_t uv_h = y_h / 2;
+        size_t y_bpr = bm_align_up(y_w, 64);
+        size_t uv_bpr = bm_align_up(uv_w * 2, 64);
+        size_t y_size = y_bpr * y_h;
+        size_t uv_offset = bm_align_up(y_size, 64);
+        size_t uv_size = uv_bpr * uv_h;
+        size_t alloc_size = uv_offset + uv_size;
+        uint32_t pixfmt = full_range ? BM_IOSURFACE_PIXFMT_NV12_FULL : BM_IOSURFACE_PIXFMT_NV12_VIDEO;
+        NSDictionary *y_plane = @{
+            (__bridge NSString *)kIOSurfacePlaneWidth: @(y_w),
+            (__bridge NSString *)kIOSurfacePlaneHeight: @(y_h),
+            (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(1),
+            (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(y_bpr),
+            (__bridge NSString *)kIOSurfacePlaneOffset: @(0),
+            (__bridge NSString *)kIOSurfacePlaneSize: @(y_size),
+        };
+        NSDictionary *uv_plane = @{
+            (__bridge NSString *)kIOSurfacePlaneWidth: @(uv_w),
+            (__bridge NSString *)kIOSurfacePlaneHeight: @(uv_h),
+            (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(2),
+            (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(uv_bpr),
+            (__bridge NSString *)kIOSurfacePlaneOffset: @(uv_offset),
+            (__bridge NSString *)kIOSurfacePlaneSize: @(uv_size),
+        };
+        NSDictionary *props = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(y_w),
+            (__bridge NSString *)kIOSurfaceHeight: @(y_h),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(pixfmt),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(1),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(alloc_size),
+            (__bridge NSString *)kIOSurfacePlaneInfo: @[y_plane, uv_plane],
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (surface == NULL) {
+            bm_set_error("IOSurfaceCreate failed for planar NV12 surface");
+            return BM_ERR_API;
+        }
+        BmIoSurfaceBox *box = [[BmIoSurfaceBox alloc] initWithRetainedSurface:surface];
+        if (box == nil) {
+            CFRelease(surface);
+            bm_set_error("BmIoSurfaceBox allocation failed");
+            return BM_ERR_API;
+        }
+        *out_surface = bm_keep(box);
+    }
+    return BM_OK;
+}
+
+int32_t bm_iosurface_new_bgra8(uint64_t width, uint64_t height, uint64_t *out_surface) {
+    if (out_surface == NULL) {
+        bm_set_error("bm_iosurface_new_bgra8: null out_surface");
+        return BM_ERR_INVALID;
+    }
+    *out_surface = 0;
+    if (width == 0 || height == 0 || width > BM_IOSURFACE_MAX_DIM || height > BM_IOSURFACE_MAX_DIM) {
+        bm_set_error("BGRA8 IOSurface dimensions must be in 1..=4096");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        size_t w = (size_t)width;
+        size_t h = (size_t)height;
+        size_t bpr = bm_align_up(w * 4, 64);
+        size_t alloc_size = bpr * h;
+        NSDictionary *props = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(w),
+            (__bridge NSString *)kIOSurfaceHeight: @(h),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(alloc_size),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(BM_IOSURFACE_PIXFMT_BGRA8),
+        };
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        if (surface == NULL) {
+            bm_set_error("IOSurfaceCreate failed for BGRA8 surface");
+            return BM_ERR_API;
+        }
+        BmIoSurfaceBox *box = [[BmIoSurfaceBox alloc] initWithRetainedSurface:surface];
+        if (box == nil) {
+            CFRelease(surface);
+            bm_set_error("BmIoSurfaceBox allocation failed");
+            return BM_ERR_API;
+        }
+        *out_surface = bm_keep(box);
+    }
+    return BM_OK;
+}
+
+int32_t bm_iosurface_from_ptr(uint64_t surface_ptr, uint64_t *out_surface) {
+    if (out_surface == NULL) {
+        bm_set_error("bm_iosurface_from_ptr: null out_surface");
+        return BM_ERR_INVALID;
+    }
+    *out_surface = 0;
+    if (surface_ptr == 0) {
+        bm_set_error("null IOSurfaceRef pointer");
+        return BM_ERR_INVALID;
+    }
+    CFTypeRef cf = (CFTypeRef)(void *)(uintptr_t)surface_ptr;
+    if (CFGetTypeID(cf) != IOSurfaceGetTypeID()) {
+        bm_set_error("pointer is not an IOSurfaceRef");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        IOSurfaceRef surface = (IOSurfaceRef)CFRetain(cf);
+        BmIoSurfaceBox *box = [[BmIoSurfaceBox alloc] initWithRetainedSurface:surface];
+        if (box == nil) {
+            CFRelease(surface);
+            bm_set_error("BmIoSurfaceBox allocation failed");
+            return BM_ERR_API;
+        }
+        *out_surface = bm_keep(box);
+    }
+    return BM_OK;
+}
+
+int32_t bm_iosurface_from_id(uint32_t global_id, uint64_t *out_surface) {
+    if (out_surface == NULL) {
+        bm_set_error("bm_iosurface_from_id: null out_surface");
+        return BM_ERR_INVALID;
+    }
+    *out_surface = 0;
+    if (global_id == 0) {
+        bm_set_error("IOSurface global ID must be nonzero");
+        return BM_ERR_INVALID;
+    }
+    @autoreleasepool {
+        IOSurfaceRef surface = IOSurfaceLookup((IOSurfaceID)global_id);
+        if (surface == NULL) {
+            bm_set_error("IOSurfaceLookup returned NULL for ID");
+            return BM_ERR_API;
+        }
+        BmIoSurfaceBox *box = [[BmIoSurfaceBox alloc] initWithRetainedSurface:surface];
+        if (box == nil) {
+            CFRelease(surface);
+            bm_set_error("BmIoSurfaceBox allocation failed");
+            return BM_ERR_API;
+        }
+        *out_surface = bm_keep(box);
+    }
+    return BM_OK;
+}
+
+static BmIoSurfaceBox *bm_iosurface_box(uint64_t handle) {
+    id obj = (__bridge id)(void *)(uintptr_t)handle;
+    if (obj == nil || ![obj isKindOfClass:[BmIoSurfaceBox class]]) {
+        return nil;
+    }
+    return (BmIoSurfaceBox *)obj;
+}
+
+uint32_t bm_iosurface_id(uint64_t surface) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    if (box == nil || box->_surface == NULL) return 0;
+    return (uint32_t)IOSurfaceGetID(box->_surface);
+}
+
+uint64_t bm_iosurface_plane_count(uint64_t surface) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    if (box == nil || box->_surface == NULL) return 0;
+    return bm_iosurface_effective_plane_count(box->_surface);
+}
+
+uint64_t bm_iosurface_plane_width(uint64_t surface, uint64_t plane) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    size_t w = 0;
+    if (box == nil || !bm_iosurface_plane_info(box->_surface, plane, &w, NULL, NULL, NULL)) return 0;
+    return (uint64_t)w;
+}
+
+uint64_t bm_iosurface_plane_height(uint64_t surface, uint64_t plane) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    size_t h = 0;
+    if (box == nil || !bm_iosurface_plane_info(box->_surface, plane, NULL, &h, NULL, NULL)) return 0;
+    return (uint64_t)h;
+}
+
+uint64_t bm_iosurface_plane_bytes_per_row(uint64_t surface, uint64_t plane) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    size_t bpr = 0;
+    if (box == nil || !bm_iosurface_plane_info(box->_surface, plane, NULL, NULL, &bpr, NULL)) return 0;
+    return (uint64_t)bpr;
+}
+
+int32_t bm_iosurface_lock(uint64_t surface, int32_t read_only) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    if (box == nil || box->_surface == NULL) {
+        bm_set_error("invalid IOSurface handle");
+        return BM_ERR_INVALID;
+    }
+    if (box->_locked) {
+        bm_set_error("IOSurface is already locked");
+        return BM_ERR_INVALID;
+    }
+    IOSurfaceLockOptions opts = read_only ? kIOSurfaceLockReadOnly : 0;
+    kern_return_t kr = IOSurfaceLock(box->_surface, opts, NULL);
+    if (kr != KERN_SUCCESS) {
+        bm_set_error("IOSurfaceLock failed");
+        return BM_ERR_API;
+    }
+    box->_locked = YES;
+    box->_lockOptions = opts;
+    return BM_OK;
+}
+
+int32_t bm_iosurface_unlock(uint64_t surface) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    if (box == nil || box->_surface == NULL) {
+        bm_set_error("invalid IOSurface handle");
+        return BM_ERR_INVALID;
+    }
+    if (!box->_locked) {
+        bm_set_error("IOSurface is not locked");
+        return BM_ERR_INVALID;
+    }
+    kern_return_t kr = IOSurfaceUnlock(box->_surface, box->_lockOptions, NULL);
+    if (kr != KERN_SUCCESS) {
+        bm_set_error("IOSurfaceUnlock failed");
+        return BM_ERR_API;
+    }
+    box->_locked = NO;
+    box->_lockOptions = 0;
+    return BM_OK;
+}
+
+static int32_t bm_iosurface_plane_copy_validate(
+    uint64_t surface,
+    uint64_t plane,
+    size_t len,
+    BOOL for_write,
+    BmIoSurfaceBox **out_box,
+    size_t *out_h,
+    size_t *out_row_bytes,
+    size_t *out_bpr,
+    uint8_t **out_base) {
+    BmIoSurfaceBox *box = bm_iosurface_box(surface);
+    if (box == nil || box->_surface == NULL) {
+        bm_set_error("invalid IOSurface handle");
+        return BM_ERR_INVALID;
+    }
+    if (!box->_locked) {
+        bm_set_error("IOSurface must be locked before plane access");
+        return BM_ERR_INVALID;
+    }
+    if (for_write && (box->_lockOptions & kIOSurfaceLockReadOnly) != 0) {
+        bm_set_error("IOSurface is locked read-only");
+        return BM_ERR_INVALID;
+    }
+    size_t pw = 0, ph = 0, bpr = 0, bpe = 0;
+    if (!bm_iosurface_plane_info(box->_surface, plane, &pw, &ph, &bpr, &bpe)) {
+        bm_set_error("IOSurface plane index out of range");
+        return BM_ERR_RANGE;
+    }
+    if (pw == 0 || ph == 0 || bpe == 0 || pw > SIZE_MAX / bpe) {
+        bm_set_error("invalid IOSurface plane geometry");
+        return BM_ERR_RANGE;
+    }
+    size_t row_bytes = pw * bpe;
+    if (bpr < row_bytes || ph > SIZE_MAX / row_bytes) {
+        bm_set_error("invalid IOSurface plane stride");
+        return BM_ERR_RANGE;
+    }
+    if (len != row_bytes * ph) {
+        bm_set_error("plane buffer length does not match width * height * bytes_per_element");
+        return BM_ERR_RANGE;
+    }
+    void *base = bm_iosurface_plane_base(box->_surface, plane);
+    if (base == NULL) {
+        bm_set_error("IOSurface plane base address is NULL");
+        return BM_ERR_API;
+    }
+    *out_box = box;
+    *out_h = ph;
+    *out_row_bytes = row_bytes;
+    *out_bpr = bpr;
+    *out_base = (uint8_t *)base;
+    return BM_OK;
+}
+
+int32_t bm_iosurface_write_plane(uint64_t surface, uint64_t plane, const uint8_t *src, size_t len) {
+    if (src == NULL) {
+        bm_set_error("bm_iosurface_write_plane: null source");
+        return BM_ERR_INVALID;
+    }
+    BmIoSurfaceBox *box = nil;
+    size_t h = 0, row_bytes = 0, bpr = 0;
+    uint8_t *base = NULL;
+    int32_t rc = bm_iosurface_plane_copy_validate(surface, plane, len, YES, &box, &h, &row_bytes, &bpr, &base);
+    if (rc != BM_OK) return rc;
+    for (size_t row = 0; row < h; row++) {
+        memcpy(base + row * bpr, src + row * row_bytes, row_bytes);
+    }
+    return BM_OK;
+}
+
+int32_t bm_iosurface_read_plane(uint64_t surface, uint64_t plane, uint8_t *dst, size_t len) {
+    if (dst == NULL) {
+        bm_set_error("bm_iosurface_read_plane: null destination");
+        return BM_ERR_INVALID;
+    }
+    BmIoSurfaceBox *box = nil;
+    size_t h = 0, row_bytes = 0, bpr = 0;
+    uint8_t *base = NULL;
+    int32_t rc = bm_iosurface_plane_copy_validate(surface, plane, len, NO, &box, &h, &row_bytes, &bpr, &base);
+    if (rc != BM_OK) return rc;
+    for (size_t row = 0; row < h; row++) {
+        memcpy(dst + row * row_bytes, base + row * bpr, row_bytes);
+    }
+    return BM_OK;
+}
+
+int32_t bm_device_new_texture_from_iosurface(
+    uint64_t device, uint64_t surface, uint64_t plane,
+    uint32_t format, uint64_t width, uint64_t height,
+    uint64_t *out_texture) {
+    if (out_texture == NULL) {
+        bm_set_error("bm_device_new_texture_from_iosurface: null out_texture");
+        return BM_ERR_INVALID;
+    }
+    *out_texture = 0;
+    if (width == 0 || height == 0 || width > BM_IOSURFACE_MAX_DIM || height > BM_IOSURFACE_MAX_DIM) {
+        bm_set_error("IOSurface texture dimensions must be in 1..=4096");
+        return BM_ERR_RANGE;
+    }
+    MTLPixelFormat pf;
+    if (!bm_pixel_format_from_code(format, &pf) || bm_is_depth_format(pf)) {
+        bm_set_error("unsupported IOSurface texture format");
+        return BM_ERR_RANGE;
+    }
+    NSUInteger bpp = bm_bpp_for_pixel_format(pf);
+    if (bpp == 0) {
+        bm_set_error("unsupported IOSurface texture pixel format");
+        return BM_ERR_RANGE;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)device;
+        BmIoSurfaceBox *box = bm_iosurface_box(surface);
+        if (dev == nil || box == nil || box->_surface == NULL) {
+            bm_set_error("invalid device or IOSurface handle");
+            return BM_ERR_INVALID;
+        }
+        size_t pw = 0, ph = 0, pbpr = 0, pbpe = 0;
+        if (!bm_iosurface_plane_info(box->_surface, plane, &pw, &ph, &pbpr, &pbpe)) {
+            bm_set_error("IOSurface plane index out of range");
+            return BM_ERR_RANGE;
+        }
+        if (width != (uint64_t)pw || height != (uint64_t)ph) {
+            bm_set_error("texture dimensions do not match IOSurface plane dimensions");
+            return BM_ERR_RANGE;
+        }
+        if (pbpe != 0 && (size_t)bpp != pbpe) {
+            bm_set_error("texture format byte width does not match IOSurface plane element size");
+            return BM_ERR_RANGE;
+        }
+        if (width > SIZE_MAX / (size_t)bpp || pbpr < (size_t)width * (size_t)bpp) {
+            bm_set_error("IOSurface plane stride is smaller than texture row width");
+            return BM_ERR_RANGE;
+        }
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
+                                                                                        width:(NSUInteger)width
+                                                                                       height:(NSUInteger)height
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:box->_surface plane:(NSUInteger)plane];
+        if (tex == nil) {
+            bm_set_error("newTextureWithDescriptor:iosurface:plane: failed");
+            return BM_ERR_API;
+        }
+        *out_texture = bm_keep(tex);
     }
     return BM_OK;
 }

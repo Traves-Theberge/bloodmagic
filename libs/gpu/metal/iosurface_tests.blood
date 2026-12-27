@@ -1,0 +1,333 @@
+namespace metal
+
+priv fn patch_color_rgb(x: u64, y: u64) -> (u8, u8, u8) {
+    let col: u64 = if x < 42u64 { 0u64 } else if x < 86u64 { 1u64 } else { 2u64 }
+    let row: u64 = if y < 48u64 { 0u64 } else { 1u64 }
+    if row == 0u64 {
+        if col == 0u64 { return (0u8, 0u8, 0u8) }
+        if col == 1u64 { return (255u8, 255u8, 255u8) }
+        return (255u8, 0u8, 0u8)
+    }
+    if col == 0u64 { return (0u8, 255u8, 0u8) }
+    if col == 1u64 { return (0u8, 0u8, 255u8) }
+    (128u8, 128u8, 128u8)
+}
+
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    let c: f32 = if v < 0.0f32 { 0.0f32 } else if v > 255.0f32 { 255.0f32 } else { v }
+    (c + 0.5f32).to_u8()
+}
+
+priv fn rgb_to_bt709_yuv_bytes(r: u8, g: u8, b: u8, full_range: bool) -> (u8, u8, u8) {
+    let rf: f32 = r.to_f32() / 255.0f32
+    let gf: f32 = g.to_f32() / 255.0f32
+    let bf: f32 = b.to_f32() / 255.0f32
+    let yf: f32 = 0.2126f32 * rf + 0.7152f32 * gf + 0.0722f32 * bf
+    let cbf: f32 = -0.11457211f32 * rf - 0.38542789f32 * gf + 0.5f32 * bf
+    let crf: f32 = 0.5f32 * rf - 0.45415291f32 * gf - 0.04584709f32 * bf
+    if full_range {
+        return (
+            clamp_u8_f32(yf * 255.0f32),
+            clamp_u8_f32(128.0f32 + cbf * 255.0f32),
+            clamp_u8_f32(128.0f32 + crf * 255.0f32),
+        )
+    }
+    (
+        clamp_u8_f32(16.0f32 + yf * 219.0f32),
+        clamp_u8_f32(128.0f32 + cbf * 224.0f32),
+        clamp_u8_f32(128.0f32 + crf * 224.0f32),
+    )
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn run_nv12_bt709_check(full_range: bool) -> u8 needs { MetalSys } fails { Error } {
+    let w: u64 = 130u64
+    let h: u64 = 98u64
+    let uv_w: u64 = w / 2u64
+    let uv_h: u64 = h / 2u64
+    let dev = Device.system_default()?
+    let q = dev.new_queue()?
+    let lib = dev.new_library(bm_video_surface.MSL_VIDEO_SURFACE_LIB)?
+    let fn_k = lib.new_function("vs_nv12_to_rgb")?
+    let pipe = dev.new_pipeline(fn_k)?
+    let surf = IoSurface.new_planar_nv12(w, h, full_range)?
+    assert surf.plane_count() == 2u64
+    assert surf.plane_width(0u64) == w && surf.plane_height(0u64) == h
+    assert surf.plane_width(1u64) == uv_w && surf.plane_height(1u64) == uv_h
+    assert surf.plane_bytes_per_row(0u64) > w
+    assert surf.plane_bytes_per_row(1u64) > uv_w * 2u64
+    assert surf.surface_id() != 0u32
+
+    let y_bytes: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let c = patch_color_rgb(x, y)
+            let yuv = rgb_to_bt709_yuv_bytes(c.0, c.1, c.2, full_range)
+            y_bytes.push(yuv.0)
+        }
+    }
+    let uv_bytes: Vec<u8> = Vec.with_capacity<u8>(uv_w * uv_h * 2u64)
+    for y in 0u64..uv_h {
+        for x in 0u64..uv_w {
+            let c = patch_color_rgb(x * 2u64, y * 2u64)
+            let yuv = rgb_to_bt709_yuv_bytes(c.0, c.1, c.2, full_range)
+            uv_bytes.push(yuv.1)
+            uv_bytes.push(yuv.2)
+        }
+    }
+
+    surf.lock_write()?
+    surf.write_plane(0u64, y_bytes)?
+    surf.write_plane(1u64, uv_bytes)?
+    surf.unlock()?
+
+    let y_tex = dev.new_texture_from_iosurface(surf, 0u64, .R8Unorm, w, h)?
+    let uv_tex = dev.new_texture_from_iosurface(surf, 1u64, .Rg8Unorm, uv_w, uv_h)?
+    let out_tex = dev.new_texture_2d_ex(
+        w,
+        h,
+        1u32,
+        1u32,
+        .Rgba8Unorm,
+        TextureUsage { shader_read: true, shader_write: true, render_target: false },
+        .Shared,
+    )?
+
+    let params: [u32; 4] = [w.to_u32(), h.to_u32(), 1u32, if full_range { 1u32 } else { 0u32 }]
+    let cb = q.new_command_buffer()?
+    let enc = cb.compute_encoder()?
+    enc.set_pipeline(pipe)?
+    enc.set_texture(0u64, y_tex)?
+    enc.set_texture(1u64, uv_tex)?
+    enc.set_texture(2u64, out_tex)?
+    enc.set_u32s(0u64, params)?
+    enc.dispatch_threads(w, h, 1u64, 16u64, 16u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let raw_out: std.bytes.Bytes = std.bytes.Bytes.zeroed(w * h * 4u64)
+    let px: [u8] = raw_out.slice_mut(0u64, w * h * 4u64)
+    out_tex.read(mut px)?
+    let max_err: u8 = 0u8
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let exp = patch_color_rgb(x, y)
+            let base: u64 = (y * w + x) * 4u64
+            let er = abs_diff_u8(px[base], exp.0)
+            let eg = abs_diff_u8(px[base + 1u64], exp.1)
+            let eb = abs_diff_u8(px[base + 2u64], exp.2)
+            assert px[base + 3u64] == 255u8
+            if er > max_err { max_err = er }
+            if eg > max_err { max_err = eg }
+            if eb > max_err { max_err = eb }
+        }
+    }
+
+    enc.close()
+    cb.close()
+    out_tex.close()
+    uv_tex.close()
+    y_tex.close()
+    surf.close()
+    pipe.close()
+    fn_k.close()
+    lib.close()
+    q.close()
+    dev.close()
+    max_err
+}
+
+test "iosurface validation fails closed on invalid dimensions, planes, pointers, IDs, and formats" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        let bad_odd_w = try { let _ = IoSurface.new_planar_nv12(131u64, 98u64, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_odd_h = try { let _ = IoSurface.new_planar_nv12(130u64, 99u64, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_zero = try { let _ = IoSurface.new_planar_nv12(0u64, 64u64, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_big = try { let _ = IoSurface.new_planar_nv12(4098u64, 64u64, false)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_bgra0 = try { let _ = IoSurface.new_bgra8(0u64, 64u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_bgra_big = try { let _ = IoSurface.new_bgra8(4097u64, 64u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_ptr0 = try { let _ = IoSurface.from_ptr(0u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_ptr_type = try { let _ = IoSurface.from_ptr(dev.handle)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_id0 = try { let _ = IoSurface.from_id(0u32)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_id_missing = try { let _ = IoSurface.from_id(0xFFFFFFFFu32)?; false }
+            catch { Error { message } => message.len > 0 }
+        assert bad_odd_w && bad_odd_h && bad_zero && bad_big
+        assert bad_bgra0 && bad_bgra_big && bad_ptr0 && bad_ptr_type && bad_id0 && bad_id_missing
+
+        let surf = IoSurface.new_planar_nv12(64u64, 64u64, false)?
+        assert surf.plane_width(2u64) == 0u64
+        assert surf.plane_height(2u64) == 0u64
+        assert surf.plane_bytes_per_row(2u64) == 0u64
+        let bad_plane = try { let _ = dev.new_texture_from_iosurface(surf, 2u64, .R8Unorm, 64u64, 64u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_dim = try { let _ = dev.new_texture_from_iosurface(surf, 0u64, .R8Unorm, 32u64, 64u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_fmt = try { let _ = dev.new_texture_from_iosurface(surf, 0u64, .Rgba8Unorm, 64u64, 64u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let bad_depth = try { let _ = dev.new_texture_from_iosurface(surf, 0u64, .Depth32Float, 64u64, 64u64)?; false }
+            catch { Error { message } => message.len > 0 }
+        let unlocked_write = try { let buf: [u8; 4] = [0; 4]; surf.write_plane(0u64, buf)?; false }
+            catch { Error { message } => message.len > 0 }
+        let unlocked_unlock = try { surf.unlock()?; false }
+            catch { Error { message } => message.len > 0 }
+        surf.lock_read()?
+        let ro_write = try { let buf: [u8; 4096] = [0; 4096]; surf.write_plane(0u64, buf)?; false }
+            catch { Error { message } => message.len > 0 }
+        surf.unlock()?
+        assert bad_plane && bad_dim && bad_fmt && bad_depth && unlocked_write && unlocked_unlock && ro_write
+
+        surf.close()
+        dev.close()
+        ()
+    }
+}
+
+test "iosurface NV12 planar zero-copy BT.709 GPU conversion handles non-64 stride across video and full range" {
+    provide { MetalSys } {
+        let max_err_video = run_nv12_bt709_check(false)?
+        let max_err_full = run_nv12_bt709_check(true)?
+        assert max_err_video <= 2u8
+        assert max_err_full <= 2u8
+        ()
+    }
+}
+
+test "iosurface BGRA8 zero-copy readback round-trip and global ID lookup preserve non-64 stride rows" {
+    provide { MetalSys } {
+        let w: u64 = 70u64
+        let h: u64 = 18u64
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let surf = IoSurface.new_bgra8(w, h)?
+        assert surf.plane_count() == 1u64
+        assert surf.plane_bytes_per_row(0u64) > w * 4u64
+        let sid = surf.surface_id()
+        assert sid != 0u32
+
+        let src: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+        for y in 0u64..h {
+            for x in 0u64..w {
+                src.push(((x * 3u64 + y) & 255u64).to_u8())
+                src.push(((x + y * 7u64) & 255u64).to_u8())
+                src.push(((x * 5u64 + y * 11u64) & 255u64).to_u8())
+                src.push(255u8)
+            }
+        }
+        surf.lock_write()?
+        surf.write_plane(0u64, src)?
+        surf.unlock()?
+
+        let alias = IoSurface.from_id(sid)?
+        assert alias.surface_id() == sid
+        let tex_src = dev.new_texture_from_iosurface(alias, 0u64, .Bgra8Unorm, w, h)?
+        let dst_surf = IoSurface.new_bgra8(w, h)?
+        let tex_dst = dev.new_texture_from_iosurface(dst_surf, 0u64, .Bgra8Unorm, w, h)?
+
+        let cb = q.new_command_buffer()?
+        let blit = cb.blit_encoder()?
+        blit.copy_texture(tex_src, 0u32, 0u64, 0u64, tex_dst, 0u32, 0u64, 0u64, w, h)?
+        blit.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let raw_dst: std.bytes.Bytes = std.bytes.Bytes.zeroed(w * h * 4u64)
+        let dst_bytes: [u8] = raw_dst.slice_mut(0u64, w * h * 4u64)
+        dst_surf.lock_read()?
+        dst_surf.read_plane(0u64, mut dst_bytes)?
+        dst_surf.unlock()?
+        for i in 0u64..(w * h * 4u64) {
+            assert dst_bytes[i] == src[i]
+        }
+
+        blit.close()
+        cb.close()
+        tex_dst.close()
+        dst_surf.close()
+        tex_src.close()
+        alias.close()
+        surf.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
+
+test "iosurface 1000-cycle zero-copy bind, GPU dispatch, and release completes cleanly" {
+    provide { MetalSys } {
+        let w: u64 = 130u64
+        let h: u64 = 98u64
+        let dev = Device.system_default()?
+        let q = dev.new_queue()?
+        let lib = dev.new_library(bm_video_surface.MSL_VIDEO_SURFACE_LIB)?
+        let fn_k = lib.new_function("vs_nv12_to_rgb")?
+        let pipe = dev.new_pipeline(fn_k)?
+        let surf = IoSurface.new_planar_nv12(w, h, false)?
+        let out_tex = dev.new_texture_2d_ex(
+            w,
+            h,
+            1u32,
+            1u32,
+            .Rgba8Unorm,
+            TextureUsage { shader_read: true, shader_write: true, render_target: false },
+            .Shared,
+        )?
+        let y_fill: Vec<u8> = Vec.with_capacity<u8>(w * h)
+        for _ in 0u64..(w * h) { y_fill.push(126u8) }
+        let uv_fill: Vec<u8> = Vec.with_capacity<u8>((w / 2u64) * (h / 2u64) * 2u64)
+        for _ in 0u64..((w / 2u64) * (h / 2u64) * 2u64) { uv_fill.push(128u8) }
+        surf.lock_write()?
+        surf.write_plane(0u64, y_fill)?
+        surf.write_plane(1u64, uv_fill)?
+        surf.unlock()?
+
+        let params: [u32; 4] = [w.to_u32(), h.to_u32(), 1u32, 0u32]
+        for _ in 0u64..1000u64 {
+            let y_tex = dev.new_texture_from_iosurface(surf, 0u64, .R8Unorm, w, h)?
+            let uv_tex = dev.new_texture_from_iosurface(surf, 1u64, .Rg8Unorm, w / 2u64, h / 2u64)?
+            let cb = q.new_command_buffer()?
+            let enc = cb.compute_encoder()?
+            enc.set_pipeline(pipe)?
+            enc.set_texture(0u64, y_tex)?
+            enc.set_texture(1u64, uv_tex)?
+            enc.set_texture(2u64, out_tex)?
+            enc.set_u32s(0u64, params)?
+            enc.dispatch_threads(w, h, 1u64, 16u64, 16u64, 1u64)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            enc.close()
+            cb.close()
+            uv_tex.close()
+            y_tex.close()
+        }
+
+        let raw_px: std.bytes.Bytes = std.bytes.Bytes.zeroed(w * h * 4u64)
+        let px: [u8] = raw_px.slice_mut(0u64, w * h * 4u64)
+        out_tex.read(mut px)?
+        assert px[0] >= 127u8 && px[0] <= 129u8 && px[3] == 255u8
+        let last: u64 = (w * h - 1u64) * 4u64
+        assert px[last] >= 127u8 && px[last] <= 129u8 && px[last + 3u64] == 255u8
+
+        out_tex.close()
+        surf.close()
+        pipe.close()
+        fn_k.close()
+        lib.close()
+        q.close()
+        dev.close()
+        ()
+    }
+}
