@@ -4992,6 +4992,54 @@ export async function loadGpuStudies(stage) {
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
 
+  // Study 46 (id=45): Arcane Runic Hands — non-MSAA MRT r8unorm bloom mask + electric amethyst AgX Punchy.
+  try {
+    const s46Code = await fetchWgsl("./study_46_arcane_runic_hands.wgsl");
+    const s46Pipe = stage.createMsaaPipeline(s46Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      label: "s46-runic-hands",
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+    });
+    let s46Cached = null, s46BG = null;
+    registry.set(45, {
+      gpu: [532, 788],
+      gpuHi: [860, 1280],
+      evalSize: [394, 582],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0035,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.98,
+        bloomStrength: 0.20,
+        anamorphicGlare: 0.025,
+        caStrength: 0.0003,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        const maskView = stage.getBloomMaskView();
+        if (s46Cached !== uBuf) {
+          s46Cached = uBuf;
+          s46BG = dev.createBindGroup({
+            layout: s46Pipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0008, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(s46Pipe); p.setBindGroup(0, s46BG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 46 GPU load failed:", e); }
+
   const BATCH4_SPECS = [
     [45, "./study_46_arcane_runic_hands.wgsl", "s46-runic-hands", [532, 788], [860, 1280], [394, 582]],
     [46, "./study_47_crimson_ascension_rift.wgsl", "s47-ascension-rift", [530, 792], [854, 1280], [392, 586]],
