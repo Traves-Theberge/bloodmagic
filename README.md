@@ -81,7 +81,7 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 
 ## Live studios
 
-<!-- studios:begin (generated from catalog/ by scripts/build_catalog.py) -->
+<!-- studios:begin (generated from catalog/ by bm_catalog) -->
 29 core studios. Each one opens in the browser.
 
 | | Studios |
@@ -110,7 +110,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 ## Package catalog
 
-<!-- packages:begin (generated from catalog/ by scripts/build_catalog.py) -->
+<!-- packages:begin (generated from catalog/ by bm_catalog) -->
 ### Core
 
 38 packages to build on. A core package depends only on other core packages.
@@ -203,7 +203,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 357 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 434 libraries and 9 tools.
+The other 357 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 434 libraries and 10 tools.
 <!-- packages:end -->
 
 ## Native examples
@@ -213,7 +213,7 @@ The other 357 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 434
 <details>
 <summary><b>Show all examples</b></summary>
 
-<!-- examples:begin (generated from catalog/ by scripts/build_catalog.py) -->
+<!-- examples:begin (generated from catalog/ by bm_catalog) -->
 | Group | Run with `blood run NAME.main` |
 | --- | --- |
 | **Start here** | [`form_studio`](examples/form_studio/) · [`chart_studio`](examples/chart_studio/) · [`nodegraph_studio`](examples/nodegraph_studio/) · [`blood_workbench`](examples/blood_workbench/) · [`prism_canvas`](examples/prism_canvas/) · [`field_studies`](examples/field_studies/) |

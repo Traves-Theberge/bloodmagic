@@ -1,6 +1,6 @@
 # Package catalog
 
-434 libraries and 9 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by `scripts/build_catalog.py`.
+434 libraries and 10 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -606,7 +606,7 @@
 
 ## Integration and tools
 
-12 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+13 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -623,6 +623,7 @@
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
+| [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
 | [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Tool | Build or check the Storybook catalog |
 | [`bm_docgen_cli`](tools/bm_docgen_cli/) | Tool | Build or check the API reference |
 | [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Tool | Compile WGSL to Metal, SPIR-V and HLSL |
