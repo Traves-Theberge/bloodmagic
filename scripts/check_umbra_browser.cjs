@@ -187,7 +187,8 @@ async function checkCatalog(p) {
   await card.locator(".btn-mount-frame").click();
   await card.frameLocator("iframe").locator("body[data-ready] canvas").waitFor({state:"visible"});
   await p.goto(new URL("storybook/?story=bm_light_controls",base).href);
-  await p.waitForSelector(".light-rack [data-flight][href]");
+  const bench=await (await p.locator(".light-preview iframe").elementHandle()).contentFrame();
+  await wait(bench);await shot(bench,"canvas[data-blood]");
   const [kit]=await Promise.all([p.waitForEvent("download"),p.locator("[data-kit]").click()]);
   assert.equal(await kit.failure(),null);
   assert.equal(kit.suggestedFilename(),"bloodmagic-light-controls.zip");
@@ -195,41 +196,6 @@ async function checkCatalog(p) {
   await kit.delete();
   assert.equal(bytes.readUInt32LE(0),0x04034b50);
   assert(bytes.includes("libs/ui/bm_instruments/src/signal.blood") && bytes.includes("docs/components/instruments.wasm"));
-  const d=p.locator(".light-rack bm-light-dial");
-  assert.equal(await d.count(),3);
-  await click(p,".light-rack [data-note]");
-  await p.waitForFunction(()=>document.querySelector(".light-rack bm-signal-strip").value>0);
-  await click(p,".light-rack [data-note]");
-  await d.nth(0).press("PageDown");
-  await d.nth(1).press("ArrowRight");
-  await d.nth(2).press("Enter");
-  await frame(p);
-  assert.equal(await d.nth(0).getAttribute("aria-valuenow"),"-7");
-  assert.equal(await d.nth(1).getAttribute("aria-valuenow"),"18.1");
-  assert.equal(await d.nth(2).getAttribute("aria-valuenow"),"0");
-  assert.match(await p.locator(".light-rack output").last().textContent(),/33\.68\d km\/s/);
-  const iris=await p.locator("[data-iris]").evaluate(a=>a.href);
-  const flight=await p.locator("[data-flight]").evaluate(a=>a.href);
-  await click(p,"[data-live]");
-  const embed=await (await p.locator("#studio-iframe").elementHandle()).contentFrame();
-  await wait(embed);
-  assert.equal(new URL(embed.url()).searchParams.get("gain"),"-7");
-  await click(p,"#tab-preview");
-  await p.waitForSelector(".light-rack [data-flight][href]");
-  assert.equal(await d.nth(0).getAttribute("aria-valuenow"),"-7");
-  const river=p.locator(".light-bench [data-measure]");
-  assert.equal(new URL(await river.evaluate(a=>a.href)).searchParams.get("quiet"),"1");
-  await river.click();
-  await p.waitForSelector("#interval[open] #startDial[data-render]");
-  assert.equal(await p.locator("#startDial").getAttribute("data-render"),"vector");
-  assert.equal(await p.locator("#difference").textContent(),"+6,800");
-  await p.goto(iris);
-  await p.waitForFunction(()=>window.__bloodmagic?.snapshot().instruments);
-  assert(Math.abs((await snap(p)).time-(18.1-4)/4.5)<1e-5);
-  await p.goto(flight);
-  await p.waitForFunction(()=>window.__bloodmagic?.snapshot().instruments);
-  assert.equal((await snap(p)).pass,12);
-  assert(Math.abs(await p.locator("#dial").evaluate(el=>el.value))<.001);
   await p.goto(new URL("guides/?read=light-controls",base).href);
   await p.locator('article a[href*="web_umbra_studio"]').first().waitFor();
   const body=await p.locator("body").innerText();
@@ -237,7 +203,7 @@ async function checkCatalog(p) {
   await p.goto(new URL("api/bm_light_controls.html",base).href);
   const api=await p.locator("body").innerText();
   for(const symbol of ["Scale","SampleScale","Dial","envelope","Relief","waveform"]) assert(api.includes(symbol));
-  console.log("playground mount, three live Storybook bindings, linked studios, guide and API");
+  console.log("playground mount, Blood Storybook bench, starter, guide and API");
 }
 
 async function run() {

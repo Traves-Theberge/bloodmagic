@@ -1,0 +1,142 @@
+namespace bm_schematic
+
+/// Position and its first derivative in one fixed coordinate frame.
+@derive(Copy, Show)
+pub struct State3 {
+    pub position: Point
+    pub velocity: Point
+}
+
+pub fn State3.radius(s: State3) -> f64 {std.f64.sqrt(dot(s.position,s.position))}
+pub fn State3.speed(s: State3) -> f64 {std.f64.sqrt(dot(s.velocity,s.velocity))}
+
+@derive(Copy, Show)
+pub struct Passage {
+    pub seconds: f64
+    pub state: State3
+}
+
+/// Regularly sampled states. Time is relative to the first sample, in
+/// seconds. Positions and velocities must use consistent distance units.
+pub struct Ephemeris {
+    priv step: f64
+    priv states: Vec<State3>
+}
+
+pub fn Ephemeris.new(move samples: Vec<State3>, step: f64) -> Option<Ephemeris> {
+    if samples.len()<2 || !(step>0.0) || !std.f64.is_finite(step*samples.len().to_f64()) {return .None}
+    for s in samples {if !finite(s.position) || !finite(s.velocity) {return .None}}
+    .Some(Ephemeris {step,states:move samples})
+}
+
+pub fn Ephemeris.samples(e: Ephemeris) -> [State3] {e.states.view_of()}
+pub fn Ephemeris.interval(e: Ephemeris) -> f64 {e.step}
+pub fn Ephemeris.duration(e: Ephemeris) -> f64 {(e.states.len()-1).to_f64()*e.step}
+
+fn coordinate(a: f64, av: f64, b: f64, bv: f64, span: f64, dt: f64) -> Option<State> {
+    interpolate(State {position:a,velocity:av},State {position:b,velocity:bv},span,dt)
+}
+
+/// Hermite interpolation preserves both the measured point and velocity
+/// at a knot. Times outside the measured span are rejected.
+pub fn Ephemeris.at(e: Ephemeris, seconds: f64) -> Option<State3> {
+    if !(seconds>=0.0 && seconds<=e.duration()) {return .None}
+    let i=(seconds/e.step).to_u64()
+    if i>=e.states.len()-1 {return .Some(e.states[e.states.len()-1])}
+    let a=e.states[i]
+    let b=e.states[i+1]
+    let dt=std.f64.max(0.0,std.f64.min(e.step,seconds-i.to_f64()*e.step))
+    if dt==0.0 {return .Some(a)}
+    let .Some(x)=coordinate(a.position.x,a.velocity.x,b.position.x,b.velocity.x,e.step,dt) else {return .None}
+    let .Some(y)=coordinate(a.position.y,a.velocity.y,b.position.y,b.velocity.y,e.step,dt) else {return .None}
+    let .Some(z)=coordinate(a.position.z,a.velocity.z,b.position.z,b.velocity.z,e.step,dt) else {return .None}
+    .Some(State3 {position:Point {x:x.position,y:y.position,z:z.position},
+        velocity:Point {x:x.velocity,y:y.velocity,z:z.velocity}})
+}
+
+/// Find descending crossings of a plane through the origin. Each pair
+/// of knots whose signed distance changes from positive to nonpositive
+/// brackets one event. Refine first, then apply the radial cutoff.
+pub fn Ephemeris.descending(e: Ephemeris, normal: Point, radius: f64) -> Vec<Passage> {
+    let found: Vec<Passage> = []
+    if !finite(normal) || !(radius>0.0) || dot(normal,normal)==0.0 {return found}
+    for i in 1u64..e.states.len() {
+        if dot(e.states[i-1].position,normal)<=0.0 || dot(e.states[i].position,normal)>0.0 {continue}
+        let start=(i-1).to_f64()*e.step
+        let end=i.to_f64()*e.step
+        for _j in 0u64..42u64 {
+            let mid=start+0.5*(end-start)
+            let .Some(s)=e.at(mid) else {break}
+            if dot(s.position,normal)>0.0 {start=mid} else {end=mid}
+        }
+        if e.at(end) is .Some(s) && s.radius()<radius && dot(s.velocity,normal)<0.0 {
+            found.push(Passage {seconds:end,state:s})
+        }
+    }
+    found
+}
+
+/// Saturn equatorial frame fixed at 2017 July 1 TDB. The ascending node
+/// lies on ICRF's equator. Y is planetary north, Z is X cross Y.
+pub fn saturn_axes() -> [Point;3] {
+    let centuries=6390.5/36525.0
+    let radians=0.017453292519943295
+    let alpha=(40.589-0.036*centuries)*radians
+    let delta=(83.537-0.004*centuries)*radians
+    let c=std.f64.cos(alpha)
+    let s=std.f64.sin(alpha)
+    let h=std.f64.sin(delta)
+    let v=std.f64.cos(delta)
+    let x=Point {x:-s,y:c,z:0.0}
+    let y=Point {x:v*c,y:v*s,z:h}
+    [x,y,cross(x,y)]
+}
+
+fn signed_coordinate(bytes:[u8], offset:u64) -> f64 {
+    let n=std.bytes.load_u32_le(bytes,offset)
+    if n<0x80000000u32 {n.to_f64()} else {n.to_f64()-4294967296.0}
+}
+
+fn vector_at(bytes:[u8], i:u64, units:f64, axes:[Point;3]) -> Point {
+    let p=Point {x:signed_coordinate(bytes,i)/units,y:signed_coordinate(bytes,i+4)/units,
+        z:signed_coordinate(bytes,i+8)/units}
+    Point {x:dot(axes[0],p),y:dot(axes[1],p),z:dot(axes[2],p)}
+}
+
+/// The 2017 Cassini reconstruction. Epoch 22 April 00:00 TDB.
+/// Positions are kilometres and velocities are kilometres per second.
+pub struct Finale {
+    pub orbit: Ephemeris
+    pub passages: Vec<Passage>
+}
+
+/// Decode the bundled gzip table of NASA/JPL Horizons states. Refuse a
+/// short or oversized table, invalid measurements and incomplete passes.
+pub fn Finale.read(gzip: [u8]) -> Option<Finale> {
+    let count=21088u64
+    let bytes=try {std.compress.gzip.decompress(gzip,24*count)?} catch {_=>{return .None}}
+    if bytes.len()!=24*count {return .None}
+    let axes=saturn_axes()
+    let samples:Vec<State3> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let state=State3 {position:vector_at(bytes,i*24,1000.0,axes),
+            velocity:vector_at(bytes,i*24+12,10000000.0,axes)}
+        let r=state.radius()
+        let v=state.speed()
+        if !(r>60000.0 && r<1300000.0 && v>0.0 && v<36.0) {return .None}
+        samples.push(state)
+    }
+    let .Some(orbit)=Ephemeris.new(move samples,600.0) else {return .None}
+    let passages=orbit.descending(Point {x:0.0,y:1.0,z:0.0},66900.0)
+    if passages.len()!=22 {return .None}
+    .Some(Finale {orbit:move orbit,passages:move passages})
+}
+
+/// Zero-based index of the closest descent, choosing the earlier at a tie.
+pub fn Finale.nearest(f: Finale, seconds: f64) -> u64 {
+    let selected=0u64
+    for i in 1u64..f.passages.len() {
+        if std.f64.abs(f.passages[i].seconds-seconds)<std.f64.abs(f.passages[selected].seconds-seconds) {selected=i}
+    }
+    selected
+}

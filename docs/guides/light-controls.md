@@ -4,6 +4,24 @@
 
 The bright point shows the current value. The white tick marks a reference such as unity gain or a crossing. The amber arc measures the distance between them. The size of the opening is an independent channel. In the orbit view it reaches its maximum at the crossing, then shrinks as the spacecraft moves away.
 
+## Compare three physical scales
+
+[Open the light controls](../web_umbra_studio/bench.html) or use the design preview in [Storybook](../storybook/?story=bm_light_controls). All three instruments use `bm_instruments.LightDial`, `bm_light_controls.Scale` and the same Blood input code as the macOS bench.
+
+| Control | What to try |
+| --- | --- |
+| Output gain | Select **Play** to hear a four-second Corona note. Select **Note** to switch to the Cassini excerpt at 23.90 seconds. Drag the waveform to seek. The level reports the peak at the selected gain. |
+| Iris diameter | Turn the dial from 4 to 40 mm. The twelve blades rotate around pins on a 32 mm radius. The clear area scales with the square of the diameter. At 18.0 mm it is 20.25% of the full opening. |
+| Ring plane | Drag the speed curve or turn the dial to select a time within one hour of passage 12. Press Enter on the dial for the crossing. The speed there rounds to 33.684 km/s. |
+
+Select **Open Umbra**, **Open iris** or **Open orbit** beneath a plot to keep that measurement in the full studio. The audio excerpt and orbital display use different clocks. The recording comes from Cassini’s first crossing. The orbit dial uses pass 12 of the [Grand Finale trajectory](./schematic.md). See [Cassini attribution](#cassini-attribution) below.
+
+Tab selects a control. Arrow keys adjust it, Page Up and Page Down move further, and Home and End go to the limits. Enter returns a dial to its reference. Press Space to play or stop, A to switch audio, Q to simplify the light and R to reset. On a phone, use the panel buttons or keys 1–3.
+
+To embed the bench, use an iframe pointing to `https://voidfab.github.io/bloodmagic/web_umbra_studio/bench.html`. The same Blood module powers the bench and the full studio. To open the native bench, add `--bench` to the desktop command below.
+
+The [schematic package](../api/bm_schematic.html) also works independently of the UI. `Ephemeris.new` accepts regularly sampled positions and velocities. `at` interpolates within the measured span and `descending` locates plane crossings. `Finale.read` accepts the compressed Horizons table from [the example dataset](../web_schematic_studio/data/finale.bin).
+
 ## Choose a component
 
 | Use | Blood | Browser |
@@ -19,7 +37,7 @@ The bright point shows the current value. The white tick marks a reference such 
 
 [Open the signal inspector](../components/starter.html) and choose **Open data**. Supply one sequence of 2 to 1,000,000 evenly spaced values as CSV or plain text, up to 8 MiB. Use commas, spaces or new lines between numbers and leave out the header. The inspector reads the file locally as 32-bit floats. Drag the two handles to measure the selected minimum and maximum. Choose **Minimum** or **Maximum** to jump to the first occurrence in the interval. **Zoom to selection** keeps the original sample numbers. Move the dial to inspect individual values, drag the lower strip to move the window, or choose **Full series** to see the window in context.
 
-[Download the signal inspector](../components/bloodmagic-light-controls.zip) or select **Download starter** in [Storybook](../storybook/?story=bm_light_controls). Extract the ZIP. Start a static server with `python3 -m http.server 8080 --bind 127.0.0.1` in the extracted directory and open `http://127.0.0.1:8080/`. The included WASM, fonts and browser loader work offline.
+[Download the signal inspector](../components/bloodmagic-light-controls.zip) or select **Download signal starter** in [Storybook](../storybook/?story=bm_light_controls). Extract the ZIP. Start a static server with `python3 -m http.server 8080 --bind 127.0.0.1` in the extracted directory and open `http://127.0.0.1:8080/`. The included WASM, fonts and browser loader work offline.
 
 The native example and browser use the same `bm_instruments.SignalView`. Try the arrow keys, Home, End and Page Up or Page Down. Press `[` and `]` to set the selection, `z` to zoom, `f` to restore, `m` to jump to the minimum or Shift+M to jump to the maximum. Press `q` for a quiet dial. Reduced motion starts with this setting on. Reset restores the synthetic sweep.
 
@@ -49,7 +67,7 @@ blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --rel
 
 The desktop picker uses macOS. The command-line path and the headless PNG export are also available without the picker. The examples below describe the existing browser custom elements still used by other studios. The downloadable starter uses the Blood types above.
 
-## Bind a value in the browser
+## Maintain existing custom element integrations
 
 Copy [the light directory](https://github.com/voidfab/bloodmagic/tree/main/docs/components/light) intact beside an HTML file. Serve the directory over HTTP so the browser can load the modules and `umbra.wasm`. No bundler, audio device or studio shell is required. The range slider below and the dial share one value. The output converts decibels to linear amplitude.
 
@@ -104,7 +122,7 @@ The `input` event reports a live change. Use `change` for a completed gesture. A
 - For an existing canvas, import `drawDial` from `controls.js`. Call `drawDial(ctx, width, height, devicePixelRatio, {cursor:.72, origin:.5, aperture:.8})` with physical pixel dimensions. This paints an unlabelled face. Supply text, input handling and accessible semantics in the host.
 - Import `field.js` to register `bm-light-field`. Give it a width and height. Call `await field.prepare()` once, then `field.draw(seconds)` when the application clock changes. It has no internal timer. A disconnected field releases its renderer. Prepare it again after remounting.
 
-## Link a signal to a dial
+### Link a signal to a dial
 
 Give both controls the same physical limits. The strip groups the visible samples into minimum and maximum pairs so brief peaks survive a resize. Use `waveform` for bipolar audio. Leave that attribute off for a continuous curve. Reassign `.samples` after changing the array.
 
@@ -138,7 +156,7 @@ trim.addEventListener("rangechange", event=>{
 
 An event rail takes one normalized height per event in `.weights`. For `n` events, use `min:0, max:n-1, step:1`. Supply at least two events. The [orbit example](../web_schematic_studio/?mode=3&pass=12&action=approach&instruments=1) uses 22 bars. Each choice sets a new reference and replaces the samples with two hours of interpolated speed.
 
-## Use uneven sample times
+### Use uneven sample times
 
 [Measure a river in Field Signals](../web_signals_studio/?view=interval&range=ray-peak). Both dials and the two handles share the station’s clock. The bright mark gives the selected time. The white tick shows the other endpoint. The opening follows the selected channel’s level across the full recording.
 
@@ -249,6 +267,7 @@ From the repository root on macOS, build the shared surface with the native wind
 ```sh
 blood build umbra_desktop.main --release --opt 3 -o /tmp/umbra-desktop
 /tmp/umbra-desktop
+/tmp/umbra-desktop --bench
 /tmp/umbra-desktop --query '?source=cassini&time=23.90&still=1' --png cassini.png
 /tmp/umbra-desktop --open recording.flac --wav recording.wav
 /tmp/umbra-desktop --smoke
@@ -273,7 +292,7 @@ Umbra reports elapsed time, frequency and amplitude in the distributed audio. Th
 
 ```sh
 blood build umbra_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_umbra_studio/umbra.wasm
-blood test bm_umbra bm_audio_io umbra_wasm bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
+blood test bm_umbra bm_schematic bm_audio_io umbra_wasm bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
 # Shared optical kernel used by the other embedded instruments
 ./scripts/build_umbra_wasm.sh
 node --test scripts/check_umbra_studio.mjs
