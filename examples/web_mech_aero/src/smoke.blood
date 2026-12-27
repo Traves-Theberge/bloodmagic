@@ -1,0 +1,240 @@
+namespace web_mech_aero
+
+/// A segment longer than this is split, so that a line can curl.
+const LONG: f32 = 1.5f32
+/// Two neighbours shorter than this become one.
+const SHORT: f32 = 0.45f32
+/// Smoke per cell below which a stretched line ends.
+const THIN: f32 = 0.025f32
+/// Most points the rake may hold.
+const MOST: u64 = 60000u64
+
+/// Smoke lines from a rake of nozzles. Each line holds its newest point first. Every
+/// segment carries a fixed amount of smoke, so a stretched line gets fainter.
+struct Smoke {
+    x: Vec<f32>
+    y: Vec<f32>
+    /// Smoke between a point and the next one. Zero where the line is broken.
+    mass: Vec<f32>
+    /// First point of each line, and the end of the last one.
+    first: Vec<u64>
+    nx: Vec<f32>
+    ny: Vec<f32>
+    nm: Vec<f32>
+    next: Vec<u64>
+    /// Height of each nozzle.
+    level: Vec<f32>
+    rake: f32
+    end: f32
+}
+
+/// Straight lines through the whole tunnel, as before the wind starts.
+fn Smoke.new(lines: u64, rake: f64, end: f64, low: f64, high: f64) -> Smoke {
+    let s = Smoke { x: [], y: [], mass: [], first: [], nx: [], ny: [], nm: [], next: [], level: [], rake: rake.to_f32(), end: end.to_f32() }
+    for i in 0u64..lines {
+        s.first.push(s.x.len())
+        let y = (low+(high-low)*(i.to_f64()+0.5)/lines.to_f64()).to_f32()
+        s.level.push(y)
+        let x = s.rake
+        while x<s.end { s.x.push(x); s.y.push(y); s.mass.push(1.0f32); x += 1.0f32 }
+        let last = s.mass.len()-1
+        s.mass[last] = 0.0f32
+    }
+    s.first.push(s.x.len())
+    s
+}
+
+fn Smoke.put(mut s: Smoke, x: f32, y: f32, mass: f32) { s.nx.push(x); s.ny.push(y); s.nm.push(mass) }
+
+/// Carry the smoke for `time` steps through the recorded flow.
+fn Smoke.advance(mut s: Smoke, air: bm_lbm_cfd.Tunnel, time: f64) {
+    let dt = time.to_f32()
+    let half = dt*0.5f32
+    let supply = air.speed.to_f32()*dt
+    for i in 0u64..s.x.len() {
+        let x = s.x[i]
+        let y = s.y[i]
+        let (u,v) = air.sample(x,y)
+        let (a,b) = air.sample(x+u*half,y+v*half)
+        s.x[i] = x+a*dt
+        s.y[i] = y+b*dt
+        if air.blocked(s.x[i],s.y[i]) { s.mass[i] = 0.0f32; if i>0u64 { s.mass[i-1] = 0.0f32 } }
+    }
+    s.nx.clear()
+    s.ny.clear()
+    s.nm.clear()
+    s.next.clear()
+    for k in 0u64..s.first.len()-1 {
+        s.next.push(s.nx.len())
+        let from = s.first[k]
+        let to = s.first[k+1]
+        if from==to { continue }
+        // The nozzle stays put and lets out a new length of smoke.
+        s.put(s.rake,s.level[k],supply)
+        let held = supply
+        for i in from..to {
+            let x = s.x[i]
+            let y = s.y[i]
+            let m = s.mass[i]
+            if x>s.end && held==0.0f32 && m==0.0f32 { continue }
+            if i+1>=to { if held>0.0f32 { s.put(x,y,0.0f32) }; break }
+            let dx = s.x[i+1]-x
+            let dy = s.y[i+1]-y
+            let l = std.f32.sqrt(dx*dx+dy*dy)
+            if m==0.0f32 {
+                if held>0.0f32 { s.put(x,y,0.0f32) }
+                held = 0.0f32
+                continue
+            }
+            // Leave out a point between two short segments and keep its smoke.
+            if i>from+1 && held>0.0f32 && l<SHORT {
+                let n = s.nm.len()-1
+                let ax = x-s.nx[n]
+                let ay = y-s.ny[n]
+                if ax*ax+ay*ay<SHORT*SHORT { s.nm[n] = s.nm[n]+m; held = s.nm[n]; continue }
+            }
+            if m<THIN*l || x>s.end || l>40.0f32 {
+                if held>0.0f32 { s.put(x,y,0.0f32) }
+                held = 0.0f32
+                continue
+            }
+            if l>LONG && s.nx.len()<MOST {
+                s.put(x,y,m*0.5f32)
+                s.put(x+dx*0.5f32,y+dy*0.5f32,m*0.5f32)
+            } else { s.put(x,y,m) }
+            held = m
+        }
+    }
+    s.next.push(s.nx.len())
+    std.mem.swap(mut s.x,mut s.nx)
+    std.mem.swap(mut s.y,mut s.ny)
+    std.mem.swap(mut s.mass,mut s.nm)
+    std.mem.swap(mut s.first,mut s.next)
+}
+
+/// Place of a dot of light between pixels.
+const SUB: u64 = 16u64
+/// Light that gives full white. A line in calm air has a little over half of it.
+const FULL: f64 = 0.75
+
+/// Light gathered from the smoke, one number for each pixel of the stage.
+struct Exposure {
+    w: u64
+    h: u64
+    row: u64
+    flash: Vec<f32>
+    held: Vec<f32>
+    dots: Vec<f32>
+    /// Half the width of a dot: 2 or 4 pixels.
+    reach: u64
+    film: Vec<u32>
+}
+
+fn Exposure.new(w: u64, h: u64, density: f64) -> Exposure {
+    let reach = if density>1.4 { 4u64 } else { 2u64 }
+    let wide = 2u64*reach
+    let row = (w+2u64*wide+3u64)/4u64*4u64
+    let size = row*(h+2u64*wide)
+    let spread = if reach==4u64 { 1.45 } else { 0.8 }
+    let dots: Vec<f32> = []
+    for i in 0u64..SUB {
+        let sum = 0.0
+        let line: Vec<f64> = []
+        for j in 0u64..wide {
+            let d = (j.to_f64()-(reach-1u64).to_f64()-(i.to_f64()+0.5)/SUB.to_f64())/spread
+            let v = std.f64.exp(-0.5*d*d)
+            line.push(v)
+            sum += v
+        }
+        for v in line { dots.push((v/sum).to_f32()) }
+    }
+    let film: Vec<u32> = []
+    for i in 0u64..1024u64 {
+        // The film answers to ratios of light, so thin smoke still shows.
+        let v = std.f64.ln(1.0+5.0*FULL*i.to_f64()/1023.0)/std.f64.ln(1.0+5.0*FULL)
+        let r = bm_folio.ramp(6.0,252.0,v)
+        let g = bm_folio.ramp(8.0,246.0,std.f64.pow(v,1.03))
+        let b = bm_folio.ramp(9.0,232.0,std.f64.pow(v,1.08))
+        film.push(r.to_u32()|(g.to_u32()<<8u32)|(b.to_u32()<<16u32)|0xFF000000u32)
+    }
+    Exposure { w, h, row, flash: Vec.filled(size,0.0f32), held: Vec.filled(size,0.0f32), dots, reach, film }
+}
+
+/// Photograph the smoke. `share` is how much of the picture is new: 1 is a flash.
+fn Exposure.take(mut e: Exposure, s: Smoke, scale: f64, left: f64, bottom: f64, share: f64) {
+    for i in 0u64..e.flash.len() { e.flash[i] = 0.0f32 }
+    let k = scale.to_f32()
+    let lx = left.to_f32()
+    let base = bottom.to_f32()
+    let wide = 2u64*e.reach
+    let step = if e.reach==4u64 { 2.0f32 } else { 1.0f32 }
+    let right = e.w.to_f32()+2.0f32
+    let high = e.h.to_f32()+2.0f32
+    let gain = scale.to_f32()*(if e.reach==4u64 { 1.5f32 } else { 0.95f32 })
+    for i in 0u64..s.x.len() {
+        let m = s.mass[i]
+        if m==0.0f32 { continue }
+        let x0 = (s.x[i]-lx)*k
+        let y0 = (base-s.y[i])*k
+        let dx = (s.x[i+1]-lx)*k-x0
+        let dy = (base-s.y[i+1])*k-y0
+        let l = std.f32.sqrt(dx*dx+dy*dy)
+        let n = std.num.max(1u64,(l/step+0.7f32).to_u64())
+        let light = m*gain/n.to_f32()
+        let t = 1.0f32/n.to_f32()
+        for j in 0u64..n {
+            let u = (j.to_f32()+0.5f32)*t
+            let x = x0+dx*u
+            let y = y0+dy*u
+            if x < -1.0f32 || y < -1.0f32 || x>=right || y>=high { continue }
+            stamp(mut e.flash,e.dots,e.row,wide,x+wide.to_f32()-0.5f32,y+wide.to_f32()-0.5f32,light)
+        }
+    }
+    let a = std.simd.f32x4.splat(share.to_f32())
+    let i = 0u64
+    while i<e.held.len() {
+        let old = std.simd.f32x4.load_slice(e.held,i)
+        std.simd.f32x4.store_slice(old+(std.simd.f32x4.load_slice(e.flash,i)-old)*a,mut e.held,i)
+        i += 4u64
+    }
+}
+
+fn stamp(mut into: [f32], dots: [f32], row: u64, wide: u64, x: f32, y: f32, light: f32) {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let across = ((x-ix.to_f32())*SUB.to_f32()).to_u64()*wide
+    let down = ((y-iy.to_f32())*SUB.to_f32()).to_u64()*wide
+    let from = (iy+1u64-wide/2u64)*row+ix+1u64-wide/2u64
+    let first = std.simd.f32x4.load_slice(dots,across)
+    if wide==4u64 {
+        for r in 0u64..4u64 {
+            let at = from+r*row
+            let w = std.simd.f32x4.splat(dots[down+r]*light)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(into,at)+first*w,mut into,at)
+        }
+        return
+    }
+    let second = std.simd.f32x4.load_slice(dots,across+4u64)
+    for r in 0u64..8u64 {
+        let at = from+r*row
+        let w = std.simd.f32x4.splat(dots[down+r]*light)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(into,at)+first*w,mut into,at)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(into,at+4u64)+second*w,mut into,at+4u64)
+    }
+}
+
+/// Develop the picture into RGBA pixels, with its corner at (x,y).
+fn Exposure.print(e: Exposure, mut pixels: [u8], width: u64, height: u64, x: u64, y: u64) {
+    let across = std.num.min(e.w,width-std.num.min(width,x))
+    let down = std.num.min(e.h,height-std.num.min(height,y))
+    let edge = 2u64*e.reach
+    let gain = 1023.0f32/FULL.to_f32()
+    for r in 0u64..down {
+        let from = (r+edge)*e.row+edge
+        let into = ((y+r)*width+x)*4u64
+        for c in 0u64..across {
+            let v = std.f32.min(1023.0f32,e.held[from+c]*gain).to_u64()
+            std.bytes.store_u32_le_slice(mut pixels,into+c*4u64,e.film[v])
+        }
+    }
+}
