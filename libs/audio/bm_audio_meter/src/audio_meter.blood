@@ -11,8 +11,11 @@ pub const RTA_BAND_COUNT: u64 = 30u64
 pub const MOMENTARY_HOPS: u64 = 4u64
 /// 100 ms steps in a 3 s short-term window.
 pub const SHORT_TERM_HOPS: u64 = 30u64
-/// Channel limit of the checked constructors. Above 5.1 the interleave order, and so the weights, is ambiguous.
+/// Channel limit of the checked constructors. Above 5.1 the interleave order varies between formats: state the
+/// weights with `new_with_weights`.
 pub const MAX_CHECKED_CHANNELS: u64 = 6u64
+/// Most channels one meter holds.
+pub const MAX_CHANNELS: u64 = 16u64
 
 priv const PI_F64: f64 = 3.141592653589793f64
 priv const TAU_F64: f64 = 6.283185307179586f64
@@ -311,22 +314,31 @@ priv fn iso_third_octave_centers() -> Vec<f64> {
     c
 }
 
+/// Loudness weight of a loudspeaker by direction in degrees, from ITU-R BS.1770-4 Annex 3, Table 4.
+/// LFE channels are not part of the table; they weigh zero.
+pub fn position_weight(azimuth_deg: f64, elevation_deg: f64) -> f64 {
+    let az = abs_f64(azimuth_deg)
+    if abs_f64(elevation_deg) < 30.0f64 && az >= 60.0f64 && az <= 120.0f64 { 1.41f64 } else { 1.0f64 }
+}
+
+// Channel order is that of WAVE files:
+//   4  L R Ls Rs
+//   5  L R C Ls Rs
+//   6  L R C LFE Ls Rs
+//   7  L R C LFE Cb Lss Rss
+//   8+ L R C LFE Lb Rb Lss Rss, then height channels
+// In 5.1 the surrounds stand at 110 degrees and are weighted. In 7.1 the side pair (90) is, the back pair (135) is not.
 priv fn channel_weight(channels: u64, ch: u64) -> f64 {
-    if channels <= 3u64 {
-        1.0f64
-    } else if channels == 4u64 {
-        if ch >= 2u64 { 1.41f64 } else { 1.0f64 }
-    } else if channels == 5u64 {
-        if ch >= 3u64 { 1.41f64 } else { 1.0f64 }
-    } else {
-        if ch == 3u64 {
-            0.0f64
-        } else if ch == 4u64 || ch == 5u64 {
-            1.41f64
-        } else {
-            1.0f64
-        }
+    if channels >= 6u64 && ch == 3u64 { return 0.0f64 }
+    let surround = match channels {
+        0u64 | 1u64 | 2u64 | 3u64 => false
+        4u64 => ch >= 2u64
+        5u64 => ch >= 3u64
+        6u64 => ch >= 4u64
+        7u64 => ch >= 5u64
+        _ => ch == 6u64 || ch == 7u64
     }
+    if surround { 1.41f64 } else { 1.0f64 }
 }
 
 priv fn insertion_sort_f64(mut vals: Vec<f64>) {
@@ -506,7 +518,7 @@ pub fn TruePeakMeter.process_sample_f64(mut m: TruePeakMeter, sample: f64) -> f6
     let newest = m.write_pos + FIR_TAPS
     m.history[m.write_pos] = x
     m.history[newest] = x
-    let local_peak: f64 = sp
+    let local_peak = sp
     for p in 0u64..FIR_PHASES {
         let base = p * FIR_TAPS
         let acc: f64 = 0.0f64
@@ -531,8 +543,34 @@ pub fn TruePeakMeter.process_block(mut m: TruePeakMeter, samples: [f32]) -> f32 
     peak
 }
 
+/// Highest true peak the interpolator has fully passed. It trails the input by about eight samples; for audio that
+/// ends here use `final_true_peak_dbtp`.
 pub fn TruePeakMeter.max_true_peak_dbtp(m: TruePeakMeter) -> f64 {
     amp_to_db(m.max_true_peak)
+}
+
+/// Linear true peak if the audio ended now: the interpolator is run on over silence. `m` is not changed.
+priv fn final_peak(m: TruePeakMeter) -> f64 {
+    let newest = if m.write_pos == 0u64 { 2u64 * FIR_TAPS - 1u64 } else { m.write_pos + FIR_TAPS - 1u64 }
+    let peak = m.max_true_peak
+    for ahead in 1u64..FIR_TAPS {
+        for p in 0u64..FIR_PHASES {
+            let acc = 0.0f64
+            for k in ahead..FIR_TAPS {
+                acc += m.coeffs[p * FIR_TAPS + k] * m.history[newest + ahead - k]
+            }
+            let mag = abs_f64(finite_f64(acc, 0.0f64))
+            if mag > peak { peak = mag }
+        }
+    }
+    peak
+}
+
+/// True peak if the audio ended now, including peaks between and after the last samples. Reading it does not
+/// disturb the meter, so more audio can follow. In mid-stream it can read above `max_true_peak_dbtp` and fall
+/// back later, because cutting a waveform short adds overshoot of its own.
+pub fn TruePeakMeter.final_true_peak_dbtp(m: TruePeakMeter) -> f64 {
+    amp_to_db(final_peak(m))
 }
 
 pub fn TruePeakMeter.sample_peak_dbfs(m: TruePeakMeter) -> f64 {
@@ -548,14 +586,36 @@ pub fn TruePeakMeter.reset(mut m: TruePeakMeter) {
     m.max_sample_peak = 0.0f64
 }
 
+/// Meter for 1 to 16 channels in WAVE order (7.1 is L R C LFE Lb Rb Lss Rss, height channels after that).
+/// For any other order use `new_with_weights`.
 pub fn LoudnessMeter.new(sample_rate: f64, channels: u64) -> LoudnessMeter {
-    let fs = sanitize_sr(sample_rate)
-    let ch_count = if channels == 0u64 { 1u64 } else if channels > 16u64 { 16u64 } else { channels }
+    let ch_count = if channels == 0u64 { 1u64 } else if channels > MAX_CHANNELS { MAX_CHANNELS } else { channels }
     let weights: Vec<f64> = Vec.with_capacity<f64>(ch_count)
-    let filters: Vec<KWeightFilter> = Vec.with_capacity<KWeightFilter>(ch_count)
-    let peak_meters: Vec<TruePeakMeter> = Vec.with_capacity<TruePeakMeter>(ch_count)
     for ch in 0u64..ch_count {
         weights.push(channel_weight(ch_count, ch))
+    }
+    build_meter(sample_rate, weights)
+}
+
+/// Meter with one loudness weight per interleaved channel: `position_weight` of its loudspeaker, or zero for an LFE.
+/// Refuses rates outside 8..384 kHz, more than 16 channels, and negative or non-finite weights.
+pub fn LoudnessMeter.new_with_weights(sample_rate: u64, weights: [f64]) -> Result<LoudnessMeter, LufsError> {
+    if sample_rate < 8000u64 || sample_rate > 384000u64 { return .Err(.InvalidSampleRate) }
+    if weights.len() == 0u64 || weights.len() > MAX_CHANNELS { return .Err(.InvalidChannelCount) }
+    let own: Vec<f64> = Vec.with_capacity<f64>(weights.len())
+    for i in 0u64..weights.len() {
+        if !std.f64.is_finite(weights[i]) || weights[i] < 0.0f64 { return .Err(.NonFiniteInput) }
+        own.push(weights[i])
+    }
+    .Ok(build_meter(sample_rate.to_f64(), own))
+}
+
+priv fn build_meter(sample_rate: f64, weights: Vec<f64>) -> LoudnessMeter {
+    let fs = sanitize_sr(sample_rate)
+    let ch_count = weights.len()
+    let filters: Vec<KWeightFilter> = Vec.with_capacity<KWeightFilter>(ch_count)
+    let peak_meters: Vec<TruePeakMeter> = Vec.with_capacity<TruePeakMeter>(ch_count)
+    for _ch in 0u64..ch_count {
         filters.push(KWeightFilter.new(fs))
         peak_meters.push(TruePeakMeter.new())
     }
@@ -566,7 +626,7 @@ pub fn LoudnessMeter.new(sample_rate: f64, channels: u64) -> LoudnessMeter {
         total_frames: 0u64
         slice_end_frame: slice_end(fs, 0u64)
         slice_energy_acc: 0.0f64
-        weights: weights
+        weights: weights.clone()
         filters: filters
         peak_meters: peak_meters
         slice_ring: Vec.filled<f64>(SHORT_TERM_SLICES, 0.0f64)
@@ -783,6 +843,7 @@ pub fn LoudnessMeter.sample_peak_dbfs(m: LoudnessMeter) -> f64 {
     best
 }
 
+/// Highest true peak so far. It trails the input by about eight samples; `report` includes them.
 pub fn LoudnessMeter.true_peak_dbtp(m: LoudnessMeter) -> f64 {
     let best = MIN_DB
     for ch in 0u64..m.peak_meters.len() {
@@ -792,14 +853,27 @@ pub fn LoudnessMeter.true_peak_dbtp(m: LoudnessMeter) -> f64 {
     best
 }
 
+/// True peak if the audio ended now. See `TruePeakMeter.final_true_peak_dbtp`.
+pub fn LoudnessMeter.final_true_peak_dbtp(m: LoudnessMeter) -> f64 {
+    let best = MIN_DB
+    for ch in 0u64..m.peak_meters.len() {
+        best = std.f64.max(best, m.peak_meters[ch].final_true_peak_dbtp())
+    }
+    best
+}
+
 priv fn level_or_neg_inf(db: f64) -> f64 {
     if db <= MIN_DB { -std.f64.INFINITY } else { db }
 }
 
-/// Snapshot of the current measurements.
+/// Measurements of the audio so far, taken as complete: the true peak includes the last samples.
+/// The meter can still be fed afterwards.
 pub fn LoudnessMeter.report(m: LoudnessMeter) -> LoudnessReport {
+    report_with_peak(m, m.final_true_peak_dbtp())
+}
+
+priv fn report_with_peak(m: LoudnessMeter, tp: f64) -> LoudnessReport {
     let (integrated, gated_count) = integrated_with_count(m)
-    let tp = m.true_peak_dbtp()
     LoudnessReport {
         sample_rate: std.f64.round(m.sample_rate).to_u64()
         channels: m.channels
@@ -829,9 +903,10 @@ pub fn LoudnessMeter.measure_buffer(
     .Ok(meter.report())
 }
 
-/// Checks the audio so far against `target`. Levels with nothing to measure read `MIN_DB`.
+/// Checks a running stream against `target`. Levels with nothing to measure read `MIN_DB`. The true peak is the
+/// running one; for finished audio use `report().check_compliance(target)`.
 pub fn LoudnessMeter.audit_compliance(m: LoudnessMeter, target: LoudnessTarget) -> ComplianceReport {
-    let status = m.report().check_compliance(target)
+    let status = report_with_peak(m, m.true_peak_dbtp()).check_compliance(target)
     let integrated = m.integrated_lufs()
     ComplianceReport {
         target: target
