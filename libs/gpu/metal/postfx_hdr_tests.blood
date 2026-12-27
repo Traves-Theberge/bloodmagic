@@ -1,0 +1,503 @@
+namespace metal
+
+priv fn pfx_rt_usage() -> TextureUsage {
+    TextureUsage { shader_read: true, shader_write: false, render_target: true }
+}
+
+priv fn pfx_f32_to_f16(x: f32) -> u16 {
+    let bits: u32 = x.to_bits()
+    let sign: u32 = (bits >> 16u32) & 0x8000u32
+    let exp: i32 = ((bits >> 23u32) & 0xffu32).to_i32() - 127i32
+    let mant: u32 = bits & 0x007fffffu32
+    if exp < -14i32 {
+        return sign.to_u16()
+    }
+    if exp > 15i32 {
+        return (sign | 0x7c00u32).to_u16()
+    }
+    let half_exp: u32 = (exp + 15i32).to_u32() << 10u32
+    let half_mant: u32 = (mant + 0x00001000u32) >> 13u32
+    if half_mant >= 1024u32 {
+        return (sign | (half_exp + 0x0400u32)).to_u16()
+    }
+    (sign | half_exp | half_mant).to_u16()
+}
+
+priv fn pfx_push_rgba16f(mut dst: Vec<u8>, r: f32, g: f32, b: f32, a: f32) {
+    dst.push_u16_le(pfx_f32_to_f16(r))
+    dst.push_u16_le(pfx_f32_to_f16(g))
+    dst.push_u16_le(pfx_f32_to_f16(b))
+    dst.push_u16_le(pfx_f32_to_f16(a))
+}
+
+priv fn pfx_set_rgba16f(mut dst: [u8], w: u64, x: u64, y: u64, r: f32, g: f32, b: f32, a: f32) {
+    let o: u64 = (y * w + x) * 8u64
+    let hr = pfx_f32_to_f16(r)
+    let hg = pfx_f32_to_f16(g)
+    let hb = pfx_f32_to_f16(b)
+    let ha = pfx_f32_to_f16(a)
+    dst[o] = (hr & 0xffu16).to_u8()
+    dst[o + 1u64] = (hr >> 8u16).to_u8()
+    dst[o + 2u64] = (hg & 0xffu16).to_u8()
+    dst[o + 3u64] = (hg >> 8u16).to_u8()
+    dst[o + 4u64] = (hb & 0xffu16).to_u8()
+    dst[o + 5u64] = (hb >> 8u16).to_u8()
+    dst[o + 6u64] = (ha & 0xffu16).to_u8()
+    dst[o + 7u64] = (ha >> 8u16).to_u8()
+}
+
+priv fn pfx_read_fp16_bits(src: [u8], w: u64, x: u64, y: u64) -> u16 {
+    let o: u64 = (y * w + x) * 8u64
+    src[o].to_u16() | (src[o + 1u64].to_u16() << 8u16)
+}
+
+priv fn pfx_pack_f32s(vals: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(vals.len() * 4u64)
+    for v in vals {
+        out.push_u32_le(v.to_bits())
+    }
+    out
+}
+
+priv fn pfx_expected_srgb_u8(x: f32) -> i32 {
+    let c = if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+    let s = if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        (1.055 * std.f64.pow(c.to_f64(), 1.0 / 2.4) - 0.055).to_f32()
+    }
+    (s * 255.0f32 + 0.5f32).to_i32()
+}
+
+priv fn pfx_abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+test "bm_postfx MSL glare_angle=0 vs pi/4 rotates anamorphic streak energy" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_POSTFX_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("postfx_hdr_vs_quad")?
+        defer vs.close()
+        let fs_glare = lib.new_function("postfx_hdr_fs_anamorphic_glare")?
+        defer fs_glare.close()
+        let pipe = dev.new_render_pipeline(vs, fs_glare, [.Rgba32Float], .None, 1, .Opaque, false)?
+        defer pipe.close()
+        let samp = dev.new_sampler(.Linear, .ClampToEdge)?
+        defer samp.close()
+
+        let dim: u64 = 64
+        let src = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Shared)?
+        defer src.close()
+        let rt_only = TextureUsage { shader_read: false, shader_write: false, render_target: true }
+        let out_h = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba32Float, rt_only, .Private)?
+        defer out_h.close()
+        let out_d = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba32Float, rt_only, .Private)?
+        defer out_d.close()
+        let bpr: u64 = dim * 16u64
+        let buf_bytes: u64 = bpr * dim
+        let buf_h = dev.new_buffer(buf_bytes)?
+        defer buf_h.close()
+        let buf_d = dev.new_buffer(buf_bytes)?
+        defer buf_d.close()
+
+        let src_bytes: Vec<u8> = Vec.with_capacity<u8>(dim * dim * 8u64)
+        for y in 0u64..dim {
+            for x in 0u64..dim {
+                let hot = x >= 31u64 && x <= 33u64 && y >= 31u64 && y <= 33u64
+                if hot {
+                    pfx_push_rgba16f(mut src_bytes, 16.0f32, 16.0f32, 16.0f32, 1.0f32)
+                } else {
+                    pfx_push_rgba16f(mut src_bytes, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                }
+            }
+        }
+        src.write(src_bytes)?
+
+        let inv: f32 = 1.0f32 / dim.to_f32()
+        let p_h = pfx_pack_f32s(bm_postfx.pack_postfx_pass_params(inv, inv, 1.0f32, 1.0f32, 0.0f32))
+        let p_d = pfx_pack_f32s(bm_postfx.pack_postfx_pass_params(inv, inv, 1.0f32, 1.0f32, 0.78539816f32))
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc_h = cb.render_encoder(
+            [ColorAttachment { texture: out_h, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 }],
+            .None,
+        )?
+        enc_h.set_pipeline(pipe)?
+        enc_h.set_fragment_texture(0, src)?
+        enc_h.set_fragment_sampler(0, samp)?
+        enc_h.set_fragment_bytes(1, p_h)?
+        enc_h.draw(.Triangle, 0, 3, 1)?
+        enc_h.end()?
+        enc_h.close()
+
+        let enc_d = cb.render_encoder(
+            [ColorAttachment { texture: out_d, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 }],
+            .None,
+        )?
+        enc_d.set_pipeline(pipe)?
+        enc_d.set_fragment_texture(0, src)?
+        enc_d.set_fragment_sampler(0, samp)?
+        enc_d.set_fragment_bytes(1, p_d)?
+        enc_d.draw(.Triangle, 0, 3, 1)?
+        enc_d.end()?
+        enc_d.close()
+
+        let blit = cb.blit_encoder()?
+        blit.copy_texture_to_buffer(out_h, buf_h, 0, bpr, buf_bytes, dim, dim)?
+        blit.copy_texture_to_buffer(out_d, buf_d, 0, bpr, buf_bytes, dim, dim)?
+        blit.end()?
+        blit.close()
+        cb.commit()?
+        cb.wait()?
+
+        let px_h: [f32; 16384] = [0.0; 16384]
+        let px_d: [f32; 16384] = [0.0; 16384]
+        buf_h.read_f32(0, mut px_h)?
+        buf_d.read_f32(0, mut px_d)?
+
+        let horiz_0: f32 = 0.0f32
+        let horiz_45: f32 = 0.0f32
+        for dx in 4u64..15u64 {
+            let i = (32u64 * dim + (32u64 + dx)) * 4u64
+            horiz_0 = horiz_0 + px_h[i]
+            horiz_45 = horiz_45 + px_d[i]
+        }
+        let diag_0: f32 = 0.0f32
+        let diag_45: f32 = 0.0f32
+        for d in 4u64..12u64 {
+            let i = ((32u64 + d) * dim + (32u64 + d)) * 4u64
+            diag_0 = diag_0 + px_h[i]
+            diag_45 = diag_45 + px_d[i]
+        }
+        assert horiz_0 > 1.0f32
+        assert diag_45 > 1.0f32
+        assert horiz_0 > diag_0 * 5.0f32
+        assert diag_45 > horiz_45 * 5.0f32
+        assert diag_45 > diag_0 * 5.0f32
+        ()
+    }
+}
+
+test "bm_postfx MSL r8unorm bloom_mask and receiver_mask suppress protected UI bleed" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_POSTFX_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("postfx_hdr_vs_quad")?
+        defer vs.close()
+        let fs_pre = lib.new_function("postfx_hdr_fs_prefilter")?
+        defer fs_pre.close()
+        let fs_down = lib.new_function("postfx_hdr_fs_kawase_down")?
+        defer fs_down.close()
+        let fs_up = lib.new_function("postfx_hdr_fs_kawase_up")?
+        defer fs_up.close()
+        let fs_glare = lib.new_function("postfx_hdr_fs_anamorphic_glare")?
+        defer fs_glare.close()
+        let fs_comp = lib.new_function("postfx_hdr_fs_composite")?
+        defer fs_comp.close()
+
+        let p_pre = dev.new_render_pipeline(vs, fs_pre, [.Rgba16Float], .None, 1, .Opaque, false)?
+        defer p_pre.close()
+        let p_down = dev.new_render_pipeline(vs, fs_down, [.Rgba16Float], .None, 1, .Opaque, false)?
+        defer p_down.close()
+        let p_up = dev.new_render_pipeline(vs, fs_up, [.Rgba16Float], .None, 1, .Additive, false)?
+        defer p_up.close()
+        let p_glare = dev.new_render_pipeline(vs, fs_glare, [.Rgba16Float], .None, 1, .Opaque, false)?
+        defer p_glare.close()
+        let p_comp = dev.new_render_pipeline(vs, fs_comp, [.Rgba8Unorm], .None, 1, .Opaque, false)?
+        defer p_comp.close()
+        let samp = dev.new_sampler(.Linear, .ClampToEdge)?
+        defer samp.close()
+
+        let dim: u64 = 32
+        let half: u64 = 16
+        let src = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Shared)?
+        defer src.close()
+        let mask = dev.new_texture_2d_ex(dim, dim, 1, 1, .R8Unorm, pfx_rt_usage(), .Shared)?
+        defer mask.close()
+        let pref = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Shared)?
+        defer pref.close()
+        let down = dev.new_texture_2d_ex(half, half, 1, 1, .Rgba16Float, pfx_rt_usage(), .Private)?
+        defer down.close()
+        let bloom = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Private)?
+        defer bloom.close()
+        let out_sup = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba8Unorm, pfx_rt_usage(), .Shared)?
+        defer out_sup.close()
+        let out_unsup = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba8Unorm, pfx_rt_usage(), .Shared)?
+        defer out_unsup.close()
+
+        let src_bytes: Vec<u8> = Vec.with_capacity<u8>(dim * dim * 8u64)
+        let mask_bytes: Vec<u8> = Vec.with_capacity<u8>(dim * dim)
+        for y in 0u64..dim {
+            for x in 0u64..dim {
+                let is_alert = x >= 6u64 && x <= 9u64 && y >= 8u64 && y <= 23u64
+                let is_decoy = x >= 24u64 && x <= 27u64 && y >= 8u64 && y <= 23u64
+                let is_prot_ui = x >= 11u64 && x <= 14u64 && y >= 12u64 && y <= 19u64
+                if is_alert {
+                    pfx_push_rgba16f(mut src_bytes, 12.0f32, 1.0f32, 0.2f32, 1.0f32)
+                    mask_bytes.push(255u8)
+                } else if is_decoy {
+                    pfx_push_rgba16f(mut src_bytes, 12.0f32, 12.0f32, 12.0f32, 1.0f32)
+                    mask_bytes.push(0u8)
+                } else if is_prot_ui {
+                    pfx_push_rgba16f(mut src_bytes, 0.02f32, 0.02f32, 0.02f32, 1.0f32)
+                    mask_bytes.push(0u8)
+                } else {
+                    pfx_push_rgba16f(mut src_bytes, 0.02f32, 0.02f32, 0.02f32, 1.0f32)
+                    mask_bytes.push(255u8)
+                }
+            }
+        }
+        src.write(src_bytes)?
+        mask.write(mask_bytes)?
+
+        let inv: f32 = 1.0f32 / dim.to_f32()
+        let inv_h: f32 = 1.0f32 / half.to_f32()
+        let u_mrt = pfx_pack_f32s([
+            0.0, 32.0, 32.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+            1.0, 1.0, 0.0, 1.0,
+            0.0, 0.0, 1.0, 21.0,
+        ])
+        let u_sup = pfx_pack_f32s([
+            0.0, 32.0, 32.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+            1.0, 1.0, 0.0, 1.0,
+            0.0, 0.0, 1.0, 61.0,
+        ])
+        let pp_full = pfx_pack_f32s(bm_postfx.pack_postfx_pass_params(inv, inv, 1.0f32, 1.0f32, 0.0f32))
+        let pp_up = pfx_pack_f32s(bm_postfx.pack_postfx_pass_params(inv_h, inv_h, 2.0f32, 0.5f32, 0.0f32))
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let e1 = cb.render_encoder([ColorAttachment { texture: pref, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e1.set_pipeline(p_pre)?
+        e1.set_fragment_texture(0, src)?
+        e1.set_fragment_texture(2, mask)?
+        e1.set_fragment_sampler(0, samp)?
+        e1.set_fragment_bytes(0, u_mrt)?
+        e1.set_fragment_bytes(1, pp_full)?
+        e1.draw(.Triangle, 0, 3, 1)?
+        e1.end()?
+        e1.close()
+
+        let e2 = cb.render_encoder([ColorAttachment { texture: down, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e2.set_pipeline(p_down)?
+        e2.set_fragment_texture(0, pref)?
+        e2.set_fragment_sampler(0, samp)?
+        e2.set_fragment_bytes(1, pp_full)?
+        e2.draw(.Triangle, 0, 3, 1)?
+        e2.end()?
+        e2.close()
+
+        let e3 = cb.render_encoder([ColorAttachment { texture: bloom, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e3.set_pipeline(p_glare)?
+        e3.set_fragment_texture(0, pref)?
+        e3.set_fragment_sampler(0, samp)?
+        e3.set_fragment_bytes(1, pp_full)?
+        e3.draw(.Triangle, 0, 3, 1)?
+        e3.set_pipeline(p_up)?
+        e3.set_fragment_texture(0, down)?
+        e3.set_fragment_sampler(0, samp)?
+        e3.set_fragment_bytes(1, pp_up)?
+        e3.draw(.Triangle, 0, 3, 1)?
+        e3.end()?
+        e3.close()
+
+        let e4 = cb.render_encoder([ColorAttachment { texture: out_sup, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e4.set_pipeline(p_comp)?
+        e4.set_fragment_texture(0, src)?
+        e4.set_fragment_texture(1, bloom)?
+        e4.set_fragment_texture(2, mask)?
+        e4.set_fragment_sampler(0, samp)?
+        e4.set_fragment_bytes(0, u_sup)?
+        e4.draw(.Triangle, 0, 3, 1)?
+        e4.end()?
+        e4.close()
+
+        let e5 = cb.render_encoder([ColorAttachment { texture: out_unsup, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e5.set_pipeline(p_comp)?
+        e5.set_fragment_texture(0, src)?
+        e5.set_fragment_texture(1, bloom)?
+        e5.set_fragment_texture(2, mask)?
+        e5.set_fragment_sampler(0, samp)?
+        e5.set_fragment_bytes(0, u_mrt)?
+        e5.draw(.Triangle, 0, 3, 1)?
+        e5.end()?
+        e5.close()
+
+        cb.commit()?
+        cb.wait()?
+
+        let pref_px: [u8; 8192] = [0; 8192]
+        pref.read(mut pref_px)?
+        // Masked decoy at (25, 16) must extract zero; emissive alert at (7, 16) must extract > 1.0 (fp16 0x3C00).
+        assert pfx_read_fp16_bits(pref_px, dim, 25, 16) == 0u16
+        assert pfx_read_fp16_bits(pref_px, dim, 7, 16) > 0x3c00u16
+
+        let sup_px: [u8; 4096] = [0; 4096]
+        let unsup_px: [u8; 4096] = [0; 4096]
+        out_sup.read(mut sup_px)?
+        out_unsup.read(mut unsup_px)?
+
+        let prot: u64 = (16u64 * dim + 12u64) * 4u64
+        let adj: u64 = (9u64 * dim + 12u64) * 4u64
+        let prot_sup_r: i32 = sup_px[prot].to_i32()
+        let prot_unsup_r: i32 = unsup_px[prot].to_i32()
+        let adj_sup_r: i32 = sup_px[adj].to_i32()
+        let adj_unsup_r: i32 = unsup_px[adj].to_i32()
+        // Protected UI pixel suppresses bloom bleed; adjacent unprotected pixel preserves emissive alert glow.
+        assert prot_unsup_r > prot_sup_r + 40i32
+        assert adj_sup_r > prot_sup_r + 40i32
+        assert pfx_abs_i32(adj_sup_r - adj_unsup_r) <= 2i32
+        ()
+    }
+}
+
+test "bm_postfx MSL split UI composite preserves sRGB text accuracy against AgX Punchy room" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_POSTFX_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("postfx_hdr_vs_quad")?
+        defer vs.close()
+        let fs_split = lib.new_function("postfx_hdr_fs_split_composite")?
+        defer fs_split.close()
+        let fs_agx = lib.new_function("postfx_hdr_fs_composite")?
+        defer fs_agx.close()
+
+        let p_split = dev.new_render_pipeline(vs, fs_split, [.Rgba8Unorm], .None, 1, .Opaque, false)?
+        defer p_split.close()
+        let p_agx = dev.new_render_pipeline(vs, fs_agx, [.Rgba8Unorm], .None, 1, .Opaque, false)?
+        defer p_agx.close()
+        let samp = dev.new_sampler(.Linear, .ClampToEdge)?
+        defer samp.close()
+
+        let dim: u64 = 32
+        let src = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Shared)?
+        defer src.close()
+        let bloom = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Shared)?
+        defer bloom.close()
+        let mask = dev.new_texture_2d_ex(dim, dim, 1, 1, .R8Unorm, pfx_rt_usage(), .Shared)?
+        defer mask.close()
+        let ui = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba16Float, pfx_rt_usage(), .Shared)?
+        defer ui.close()
+        let out_split = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba8Unorm, pfx_rt_usage(), .Shared)?
+        defer out_split.close()
+        let out_agx = dev.new_texture_2d_ex(dim, dim, 1, 1, .Rgba8Unorm, pfx_rt_usage(), .Shared)?
+        defer out_agx.close()
+
+        let src_bytes: [u8; 8192] = [0; 8192]
+        let bloom_bytes: [u8; 8192] = [0; 8192]
+        let mask_bytes: [u8; 1024] = [255; 1024]
+        let ui_bytes: [u8; 8192] = [0; 8192]
+        for y in 0u64..dim {
+            for x in 0u64..dim {
+                pfx_set_rgba16f(mut src_bytes, dim, x, y, 4.0f32, 1.5f32, 0.5f32, 1.0f32)
+                pfx_set_rgba16f(mut bloom_bytes, dim, x, y, 0.6f32, 0.15f32, 0.02f32, 0.0f32)
+                pfx_set_rgba16f(mut ui_bytes, dim, x, y, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                if x >= 18u64 && x <= 21u64 && y >= 4u64 && y <= 9u64 {
+                    pfx_set_rgba16f(mut ui_bytes, dim, x, y, 0.85f32, 0.04f32, 0.04f32, 1.0f32)
+                    pfx_set_rgba16f(mut bloom_bytes, dim, x, y, 2.0f32, 2.0f32, 2.0f32, 0.0f32)
+                    mask_bytes[y * dim + x] = 0u8
+                } else if x >= 18u64 && x <= 21u64 && y >= 12u64 && y <= 17u64 {
+                    pfx_set_rgba16f(mut ui_bytes, dim, x, y, 0.90f32, 0.55f32, 0.03f32, 1.0f32)
+                    pfx_set_rgba16f(mut bloom_bytes, dim, x, y, 2.0f32, 2.0f32, 2.0f32, 0.0f32)
+                    mask_bytes[y * dim + x] = 0u8
+                } else if x >= 18u64 && x <= 21u64 && y >= 20u64 && y <= 25u64 {
+                    pfx_set_rgba16f(mut ui_bytes, dim, x, y, 0.04f32, 0.72f32, 0.90f32, 1.0f32)
+                    pfx_set_rgba16f(mut bloom_bytes, dim, x, y, 2.0f32, 2.0f32, 2.0f32, 0.0f32)
+                    mask_bytes[y * dim + x] = 0u8
+                } else if x >= 24u64 && x <= 27u64 && y >= 4u64 && y <= 9u64 {
+                    pfx_set_rgba16f(mut ui_bytes, dim, x, y, 0.65f32, 0.04f32, 0.04f32, 1.0f32)
+                    pfx_set_rgba16f(mut bloom_bytes, dim, x, y, 0.5f32, 0.05f32, 0.0f32, 0.0f32)
+                    mask_bytes[y * dim + x] = 255u8
+                }
+            }
+        }
+        src.write(src_bytes)?
+        bloom.write(bloom_bytes)?
+        mask.write(mask_bytes)?
+        ui.write(ui_bytes)?
+
+        // AgX Punchy + MRT bloom mask + receiver_mask + active CRT mask & film grain.
+        let u = pfx_pack_f32s([
+            1.25, 32.0, 32.0, 1.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.8, 1.0, 0.0, 1.0,
+            0.05, 0.15, 1.0, 61.0,
+        ])
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let e1 = cb.render_encoder([ColorAttachment { texture: out_split, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e1.set_pipeline(p_split)?
+        e1.set_fragment_texture(0, src)?
+        e1.set_fragment_texture(1, bloom)?
+        e1.set_fragment_texture(2, mask)?
+        e1.set_fragment_texture(3, ui)?
+        e1.set_fragment_sampler(0, samp)?
+        e1.set_fragment_bytes(0, u)?
+        e1.draw(.Triangle, 0, 3, 1)?
+        e1.end()?
+        e1.close()
+
+        let e2 = cb.render_encoder([ColorAttachment { texture: out_agx, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 1.0 }], .None)?
+        e2.set_pipeline(p_agx)?
+        e2.set_fragment_texture(0, src)?
+        e2.set_fragment_texture(1, bloom)?
+        e2.set_fragment_texture(2, mask)?
+        e2.set_fragment_sampler(0, samp)?
+        e2.set_fragment_bytes(0, u)?
+        e2.draw(.Triangle, 0, 3, 1)?
+        e2.end()?
+        e2.close()
+
+        cb.commit()?
+        cb.wait()?
+
+        let split_px: [u8; 4096] = [0; 4096]
+        let agx_px: [u8; 4096] = [0; 4096]
+        out_split.read(mut split_px)?
+        out_agx.read(mut agx_px)?
+
+        let samples_x: [u64; 3] = [20, 20, 20]
+        let samples_y: [u64; 3] = [6, 14, 22]
+        let exp_r: [f32; 3] = [0.85, 0.90, 0.04]
+        let exp_g: [f32; 3] = [0.04, 0.55, 0.72]
+        let exp_b: [f32; 3] = [0.04, 0.03, 0.90]
+        for k in 0u64..3u64 {
+            let o: u64 = (samples_y[k] * dim + samples_x[k]) * 4u64
+            let er = pfx_expected_srgb_u8(exp_r[k])
+            let eg = pfx_expected_srgb_u8(exp_g[k])
+            let eb = pfx_expected_srgb_u8(exp_b[k])
+            assert pfx_abs_i32(split_px[o].to_i32() - er) <= 2i32
+            assert pfx_abs_i32(split_px[o + 1u64].to_i32() - eg) <= 2i32
+            assert pfx_abs_i32(split_px[o + 2u64].to_i32() - eb) <= 2i32
+            assert split_px[o + 3u64] == 255u8
+        }
+
+        // Room pixel matches AgX Punchy composite and stays highlight-compressed (< 255).
+        let room: u64 = (16u64 * dim + 4u64) * 4u64
+        assert split_px[room] == agx_px[room]
+        assert split_px[room + 1u64] == agx_px[room + 1u64]
+        assert split_px[room + 2u64] == agx_px[room + 2u64]
+        assert split_px[room] < 255u8 && split_px[room + 1u64] > 0u8 && split_px[room + 2u64] > 0u8
+
+        // Emissive alert border (mask=255) preserves bloom bleed above unbloomed 0.65 linear red.
+        let em: u64 = (6u64 * dim + 26u64) * 4u64
+        assert split_px[em].to_i32() > pfx_expected_srgb_u8(0.65f32) + 15i32
+        ()
+    }
+}
