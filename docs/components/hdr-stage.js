@@ -549,6 +549,519 @@ function resolveCurlParticlePreset(preset) {
   return [key, spec];
 }
 
+const MESH_PRESETS = Object.freeze({
+  torus_knot: { id: 0, segments: 72, rings: 20, subdivisions: 2, p: 2, q: 3, radius: 0.78, tubeRadius: 0.2, height: 1.6 },
+  icosphere: { id: 1, segments: 32, rings: 16, subdivisions: 2, p: 2, q: 3, radius: 0.92, tubeRadius: 0.2, height: 1.84 },
+  lathe_column: { id: 2, segments: 48, rings: 32, subdivisions: 2, p: 2, q: 3, radius: 0.52, tubeRadius: 0.2, height: 1.95 },
+  ribbed_mask: { id: 3, segments: 36, rings: 32, subdivisions: 2, p: 2, q: 3, radius: 0.86, tubeRadius: 0.16, height: 1.85 },
+  wing_blade: { id: 4, segments: 40, rings: 20, subdivisions: 2, p: 2, q: 3, radius: 0.95, tubeRadius: 0.18, height: 2.05 },
+});
+
+const MESH_STAGE_WGSL = `
+struct MeshStageUniforms {
+  cam: vec4<f32>,
+  viewport: vec4<f32>,
+  key_dir_rough: vec4<f32>,
+  key_col_metal: vec4<f32>,
+  rim_dir_sss: vec4<f32>,
+  rim_col_rim: vec4<f32>,
+  base_col_bloom: vec4<f32>,
+  emissive_pad: vec4<f32>,
+  sss_col_pad: vec4<f32>,
+  micro: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_mesh: MeshStageUniforms;
+@group(0) @binding(1) var u_micro_samp: sampler;
+@group(0) @binding(2) var u_micro_map0: texture_2d<f32>;
+@group(0) @binding(3) var u_micro_map1: texture_2d<f32>;
+
+struct MeshVsIn {
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) tangent: vec4<f32>,
+  @location(3) uv: vec2<f32>,
+};
+
+struct MeshVsOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) world_pos: vec3<f32>,
+  @location(1) world_normal: vec3<f32>,
+  @location(2) world_tangent: vec4<f32>,
+  @location(3) uv: vec2<f32>,
+  @location(4) cam_pos: vec3<f32>,
+};
+
+@vertex fn vs_mesh(v: MeshVsIn) -> MeshVsOut {
+  let yaw = u_mesh.cam.x;
+  let pitch = clamp(u_mesh.cam.y, -1.45, 1.45);
+  let dist = max(u_mesh.cam.z, 0.5);
+  let fov = clamp(u_mesh.cam.w, 0.2, 2.2);
+  let aspect = max(u_mesh.viewport.x, 1e-4);
+  let cp = cos(pitch);
+  let sp = sin(pitch);
+  let sy = sin(yaw);
+  let cy = cos(yaw);
+  let cam_pos = vec3<f32>(sy * cp, sp, cy * cp) * dist;
+  let fwd = bm_safe_norm(-cam_pos);
+  let right = bm_safe_norm(cross(fwd, vec3<f32>(0.0, 1.0, 0.0)));
+  let up = bm_safe_norm(cross(right, fwd));
+  let rel = v.pos - cam_pos;
+  let vx = dot(rel, right);
+  let vy = dot(rel, up);
+  let vz = dot(rel, fwd);
+  let f = 1.0 / tan(fov * 0.5);
+  let near_z = 0.1;
+  let far_z = 100.0;
+  let cz = (far_z / (far_z - near_z)) * vz - (far_z * near_z) / (far_z - near_z);
+  var out: MeshVsOut;
+  out.position = vec4<f32>(vx * f / aspect, vy * f, cz, vz);
+  out.world_pos = v.pos;
+  out.world_normal = v.normal;
+  out.world_tangent = v.tangent;
+  out.uv = v.uv;
+  out.cam_pos = cam_pos;
+  return out;
+}
+
+@fragment fn fs_mesh(in: MeshVsOut) -> @location(0) vec4<f32> {
+  var n = bm_safe_norm(in.world_normal);
+  var rough = u_mesh.key_dir_rough.w;
+  var cavity_ao = clamp(0.65 + 0.35 * n.y, 0.35, 1.0);
+  if (u_mesh.micro.z > 0.5 && u_mesh.micro.x > 0.0) {
+    let ms = bm_sample_micro_detail(u_micro_map0, u_micro_map1, u_micro_samp, in.uv, max(u_mesh.micro.y, 0.25));
+    let tan_v = select(-in.world_tangent.xyz, in.world_tangent.xyz, in.world_tangent.w >= 0.0);
+    n = bm_perturb_normal_micro(n, tan_v, ms.normal_xy, u_mesh.micro.x);
+    cavity_ao = cavity_ao * mix(1.0, clamp(ms.ao, 0.08, 1.0), clamp(u_mesh.micro.x, 0.0, 1.0));
+    rough = clamp(mix(rough, ms.roughness, clamp(u_mesh.micro.x * 0.6, 0.0, 0.85)), 0.04, 1.0);
+  }
+  let lp = BmMeshLightParams(
+    in.cam_pos - in.world_pos,
+    u_mesh.key_dir_rough.xyz,
+    u_mesh.key_col_metal.xyz,
+    u_mesh.rim_dir_sss.xyz,
+    u_mesh.rim_col_rim.xyz,
+    u_mesh.base_col_bloom.xyz,
+    u_mesh.emissive_pad.xyz,
+    u_mesh.sss_col_pad.xyz,
+    rough,
+    u_mesh.key_col_metal.w,
+    u_mesh.rim_dir_sss.w,
+    u_mesh.rim_col_rim.w,
+    u_mesh.base_col_bloom.w,
+    cavity_ao
+  );
+  return vec4<f32>(bm_shade_pbr_sss(lp, n), 1.0);
+}
+`;
+
+function resolveMeshPreset(preset) {
+  if (typeof preset === "number" && Number.isInteger(preset) && preset >= 0 && preset <= 4) {
+    const entry = Object.entries(MESH_PRESETS).find(([, v]) => v.id === preset);
+    return [entry[0], entry[1]];
+  }
+  const key = String(preset ?? "torus_knot")
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase();
+  const spec = MESH_PRESETS[key];
+  if (!spec) throw new RangeError(`Unknown mesh preset: ${preset}`);
+  return [key, spec];
+}
+
+function msNorm3(x, y, z) {
+  const l2 = x * x + y * y + z * z;
+  if (!(l2 > 1e-12) || !Number.isFinite(l2)) return [0, 1, 0];
+  const inv = 1 / Math.sqrt(l2);
+  return [x * inv, y * inv, z * inv];
+}
+
+function msCross3(ax, ay, az, bx, by, bz) {
+  return [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
+}
+
+function msOrthoTangent(nx, ny, nz, tx, ty, tz) {
+  const d = tx * nx + ty * ny + tz * nz;
+  const rx = tx - nx * d, ry = ty - ny * d, rz = tz - nz * d;
+  if (rx * rx + ry * ry + rz * rz >= 1e-8) return msNorm3(rx, ry, rz);
+  const [ax, ay, az] = Math.abs(nx) > 0.9 ? [0, 0, 1] : [1, 0, 0];
+  const d2 = ax * nx + ay * ny + az * nz;
+  return msNorm3(ax - nx * d2, ay - ny * d2, az - nz * d2);
+}
+
+function msPushVert(verts, px, py, pz, nxi, nyi, nzi, txi, tyi, tzi, u, v) {
+  const [nx, ny, nz] = msNorm3(nxi, nyi, nzi);
+  const [tx, ty, tz] = msOrthoTangent(nx, ny, nz, txi, tyi, tzi);
+  verts.push(px, py, pz, nx, ny, nz, tx, ty, tz, 1, u, v);
+}
+
+function buildProceduralMeshData(opts = {}) {
+  const [preset, spec] = resolveMeshPreset(opts.preset ?? "torus_knot");
+  const segments = opts.segments === undefined ? spec.segments : Number(opts.segments);
+  if (!Number.isInteger(segments) || segments < 8 || segments > 256) {
+    throw new RangeError(`mesh segments must be an integer in 8..=256 (got ${opts.segments})`);
+  }
+  const rings = opts.rings === undefined ? spec.rings : Number(opts.rings);
+  if (!Number.isInteger(rings) || rings < 4 || rings > 128) {
+    throw new RangeError(`mesh rings must be an integer in 4..=128 (got ${opts.rings})`);
+  }
+  const subdivisions = opts.subdivisions === undefined ? spec.subdivisions : Number(opts.subdivisions);
+  if (!Number.isInteger(subdivisions) || subdivisions < 0 || subdivisions > 4) {
+    throw new RangeError(`mesh subdivisions must be an integer in 0..=4 (got ${opts.subdivisions})`);
+  }
+  const p = opts.p === undefined ? spec.p : Number(opts.p);
+  const q = opts.q === undefined ? spec.q : Number(opts.q);
+  if (!Number.isInteger(p) || p < 1 || p > 12 || !Number.isInteger(q) || q < 1 || q > 12) {
+    throw new RangeError(`mesh knot p,q must be integers in 1..=12 (got ${opts.p}, ${opts.q})`);
+  }
+  const radius = opts.radius === undefined ? spec.radius : Number(opts.radius);
+  if (!Number.isFinite(radius) || radius < 0.05 || radius > 4.0) {
+    throw new RangeError(`mesh radius must be in 0.05..=4.0 (got ${opts.radius})`);
+  }
+  const tubeRadius = opts.tubeRadius === undefined ? spec.tubeRadius : Number(opts.tubeRadius);
+  if (!Number.isFinite(tubeRadius) || tubeRadius < 0.02 || tubeRadius > 1.5 || (preset === "torus_knot" && tubeRadius >= radius)) {
+    throw new RangeError(`mesh tubeRadius must be in 0.02..=1.5 and < radius for torus_knot (got ${opts.tubeRadius})`);
+  }
+  const height = opts.height === undefined ? spec.height : Number(opts.height);
+  if (!Number.isFinite(height) || height < 0.1 || height > 6.0) {
+    throw new RangeError(`mesh height must be in 0.1..=6.0 (got ${opts.height})`);
+  }
+
+  const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+  const verts = [];
+  const idx = [];
+  const TAU = Math.PI * 2;
+
+  if (preset === "torus_knot") {
+    const knotPos = (t) => {
+      const r = (2 + Math.cos(q * t)) * radius * 0.4;
+      return [r * Math.cos(p * t), Math.sin(q * t) * radius * 0.52, r * Math.sin(p * t)];
+    };
+    const pts = [], tans = [], nrms = [];
+    for (let i = 0; i <= segments; i++) {
+      const t = (i / segments) * TAU;
+      pts.push(knotPos(t));
+      const a = knotPos(t - 0.001), b = knotPos(t + 0.001);
+      const ft = msNorm3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      tans.push(ft);
+      nrms.push(i === 0 ? msOrthoTangent(ft[0], ft[1], ft[2], 0, 1, 0) : msOrthoTangent(ft[0], ft[1], ft[2], nrms[i - 1][0], nrms[i - 1][1], nrms[i - 1][2]));
+    }
+    const nl = nrms[segments], n0 = nrms[0], t0 = tans[0];
+    const cr = msCross3(nl[0], nl[1], nl[2], n0[0], n0[1], n0[2]);
+    const twistErr = Math.atan2(cr[0] * t0[0] + cr[1] * t0[1] + cr[2] * t0[2], nl[0] * n0[0] + nl[1] * n0[1] + nl[2] * n0[2]);
+    const stride = rings + 1;
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments;
+      const ft = tans[i], b0 = nrms[i];
+      const ang = twistErr * u;
+      const k = msCross3(ft[0], ft[1], ft[2], b0[0], b0[1], b0[2]);
+      const fn = i === segments ? n0 : msNorm3(b0[0] * Math.cos(ang) + k[0] * Math.sin(ang), b0[1] * Math.cos(ang) + k[1] * Math.sin(ang), b0[2] * Math.cos(ang) + k[2] * Math.sin(ang));
+      const fb = msCross3(ft[0], ft[1], ft[2], fn[0], fn[1], fn[2]);
+      const cc = i === segments ? pts[0] : pts[i];
+      for (let j = 0; j <= rings; j++) {
+        const v = j / rings, phi = v * TAU, cp = Math.cos(phi), sp = Math.sin(phi);
+        const rnx = fn[0] * cp + fb[0] * sp, rny = fn[1] * cp + fb[1] * sp, rnz = fn[2] * cp + fb[2] * sp;
+        msPushVert(verts, cc[0] + rnx * tubeRadius, cc[1] + rny * tubeRadius, cc[2] + rnz * tubeRadius, rnx, rny, rnz, ft[0], ft[1], ft[2], u, v);
+      }
+    }
+    for (let i = 0; i < segments; i++) {
+      for (let j = 0; j < rings; j++) {
+        const i00 = i * stride + j, i01 = i00 + 1, i10 = (i + 1) * stride + j, i11 = i10 + 1;
+        idx.push(i00, i01, i11, i00, i11, i10);
+      }
+    }
+  } else if (preset === "icosphere") {
+    const phi = (1 + Math.sqrt(5)) * 0.5;
+    const raw = [
+      [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+      [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+      [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
+    ];
+    const pos = raw.map(([x, y, z]) => {
+      const n = msNorm3(x, y, z);
+      return [n[0] * radius, n[1] * radius, n[2] * radius];
+    });
+    let tris = [
+      0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11,
+      1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+      3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9,
+      4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1,
+    ];
+    for (let t = 0; t < tris.length; t += 3) {
+      const a = pos[tris[t]], b = pos[tris[t + 1]], c = pos[tris[t + 2]];
+      const cr = msCross3(b[0] - a[0], b[1] - a[1], b[2] - a[2], c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+      if (cr[0] * (a[0] + b[0] + c[0]) + cr[1] * (a[1] + b[1] + c[1]) + cr[2] * (a[2] + b[2] + c[2]) < 0) {
+        const tmp = tris[t + 1]; tris[t + 1] = tris[t + 2]; tris[t + 2] = tmp;
+      }
+    }
+    const cache = new Map();
+    const mid = (ia, ib) => {
+      const a = Math.min(ia, ib), b = Math.max(ia, ib);
+      const key = `${a}:${b}`;
+      if (cache.has(key)) return cache.get(key);
+      const pa = pos[a], pb = pos[b], n = msNorm3(pa[0] + pb[0], pa[1] + pb[1], pa[2] + pb[2]);
+      const id = pos.length;
+      pos.push([n[0] * radius, n[1] * radius, n[2] * radius]);
+      cache.set(key, id);
+      return id;
+    };
+    for (let s = 0; s < subdivisions; s++) {
+      const next = [];
+      for (let t = 0; t < tris.length; t += 3) {
+        const a = tris[t], b = tris[t + 1], c = tris[t + 2];
+        const ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+        next.push(a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca);
+      }
+      tris = next;
+    }
+    for (const [px, py, pz] of pos) {
+      const [nx, ny, nz] = msNorm3(px, py, pz);
+      msPushVert(verts, px, py, pz, nx, ny, nz, -nz, 0, nx, Math.atan2(nz, nx) / TAU + 0.5, Math.acos(clamp(ny, -1, 1)) / Math.PI);
+    }
+    idx.push(...tris);
+  } else if (preset === "lathe_column") {
+    const colPos = (u, v) => {
+      const theta = u * TAU;
+      let br = 1.08;
+      if (v < 0.08) br = 1.28 - (v / 0.08) * 0.14;
+      else if (v < 0.16) { const t = (v - 0.08) / 0.08; br = 1.14 - 0.24 * t + 0.08 * Math.sin(t * Math.PI); }
+      else if (v < 0.84) { const s = (v - 0.16) / 0.68; br = 0.9 - 0.16 * s + 0.06 * Math.sin(s * Math.PI); }
+      else if (v < 0.92) { const t = (v - 0.84) / 0.08; br = 0.74 + 0.34 * t - 0.06 * Math.sin(t * Math.PI); }
+      else br = 1.08 + ((v - 0.92) / 0.08) * 0.22;
+      const shaft = (v > 0.18 && v < 0.82) ? Math.sin(((v - 0.18) / 0.64) * Math.PI) : 0;
+      const fw = 0.5 + 0.5 * Math.cos(theta * 12);
+      const rad = radius * br * (1 - 0.085 * fw * fw * shaft);
+      return [rad * Math.cos(theta), (v - 0.5) * height, rad * Math.sin(theta)];
+    };
+    const stride = rings + 1;
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments;
+      for (let j = 0; j <= rings; j++) {
+        const v = j / rings;
+        const pp = colPos(u, v), u1 = colPos(u + 0.002, v), u0 = colPos(u - 0.002, v);
+        const v1 = colPos(u, clamp(v + 0.002, 0, 1)), v0 = colPos(u, clamp(v - 0.002, 0, 1));
+        const du = [u1[0] - u0[0], u1[1] - u0[1], u1[2] - u0[2]];
+        const dv = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        const n = msCross3(dv[0], dv[1], dv[2], du[0], du[1], du[2]);
+        msPushVert(verts, pp[0], pp[1], pp[2], n[0], n[1], n[2], du[0], du[1], du[2], u, v);
+      }
+    }
+    for (let i = 0; i < segments; i++) {
+      for (let j = 0; j < rings; j++) {
+        const i00 = i * stride + j, i01 = i00 + 1, i10 = (i + 1) * stride + j, i11 = i10 + 1;
+        idx.push(i00, i01, i11, i00, i11, i10);
+      }
+    }
+    const botC = verts.length / 12;
+    msPushVert(verts, 0, -0.5 * height, 0, 0, -1, 0, 1, 0, 0, 0.5, 0.5);
+    const botS = botC + 1;
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments, pp = colPos(u, 0);
+      msPushVert(verts, pp[0], pp[1], pp[2], 0, -1, 0, 1, 0, 0, 0.5 + 0.5 * Math.cos(u * TAU), 0.5 + 0.5 * Math.sin(u * TAU));
+    }
+    for (let i = 0; i < segments; i++) idx.push(botC, botS + i, botS + i + 1);
+    const topC = verts.length / 12;
+    msPushVert(verts, 0, 0.5 * height, 0, 0, 1, 0, 1, 0, 0, 0.5, 0.5);
+    const topS = topC + 1;
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments, pp = colPos(u, 1);
+      msPushVert(verts, pp[0], pp[1], pp[2], 0, 1, 0, 1, 0, 0, 0.5 + 0.5 * Math.cos(u * TAU), 0.5 + 0.5 * Math.sin(u * TAU));
+    }
+    for (let i = 0; i < segments; i++) idx.push(topC, topS + i + 1, topS + i);
+  } else if (preset === "ribbed_mask") {
+    const maskPos = (u, v) => {
+      const sx = u * 2 - 1, sy = v * 2 - 1;
+      const chin = 0.62 + 0.38 * (0.5 + 0.5 * sy);
+      const oval = Math.sqrt(clamp(1 - 0.32 * sy * sy, 0.16, 1));
+      const ang = sx * 1.18;
+      const x = radius * 0.85 * chin * oval * Math.sin(ang);
+      const y = sy * height * 0.5;
+      const dome = radius * 0.56 * Math.cos(ang) * Math.sqrt(clamp(1 - 0.42 * sy * sy, 0.12, 1));
+      const brow = 0.11 * radius * Math.exp(-((sy - 0.34) ** 2) * 28) * (1 - 0.4 * sx * sx);
+      const nose = 0.16 * radius * Math.exp(-(sx * sx) * 36) * Math.exp(-((sy - 0.04) ** 2) * 8);
+      const eye = -0.14 * radius * (Math.exp(-(((sx + 0.36) ** 2) + ((sy - 0.18) ** 2)) * 32) + Math.exp(-(((sx - 0.36) ** 2) + ((sy - 0.18) ** 2)) * 32));
+      const ribs = 0.042 * radius * Math.sin(sx * Math.PI * 7) * (0.35 + 0.65 * Math.abs(sx));
+      return [x, y, dome + brow + nose + eye + ribs];
+    };
+    const stride = rings + 1, grid = (segments + 1) * stride, thick = radius * 0.11;
+    const fPts = [], bPts = [], fNrms = [];
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments;
+      for (let j = 0; j <= rings; j++) {
+        const v = j / rings;
+        const pp = maskPos(u, v);
+        const u1 = maskPos(clamp(u + 0.002, 0, 1), v), u0 = maskPos(clamp(u - 0.002, 0, 1), v);
+        const v1 = maskPos(u, clamp(v + 0.002, 0, 1)), v0 = maskPos(u, clamp(v - 0.002, 0, 1));
+        const du = [u1[0] - u0[0], u1[1] - u0[1], u1[2] - u0[2]];
+        const dv = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        const fn = msNorm3(...msCross3(du[0], du[1], du[2], dv[0], dv[1], dv[2]));
+        msPushVert(verts, pp[0], pp[1], pp[2], fn[0], fn[1], fn[2], du[0], du[1], du[2], u, v);
+        fPts.push(pp);
+        fNrms.push(fn);
+        bPts.push([pp[0], pp[1], pp[2] - thick]);
+      }
+    }
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments;
+      for (let j = 0; j <= rings; j++) {
+        const v = j / rings, k = i * stride + j;
+        const bp = bPts[k], fn = fNrms[k];
+        msPushVert(verts, bp[0], bp[1], bp[2], -fn[0], -fn[1], -fn[2], -1, 0, 0, u, v);
+      }
+    }
+    for (let i = 0; i < segments; i++) {
+      for (let j = 0; j < rings; j++) {
+        const i00 = i * stride + j, i01 = i00 + 1, i10 = (i + 1) * stride + j, i11 = i10 + 1;
+        idx.push(i00, i10, i11, i00, i11, i01);
+        idx.push(grid + i00, grid + i11, grid + i10, grid + i00, grid + i01, grid + i11);
+      }
+    }
+    const pushEdge = (a, b, c, d) => {
+      const n = msNorm3(...msCross3(b[0] - a[0], b[1] - a[1], b[2] - a[2], d[0] - a[0], d[1] - a[1], d[2] - a[2]));
+      const t = msNorm3(d[0] - a[0], d[1] - a[1], d[2] - a[2]);
+      const base = verts.length / 12;
+      msPushVert(verts, a[0], a[1], a[2], n[0], n[1], n[2], t[0], t[1], t[2], 0, 0);
+      msPushVert(verts, b[0], b[1], b[2], n[0], n[1], n[2], t[0], t[1], t[2], 0, 1);
+      msPushVert(verts, c[0], c[1], c[2], n[0], n[1], n[2], t[0], t[1], t[2], 1, 1);
+      msPushVert(verts, d[0], d[1], d[2], n[0], n[1], n[2], t[0], t[1], t[2], 1, 0);
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+    for (let i = 0; i < segments; i++) {
+      const k0 = i * stride, k1 = (i + 1) * stride, t0 = k0 + rings, t1 = k1 + rings;
+      pushEdge(fPts[k0], bPts[k0], bPts[k1], fPts[k1]);
+      pushEdge(fPts[t0], fPts[t1], bPts[t1], bPts[t0]);
+    }
+    for (let j = 0; j < rings; j++) {
+      const l0 = j, l1 = j + 1, r0 = segments * stride + j, r1 = r0 + 1;
+      pushEdge(fPts[l0], fPts[l1], bPts[l1], bPts[l0]);
+      pushEdge(fPts[r0], bPts[r0], bPts[r1], fPts[r1]);
+    }
+  } else {
+    const spine = (u) => [(u - 0.5) * height, 0.24 * radius * Math.sin(u * Math.PI * 0.9), -0.46 * radius * u * u];
+    const wingPos = (u, v) => {
+      const [sx, sy, sz] = spine(u);
+      const phi = v * TAU;
+      const taper = (1 - 0.62 * u) * (0.72 + 0.28 * Math.sin(u * Math.PI * 0.85));
+      const rib = 1 + 0.08 * Math.sin(u * 18) * (1 - 0.3 * u);
+      const chord = radius * 0.56 * taper * rib, thick = chord * 0.24;
+      const cp = Math.cos(phi), sp = Math.sin(phi);
+      const lz = cp * chord * 0.5, ly = sp * thick * (0.58 + 0.42 * (0.5 + 0.5 * cp));
+      const tw = u * 0.42, ct = Math.cos(tw), st = Math.sin(tw);
+      return [sx, sy + ly * ct - lz * st, sz + ly * st + lz * ct];
+    };
+    const stride = rings + 1;
+    for (let i = 0; i <= segments; i++) {
+      const u = i / segments;
+      for (let j = 0; j <= rings; j++) {
+        const v = j / rings;
+        const pp = wingPos(u, v);
+        const u1 = wingPos(clamp(u + 0.002, 0, 1), v), u0 = wingPos(clamp(u - 0.002, 0, 1), v);
+        const v1 = wingPos(u, v + 0.002), v0 = wingPos(u, v - 0.002);
+        const du = [u1[0] - u0[0], u1[1] - u0[1], u1[2] - u0[2]];
+        const dv = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        const n = msCross3(du[0], du[1], du[2], dv[0], dv[1], dv[2]);
+        msPushVert(verts, pp[0], pp[1], pp[2], n[0], n[1], n[2], du[0], du[1], du[2], u, v);
+      }
+    }
+    for (let i = 0; i < segments; i++) {
+      for (let j = 0; j < rings; j++) {
+        const i00 = i * stride + j, i01 = i00 + 1, i10 = (i + 1) * stride + j, i11 = i10 + 1;
+        idx.push(i00, i10, i11, i00, i11, i01);
+      }
+    }
+    const r0 = spine(0), rootC = verts.length / 12;
+    msPushVert(verts, r0[0], r0[1], r0[2], -1, 0, 0, 0, 0, 1, 0.5, 0.5);
+    const rootS = rootC + 1;
+    for (let j = 0; j <= rings; j++) {
+      const v = j / rings, pp = wingPos(0, v);
+      msPushVert(verts, pp[0], pp[1], pp[2], -1, 0, 0, 0, 0, 1, 0.5 + 0.5 * Math.cos(v * TAU), 0.5 + 0.5 * Math.sin(v * TAU));
+    }
+    for (let j = 0; j < rings; j++) idx.push(rootC, rootS + j, rootS + j + 1);
+    const t1 = spine(1), tipC = verts.length / 12;
+    msPushVert(verts, t1[0], t1[1], t1[2], 1, 0, 0, 0, 0, 1, 0.5, 0.5);
+    const tipS = tipC + 1;
+    for (let j = 0; j <= rings; j++) {
+      const v = j / rings, pp = wingPos(1, v);
+      msPushVert(verts, pp[0], pp[1], pp[2], 1, 0, 0, 0, 0, 1, 0.5 + 0.5 * Math.cos(v * TAU), 0.5 + 0.5 * Math.sin(v * TAU));
+    }
+    for (let j = 0; j < rings; j++) idx.push(tipC, tipS + j + 1, tipS + j);
+  }
+
+  return {
+    preset,
+    presetId: spec.id,
+    vertexCount: verts.length / 12,
+    indexCount: idx.length,
+    strideBytes: 48,
+    vertices: new Float32Array(verts),
+    indices: new Uint32Array(idx),
+  };
+}
+
+function packMeshStageUniforms(params, targetW, targetH, hasMicroAtlas) {
+  const inRange = (x, lo, hi) => Number.isFinite(x) && x >= lo && x <= hi;
+  if (!Number.isInteger(targetW) || targetW < 16 || targetW > 4096 || !Number.isInteger(targetH) || targetH < 16 || targetH > 4096) {
+    throw new RangeError(`mesh viewport must be integers in 16..=4096 (got ${targetW}x${targetH})`);
+  }
+  const yaw = params.yaw === undefined ? 0.55 : Number(params.yaw);
+  const pitch = params.pitch === undefined ? 0.28 : Number(params.pitch);
+  const distance = params.distance === undefined ? 3.2 : Number(params.distance);
+  const fov = params.fovRadians === undefined ? 0.78539816 : Number(params.fovRadians);
+  const time = params.time === undefined ? 0 : Number(params.time);
+  if (!Number.isFinite(yaw) || !inRange(pitch, -1.45, 1.45) || !inRange(distance, 0.5, 40) || !inRange(fov, 0.2, 2.2) || !Number.isFinite(time)) {
+    throw new RangeError("mesh camera parameters out of bounds");
+  }
+  const keyDir = params.keyLightDir || [0.577, 0.65, 0.49];
+  const rimDir = params.rimLightDir || [-0.62, 0.35, -0.7];
+  const keyCol = params.keyLightColor || [2.6, 2.35, 2.05];
+  const rimCol = params.rimLightColor || [0.95, 1.35, 2.15];
+  const baseCol = params.baseColor || [0.62, 0.58, 0.55];
+  const emissive = params.emissiveColor || [1.25, 0.28, 0.14];
+  const sssCol = params.sssColor || [0.95, 0.28, 0.16];
+  const kl2 = keyDir[0] * keyDir[0] + keyDir[1] * keyDir[1] + keyDir[2] * keyDir[2];
+  const rl2 = rimDir[0] * rimDir[0] + rimDir[1] * rimDir[1] + rimDir[2] * rimDir[2];
+  if (!Number.isFinite(kl2) || kl2 <= 1e-6 || !Number.isFinite(rl2) || rl2 <= 1e-6) {
+    throw new RangeError("mesh light directions must be finite and non-zero");
+  }
+  if (!keyCol.every((c) => inRange(Number(c), 0, 64)) || !rimCol.every((c) => inRange(Number(c), 0, 64))) {
+    throw new RangeError("mesh light colors must be in 0..=64");
+  }
+  const roughness = params.roughness === undefined ? 0.32 : Number(params.roughness);
+  const metallic = params.metallic === undefined ? 0.35 : Number(params.metallic);
+  const sssStrength = params.sssStrength === undefined ? 0.45 : Number(params.sssStrength);
+  const rimStrength = params.rimStrength === undefined ? 0.85 : Number(params.rimStrength);
+  const emissiveBloomGain = params.emissiveBloomGain === undefined ? 0.35 : Number(params.emissiveBloomGain);
+  if (!baseCol.every((c) => inRange(Number(c), 0, 1))
+      || !emissive.every((c) => inRange(Number(c), 0, 64))
+      || !sssCol.every((c) => inRange(Number(c), 0, 1))
+      || !inRange(roughness, 0.04, 1)
+      || !inRange(metallic, 0, 1)
+      || !inRange(sssStrength, 0, 2)
+      || !inRange(rimStrength, 0, 4)
+      || !inRange(emissiveBloomGain, 0, 8)) {
+    throw new RangeError("mesh material parameters out of bounds");
+  }
+  const microStrength = params.microDetailStrength === undefined ? (hasMicroAtlas ? 0.85 : 0) : Number(params.microDetailStrength);
+  const microTiling = params.microDetailTiling === undefined ? 4.0 : Number(params.microDetailTiling);
+  const useMicro = params.useMicroDetail === undefined ? (hasMicroAtlas && microStrength > 0 ? 1 : 0) : (params.useMicroDetail ? 1 : 0);
+  if (!inRange(microStrength, 0, 4) || !inRange(microTiling, 0.25, 64)) {
+    throw new RangeError("mesh micro-detail parameters out of bounds");
+  }
+  const kn = msNorm3(keyDir[0], keyDir[1], keyDir[2]);
+  const rn = msNorm3(rimDir[0], rimDir[1], rimDir[2]);
+  return new Float32Array([
+    yaw, pitch, distance, fov,
+    targetW / targetH, targetW, targetH, time,
+    kn[0], kn[1], kn[2], roughness,
+    Number(keyCol[0]), Number(keyCol[1]), Number(keyCol[2]), metallic,
+    rn[0], rn[1], rn[2], sssStrength,
+    Number(rimCol[0]), Number(rimCol[1]), Number(rimCol[2]), rimStrength,
+    Number(baseCol[0]), Number(baseCol[1]), Number(baseCol[2]), emissiveBloomGain,
+    Number(emissive[0]), Number(emissive[1]), Number(emissive[2]), 0,
+    Number(sssCol[0]), Number(sssCol[1]), Number(sssCol[2]), 0,
+    microStrength, microTiling, useMicro, 0,
+  ]);
+}
+
 const BLUR_PYRAMID_WGSL = `
 struct BlurParams { dir_step: vec4<f32>, };
 @group(0) @binding(0) var u_samp: sampler;
@@ -1851,6 +2364,156 @@ export async function createHdrStage(canvas, opts = {}) {
     };
   }
 
+  function createProceduralMesh(opts = {}) {
+    const data = buildProceduralMeshData(opts);
+    const vertexBuffer = createVertexBuffer(data.vertices);
+    const indexByteLen = Math.max(4, Math.ceil(data.indices.byteLength / 4) * 4);
+    const indexBuffer = device.createBuffer({
+      size: indexByteLen,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+      label: `bm-mesh-ib-${data.preset}`,
+    });
+    device.queue.writeBuffer(indexBuffer, 0, data.indices.buffer, data.indices.byteOffset, data.indices.byteLength);
+    let destroyed = false;
+    return {
+      ...data,
+      vertexBuffer,
+      indexBuffer,
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        vertexBuffer.destroy();
+        indexBuffer.destroy();
+      },
+    };
+  }
+
+  function createMeshRenderPass(opts = {}) {
+    if (!stdlibCode || !stdlibCode.includes("bm_shade_pbr_sss")) {
+      throw new Error("createMeshRenderPass requires hdr-stdlib.wgsl with bm_shade_pbr_sss");
+    }
+    const format = opts.format || sceneFormat;
+    const cullMode = opts.cullMode || "back";
+    const sampleCount = opts.sampleCount || 1;
+    const defaultMesh = opts.mesh || null;
+    if (defaultMesh !== null && (!defaultMesh.vertexBuffer || !defaultMesh.indexBuffer || !Number.isInteger(defaultMesh.indexCount))) {
+      throw new RangeError("createMeshRenderPass opts.mesh must come from createProceduralMesh");
+    }
+    const atlas = opts.microDetailAtlas || null;
+    const bglMesh = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 160 } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      ],
+    });
+    const mod = device.createShaderModule({ code: `${stdlibCode}\n${MESH_STAGE_WGSL}`, label: opts.label || "bm-mesh-stage" });
+    const pipe = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bglMesh] }),
+      vertex: {
+        module: mod,
+        entryPoint: "vs_mesh",
+        buffers: [{
+          arrayStride: 48,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x3" },
+            { shaderLocation: 2, offset: 24, format: "float32x4" },
+            { shaderLocation: 3, offset: 40, format: "float32x2" },
+          ],
+        }],
+      },
+      fragment: { module: mod, entryPoint: "fs_mesh", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode, frontFace: "ccw" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      multisample: { count: sampleCount },
+    });
+
+    let depthTex = null;
+    let depthView = null;
+    let depthW = 0;
+    let depthH = 0;
+    let cachedRingBuf = null;
+    let cachedAtlas = undefined;
+    let cachedBG = null;
+    let destroyed = false;
+
+    function ensureDepth(w, h) {
+      if (!depthTex || depthW !== w || depthH !== h) {
+        depthTex?.destroy();
+        depthW = w;
+        depthH = h;
+        depthTex = device.createTexture({
+          size: [w, h],
+          format: "depth24plus",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          label: "bm-mesh-stage-depth",
+        });
+        depthView = depthTex.createView();
+      }
+    }
+
+    function render(encoder, targetView, params = {}) {
+      if (destroyed) throw new Error("mesh render pass has been destroyed");
+      const mesh = params.mesh || defaultMesh;
+      if (!mesh || !mesh.vertexBuffer || !mesh.indexBuffer || !mesh.indexCount) {
+        throw new RangeError("mesh render pass requires a valid procedural mesh");
+      }
+      const tw = Math.round(Number(params.width ?? width ?? 720));
+      const th = Math.round(Number(params.height ?? height ?? 720));
+      const activeAtlas = params.microDetailAtlas !== undefined ? params.microDetailAtlas : atlas;
+      const uData = packMeshStageUniforms(params, tw, th, Boolean(activeAtlas));
+      const slot = writeUniform(uData);
+      if (cachedRingBuf !== slot.buffer || cachedAtlas !== activeAtlas || !cachedBG) {
+        cachedRingBuf = slot.buffer;
+        cachedAtlas = activeAtlas;
+        cachedBG = device.createBindGroup({
+          layout: bglMesh,
+          entries: [
+            { binding: 0, resource: { buffer: slot.buffer, offset: 0, size: 160 } },
+            { binding: 1, resource: activeAtlas?.sampler || repeatSampler },
+            { binding: 2, resource: activeAtlas?.heightAoCurvRoughView || dummyView },
+            { binding: 3, resource: activeAtlas?.normalAnisoView || dummyView },
+          ],
+        });
+      }
+      ensureDepth(tw, th);
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: targetView,
+          loadOp: params.loadOp || "clear",
+          storeOp: "store",
+          clearValue: params.clearColor || { r: 0.008, g: 0.009, b: 0.014, a: 1 },
+        }],
+        depthStencilAttachment: {
+          view: depthView,
+          depthClearValue: 1.0,
+          depthLoadOp: params.depthLoadOp || "clear",
+          depthStoreOp: "discard",
+        },
+      });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, cachedBG, [slot.offset]);
+      pass.setVertexBuffer(0, mesh.vertexBuffer);
+      pass.setIndexBuffer(mesh.indexBuffer, "uint32");
+      pass.drawIndexed(mesh.indexCount);
+      pass.end();
+    }
+
+    return {
+      render,
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        depthTex?.destroy();
+        depthTex = null;
+        depthView = null;
+        cachedBG = null;
+      },
+    };
+  }
+
   function encodePost(enc, targetView, compPipe, uFlags = 0, glareWeight = 0) {
     const useMaskMrt = (uFlags & 2) !== 0;
     const useRecvMaskTex = (uFlags & 4) !== 0 && (uFlags & 1) === 0;
@@ -2029,6 +2692,8 @@ export async function createHdrStage(canvas, opts = {}) {
     uploadBloodOpticalTables,
     bakeMicroDetailAtlas,
     createCurlParticleSystem,
+    createProceduralMesh,
+    createMeshRenderPass,
     renderFrame,
     readbackRgba,
     destroy() {

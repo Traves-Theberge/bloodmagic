@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+@overflow(wrap)
+priv fn ms_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn ms_f16_to_f32(h: u16) -> f32 {
+    let sign = (h.to_u32() & 0x8000u32) << 16u32
+    let exp = (h.to_u32() >> 10u32) & 0x1fu32
+    let mant = h.to_u32() & 0x03ffu32
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return f32.from_bits(sign)
+        }
+        let s = mant.to_f32() * (1.0f32 / 16777216.0f32)
+        return if sign != 0u32 { -s } else { s }
+    }
+    if exp == 31u32 {
+        return f32.from_bits(sign | 0x7f800000u32 | (mant << 13u32))
+    }
+    f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mant << 13u32))
+}
+
+priv fn ms_read_f16_rgba(buf: [u8], px_idx: u64) -> (f32, f32, f32, f32) {
+    let o = px_idx * 8u64
+    let r = ms_f16_to_f32(buf[o].to_u16() | (buf[o + 1u64].to_u16() << 8u16))
+    let g = ms_f16_to_f32(buf[o + 2u64].to_u16() | (buf[o + 3u64].to_u16() << 8u16))
+    let b = ms_f16_to_f32(buf[o + 4u64].to_u16() | (buf[o + 5u64].to_u16() << 8u16))
+    let a = ms_f16_to_f32(buf[o + 6u64].to_u16() | (buf[o + 7u64].to_u16() << 8u16))
+    (r, g, b, a)
+}
+
+priv fn ms_frame_stats(buf: [u8], npx: u64) -> (u64, f32, f32) {
+    let covered: u64 = 0u64
+    let luma_sum: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    for i in 0u64..npx {
+        let (r, g, b, a) = ms_read_f16_rgba(buf, i)
+        if a > 0.5f32 {
+            covered = covered + 1u64
+            let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+            luma_sum = luma_sum + lum
+            let mx = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+            if mx > peak { peak = mx }
+        }
+    }
+    (covered, luma_sum, peak)
+}
+
+priv fn ms_pack_or_fail(params: bm_postfx.MeshStageParams) -> Vec<u8> fails { Error } {
+    try { bm_postfx.pack_mesh_stage_params(params)? } catch {
+        err => {
+            fail Error { message: err.code() }
+        }
+    }
+}
+
+priv fn ms_render_mesh(
+    dev: Device,
+    q: Queue,
+    pipe: RenderPipeline,
+    ds: DepthStencilState,
+    samp: Sampler,
+    m0: Texture,
+    m1: Texture,
+    mesh: bm_postfx.ProceduralMesh,
+    params: bm_postfx.MeshStageParams,
+    mut out_bytes: [u8],
+) needs { MetalSys } fails { Error } {
+    let packed = ms_pack_or_fail(params)?
+    let w = params.viewport_width.to_u64()
+    let h = params.viewport_height.to_u64()
+    let vb = dev.new_buffer(mesh.vertices.len())?
+    defer vb.close()
+    vb.write(0u64, mesh.vertices)?
+    let ib = dev.new_buffer(mesh.indices.len())?
+    defer ib.close()
+    ib.write(0u64, mesh.indices)?
+
+    let rt_usage = TextureUsage { shader_read: true, shader_write: false, render_target: true }
+    let color_tex = dev.new_texture_2d_ex(w, h, 1u32, 1u32, .Rgba16Float, rt_usage, .Shared)?
+    defer color_tex.close()
+    let depth_tex = dev.new_texture_2d_ex(w, h, 1u32, 1u32, .Depth32Float, TextureUsage { shader_read: false, shader_write: false, render_target: true }, .Private)?
+    defer depth_tex.close()
+
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: color_tex,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .Some(DepthAttachment {
+            texture: depth_tex,
+            load_op: .Clear,
+            store_op: .DontCare,
+            clear_depth: 1.0,
+        }),
+    )?
+    defer enc.close()
+    enc.set_pipeline(pipe)?
+    enc.set_depth_stencil_state(ds)?
+    enc.set_cull_mode(.Front)?
+    enc.set_vertex_buffer(0u64, vb, 0u64)?
+    enc.set_vertex_bytes(1u64, packed)?
+    enc.set_fragment_bytes(1u64, packed)?
+    enc.set_fragment_texture(0u64, m0)?
+    enc.set_fragment_texture(1u64, m1)?
+    enc.set_fragment_sampler(0u64, samp)?
+    enc.draw_indexed(.Triangle, mesh.index_count.to_u64(), .Uint32, ib, 0u64, 1u64)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    color_tex.read(mut out_bytes)?
+}
+
+test "bm_postfx MSL mesh-stage renders all 5 presets deterministically with distinct frames" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_postfx.MSL_MESH_STAGE_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("bm_mesh_vs")?
+        defer vs.close()
+        let fs = lib.new_function("bm_mesh_fs")?
+        defer fs.close()
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba16Float], .Some(.Depth32Float), 1u32, .Opaque, false)?
+        defer pipe.close()
+        let ds = dev.new_depth_stencil_state(.Less, true)?
+        defer ds.close()
+        let samp = dev.new_sampler(.Linear, .Repeat)?
+        defer samp.close()
+        let dummy_tex = dev.new_texture_2d_ex(1u64, 1u64, 1u32, 1u32, .Rgba8Unorm, TextureUsage { shader_read: true, shader_write: false, render_target: false }, .Shared)?
+        defer dummy_tex.close()
+        let one_px: [u8; 4] = [128u8, 128u8, 255u8, 128u8]
+        dummy_tex.write(one_px)?
+
+        let dim: u32 = 128u32
+        let npx = dim.to_u64() * dim.to_u64()
+        let nbytes = npx * 8u64
+        let buf_a = std.bytes.Bytes.zeroed(nbytes)
+        let buf_b = std.bytes.Bytes.zeroed(nbytes)
+        let presets: [bm_postfx.MeshPreset; 5] = [
+            bm_postfx.MeshPreset.TorusKnot,
+            bm_postfx.MeshPreset.Icosphere,
+            bm_postfx.MeshPreset.LatheColumn,
+            bm_postfx.MeshPreset.RibbedMask,
+            bm_postfx.MeshPreset.WingBlade,
+        ]
+        let hashes: [u64; 5] = [0u64; 5]
+        let stage_p = bm_postfx.MeshStageParams { viewport_width: dim, viewport_height: dim, distance: 3.1f32, yaw: 0.52f32, pitch: 0.28f32 }
+
+        for i in 0u64..5u64 {
+            let mesh = try { bm_postfx.build_procedural_mesh(bm_postfx.MeshGeometryParams.for_preset(presets[i]))? } catch {
+                _ => {
+                    assert false
+                    bm_postfx.ProceduralMesh { preset: presets[i], vertex_count: 0u32, index_count: 0u32, vertices: Vec.new<u8>(), indices: Vec.new<u8>() }
+                }
+            }
+            ms_render_mesh(dev, q, pipe, ds, samp, dummy_tex, dummy_tex, mesh, stage_p, mut buf_a.slice_mut(0u64, nbytes))?
+            ms_render_mesh(dev, q, pipe, ds, samp, dummy_tex, dummy_tex, mesh, stage_p, mut buf_b.slice_mut(0u64, nbytes))?
+            let ha = ms_fnv1a_bytes(buf_a.slice_mut(0u64, nbytes))
+            let hb = ms_fnv1a_bytes(buf_b.slice_mut(0u64, nbytes))
+            assert ha == hb
+            let (cov, lum, peak) = ms_frame_stats(buf_a.slice_mut(0u64, nbytes), npx)
+            assert cov > 400u64 && cov < npx
+            assert std.f32.is_finite(lum) && lum > 10.0f32
+            assert std.f32.is_finite(peak) && peak > 0.25f32
+            hashes[i] = ha
+        }
+        for i in 0u64..5u64 {
+            for j in (i + 1u64)..5u64 {
+                assert hashes[i] != hashes[j]
+            }
+        }
+        ()
+    }
+}
+
+test "bm_postfx MSL mesh-stage responds to SSS, bloom emissive, Q104 micro-detail, and rejects bad params" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let mesh_lib = dev.new_library(bm_postfx.MSL_MESH_STAGE_LIB)?
+        defer mesh_lib.close()
+        let vs = mesh_lib.new_function("bm_mesh_vs")?
+        defer vs.close()
+        let fs = mesh_lib.new_function("bm_mesh_fs")?
+        defer fs.close()
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba16Float], .Some(.Depth32Float), 1u32, .Opaque, false)?
+        defer pipe.close()
+        let ds = dev.new_depth_stencil_state(.Less, true)?
+        defer ds.close()
+        let samp = dev.new_sampler(.Linear, .Repeat)?
+        defer samp.close()
+
+        let md_lib = dev.new_library(bm_postfx.MSL_MICRO_DETAIL_LIB)?
+        defer md_lib.close()
+        let f_base = md_lib.new_function("micro_detail_bake_base")?
+        defer f_base.close()
+        let f_fin = md_lib.new_function("micro_detail_bake_finalize")?
+        defer f_fin.close()
+        let p_base = dev.new_pipeline(f_base)?
+        defer p_base.close()
+        let p_fin = dev.new_pipeline(f_fin)?
+        defer p_fin.close()
+        let rw_priv = TextureUsage { shader_read: true, shader_write: true, render_target: false }
+        let base_t = dev.new_texture_2d_ex(128u64, 128u64, 1u32, 1u32, .Rgba16Float, rw_priv, .Private)?
+        defer base_t.close()
+        let map0 = dev.new_texture_2d_ex(128u64, 128u64, 1u32, 1u32, .Rgba8Unorm, rw_priv, .Private)?
+        defer map0.close()
+        let map1 = dev.new_texture_2d_ex(128u64, 128u64, 1u32, 1u32, .Rgba8Unorm, rw_priv, .Private)?
+        defer map1.close()
+        let md_packed = try {
+            bm_postfx.pack_micro_detail_params(bm_postfx.MicroDetailBakeParams {
+                preset: .ObsidianStone,
+                seed: 7u32,
+                scale: 8.0f32,
+                octaves: 5u32,
+                relief_strength: 1.5f32,
+                size: 128u32,
+            })?
+        } catch {
+            _ => {
+                assert false
+                Vec.new<u8>()
+            }
+        }
+        let cb_md = q.new_command_buffer()?
+        defer cb_md.close()
+        let e_md = cb_md.compute_encoder()?
+        defer e_md.close()
+        e_md.set_pipeline(p_base)?
+        e_md.set_bytes(0u64, md_packed)?
+        e_md.set_texture(0u64, base_t)?
+        e_md.dispatch_threads(128u64, 128u64, 1u64, 8u64, 8u64, 1u64)?
+        e_md.memory_barrier(.Textures)?
+        e_md.set_pipeline(p_fin)?
+        e_md.set_bytes(0u64, md_packed)?
+        e_md.set_texture(0u64, base_t)?
+        e_md.set_texture(1u64, map0)?
+        e_md.set_texture(2u64, map1)?
+        e_md.dispatch_threads(128u64, 128u64, 1u64, 8u64, 8u64, 1u64)?
+        e_md.end()?
+        cb_md.commit()?
+        cb_md.wait()?
+
+        let dim: u32 = 128u32
+        let npx = dim.to_u64() * dim.to_u64()
+        let nbytes = npx * 8u64
+        let buf_base = std.bytes.Bytes.zeroed(nbytes)
+        let buf_mod = std.bytes.Bytes.zeroed(nbytes)
+        let mesh = try { bm_postfx.build_procedural_mesh(bm_postfx.MeshGeometryParams.for_preset(.Icosphere))? } catch {
+            _ => {
+                assert false
+                bm_postfx.ProceduralMesh { preset: .Icosphere, vertex_count: 0u32, index_count: 0u32, vertices: Vec.new<u8>(), indices: Vec.new<u8>() }
+            }
+        }
+
+        let p_zero = bm_postfx.MeshStageParams { viewport_width: dim, viewport_height: dim, sss_strength: 0.0f32, emissive_bloom_gain: 0.0f32, use_micro_detail: 0u32 }
+        let p_sss = bm_postfx.MeshStageParams { viewport_width: dim, viewport_height: dim, sss_strength: 1.4f32, emissive_bloom_gain: 0.0f32, use_micro_detail: 0u32 }
+        let p_bloom = bm_postfx.MeshStageParams { viewport_width: dim, viewport_height: dim, sss_strength: 0.0f32, emissive_bloom_gain: 2.4f32, use_micro_detail: 0u32 }
+        let p_micro = bm_postfx.MeshStageParams { viewport_width: dim, viewport_height: dim, sss_strength: 0.25f32, emissive_bloom_gain: 0.0f32, micro_detail_strength: 1.25f32, micro_detail_tiling: 4.0f32, use_micro_detail: 1u32 }
+
+        ms_render_mesh(dev, q, pipe, ds, samp, map0, map1, mesh, p_zero, mut buf_base.slice_mut(0u64, nbytes))?
+        let (_, lum_zero, peak_zero) = ms_frame_stats(buf_base.slice_mut(0u64, nbytes), npx)
+        let h_zero = ms_fnv1a_bytes(buf_base.slice_mut(0u64, nbytes))
+
+        ms_render_mesh(dev, q, pipe, ds, samp, map0, map1, mesh, p_sss, mut buf_mod.slice_mut(0u64, nbytes))?
+        let (_, lum_sss, _) = ms_frame_stats(buf_mod.slice_mut(0u64, nbytes), npx)
+        assert lum_sss > lum_zero + 5.0f32
+
+        ms_render_mesh(dev, q, pipe, ds, samp, map0, map1, mesh, p_bloom, mut buf_mod.slice_mut(0u64, nbytes))?
+        let (_, lum_bloom, peak_bloom) = ms_frame_stats(buf_mod.slice_mut(0u64, nbytes), npx)
+        assert lum_bloom > lum_zero + 50.0f32 && peak_bloom > peak_zero && peak_bloom > 1.0f32
+
+        ms_render_mesh(dev, q, pipe, ds, samp, map0, map1, mesh, p_micro, mut buf_mod.slice_mut(0u64, nbytes))?
+        let h_micro = ms_fnv1a_bytes(buf_mod.slice_mut(0u64, nbytes))
+        assert h_micro != h_zero
+
+        let bad_p = bm_postfx.MeshStageParams { viewport_width: dim, viewport_height: dim, pitch: 2.5f32 }
+        let rejected = try {
+            ms_render_mesh(dev, q, pipe, ds, samp, map0, map1, mesh, bad_p, mut buf_mod.slice_mut(0u64, nbytes))?
+            false
+        } catch {
+            _ => true
+        }
+        assert rejected
+        ()
+    }
+}

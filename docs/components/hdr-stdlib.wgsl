@@ -670,3 +670,80 @@ fn bm_curl_particle_color(preset: u32, age_frac: f32, speed: f32) -> vec3<f32> {
   }
   return mix(vec3<f32>(2.60, 2.05, 0.95), vec3<f32>(1.45, 0.24, 0.06), a) * (0.75 + 0.85 * sp);
 }
+
+// 3D procedural mesh PBR + subsurface + selective emissive bloom & raymarch AO (parity with MSL_MESH_STAGE_LIB).
+struct BmMeshLightParams {
+  view_dir: vec3<f32>,
+  key_dir: vec3<f32>,
+  key_color: vec3<f32>,
+  rim_dir: vec3<f32>,
+  rim_color: vec3<f32>,
+  base_color: vec3<f32>,
+  emissive_color: vec3<f32>,
+  sss_color: vec3<f32>,
+  roughness: f32,
+  metallic: f32,
+  sss_strength: f32,
+  rim_strength: f32,
+  emissive_bloom_gain: f32,
+  cavity_ao: f32,
+}
+
+fn bm_shade_pbr_sss(p: BmMeshLightParams, n_in: vec3<f32>) -> vec3<f32> {
+  let nn = bm_safe_norm(n_in);
+  let v = bm_safe_norm(p.view_dir);
+  let kl = bm_safe_norm(p.key_dir);
+  let rl = bm_safe_norm(p.rim_dir);
+  let ndv = max(dot(nn, v), 1e-4);
+  let ndl_k = dot(nn, kl);
+  let ndl_k_pos = max(ndl_k, 0.0);
+  let ndl_r_pos = max(dot(nn, rl), 0.0);
+  let rough = clamp(p.roughness, 0.04, 1.0);
+  let metal = clamp(p.metallic, 0.0, 1.0);
+  let ao = clamp(p.cavity_ao, 0.05, 1.0);
+  let f0 = mix(vec3<f32>(0.04), p.base_color, metal);
+  let diff_col = p.base_color * (1.0 - metal);
+  let a = rough * rough;
+  let a2 = a * a;
+  let hk = bm_safe_norm(v + kl);
+  let ndh = max(dot(nn, hk), 0.0);
+  let vdh = max(dot(v, hk), 0.0);
+  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  let d_ggx = a2 / max(BM_PI * denom * denom, 1e-7);
+  let kg = (rough + 1.0) * (rough + 1.0) * 0.125;
+  let gv = ndv / max(ndv * (1.0 - kg) + kg, 1e-5);
+  let gl = ndl_k_pos / max(ndl_k_pos * (1.0 - kg) + kg, 1e-5);
+  let f_k = bm_fresnel_schlick(vdh, f0);
+  let spec_k = min((d_ggx * gv * gl) * f_k / max(4.0 * ndv * ndl_k_pos, 1e-4), vec3<f32>(32.0));
+  let kd = (vec3<f32>(1.0) - f_k) * (1.0 - metal);
+  let wrap = clamp(p.sss_strength * 0.65, 0.0, 0.85);
+  let diff_wrap = clamp((ndl_k + wrap) / (1.0 + wrap), 0.0, 1.0);
+  let term_dist = (ndl_k + 0.12 * wrap) / max(0.20 + 0.32 * wrap, 0.12);
+  let sss_bleed = exp(-term_dist * term_dist * 2.2) * smoothstep(-max(wrap, 0.01), 0.04, ndl_k) * p.sss_strength * 0.65;
+  let back_scatter = bm_pow_safe(clamp(dot(v, -kl), 0.0, 1.0), 3.0) * p.sss_strength * 0.35;
+  let key_term = (kd * p.base_color * (diff_wrap / BM_PI) + spec_k) * p.key_color * ndl_k_pos
+    + p.sss_color * (sss_bleed + back_scatter) * p.key_color * (1.0 - metal) * 0.28;
+  let hr = bm_safe_norm(v + rl);
+  let ndh_r = max(dot(nn, hr), 0.0);
+  let f_rim = bm_fresnel_schlick(ndv, f0);
+  let fresnel_rim = bm_pow_safe(clamp(1.0 - ndv, 0.0, 1.0), 3.0);
+  let rim_exp = max(2.0 / max(a2, 1e-3) - 2.0, 2.0);
+  let rim_term = p.rim_color * p.rim_strength
+    * (fresnel_rim * (0.35 + 0.65 * ndl_r_pos) * 0.55 + f_rim * bm_pow_safe(ndh_r, rim_exp) * 0.06 * ndl_r_pos);
+  let hemi = mix(vec3<f32>(0.03, 0.035, 0.05), vec3<f32>(0.14, 0.16, 0.21), nn.y * 0.5 + 0.5);
+  let amb_term = hemi * (diff_col * 0.85 + f0 * 0.35) * ao;
+  let em_mask = smoothstep(0.35, 0.92, fresnel_rim * 0.75 + (1.0 - ao) * 0.55 + 0.25);
+  let emissive_term = p.emissive_color * p.emissive_bloom_gain * (0.35 + 0.65 * em_mask);
+  return max(key_term * (0.35 + 0.65 * ao) + rim_term + amb_term + emissive_term, vec3<f32>(0.0));
+}
+
+fn bm_raymarch_ao(d1: f32, d2: f32, d3: f32, d4: f32, d5: f32, step_size: f32) -> f32 {
+  let s = max(step_size, 1e-4);
+  var occ = 0.0;
+  occ = occ + max(s * 1.0 - d1, 0.0) * 0.50;
+  occ = occ + max(s * 2.0 - d2, 0.0) * 0.25;
+  occ = occ + max(s * 3.0 - d3, 0.0) * 0.125;
+  occ = occ + max(s * 4.0 - d4, 0.0) * 0.0625;
+  occ = occ + max(s * 5.0 - d5, 0.0) * 0.03125;
+  return clamp(1.0 - occ / s * 0.95, 0.05, 1.0);
+}
