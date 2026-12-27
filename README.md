@@ -94,7 +94,7 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 
 ## Package catalog
 
-434 libraries and 9 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
+434 libraries and 10 tools. Open a group to browse, or [search the API reference](https://voidfab.github.io/bloodmagic/api/).
 
 <details>
 <summary><b>Core logic</b> · 208 packages · app plumbing, protocols, storage, maths and simulation</summary>
