@@ -4384,6 +4384,73 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 39 GPU load failed:", e); }
 
+  // Study 41 (id=40): Halftone Marble Bust (2-pass 3D raymarched classical sculpture + crisp scanline halftone + MRT bloom mask)
+  try {
+    const code = await fetchWgsl("./study_41_halftone_marble_bust.wgsl");
+    const bustPipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_bust", stdlib: true, label: "s41-bust-raymarch" });
+    const halftonePipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_halftone",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s41-halftone-mrt",
+    });
+    let cachedU = null, bustBG = null, cachedTexView = null, htBG = null;
+    registry.set(40, {
+      gpu: [576, 768],
+      gpuHi: [900, 1200],
+      evalSize: [414, 552],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0014,
+        bloomMaskMrt: true,
+        bloomThreshold: 2.4,
+        bloomStrength: 0.075,
+        anamorphicGlare: 0.0,
+        caStrength: 0.0,
+        exposure: 1.0,
+        agxLook: 0,
+      },
+      record(enc, sceneView, uBuf) {
+        const bustTarget = stage.getTempTarget("s41-bust", 384, 512, stage.sceneFormat);
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          bustBG = dev.createBindGroup({
+            layout: bustPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          cachedTexView = null;
+        }
+        if (cachedTexView !== bustTarget.view) {
+          cachedTexView = bustTarget.view;
+          htBG = dev.createBindGroup({
+            layout: halftonePipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: bustTarget.view },
+              { binding: 2, resource: stage.sampler },
+            ],
+          });
+        }
+        const p0 = enc.beginRenderPass({
+          colorAttachments: [{ view: bustTarget.view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+        });
+        p0.setPipeline(bustPipe); p0.setBindGroup(0, bustBG); p0.draw(3); p0.end();
+
+        const maskView = stage.getBloomMaskView();
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p1.setPipeline(halftonePipe); p1.setBindGroup(0, htBG); p1.draw(3); p1.end();
+      },
+    });
+  } catch (e) { console.warn("Study 41 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
