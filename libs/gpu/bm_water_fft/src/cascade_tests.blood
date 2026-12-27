@@ -1,0 +1,117 @@
+namespace bm_water_fft
+
+priv fn band() -> Cascade { Cascade.new(128u64, 400.0f32, 0.0f32, 1.4f32, 7u32) }
+priv fn breeze(speed: f32) -> Wind { Wind { speed, x: 0.6f32, z: -0.8f32, fetch: 60000.0f32 } }
+priv const CALM: Swell = Swell { height: 0.0f32, length: 70.0f32 }
+
+priv fn height_variance(c: Cascade) -> f32 {
+    let sum = 0.0f32
+    for i in 0u64..c.n * c.n { sum += c.texel[i * 4u64] * c.texel[i * 4u64] }
+    sum / (c.n * c.n).to_f32()
+}
+
+test "wave height matches the integral of the spectrum" {
+    let c = band()
+    c.choppiness = 0.0f32
+    c.blow(breeze(14.0f32), CALM)
+    // JONSWAP growth law: Hs = 0.0016 sqrt(gF/U^2) U^2/g.
+    let growth = 0.0016f32 * std.f32.sqrt(9.81f32 * 60000.0f32 / 196.0f32) * 196.0f32 / 9.81f32
+    let mean = 0.0f32
+    for t in 0u64..12u64 {
+        c.advance(t.to_f32() * 37.0f32)
+        mean += height_variance(c) / 12.0f32
+    }
+    let hs = 4.0f32 * std.f32.sqrt(mean)
+    assert hs > growth * 0.8f32 && hs < growth * 1.25f32
+}
+
+test "swell adds its own height and a stronger wind raises the sea" {
+    let c = band()
+    c.choppiness = 0.0f32
+    c.blow(breeze(0.3f32), Swell { height: 1.0f32, length: 60.0f32 })
+    let mean = 0.0f32
+    for t in 0u64..16u64 {
+        c.advance(t.to_f32() * 41.0f32)
+        mean += height_variance(c) / 16.0f32
+    }
+    let hs = 4.0f32 * std.f32.sqrt(mean)
+    assert hs > 0.6f32 && hs < 1.5f32
+    let last = 0.0f32
+    for u in [4.0f32, 9.0f32, 16.0f32, 24.0f32] {
+        c.blow(breeze(u), CALM)
+        c.advance(5.0f32)
+        let v = height_variance(c)
+        assert v > last
+        last = v
+    }
+}
+
+test "the fast transform agrees with the reference transform" {
+    let n = 32u64
+    let re: Vec<f32> = []
+    let im: Vec<f32> = []
+    for i in 0u64..n * n {
+        let (a, b) = gaussian_pair(i, 3u64, 11u32)
+        re.push(a)
+        im.push(b)
+    }
+    let c = Cascade.new(n, 10.0f32, 0.0f32, 1.0f32, 1u32)
+    let fast_re = re.clone()
+    let fast_im = im.clone()
+    transform(mut fast_re, mut fast_im, mut c.tmp, c.twiddle, n)
+    assert fft_2d_inplace(mut re, mut im, n, true)
+    let scale = (n * n).to_f32()
+    for y in 0u64..n {
+        for x in 0u64..n {
+            assert (fast_re[y * n + x] - re[x * n + y] * scale).abs() < 0.01f32
+            assert (fast_im[y * n + x] - im[x * n + y] * scale).abs() < 0.01f32
+        }
+    }
+}
+
+test "waves travel downwind" {
+    let c = Cascade.new(64u64, 64.0f32, 0.0f32, 1.2f32, 5u32)
+    c.choppiness = 0.0f32
+    c.blow(Wind { speed: 12.0f32, x: 1.0f32, z: 0.0f32, fetch: 60000.0f32 }, CALM)
+    c.advance(10.0f32)
+    let before = c.texel.clone()
+    c.advance(10.2f32)
+    let ahead = 0.0f32
+    let behind = 0.0f32
+    for z in 0u64..64u64 {
+        for x in 0u64..64u64 {
+            let now = c.texel[(z * 64u64 + x) * 4u64]
+            ahead += now * before[(z * 64u64 + (x + 63u64) % 64u64) * 4u64]
+            behind += now * before[(z * 64u64 + (x + 1u64) % 64u64) * 4u64]
+        }
+    }
+    assert ahead > behind
+}
+
+test "a line keeps the mean and loses slope as the footprint grows" {
+    let c = band()
+    c.blow(breeze(12.0f32), CALM)
+    c.advance(3.0f32)
+    let out: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    let near = c.line(31.0f32, 0.0f32, 0.0f32, mut out)
+    let mean = 0.0f32
+    for i in 0u64..128u64 { mean += out[i * 4u64 + 3u64] / 128.0f32 }
+    let far = c.line(31.0f32, 90.0f32, 30.0f32, mut out)
+    assert mean > 0.5f32 && mean < 1.5f32
+    assert near.0 > 0.0f32 && far.0 < 0.3f32 * near.0 && far.1 < 0.3f32 * near.1
+}
+
+test "advancing and changing the wind do not allocate" {
+    let c = band()
+    let out: Vec<f32> = Vec.filled(512u64, 0.0f32)
+    let before = std.perf.heap_allocs()
+    c.blow(breeze(9.0f32), CALM)
+    c.advance(1.0f32)
+    let _ = c.line(3.0f32, 9.0f32, 1.0f32, mut out)
+    assert std.perf.heap_allocs() == before
+}
+
+test "whitecaps and slope follow the published fits" {
+    assert (whitecap_cover(10.0f32) - 0.00987f32).abs() < 0.0002f32
+    assert (mean_square_slope(10.0f32) - 0.0542f32).abs() < 1.0e-5f32
+}

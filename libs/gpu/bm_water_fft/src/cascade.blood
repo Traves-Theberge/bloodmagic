@@ -1,0 +1,442 @@
+namespace bm_water_fft
+
+// A band of a wind sea on a periodic tile, updated in place each frame.
+// Several bands with unrelated tile lengths cover swell to ripples.
+//
+// The spectrum is jonswap_spectrum restricted to waves that travel downwind,
+// scaled so the height variance equals the integral of the spectrum.
+// Horizontal displacement is applied on the grid, so a reader sees a plain
+// height map with sharpened crests. Phases repeat after LOOP_SECONDS.
+
+pub const LOOP_SECONDS: f32 = 1024.0f32
+
+/// A long, regular wave train from a distant storm.
+@derive(Copy)
+pub struct Swell {
+    /// Significant height in metres.
+    pub height: f32
+    /// Crest to crest, in metres.
+    pub length: f32
+}
+
+@derive(Copy)
+pub struct Wind {
+    /// Mean speed 10 m above the water, in m/s.
+    pub speed: f32
+    /// Direction of travel as a unit vector.
+    pub x: f32
+    pub z: f32
+    /// Open water upwind, in metres.
+    pub fetch: f32
+}
+
+pub struct Cascade {
+    pub n: u64
+    pub length: f32
+    pub choppiness: f32
+    /// Texels of height, dh/dx, dh/dz and the folding Jacobian.
+    pub texel: Vec<f32>
+    pub jacobian_mean: f32
+    pub jacobian_sd: f32
+    priv k_low: f32
+    priv k_high: f32
+    // Everything in frequency space is indexed [x][z]. The two transforms
+    // and one transpose return it to rows of constant z.
+    priv gauss_re: Vec<f32>
+    priv gauss_im: Vec<f32>
+    priv sum_re: Vec<f32>
+    priv sum_im: Vec<f32>
+    priv dif_re: Vec<f32>
+    priv dif_im: Vec<f32>
+    priv omega: Vec<f32>
+    priv dir_x: Vec<f32>
+    priv dir_z: Vec<f32>
+    priv a_re: Vec<f32>
+    priv a_im: Vec<f32>
+    priv b_re: Vec<f32>
+    priv b_im: Vec<f32>
+    priv tmp: Vec<f32>
+    priv twiddle: Vec<f32>
+}
+
+/// A band holding wave numbers from k_low up to k_high, in radians per metre.
+pub fn Cascade.new(n: u64, length: f32, k_low: f32, k_high: f32, seed: u32) -> Cascade {
+    let size = if valid_grid_size(n) && n >= 8u64 { n } else { 64u64 }
+    let total = size * size
+    let c = Cascade {
+        n: size,
+        length: max_f32(length, 1.0f32),
+        choppiness: 0.9f32,
+        texel: Vec.filled(total * 4u64, 0.0f32),
+        jacobian_mean: 1.0f32,
+        jacobian_sd: 0.0f32,
+        k_low,
+        k_high,
+        gauss_re: Vec.with_capacity(total),
+        gauss_im: Vec.with_capacity(total),
+        sum_re: Vec.filled(total, 0.0f32),
+        sum_im: Vec.filled(total, 0.0f32),
+        dif_re: Vec.filled(total, 0.0f32),
+        dif_im: Vec.filled(total, 0.0f32),
+        omega: Vec.with_capacity(total),
+        dir_x: Vec.with_capacity(total),
+        dir_z: Vec.with_capacity(total),
+        a_re: Vec.filled(total, 0.0f32),
+        a_im: Vec.filled(total, 0.0f32),
+        b_re: Vec.filled(total, 0.0f32),
+        b_im: Vec.filled(total, 0.0f32),
+        tmp: Vec.filled(total, 0.0f32),
+        twiddle: Vec.with_capacity(size),
+    }
+    let tick = TWO_PI / LOOP_SECONDS
+    for ix in 0u64..size {
+        for iz in 0u64..size {
+            let (kx, kz) = wave_vector(ix, iz, size, c.length)
+            let k = std.f32.sqrt(kx * kx + kz * kz)
+            let (gr, gi) = gaussian_pair(ix, iz, seed)
+            c.gauss_re.push(gr)
+            c.gauss_im.push(gi)
+            c.omega.push(std.f32.floor(dispersion_omega(k, GRAVITY_DEFAULT, 0.0f32) / tick + 0.5f32) * tick)
+            c.dir_x.push(if k > EPS { kx / k } else { 0.0f32 })
+            c.dir_z.push(if k > EPS { kz / k } else { 0.0f32 })
+        }
+    }
+    for i in 0u64..size / 2u64 {
+        let a = TWO_PI * i.to_f32() / size.to_f32()
+        c.twiddle.push(std.f32.cos(a))
+        c.twiddle.push(std.f32.sin(a))
+    }
+    c
+}
+
+/// Change the wind without moving any wave: only the amplitudes follow.
+pub fn Cascade.blow(mut c: Cascade, wind: Wind, swell: Swell) {
+    let n = c.n
+    let speed = max_f32(wind.speed, 0.3f32)
+    let p = OceanParams {
+        wind_x: speed,
+        wind_z: 0.0f32,
+        capillary_damping: 0.0f32,
+        amplitude: 1.0f32,
+        fetch: wind.fetch,
+        ..OceanParams.default_jonswap(n, c.length, 0u32)
+    }
+    let dk = TWO_PI / c.length
+    // The spectrum depends on length and angle separately: tabulate length.
+    let radial = [0.0f32; 512]
+    let steps = 511.0f32
+    let k_max = dk * n.to_f32() * 0.7072f32
+    for i in 1u64..512u64 {
+        radial[i] = jonswap_spectrum(k_max * i.to_f32() / steps, 0.0f32, p)
+    }
+    let swell_k = TWO_PI / max_f32(swell.length, 1.0f32)
+    let swell_dir_x = wind.x * 0.88f32 - wind.z * 0.47f32
+    let swell_dir_z = wind.z * 0.88f32 + wind.x * 0.47f32
+    let swell_sum = 0.0f32
+    for i in 0u64..n * n {
+        let k = band_k(c, i, dk)
+        let g = swell_shape(c, i, k, swell_k, swell_dir_x, swell_dir_z)
+        swell_sum += g
+    }
+    let m0 = swell.height * swell.height / 16.0f32
+    let holds = swell_k >= c.k_low && swell_k < c.k_high && swell_sum > 0.0f32
+    for i in 0u64..n * n {
+        let k = band_k(c, i, dk)
+        let var = 0.0f32
+        if k >= c.k_low && k < c.k_high {
+            let u = min_f32(k / k_max * steps, 510.0f32)
+            let at = u.to_u64()
+            let s = lerp_f32(radial[at], radial[at + 1u64], u - at.to_f32())
+            let along = c.dir_x[i] * wind.x + c.dir_z[i] * wind.z
+            if along > 0.0f32 { var = s * along * along * dk * dk }
+        }
+        if holds {
+            var += m0 * swell_shape(c, i, k, swell_k, swell_dir_x, swell_dir_z) / swell_sum
+        }
+        // Half of the variance sits at k, the other half at its conjugate.
+        let amp = 0.5f32 * std.f32.sqrt(var)
+        c.a_re[i] = c.gauss_re[i] * amp
+        c.a_im[i] = c.gauss_im[i] * amp
+    }
+    // h(k,t) = h0(k) e^{-iwt} + conj(h0(-k)) e^{iwt} runs along k. Keep the parts
+    // that multiply cos and sin.
+    for ix in 0u64..n {
+        for iz in 0u64..n {
+            let i = ix * n + iz
+            let j = ((n - ix) % n) * n + (n - iz) % n
+            c.sum_re[i] = c.a_re[i] + c.a_re[j]
+            c.sum_im[i] = c.a_im[i] - c.a_im[j]
+            c.dif_re[i] = c.a_im[i] + c.a_im[j]
+            c.dif_im[i] = c.a_re[j] - c.a_re[i]
+        }
+    }
+}
+
+priv fn band_k(c: Cascade, i: u64, dk: f32) -> f32 {
+    let (mx, mz) = wave_vector(i / c.n, i % c.n, c.n, c.length)
+    std.f32.sqrt(mx * mx + mz * mz)
+}
+
+priv fn swell_shape(c: Cascade, i: u64, k: f32, peak: f32, x: f32, z: f32) -> f32 {
+    let along = c.dir_x[i] * x + c.dir_z[i] * z
+    if along <= 0.8f32 { return 0.0f32 }
+    let off = (k / peak - 1.0f32) / 0.16f32
+    std.f32.exp(-0.5f32 * off * off) * std.f32.pow(along, 40.0f32)
+}
+
+/// sin and cos of four angles, good to about 1e-5 for |x| below 1e4.
+priv fn sin_cos4(x: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let half = std.simd.f32x4.splat(0.5f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let turns = x * std.simd.f32x4.splat(1.0f32 / TWO_PI)
+    let near = std.simd.i32x4.to_f32(std.simd.f32x4.to_i32(turns + std.simd.f32x4.select(turns >= std.simd.f32x4.splat(0.0f32), half, std.simd.f32x4.neg(half))))
+    // Work with half the angle in [-pi/2, pi/2], then double it.
+    let a = (turns - near) * std.simd.f32x4.splat(PI)
+    let q = a * a
+    let s = a * (one + q * (std.simd.f32x4.splat(-0.16666667f32) + q * (std.simd.f32x4.splat(0.0083333333f32) + q * (std.simd.f32x4.splat(-0.00019841270f32) + q * std.simd.f32x4.splat(2.7557319e-6f32)))))
+    let c = one + q * (std.simd.f32x4.splat(-0.5f32) + q * (std.simd.f32x4.splat(0.041666667f32) + q * (std.simd.f32x4.splat(-0.0013888889f32) + q * (std.simd.f32x4.splat(2.4801587e-5f32) + q * std.simd.f32x4.splat(-2.7557319e-7f32)))))
+    let two = std.simd.f32x4.splat(2.0f32)
+    (two * s * c, one - two * s * s)
+}
+
+/// Move the band to this time, in seconds. No allocation.
+pub fn Cascade.advance(mut c: Cascade, seconds: f32) {
+    let n = c.n
+    let total = n * n
+    let t = std.simd.f32x4.splat(std.f32.rem_euclid(seconds, LOOP_SECONDS))
+    let i = 0u64
+    while i < total {
+        let (s, co) = sin_cos4(std.simd.f32x4.load_slice(c.omega, i) * t)
+        let re = std.simd.f32x4.load_slice(c.sum_re, i) * co + std.simd.f32x4.load_slice(c.dif_re, i) * s
+        let im = std.simd.f32x4.load_slice(c.sum_im, i) * co + std.simd.f32x4.load_slice(c.dif_im, i) * s
+        // D = -i k/|k| h pushes water towards the crests.
+        let kx = std.simd.f32x4.load_slice(c.dir_x, i)
+        let kz = std.simd.f32x4.load_slice(c.dir_z, i)
+        // Two real fields per transform: a = h + i Dx, b = Dz.
+        std.simd.f32x4.store_slice(re + re * kx, mut c.a_re, i)
+        std.simd.f32x4.store_slice(im + im * kx, mut c.a_im, i)
+        std.simd.f32x4.store_slice(im * kz, mut c.b_re, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.neg(re * kz), mut c.b_im, i)
+        i += 4u64
+    }
+    transform(mut c.a_re, mut c.a_im, mut c.tmp, c.twiddle, n)
+    transform(mut c.b_re, mut c.b_im, mut c.tmp, c.twiddle, n)
+    c.fold()
+}
+
+/// Inverse transform without normalisation: [x][z] in, rows of z out.
+priv fn transform(mut re: [f32], mut im: [f32], mut tmp: [f32], w: [f32], n: u64) {
+    columns(mut re, mut im, w, n)
+    transpose(mut re, mut tmp, n)
+    transpose(mut im, mut tmp, n)
+    columns(mut re, mut im, w, n)
+}
+
+priv fn transpose(mut a: [f32], mut tmp: [f32], n: u64) {
+    let y = 0u64
+    while y < n {
+        let x = 0u64
+        while x < n {
+            let r0 = std.simd.f32x4.load_slice(a, y * n + x)
+            let r1 = std.simd.f32x4.load_slice(a, (y + 1u64) * n + x)
+            let r2 = std.simd.f32x4.load_slice(a, (y + 2u64) * n + x)
+            let r3 = std.simd.f32x4.load_slice(a, (y + 3u64) * n + x)
+            let (c0, c1, c2, c3) = turn4(r0, r1, r2, r3)
+            std.simd.f32x4.store_slice(c0, mut tmp, x * n + y)
+            std.simd.f32x4.store_slice(c1, mut tmp, (x + 1u64) * n + y)
+            std.simd.f32x4.store_slice(c2, mut tmp, (x + 2u64) * n + y)
+            std.simd.f32x4.store_slice(c3, mut tmp, (x + 3u64) * n + y)
+            x += 4u64
+        }
+        y += 4u64
+    }
+    let i = 0u64
+    while i < n * n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(tmp, i), mut a, i)
+        i += 4u64
+    }
+}
+
+/// Transpose a 4 by 4 block.
+@inline
+pub fn turn4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    (lane4(a, b, c, d, 0u64), lane4(a, b, c, d, 1u64), lane4(a, b, c, d, 2u64), lane4(a, b, c, d, 3u64))
+}
+
+@inline(always)
+priv fn lane4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, i: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([std.simd.f32x4.lane(a, i), std.simd.f32x4.lane(b, i), std.simd.f32x4.lane(c, i), std.simd.f32x4.lane(d, i)])
+}
+
+/// Transform every column. Whole rows move together, four columns at a time.
+priv fn columns(mut re: [f32], mut im: [f32], w: [f32], n: u64) {
+    let bits = log2_pow2(n)
+    for i in 0u64..n {
+        let j = bit_reverse(i, bits)
+        if j > i {
+            let x = 0u64
+            while x < n {
+                let a = std.simd.f32x4.load_slice(re, i * n + x)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(re, j * n + x), mut re, i * n + x)
+                std.simd.f32x4.store_slice(a, mut re, j * n + x)
+                let b = std.simd.f32x4.load_slice(im, i * n + x)
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(im, j * n + x), mut im, i * n + x)
+                std.simd.f32x4.store_slice(b, mut im, j * n + x)
+                x += 4u64
+            }
+        }
+    }
+    let half = 1u64
+    while half < n {
+        let stride = n / (2u64 * half)
+        let start = 0u64
+        while start < n {
+            for k in 0u64..half {
+                let wr = std.simd.f32x4.splat(w[2u64 * k * stride])
+                let wi = std.simd.f32x4.splat(w[2u64 * k * stride + 1u64])
+                let p = (start + k) * n
+                let q = (start + k + half) * n
+                let x = 0u64
+                while x < n {
+                    let vr = std.simd.f32x4.load_slice(re, q + x)
+                    let vi = std.simd.f32x4.load_slice(im, q + x)
+                    let tr = vr * wr - vi * wi
+                    let ti = vr * wi + vi * wr
+                    let ur = std.simd.f32x4.load_slice(re, p + x)
+                    let ui = std.simd.f32x4.load_slice(im, p + x)
+                    std.simd.f32x4.store_slice(ur + tr, mut re, p + x)
+                    std.simd.f32x4.store_slice(ui + ti, mut im, p + x)
+                    std.simd.f32x4.store_slice(ur - tr, mut re, q + x)
+                    std.simd.f32x4.store_slice(ui - ti, mut im, q + x)
+                    x += 4u64
+                }
+            }
+            start += 2u64 * half
+        }
+        half *= 2u64
+    }
+}
+
+/// Apply the horizontal displacement, then take slopes of the moved surface.
+priv fn Cascade.fold(mut c: Cascade) {
+    let n = c.n
+    let mask = n - 1u64
+    let chop = c.choppiness
+    let per = n.to_f32() / c.length
+    let limit = 0.25f32 * n.to_f32()
+    let sum = 0.0f32
+    let sq = 0.0f32
+    for z in 0u64..n {
+        let up = ((z + 1u64) & mask) * n
+        let down = ((z + n - 1u64) & mask) * n
+        for x in 0u64..n {
+            let i = z * n + x
+            let left = z * n + ((x + n - 1u64) & mask)
+            let right = z * n + ((x + 1u64) & mask)
+            // Height at the point that moved here.
+            let px = x.to_f32() + n.to_f32() - std.f32.clamp(c.a_im[i] * chop * per, -limit, limit)
+            let pz = z.to_f32() + n.to_f32() - std.f32.clamp(c.b_re[i] * chop * per, -limit, limit)
+            let ix = px.to_u64()
+            let iz = pz.to_u64()
+            let fx = px - ix.to_f32()
+            let fz = pz - iz.to_f32()
+            let x0 = ix & mask
+            let x1 = (ix + 1u64) & mask
+            let z0 = (iz & mask) * n
+            let z1 = ((iz + 1u64) & mask) * n
+            let a = c.a_re[z0 + x0] + (c.a_re[z0 + x1] - c.a_re[z0 + x0]) * fx
+            let b = c.a_re[z1 + x0] + (c.a_re[z1 + x1] - c.a_re[z1 + x0]) * fx
+            c.texel[i * 4u64] = a + (b - a) * fz
+            let s = chop * 0.5f32 * per
+            let xx = 1.0f32 + (c.a_im[right] - c.a_im[left]) * s
+            let zz = 1.0f32 + (c.b_re[up + x] - c.b_re[down + x]) * s
+            let xz = (c.a_im[up + x] - c.a_im[down + x]) * s
+            let j = xx * zz - xz * xz
+            c.texel[i * 4u64 + 3u64] = j
+            sum += j
+            sq += j * j
+        }
+    }
+    let count = (n * n).to_f32()
+    c.jacobian_mean = sum / count
+    c.jacobian_sd = std.f32.sqrt(max_f32(sq / count - c.jacobian_mean * c.jacobian_mean, 0.0f32))
+    let s = 0.5f32 * per
+    for z in 0u64..n {
+        let up = ((z + 1u64) & mask) * n
+        let down = ((z + n - 1u64) & mask) * n
+        for x in 0u64..n {
+            let i = z * n + x
+            let left = z * n + ((x + n - 1u64) & mask)
+            let right = z * n + ((x + 1u64) & mask)
+            c.texel[i * 4u64 + 1u64] = (c.texel[right * 4u64] - c.texel[left * 4u64]) * s
+            c.texel[i * 4u64 + 2u64] = (c.texel[(up + x) * 4u64] - c.texel[(down + x) * 4u64]) * s
+        }
+    }
+}
+
+/// Read one line of constant z into out, 4 floats per grid column. The line
+/// is averaged over depth metres of z and width metres of x, which is what a
+/// distant pixel sees. Returns the variance of dh/dx and dh/dz it still holds.
+pub fn Cascade.line(c: Cascade, z: f32, depth: f32, width: f32, mut out: [f32]) -> (f32, f32) {
+    let n = c.n
+    let mask = n - 1u64
+    let per = n.to_f32() / c.length
+    let rows = max_f32(depth * per, 1.0f32)
+    let taps = if rows <= 1.5f32 { 1u64 } else { std.num.min(rows.to_u64() + 1u64, 12u64) }
+    let gap = if taps > 1u64 { rows / taps.to_f32() } else { 0.0f32 }
+    let share = std.simd.f32x4.splat(1.0f32 / taps.to_f32())
+    let t: [f32] = c.texel
+    for k in 0u64..taps {
+        let p = std.f32.rem_euclid(z * per + (k.to_f32() - 0.5f32 * (taps - 1u64).to_f32()) * gap, n.to_f32())
+        let j = p.to_u64() & mask
+        let f = std.simd.f32x4.splat(p - std.f32.floor(p)) * share
+        let e = share - f
+        let a = j * n * 4u64
+        let b = ((j + 1u64) & mask) * n * 4u64
+        let i = 0u64
+        while i < n * 4u64 {
+            let v = std.simd.f32x4.load_slice(t, a + i) * e + std.simd.f32x4.load_slice(t, b + i) * f
+            let w = if k == 0u64 { v } else { v + std.simd.f32x4.load_slice(out, i) }
+            std.simd.f32x4.store_slice(w, mut out, i)
+            i += 4u64
+        }
+    }
+    // Widen along x with repeated pair averages at growing distance.
+    let reach = 1u64
+    while reach.to_f32() < width * per && reach < n {
+        let first = [0.0f32; 512]
+        let hold = std.num.min(reach, 128u64) * 4u64
+        let i = 0u64
+        while i < hold {
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(out, i), mut first, i)
+            i += 4u64
+        }
+        let half = std.simd.f32x4.splat(0.5f32)
+        let x = 0u64
+        while x < n {
+            let far = if x + reach < n { std.simd.f32x4.load_slice(out, (x + reach) * 4u64) }
+                else { std.simd.f32x4.load_slice(first, ((x + reach - n) & 127u64) * 4u64) }
+            std.simd.f32x4.store_slice((std.simd.f32x4.load_slice(out, x * 4u64) + far) * half, mut out, x * 4u64)
+            x += 1u64
+        }
+        reach *= 2u64
+    }
+    let sq = std.simd.f32x4.splat(0.0f32)
+    let i = 0u64
+    while i < n * 4u64 {
+        let v = std.simd.f32x4.load_slice(out, i)
+        sq = sq + v * v
+        i += 4u64
+    }
+    (std.simd.f32x4.lane(sq, 1u64) / n.to_f32(), std.simd.f32x4.lane(sq, 2u64) / n.to_f32())
+}
+
+/// Whitecap cover of the open sea, Monahan and O'Muircheartaigh (1980).
+pub fn whitecap_cover(wind: f32) -> f32 {
+    clamp01(3.84e-6f32 * std.f32.pow(max_f32(wind, 0.0f32), 3.41f32))
+}
+
+/// Mean square slope of a clean sea, Cox and Munk (1954).
+pub fn mean_square_slope(wind: f32) -> f32 {
+    0.003f32 + 0.00512f32 * max_f32(wind, 0.0f32)
+}
