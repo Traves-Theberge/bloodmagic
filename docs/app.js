@@ -1544,7 +1544,7 @@ set_mode(0); step_studio(0.016);`
     name: "Field Studies",
     primitive: "bm_field_studies",
     wasmSize: "1.2 MB",
-    wasmBytes: "1,243,833 B",
+    wasmBytes: "1,245,686 B",
     summary: "Riser · Swarm · Drift · Loom · Folio",
     metrics: [["Studies", "04"], ["A3 print", "300 ppi"]],
     wgslLines: "Native Blood · Blood WASM",

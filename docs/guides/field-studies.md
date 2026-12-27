@@ -120,6 +120,10 @@ For the full studio, read the nine paths returned by `bm_field_studies.asset_pat
 
 When using the views on their own, call `Desk.invalidate()` after replacing a dataset to clear the cached background and pointer targets.
 
+### Finished drawings
+
+Keep a canvas for further edits with `canvas.png(300u32)`, `canvas.pdf()` or `book.add(canvas)`. If the drawing is complete, use `bm_folio.Canvas.into_png(move canvas,300u32)`, `bm_folio.Canvas.into_pdf(move canvas)` or `book.push(move canvas)`. Those calls reuse the RGBA storage for row filtering. Both paths produce the same bytes.
+
 The [data notes](../web_field_studies/data/README.md) describe the inputs, units and the Blood commands to recreate the snapshots. The four supplied scenes use fixed regions and conventions. For a different site, adapt the scene and labels to the new bounds or use the underlying packages directly.
 
 ```sh
