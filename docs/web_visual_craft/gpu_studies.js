@@ -4897,6 +4897,54 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 44 GPU load failed:", e); }
 
+  // Study 45 (id=44): Weeping Slate Bust — non-MSAA MRT r8unorm bloom mask + AgX Punchy zero-G/B arterial crimson.
+  try {
+    const s45Code = await fetchWgsl("./study_45_weeping_slate_bust.wgsl");
+    const s45Pipe = stage.createMsaaPipeline(s45Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      label: "s45-slate-bust",
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+    });
+    let s45Cached = null, s45BG = null;
+    registry.set(44, {
+      gpu: [552, 732],
+      gpuHi: [920, 1220],
+      evalSize: [368, 488],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0038,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.72,
+        bloomStrength: 0.26,
+        anamorphicGlare: 0.025,
+        caStrength: 0.0003,
+        exposure: 1.06,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        const maskView = stage.getBloomMaskView();
+        if (s45Cached !== uBuf) {
+          s45Cached = uBuf;
+          s45BG = dev.createBindGroup({
+            layout: s45Pipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0008, b: 0.0014, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(s45Pipe); p.setBindGroup(0, s45BG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 45 GPU load failed:", e); }
+
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
     [31, "./study_32_obsidian_veil_bloom.wgsl", "s32-veil-bloom", [512, 856], [766, 1280], [384, 642]],
