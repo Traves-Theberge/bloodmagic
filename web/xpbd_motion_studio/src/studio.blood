@@ -13,12 +13,21 @@ priv const PEGS: u64 = 7u64
 pub const CLIP_Y: f32 = 0.885f32
 
 pub struct Studio {
-    /// The picture sent to the browser. The canvas may be smaller.
-    pub page: Page
+    /// The page and its controls. The cloth canvas may be smaller than its stage.
+    pub board: bm_surface.Board
+    pub layout: Layout
+    pub set: Settings
+    priv stage: Stage
+    /// The slider being dragged, and the control with the keyboard.
+    priv drag: u32
+    priv focus: Option<bm_surface.Target>
+    priv hover: Option<bm_folio.Point>
+    /// The controls must be drawn again.
+    priv stale: bool
     pub canvas: Canvas
     pub pace: Pace
     priv zoom: Zoom
-    /// The whole page must be redrawn, not only what changed.
+    /// The whole stage must be redrawn, not only what changed.
     priv whole: bool
     pub sheet: bm_xpbd.Sheet
     pub cloth: Cloth
@@ -45,25 +54,31 @@ pub struct Studio {
     /// Fastest thread since the last throw, and frames left to watch for it.
     priv peak: f32
     priv watch: u32
-    priv news: str
+    pub news: str
     /// The speed on show, and frames until it is read again.
-    priv speed: u64
+    priv speed: f32
     priv dwell: u32
     pub file: Option<Vec<u8>>
     priv waves: Vec<f32>
 }
 
-/// `density` is the number of pixels in one CSS pixel.
-pub fn Studio.new(w: u64, h: u64, density: f32, query: str) -> Option<Studio> {
-    if w == 0u64 || h == 0u64 || w * h > 4000000u64 { return .None }
-    let (cw, ch) = draw_size(w, h, 0u64)
+/// Files are the three shared typefaces. `density` is the pixels in one CSS pixel.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str) -> Option<Studio> {
+    if files.len != 3u64 || !fits(w, h) { return .None }
+    let fonts = try { bm_folio.Type.load(files[0u64], files[1u64], files[2u64])? } catch { _ => { return .None } }
+    let .Some(picture) = bm_folio.Canvas.new(w, h) else { return .None }
+    let board = bm_surface.Board.new(move picture, move fonts, density)
+    let l = Layout.of(board.page().w, board.page().h)
     let s = Studio {
-        page: Page.new(w, h, safe_density(density)), canvas: Canvas.new(cw, ch), pace: Pace.new(), zoom: Zoom.new(w, h, cw, ch), whole: true, sheet: bm_xpbd.Sheet.new(ROWS, COLS, PITCH), cloth: .Silk, looks: [],
-        clock: -1.0, owed: 0.0f32, time: 0.0f32, px: -1000.0f32, py: -1000.0f32, 
+        board: move board, layout: l, set: Settings.of(.Silk), stage: Stage.new(), drag: 0u32, focus: .None, hover: .None, stale: true,
+        canvas: Canvas.new(4u64, 4u64), pace: Pace.new(), zoom: Zoom.new(4u64, 4u64, 4u64, 4u64), whole: true,
+        sheet: bm_xpbd.Sheet.new(ROWS, COLS, PITCH), cloth: .Silk, looks: [],
+        clock: -1.0, owed: 0.0f32, time: 0.0f32, px: -1000.0f32, py: -1000.0f32,
         puff: math.Vec3.ZERO, at: math.Vec3.ZERO, inside: false, blowing: false, grip: math.Vec3.ZERO, lift: 0.0f32,
         pressed: PEGS, gust: math.Vec3.ZERO, still: false, awake: 0u32, fresh: true, peak: 0.0f32, watch: 0u32,
-        news: "", speed: 0u64, dwell: 0u32, file: .None, waves: Vec.filled(COLS * 2u64, 0.0f32),
+        news: "", speed: 0.0f32, dwell: 0u32, file: .None, waves: Vec.filled(COLS * 2u64, 0.0f32),
     }
+    s.reframe()
     s.hang()
     s.route(query)
     let first = s.cloth
@@ -73,6 +88,8 @@ pub fn Studio.new(w: u64, h: u64, density: f32, query: str) -> Option<Studio> {
     s.describe()
     .Some(s)
 }
+
+priv fn fits(w: u64, h: u64) -> bool { w >= 16u64 && h >= 16u64 && w <= 8192u64 && h <= 8192u64 && w * h <= 4000000u64 }
 
 priv fn peg_x(k: u64) -> f32 {
     // Slightly uneven, as if done by hand.
@@ -111,7 +128,11 @@ pub fn Studio.wear(mut s: Studio, cloth: Cloth) {
     for l in s.looks { if l.cloth == cloth { have = true } }
     if !have { s.looks.push(Look.new(cloth)) }
     s.cloth = cloth
-    s.sheet.set_fabric(cloth.fabric())
+    let breeze = s.set.breeze
+    s.set = Settings.of(cloth)
+    s.set.breeze = breeze
+    s.sheet.set_fabric(s.set.fabric(cloth))
+    s.stale = true
     s.peak = 0.0f32
     s.change()
     s.describe()
@@ -130,22 +151,23 @@ priv fn Studio.rouse(mut s: Studio) {
     s.fresh = true
 }
 
-pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f32) -> bool {
-    if w == 0u64 || h == 0u64 || w * h > 4000000u64 { return false }
-    let u = safe_density(density)
-    if w != s.page.w || h != s.page.h || u != s.page.u {
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !fits(w, h) { return false }
+    if w != s.board.c.width || h != s.board.c.height || density != s.board.density {
         s.release()
-        s.page = Page.new(w, h, u)
+        s.drag = 0u32
+        s.focus = .None
+        s.hover = .None
+        if !s.board.resize(w, h, density) { return false }
+        s.layout = Layout.of(s.board.page().w, s.board.page().h)
         s.pace = Pace.new()
         s.reframe()
     }
     true
 }
 
-priv fn safe_density(d: f32) -> f32 { if std.f32.is_finite(d) { std.f32.clamp(d, 0.25f32, 8.0f32) } else { 1.0f32 } }
-
-/// Size to draw the cloth at. It covers at most about 260,000 pixels, and fewer
-/// at higher levels.
+/// Size to draw the cloth at, for a stage of w by h pixels. It covers at most
+/// about 260,000 pixels, and fewer at higher levels.
 priv fn draw_size(w: u64, h: u64, level: u64) -> (u64, u64) {
     let k = View.fit(w, h).scale(RAIL_Z)
     let most = std.f32.sqrt(260000.0f32 / std.f32.max(k * k * 1.24f32 * 1.82f32, 1.0f32))
@@ -154,21 +176,31 @@ priv fn draw_size(w: u64, h: u64, level: u64) -> (u64, u64) {
     (std.num.max((w.to_f32() * t).to_u64(), 4u64), std.num.max((h.to_f32() * t).to_u64(), 4u64))
 }
 
-/// Make the canvas for the page size and the current level.
+/// Make the canvas for the stage's size and the current level.
 priv fn Studio.reframe(mut s: Studio) {
     let was = s.canvas.v
-    let (w, h) = draw_size(s.page.w, s.page.h, s.pace.level)
-    s.canvas = Canvas.new(w, h)
-    s.zoom = Zoom.new(s.page.w, s.page.h, w, h)
-    s.px = s.px * w.to_f32() / was.w.to_f32()
-    s.py = s.py * h.to_f32() / was.h.to_f32()
+    let u = s.board.density
+    let x = std.num.min((s.layout.stage.x * u).to_u64(), s.board.c.width - 1u64)
+    let y = std.num.min((s.layout.stage.y * u + 0.5).to_u64(), s.board.c.height - 1u64)
+    let w = std.num.clamp((s.layout.stage.w * u + 0.5).to_u64(), 1u64, s.board.c.width - x)
+    let h = std.num.clamp((s.layout.stage.h * u + 0.5).to_u64(), 1u64, s.board.c.height - y)
+    let (cw, ch) = draw_size(w, h, s.pace.level)
+    s.canvas = Canvas.new(cw, ch)
+    s.canvas.reserve()
+    s.zoom = Zoom.new(w, h, cw, ch)
+    s.zoom.x = x
+    s.zoom.y = y
+    s.zoom.stride = s.board.c.width
+    s.px = s.px * cw.to_f32() / was.w.to_f32()
+    s.py = s.py * ch.to_f32() / was.h.to_f32()
     s.whole = true
+    s.stale = true
     s.fresh = true
 }
 
 /// Save the page as a PNG with the next frame.
 priv fn Studio.save(mut s: Studio) {
-    s.file = .Some(s.page.png())
+    s.file = .Some(s.board.c.png())
     s.fresh = true
 }
 
@@ -176,18 +208,13 @@ pub fn Studio.reading(s: Studio) -> Reading {
     let row = (ROWS - 1u64) * COLS
     let low = CLIP_Y
     for c in 0u64..COLS { low = std.f32.min(low, s.sheet.py[row + c]) }
-    let hand = s.sheet.hand()
-    let up = s.page.w.to_f32() / s.canvas.v.w.to_f32()
-    Reading {
-        speed: s.speed, drop: CLIP_Y - low, held: s.sheet.holding(),
-        hx: s.canvas.v.sx(hand.x, hand.z) * up, hy: s.canvas.v.sy(hand.y, hand.z) * up, hand: hand,
-    }
+    Reading { speed: s.speed, peak: if s.watch > 0u32 { 0.0f32 } else { s.peak }, drop: CLIP_Y - low, held: s.sheet.holding(), hand: s.sheet.hand() }
 }
 
 /// Air over the cloth: a slow breeze, the pointer's wake, and any gust.
 priv fn Studio.stir(mut s: Studio, breeze: bool) {
     let t = s.time
-    let base = if breeze { 1.0f32 } else { 0.0f32 }
+    let base = if breeze { s.set.breeze } else { 0.0f32 }
     // Two waves cross the cloth. Each is a product of a row term and a column term.
     for c in 0u64..COLS {
         let u = c.to_f32() / COLS.to_f32()
@@ -248,6 +275,7 @@ pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
     s.clock = seconds
     if reduced != s.still {
         s.still = reduced
+        s.stale = true
         s.change()
     }
     // With reduced motion the cloth moves only while someone is handling it.
@@ -280,12 +308,23 @@ pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
     }
     // Read the speed eight times a second, so the figure can be read.
     if s.dwell == 0u32 || s.still {
-        s.speed = (s.sheet.max_speed() * 10.0f32 + 0.5f32).to_u64()
+        s.speed = s.sheet.max_speed()
         s.dwell = 8u32
     }
     s.dwell -= 1u32
+    if s.stale {
+        s.stale = false
+        chrome(mut s.board, s.layout, s.hover, s.cloth, s.set, s.sheet, s.still)
+        if s.focus is .Some(f) {
+            // The control may have moved or gone since it was chosen.
+            s.focus = .None
+            for t in s.board.targets() { if t.id == f.id && t.index == f.index { s.focus = .Some(t) } }
+            if s.focus is .Some(now) { s.board.focus(now.area) }
+        }
+    }
     let r = s.reading()
-    s.page.compose(mut s.zoom, s.canvas.out, s.canvas.area, s.canvas.v, s.sheet, r, s.whole)
+    s.stage.draw(mut s.board, s.layout, mut s.zoom, s.canvas, s.sheet, s.cloth, whole(s.set.weight * 1000.0f32), r, s.whole)
+    if plan_area(s.layout) is .Some(area) { plan(mut s.board, area, s.sheet, r) }
     s.whole = false
     true
 }
@@ -319,11 +358,125 @@ priv fn Studio.peg_under(s: Studio, x: f32, y: f32) -> u64 {
     best
 }
 
-/// Shape: 0 move, 1 down, 2 up, 3 cancel, 4 leave. Positions are pixels.
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave. Positions are page pixels.
 pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool) {
-    let nx = x.to_f32() * s.canvas.v.w.to_f32() / s.page.w.to_f32()
-    let ny = y.to_f32() * s.canvas.v.h.to_f32() / s.page.h.to_f32()
-    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) { return }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x, y)
+    if s.drag != 0u32 {
+        if phase < 3u32 { s.slide(p) }
+        if phase >= 2u32 {
+            s.drag = 0u32
+            s.describe()
+        }
+        return
+    }
+    let free = !s.sheet.holding() && !s.blowing && s.pressed == PEGS
+    let hit: Option<bm_surface.Target> = if free { s.board.hit(p) } else { .None }
+    s.point_at(if phase >= 3u32 || (phase == 2u32 && touch) { .None } else { .Some(p) }, hit)
+    if hit is .Some(t) {
+        s.inside = false
+        if phase == 1u32 {
+            s.focus = .None
+            s.stale = true
+            s.press(t, p)
+        }
+        return
+    }
+    let stage = s.layout.stage
+    if free && phase == 1u32 && !bm_folio.rect(stage.x * s.board.density, stage.y * s.board.density, stage.w * s.board.density, stage.h * s.board.density).has(p) { return }
+    if phase == 1u32 && s.focus.is_some() {
+        s.focus = .None
+        s.stale = true
+    }
+    s.touch_stage(phase, (x - s.zoom.x.to_f64()) * s.canvas.v.w.to_f64() / s.zoom.width().to_f64(), (y - s.zoom.y.to_f64()) * s.canvas.v.h.to_f64() / s.zoom.height().to_f64(), touch)
+}
+
+/// Remember the pointer. The controls are drawn again when it enters or leaves one.
+priv fn Studio.point_at(mut s: Studio, p: Option<bm_folio.Point>, hit: Option<bm_surface.Target>) {
+    let before: Option<bm_surface.Target> = if s.hover is .Some(q) { s.board.hit(q) } else { .None }
+    s.hover = p
+    let after: Option<bm_surface.Target> = if p.is_some() { hit } else { .None }
+    if before != after {
+        s.stale = true
+        s.fresh = true
+    }
+}
+
+/// Use a control.
+priv fn Studio.press(mut s: Studio, t: bm_surface.Target, p: bm_folio.Point) {
+    s.fresh = true
+    match t.id {
+        1u32 => s.wear(CLOTHS[std.num.min(t.index, 3u64)])
+        2u32 => s.save()
+        6u32 => s.toggle(t.index)
+        7u32 => s.rehang()
+        8u32 => s.key("Gust")
+        _ => {
+            s.drag = t.id
+            s.slide(p)
+        }
+    }
+}
+
+priv fn Studio.slide(mut s: Studio, p: bm_folio.Point) {
+    for t in s.board.targets() {
+        if t.id == s.drag {
+            let share = t.fraction(p)
+            return s.adjust(t.id, share)
+        }
+    }
+}
+
+/// Move a slider to a share of its track and give the cloth the new value.
+priv fn Studio.adjust(mut s: Studio, id: u32, share: f64) {
+    s.set.put(id, share)
+    // Assigned in place, so creases stay.
+    s.sheet.fabric = s.set.fabric(s.cloth)
+    s.stale = true
+    s.rouse()
+}
+
+/// Move the keyboard to the next control. False hands it back to the page.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let list = s.board.targets().to_vec()
+    let at = -1i64
+    if s.focus is .Some(f) {
+        for i in 0u64..list.len() { if list[i].id == f.id && list[i].index == f.index { at = i.to_i64() } }
+    } else if back { return false }
+    let next = if back { at - 1i64 } else { at + 1i64 }
+    s.focus = if next < 0i64 || next >= list.len().to_i64() { .None } else { .Some(list[next.to_u64()]) }
+    s.stale = true
+    s.fresh = true
+    s.focus.is_some()
+}
+
+/// Keys for the control in focus. False if it has no use for this one.
+priv fn Studio.steer(mut s: Studio, key: str) -> bool {
+    let .Some(t) = s.focus else { return false }
+    if key == "Escape" {
+        s.focus = .None
+        s.stale = true
+        s.fresh = true
+        return true
+    }
+    let slider = t.id == WEIGHT || t.id == STIFF || t.id == BREEZE
+    let step: f64 = match key { "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, _ => 0.0 }
+    if slider {
+        if step == 0.0 { return false }
+        let share = s.set.share(t.id) + step * 0.05
+        s.adjust(t.id, share)
+        s.describe()
+        return true
+    }
+    if key != "Enter" && key != " " { return false }
+    s.press(t, bm_folio.pt(0.0, 0.0))
+    true
+}
+
+/// The same phases over the stage, in canvas pixels.
+priv fn Studio.touch_stage(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool) {
+    let nx = x.to_f32()
+    let ny = y.to_f32()
     let v = s.canvas.v
     let here = v.at(nx, ny, RAIL_Z)
     if phase == 0u32 {
@@ -425,6 +578,7 @@ pub fn Studio.toggle(mut s: Studio, k: u64) {
         return
     }
     s.sheet.set_peg(k, !on)
+    s.stale = true
     s.peak = 0.0f32
     s.change()
     s.describe()
@@ -433,6 +587,7 @@ pub fn Studio.toggle(mut s: Studio, k: u64) {
 /// Shut every clip.
 pub fn Studio.rehang(mut s: Studio) {
     for k in 0u64..PEGS { s.sheet.set_peg(k, true) }
+    s.stale = true
     s.change()
     s.describe()
 }
@@ -447,13 +602,14 @@ pub fn Studio.unclip(mut s: Studio) {
 }
 
 pub fn Studio.key(mut s: Studio, key: str) {
+    if s.steer(key) { return }
     let blow = 5.5f32
     match key {
-        "1" => s.wear(.Silk)
-        "2" => s.wear(.Linen)
-        "3" => s.wear(.Wool)
-        "4" => s.wear(.Foil)
-        "s" | "S" | "Save" => s.save()
+        "1" | "Silk" => s.wear(.Silk)
+        "2" | "Linen" => s.wear(.Linen)
+        "3" | "Wool" => s.wear(.Wool)
+        "4" | "Foil" => s.wear(.Foil)
+        "e" | "E" | "Export" => s.save()
         "u" | "U" | "Unclip" => s.unclip()
         "h" | "H" | "Rehang" => s.rehang()
         "ArrowLeft" => s.puffed(math.Vec3.new(-blow, 0.0f32, 1.5f32))
@@ -482,15 +638,11 @@ pub fn Studio.route(mut s: Studio, text: str) {
     }
 }
 
-/// The lines under the title. Every figure comes from the running model.
+/// The spoken summary. Every figure comes from the running model.
 priv fn Studio.describe(mut s: Studio) {
-    let grams = (s.sheet.mass() * 1000.0f32 + 0.5f32).to_u64()
-    let area = (s.sheet.fabric.density * 1000.0f32 + 0.5f32).to_u64()
-    let t = "$grams g\n$area g/m²  /  ${s.sheet.pegs_on()} of $PEGS clips shut"
-    if s.peak > 0.5f32 {
-        let tenths = (s.peak * 10.0f32 + 0.5f32).to_u64()
-        t.push("\nPeak ${tenths / 10u64}.${tenths % 10u64} m/s")
-    }
+    let grams = whole(s.sheet.mass() * 1000.0f32)
+    let t = "${s.cloth.name()}, ${whole(s.set.weight * 1000.0f32)} g/m². The piece weighs $grams g and hangs from ${s.sheet.pegs_on()} of $PEGS clips."
+    if s.peak > 0.5f32 { t.push(" Fastest thread ${tenth(s.peak)} m/s.") }
     s.news = t
 }
 

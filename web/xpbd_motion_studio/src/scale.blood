@@ -4,7 +4,8 @@ namespace xpbd_motion_studio
 // this when frames arrive late, before it lets the motion slow down.
 
 pub const LEVELS: [f32; 3] = [1.0f32, 0.8f32, 0.64f32]
-/// Score that leads to the next level. A late frame adds two, one on time takes one.
+/// Score that leads to the next level. A late frame adds five, one on time takes one, so the
+/// drawing gets smaller when more than one frame in six is late.
 priv const PATIENCE: i32 = 60i32
 /// A frame is late after this many seconds. One missed refresh at 60 Hz takes 33 ms.
 priv const LATE: f64 = 0.022
@@ -27,7 +28,7 @@ pub fn Pace.note(mut p: Pace, gap: f64) -> bool {
         p.skip -= 1u32
         return false
     }
-    p.late = if gap > LATE { p.late + 2i32 } else { std.num.max(p.late - 1i32, 0i32) }
+    p.late = if gap > LATE { p.late + 5i32 } else { std.num.max(p.late - 1i32, 0i32) }
     if p.late < PATIENCE || p.level + 1u64 >= LEVELS.len { return false }
     p.level += 1u64
     p.late = 0i32
@@ -35,8 +36,12 @@ pub fn Pace.note(mut p: Pace, gap: f64) -> bool {
     true
 }
 
-/// Enlarges a picture into page pixels.
+/// Enlarges a picture into a rectangle of the page.
 pub struct Zoom {
+    /// The rectangle's corner on the page and the width of the page, in pixels.
+    pub x: u64
+    pub y: u64
+    pub stride: u64
     w: u64
     h: u64
     sw: u64
@@ -57,7 +62,7 @@ priv fn place_on(i: u64, n: u64, from: u64) -> (u64, u32) {
 }
 
 pub fn Zoom.new(w: u64, h: u64, sw: u64, sh: u64) -> Zoom {
-    let z = Zoom { w: w, h: h, sw: sw, sh: sh, at: Vec.filled(w, 0u32), weight: Vec.filled(w, 0u32), above: Vec.filled(w, 0u32), below: Vec.filled(w, 0u32) }
+    let z = Zoom { x: 0u64, y: 0u64, stride: w, w: w, h: h, sw: sw, sh: sh, at: Vec.filled(w, 0u32), weight: Vec.filled(w, 0u32), above: Vec.filled(w, 0u32), below: Vec.filled(w, 0u32) }
     for x in 0u64..w {
         let (i, k) = place_on(x, w, sw)
         z.at[x] = i.to_u32()
@@ -76,6 +81,9 @@ priv fn mix4(a: simd<u32, 4>, b: simd<u32, 4>, k: simd<u32, 4>) -> simd<u32, 4> 
     let ga = ((a >> e) & mask) * m + ((b >> e) & mask) * k
     rb | (ga & std.simd.u32x4.splat(0xff00ff00u32))
 }
+
+pub fn Zoom.width(z: Zoom) -> u64 { z.w }
+pub fn Zoom.height(z: Zoom) -> u64 { z.h }
 
 /// The page box that a source box covers.
 pub fn Zoom.onto(z: Zoom, b: Box) -> Box {
@@ -107,9 +115,10 @@ priv fn widen(z: Zoom, from: [u32], mut to: [u32], j: u64, x0: u64, x1: u64) {
 
 /// Fill a page box from the source. Each source row is widened once and shared
 /// by the page rows on both sides of it.
-pub fn Zoom.fill(mut z: Zoom, from: [u32], mut to: Vec<u32>, b: Box) {
-    if b.empty() || from.len < z.sw * z.sh || to.len() < z.w * z.h { return }
+pub fn Zoom.fill(mut z: Zoom, from: [u32], mut to: Vec<u8>, b: Box) {
+    if b.empty() || from.len < z.sw * z.sh || z.x + z.w > z.stride || to.len() < z.stride * (z.y + z.h) * 4u64 { return }
     let c = b.clip(z.w, z.h)
+    if c.empty() { return }
     let x0 = c.x0.to_u64()
     let x1 = c.x1.to_u64()
     let same = z.sw == z.w && z.sh == z.h
@@ -117,8 +126,19 @@ pub fn Zoom.fill(mut z: Zoom, from: [u32], mut to: Vec<u32>, b: Box) {
     let ja = z.sh
     let jb = z.sh
     for y in c.y0.to_u64()..c.y1.to_u64() {
+        let line = (z.y + y) * z.stride + z.x
         if same || z.sw < 2u64 || z.w < 4u64 {
-            let _ = std.slice.copy_from(mut to.slice_mut(y * z.w + x0, y * z.w + x1), from[(y * z.w + x0)..(y * z.w + x1)])
+            let n = std.num.min(x1, z.sw)
+            let x = x0
+            while x + 4u64 <= n {
+                std.simd.u32x4.store(std.simd.u32x4.load_slice(from, y * z.sw + x), mut to, (line + x) * 4u64)
+                x += 4u64
+            }
+            while x < n {
+                let p = from[y * z.sw + x]
+                for k in 0u64..4u64 { to[(line + x) * 4u64 + k] = ((p >> (k * 8u64).to_u32()) & 255u32).to_u8() }
+                x += 1u64
+            }
             continue
         }
         let (j, k) = place_on(y, z.h, z.sh)
@@ -128,23 +148,23 @@ pub fn Zoom.fill(mut z: Zoom, from: [u32], mut to: Vec<u32>, b: Box) {
                 std.mem.swap(mut z.above, mut z.below)
                 jb = ja
             } else {
-                let line = std.mem.take(mut z.above)
-                widen(z, from, mut line, j, x0, x1)
-                z.above = move line
+                let wide = std.mem.take(mut z.above)
+                widen(z, from, mut wide, j, x0, x1)
+                z.above = move wide
             }
             ja = j
         }
         if jb != next {
-            let line = std.mem.take(mut z.below)
-            widen(z, from, mut line, next, x0, x1)
-            z.below = move line
+            let wide = std.mem.take(mut z.below)
+            widen(z, from, mut wide, next, x0, x1)
+            z.below = move wide
             jb = next
         }
         let down = std.simd.u32x4.splat(k)
         let i = x0
         while i < x1 {
             let x = std.num.min(i, z.w - 4u64)
-            std.simd.u32x4.store_slice(mix4(std.simd.u32x4.load_slice(z.above, x), std.simd.u32x4.load_slice(z.below, x), down), mut to, y * z.w + x)
+            std.simd.u32x4.store(mix4(std.simd.u32x4.load_slice(z.above, x), std.simd.u32x4.load_slice(z.below, x), down), mut to, (line + x) * 4u64)
             i += 4u64
         }
     }

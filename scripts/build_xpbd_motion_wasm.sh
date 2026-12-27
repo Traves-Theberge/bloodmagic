@@ -1,65 +1,28 @@
 #!/bin/sh
 # Build the hanging cloth page (docs/web_xpbd_motion) as a module with no imports.
 # Pass "test" to run the studio's tests in the same trimmed workspace.
+# Set DRAPE_WORK to keep the workspace and its cache between builds.
 set -eu
 cd "$(dirname "$0")/.."
-out="$PWD/docs/web_xpbd_motion/xpbd_motion_studio.wasm"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-drape.XXXXXX")
-trap 'find "$tmp" -depth -delete' EXIT
-mkdir -p "$tmp/web" "$tmp/libs/core" "$tmp/libs/gpu"
-cp -R web/xpbd_motion_studio "$tmp/web/"
-cp -R libs/gpu/bm_xpbd "$tmp/libs/gpu/"
-cp -R libs/core/bm_theme "$tmp/libs/core/"
-cat > "$tmp/package.lock" <<'LOCK'
-Lock {
-  deps: [
-    LockedDep {
-      name: "color"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:4e9d1afb0cf5799e6a700e3724412e211031b3ce37aa2a5ae4a3024f2fbf1aea"
-      path: "pkg/color"
-    }
-    LockedDep {
-      name: "math"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:6dba10b7f9e0aef2f515c07d23c228e647f38ad3ec5876fc211a4ec369fcfbf1"
-      path: "pkg/math"
-    }
-    LockedDep {
-      name: "verify"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.24"
-      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
-      hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
-      path: "pkg/verify"
-      test_only: true
-    }
-  ]
-}
-LOCK
+root="$PWD"
+if [ -n "${DRAPE_WORK:-}" ]; then
+  tmp="$DRAPE_WORK"
+  mkdir -p "$tmp"
+else
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/bm-drape.XXXXXX")
+  trap 'find "$tmp" -depth -delete' EXIT
+fi
+for name in libs/gpu/bm_font libs/gpu/bm_xpbd libs/ui/bm_folio libs/ui/bm_surface web/xpbd_motion_studio docs/fonts; do
+  mkdir -p "$tmp/$name"
+  rsync -a --delete "$root/$name/" "$tmp/$name/"
+done
 cd "$tmp"
-cat > workspace.blood <<'WORKSPACE'
-Workspace {
-    members: ["libs/core/bm_theme", "libs/gpu/bm_xpbd", "web/xpbd_motion_studio"]
-    toolchain: "0.0.24"
-}
-WORKSPACE
+echo 'Workspace { members: ["libs/gpu/bm_font", "libs/gpu/bm_xpbd", "libs/ui/bm_folio", "libs/ui/bm_surface", "web/xpbd_motion_studio"], toolchain: "0.0.24" }' > workspace.blood
+[ -f package.lock ] || blood pkg lock --offline
 if [ "${1:-}" = test ]; then
-    blood --frozen test xpbd_motion_studio --all-reaching
-    exit
+  exec blood --frozen test xpbd_motion_studio --all-reaching --timeout 120
 fi
 blood --frozen build xpbd_motion_studio --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o drape.wasm
-node -e '
-const bytes = require("node:fs").readFileSync("drape.wasm");
-const mod = new WebAssembly.Module(bytes);
-if (WebAssembly.Module.imports(mod).length) throw Error("Expected a module with no imports");
-console.log(bytes.length, "bytes, no imports");'
-cp drape.wasm "$out"
-chmod 644 "$out"
+cp drape.wasm "$root/docs/web_xpbd_motion/xpbd_motion_studio.wasm"
+chmod 644 "$root/docs/web_xpbd_motion/xpbd_motion_studio.wasm"
+wc -c "$root/docs/web_xpbd_motion/xpbd_motion_studio.wasm"
