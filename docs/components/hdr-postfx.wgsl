@@ -6,7 +6,7 @@ struct PostUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
   u1: vec4<f32>, // p0, p1, p2, study_id
   u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
-  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden; +10 enables sceneTex.a selective bloom mask)
+  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden; +10 sceneTex.a selective bloom, +20 bloom_mask_tex.r MRT)
 };
 
 struct PassParams {
@@ -20,6 +20,7 @@ struct PassParams {
 @group(0) @binding(2) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> post_u: PostUniforms;
 @group(0) @binding(4) var<uniform> pass_p: PassParams;
+@group(0) @binding(5) var bloom_mask_tex: texture_2d<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -57,15 +58,34 @@ fn soft_threshold(c: vec3<f32>, thresh: f32) -> vec3<f32> {
 @fragment
 fn fs_prefilter(in: VsOut) -> @location(0) vec4<f32> {
   let t = pass_p.texel * 0.5;
-  let selective = post_u.u3.w >= 9.5;
-  let r0 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x, -t.y));
-  let r1 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x, -t.y));
-  let r2 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>(-t.x,  t.y));
-  let r3 = textureSample(src_tex, u_sampler, in.uv + vec2<f32>( t.x,  t.y));
-  let s0 = safe_hdr(r0.rgb) * select(1.0, clamp(r0.a, 0.0, 1.0), selective);
-  let s1 = safe_hdr(r1.rgb) * select(1.0, clamp(r1.a, 0.0, 1.0), selective);
-  let s2 = safe_hdr(r2.rgb) * select(1.0, clamp(r2.a, 0.0, 1.0), selective);
-  let s3 = safe_hdr(r3.rgb) * select(1.0, clamp(r3.a, 0.0, 1.0), selective);
+  let mask_mode = select(select(0, 1, post_u.u3.w >= 9.5), 2, post_u.u3.w >= 19.5);
+  let uv0 = in.uv + vec2<f32>(-t.x, -t.y);
+  let uv1 = in.uv + vec2<f32>( t.x, -t.y);
+  let uv2 = in.uv + vec2<f32>(-t.x,  t.y);
+  let uv3 = in.uv + vec2<f32>( t.x,  t.y);
+  let r0 = textureSample(src_tex, u_sampler, uv0);
+  let r1 = textureSample(src_tex, u_sampler, uv1);
+  let r2 = textureSample(src_tex, u_sampler, uv2);
+  let r3 = textureSample(src_tex, u_sampler, uv3);
+  var m0 = 1.0;
+  var m1 = 1.0;
+  var m2 = 1.0;
+  var m3 = 1.0;
+  if (mask_mode == 2) {
+    m0 = clamp(textureSampleLevel(bloom_mask_tex, u_sampler, uv0, 0.0).r, 0.0, 1.0);
+    m1 = clamp(textureSampleLevel(bloom_mask_tex, u_sampler, uv1, 0.0).r, 0.0, 1.0);
+    m2 = clamp(textureSampleLevel(bloom_mask_tex, u_sampler, uv2, 0.0).r, 0.0, 1.0);
+    m3 = clamp(textureSampleLevel(bloom_mask_tex, u_sampler, uv3, 0.0).r, 0.0, 1.0);
+  } else if (mask_mode == 1) {
+    m0 = clamp(r0.a, 0.0, 1.0);
+    m1 = clamp(r1.a, 0.0, 1.0);
+    m2 = clamp(r2.a, 0.0, 1.0);
+    m3 = clamp(r3.a, 0.0, 1.0);
+  }
+  let s0 = safe_hdr(r0.rgb) * m0;
+  let s1 = safe_hdr(r1.rgb) * m1;
+  let s2 = safe_hdr(r2.rgb) * m2;
+  let s3 = safe_hdr(r3.rgb) * m3;
   let w0 = 1.0 / (1.0 + luma_rec709(s0));
   let w1 = 1.0 / (1.0 + luma_rec709(s1));
   let w2 = 1.0 / (1.0 + luma_rec709(s2));
@@ -117,6 +137,35 @@ fn fs_kawase_up(in: VsOut) -> @location(0) vec4<f32> {
   let i = textureSample(src_tex, u_sampler, uv + vec2<f32>( x, -y)).rgb;
   let out = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
   return vec4<f32>(out * pass_p.weight, 1.0);
+}
+
+// Horizontal anamorphic diffraction streak with faint vertical cross, blended additively onto bloom[0].
+@fragment
+fn fs_anamorphic_glare(in: VsOut) -> @location(0) vec4<f32> {
+  let tx = pass_p.texel.x * max(pass_p.radius, 0.5);
+  let ty = pass_p.texel.y * max(pass_p.radius, 0.5);
+  var h_acc = safe_hdr(textureSample(src_tex, u_sampler, in.uv).rgb) * 0.18;
+  var h_w = 0.18;
+  for (var i = 1; i <= 7; i = i + 1) {
+    let fi = f32(i);
+    let off = fi * 2.25 * tx;
+    let w = exp(-fi * 0.42);
+    h_acc = h_acc + (safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(off, 0.0)).rgb)
+                   + safe_hdr(textureSample(src_tex, u_sampler, in.uv - vec2<f32>(off, 0.0)).rgb)) * w;
+    h_w = h_w + 2.0 * w;
+  }
+  var v_acc = vec3<f32>(0.0);
+  var v_w = 0.0;
+  for (var j = 1; j <= 4; j = j + 1) {
+    let fj = f32(j);
+    let off = fj * 2.0 * ty;
+    let w = exp(-fj * 0.72);
+    v_acc = v_acc + (safe_hdr(textureSample(src_tex, u_sampler, in.uv + vec2<f32>(0.0, off)).rgb)
+                   + safe_hdr(textureSample(src_tex, u_sampler, in.uv - vec2<f32>(0.0, off)).rgb)) * w;
+    v_w = v_w + 2.0 * w;
+  }
+  let streak = (h_acc / h_w) + (v_acc / max(v_w, 1e-4)) * 0.22;
+  return vec4<f32>(streak * max(pass_p.weight, 0.0), 0.0);
 }
 
 fn agx_default_contrast(x: vec3<f32>) -> vec3<f32> {
@@ -187,7 +236,8 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
   let grain_str = post_u.u3.x;
   let crt_mask = post_u.u3.y;
   let agx_on = post_u.u3.z > 0.5;
-  let agx_look = post_u.u3.w - select(0.0, 10.0, post_u.u3.w >= 9.5);
+  let raw_look = post_u.u3.w;
+  let agx_look = select(raw_look, raw_look - floor((raw_look + 0.5) * 0.1) * 10.0, raw_look >= 9.5);
 
   // Radial spectral chromatic aberration.
   let ctr = uv - vec2<f32>(0.5);
