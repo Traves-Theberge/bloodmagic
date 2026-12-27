@@ -91,7 +91,7 @@
     { slug: "web_devtools_studio", title: "DevTools Studio", pkg: "bm_devtools", desc: "Box-model inspector, WCAG audit and GPU waterfall." },
     { slug: "web_dock_studio", title: "Dock Studio", pkg: "bm_dock", desc: "Binary split-tree docking window manager." },
     { slug: "web_effects_studio", title: "Effects Studio", pkg: "bm_effects", desc: "Interactive service/layer/bundle middleware playground." },
-    { slug: "web_fluid_sdf", title: "Fluid + SDF Studio", pkg: "bm_fluid_fx", desc: "2D Navier-Stokes Stable Fluids, CSG 3D SDF raymarcher & 2D CSS-Grid auto-fit/dense/RTL solver." },
+    { slug: "web_fluid_sdf", title: "Floating Ink", pkg: "bm_marbling", desc: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve." },
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
     { slug: "web_gpui_agent", title: "GPUI Agent Studio", pkg: "bm_gpui_bridge", desc: "Step the ABI v6 swapchain, diff semantic trees, tear off panes and inspect CPU/GPU flamegraphs." },
     { slug: "web_fluid_sheet", title: "Fluid & Sheet Studio", pkg: "bm_fluid_3d", desc: "PostIndustrial 3D smoke plume, procedural PBR tiles, reactive formula DAG & Thompson NFA regex." },
@@ -133,9 +133,9 @@
     { slug: "web_physics_sim", title: "One Orbit", pkg: "bm_orbit_sgp4", desc: "Pull a satellite off course and watch where it passes over the Earth. Gravity includes the bulge at the equator, and city lights come from satellite data." },
     { slug: "web_formal_verify", title: "Formal Verify Studio", pkg: "bm_sat_cdcl", desc: "CDCL SAT 8-Queens/Petersen/PHP(4,3) w/ RUP proof checker, stratified Datalog semi-naive fixpoint & provenance, exact-rational Simplex/Diff-Logic w/ Farkas UNSAT & zero-import WASM 1.0 fuel VM." },
     { slug: "web_genomics_bio", title: "Genomics Bio Studio", pkg: "bm_seq_align", desc: "Studio #75 Milestone: Gotoh affine SW/NW + BLOSUM62 & FM-Index BWT, JC69/K2P NJ/UPGMA phylogenetics w/ RF distance, Zuker MFE + McCaskill BPP RNA folding & protein pI/Kyte-Doolittle/Chou-Fasman biophysics." },
-    { slug: "web_mech_aero", title: "Mech Aero Studio", pkg: "bm_truss_fea", desc: "300+ API Packages Milestone: 2D Truss & Euler-Bernoulli FEA w/ buckling, NACA 4-digit Hess-Smith panel Cp & streamlines, D2Q9 LBM CFD vorticity wake & 2D/3D GJK/EPA/TOI collision." },
+    { slug: "web_mech_aero", title: "Smoke Tunnel", pkg: "bm_lbm_cfd", desc: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment." },
     { slug: "web_algebra_compute", title: "Algebra Compute Studio", pkg: "bm_bigint_nt", desc: "8192-bit BigInt + Miller-Rabin/Pollard-Rho/CRT/Tonelli-Shanks, exact radix-2 NTT over Z/998244353Z + GF(p) roots & redacted Shamir, symbolic AST diff/Taylor/Hessian & certified Interval Newton + 2D B&B." },
-    { slug: "web_quantum_sim", title: "Entangled", pkg: "bm_qubit_sim", desc: "Tie two qubits together, measure one, and see the other answer. A Bell test counts the results and compares them with the classical limit." },
+    { slug: "web_quantum_sim", title: "Entangled", pkg: "bm_qubit_sim", desc: "Drag gates onto the wires to link qubits, measure one, and see what it settles for the others. A Bell test counts the results and compares them with the classical limit." },
     { slug: "web_glyphfit", title: "Terminal 3D & GlyphFit Studio", pkg: "bm_glyphfit_core", desc: "Direction-aware 2x3 6D ShapeVector terminal glyph fitting vs 1D density (up to 9.8x edge sharpness gain), 11 analytical charsets (Sextant64 64/64, Braille256), 2-cluster K-Means RGBA color, 9 B/cell sticky anti-flicker, zero-alloc terminal 3D rasterizer, Braille charts & ANSI diff." },
     { slug: "web_edge_ml", title: "Edge ML Studio", pkg: "bm_tensor_quant", desc: "Zero-alloc Q8_0/Q4_0/Q4_K quantization + RMSNorm/SwiGLU, Standard/NTK/YaRN RoPE + GQA SlidingWindow KV-cache, 63.2 KiB 80-bin Log-Mel/MFCC/VAD & hot-swap LoRA + Temperature Scaling ECE/PR-floors." },
     { slug: "web_cad_geom", title: "CAD & NURBS Geometry Studio", pkg: "bm_halfedge_mesh", desc: "Half-edge Loop/QEM/Taubin meshes (Gauss-Bonnet <1e-10), Shewchuk exact Delaunay/CDT + clipped Voronoi CVT (100% PoU), 3D BSP CSG booleans + SAH BVH (13.4x), rational NURBS curves/surfaces, 2D vector booleans, LM sketch constraints & OBJ/STL/PLY I/O." },
@@ -143,7 +143,7 @@
     { slug: "web_vision_cv", title: "Vision, CV & Document Studio", pkg: "bm_cv_edges", desc: "Zero-alloc Canny/Harris/Shi-Tomasi/FAST-9, Otsu/Morph/Union-Find CCL & bit-exact Meijster EDT, Hartley-DLT RANSAC + 2D FFT Phase Correlation, 5-op HDR/CLAHE/Bilateral/CIEDE2000, ISO QR/1D barcodes & %PDF-1.4 xref." },
     { slug: "web_db_engine", title: "SQL & Columnar DB Studio", pkg: "bm_sql_parse", desc: "Pratt SQL parser/type-checker w/ idempotent roundtrip, System-R bitmask DP join optimizer & equi-depth histograms, MVCC+SSI Write Skew/Phantom abort, zero-alloc 1024-row vectorized HashAgg/RadixJoin w/ RLE/Dict/Delta codecs, BM25F full-text, B+Tree KV & JSONPath." },
     { slug: "web_codec_lab", title: "Codec Lab Studio", pkg: "bm_lz_match", desc: "Studio #87: Zero-alloc LZ77 Optimal-DP w/ pre-trained dicts, rANS4/tANS/Order-1 (<0.05 b/sym above Shannon H(X), >2x-3x vs Huffman), O(n) SA-IS BWT+MTF+RLE0 & 2D Mallat CDF 5/3 (0-err lossless) + CDF 9/7 progressive bitplane wavelet codec." },
-    { slug: "web_sparse_pde", title: "Sparse PDE Studio", pkg: "bm_sparse_csr", desc: "Zero-alloc sparse CSR/RCM (15.6x collapse) & IC(0)/ILU(0), preconditioned CG/BiCGSTAB/GMRES(m) (6.2x-12.4x to <1e-12), Lanczos Fiedler + Cheeger + heat-kernel exp(-tL) & 5-level O(N) Geometric Multigrid FMG (235x over RBGS)." },
+    { slug: "web_sparse_pde", title: "Still Lines", pkg: "bm_sparse_csr", desc: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances." },
     { slug: "web_bayes_causal", title: "Bayes + Causal Studio", pkg: "bm_kalman_pf", desc: "Zero-alloc Merwe UKF/RTS (>=2.2x MSE)/SIR-PF bimodal tracking, Adams-MacKay BOCPD + bit-exact PELT + >=90% conformal bands, Symplectic Leapfrog HMC/NUTS + Split-Rhat (<1.05) & Pearl Bayes-Ball/Backdoor/Frontdoor/Doubly-Robust AIPW." },
     { slug: "web_sim_reliability", title: "Sim + Reliability Studio", pkg: "bm_des_sim", desc: "Zero-alloc DES FEL & 95% Student-t batch-means CIs, Erlang-B/C + Jackson Open & Closed MVA queueing networks, GSPN vanishing-state elimination & CTMC steady-state solver, and exact bridge Fault Tree MOCUS MCS, Birnbaum/RAW importance, Weibull fit & Markov TMR availability." },
     { slug: "web_channel_code", title: "Channel Code Studio", pkg: "bm_ldpc_bp", desc: "Zero-alloc QC-LDPC Tanner Layered/SPA/NMS Belief Propagation, Arikan N=256 Bhattacharyya Polar Codes & CRC-11 CA-SCL (L=8), 3GPP LTE Turbo BCJR Log-MAP with live EXIT Chart tunnel, and Raptor-Lite Robust Soliton peeling + GF(2) inactivation fountain codes." },
@@ -651,7 +651,7 @@
     el("studio-direct-link").href = url;
   }
 
-  function setView(view) {
+  function showTab(view) {
     state.view = view;
     if (view !== "studio") state.studioOverride = null;
     document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -663,7 +663,12 @@
     document.querySelectorAll(".view-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `view-${view}`);
     });
+  }
+
+  function setView(view) {
+    showTab(view);
     StoryPreview.unmount();
+    el("mini-stage").replaceChildren();
     renderStory();
     if (view === "diff") runDiff();
   }
@@ -867,8 +872,9 @@
   renderCategories();
   renderStoryList();
   setupDiff();
+  // Resolve deep links before the first render can mount an embedded demo.
+  const view = params.get("view");
+  if (["api", "diff", "studios", "studio"].includes(view)) showTab(view);
   applyTheme();
   el("story-list").querySelector(".active")?.scrollIntoView({ block: "nearest" });
-  const view = params.get("view");
-  if (["api", "diff", "studios", "studio"].includes(view)) setView(view);
 })();

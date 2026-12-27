@@ -803,11 +803,10 @@
   }
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
     bindEvents();
     try {
-      const resp = await fetch("synth_rig_studio.wasm");
+      const [resp] = await Promise.all([fetch("synth_rig_studio.wasm"), StudioUI.loadFonts()]);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bytes = await resp.arrayBuffer();
       wasmBytes = bytes.byteLength;

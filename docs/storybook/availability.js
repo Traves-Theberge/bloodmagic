@@ -2,6 +2,8 @@
 // numbers are the hosts' zero-based mode selectors, also used in their URLs.
 const StudioAvailability = (() => {
   const shared = {
+    bm_relief: ["web_strata_studio", 3, "Crater relief"],
+    bm_strata_view: ["web_strata_studio", 2, "Station"],
     bm_point_cloud: ["web_cloud_inspector", 0, "point clouds"],
     bm_point_view: ["web_cloud_inspector", 0, "point renderer"],
     bm_laz: ["web_cloud_inspector", 0, "LAZ reader"],
@@ -25,8 +27,6 @@ const StudioAvailability = (() => {
     bm_map_topo: ["web_map_studio", 0, "Terrain"],
     bm_map_vector: ["web_map_studio", 7, "Streets"],
     bm_map_galaxy: ["web_map_studio", 4, "Galaxy"],
-    bm_sdf3d: ["web_fluid_sdf", 1, "CSG SDF"],
-    bm_layout_grid: ["web_fluid_sdf", 2, "Grid 2D"],
     bm_particles_gpu: ["web_vfx_icons", 0, "Particle & ribbon VFX"],
     bm_gestures: ["web_vfx_icons", 2, "Spring & rubber-band"],
     bm_icon_pack: ["web_vfx_icons", 3, "SDF vector icons"],
@@ -166,9 +166,6 @@ const StudioAvailability = (() => {
     bm_phylo_tree: ["web_genomics_bio", 1, "JC69/K2P NJ & UPGMA Phylogeny"],
     bm_rna_fold: ["web_genomics_bio", 2, "Zuker MFE & McCaskill RNA Fold"],
     bm_protein_chem: ["web_genomics_bio", 3, "ORF, pI Titration & TM Helices"],
-    bm_airfoil_panel: ["web_mech_aero", 1, "NACA 4-Digit & Hess-Smith Cp"],
-    bm_lbm_cfd: ["web_mech_aero", 2, "2D D2Q9 LBM CFD Vorticity"],
-    bm_gjk_epa: ["web_mech_aero", 3, "2D/3D GJK Distance, EPA & TOI"],
     bm_poly_ntt: ["web_algebra_compute", 1, "Radix-2 NTT, GF(p) & Shamir"],
     bm_sym_diff: ["web_algebra_compute", 2, "Symbolic Diff, Taylor & Hessian"],
     bm_interval_arith: ["web_algebra_compute", 3, "Interval Newton & 2D Global B&B"],
@@ -197,9 +194,6 @@ const StudioAvailability = (() => {
     bm_ans_entropy: ["web_codec_lab", 1, "rANS4, Zstd-Style tANS/FSE, Order-1 Markov & Shannon Entropy Floor"],
     bm_bwt_mtf: ["web_codec_lab", 2, "O(n) SA-IS BWT, Move-To-Front Zero Collapse & Bijective RLE-0"],
     bm_wavelet_codec: ["web_codec_lab", 3, "2D CDF 5/3 Lossless & CDF 9/7 Progressive Bitplane Wavelet Pyramid"],
-    bm_krylov_solve: ["web_sparse_pde", 1, "Preconditioned CG, BiCGSTAB & MGS+Givens Restarted GMRES(m)"],
-    bm_spectral_graph: ["web_sparse_pde", 2, "Lanczos Fiedler Bisection, Cheeger Bounds & Chebyshev Heat-Kernel Diffusion"],
-    bm_multigrid_pde: ["web_sparse_pde", 3, "5-Level O(N) Geometric Multigrid V/W/FMG 2D Elliptic PDE Solver"],
     bm_changepoint: ["web_bayes_causal", 1, "Adams-MacKay BOCPD, Bit-Exact PELT & Split Conformal Forecasting"],
     bm_mcmc_hmc: ["web_bayes_causal", 2, "Symplectic Leapfrog HMC/NUTS, Dual-Averaging & Vehtari Split-Rhat"],
     bm_causal_dag: ["web_bayes_causal", 3, "Pearl Bayes-Ball d-Separation, Simpson's Paradox & Doubly Robust AIPW"],

@@ -1147,8 +1147,7 @@ function bindEvents() {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
-  const resp = await fetch("./datagrid_studio.wasm");
+  const [resp] = await Promise.all([fetch("./datagrid_studio.wasm"), StudioUI.loadFonts()]);
   if (!resp.ok) throw new Error(`Failed to load datagrid_studio.wasm: ${resp.status}`);
   const bytes = await resp.arrayBuffer();
   state.wasmKB = (bytes.byteLength / 1024).toFixed(1);

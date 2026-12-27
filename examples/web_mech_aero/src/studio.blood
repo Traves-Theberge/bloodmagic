@@ -1,0 +1,182 @@
+namespace web_mech_aero
+
+// The shared colours of `bm_surface.graphite`, as constants for the drawing code.
+const GROUND: u32 = 0x060809
+const SOFT: u32 = 0x92A6B2
+const LEAF: u32 = 0xF2F2EB
+const RED: u32 = 0xFF843D
+const ICE: u32 = 0x98CBDD
+const METAL: u32 = 0x1A2025
+
+const SHAPE: u32 = 20
+const EXPORT: u32 = 50
+const TILT: u32 = 10
+const REYNOLDS: u32 = 11
+const SHUTTER: u32 = 30
+const PLAY: u32 = 33
+const SWEEP: u32 = 34
+const BODY: u32 = 1
+
+/// Seconds the shutter stays open.
+const OPEN: [f64;3] = [0.0,0.22,2.2]
+/// Rows of the tunnel that the stage shows, and columns it needs behind the rake.
+const ROWS: f64 = 240.0
+const COLUMNS: f64 = 340.0
+const LINES: u64 = 65
+
+@derive(Copy, Eq)
+enum Hand { Idle, Pressing, Scaling { id: u32 }, Turning { from: f64, start: f64 }, Drawing }
+
+/// Everything the page shows. The browser and the tests drive the same value.
+pub struct Studio {
+    board: bm_surface.Board
+    pub rig: Rig
+    smoke: Smoke
+    light: Exposure
+    density: f64
+    pub playing: bool
+    pub shutter: u64
+    /// Angles still to visit in a sweep, last first.
+    sweep: Vec<f64>
+    /// Steps still to run before a still picture is shown again.
+    develop: f64
+    owed: f64
+    lag: f64
+    most: f64
+    hand: Hand
+    path: Vec<bm_lbm_cfd.Vec2>
+    down: bm_folio.Point
+    moved: bool
+    touch: bool
+    focus: Option<u64>
+    hover: Option<bm_folio.Point>
+    file: Option<Vec<u8>>
+    clock: f64
+    still: bool
+    begun: bool
+    dirty: bool
+    /// Time of the last frame that drew the panels as well as the smoke.
+    paneled: f64
+    speak: bool
+}
+
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, warm: u64 = 130) -> Option<Studio> {
+    if files.len!=3 { return .None }
+    let .Some(page) = bm_folio.Canvas.new(w,h) else { return .None }
+    let fonts = try { bm_folio.Type.load(files[0],files[1],files[2])? } catch { _ => { return .None } }
+    let .Some(rig) = Rig.new() else { return .None }
+    let s = Studio {
+        board: bm_surface.Board.new(move page,move fonts,density), rig: move rig
+        smoke: fresh_smoke(), light: Exposure.new(1u64,1u64,1.0)
+        density: std.f64.max(0.25,density), playing: true, shutter: 1u64, sweep: [], develop: 0.0, owed: 0.0, lag: 0.016, most: 8.0
+        hand: .Idle, path: [], down: bm_folio.pt(0.0,0.0), moved: false, touch: false, focus: .None, hover: .None, file: .None
+        clock: 0.0, still: false, begun: false, dirty: true, paneled: -1.0, speak: false
+    }
+    s.lens()
+    for _ in 0u64..warm { s.blow(8u64) }
+    s.rig.forget()
+    s.expose(1.0)
+    .Some(move s)
+}
+
+/// The rake reaches past the stage, so that lines that rise or sink are replaced.
+fn fresh_smoke() -> Smoke { Smoke.new(LINES,RAKE,NX.to_f64()-4.0,PIVOT_Y-0.625*ROWS,PIVOT_Y+0.625*ROWS) }
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w,h,density) { return false }
+    s.density = std.f64.max(0.25,density)
+    s.lens()
+    s.expose(1.0)
+    s.dirty = true
+    true
+}
+
+pub fn Studio.pixels(s: Studio) -> [u8] { s.board.c.pixels.view_of() }
+
+fn Studio.size(s: Studio) -> (f64,f64) { (s.board.c.width.to_f64()/s.density,s.board.c.height.to_f64()/s.density) }
+fn Studio.narrow(s: Studio) -> bool { s.size().0<720.0 }
+/// Wide but short, such as a phone held sideways.
+fn Studio.low(s: Studio) -> bool { !s.narrow() && s.size().1<560.0 }
+
+/// Where the smoke is on the page, in logical pixels, and how large a cell is.
+@derive(Copy)
+struct View { x: f64, y: f64, w: f64, h: f64, scale: f64 }
+
+fn Studio.window(s: Studio) -> View {
+    let b = s.layout().stage
+    let left = if s.narrow() { 14.0 } else if s.low() { 150.0 } else { 226.0 }
+    let top = if s.narrow() { 58.0 } else { 0.0 }
+    let w = std.f64.max(8.0,b.w-left)
+    let h = std.f64.max(8.0,b.h-top)
+    let need = if s.narrow() { 210.0 } else { COLUMNS }
+    View { x: left+b.x/s.density, y: top+b.y/s.density, w, h, scale: std.f64.max(h/ROWS,w/need) }
+}
+
+/// Page position of a point in the tunnel.
+fn View.at(v: View, x: f64, y: f64) -> bm_folio.Point { bm_folio.pt(v.x+(x-RAKE)*v.scale,v.y+v.h*0.5-(y-PIVOT_Y)*v.scale) }
+fn View.back(v: View, p: bm_folio.Point) -> bm_lbm_cfd.Vec2 { v2(RAKE+(p.x-v.x)/v.scale,PIVOT_Y-(p.y-v.y-v.h*0.5)/v.scale) }
+
+/// Match the film to the stage.
+fn Studio.lens(mut s: Studio) {
+    let v = s.window()
+    s.light = Exposure.new(std.f64.max(1.0,std.f64.floor(v.w*s.density)).to_u64(),std.f64.max(1.0,std.f64.floor(v.h*s.density)).to_u64(),s.density)
+}
+
+fn Studio.expose(mut s: Studio, share: f64) {
+    let v = s.window()
+    s.light.take(s.smoke,v.scale*s.density,RAKE,PIVOT_Y+0.5*v.h/v.scale,share)
+}
+
+/// Move the air and the smoke together.
+fn Studio.blow(mut s: Studio, steps: u64) {
+    s.rig.run(steps)
+    s.rig.air.record()
+    s.smoke.advance(s.rig.air,steps.to_f64())
+}
+
+/// Ask for a new still when the page may not move.
+fn Studio.redevelop(mut s: Studio) { s.develop = if s.still { 3600.0 } else { 0.0 } }
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    if !std.f64.is_finite(seconds) { return false }
+    let dt = if s.begun { std.f64.clamp(seconds-s.clock,0.0,0.05) } else { 0.0 }
+    s.clock = seconds
+    s.still = reduced
+    if !s.begun { s.begun = true; if reduced { s.playing = false; s.develop = 2600.0; s.shutter = 2u64 } }
+    if s.develop>0.0 && !s.playing {
+        // Run on out of sight, then show the finished exposure.
+        s.blow(8u64)
+        s.develop -= 8.0
+        s.expose(if s.develop<900.0 { 8.0/std.f64.max(8.0,900.0-s.develop) } else { 1.0 })
+        if s.develop<=0.0 || s.hand!=.Idle { s.dirty = true }
+    }
+    let fresh = false
+    if s.playing && dt>0.0 {
+        s.lag += (dt-s.lag)*0.05
+        // Slow the air down before the frames.
+        s.most = if s.lag>0.021 { std.f64.max(4.0,s.most-0.05) } else if s.lag<0.018 { std.f64.min(8.0,s.most+0.02) } else { s.most }
+        s.owed = std.f64.min(s.owed+dt*480.0,std.f64.floor(s.most))
+        let n = std.f64.floor(s.owed/2.0)*2.0
+        if n>0.0 {
+            s.owed -= n
+            s.blow(n.to_u64())
+            let open = OPEN[s.shutter]
+            s.expose(if open==0.0 { 1.0 } else { 1.0-std.f64.exp(-n/480.0/open) })
+            s.follow()
+            fresh = true
+        }
+    }
+    // Figures change twelve times a second, which is easier to read and leaves time for the air.
+    if s.dirty || (fresh && seconds-s.paneled>=0.08) { s.paneled = seconds; s.dirty = false; s.draw(); return true }
+    if fresh { s.draw_air() }
+    fresh
+}
+
+/// Move a sweep on once the lift at this tilt has been measured.
+fn Studio.follow(mut s: Studio) {
+    if s.sweep.is_empty() || s.rig.goal!=s.rig.tilt { return }
+    if s.rig.calm>7.0*s.rig.length/WIND+8.0 {
+        let next = s.sweep.pop() ?? 0.0
+        s.rig.turn_to(next)
+    }
+}

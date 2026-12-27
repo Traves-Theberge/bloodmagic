@@ -1,56 +1,5 @@
 import {section} from "./web_history_studio/data/section.js";
 
-// The playground uses a small schematic. Storybook supplies Blackpine
-// samples and an orthographic frame from the Blood module on demand.
-let sketch;
-function reliefSketch() {
-  if (sketch) return sketch;
-  const n = 81;
-  const z = new Float32Array(n*n);
-  for (let j=0; j<n; ++j) for (let i=0; i<n; ++i) {
-    const u=i/(n-1), v=j/(n-1);
-    const hill=(x,y,w)=>Math.exp(-((u-x)**2+(v-y)**2)*w);
-    const crest=.2*hill(.23,.27,16)+.16*hill(.75,.55,24)+.1*hill(.25,.78,40);
-    const bank=Math.min(1,Math.abs(u-.5-.09*Math.sin(v*7))*7);
-    z[j*n+i]=bank*crest*(1+.1*Math.cos(36*u+4*Math.sin(10*v))+.035*Math.sin(69*v-104*u));
-  }
-  return sketch=z;
-}
-
-export function reliefDrawing(ctx, colors, camera, z, section) {
-  const {bg, text, accent, muted} = colors;
-  const n = Math.sqrt(z.length), d = n-1;
-  const [rx, ry, , dx, dy, dz] = camera;
-  const w = 334 / (Math.abs(rx)+Math.abs(ry));
-  const h = 161 / (Math.abs(dx)+Math.abs(dy)-.25*dz);
-  const step = d/40;
-  function line(row, selected) {
-    const y = row/d-.5;
-    const left = 200+w*(ry*y-rx*.5), right = left+w*rx;
-    const base = 87+h*(dy*y+dx*.5-.125*dz);
-    ctx.beginPath();
-    for (let i=0; i<n; i++) {
-      ctx.lineTo(left+w*rx*i/d, base+h*(dx*(i/d-1)+dz*z[row*n+i]));
-    }
-    ctx.lineTo(right,base);
-    ctx.lineTo(left,base-h*dx);
-    ctx.closePath();
-    ctx.fillStyle=bg;
-    ctx.fill();
-    ctx.strokeStyle=selected?accent:row%4?muted:text;
-    ctx.globalAlpha=selected?1:.75;
-    ctx.lineWidth=selected?1.8:.72;
-    ctx.stroke();
-    ctx.globalAlpha=1;
-  }
-  ctx.save();
-  ctx.lineJoin="round";
-  const cut = Math.round(section*d);
-  for (let j=0; j<=40; j++) line(Math.round(step*j),false);
-  line(cut,true);
-  ctx.restore();
-}
-
 // A measured cross-section from USGS OFR 2008-1169. Leave gaps in each
 // line where a flight did not cover this part of the dome.
 export function historyDrawing(ctx, colors, a, b, probe) {
@@ -395,9 +344,9 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       const h = (1+Math.sin(i*.8+t*2))*(45-i*1.9)+6;
       rect(252+6.5*i,146-h,4,h, i===3 ? accent : muted);
     }
-  } else if (id === "map_studio" || id === "fluid_sdf") {
+  } else if (id === "map_studio") {
     grid();
-    contour(id === "map_studio" ? ok : accent2, id === "fluid_sdf");
+    contour(ok, false);
   } else if (id === "interchange_studio") {
     const split=20+7*Math.sin(.94*t);
     const route=[[42,86],[42,70],[51,63],[189,48],[240,45],[263,38],[272,36],[365,29]];
@@ -534,10 +483,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     }
     path([[244,141],[244,149],[373,149],[373,141]],muted,.9);
     label("SECTION  A–A",271,162,muted,10);
-  } else if (id === "strata_studio") {
-    const yaw = -.57+.15*Math.sin(.42*t);
-    const a = Math.cos(yaw), b = Math.sin(yaw);
-    reliefDrawing(ctx, c, [a,-b,0,b*.41,a*.41,-.912], reliefSketch(), .49+.31*Math.sin(.65*t));
   } else if (id === "blueprint_studio") {
     grid();
     // Cascade 17 ground plan and orbit. Keep card previews independent of the model bundle.
@@ -1504,52 +1449,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       ctx.lineWidth = i === Math.floor(t * 1.5) % arcs.length ? 2.2 : 1.2;
       ctx.stroke();
     });
-  } else if (id === "mech_aero") {
-    pane(6, 8, 198, 76, "PRATT TRUSS");
-    const defl = 8 * (0.5 + 0.5 * Math.sin(t * 1.6));
-    const top = [[22, 48], [62, 48 + defl * 0.5], [102, 48 + defl], [142, 48 + defl * 0.5], [182, 48]];
-    const bot = [[22, 70], [62, 70 + defl * 0.5], [102, 70 + defl], [142, 70 + defl * 0.5], [182, 70]];
-    path([[22, 48], [182, 48]], border, 1);
-    path(top, fault, 1.8);
-    path(bot, ok, 1.8);
-    for (let i = 0; i < 5; i++) {
-      path([top[i], bot[i]], accent2, 1.2);
-      if (i < 4) path(i < 2 ? [top[i], bot[i + 1]] : [bot[i], top[i + 1]], accent, 1.2);
-    }
-    pane(6, 90, 198, 76, "NACA AIRFOIL");
-    const foil = [[32, 144], [52, 134], [96, 132], [150, 139], [182, 144], [140, 147], [76, 148], [32, 144]];
-    ctx.beginPath();
-    foil.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
-    ctx.fillStyle = surface;
-    ctx.fill();
-    path(foil, text, 1.6);
-    for (let k = 0; k < 3; k++) {
-      const st = [];
-      for (let i = 0; i <= 20; i++) {
-        const u = i / 20;
-        const bump = Math.exp(-Math.pow((u - 0.38) * 3.8, 2)) * (14 - k * 3);
-        st.push([16 + u * 178, 126 + k * 6 - bump + 1.5 * Math.sin(u * 10 - t * 3)]);
-      }
-      path(st, k === 0 ? accent : (k === 1 ? accent2 : ok), 1.2);
-    }
-    pane(212, 8, 182, 158, "LBM KARMAN WAKE");
-    ctx.beginPath();
-    ctx.arc(244, 100, 12, 0, TAU);
-    ctx.fillStyle = text;
-    ctx.fill();
-    for (let k = 0; k < 6; k++) {
-      const shift = ((t * 36 + k * 24) % 130);
-      const vx = 258 + shift;
-      const vy = 100 + (k % 2 ? -18 : 18) * (0.6 + shift / 240);
-      ctx.beginPath();
-      ctx.arc(vx, vy, 8 + shift * 0.05, 0, TAU);
-      ctx.strokeStyle = k % 2 ? accent : accent2;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    const wake = [];
-    for (let i = 0; i <= 24; i++) wake.push([258 + i * 5.2, 100 + 16 * Math.sin(i * 0.55 - t * 2.8)]);
-    path(wake, ok, 1.4);
   } else if (id === "algebra_compute") {
     pane(6, 8, 198, 158, "RADIX-2 NTT");
     const stg = Math.floor(t * 1.4) % 3;
@@ -1819,52 +1718,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     path([[wx + 28, wy], [wx + 28, wy + 56]], muted, 1);
     path([[wx, wy + 28], [wx + 56, wy + 28]], muted, 1);
     label("MALLAT DWT · L3", 252, 160, muted, 8);
-  } else if (id === "sparse_pde") {
-    pane(6, 8, 122, 158, "RCM SPY · 15.6x");
-    const sx = 16, sy = 38, ss = 102;
-    rect(sx, sy, ss, ss, bg);
-    for (let i = 0; i < 24; i++) {
-      const u = i / 23;
-      const d = sx + 4 + u * (ss - 8);
-      const y = sy + 4 + u * (ss - 8);
-      rect(d - 1, y - 1, 3, 3, text);
-      if (i > 0) rect(d - 5, y - 1, 2, 2, ok);
-      if (i < 23) rect(d + 3, y - 1, 2, 2, ok);
-      if (i > 2) rect(d - 9, y - 1, 2, 2, accent2 + "cc");
-      if (i < 21) rect(d + 7, y - 1, 2, 2, accent2 + "cc");
-    }
-    const scanY = sy + 4 + ((t * 28) % (ss - 8));
-    rect(sx + 2, scanY, ss - 4, 1.5, accent);
-    label("BW 249 -> 16", 16, 154, muted, 8);
-    pane(136, 8, 130, 76, "KRYLOV · 1e-12");
-    const cg = [], pcg = [];
-    for (let i = 0; i <= 20; i++) {
-      const u = i / 20;
-      cg.push([146 + u * 108, 36 + u * 24 + 2 * Math.sin(u * 8 + t)]);
-      pcg.push([146 + u * 108, 36 + Math.min(1, u * 3.2) * 38]);
-    }
-    path(cg, fault, 1.3);
-    path(pcg, ok, 1.8);
-    label("IC0-PCG 6.2x · GMRES", 146, 74, muted, 8);
-    pane(136, 92, 130, 74, "V-CYCLE · 235x");
-    const vp = [[148, 122], [174, 136], [201, 152], [228, 136], [254, 122]];
-    path(vp, accent2, 1.6);
-    const active = Math.floor(t * 2.5) % vp.length;
-    vp.forEach(([vx, vy], idx) => rect(vx - 3, vy - 3, 6, 6, idx === active ? accent : (idx === 2 ? ok : text)));
-    label("FMG O(h^2) · 0 ALLOC", 146, 158, muted, 8);
-    pane(274, 8, 120, 158, "FIEDLER · e^-tL");
-    const c1 = [[298, 56], [314, 44], [322, 70], [294, 78]];
-    const c2 = [[354, 52], [374, 62], [368, 86], [348, 78]];
-    for (const [x1, y1] of c1) for (const [x2, y2] of c1) path([[x1, y1], [x2, y2]], border, 0.8);
-    for (const [x1, y1] of c2) for (const [x2, y2] of c2) path([[x1, y1], [x2, y2]], border, 0.8);
-    path([c1[2], c2[3]], accent, 1.8);
-    for (const [x, y] of c1) rect(x - 3, y - 3, 6, 6, accent);
-    for (const [x, y] of c2) rect(x - 3, y - 3, 6, 6, accent2);
-    for (let k = 0; k < 10; k++) {
-      const heat = 0.25 + 0.65 * Math.exp(-0.22 * (k + 1) * (0.6 + 0.4 * Math.sin(t * 1.4)));
-      rect(284 + k * 10, 146 - heat * 36, 7, heat * 36, k < 5 ? accent : accent2);
-    }
-    label("CHEEGER · 100% PUR", 284, 156, muted, 8);
   } else if (id === "bayes_causal") {
     pane(6, 8, 126, 76, "UKF / PF / RTS");
     const tr = [], rts = [];

@@ -1,0 +1,134 @@
+namespace bm_strata_view
+
+@derive(Copy,Eq,Show)
+pub enum Issue {Format,Projection,Pixels,Units,Window,Extent,Missing,Reference,Cloud,Title,Station,World}
+
+pub fn Issue.message(e:Issue) -> str {
+    match e {
+        .Format=>"Choose a single-band elevation GeoTIFF.",
+        .Projection=>"Use a metric WGS 84, NAD83 or NAD83(2011) UTM grid.",
+        .Pixels=>"Choose a north-up grid with square pixels.",
+        .Units=>"Confirm the height unit in metres, feet or US survey feet.",
+        .Window=>"Select a complete square from 2 to 1,025 pixels.",
+        .Extent=>"Choose a span between 0.1 m and 10,000 km.",
+        .Missing=>"The selection has missing or invalid heights. Move or shrink the window.",
+        .Reference=>"The crater sample has a different grid or vertical reference.",
+        .Cloud=>"The point cloud does not match the crater sample.",
+        .World=>"Choose the matching Natural Earth, Black Marble and ETOPO samples.",
+        .Station=>"Choose the six-level Cascade 17 drawing.",
+        .Title=>"Keep the plate title within 18 characters."
+    }
+}
+
+/// A square of original sample centres. Unit is an EPSG unit code used
+/// only when the source omits its height unit. Tagged metadata wins.
+@derive(Copy,Show)
+pub struct Selection {
+    pub x:u64
+    pub y:u64
+    pub side:u64
+    pub unit:u32=0
+}
+
+fn metric(code:u32) -> bool {
+    (code>=32601 && code<=32660) || (code>=32701 && code<=32760) ||
+    (code>=26901 && code<=26919) || (code>=6328 && code<=6348)
+}
+
+fn registration(source:bm_geotiff.Elevation) -> u64 fails {Issue} {
+    let r=source.reference
+    if !metric(r.epsg) {fail Issue.Projection}
+    let t=r.transform
+    if !t.valid() || t.column.x<=0.0 || t.column.y!=0.0 || t.row.x!=0.0 ||
+        std.f64.abs(t.column.x+t.row.y)>1.0e-7*t.column.x {fail Issue.Pixels}
+    if source.width()<2 || source.height()<2 {fail Issue.Window}
+    if r.unit!=0 && r.metres() is .None {fail Issue.Units}
+    let side=if source.width()<source.height() {source.width()} else {source.height()}
+    if side>1025 {1025u64} else {side}
+}
+
+fn increment(low:f64,high:f64) -> f64 {
+    let width=std.f64.max(0.01,(high-low)/32.0)
+    let bin:f64=0.01
+    while bin*10.0<=width {bin*=10.0}
+    for k in [1.0f64,2.0,5.0] {if bin*k>=width {return bin*k}}
+    bin*10.0
+}
+
+fn factor(r:bm_geotiff.Reference,code:u32) -> f64 fails {Issue} {
+    if r.unit!=0 {
+        let .Some(k)=r.metres() else {fail Issue.Units}
+        return k
+    }
+    match code {
+        9001=>1.0,9002=>0.3048,9003=>1200.0/3937.0,_=>{fail Issue.Units}
+    }
+}
+
+fn extraction(source:bm_geotiff.Elevation,raw:[u8],q:Selection,rim:bool) -> Grid fails {Issue} {
+    let available=registration(source)?
+    let n=q.side
+    if n<2 || n>available || q.x>source.width()-n || q.y>source.height()-n {fail Issue.Window}
+    let r=source.reference
+    let k=factor(r,q.unit)?
+    let t=r.transform
+    let span=(n-1).to_f64()*t.column.x
+    if !(span>=0.1 && span<=1.0e7) {fail Issue.Extent}
+    let origin=t.world(q.x.to_f64()+0.5,q.y.to_f64()+0.5)
+    let tile=bm_geotiff.Window {x:q.x,y:q.y,width:n,height:n}
+    let .Ok(values)=try source.read(raw,tile) else {fail Issue.Format}
+    let minimum=1.0e9
+    let maximum=-1.0e9
+    for v in values {
+        let h=k*v
+        if !std.f64.is_finite(h) || std.f64.abs(h)>1.0e6 {fail Issue.Missing}
+        minimum=std.f64.min(minimum,h)
+        maximum=std.f64.max(maximum,h)
+    }
+    if rim && (minimum<2180.0 || maximum>3000.0) {fail Issue.Reference}
+    let interval=if rim {10.0} else {increment(minimum,maximum)}
+    let zero=if rim {2180.0} else {std.f64.round(std.f64.floor(minimum/interval)*interval*1000.0)/1000.0}
+    let heights:Vec<f32>=Vec.with_capacity(n*n)
+    for v in values {heights.push((std.f64.max(0.0,v*k-zero)/span).to_f32())}
+    let high=std.f32.max(highest(heights),0.00001f32)
+    let light=bm_relief.shade(heights,n)
+    if light.len()!=n*n {fail Issue.Missing}
+    Grid {n,z:move heights,light:move light,span,zero,interval,east:origin.x,north:origin.y,high}
+}
+
+fn cut(g:Grid) -> Group {
+    let side=g.n-1
+    let step=(side+383)/384
+    let points:Vec<bm_relief.Mark>=[]
+    let i=0u64
+    while i<=side {
+        let t=i.to_f64()/side.to_f64()-0.5
+        let corners=[mark(t,-0.5,0.0),mark(t,0.5,0.0),mark(-0.5,t,0.0),mark(0.5,t,0.0)]
+        let indices=[i,side*g.n+i,i*g.n,i*g.n+side]
+        for e in 0u64..4 {
+            let p=corners[e]
+            let x=p.x.to_f64()
+            let y=p.y.to_f64()
+            segment(mut points,mark(x,y,-0.135),mark(x,y,g.z[indices[e]].to_f64()),
+                if i%(step*10)==0 {0.45} else {0.095})
+        }
+        i+=step
+    }
+    Group {role:.Cut,marks:move points}
+}
+
+fn nodes(g:Grid) -> Group {
+    let step=(g.n+399)/400
+    let n=(g.n+step-1)/step
+    let samples:Vec<bm_relief.Mark>=Vec.with_capacity(n*n)
+    let scale=1.0/(g.n-1).to_f64()
+    for j in 0u64..n {
+        for i in 0u64..n {
+            let k=(j*g.n+i)*step
+            let x=(i*step).to_f64()*scale-0.5
+            let y=(j*step).to_f64()*scale-0.5
+            samples.push(mark(x,y,g.z[k].to_f64(),0.35+0.55*g.light[k].to_f64()/255.0))
+        }
+    }
+    Group {role:.Samples,marks:move samples}
+}

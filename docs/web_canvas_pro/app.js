@@ -597,9 +597,8 @@
   window.addEventListener("resize", resize);
 
   async function boot() {
-    await StudioUI.loadFonts();
     resize();
-    const res = await fetch("canvas_pro.wasm");
+    const [res] = await Promise.all([fetch("canvas_pro.wasm"), StudioUI.loadFonts()]);
     const bytes = await res.arrayBuffer();
     const kb = (bytes.byteLength / 1024).toFixed(1);
     const { instance } = await WebAssembly.instantiate(bytes, {});

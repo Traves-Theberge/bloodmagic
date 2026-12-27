@@ -6,6 +6,18 @@ pub struct OpId {
     pub peer: u32
 }
 
+impl std.SipHash for OpId {
+    fn sip_hash(id: OpId, key: std.crypto.SipKey) -> u64 {
+        key.hash13_le(id.lamport ^ key.hash13_le(id.peer.to_u64(), 8u64), 8u64)
+    }
+}
+
+// Peers choose their ids and keys, so the tables are keyed. `new` uses this fixed key, which gives no protection
+// against a peer that picks colliding ids; `with_key` takes a secret one.
+priv fn open_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([0u8; 16])
+}
+
 pub const ROOT_ID: OpId = OpId { lamport: 0u64, peer: 0u32 }
 
 pub fn OpId.root() -> OpId {
@@ -49,11 +61,17 @@ pub enum TextOp {
 }
 
 pub struct VersionVector {
-    clocks: Map<u32, u64>
+    key: std.crypto.SipKey
+    clocks: std.SecureMap<u32, u64>
 }
 
 pub fn VersionVector.new() -> VersionVector {
-    VersionVector { clocks: Map.new() }
+    VersionVector.with_key(open_key())
+}
+
+/// For peers that are not trusted: `key` is the secret hash key, `std.crypto.SipKey.random()` for example.
+pub fn VersionVector.with_key(key: std.crypto.SipKey) -> VersionVector {
+    VersionVector { key, clocks: std.SecureMap.with_key(key) }
 }
 
 pub fn VersionVector.get(vv: VersionVector, peer: u32) -> u64 {
@@ -83,7 +101,7 @@ pub fn VersionVector.merge(mut vv: VersionVector, other: VersionVector) {
 }
 
 pub fn VersionVector.min_with(vv: VersionVector, other: VersionVector) -> VersionVector {
-    let out = VersionVector.new()
+    let out = VersionVector.with_key(vv.key)
     vv.clocks.for_each { peer, clock =>
         let oc = other.get(peer)
         if oc > 0u64 {
@@ -155,30 +173,39 @@ priv fn max_u64(a: u64, b: u64) -> u64 {
 }
 
 pub struct RgaDoc {
+    key: std.crypto.SipKey
     peer: u32
     lamport: u64
     nodes: Vec<RgaNode>
-    id_to_idx: Map<OpId, u64>
+    id_to_idx: std.SecureMap<OpId, u64>
     vv: VersionVector
     visible: u64
     tombstones: u64
     pending_inserts: Vec<TextOp>
-    pending_insert_ids: Set<OpId>
-    pending_deletes: Set<OpId>
+    pending_insert_ids: std.SecureMap<OpId, ()>
+    pending_deletes: std.SecureMap<OpId, ()>
 }
 
+/// A document for trusted peers. Use `with_key` when operations arrive from anyone else.
 pub fn RgaDoc.new(peer: u32) -> RgaDoc {
+    RgaDoc.with_key(peer, open_key())
+}
+
+/// `key` is the secret hash key, `std.crypto.SipKey.random()` for example. Keep it local: it is not part of the
+/// document and replicas need not share it.
+pub fn RgaDoc.with_key(peer: u32, key: std.crypto.SipKey) -> RgaDoc {
     RgaDoc {
+        key,
         peer,
         lamport: 0u64,
         nodes: Vec.new(),
-        id_to_idx: Map.new(),
-        vv: VersionVector.new(),
+        id_to_idx: std.SecureMap.with_key(key),
+        vv: VersionVector.with_key(key),
         visible: 0u64,
         tombstones: 0u64,
         pending_inserts: Vec.new(),
-        pending_insert_ids: Set.new(),
-        pending_deletes: Set.new(),
+        pending_insert_ids: std.SecureMap.with_key(key),
+        pending_deletes: std.SecureMap.with_key(key),
     }
 }
 
@@ -315,7 +342,8 @@ priv fn RgaDoc.integrate_insert(mut doc: RgaDoc, id: OpId, after: OpId, ch: u32)
         match doc.id_to_idx.get_cloned(after) {
             .Some(p) => p + 1u64
             .None => {
-                if doc.pending_insert_ids.insert(id) {
+                if !doc.pending_insert_ids.contains(id) {
+                    doc.pending_insert_ids.insert(id, ())
                     doc.pending_inserts.push(TextOp.Insert { id, after, ch })
                 }
                 return false
@@ -341,7 +369,7 @@ priv fn RgaDoc.integrate_insert(mut doc: RgaDoc, id: OpId, after: OpId, ch: u32)
     doc.visible += 1u64
     doc.lamport = max_u64(doc.lamport, id.lamport)
     doc.vv.observe(id)
-    if doc.pending_deletes.remove(id) {
+    if doc.pending_deletes.remove(id).is_some() {
         let _ = doc.mark_deleted(id, ROOT_ID)
     }
     true
@@ -365,7 +393,7 @@ priv fn RgaDoc.drain_pending(mut doc: RgaDoc) -> u64 {
                             progressed = true
                         }
                     } else {
-                        let _ = doc.pending_insert_ids.insert(id)
+                        doc.pending_insert_ids.insert(id, ())
                         still.push(op)
                     }
                 }
@@ -401,7 +429,7 @@ pub fn RgaDoc.apply(mut doc: RgaDoc, op: TextOp) -> bool {
             if doc.id_to_idx.contains(target) {
                 doc.mark_deleted(target, ROOT_ID)
             } else {
-                let _ = doc.pending_deletes.insert(target)
+                doc.pending_deletes.insert(target, ())
                 false
             }
         }
@@ -497,18 +525,18 @@ pub fn RgaDoc.resolve_cursor(doc: RgaDoc, anchor: CursorAnchor) -> u64 {
 }
 
 pub fn RgaDoc.compact_stable(mut doc: RgaDoc, stable_vv: VersionVector) -> u64 {
-    let referenced: Set<OpId> = Set.new()
+    let referenced: std.SecureMap<OpId, ()> = std.SecureMap.with_key(doc.key)
     for i in 0u64..doc.nodes.len() {
         let after = doc.nodes[i].after
         if !after.is_root() {
-            let _ = referenced.insert(after)
+            referenced.insert(after, ())
         }
     }
     for op in doc.pending_inserts {
         match op {
             .Insert { after, .. } => {
                 if !after.is_root() {
-                    let _ = referenced.insert(after)
+                    referenced.insert(after, ())
                 }
             }
             .Delete { .. } => {}
@@ -567,11 +595,17 @@ pub fn LwwEntry.eq_entry(a: LwwEntry, b: LwwEntry) -> bool {
 pub struct LwwMap {
     peer: u32
     lamport: u64
-    entries: Map<str, LwwEntry>
+    entries: std.SecureMap<str, LwwEntry>
 }
 
+/// A map for trusted peers. Use `with_key` when entries arrive from anyone else.
 pub fn LwwMap.new(peer: u32) -> LwwMap {
-    LwwMap { peer, lamport: 0u64, entries: Map.new() }
+    LwwMap.with_key(peer, open_key())
+}
+
+/// `key` is the secret hash key, `std.crypto.SipKey.random()` for example. Replicas need not share it.
+pub fn LwwMap.with_key(peer: u32, key: std.crypto.SipKey) -> LwwMap {
+    LwwMap { peer, lamport: 0u64, entries: std.SecureMap.with_key(key) }
 }
 
 pub fn LwwMap.clock(m: LwwMap) -> u64 {

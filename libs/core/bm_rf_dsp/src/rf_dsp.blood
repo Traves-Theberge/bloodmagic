@@ -204,14 +204,6 @@ priv fn db_to_power(db: f64) -> f64 {
     std.f64.pow(10.0f64, db / 10.0f64)
 }
 
-priv fn clone_iq_vec(src: Vec<IqSample>) -> Vec<IqSample> {
-    let out: Vec<IqSample> = []
-    for k in 0u64..src.len() {
-        out.push(src[k])
-    }
-    move out
-}
-
 priv fn make_zero_f64_vec(len: u64) -> Vec<f64> {
     let out: Vec<f64> = []
     for _ in 0u64..len {
@@ -542,52 +534,22 @@ pub fn decimate_iq(
     .Ok(out)
 }
 
-priv fn fft_iq_inplace(mut data: Vec<IqSample>, inverse: bool) {
+/// Transforms a checked buffer of power-of-two length into a new one.
+priv fn transform(data: Vec<IqSample>, inverse: bool) -> Result<Vec<IqSample>, RfError> {
     let n = data.len()
-    let j = 0u64
-    for i in 0u64..n {
-        if i < j {
-            let tmp = data[i]
-            data[i] = data[j]
-            data[j] = tmp
-        }
-        let bit = n >> 1u64
-        while bit > 0u64 && (j & bit) != 0u64 {
-            j ^= bit
-            bit >>= 1u64
-        }
-        j ^= bit
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(n) else { return .Err(.NotPowerOfTwo) }
+    let re: Vec<f64> = Vec.with_capacity<f64>(n)
+    let im: Vec<f64> = Vec.with_capacity<f64>(n)
+    for v in data {
+        re.push(v.i)
+        im.push(v.q)
     }
-
-    let sign = if inverse { 1.0f64 } else { -1.0f64 }
-    let size = 2u64
-    while size <= n {
-        let half = size >> 1u64
-        let step_angle = sign * TAU_F64 / size.to_f64()
-        let wlen = IqSample { i: std.f64.cos(step_angle), q: std.f64.sin(step_angle) }
-        let base = 0u64
-        while base < n {
-            let w = IqSample { i: 1.0f64, q: 0.0f64 }
-            for k in 0u64..half {
-                let u_idx = base + k
-                let v_idx = u_idx + half
-                let u = data[u_idx]
-                let v = IqSample.mul(data[v_idx], w)
-                data[u_idx] = IqSample.add(u, v)
-                data[v_idx] = IqSample.sub(u, v)
-                w = IqSample.mul(w, wlen)
-            }
-            base += size
-        }
-        size <<= 1u64
+    let _ = plan.run(mut re, mut im, inverse)
+    let out: Vec<IqSample> = Vec.with_capacity<IqSample>(n)
+    for k in 0u64..n {
+        out.push(IqSample { i: re[k], q: im[k] })
     }
-
-    if inverse {
-        let inv_n = 1.0f64 / n.to_f64()
-        for i in 0u64..n {
-            data[i] = IqSample.scale(data[i], inv_n)
-        }
-    }
+    .Ok(out)
 }
 
 priv fn validate_fft_input(samples: Vec<IqSample>) -> Result<(), RfError> {
@@ -613,17 +575,13 @@ priv fn validate_fft_input(samples: Vec<IqSample>) -> Result<(), RfError> {
 /// Computes the forward radix-2 Cooley-Tukey complex FFT of `samples`.
 pub fn fft_iq(samples: Vec<IqSample>) -> Result<Vec<IqSample>, RfError> {
     validate_fft_input(samples)?
-    let out = clone_iq_vec(samples)
-    fft_iq_inplace(mut out, false)
-    .Ok(out)
+    transform(samples, false)
 }
 
 /// Computes the inverse radix-2 Cooley-Tukey complex FFT of `spectrum` (scaled by `1/N`).
 pub fn ifft_iq(spectrum: Vec<IqSample>) -> Result<Vec<IqSample>, RfError> {
     validate_fft_input(spectrum)?
-    let out = clone_iq_vec(spectrum)
-    fft_iq_inplace(mut out, true)
-    .Ok(out)
+    transform(spectrum, true)
 }
 
 /// Returns total energy `sum(|s|^2)` across `samples`.
@@ -704,16 +662,19 @@ pub fn welch_psd(
     }
 
     let acc = make_zero_f64_vec(fft_size)
+    let .Some(plan) = bm_audio_dsp_pro.FftPlan.new(fft_size) else { return .Err(.NotPowerOfTwo) }
+    let re: Vec<f64> = Vec.filled<f64>(fft_size, 0.0f64)
+    let im: Vec<f64> = Vec.filled<f64>(fft_size, 0.0f64)
     let frames = 0u64
     let start = 0u64
     while start + fft_size <= samples.len() {
-        let seg: Vec<IqSample> = []
         for k in 0u64..fft_size {
-            seg.push(IqSample.scale(samples[start + k], win[k]))
+            re[k] = samples[start + k].i * win[k]
+            im[k] = samples[start + k].q * win[k]
         }
-        fft_iq_inplace(mut seg, false)
+        let _ = plan.run(mut re, mut im, false)
         for k in 0u64..fft_size {
-            acc[k] = acc[k] + IqSample.mag_sq(seg[k])
+            acc[k] = acc[k] + (re[k] * re[k] + im[k] * im[k])
         }
         frames += 1u64
         start += hop_size

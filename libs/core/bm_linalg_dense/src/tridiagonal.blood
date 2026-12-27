@@ -1,0 +1,159 @@
+namespace bm_linalg_dense
+
+// Symmetric eigenproblem by Householder reduction to tridiagonal form and
+// implicit QL steps (the EISPACK pair tred2 and tql2). One reduction and one
+// iteration cost far less than Jacobi sweeps once n passes a few dozen.
+
+priv const QL_MAX_STEPS: u64 = 60u64
+
+/// Eigenvalues in ascending order. Row k of `vectors` is the unit eigenvector
+/// of `values[k]`.
+pub fn eig_symmetric_ql(a: Matrix) -> Result<EigenResult, LinAlgError> {
+    let n = validate_symmetric(a)?
+    // z holds the vectors by rows, so the rotations below run along memory.
+    let z = vec_clone_f64(a.data)
+    let d = vec_zeros_f64(n)
+    let e = vec_zeros_f64(n)
+    for back in 1u64..n {
+        let i = n - back
+        let h = 0.0f64
+        let scale = 0.0f64
+        for k in 0u64..i { scale += std.f64.abs(z[i * n + k]) }
+        if i == 1u64 || scale == 0.0 {
+            e[i] = z[i * n + i - 1u64]
+        } else {
+            for k in 0u64..i {
+                z[i * n + k] = z[i * n + k] / scale
+                h += z[i * n + k] * z[i * n + k]
+            }
+            let f = z[i * n + i - 1u64]
+            let g = if f >= 0.0 { -std.f64.sqrt(h) } else { std.f64.sqrt(h) }
+            e[i] = scale * g
+            h -= f * g
+            z[i * n + i - 1u64] = f - g
+            // e[..i] = A u, using the lower triangle by rows.
+            for j in 0u64..i { e[j] = 0.0 }
+            for j in 0u64..i {
+                let u = z[i * n + j]
+                let s = z[j * n + j] * u
+                for k in 0u64..j {
+                    s += z[j * n + k] * z[i * n + k]
+                    e[k] = e[k] + z[j * n + k] * u
+                }
+                e[j] = e[j] + s
+            }
+            let p = 0.0f64
+            for j in 0u64..i {
+                e[j] = e[j] / h
+                p += e[j] * z[i * n + j]
+            }
+            let hh = p / (h + h)
+            for j in 0u64..i { e[j] = e[j] - hh * z[i * n + j] }
+            for j in 0u64..i {
+                let f = z[i * n + j]
+                let g = e[j]
+                for k in 0u64..j + 1u64 { z[j * n + k] = z[j * n + k] - f * e[k] - g * z[i * n + k] }
+            }
+        }
+        d[i] = h
+    }
+    // Build the reflections up into q, stored by rows of the transpose.
+    let q = vec_zeros_f64(n * n)
+    for i in 0u64..n { q[i * n + i] = 1.0 }
+    let diag = vec_zeros_f64(n)
+    for i in 0u64..n { diag[i] = z[i * n + i] }
+    for i in 2u64..n {
+        let h = d[i]
+        if h == 0.0 { continue }
+        // Q <- Q (I - u u^T / h) seen from the left on the rows of Q^T.
+        let w = vec_zeros_f64(n)
+        for j in 0u64..i {
+            let u = z[i * n + j]
+            for k in 0u64..n { w[k] = w[k] + u * q[j * n + k] }
+        }
+        for j in 0u64..i {
+            let u = z[i * n + j] / h
+            for k in 0u64..n { q[j * n + k] = q[j * n + k] - u * w[k] }
+        }
+    }
+    d = move diag
+    for i in 1u64..n { e[i - 1u64] = e[i] }
+    e[n - 1u64] = 0.0
+    // q holds Q, with A = Q T Q^T. The QL steps combine columns of Q, so turn it.
+    for i in 0u64..n {
+        for j in 0u64..i {
+            let t = q[i * n + j]
+            q[i * n + j] = q[j * n + i]
+            q[j * n + i] = t
+        }
+    }
+    for l in 0u64..n {
+        let steps = 0u64
+        loop {
+            let m = l
+            while m + 1u64 < n {
+                let dd = std.f64.abs(d[m]) + std.f64.abs(d[m + 1u64])
+                if std.f64.abs(e[m]) <= 2.220446049250313e-16 * dd { break }
+                m += 1u64
+            }
+            if m == l { break }
+            steps += 1u64
+            if steps > QL_MAX_STEPS { return .Err(.ConvergenceFailed) }
+            let g = (d[l + 1u64] - d[l]) / (2.0 * e[l])
+            let r = std.f64.sqrt(g * g + 1.0)
+            g = d[m] - d[l] + e[l] / (g + (if g >= 0.0 { r } else { -r }))
+            let s = 1.0f64
+            let c = 1.0f64
+            let p = 0.0f64
+            let i = m
+            let split = false
+            while i > l {
+                i -= 1u64
+                let f = s * e[i]
+                let b = c * e[i]
+                r = std.f64.sqrt(f * f + g * g)
+                e[i + 1u64] = r
+                if r == 0.0 {
+                    d[i + 1u64] = d[i + 1u64] - p
+                    e[m] = 0.0
+                    split = true
+                    break
+                }
+                s = f / r
+                c = g / r
+                g = d[i + 1u64] - p
+                r = (d[i] - g) * s + 2.0 * c * b
+                p = s * r
+                d[i + 1u64] = g + p
+                g = c * r - b
+                for k in 0u64..n {
+                    let y = q[(i + 1u64) * n + k]
+                    let x = q[i * n + k]
+                    q[(i + 1u64) * n + k] = s * x + c * y
+                    q[i * n + k] = c * x - s * y
+                }
+            }
+            if split { continue }
+            d[l] = d[l] - p
+            e[l] = g
+            e[m] = 0.0
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0u64..n {
+        order.push(i)
+        let at = i
+        while at > 0u64 && d[order[at - 1u64]] > d[i] {
+            order[at] = order[at - 1u64]
+            at -= 1u64
+        }
+        order[at] = i
+    }
+    let values: Vec<f64> = []
+    let rows: Vec<f64> = []
+    for i in order {
+        values.push(d[i])
+        for k in 0u64..n { rows.push(q[i * n + k]) }
+    }
+    .Ok(EigenResult { values: move values, vectors: Matrix { rows: n, cols: n, data: move rows } })
+}

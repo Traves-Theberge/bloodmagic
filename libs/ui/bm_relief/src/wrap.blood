@@ -1,0 +1,146 @@
+namespace bm_relief
+
+/// Rolls a plate carrée sheet around an eastward-increasing meridian.
+/// Input x and y are longitude and latitude in turns. A positive y is north.
+/// Use one transition for the shell, labels and marks to prevent sliding.
+@derive(Copy,Show)
+pub struct Wrap {
+    pub flat:f32
+    priv curl:f32
+    priv radius:f32
+    priv centre:f32
+    priv angle:f32
+}
+
+pub fn Wrap.new(flat:f32) -> Wrap {
+    let t=unit(flat)
+    let c=1.0f32-t
+    let r=0.5f32-0.34084505691f32*t
+    let radius=if c<0.001f32 {0.0f32} else {r/c}
+    Wrap {flat:t,curl:c,radius,centre:r*c-radius,angle:6.28318530718f32*c}
+}
+
+/// Elevation is a visual offset in model units, positive outward.
+pub fn Wrap.place(w:Wrap,m:Mark) -> Mark {
+    if w.curl<0.001f32 {return Mark {x:m.x,y:m.z,z:m.y,light:m.light}}
+    let a=w.angle*m.x
+    let b=w.angle*m.y
+    let d=w.radius+m.z
+    let r=std.f32.cos(b)*d
+    Mark {x:r*std.f32.sin(a),y:w.centre+r*std.f32.cos(a),z:d*std.f32.sin(b),light:m.light}
+}
+
+/// Visibility for a label or an elevated path outside the limb.
+pub fn Wrap.screen(w:Wrap,camera:Camera,m:Mark) -> (bm_folio.Point,bool) {
+    let p=w.place(m)
+    let q=camera.project(p.x,p.y,p.z)
+    let at=bm_folio.pt(q.x.to_f64(),q.y.to_f64())
+    if w.curl<0.001f32 {return (at,true)}
+    let front=q.z-w.centre*camera.axes.near.y
+    let d=w.radius+m.z
+    (at,front>=0.0f32 || (m.z>0.0f32 && d*d-front*front>=w.radius*w.radius))
+}
+
+// At the spherical endpoint every camera sees the same orthographic
+// disk. Solve the front hemisphere once per covered pixel. This keeps
+// silhouettes smooth at any zoom and avoids drawing the far hemisphere.
+priv fn disk(mut d:Depth,mut c:bm_folio.Canvas,camera:Camera,ink:Paint) {
+    let scale=camera.scale
+    let r=scale*0.5f32
+    let cx=camera.x
+    let cy=camera.y
+    let left=std.f32.max(d.left.to_f32(),cx-r)
+    let top=std.f32.max(d.top.to_f32(),cy-r)
+    let right=std.f32.min(d.right.to_f32(),cx+r+1.0f32)
+    let bottom=std.f32.min(d.bottom.to_f32(),cy+r+1.0f32)
+    if !(left<right && top<bottom && std.f32.is_finite(scale)) {return}
+    let inv=1.0f32/scale
+    for j in top.to_u64()..bottom.to_u64() {
+        let dy=(j.to_f32()+0.5f32-cy)*inv
+        let y2=0.25f32-dy*dy
+        if y2<0.0f32 {continue}
+        let span=std.f32.sqrt(y2)*scale
+        let first=std.f32.max(left,cx-span).to_u64()
+        let end=std.f32.min(right,cx+span+1.0f32).to_u64()
+        if first>=end {continue}
+        let row=j*d.w
+        for i in first..end {
+            let dx=(i.to_f32()+0.5f32-cx)*inv
+            let h=y2-dx*dx
+            if h<0.0f32 {continue}
+            let z=std.f32.sqrt(h)
+            let idx=row+i
+            if z<d.z[idx] {continue}
+            d.z[idx]=z
+            let rgb=ink.fragment(z,0.0f32,0.0f32,0.0f32)
+            let byte=idx*4
+            c.pixels[byte]=channel(rgb.r)
+            c.pixels[byte+1]=channel(rgb.g)
+            c.pixels[byte+2]=channel(rgb.b)
+        }
+    }
+}
+
+// Cosine and sine are evaluated once per longitude or latitude, including
+// both meridians. Those two vertices diverge as the sheet unfurls.
+pub fn Depth.shell(mut d:Depth,mut c:bm_folio.Canvas,s:Pass,w:Wrap,preview:bool=false) {
+    if !d.ready(c) || s.camera.scale<=0.0f32 {return}
+    let style=Style {ink:s.ink,finish:.Orb,plan:w.flat,alpha:s.alpha}
+    let paint=style.paint()
+    if w.flat==0.0f32 {disk(mut d,mut c,s.camera,paint);return}
+    let n=if w.curl<0.001f32 {2u64} else if preview {108u64} else {288u64}
+    let row=[Vertex {x:0.0f32,y:0.0f32,z:0.0f32,light:0.0f32};578]
+    let ax=[0.0f32;289]
+    let ay=[0.0f32;289]
+    for i in 0u64..n+1 {
+        let a=w.angle*(i.to_f32()/n.to_f32()-0.5f32)
+        ax[i]=std.f32.sin(a)
+        ay[i]=std.f32.cos(a)
+    }
+    for j in 0u64..n/2+1 {
+        let t=j.to_f32()/n.to_f32()-0.25f32
+        let z=std.f32.sin(w.angle*t)*w.radius
+        let r=std.f32.cos(w.angle*t)*w.radius
+        let base=(j%2)*289
+        let last=289-base
+        for i in 0u64..n+1 {
+            let q=if n==2 {s.camera.project(i.to_f32()*0.5f32-0.5f32,0.0f32,t)}
+                else {s.camera.project(r*ax[i],w.centre+r*ay[i],z)}
+            row[base+i]=Vertex {x:q.x,y:q.y,z:q.z,light:0.0f32}
+            if j==0 || i==0 {continue}
+            let a=row[last+i-1]
+            let b=row[last+i]
+            let v=row[base+i-1]
+            let end=row[base+i]
+            raster(mut d,mut c.pixels,paint,a,v,b)
+            raster(mut d,mut c.pixels,paint,b,v,end)
+        }
+    }
+}
+
+/// Apply a narrow scattering halo outside the disk. The ring is composited
+/// before the opaque shell and has no effect on subsequent depth tests.
+pub fn Depth.halo(d:Depth,mut c:bm_folio.Canvas,s:Pass) {
+    if !d.ready(c) || s.alpha<=0.0f32 || !(s.camera.scale>1.0f32) {return}
+    let x=s.camera.x
+    let y=s.camera.y
+    let r=s.camera.scale*0.5f32
+    let inv=1.0f32/(r*r)
+    let tint=color(s.ink.mid)
+    let left=std.f32.max(d.left.to_f32(),x-1.20f32*r)
+    let right=std.f32.min(d.right.to_f32(),x+1.20f32*r)
+    let top=std.f32.max(d.top.to_f32(),y-1.20f32*r)
+    let bottom=std.f32.min(d.bottom.to_f32(),y+1.20f32*r)
+    if left>=right || top>=bottom {return}
+    for j in top.to_u64()..bottom.to_u64() {
+        let dy=j.to_f32()+0.5f32-y
+        let base=j*d.w
+        for i in left.to_u64()..right.to_u64() {
+            let dx=i.to_f32()+0.5f32-x
+            let t=(dx*dx+dy*dy)*inv-1.0f32
+            if t>0.44f32 || t< -0.004f32 {continue}
+            let gain=0.45f32/((1.0f32+31.0f32*t)*(1.0f32+31.0f32*t))
+            expose(mut c.pixels,4*(base+i),tint,gain*s.alpha)
+        }
+    }
+}

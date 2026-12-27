@@ -629,18 +629,18 @@ step_studio(dt_ms); run_oklch_audit();`
   {
     id: "fluid_sdf",
     cmdId: 16,
-    name: "Fluid + SDF Studio",
-    primitive: "bm_fluid_fx + bm_sdf3d + bm_layout_grid",
-    wasmSize: "20.3 KB",
-    wasmBytes: "20,813 B",
-    gpuMs: "0.65 ms",
-    wgslLines: "Navier-Stokes + CSG Gyroid + CSS Grid 2D",
+    name: "Floating Ink",
+    primitive: "bm_marbling",
+    wasmSize: "910 KB",
+    wasmBytes: "910 KB",
+    wgslLines: "Paper marbling in a tray",
+    summary: "Paper marbling in a tray",
+    metrics: [["Patterns", "Suminagashi, Ebru, Nonpareil"], ["Export", "A4 at 300 ppi"]],
+    preview: "./covers/fluid_sdf.webp",
     href: "./web_fluid_sdf/",
-    tagline: "Interactive 2D Eulerian Stable Fluids (vorticity/curl/Jacobi), CSG 3D SDF sphere-trace raymarcher (gyroid/soft shadows/AO) & 2D CSS-Grid auto-fit/dense/RTL solver.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.65 ms Metal",
-    code: `// web_fluid_sdf — zero-import fluid + SDF + grid engine
-set_mode(0); fluid_burst(0.5, 0.5);
-step_studio(dt_ms);`
+    tagline: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_marbling`
   },
   {
     id: "vfx_icons",
@@ -1290,18 +1290,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "mech_aero",
     cmdId: 66,
-    name: "Mech Aero Studio",
-    tag: "TRUSS-FEA / NACA-PANEL / D2Q9-LBM / GJK-EPA-TOI",
-    primitive: "bm_truss_fea + bm_airfoil_panel + bm_lbm_cfd + bm_gjk_epa",
-    wasmSize: "32.0 KB",
-    wasmBytes: "32,741 B",
-    gpuMs: "1.22 ms",
-    wgslLines: "Pratt/Warren/Cantilever FEA + Hess-Smith NACA Streamlines + D2Q9 CFD + 2D/3D GJK-EPA",
+    name: "Smoke Tunnel",
+    primitive: "bm_lbm_cfd",
+    wasmSize: "853 KB",
+    wasmBytes: "853 KB",
+    wgslLines: "Smoke lines in a live flow",
+    summary: "Smoke lines in a live flow",
+    metrics: [["Flow", "D2Q9 lattice"], ["Checked", "Drag and Strouhal number"]],
+    preview: "./covers/mech_aero.webp",
     href: "./web_mech_aero/",
-    tagline: "300+ API Packages Milestone — Engineering & continuum mechanics: direct-stiffness truss/beam FEA, Hess-Smith NACA airfoil panel Cp/streamlines, D2Q9 LBM CFD vorticity & 2D/3D GJK/EPA/TOI.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 1.22 ms Metal",
-    code: `// web_mech_aero — zero-import Truss FEA + NACA Panel + D2Q9 LBM CFD + GJK/EPA
-set_mode(0); step_studio(0.016);`
+    tagline: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_lbm_cfd`
   },
   {
     id: "algebra_compute",
@@ -1324,14 +1324,14 @@ set_mode(0); step_studio(0.016);`
     cmdId: 69,
     name: "Entangled",
     primitive: "bm_qubit_sim",
-    wasmSize: "683 KB",
-    wasmBytes: "683 KB",
-    wgslLines: "Two qubits as light",
-    summary: "Two qubits as light",
-    metrics: [["State", "Two qubits, exact"], ["Test", "CHSH Bell inequality"]],
+    wasmSize: "878 KB",
+    wasmBytes: "878 KB",
+    wgslLines: "Three qubits as light",
+    summary: "Three qubits as light",
+    metrics: [["State", "Three qubits, exact"], ["Test", "CHSH Bell inequality"]],
     preview: "./covers/quantum_sim.webp",
     href: "./web_quantum_sim/",
-    tagline: "Tie two qubits together, measure one, and see the other answer. A Bell test counts the results and compares them with the classical limit.",
+    tagline: "Drag gates onto the wires to link qubits, measure one, and see what it settles for the others. A Bell test counts the results and compares them with the classical limit.",
     guarantees: "Runs in the browser",
     code: `blood --frozen test bm_qubit_sim`
   },
@@ -1455,20 +1455,20 @@ let segments = bm_schematic.section(
     id: "strata_studio",
     cmdId: 74,
     name: "Strata Studio",
-    primitive: "bm_strata + bm_plot",
-    wasmSize: "91.6 KB",
-    wasmBytes: "93,787 B",
+    primitive: "bm_strata_view + bm_relief",
+    preview: "./web_strata_studio/cover.png",
+    wasmSize: "1.55 MB",
+    wasmBytes: "1,550,730 B",
     summary: "Spatial plates · Terrain · Flow",
     metrics: [["Plates", "5"], ["Export", "PNG + SVG"]],
     wgslLines: "Relief · Sections · Halftone",
     href: "./web_strata_studio/",
     tagline: "Orbit a forest of points, cut a section through a city or follow a device through six floors. Open a local GeoTIFF and print a section.",
-    guarantees: "0 WASM imports · WebGL 2 + Canvas",
-    code: `let camera = bm_strata.orbit(-0.58f32, 0.665f32)
-let point = bm_strata.Point {
-    x: 0.2f32, y: 0.1f32, z: 0.3f32
-}
-let screen = camera.project(point)`
+    guarantees: "Blood renderer · Native + WASM",
+    code: `let stage = bm_strata_view.Stage.blackpine(.Layers)
+let _ = stage.move_to(0.30f32, 0.45f32)
+let metres = stage.height()
+let print = stage.svg(true)`
   },
   {
     id: "vision_cv",
@@ -1588,8 +1588,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 90,
     name: "Cloud Section",
     primitive: "bm_cloud_section",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "LiDAR · Cutting plane · Cross sections",
     metrics: [["Returns", "327,263"], ["Views", "05"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1609,8 +1609,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 89,
     name: "Trail Survey",
     primitive: "bm_section_view",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Terrain · Elevation · Field notes",
     metrics: [["Sections", "09"], ["Stations", "8,907"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1630,8 +1630,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 88,
     name: "Layer Inspector",
     primitive: "bm_blueprint_view",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Layer tree · Plan · Wireframe",
     metrics: [["Placements", "256"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1652,8 +1652,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 86,
     name: "Project Workspace",
     primitive: "bm_map_workspace",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Site survey · Sources · Field notes",
     metrics: [["Examples", "05"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1697,18 +1697,18 @@ let stats = window.envelope(t, v, mut bins)`
   {
     id: "sparse_pde",
     cmdId: 80,
-    name: "Sparse PDE Studio",
-    tag: "CSR-RCM-ILU0 / KRYLOV-GMRES / FIEDLER-HEAT / MULTIGRID-FMG",
-    primitive: "bm_sparse_csr + bm_krylov_solve + bm_spectral_graph + bm_multigrid_pde",
-    wasmSize: "31.8 KB",
-    wasmBytes: "32,543 B",
-    gpuMs: "0.94 ms",
-    wgslLines: "15.6x RCM Collapse + IC0-PCG/GMRES-ILU0 (<1e-12) + Fiedler/Cheeger exp(-tL) + 235x O(N) Multigrid FMG",
+    name: "Still Lines",
+    primitive: "bm_sparse_csr + bm_linalg_dense",
+    wasmSize: "989 KB",
+    wasmBytes: "989 KB",
+    wgslLines: "Sand on a bowed plate",
+    summary: "Sand on a bowed plate",
+    metrics: [["Computed", "64 plate modes"], ["Checked", "Published frequencies"]],
+    preview: "./covers/sparse_pde.webp",
     href: "./web_sparse_pde/",
-    tagline: "Zero-alloc sparse linear algebra & elliptic PDE workbench — Reverse Cuthill-McKee bandwidth collapse (15.6x) & exact IC(0)/ILU(0), preconditioned CG/BiCGSTAB/GMRES(m) (6.2x–12.4x speedup to <1e-12), Lanczos Fiedler spectral bisection + Cheeger inequality + Chebyshev heat-kernel diffusion, and 5-level Geometric Multigrid V/W/FMG (rho < 0.08, 235x over RBGS, O(h^2)).",
-    guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.8 KB · 0.94 ms Metal",
-    code: `// web_sparse_pde — zero-import CSR/RCM + Krylov + Spectral Graph + Multigrid PDE
-set_mode(0); step_studio(0.016);`
+    tagline: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_sparse_csr`
   },
   {
     id: "bayes_causal",
@@ -2131,7 +2131,7 @@ function updateStudioLinks() {
 
 function studioPlaceholder(sc) {
   return `
-    ${sc.preview ? `<img class="preview-canvas" loading="lazy" alt="" src="${sc.preview}">` :
+    ${sc.preview ? `<img class="preview-canvas" loading="lazy" fetchpriority="low" decoding="async" alt="" src="${sc.preview}">` :
       `<canvas class="preview-canvas" id="preview-${sc.id}" aria-hidden="true"></canvas>`}
     <div class="preview-overlay">
       <div class="overlay-top">
@@ -3142,7 +3142,7 @@ function bindEvents() {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
+  const fonts = StudioUI.loadFonts();
   buildSwatches();
   buildShowcaseCards();
   renderArchitectureTable();
@@ -3181,6 +3181,7 @@ async function boot() {
   setStatus(`Blood 0.0.19 &middot; ${SHOWCASES.length} studios`);
   renderInlineFuzzy("");
   schedule();
+  fonts.then(schedule);
 }
 
 boot().catch((err) => {

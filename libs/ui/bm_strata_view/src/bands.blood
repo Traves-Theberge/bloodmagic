@@ -1,0 +1,151 @@
+namespace bm_strata_view
+
+// One strand per fixture. Store only occupied buckets. The two sides
+// classify the same records, with no inference about physical connections.
+struct Band {
+    floor:u64
+    system:u64
+    from:u64
+    to:u64
+    items:Vec<u64>
+}
+
+fn build_bands(devices:[Device]) -> Vec<Band> {
+    let counts=[0u64;36]
+    let totals=[0u64;6]
+    for p in devices {
+        counts[p.floor*6+p.system]+=1
+        totals[p.system]+=1
+    }
+    let cursors=[0u64;6]
+    for group in 1u64..6 {cursors[group]=cursors[group-1]+totals[group-1]}
+    let result:Vec<Band>=[]
+    let first=0u64
+    for row in 0u64..6 {
+        for col in 0u64..6 {
+            let count=counts[row*6+col]
+            if count==0 {continue}
+            let items:Vec<u64>=Vec.with_capacity(count)
+            for j in 0u64..devices.len() {
+                if devices[j].floor==row && devices[j].system==col {items.push(j)}
+            }
+            result.push(Band {floor:row,system:col,from:first,to:cursors[col],items:move items})
+            first+=count
+            cursors[col]+=count
+        }
+    }
+    move result
+}
+
+struct Flow {
+    x0:f64
+    x1:f64
+    top:f64
+    bottom:f64
+    gap:f64
+    unit:f64
+    cx:f64
+    cy:f64
+    size:f64
+    tall:bool
+    small:bool
+}
+
+fn flow_box(b:bm_folio.Panel,count:u64) -> Flow {
+    let tall=b.w<770.0 && b.w<b.h*1.32
+    let small=b.w<1000.0 || b.h<520.0
+    let x0=if tall {64.0} else if small {0.395*b.w} else {0.427*b.w}
+    let x1=b.w-(if small {81.0} else {std.f64.min(182.0,b.w*0.14)})
+    let top=if tall {b.h*0.43} else if small {40.0} else {std.f64.min(112.0,b.h*0.123)}
+    let bottom=b.h-(if small {42.0} else {std.f64.min(110.0,b.h*0.125)})
+    let gap=bm_folio.clamp((bottom-top)*0.048,5.0,32.0)
+    let space=std.f64.max(1.0,bottom-top-5.0*gap)
+    let unit=if count>0 {space/count.to_f64()} else {1.0}
+    let cx=if tall {b.w*0.5} else {b.w*0.172}
+    let cy=if tall {b.h*0.224} else {b.h*0.50}
+    let size=if tall {std.f64.min(b.w*0.90,b.h*0.474)}
+        else {std.f64.min(b.w*(if small {0.277} else {0.326}),b.h*0.77)}
+    Flow {x0,x1,top,bottom,gap,unit,cx,cy,size,tall,small}
+}
+
+fn Flow.ys(f:Flow,b:Band) -> (f64,f64) {
+    let half=0.5*b.items.len().to_f64()
+    let a=f.top+(b.from.to_f64()+half)*f.unit+b.floor.to_f64()*f.gap
+    let z=f.top+(b.to.to_f64()+half)*f.unit+b.system.to_f64()*f.gap
+    (a,z)
+}
+
+fn Flow.node(f:Flow,c:Station,id:u64,left:bool) -> (f64,u64) {
+    let count=0u64
+    let start=c.devices.len()
+    for band in c.flow {
+        if left && band.floor==id {
+            count+=band.items.len()
+            if band.from<start {start=band.from}
+        } else if !left && band.system==id {
+            count+=band.items.len()
+            if band.to<start {start=band.to}
+        }
+    }
+    let y=f.top+(start.to_f64()+0.5*count.to_f64())*f.unit+id.to_f64()*f.gap
+    (y,count)
+}
+
+@derive(Copy,Eq)
+enum Grouping {Floor,System}
+
+fn Station.cycle(c:Station,id:u64,axis:u64,group:Grouping,back:bool) -> u64 {
+    let left=group==.Floor
+    let n=c.devices.len()
+    for j in 1u64..n+1 {
+        let k=if back {(n+id-j)%n} else {(id+j)%n}
+        let p=c.devices[k]
+        if (left && p.floor==axis) || (!left && p.system==axis) {return k}
+    }
+    id
+}
+
+// The horizontal coordinate of this cubic has a unique inverse. Solve
+// in parameter space before measuring the vertical distance to each band.
+fn Flow.parameter(f:Flow,x:f64) -> f64 {
+    let lo=0.0
+    let hi=1.0
+    for k in 0u64..17 {
+        let t=(lo+hi)*0.5
+        if bm_folio.ramp(f.x0,f.x1,t*(1.5-1.5*t+t*t))<x {lo=t} else {hi=t}
+    }
+    let u=(lo+hi)*0.5
+    u*u*(3.0-2.0*u)
+}
+
+fn Flow.pick(f:Flow,c:Station,id:u64,p:bm_folio.Point) -> u64 {
+    if p.y<f.top-10.0 || p.y>f.bottom+10.0 {return id}
+    if p.x<f.x0 || p.x>f.x1 {
+        let left=p.x<f.x0
+        for i in 0u64..6 {
+            let (y,count)=f.node(c,i,left)
+            if count>0 && std.f64.abs(p.y-y)<=std.f64.max(9.0,0.5*f.unit*count.to_f64()) {
+                return c.cycle(id,i,if left {Grouping.Floor} else {.System},false)
+            }
+        }
+        return id
+    }
+    let current=c.devices[id]
+    let v=f.parameter(p.x)
+    let best=1.0e8
+    let hit=id
+    for band in c.flow {
+        let (start,end)=f.ys(band)
+        let distance=p.y-bm_folio.ramp(start,end,v)
+        let width=band.items.len().to_f64()*f.unit
+        if std.f64.abs(distance)>std.f64.max(2.0,width*0.5) {continue}
+        let active=band.floor==current.floor && band.system==current.system
+        let score=std.f64.abs(distance)/width-(if active {0.5} else {0.0})
+        if score<best {
+            best=score
+            let at=bm_folio.clamp((distance+width*0.5)/f.unit,0.0,(band.items.len()-1).to_f64()).to_u64()
+            hit=band.items[at]
+        }
+    }
+    hit
+}

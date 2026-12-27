@@ -999,12 +999,11 @@ function frame(ts) {
 }
 
 async function main() {
-  await StudioUI.loadFonts();
   app.gpuCanvas = document.getElementById("gpu-canvas");
   app.ovCanvas = document.getElementById("overlay-canvas");
   app.ovCtx = app.ovCanvas.getContext("2d");
 
-  const resp = await fetch("./chart_studio.wasm");
+  const [resp] = await Promise.all([fetch("./chart_studio.wasm"), StudioUI.loadFonts()]);
   const bytes = await resp.arrayBuffer();
   app.wasmKB = (bytes.byteLength / 1024).toFixed(1);
 

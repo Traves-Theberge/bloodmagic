@@ -1,0 +1,296 @@
+namespace web_mech_aero
+
+const NX: u64 = 416
+const NY: u64 = 320
+/// Wind speed in cells a step. The flow stays close to incompressible.
+const WIND: f64 = 0.1
+/// The body turns about this point.
+const PIVOT_X: f64 = 126.0
+const PIVOT_Y: f64 = 159.5
+/// Column where the smoke starts, clear of the damped inlet.
+const RAKE: f64 = 36.0
+/// Lowest viscosity whose wing drag stays near published values on this grid.
+const THINNEST: f64 = 0.0096
+/// Fastest turn in degrees a step. The tail then moves at about half the wind speed.
+const SWING: f64 = 0.04
+/// Steps it takes to reach that rate.
+const EASE: f64 = 240.0
+const DEGREES: f64 = 57.29577951308232
+
+@derive(Copy, Eq)
+pub enum Shape { Wing, Cylinder, Plate, Drawn }
+
+/// One settled measurement: tilt and lift, or Reynolds and Strouhal numbers.
+@derive(Copy)
+struct Mark { at: f64, value: f64 }
+
+/// The tunnel, the body in it, and what the balance reads.
+pub struct Rig {
+    pub air: bm_lbm_cfd.Tunnel
+    pub shape: Shape
+    /// Tilt in degrees, nose up, and the tilt it is turning to.
+    pub tilt: f64
+    pub goal: f64
+    pub reynolds: f64
+    /// Surface speed of the cylinder over the wind speed, counterclockwise.
+    pub spin: f64
+    /// Outline about the pivot, at zero tilt.
+    outline: Vec<bm_lbm_cfd.Vec2>
+    pub length: f64
+    /// Rate of turn now, in degrees a step.
+    rate: f64
+    /// Smoothed coefficients.
+    pub lift: f64
+    pub drag: f64
+    /// Steps since the last change, and sums for the mean.
+    calm: f64
+    sum: f64
+    share: f64
+    marks: Vec<Mark>
+    /// Lift every `TICK` steps, oldest first after `head`.
+    trace: Vec<f32>
+    head: u64
+    filled: u64
+    due: f64
+    // Zero crossings of the lift.
+    was: f64
+    crossings: Vec<f64>
+}
+
+/// Steps between two values of the trace, and how many it keeps.
+const TICK: f64 = 16.0
+const KEPT: u64 = 600
+
+pub fn Rig.new() -> Option<Rig> {
+    let .Ok(air) = bm_lbm_cfd.Tunnel.new(NX,NY,WIND,THINNEST) else { return .None }
+    let r = Rig {
+        air: move air, shape: .Wing, tilt: 8.0, goal: 8.0, reynolds: 1000.0, spin: 0.0, outline: [], length: 96.0, rate: 0.0
+        lift: 0.0, drag: 0.0, calm: 0.0, sum: 0.0, share: 0.0, marks: [], trace: Vec.filled(KEPT,0.0f32), head: 0u64, filled: 0u64, due: 0.0, was: 0.0, crossings: []
+    }
+    r.choose(.Wing)
+    .Some(move r)
+}
+
+/// Put one of the ready shapes in the tunnel.
+pub fn Rig.choose(mut r: Rig, shape: Shape) {
+    r.shape = shape
+    r.spin = 0.0
+    r.marks.clear()
+    match shape {
+        .Wing => { r.length = 96.0; r.tilt = 14.0; r.reynolds = 1000.0; r.outline = bm_lbm_cfd.wing(0.0,0.0,96.0,0.12,0.0) }
+        .Cylinder => { r.length = 28.0; r.tilt = 0.0; r.reynolds = 150.0; r.outline = bm_lbm_cfd.circle(0.0,0.0,14.0) }
+        .Plate => {
+            r.length = 64.0
+            r.tilt = 30.0
+            r.reynolds = 600.0
+            r.outline = [v2(32.0,1.25),v2(-31.0,1.25),v2(-32.0,0.0),v2(-31.0,-1.25),v2(32.0,-1.25)]
+        }
+        .Drawn => { r.length = 40.0; r.tilt = 0.0; r.reynolds = 300.0; r.outline = [] }
+    }
+    r.goal = r.tilt
+    r.rate = 0.0
+    r.forget()
+    if shape==.Drawn { r.lift = 0.0; r.drag = 0.0 }
+    r.place(0.0)
+    r.set_reynolds(r.reynolds)
+}
+
+fn v2(x: f64, y: f64) -> bm_lbm_cfd.Vec2 { bm_lbm_cfd.Vec2 { x, y } }
+
+/// Least and greatest Reynolds number for the shape. A real cylinder wake turns
+/// three-dimensional near 190, and the grid limits the others.
+pub fn Rig.range(r: Rig) -> (f64,f64) {
+    if r.shape==.Cylinder { return (20.0,200.0) }
+    (40.0,std.f64.floor(r.length*WIND/THINNEST/10.0+0.001)*10.0)
+}
+
+pub fn Rig.set_reynolds(mut r: Rig, value: f64) {
+    let (low,high) = r.range()
+    r.reynolds = std.f64.round(std.f64.clamp(value,low,high))
+    let _ = r.air.set_viscosity(WIND*r.length/r.reynolds)
+    if r.shape!=.Cylinder { r.marks.clear() }
+    r.disturb()
+}
+
+pub fn Rig.tilts(r: Rig) -> (f64,f64) { match r.shape { .Wing => (-10.0,30.0), .Plate => (-10.0,90.0), _ => (-90.0,90.0) } }
+
+pub fn Rig.turn_to(mut r: Rig, tilt: f64) {
+    let (low,high) = r.tilts()
+    let next = std.f64.clamp(tilt,low,high)
+    if next!=r.goal { r.goal = next; r.disturb() }
+}
+
+pub fn Rig.set_spin(mut r: Rig, spin: f64) {
+    r.spin = std.f64.clamp(spin,-2.0,2.0)
+    if std.f64.abs(r.spin)<0.04 { r.spin = 0.0 }
+    r.marks.clear()
+    r.place(0.0)
+    r.disturb()
+}
+
+/// Leave the start of the wind out of the record.
+fn Rig.forget(mut r: Rig) { r.filled = 0u64 }
+
+/// Start the measurement again.
+fn Rig.disturb(mut r: Rig) {
+    r.calm = 0.0
+    r.sum = 0.0
+    r.share = 0.0
+    r.crossings.clear()
+}
+
+/// The outline at the present tilt, in cells.
+fn Rig.placed(r: Rig) -> Vec<bm_lbm_cfd.Vec2> {
+    let (s,c) = std.f64.sin_cos(-r.tilt/DEGREES)
+    let out: Vec<bm_lbm_cfd.Vec2> = []
+    for p in r.outline { out.push(v2(PIVOT_X+p.x*c-p.y*s,PIVOT_Y+p.x*s+p.y*c)) }
+    out
+}
+
+/// Put the outline in the air. `turning` is its rate in radians a step.
+fn Rig.place(mut r: Rig, turning: f64) {
+    let rate = if r.shape==.Cylinder { r.spin*WIND/14.0 } else { turning }
+    let _ = r.air.set_body(r.placed(),bm_lbm_cfd.Motion { x: PIVOT_X, y: PIVOT_Y, vx: 0.0, vy: 0.0, spin: rate })
+}
+
+/// Use a drawn outline in tunnel cells. False when it is too small to mean anything.
+pub fn Rig.draw(mut r: Rig, path: [bm_lbm_cfd.Vec2]) -> bool {
+    let smooth = trim(path)
+    if smooth.len()<8u64 { return false }
+    let area = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    let x0: f64 = 1e9
+    let x1: f64 = -1e9
+    let y0: f64 = 1e9
+    let y1: f64 = -1e9
+    for i in 0u64..smooth.len() {
+        let a = smooth[i]
+        let b = smooth[(i+1)%smooth.len()]
+        let k = a.x*b.y-b.x*a.y
+        area += 0.5*k
+        cx += (a.x+b.x)*k/6.0
+        cy += (a.y+b.y)*k/6.0
+        x0 = std.f64.min(x0,a.x)
+        x1 = std.f64.max(x1,a.x)
+        y0 = std.f64.min(y0,a.y)
+        y1 = std.f64.max(y1,a.y)
+    }
+    let long = std.f64.max(x1-x0,y1-y0)
+    if std.f64.abs(area)<40.0 || long<10.0 { return false }
+    // Keep it clear of the walls and of the rake at any tilt.
+    let fit = std.f64.min(1.0,100.0/long)
+    cx = cx/area
+    cy = cy/area
+    if cx<x0 || cx>x1 || cy<y0 || cy>y1 { cx = 0.5*(x0+x1); cy = 0.5*(y0+y1) }
+    let reach = 1.0
+    for p in smooth { reach = std.f64.max(reach,std.f64.hypot(p.x-cx,p.y-cy)) }
+    fit = std.f64.min(fit,72.0/reach)
+    r.outline = []
+    for p in smooth { r.outline.push(v2((p.x-cx)*fit,(p.y-cy)*fit)) }
+    r.shape = .Drawn
+    r.length = std.f64.round(long*fit)
+    r.tilt = 0.0
+    r.goal = 0.0
+    r.rate = 0.0
+    r.marks.clear()
+    r.place(0.0)
+    r.set_reynolds(r.range().1)
+    true
+}
+
+/// Even spacing along a drawn path, with the jitter of the hand taken out.
+fn trim(path: [bm_lbm_cfd.Vec2]) -> Vec<bm_lbm_cfd.Vec2> {
+    let out: Vec<bm_lbm_cfd.Vec2> = []
+    if path.len<3u64 { return out }
+    let last = path[0]
+    out.push(last)
+    for i in 1u64..=path.len {
+        let p = path[i%path.len]
+        let d = std.f64.hypot(p.x-last.x,p.y-last.y)
+        if d>4000.0 || !std.f64.is_finite(d) { return [] }
+        let n = std.f64.floor(d/1.5)
+        for k in 1u64..=n.to_u64() { out.push(v2(last.x+(p.x-last.x)*k.to_f64()/n,last.y+(p.y-last.y)*k.to_f64()/n)) }
+        if n>0.0 { last = p }
+    }
+    for _ in 0u64..3u64 {
+        let old = out.clone()
+        let n = old.len()
+        for i in 0u64..n {
+            let a = old[(i+n-1)%n]
+            let b = old[(i+1)%n]
+            out[i] = v2(0.25*(a.x+b.x)+0.5*old[i].x,0.25*(a.y+b.y)+0.5*old[i].y)
+        }
+    }
+    out
+}
+
+/// Run the tunnel and read the balance.
+pub fn Rig.run(mut r: Rig, steps: u64) {
+    let left = steps
+    while left>0u64 {
+        let n = std.num.min(left,4u64)
+        left -= n
+        let k = n.to_f64()
+        let gap = r.goal-r.tilt
+        if gap!=0.0 {
+            // Speed up and slow down smoothly. A sudden turn hits the air like a slap.
+            let want = std.f64.clamp(gap*0.006,-SWING,SWING)
+            r.rate += std.f64.clamp(want-r.rate,-SWING/EASE*k,SWING/EASE*k)
+            if std.f64.abs(gap)<0.02 { r.tilt = r.goal; r.rate = 0.0; r.place(0.0) }
+            else { r.tilt += r.rate*k; r.place(-r.rate/DEGREES) }
+        }
+        r.air.run(n)
+        r.read(k)
+    }
+    // A blow-up should not happen inside the limits. If it does, start from calm wind.
+    if !r.air.sound() { r.air.fill(WIND,0.0); r.lift = 0.0; r.drag = 0.0; r.disturb() }
+}
+
+fn Rig.read(mut r: Rig, k: f64) {
+    let c = r.air.coefficients(r.length)
+    let share = 1.0-std.f64.exp(-k/((if r.shape==.Cylinder { 10.0 } else { 2.5 })*r.length/WIND))
+    r.lift += (c.cl-r.lift)*share
+    r.drag += (c.cd-r.drag)*share
+    r.due += k
+    if r.due>=TICK { r.due -= TICK; r.trace[r.head] = c.cl.to_f32(); r.head = (r.head+1)%KEPT; r.filled = std.num.min(KEPT,r.filled+1) }
+    r.calm += k
+    if r.outline.is_empty() { return }
+    let turn = r.length/WIND
+    if r.shape==.Cylinder {
+        // One cycle ends when the lift rises through its mean.
+        if r.was<r.lift && c.cl>=r.lift && c.cl-r.lift>1e-4 && r.calm>12.0*turn {
+            let last = if r.crossings.is_empty() { 0.0 } else { r.crossings[r.crossings.len()-1] }
+            if r.calm-last>1.5*turn { r.crossings.push(r.calm) }
+            if r.crossings.len()>9u64 { for i in 1u64..r.crossings.len() { r.crossings[i-1] = r.crossings[i] }; r.crossings.truncate(9u64) }
+            if r.crossings.len()>=5u64 { r.mark(r.reynolds,r.strouhal()) }
+        }
+        r.was = c.cl
+        return
+    }
+    // Three lengths of air to settle, then the mean over four more.
+    if r.calm>3.0*turn && r.calm<=7.0*turn { r.sum += c.cl*k; r.share += k }
+    if r.calm>7.0*turn && r.share>0.0 { r.mark(r.tilt,r.sum/r.share); r.share = 0.0 }
+}
+
+/// Cycles in the time the wind takes to pass one body length. Zero until measured.
+pub fn Rig.strouhal(r: Rig) -> f64 {
+    let n = r.crossings.len()
+    if n<3u64 { return 0.0 }
+    (n-1).to_f64()/(r.crossings[n-1]-r.crossings[0])*r.length/WIND
+}
+
+/// Nothing sheds yet, although the wake has had time to.
+pub fn Rig.steady(r: Rig) -> bool { r.shape==.Cylinder && r.crossings.len()<3u64 && r.calm>90.0*r.length/WIND }
+
+fn Rig.mark(mut r: Rig, at: f64, value: f64) {
+    for i in 0u64..r.marks.len() { if std.f64.abs(r.marks[i].at-at)<0.5 { r.marks[i] = Mark { at, value }; return } }
+    if r.marks.len()<64u64 { r.marks.push(Mark { at, value }) }
+}
+
+/// Lift of a thin wing without friction.
+pub fn thin_wing(tilt: f64) -> f64 { std.f64.TAU*std.f64.sin(tilt/DEGREES) }
+
+/// Shedding rate measured behind long cylinders between Reynolds numbers 50 and 180.
+/// Williamson and Brown, Journal of Fluids and Structures 12 (1998).
+pub fn measured_strouhal(reynolds: f64) -> f64 { 0.2665-1.018/std.f64.sqrt(reynolds) }

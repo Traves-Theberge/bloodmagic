@@ -488,8 +488,7 @@
   });
 
   async function boot() {
-    await StudioUI.loadFonts();
-    const resp = await fetch("prism_canvas.wasm");
+    const [resp] = await Promise.all([fetch("prism_canvas.wasm"), StudioUI.loadFonts()]);
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
     wasm = instance.exports;

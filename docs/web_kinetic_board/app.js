@@ -797,7 +797,6 @@ class Canvas2DFallbackRenderer {
 }
 
 async function boot() {
-  await StudioUI.loadFonts();
   const canvas = document.getElementById("board-canvas");
   const badgeEl = document.getElementById("status-badge");
   const telemetryEl = document.getElementById("telemetry-readout");
@@ -815,7 +814,7 @@ async function boot() {
   ];
 
   // 1. Fetch & instantiate real Blood-compiled WebAssembly binary
-  const wasmResp = await fetch("./kinetic_board.wasm");
+  const [wasmResp] = await Promise.all([fetch("./kinetic_board.wasm"), StudioUI.loadFonts()]);
   if (!wasmResp.ok) throw new Error(`Failed to fetch kinetic_board.wasm: ${wasmResp.status}`);
   const wasmBytes = await wasmResp.arrayBuffer();
   const wasmKB = (wasmBytes.byteLength / 1024).toFixed(1);

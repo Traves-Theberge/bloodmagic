@@ -1,0 +1,1306 @@
+// SPDX-License-Identifier: MIT
+namespace metal
+
+priv fn pr_rt_usage() -> TextureUsage {
+    TextureUsage { shader_read: true, shader_write: false, render_target: true }
+}
+
+priv fn pr_abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+priv fn pr_expected_srgb_u8(x: f32) -> i32 {
+    let c = if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+    let s = if c <= 0.0031308f32 {
+        c * 12.92f32
+    } else {
+        (1.055 * std.f64.pow(c.to_f64(), 1.0 / 2.4) - 0.055).to_f32()
+    }
+    (s * 255.0f32 + 0.5f32).to_i32()
+}
+
+@overflow(wrap)
+priv fn pr_fnv1a_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn pr_copy_bytes_to_buf(dev: Device, data: std.bytes.Bytes) -> Buffer needs { MetalSys } fails { Error } {
+    let n = if data.len() == 0u64 { 16u64 } else { data.len() }
+    let buf = dev.new_buffer(n)?
+    if data.len() > 0u64 {
+        buf.write(0u64, data.view_of()[0u64..data.len()])?
+    }
+    buf
+}
+
+priv fn pr_render_panel_pass(
+    q: Queue,
+    target: Texture,
+    mip3_probe: Texture,
+    mip6_probe: Texture,
+    p_quad: RenderPipeline,
+    p_tri: RenderPipeline,
+    p_stroke: RenderPipeline,
+    frame_buf: Buffer,
+    quad_buf: Buffer,
+    tri_buf: Buffer,
+    stroke_buf: Buffer,
+    params_buf: Buffer,
+    quad_count: u64,
+    tri_count: u64,
+    stroke_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+
+    enc.set_pipeline(p_quad)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(1, quad_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(1, quad_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.draw(.Triangle, 0, 6, quad_count)?
+
+    enc.set_pipeline(p_tri)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(2, tri_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.draw(.Triangle, 0, 3, tri_count)?
+
+    enc.set_pipeline(p_stroke)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(3, stroke_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(3, stroke_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.draw(.Triangle, 0, 6, stroke_count)?
+
+    enc.end()?
+    enc.close()
+
+    let blit = cb.blit_encoder()?
+    blit.generate_mipmaps(target)?
+    blit.copy_texture(target, 3, 0, 0, mip3_probe, 0, 0, 0, 8, 8)?
+    blit.copy_texture(target, 6, 0, 0, mip6_probe, 0, 0, 0, 1, 1)?
+    blit.end()?
+    blit.close()
+
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster MSL executes rounded UiQuad, UiTri, UiStroke, scissor, mipmaps, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+
+        let q_vs = lib.new_function("panel_quad_vs")?
+        defer q_vs.close()
+        let q_fs = lib.new_function("panel_quad_fs")?
+        defer q_fs.close()
+        let t_vs = lib.new_function("panel_tri_vs")?
+        defer t_vs.close()
+        let t_fs = lib.new_function("panel_tri_fs")?
+        defer t_fs.close()
+        let s_vs = lib.new_function("panel_stroke_vs")?
+        defer s_vs.close()
+        let s_fs = lib.new_function("panel_stroke_fs")?
+        defer s_fs.close()
+
+        let p_quad = dev.new_render_pipeline(q_vs, q_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_quad.close()
+        let p_tri = dev.new_render_pipeline(t_vs, t_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_tri.close()
+        let p_stroke = dev.new_render_pipeline(s_vs, s_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_stroke.close()
+
+        let samp = dev.new_sampler_ex(.Linear, .Linear, .Linear, .ClampToEdge, .ClampToEdge, bm_panel_raster.PANEL_MAX_ANISOTROPY)?
+        defer samp.close()
+
+        let mips = bm_panel_raster.panel_mip_count(64u32, 64u32)
+        assert mips == 7u32
+        let target_a = dev.new_texture_2d_ex(64, 64, mips, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, mips, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+        let mip3_a = dev.new_texture_2d_ex(8, 8, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip3_a.close()
+        let mip3_b = dev.new_texture_2d_ex(8, 8, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip3_b.close()
+        let mip6_a = dev.new_texture_2d_ex(1, 1, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip6_a.close()
+        let mip6_b = dev.new_texture_2d_ex(1, 1, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer mip6_b.close()
+        assert target_a.mip_levels() == 7u64
+
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let q_fill = bm_ui_draw.pack_rgba8(51u8, 153u8, 230u8, 255u8)
+        let border = bm_ui_draw.pack_rgba8(255u8, 255u8, 255u8, 255u8)
+        let g_left = bm_ui_draw.pack_rgba8(230u8, 51u8, 51u8, 255u8)
+        let g_right = bm_ui_draw.pack_rgba8(51u8, 230u8, 51u8, 255u8)
+        let tri_a = bm_ui_draw.pack_rgba8(255u8, 64u8, 64u8, 255u8)
+        let tri_b = bm_ui_draw.pack_rgba8(64u8, 255u8, 64u8, 255u8)
+        let tri_c = bm_ui_draw.pack_rgba8(64u8, 64u8, 255u8, 255u8)
+        let stroke_col = bm_ui_draw.pack_rgba8(255u8, 210u8, 40u8, 255u8)
+
+        dl.push_rounded_rect(8.0f32, 8.0f32, 28.0f32, 28.0f32, 8.0f32, 8.0f32, 8.0f32, 8.0f32, q_fill, 2.0f32, border)
+        dl.push_shadow_card(0.0f32, 42.0f32, 24.0f32, 22.0f32, 0.0f32, g_left, g_right, 0.0f32, 0.0f32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+        dl.push_tri(40.0f32, 8.0f32, 54.0f32, 8.0f32, 47.0f32, 26.0f32, tri_a, tri_b, tri_c, false)
+        dl.push_stroke(36.0f32, 36.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 52.0f32, 50.0f32, 2.0f32, 0.0f32, stroke_col, bm_ui_draw.STROKE_KIND_LINE, true)
+
+        let batch = match bm_panel_raster.compile_panel_batch(1u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let quad_buf = pr_copy_bytes_to_buf(dev, packed.quad_bytes)?
+        defer quad_buf.close()
+        let tri_buf = pr_copy_bytes_to_buf(dev, packed.tri_bytes)?
+        defer tri_buf.close()
+        let stroke_buf = pr_copy_bytes_to_buf(dev, packed.stroke_bytes)?
+        defer stroke_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(true))?
+        defer params_buf.close()
+
+        pr_render_panel_pass(
+            q, target_a, mip3_a, mip6_a, p_quad, p_tri, p_stroke,
+            frame_buf, quad_buf, tri_buf, stroke_buf, params_buf,
+            packed.quad_count.to_u64(), packed.tri_count.to_u64(), packed.stroke_count.to_u64(),
+            4u64, 4u64, 52u64, 52u64,
+        )?
+        pr_render_panel_pass(
+            q, target_b, mip3_b, mip6_b, p_quad, p_tri, p_stroke,
+            frame_buf, quad_buf, tri_buf, stroke_buf, params_buf,
+            packed.quad_count.to_u64(), packed.tri_count.to_u64(), packed.stroke_count.to_u64(),
+            4u64, 4u64, 52u64, 52u64,
+        )?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        let m3_a: [u8; 256] = [0; 256]
+        let m3_b: [u8; 256] = [0; 256]
+        let m6_a: [u8; 4] = [0; 4]
+        let m6_b: [u8; 4] = [0; 4]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        mip3_a.read(mut m3_a)?
+        mip3_b.read(mut m3_b)?
+        mip6_a.read(mut m6_a)?
+        mip6_b.read(mut m6_b)?
+
+        // Deterministic byte-for-byte hash across two independent GPU runs (mip 0, mip 3, mip 6).
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+        assert pr_fnv1a_bytes(m3_a) == pr_fnv1a_bytes(m3_b)
+        assert pr_fnv1a_bytes(m6_a) == pr_fnv1a_bytes(m6_b)
+
+        // Scissor clip [4,56) x [4,56) strictly zeroes every pixel outside the clip rect.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 4u64 || x >= 56u64 || y < 4u64 || y >= 56u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+
+        // Rounded UiQuad interior matches sRGB-encoded fill; border matches white; corner outside is transparent; AA corner transitions smoothly.
+        let qi = (22u64 * 64u64 + 22u64) * 4u64
+        assert pr_abs_i32(px_a[qi].to_i32() - pr_expected_srgb_u8(51.0f32 / 255.0f32)) <= 2i32
+        assert pr_abs_i32(px_a[qi + 1u64].to_i32() - pr_expected_srgb_u8(153.0f32 / 255.0f32)) <= 2i32
+        assert pr_abs_i32(px_a[qi + 2u64].to_i32() - pr_expected_srgb_u8(230.0f32 / 255.0f32)) <= 2i32
+        assert px_a[qi + 3u64] == 255u8
+
+        let qb = (9u64 * 64u64 + 22u64) * 4u64
+        assert px_a[qb] == 255u8 && px_a[qb + 1u64] == 255u8 && px_a[qb + 2u64] == 255u8 && px_a[qb + 3u64] == 255u8
+
+        let qo = (8u64 * 64u64 + 8u64) * 4u64
+        assert px_a[qo] == 0u8 && px_a[qo + 1u64] == 0u8 && px_a[qo + 2u64] == 0u8 && px_a[qo + 3u64] == 0u8
+
+        let qaa = (10u64 * 64u64 + 10u64) * 4u64
+        assert px_a[qaa + 3u64] > 0u8 && px_a[qaa + 3u64] < 255u8
+
+        // Gradient UiQuad transitions red (left inside scissor) to green (right inside scissor).
+        let gl = (50u64 * 64u64 + 5u64) * 4u64
+        let gr = (50u64 * 64u64 + 20u64) * 4u64
+        assert px_a[gl] > px_a[gl + 1u64] && px_a[gl + 3u64] == 255u8
+        assert px_a[gr + 1u64] > px_a[gr] && px_a[gr + 3u64] == 255u8
+
+        // Vertex-colored UiTri renders clean interior pixels.
+        let ti = (15u64 * 64u64 + 47u64) * 4u64
+        assert px_a[ti + 3u64] == 255u8
+        assert px_a[ti] > 0u8 && px_a[ti + 1u64] > 0u8 && px_a[ti + 2u64] > 0u8
+
+        // Anti-aliased UiStroke renders crisp core pixels and smooth partial-alpha edges.
+        let sm = (43u64 * 64u64 + 44u64) * 4u64
+        assert px_a[sm + 3u64] >= 200u8 && px_a[sm] > 180u8 && px_a[sm + 1u64] > 150u8
+        let stroke_aa_found = false
+        for y in 35u64..52u64 {
+            for x in 35u64..54u64 {
+                let a = px_a[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 0u8 && a < 255u8 {
+                    stroke_aa_found = true
+                }
+            }
+        }
+        assert stroke_aa_found
+
+        // Downsampled mipmap levels (> 0) contain valid non-zero averaged coverage and color.
+        assert m6_a[3u64] > 0u8 && m6_a[3u64] < 255u8
+        assert m6_a[0u64] > 0u8 && m6_a[1u64] > 0u8 && m6_a[2u64] > 0u8
+        let m3_center = (2u64 * 8u64 + 2u64) * 4u64
+        assert m3_a[m3_center + 3u64] > 200u8
+        assert m3_a[m3_center + 1u64] > 100u8 && m3_a[m3_center + 2u64] > 100u8
+        ()
+    }
+}
+
+test "bm_panel_raster MSL renders linear Bgra8Unorm target cleanly" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let q_vs = lib.new_function("panel_quad_vs")?
+        defer q_vs.close()
+        let q_fs = lib.new_function("panel_quad_fs")?
+        defer q_fs.close()
+        let p_quad = dev.new_render_pipeline(q_vs, q_fs, [.Bgra8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_quad.close()
+
+        let target = dev.new_texture_2d_ex(16, 16, 5, 1, .Bgra8Unorm, pr_rt_usage(), .Shared)?
+        defer target.close()
+        let dl = bm_ui_draw.DrawList.new(16.0f32, 16.0f32, 1.0f32, 1.0f32)
+        dl.push_rounded_rect(2.0f32, 2.0f32, 12.0f32, 12.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, bm_ui_draw.pack_rgba8(64u8, 128u8, 220u8, 255u8), 0.0f32, 0u32)
+        let batch = match bm_panel_raster.compile_panel_batch(2u32, 16u32, 16u32, 1.0f32, bm_panel_raster.PanelScissor.full(16u32, 16u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let quad_buf = pr_copy_bytes_to_buf(dev, packed.quad_bytes)?
+        defer quad_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.render_encoder(
+            [ColorAttachment { texture: target, resolve_texture: .None, load_op: .Clear, store_op: .Store, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0 }],
+            .None,
+        )?
+        enc.set_cull_mode(.None)?
+        enc.set_viewport(0.0, 0.0, 16.0, 16.0, 0.0, 1.0)?
+        enc.set_scissor(0, 0, 16, 16)?
+        enc.set_pipeline(p_quad)?
+        enc.set_vertex_buffer(0, frame_buf, 0)?
+        enc.set_vertex_buffer(1, quad_buf, 0)?
+        enc.set_fragment_buffer(0, frame_buf, 0)?
+        enc.set_fragment_buffer(1, quad_buf, 0)?
+        enc.set_fragment_buffer(4, params_buf, 0)?
+        enc.draw(.Triangle, 0, 6, 1)?
+        enc.end()?
+        enc.close()
+        let blit = cb.blit_encoder()?
+        blit.generate_mipmaps(target)?
+        blit.end()?
+        blit.close()
+        cb.commit()?
+        cb.wait()?
+
+        let px: [u8; 1024] = [0; 1024]
+        target.read(mut px)?
+        let o = (8u64 * 16u64 + 8u64) * 4u64
+        // Bgra8Unorm stores B, G, R, A in linear space when encode_srgb = false.
+        assert pr_abs_i32(px[o].to_i32() - 220i32) <= 1i32
+        assert pr_abs_i32(px[o + 1u64].to_i32() - 128i32) <= 1i32
+        assert pr_abs_i32(px[o + 2u64].to_i32() - 64i32) <= 1i32
+        assert px[o + 3u64] == 255u8
+        ()
+    }
+}
+
+priv fn pr_make_glyph_atlas_r8() -> [u8; 256] {
+    let data: [u8; 256] = [0; 256]
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let dx = x.to_f64() + 0.5 - 8.0
+            let dy = y.to_f64() + 0.5 - 8.0
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            // Signed distance centered at radius 4.5 (128 = edge, >128 inside, <128 outside).
+            let raw = 128.0 + (4.5 - dist) * 42.0
+            let clamped = if raw < 0.0 { 0.0 } else if raw > 255.0 { 255.0 } else { raw }
+            data[y * 16u64 + x] = (clamped + 0.5).to_u8()
+        }
+    }
+    data
+}
+
+priv fn pr_render_glyph_pass(
+    q: Queue,
+    target: Texture,
+    p_glyph: RenderPipeline,
+    frame_buf: Buffer,
+    glyph_buf: Buffer,
+    params_buf: Buffer,
+    atlas: Texture,
+    samp: Sampler,
+    glyph_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_glyph)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(5, glyph_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(5, glyph_buf, 0)?
+    enc.set_fragment_texture(0, atlas)?
+    enc.set_fragment_sampler(0, samp)?
+    enc.draw(.Triangle, 0, 6, glyph_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiGlyph executes SDF fwidth AA, alpha mode, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let g_vs = lib.new_function("panel_glyph_vs")?
+        defer g_vs.close()
+        let g_fs = lib.new_function("panel_glyph_fs")?
+        defer g_fs.close()
+        let p_glyph = dev.new_render_pipeline(g_vs, g_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_glyph.close()
+
+        let atlas = dev.new_texture_2d_ex(16, 16, 1, 1, .R8Unorm, TextureUsage { shader_read: true, shader_write: false, render_target: false }, .Shared)?
+        defer atlas.close()
+        let atlas_data = pr_make_glyph_atlas_r8()
+        atlas.write(atlas_data)?
+        let samp = dev.new_sampler(.Linear, .ClampToEdge)?
+        defer samp.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let tint = bm_ui_draw.pack_rgba8(64u8, 224u8, 192u8, 255u8)
+        let alpha_tint = bm_ui_draw.pack_rgba8(255u8, 180u8, 64u8, 255u8)
+        let g_sdf = bm_panel_raster.UiGlyph.with_clip(
+            bm_panel_raster.UiGlyph.new_sdf(4.0f32, 4.0f32, 40.0f32, 40.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, tint, 1u32, 0.5f32),
+            8.0f32, 8.0f32, 30.0f32, 32.0f32,
+        )
+        let g_alpha = bm_panel_raster.UiGlyph.new_alpha(40.0f32, 16.0f32, 20.0f32, 20.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, alpha_tint, 1u32)
+        let glyph_bytes = match bm_panel_raster.pack_glyphs([g_sdf, g_alpha], 64u32, 64u32) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "pack_glyphs failed" },
+        }
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(3u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let glyph_buf = pr_copy_bytes_to_buf(dev, glyph_bytes)?
+        defer glyph_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_glyph_pass(q, target_a, p_glyph, frame_buf, glyph_buf, params_buf, atlas, samp, 2u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_glyph_pass(q, target_b, p_glyph, frame_buf, glyph_buf, params_buf, atlas, samp, 2u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+
+        // Hardware scissor [4,60) x [4,60) strictly zeroes outside pixels.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 4u64 || x >= 60u64 || y < 4u64 || y >= 60u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // SDF disk center (24, 24) is opaque and matches tint; outside clip (6, 24) is zeroed.
+        let center = (24u64 * 64u64 + 24u64) * 4u64
+        assert px_a[center] == 64u8 && px_a[center + 1u64] == 224u8 && px_a[center + 2u64] == 192u8 && px_a[center + 3u64] == 255u8
+        let clipped = (24u64 * 64u64 + 6u64) * 4u64
+        assert px_a[clipped + 3u64] == 0u8
+        let sdf_aa_found = false
+        for y in 10u64..38u64 {
+            for x in 10u64..38u64 {
+                let a = px_a[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 0u8 && a < 255u8 {
+                    sdf_aa_found = true
+                }
+            }
+        }
+        assert sdf_aa_found
+        // Alpha-atlas glyph center (50, 26) matches alpha_tint cleanly.
+        let alpha_center = (26u64 * 64u64 + 50u64) * 4u64
+        assert px_a[alpha_center] == 255u8 && px_a[alpha_center + 1u64] == 180u8 && px_a[alpha_center + 2u64] == 64u8 && px_a[alpha_center + 3u64] == 255u8
+        ()
+    }
+}
+
+priv fn pr_render_sparkline_pass(
+    q: Queue,
+    target: Texture,
+    p_sp: RenderPipeline,
+    frame_buf: Buffer,
+    sp_buf: Buffer,
+    pts_buf: Buffer,
+    params_buf: Buffer,
+    sp_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_sp)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(6, sp_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(6, sp_buf, 0)?
+    enc.set_fragment_buffer(7, pts_buf, 0)?
+    enc.draw(.Triangle, 0, 6, sp_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiSparkline executes AA stroke, vertical area gradient, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let sp_vs = lib.new_function("panel_sparkline_vs")?
+        defer sp_vs.close()
+        let sp_fs = lib.new_function("panel_sparkline_fs")?
+        defer sp_fs.close()
+        let p_sp = dev.new_render_pipeline(sp_vs, sp_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_sp.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let pts: [bm_panel_raster.SparklinePoint] = [
+            bm_panel_raster.SparklinePoint { x: 4.0f32, y: 40.0f32 },
+            bm_panel_raster.SparklinePoint { x: 24.0f32, y: 12.0f32 },
+            bm_panel_raster.SparklinePoint { x: 44.0f32, y: 20.0f32 },
+            bm_panel_raster.SparklinePoint { x: 60.0f32, y: 34.0f32 },
+        ]
+        let stroke_col = bm_ui_draw.pack_rgba8(255u8, 210u8, 40u8, 255u8)
+        let fill_top = bm_ui_draw.pack_premul_linear(0.2f32, 0.8f32, 1.0f32, 0.7f32)
+        let fill_bot = bm_ui_draw.pack_premul_linear(0.2f32, 0.8f32, 1.0f32, 0.08f32)
+        let clip_x = bm_ui_draw.pack_clip_axis(6.0f32, 54.0f32)
+        let clip_y = bm_ui_draw.pack_clip_axis(4.0f32, 58.0f32)
+        let sp = match bm_panel_raster.compile_sparkline(
+            pts, 0u32, 52.0f32, 2.0f32, stroke_col, fill_top, fill_bot,
+            bm_panel_raster.SPARKLINE_FLAG_AREA_FILL | bm_panel_raster.SPARKLINE_FLAG_CLIP,
+            clip_x, clip_y, 64u32, 64u32,
+        ) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "compile_sparkline failed" },
+        }
+        let sp_packed = match bm_panel_raster.pack_sparkline_buffers([sp], pts, 64u32, 64u32) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_sparkline_buffers failed" },
+        }
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(4u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let sp_buf = pr_copy_bytes_to_buf(dev, sp_packed.sparkline_bytes)?
+        defer sp_buf.close()
+        let pts_buf = pr_copy_bytes_to_buf(dev, sp_packed.point_bytes)?
+        defer pts_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_sparkline_pass(q, target_a, p_sp, frame_buf, sp_buf, pts_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_sparkline_pass(q, target_b, p_sp, frame_buf, sp_buf, pts_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+
+        // Both per-fragment clip_x [6,54] and hardware scissor strictly zero exterior pixels.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 6u64 || x > 54u64 || y < 4u64 || y >= 58u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // Stroke peak at (24, 12) matches opaque stroke color.
+        let peak = (12u64 * 64u64 + 24u64) * 4u64
+        assert px_a[peak] >= 250u8 && px_a[peak + 1u64] >= 205u8 && px_a[peak + 2u64] <= 45u8 && px_a[peak + 3u64] == 255u8
+        // Vertical translucent area gradient under peak (x=24) decays from top (y=20) to bottom (y=46).
+        let top_fill = (20u64 * 64u64 + 24u64) * 4u64
+        let bot_fill = (46u64 * 64u64 + 24u64) * 4u64
+        assert px_a[top_fill + 3u64] > px_a[bot_fill + 3u64]
+        assert px_a[bot_fill + 3u64] > 0u8 && px_a[top_fill + 3u64] < 255u8
+        assert px_a[top_fill + 2u64] > px_a[top_fill]
+        // AA partial-alpha edge exists along diagonal segment.
+        let sp_aa_found = false
+        for y in 12u64..42u64 {
+            for x in 8u64..22u64 {
+                let a = px_a[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 0u8 && a < 255u8 {
+                    sp_aa_found = true
+                }
+            }
+        }
+        assert sp_aa_found
+        ()
+    }
+}
+
+priv fn pr_render_arc_pass(
+    q: Queue,
+    target: Texture,
+    p_arc: RenderPipeline,
+    frame_buf: Buffer,
+    arc_buf: Buffer,
+    params_buf: Buffer,
+    arc_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_arc)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(8, arc_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(8, arc_buf, 0)?
+    enc.draw(.Triangle, 0, 6, arc_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiArc executes AA radial gauge, round cap, track, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let a_vs = lib.new_function("panel_arc_vs")?
+        defer a_vs.close()
+        let a_fs = lib.new_function("panel_arc_fs")?
+        defer a_fs.close()
+        let p_arc = dev.new_render_pipeline(a_vs, a_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_arc.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let fill = bm_ui_draw.pack_rgba8(64u8, 224u8, 192u8, 255u8)
+        let track = bm_ui_draw.pack_rgba8(40u8, 48u8, 56u8, 255u8)
+        // Starts at 12 o'clock (-pi/2), sweeps 270 deg clockwise through 3 and 6 o'clock to 9 o'clock? No, pi rad = 180 deg to 6 o'clock.
+        let arc = bm_panel_raster.UiArc.with_clip(
+            bm_panel_raster.UiArc.new(32.0f32, 32.0f32, 20.0f32, 6.0f32, -1.5707963f32, 3.1415926f32, fill, track, true),
+            6.0f32, 4.0f32, 54.0f32, 56.0f32,
+        )
+        let arc_bytes = match bm_panel_raster.pack_arcs([arc], 64u32, 64u32) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "pack_arcs failed" },
+        }
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(5u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let arc_buf = pr_copy_bytes_to_buf(dev, arc_bytes)?
+        defer arc_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_arc_pass(q, target_a, p_arc, frame_buf, arc_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_arc_pass(q, target_b, p_arc, frame_buf, arc_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+
+        // Per-fragment clip_x [6,60] and hardware scissor [4,60)x[4,60) strictly zero exterior pixels.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 6u64 || x >= 60u64 || y < 4u64 || y >= 60u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // Active arc at 3 o'clock (52, 32) matches fill; inactive track at 9 o'clock (12, 32) matches track.
+        let right = (32u64 * 64u64 + 52u64) * 4u64
+        assert px_a[right] == 64u8 && px_a[right + 1u64] == 224u8 && px_a[right + 2u64] == 192u8 && px_a[right + 3u64] == 255u8
+        let left = (32u64 * 64u64 + 12u64) * 4u64
+        assert px_a[left] == 40u8 && px_a[left + 1u64] == 48u8 && px_a[left + 2u64] == 56u8 && px_a[left + 3u64] == 255u8
+        // Round cap extends into x=30 at 12 o'clock (y=12) past start_angle.
+        let cap_px = (12u64 * 64u64 + 30u64) * 4u64
+        assert px_a[cap_px] == 64u8 && px_a[cap_px + 1u64] == 224u8 && px_a[cap_px + 2u64] == 192u8
+        // Center hole (32, 32) is empty; AA edge exists on the ring.
+        let center = (32u64 * 64u64 + 32u64) * 4u64
+        assert px_a[center + 3u64] == 0u8
+        let aa_found = false
+        for y in 8u64..56u64 {
+            for x in 8u64..56u64 {
+                let a = px_a[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 0u8 && a < 255u8 {
+                    aa_found = true
+                }
+            }
+        }
+        assert aa_found
+        ()
+    }
+}
+
+priv fn pr_render_bevel_pass(
+    q: Queue,
+    target: Texture,
+    p_bevel: RenderPipeline,
+    frame_buf: Buffer,
+    bevel_buf: Buffer,
+    params_buf: Buffer,
+    bevel_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_bevel)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(9, bevel_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(9, bevel_buf, 0)?
+    enc.draw(.Triangle, 0, 6, bevel_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiBevel executes 9-slice anodized bevel, trim, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let b_vs = lib.new_function("panel_bevel_vs")?
+        defer b_vs.close()
+        let b_fs = lib.new_function("panel_bevel_fs")?
+        defer b_fs.close()
+        let p_bevel = dev.new_render_pipeline(b_vs, b_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_bevel.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let base = bm_ui_draw.pack_rgba8(64u8, 70u8, 78u8, 255u8)
+        let hi = bm_ui_draw.pack_rgba8(180u8, 192u8, 208u8, 255u8)
+        let sh = bm_ui_draw.pack_rgba8(16u8, 18u8, 22u8, 255u8)
+        let trim = bm_ui_draw.pack_rgba8(220u8, 232u8, 244u8, 255u8)
+        let bevel = bm_panel_raster.UiBevel.with_clip(
+            bm_panel_raster.UiBevel.new(8.0f32, 8.0f32, 48.0f32, 48.0f32, 8.0f32, 8.0f32, base, hi, sh, trim),
+            8.0f32, 8.0f32, 46.0f32, 48.0f32,
+        )
+        let bevel_bytes = match bm_panel_raster.pack_bevels([bevel], 64u32, 64u32) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "pack_bevels failed" },
+        }
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(6u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let bevel_buf = pr_copy_bytes_to_buf(dev, bevel_bytes)?
+        defer bevel_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_bevel_pass(q, target_a, p_bevel, frame_buf, bevel_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_bevel_pass(q, target_b, p_bevel, frame_buf, bevel_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+
+        // Per-fragment clip_x [8,54] and hardware scissor [4,60)x[4,60) strictly zero exterior pixels.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 8u64 || x > 54u64 || y < 8u64 || y >= 56u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // Rounded outer corner (8, 8) is transparent; center face (32, 32) matches base anodized gunmetal.
+        let corner_out = (8u64 * 64u64 + 8u64) * 4u64
+        assert px_a[corner_out + 3u64] == 0u8
+        let center = (32u64 * 64u64 + 32u64) * 4u64
+        assert px_a[center] == 64u8 && px_a[center + 1u64] == 70u8 && px_a[center + 2u64] == 78u8 && px_a[center + 3u64] == 255u8
+        // Directional rim shading: top bevel (32, 10) brighter than center, bottom bevel (32, 53) darker than center.
+        let top_bev = (10u64 * 64u64 + 32u64) * 4u64
+        let bot_bev = (53u64 * 64u64 + 32u64) * 4u64
+        assert px_a[top_bev] > px_a[center] && px_a[top_bev + 3u64] == 255u8
+        assert px_a[bot_bev] < px_a[center] && px_a[bot_bev + 3u64] == 255u8
+        // Hairline anodized trim at top outer edge (32, 8) is brightest.
+        let trim_px = (8u64 * 64u64 + 32u64) * 4u64
+        assert px_a[trim_px] > px_a[top_bev] && px_a[trim_px + 3u64] == 255u8
+        ()
+    }
+}
+
+priv fn pr_render_progress_pass(
+    q: Queue,
+    target: Texture,
+    p_prog: RenderPipeline,
+    frame_buf: Buffer,
+    prog_buf: Buffer,
+    params_buf: Buffer,
+    prog_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_prog)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(10, prog_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(10, prog_buf, 0)?
+    enc.draw(.Triangle, 0, 6, prog_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiProgressBar executes continuous, segmented LED, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let p_vs = lib.new_function("panel_progress_vs")?
+        defer p_vs.close()
+        let p_fs = lib.new_function("panel_progress_fs")?
+        defer p_fs.close()
+        let p_prog = dev.new_render_pipeline(p_vs, p_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_prog.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let fill = bm_ui_draw.pack_rgba8(64u8, 224u8, 128u8, 255u8)
+        let track = bm_ui_draw.pack_rgba8(32u8, 40u8, 48u8, 255u8)
+        let border = bm_ui_draw.pack_rgba8(200u8, 216u8, 232u8, 255u8)
+        let cont = bm_panel_raster.UiProgressBar.with_clip(
+            bm_panel_raster.UiProgressBar.new(8.0f32, 12.0f32, 48.0f32, 12.0f32, 2.0f32, 0.5f32, 0u32, fill, track, border),
+            8.0f32, 10.0f32, 46.0f32, 16.0f32,
+        )
+        let seg = bm_panel_raster.UiProgressBar.new(8.0f32, 36.0f32, 48.0f32, 12.0f32, 2.0f32, 0.5f32, 8u32, fill, track, 0u32)
+        let prog_bytes = match bm_panel_raster.pack_progress_bars([cont, seg], 64u32, 64u32) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "pack_progress_bars failed" },
+        }
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(7u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let packed = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, packed.frame_bytes)?
+        defer frame_buf.close()
+        let prog_buf = pr_copy_bytes_to_buf(dev, prog_bytes)?
+        defer prog_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_progress_pass(q, target_a, p_prog, frame_buf, prog_buf, params_buf, 2u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_progress_pass(q, target_b, p_prog, frame_buf, prog_buf, params_buf, 2u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+
+        // Hardware scissor [4,60)x[4,60) zeroes outside; per-fragment clip zeroes x>=55 on continuous bar.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 4u64 || x >= 60u64 || y < 4u64 || y >= 60u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        let clipped = (18u64 * 64u64 + 55u64) * 4u64
+        assert px_a[clipped + 3u64] == 0u8
+        // Continuous bar: left half filled, right half track, top edge border.
+        let c_fill = (18u64 * 64u64 + 16u64) * 4u64
+        let c_track = (18u64 * 64u64 + 44u64) * 4u64
+        let c_border = (12u64 * 64u64 + 32u64) * 4u64
+        assert px_a[c_fill] == 64u8 && px_a[c_fill + 1u64] == 224u8 && px_a[c_fill + 2u64] == 128u8 && px_a[c_fill + 3u64] == 255u8
+        assert px_a[c_track] == 32u8 && px_a[c_track + 1u64] == 40u8 && px_a[c_track + 2u64] == 48u8 && px_a[c_track + 3u64] == 255u8
+        assert px_a[c_border] == 200u8 && px_a[c_border + 1u64] == 216u8 && px_a[c_border + 2u64] == 232u8 && px_a[c_border + 3u64] == 255u8
+        // Segmented LED bar (8 cells across 48px, 6px cell, 2px gap): seg 0 lit, gap transparent, seg 7 track.
+        let s_lit = (42u64 * 64u64 + 11u64) * 4u64
+        let s_gap = (42u64 * 64u64 + 14u64) * 4u64
+        let s_unlit = (42u64 * 64u64 + 53u64) * 4u64
+        assert px_a[s_lit] == 64u8 && px_a[s_lit + 1u64] == 224u8 && px_a[s_lit + 2u64] == 128u8 && px_a[s_lit + 3u64] == 255u8
+        assert px_a[s_gap + 3u64] == 0u8
+        assert px_a[s_unlit] == 32u8 && px_a[s_unlit + 1u64] == 40u8 && px_a[s_unlit + 2u64] == 48u8 && px_a[s_unlit + 3u64] == 255u8
+        let aa_found = false
+        for y in 36u64..48u64 {
+            for x in 8u64..56u64 {
+                let a = px_a[(y * 64u64 + x) * 4u64 + 3u64]
+                if a > 0u8 && a < 255u8 {
+                    aa_found = true
+                }
+            }
+        }
+        assert aa_found
+        ()
+    }
+}
+
+priv fn pr_render_overlay_batch_pass(
+    q: Queue,
+    target: Texture,
+    p_bevel: RenderPipeline,
+    p_prog: RenderPipeline,
+    p_arc: RenderPipeline,
+    p_sp: RenderPipeline,
+    p_glyph: RenderPipeline,
+    frame_buf: Buffer,
+    bevel_buf: Buffer,
+    prog_buf: Buffer,
+    arc_buf: Buffer,
+    sp_buf: Buffer,
+    pts_buf: Buffer,
+    glyph_buf: Buffer,
+    params_buf: Buffer,
+    atlas: Texture,
+    samp: Sampler,
+    packed: bm_panel_raster.PackedPanelOverlayBuffers,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+
+    for li in 0u64..5u64 {
+        let layer = packed.layer_order[li]
+        if layer == bm_panel_raster.OVERLAY_LAYER_BEVELS && packed.bevel_count > 0u32 {
+            enc.set_pipeline(p_bevel)?
+            enc.set_vertex_buffer(0, frame_buf, 0)?
+            enc.set_vertex_buffer(9, bevel_buf, 0)?
+            enc.set_fragment_buffer(0, frame_buf, 0)?
+            enc.set_fragment_buffer(4, params_buf, 0)?
+            enc.set_fragment_buffer(9, bevel_buf, 0)?
+            enc.draw(.Triangle, 0, 6, packed.bevel_count.to_u64())?
+        } else if layer == bm_panel_raster.OVERLAY_LAYER_PROGRESS && packed.progress_count > 0u32 {
+            enc.set_pipeline(p_prog)?
+            enc.set_vertex_buffer(0, frame_buf, 0)?
+            enc.set_vertex_buffer(10, prog_buf, 0)?
+            enc.set_fragment_buffer(0, frame_buf, 0)?
+            enc.set_fragment_buffer(4, params_buf, 0)?
+            enc.set_fragment_buffer(10, prog_buf, 0)?
+            enc.draw(.Triangle, 0, 6, packed.progress_count.to_u64())?
+        } else if layer == bm_panel_raster.OVERLAY_LAYER_ARCS && packed.arc_count > 0u32 {
+            enc.set_pipeline(p_arc)?
+            enc.set_vertex_buffer(0, frame_buf, 0)?
+            enc.set_vertex_buffer(8, arc_buf, 0)?
+            enc.set_fragment_buffer(0, frame_buf, 0)?
+            enc.set_fragment_buffer(4, params_buf, 0)?
+            enc.set_fragment_buffer(8, arc_buf, 0)?
+            enc.draw(.Triangle, 0, 6, packed.arc_count.to_u64())?
+        } else if layer == bm_panel_raster.OVERLAY_LAYER_SPARKLINES && packed.sparkline_count > 0u32 {
+            enc.set_pipeline(p_sp)?
+            enc.set_vertex_buffer(0, frame_buf, 0)?
+            enc.set_vertex_buffer(6, sp_buf, 0)?
+            enc.set_fragment_buffer(0, frame_buf, 0)?
+            enc.set_fragment_buffer(4, params_buf, 0)?
+            enc.set_fragment_buffer(6, sp_buf, 0)?
+            enc.set_fragment_buffer(7, pts_buf, 0)?
+            enc.draw(.Triangle, 0, 6, packed.sparkline_count.to_u64())?
+        } else if layer == bm_panel_raster.OVERLAY_LAYER_GLYPHS && packed.glyph_count > 0u32 {
+            enc.set_pipeline(p_glyph)?
+            enc.set_vertex_buffer(0, frame_buf, 0)?
+            enc.set_vertex_buffer(5, glyph_buf, 0)?
+            enc.set_fragment_buffer(4, params_buf, 0)?
+            enc.set_fragment_buffer(5, glyph_buf, 0)?
+            enc.set_fragment_texture(0, atlas)?
+            enc.set_fragment_sampler(0, samp)?
+            enc.draw(.Triangle, 0, 6, packed.glyph_count.to_u64())?
+        }
+    }
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster PanelOverlayBatch single-encoder multi-primitive z-order and FNV-1a determinism" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+
+        let b_vs = lib.new_function("panel_bevel_vs")?
+        defer b_vs.close()
+        let b_fs = lib.new_function("panel_bevel_fs")?
+        defer b_fs.close()
+        let p_vs = lib.new_function("panel_progress_vs")?
+        defer p_vs.close()
+        let p_fs = lib.new_function("panel_progress_fs")?
+        defer p_fs.close()
+        let a_vs = lib.new_function("panel_arc_vs")?
+        defer a_vs.close()
+        let a_fs = lib.new_function("panel_arc_fs")?
+        defer a_fs.close()
+        let sp_vs = lib.new_function("panel_sparkline_vs")?
+        defer sp_vs.close()
+        let sp_fs = lib.new_function("panel_sparkline_fs")?
+        defer sp_fs.close()
+        let g_vs = lib.new_function("panel_glyph_vs")?
+        defer g_vs.close()
+        let g_fs = lib.new_function("panel_glyph_fs")?
+        defer g_fs.close()
+
+        let p_bevel = dev.new_render_pipeline(b_vs, b_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_bevel.close()
+        let p_prog = dev.new_render_pipeline(p_vs, p_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_prog.close()
+        let p_arc = dev.new_render_pipeline(a_vs, a_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_arc.close()
+        let p_sp = dev.new_render_pipeline(sp_vs, sp_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_sp.close()
+        let p_glyph = dev.new_render_pipeline(g_vs, g_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_glyph.close()
+
+        let atlas = dev.new_texture_2d_ex(16, 16, 1, 1, .R8Unorm, TextureUsage { shader_read: true, shader_write: false, render_target: false }, .Shared)?
+        defer atlas.close()
+        atlas.write(pr_make_glyph_atlas_r8())?
+        let samp = dev.new_sampler(.Linear, .ClampToEdge)?
+        defer samp.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let bev_base = bm_ui_draw.pack_rgba8(40u8, 44u8, 52u8, 255u8)
+        let bev_hi = bm_ui_draw.pack_rgba8(90u8, 96u8, 110u8, 255u8)
+        let bev_sh = bm_ui_draw.pack_rgba8(16u8, 18u8, 24u8, 255u8)
+        let bev_trim = bm_ui_draw.pack_rgba8(120u8, 128u8, 140u8, 255u8)
+        let prog_fill = bm_ui_draw.pack_rgba8(220u8, 60u8, 40u8, 255u8)
+        let prog_track = bm_ui_draw.pack_rgba8(20u8, 20u8, 24u8, 255u8)
+        let arc_fill = bm_ui_draw.pack_rgba8(40u8, 200u8, 100u8, 255u8)
+        let sp_col = bm_ui_draw.pack_rgba8(40u8, 120u8, 255u8, 255u8)
+        let glyph_col = bm_ui_draw.pack_rgba8(255u8, 230u8, 60u8, 255u8)
+
+        let pts: [bm_panel_raster.SparklinePoint] = [
+            bm_panel_raster.SparklinePoint { x: 16.0f32, y: 22.0f32 },
+            bm_panel_raster.SparklinePoint { x: 32.0f32, y: 22.0f32 },
+            bm_panel_raster.SparklinePoint { x: 44.0f32, y: 34.0f32 },
+        ]
+        let sp = match bm_panel_raster.compile_sparkline(pts, 0u32, 48.0f32, 4.0f32, sp_col, 0u32, 0u32, 0u32, 0u32, 0u32, 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "compile_sparkline failed" },
+        }
+        let ov = match bm_panel_raster.PanelOverlayBatch.new(64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "PanelOverlayBatch.new failed" },
+        }
+        // Push intentionally in reverse z-order to verify deterministic layer packing.
+        match ov.push_glyph(bm_panel_raster.UiGlyph.new_sdf(36.0f32, 26.0f32, 16.0f32, 16.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, glyph_col, 1u32, 0.5f32)) { .Ok(_) => {}, .Err(_) => fail Error { message: "push_glyph failed" } }
+        match ov.push_sparkline(sp, pts) { .Ok(_) => {}, .Err(_) => fail Error { message: "push_sparkline failed" } }
+        match ov.push_arc(bm_panel_raster.UiArc.new(32.0f32, 34.0f32, 12.0f32, 6.0f32, -1.5707963f32, 6.283185f32, arc_fill, 0u32, false)) { .Ok(_) => {}, .Err(_) => fail Error { message: "push_arc failed" } }
+        match ov.push_progress_bar(bm_panel_raster.UiProgressBar.new(10.0f32, 28.0f32, 44.0f32, 12.0f32, 0.0f32, 1.0f32, 0u32, prog_fill, prog_track, 0u32)) { .Ok(_) => {}, .Err(_) => fail Error { message: "push_progress_bar failed" } }
+        match ov.push_bevel(bm_panel_raster.UiBevel.new(6.0f32, 6.0f32, 52.0f32, 52.0f32, 4.0f32, 4.0f32, bev_base, bev_hi, bev_sh, bev_trim)) { .Ok(_) => {}, .Err(_) => fail Error { message: "push_bevel failed" } }
+        let ov_packed = match ov.pack() {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "PanelOverlayBatch.pack failed" },
+        }
+
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(8u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(b) => b,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let fpacked = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(p) => p,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, fpacked.frame_bytes)?
+        defer frame_buf.close()
+        let bevel_buf = pr_copy_bytes_to_buf(dev, ov_packed.bevel_bytes)?
+        defer bevel_buf.close()
+        let prog_buf = pr_copy_bytes_to_buf(dev, ov_packed.progress_bytes)?
+        defer prog_buf.close()
+        let arc_buf = pr_copy_bytes_to_buf(dev, ov_packed.arc_bytes)?
+        defer arc_buf.close()
+        let sp_buf = pr_copy_bytes_to_buf(dev, ov_packed.sparkline_bytes)?
+        defer sp_buf.close()
+        let pts_buf = pr_copy_bytes_to_buf(dev, ov_packed.sparkline_point_bytes)?
+        defer pts_buf.close()
+        let glyph_buf = pr_copy_bytes_to_buf(dev, ov_packed.glyph_bytes)?
+        defer glyph_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_overlay_batch_pass(q, target_a, p_bevel, p_prog, p_arc, p_sp, p_glyph, frame_buf, bevel_buf, prog_buf, arc_buf, sp_buf, pts_buf, glyph_buf, params_buf, atlas, samp, ov_packed, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_overlay_batch_pass(q, target_b, p_bevel, p_prog, p_arc, p_sp, p_glyph, frame_buf, bevel_buf, prog_buf, arc_buf, sp_buf, pts_buf, glyph_buf, params_buf, atlas, samp, ov_packed, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_a) == pr_fnv1a_bytes(px_b)
+
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 4u64 || x >= 60u64 || y < 4u64 || y >= 60u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // Z-order proofs: bevel -> progress -> arc -> sparkline -> glyph.
+        let p_bev = (12u64 * 64u64 + 12u64) * 4u64
+        let p_prg = (34u64 * 64u64 + 13u64) * 4u64
+        let p_arc_o = (34u64 * 64u64 + 20u64) * 4u64
+        let p_sp_o = (22u64 * 64u64 + 32u64) * 4u64
+        let p_gly_o = (34u64 * 64u64 + 44u64) * 4u64
+        assert px_a[p_bev] == 40u8 && px_a[p_bev + 1u64] == 44u8 && px_a[p_bev + 2u64] == 52u8 && px_a[p_bev + 3u64] == 255u8
+        assert px_a[p_prg] == 220u8 && px_a[p_prg + 1u64] == 60u8 && px_a[p_prg + 2u64] == 40u8 && px_a[p_prg + 3u64] == 255u8
+        assert px_a[p_arc_o] == 40u8 && px_a[p_arc_o + 1u64] == 200u8 && px_a[p_arc_o + 2u64] == 100u8 && px_a[p_arc_o + 3u64] == 255u8
+        assert px_a[p_sp_o] == 40u8 && px_a[p_sp_o + 1u64] == 120u8 && px_a[p_sp_o + 2u64] == 255u8 && px_a[p_sp_o + 3u64] == 255u8
+        assert px_a[p_gly_o] == 255u8 && px_a[p_gly_o + 1u64] == 230u8 && px_a[p_gly_o + 2u64] == 60u8 && px_a[p_gly_o + 3u64] == 255u8
+        ()
+    }
+}
