@@ -1,0 +1,341 @@
+namespace xpbd_motion_studio
+
+// The page picture: the cloth, enlarged if it was drawn smaller, with the
+// measurements drawn over it at full sharpness. Sizes are in page pixels, and
+// `u` is the number of pixels in one CSS pixel.
+
+/// The shared studio palette, packed for the canvas.
+@derive(Copy)
+pub struct Ink {
+    pub bed: u32
+    pub text: u32
+    pub soft: u32
+    pub muted: u32
+    pub inverse: u32
+    pub seam: u32
+    pub signal: u32
+    pub info: u32
+}
+
+pub fn Ink.new() -> Ink {
+    let t = bm_theme.theme_post_industrial()
+    Ink {
+        bed: t.bg_canvas.packed_rgba(), text: t.text_primary.packed_rgba(), soft: t.text_secondary.packed_rgba(),
+        muted: t.text_muted.packed_rgba(), inverse: t.text_inverse.packed_rgba(), seam: t.border_strong.packed_rgba(),
+        signal: t.accent.packed_rgba(), info: t.info.packed_rgba(),
+    }
+}
+
+/// A typeface of coverage masks, 0..15.
+priv struct Face {
+    w: u64
+    h: u64
+    /// Advance and digit height in mask pixels, and the row the digits start on.
+    step: f32
+    tall: f32
+    top: f32
+    mask: Vec<u8>
+}
+
+priv fn Face.new(glyphs: [str], w: u64, h: u64, step: f32, tall: f32, top: f32) -> Face {
+    let mask: Vec<u8> = Vec.with_capacity<u8>(glyphs.len * w * h)
+    for g in glyphs {
+        for c in std.bytes.of_str(g) { mask.push(if c >= 97u8 { c - 87u8 } else { c - 48u8 }) }
+    }
+    Face { w: w, h: h, step: step, tall: tall, top: top, mask: move mask }
+}
+
+/// Glyph numbers after the ten digits.
+priv const POINT: u64 = 10u64
+priv const METRE: u64 = 11u64
+priv const PER: u64 = 12u64
+priv const SECOND: u64 = 13u64
+
+pub struct Page {
+    pub w: u64
+    pub h: u64
+    pub u: f32
+    pub px: Vec<u32>
+    ink: Ink
+    large: Face
+    small: Face
+    /// Draw only where the stage is empty, so the scale stands behind the cloth.
+    behind: bool
+    /// Where the label beside the hand was last drawn.
+    tag: Box
+}
+
+pub fn Page.new(w: u64, h: u64, u: f32) -> Page {
+    let ink = Ink.new()
+    Page {
+        w: w, h: h, u: u, px: Vec.filled(w * h, ink.bed), ink: ink,
+        large: Face.new(PLEX, PLEX_W, PLEX_H, 32.4f32, 42.0f32, 1.0f32),
+        small: Face.new(MONO, MONO_W, MONO_H, 16.2f32, 20.0f32, 1.0f32), tag: Box.none(), behind: false,
+    }
+}
+
+/// What the readings show.
+@derive(Copy)
+pub struct Reading {
+    /// Fastest thread, in tenths of a metre per second.
+    pub speed: u64
+    /// Lowest point of the cloth below the clips, in metres.
+    pub drop: f32
+    pub held: bool
+    /// The held point in page pixels, and its place in the room.
+    pub hx: f32
+    pub hy: f32
+    pub hand: math.Vec3
+}
+
+priv fn Page.box(p: Page, x: f32, y: f32, w: f32, h: f32) -> Box {
+    Box { x0: x.to_i32(), y0: y.to_i32(), x1: (x + w).to_i32() + 1i32, y1: (y + h).to_i32() + 1i32 }.clip(p.w, p.h)
+}
+
+priv fn Page.narrow(p: Page) -> bool { p.w.to_f32() < 700.0f32 * p.u }
+
+priv fn Page.margin(p: Page) -> f32 { if p.narrow() { 16.0f32 * p.u } else { 32.0f32 * p.u } }
+
+/// The speed, bottom left. The page's labels sit above these two boxes.
+priv fn Page.speed_box(p: Page) -> Box {
+    p.box(p.margin(), p.h.to_f32() - 60.0f32 * p.u, 170.0f32 * p.u, 40.0f32 * p.u)
+}
+
+/// The plan of the hem, bottom right.
+priv fn Page.plan_box(p: Page) -> Box {
+    // A phone has no room for it.
+    if p.narrow() { return Box.none() }
+    let w = 260.0f32
+    p.box(p.w.to_f32() - p.margin() - w * p.u, p.h.to_f32() - 128.0f32 * p.u, w * p.u, 108.0f32 * p.u)
+}
+
+/// Scale of the room on the page, measured at the rail.
+priv struct Scale { x: f32, y: f32, k: f32 }
+
+priv fn Page.scale(p: Page, v: View) -> Scale {
+    let up = p.w.to_f32() / v.w.to_f32()
+    let x = std.f32.min(v.sx(0.70f32, RAIL_Z) * up + 14.0f32 * p.u, p.w.to_f32() - 51.0f32 * p.u)
+    Scale { x: x, y: v.sy(CLIP_Y, RAIL_Z) * up, k: v.scale(RAIL_Z) * up }
+}
+
+priv fn Page.scale_box(p: Page, s: Scale) -> Box {
+    p.box(s.x - 2.0f32 * p.u, s.y - 10.0f32 * p.u, 62.0f32 * p.u, s.k * 2.0f32 + 20.0f32 * p.u)
+}
+
+/// Bring the cloth onto the page and draw the readings over it.
+pub fn Page.compose(mut p: Page, mut zoom: Zoom, from: [u32], area: Box, v: View, s: bm_xpbd.Sheet, r: Reading, whole: bool) {
+    let scale = p.scale(v)
+    let tag = Box.none()
+    if r.held {
+        let near = 12.0f32 * p.u
+        tag = Box { x0: (r.hx - near).to_i32(), y0: (r.hy - 62.0f32 * p.u).to_i32(), x1: (r.hx + 112.0f32 * p.u).to_i32(), y1: (r.hy + near).to_i32() }.clip(p.w, p.h)
+    }
+    if whole {
+        zoom.fill(from, mut p.px, Box { x0: 0i32, y0: 0i32, x1: p.w.to_i32(), y1: p.h.to_i32() })
+    } else {
+        for b in [zoom.onto(area), p.speed_box(), p.plan_box(), p.scale_box(scale), p.tag, tag] { zoom.fill(from, mut p.px, b) }
+    }
+    p.tag = tag
+    p.measure(scale, r.drop)
+    p.plan(s, r)
+    let b = p.speed_box()
+    let end = p.number(false, b.x0.to_f32(), b.y0.to_f32() + 4.0f32 * p.u, 32.0f32 * p.u, r.speed, 1u64, p.ink.text)
+    let x = end + 6.0f32 * p.u
+    let low = b.y0.to_f32() + 26.0f32 * p.u
+    for g in [METRE, PER, SECOND] { x = p.glyph(true, g, x, low, 10.0f32 * p.u, p.ink.muted) }
+    if r.held { p.hand(r) }
+}
+
+/// Metres below the clips, with an orange mark at the lowest point of the cloth.
+priv fn Page.measure(mut p: Page, s: Scale, drop: f32) {
+    let u = p.u
+    let last = 20u64
+    p.behind = true
+    let mark = s.y + s.k * std.f32.clamp(drop, 0.0f32, 2.0f32)
+    for i in 0u64..(last + 1u64) {
+        let y = s.y + s.k * i.to_f32() * 0.1f32
+        let whole = i % 5u64 == 0u64
+        p.block(s.x + u, y - 0.5f32 * u, s.x + u + (if whole { 11.0f32 } else { 6.0f32 }) * u, y + 0.5f32 * u, if whole { p.ink.soft } else { p.ink.seam })
+        if whole && std.f32.abs(y - mark) > 13.0f32 * u {
+            let _ = p.number(true, s.x + 16.0f32 * u, y - 4.5f32 * u, 9.0f32 * u, i, 1u64, p.ink.muted)
+        }
+    }
+    p.block(s.x, s.y, s.x + u, s.y + s.k * 2.0f32, p.ink.seam)
+    p.behind = false
+    p.block(s.x, mark - u, s.x + 13.0f32 * u, mark + u, p.ink.signal)
+    let _ = p.number(true, s.x + 16.0f32 * u, mark - 4.5f32 * u, 9.0f32 * u, (std.f32.max(drop, 0.0f32) * 100.0f32 + 0.5f32).to_u64(), 2u64, p.ink.signal)
+}
+
+/// The hem seen from above, with the rail behind it. Toward the viewer is down.
+priv fn Page.plan(mut p: Page, s: bm_xpbd.Sheet, r: Reading) {
+    let b = p.plan_box()
+    if b.empty() { return }
+    let u = p.u
+    let x0 = b.x0.to_f32()
+    let y0 = b.y0.to_f32()
+    let w = (b.x1 - b.x0).to_f32() - 1.0f32
+    let h = (b.y1 - b.y0).to_f32() - 1.0f32
+    let k = w / 1.7f32
+    p.block(x0, y0, x0 + w, y0 + u, p.ink.seam)
+    let rail = y0 + RAIL_Z * k
+    p.block(x0, rail, x0 + w, rail + u, p.ink.seam)
+    for i in 0u64..18u64 {
+        let x = x0 + (w - u) * i.to_f32() / 17.0f32
+        p.block(x, y0 + h - (if i % 5u64 == 0u64 { 7.0f32 } else { 4.0f32 }) * u, x + u, y0 + h, p.ink.seam)
+    }
+    let row = (s.rows - 1u64) * s.cols
+    let low = y0 + h - 9.0f32 * u
+    for c in 0u64..(s.cols - 1u64) {
+        let ax = x0 + (s.px[row + c] + 0.85f32) * k
+        let ay = y0 + s.pz[row + c] * k
+        let bx = x0 + (s.px[row + c + 1u64] + 0.85f32) * k
+        let by = y0 + s.pz[row + c + 1u64] * k
+        if std.f32.min(ax, bx) < x0 + u || std.f32.max(ax, bx) > x0 + w - u { continue }
+        p.line(ax, std.f32.min(ay, low), bx, std.f32.min(by, low), 0.75f32 * u, p.ink.info)
+    }
+    if r.held {
+        let x = x0 + (r.hand.x + 0.85f32) * k
+        let y = std.f32.min(y0 + r.hand.z * k, low)
+        if x > x0 + 4.0f32 * u && x < x0 + w - 4.0f32 * u { p.block(x - 2.5f32 * u, y - 2.5f32 * u, x + 2.5f32 * u, y + 2.5f32 * u, p.ink.signal) }
+    }
+}
+
+/// A ring at the hand and its depth below the clips.
+priv fn Page.hand(mut p: Page, r: Reading) {
+    let u = p.u
+    let n = 20u64
+    let ring = 7.0f32 * u
+    for i in 0u64..n {
+        let (a, b) = std.f32.sin_cos(i.to_f32() * 6.2831853f32 / n.to_f32())
+        let (c, d) = std.f32.sin_cos((i + 1u64).to_f32() * 6.2831853f32 / n.to_f32())
+        p.line(r.hx + b * ring, r.hy + a * ring, r.hx + d * ring, r.hy + c * ring, 0.75f32 * u, p.ink.signal)
+    }
+    p.block(r.hx - 1.5f32 * u, r.hy - 1.5f32 * u, r.hx + 1.5f32 * u, r.hy + 1.5f32 * u, p.ink.signal)
+    let x = r.hx + 28.0f32 * u
+    let y = r.hy - 58.0f32 * u
+    p.line(r.hx + 5.0f32 * u, r.hy - 5.0f32 * u, x, y + 22.0f32 * u, 0.6f32 * u, p.ink.signal)
+    p.block(x, y, x + 78.0f32 * u, y + 24.0f32 * u, p.ink.signal)
+    let depth = std.f32.max(CLIP_Y - r.hand.y, 0.0f32)
+    let end = p.number(true, x + 10.0f32 * u, y + 7.0f32 * u, 10.5f32 * u, (depth * 100.0f32 + 0.5f32).to_u64(), 2u64, p.ink.inverse)
+    let _ = p.glyph(true, METRE, end + 5.0f32 * u, y + 7.0f32 * u, 10.5f32 * u, p.ink.inverse)
+}
+
+/// Fill a rectangle with smooth edges.
+priv fn Page.block(mut p: Page, x0: f32, y0: f32, x1: f32, y1: f32, colour: u32) {
+    let b = Box { x0: x0.to_i32() - 1i32, y0: y0.to_i32() - 1i32, x1: x1.to_i32() + 2i32, y1: y1.to_i32() + 2i32 }.clip(p.w, p.h)
+    for y in b.y0..b.y1 {
+        let cy = overlap(y, y0, y1)
+        for x in b.x0..b.x1 {
+            let at = y.to_u64() * p.w + x.to_u64()
+            if p.behind && p.px[at] != p.ink.bed { continue }
+            p.px[at] = blend(p.px[at], colour, overlap(x, x0, x1) * cy)
+        }
+    }
+}
+
+/// A round-ended line. `half` is half its width.
+priv fn Page.line(mut p: Page, x0: f32, y0: f32, x1: f32, y1: f32, half: f32, colour: u32) {
+    let b = Box {
+        x0: (std.f32.min(x0, x1) - half).to_i32() - 1i32, y0: (std.f32.min(y0, y1) - half).to_i32() - 1i32,
+        x1: (std.f32.max(x0, x1) + half).to_i32() + 2i32, y1: (std.f32.max(y0, y1) + half).to_i32() + 2i32,
+    }.clip(p.w, p.h)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let inv = 1.0f32 / std.f32.max(dx * dx + dy * dy, 1.0e-6f32)
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let px = x.to_f32() + 0.5f32 - x0
+            let py = y.to_f32() + 0.5f32 - y0
+            let t = std.f32.clamp((px * dx + py * dy) * inv, 0.0f32, 1.0f32)
+            let ex = px - dx * t
+            let ey = py - dy * t
+            let cover = half + 0.5f32 - std.f32.sqrt(ex * ex + ey * ey)
+            if cover <= 0.0f32 { continue }
+            let at = y.to_u64() * p.w + x.to_u64()
+            p.px[at] = blend(p.px[at], colour, cover)
+        }
+    }
+}
+
+/// Draw one glyph with digits `tall` pixels high. Returns where the next one starts.
+priv fn Page.glyph(mut p: Page, small: bool, g: u64, x: f32, y: f32, tall: f32, colour: u32) -> f32 {
+    let (gw, gh, step, full, top) = if small { (p.small.w, p.small.h, p.small.step, p.small.tall, p.small.top) } else { (p.large.w, p.large.h, p.large.step, p.large.tall, p.large.top) }
+    let k = full / tall
+    let from = g * gw * gh
+    let b = Box { x0: std.f32.floor(x).to_i32(), y0: std.f32.floor(y - top / k).to_i32(), x1: (x + gw.to_f32() / k).to_i32() + 1i32, y1: (y + gh.to_f32() / k).to_i32() + 1i32 }.clip(p.w, p.h)
+    for j in b.y0..b.y1 {
+        for i in b.x0..b.x1 {
+            // Nine samples in a pixel cover both shrinking and slight enlarging.
+            let sum = 0u32
+            for q in 0u32..9u32 {
+                let sx = (i.to_f32() + ((q % 3u32).to_f32() + 0.5f32) / 3.0f32 - x) * k
+                let sy = (j.to_f32() + ((q / 3u32).to_f32() + 0.5f32) / 3.0f32 - y) * k + top
+                if sx < 0.0f32 || sy < 0.0f32 || sx >= gw.to_f32() || sy >= gh.to_f32() { continue }
+                let at = from + sy.to_u64() * gw + sx.to_u64()
+                sum += (if small { p.small.mask[at] } else { p.large.mask[at] }).to_u32()
+            }
+            let at = j.to_u64() * p.w + i.to_u64()
+            if sum == 0u32 || (p.behind && p.px[at] != p.ink.bed) { continue }
+            p.px[at] = blend(p.px[at], colour, sum.to_f32() / 135.0f32)
+        }
+    }
+    x + (if !small && g == POINT { 16.4f32 } else { step }) / k
+}
+
+/// Draw `value` with its last `places` digits after the point. Allocates nothing.
+priv fn Page.number(mut p: Page, small: bool, x: f32, y: f32, tall: f32, value: u64, places: u64, colour: u32) -> f32 {
+    let digits: [u64; 8] = [0u64; 8]
+    let rest = std.num.min(value, 99999999u64)
+    let n = 0u64
+    while n < 8u64 && (rest > 0u64 || n <= places) {
+        digits[n] = rest % 10u64
+        rest = rest / 10u64
+        n += 1u64
+    }
+    let at = x
+    for i in 0u64..n {
+        let k = n - 1u64 - i
+        at = p.glyph(small, digits[k], at, y, tall, colour)
+        if k == places && places > 0u64 { at = p.glyph(small, POINT, at, y, tall, colour) }
+    }
+    at
+}
+
+/// The page as a PNG file.
+pub fn Page.png(p: Page) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity<u8>((p.w * 3u64 + 1u64) * p.h)
+    for y in 0u64..p.h {
+        raw.push(1u8)
+        let last = 0u32
+        for x in 0u64..p.w {
+            let c = p.px[y * p.w + x]
+            for k in 0u32..3u32 {
+                let e = k * 8u32
+                raw.push(((256u32 + ((c >> e) & 255u32) - ((last >> e) & 255u32)) & 255u32).to_u8())
+            }
+            last = c
+        }
+    }
+    let file = std.bytes.Bytes.new()
+    file.push_u32_be(0x89504e47u32)
+    file.push_u32_be(0x0d0a1a0au32)
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.w.to_u32())
+    head.push_u32_be(p.h.to_u32())
+    head.push_u32_be(0x08020000u32)
+    head.push_byte(0u8)
+    chunk(mut file, "IHDR", head.view_of())
+    chunk(mut file, "IDAT", std.compress.deflate.deflate_zlib_level(raw, 3u8))
+    let none: Vec<u8> = []
+    chunk(mut file, "IEND", none)
+    std.bytes.Bytes.into_vec(move file)
+}
+
+priv fn chunk(mut file: std.bytes.Bytes, tag: str, data: [u8]) {
+    file.push_u32_be(data.len.to_u32())
+    let start = file.len()
+    file.push_str(tag)
+    file.push_bytes(data)
+    let check = std.hash.crc32(file.view_range(start, file.len()))
+    file.push_u32_be(check)
+}
