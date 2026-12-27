@@ -409,7 +409,7 @@
       b.setAttribute("aria-pressed", String(b.dataset.edge === state.edges));
     });
     el("compact-theme").value = state.theme;
-    el("nav-playground").href = StudioUI.catalogURL("../index.html", state.theme, state.reducedMotion);
+    el("nav-playground").href = StudioUI.catalogURL("../playground.html", state.theme, state.reducedMotion);
     el("nav-api").href = StudioUI.catalogURL("../api/", state.theme, state.reducedMotion);
     el("nav-guides").href = StudioUI.catalogURL("../guides/", state.theme, state.reducedMotion);
     const rmBtn = el("btn-reduced-motion");

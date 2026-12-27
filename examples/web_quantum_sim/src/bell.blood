@@ -1,0 +1,120 @@
+namespace web_quantum_sim
+
+const PAIRS_PER_MOTE: u64 = 200u64
+const MOST_PAIRS: u64 = 30000u64
+
+/// One estimate of S from its own 200 pairs. Motes stack sideways in bins of S,
+/// so the cloud is a histogram.
+@derive(Copy)
+struct Mote { s: f64, stack: f64, age: f64 }
+
+/// Two detectors facing qubits A and B. Each has two arms at right angles and
+/// uses one of them, chosen at random, for every pair.
+struct Bench {
+    turn: [f64; 2]
+    joint: [[f64; 4]; 4]
+    predicted: f64
+    reach: f64
+    tally: bm_qubit_sim.ChshTally
+    batch: bm_qubit_sim.ChshTally
+    motes: Vec<Mote>
+    bins: Vec<u32>
+    elapsed: f64
+    owed: f64
+    last: u64
+    beat: f64
+}
+
+const RIGHT: f64 = 1.5707963267948966
+
+fn Bench.new() -> Bench {
+    Bench {
+        turn: [0.0, 0.0], joint: [[0.0; 4]; 4], predicted: 0.0, reach: 0.0,
+        tally: bm_qubit_sim.ChshTally.new(), batch: bm_qubit_sim.ChshTally.new(),
+        motes: Vec.with_capacity(MOST_PAIRS / PAIRS_PER_MOTE), bins: Vec.filled(160u64, 0u32),
+        elapsed: 0.0, owed: 0.0, last: 0u64, beat: 9.0,
+    }
+}
+
+fn arms(turn: [f64; 2], k: u64) -> (f64, f64) {
+    (if k < 2u64 { turn[0] } else { turn[0] + RIGHT }, if k % 2u64 == 0u64 { turn[1] } else { turn[1] - RIGHT })
+}
+
+/// Predict every setting from the state, then start counting again.
+fn Bench.aim(mut b: Bench, state: bm_qubit_sim.StateVector) {
+    b.predicted = 0.0
+    for k in 0u64..4u64 {
+        let (x, y) = arms(b.turn, k)
+        b.joint[k] = match state.pair_probs(0u64, 1u64, x, y) { .Ok(p) => p, .Err(_) => [0.25f64; 4] }
+        let e = bm_qubit_sim.correlation(b.joint[k])
+        b.predicted += if k == 3u64 { 0.0 - e } else { e }
+    }
+    b.tally = bm_qubit_sim.ChshTally.new()
+    b.batch = bm_qubit_sim.ChshTally.new()
+    b.motes.clear()
+    for i in 0u64..b.bins.len() { b.bins[i] = 0u32 }
+    b.elapsed = 0.0
+    b.owed = 0.0
+    b.beat = 9.0
+}
+
+priv fn project(t: [[f64; 2]; 2], za: f64, xa: f64, zb: f64, xb: f64) -> f64 {
+    za * (t[0][0] * zb + t[0][1] * xb) + xa * (t[1][0] * zb + t[1][1] * xb)
+}
+
+/// The largest S these two crossed detectors can reach for `state`, searched in 5 degree steps.
+fn Bench.survey(mut b: Bench, state: bm_qubit_sim.StateVector) {
+    // Correlations are linear in each direction, so four of them give the rest.
+    let t = [[0.0f64; 2]; 2]
+    for i in 0u64..2u64 {
+        for j in 0u64..2u64 {
+            let p = match state.pair_probs(0u64, 1u64, i.to_f64() * RIGHT, j.to_f64() * RIGHT) {
+                .Ok(v) => v, .Err(_) => [0.25f64; 4]
+            }
+            t[i][j] = bm_qubit_sim.correlation(p)
+        }
+    }
+    let best = 0.0
+    for i in 0u64..72u64 {
+        let (sa, ca) = std.f64.sin_cos(i.to_f64() * RIGHT / 18.0)
+        for j in 0u64..72u64 {
+            let (sb, cb) = std.f64.sin_cos(j.to_f64() * RIGHT / 18.0)
+            // Arms at right angles: a' = (-sin a, cos a) and b' = (sin b, -cos b).
+            let s = project(t, ca, sa, cb, sb) + project(t, ca, sa, sb, 0.0 - cb)
+                + project(t, 0.0 - sa, ca, cb, sb) - project(t, 0.0 - sa, ca, sb, 0.0 - cb)
+            best = std.f64.max(best, s)
+        }
+    }
+    b.reach = best
+}
+
+/// Count pairs: a few that can be watched, then faster and faster.
+fn Bench.run(mut b: Bench, dt: f64, mut rng: u64) -> bool {
+    for i in 0u64..b.motes.len() { b.motes[i].age += dt }
+    b.beat += dt
+    let counted = b.tally.total()
+    if counted >= MOST_PAIRS { return b.motes.len() > 0u64 && b.motes[b.motes.len() - 1u64].age < 1.2 }
+    b.elapsed += dt
+    let rate = if b.elapsed < 1.2 { 5.0 } else { std.f64.min(6000.0, 5.0 * std.f64.exp(1.9 * (b.elapsed - 1.2))) }
+    b.owed += rate * dt
+    while b.owed >= 1.0 && b.tally.total() < MOST_PAIRS {
+        b.owed -= 1.0
+        b.last = b.tally.draw(b.joint, mut rng)
+        if b.beat > 0.16 { b.beat = 0.0 }
+        let k = b.last / 4u64
+        b.batch.pairs[k] += 1u64
+        if b.last % 4u64 == 0u64 || b.last % 4u64 == 3u64 { b.batch.same[k] += 1u64 }
+        if b.batch.total() == PAIRS_PER_MOTE {
+            if b.batch.estimate() is .Some(found) {
+                // Bins are 0.04 wide from -3.2 to 3.2.
+                let bin = bm_folio.clamp((found.0 + 3.2) / 0.04, 0.0, 159.0).to_u64()
+                let n = b.bins[bin].to_f64()
+                b.bins[bin] += 1u32
+                let side = if b.bins[bin] % 2u32 == 0u32 { 1.0 } else { -1.0 }
+                b.motes.push(Mote { s: (bin.to_f64() + 0.5) * 0.04 - 3.2, stack: side * std.f64.ceil(n * 0.5), age: 0.0 })
+            }
+            b.batch = bm_qubit_sim.ChshTally.new()
+        }
+    }
+    true
+}

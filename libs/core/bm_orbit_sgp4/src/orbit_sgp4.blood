@@ -967,6 +967,20 @@ pub fn propagate_j2_secular(coe: OrbitalElements, dt_s: f64) -> Result<OrbitalEl
     )
 }
 
+/// Nodal precession (rad / s) that keeps an orbit plane at a fixed angle to the mean Sun.
+pub const SUN_SYNC_RAD_S: f64 = TAU_F64 / (365.2421897f64 * SECONDS_PER_DAY)
+
+/// Inclination (rad) whose first-order J2 precession matches the mean Sun.
+/// Fails with `.InvalidOrbitalElement` when the orbit is too high for any inclination to work.
+pub fn sun_synchronous_inclination(semi_major_axis_km: f64, eccentricity: f64) -> Result<f64, OrbitError> {
+    let polar = j2_secular_rates(coe_new(semi_major_axis_km, eccentricity, 0.0f64, 0.0f64, 0.0f64, 0.0f64)?)?
+    let cos_i = SUN_SYNC_RAD_S / polar.raan_dot_rad_s
+    if cos_i < -1.0f64 || cos_i > 1.0f64 {
+        return .Err(.InvalidOrbitalElement)
+    }
+    .Ok(safe_acos(cos_i))
+}
+
 /// Computes gravitational acceleration (km/s^2) in ECI for two-body gravity plus optional J2 zonal harmonic.
 pub fn accel_two_body_j2(pos_km: Vec3, include_j2: bool) -> Result<Vec3, OrbitError> {
     let p = validate_vec3(pos_km)?
@@ -1068,6 +1082,26 @@ pub fn gmst_rad_from_jd(jd: f64) -> Result<f64, OrbitError> {
         + 0.000387933f64 * t * t
         - (t * t * t) / 38710000.0f64
     check_finite(wrap_deg_360(gmst_deg) * DEG_TO_RAD)
+}
+
+/// Unit vector from Earth to the Sun in ECI, from the low-precision formula in the
+/// Astronomical Almanac. Good to about 0.01 degrees between 1950 and 2050.
+pub fn sun_direction_eci(jd: f64) -> Result<Vec3, OrbitError> {
+    let d = check_finite(jd)? - JD_J2000
+    let anomaly = wrap_deg_360(357.528f64 + 0.9856003f64 * d) * DEG_TO_RAD
+    let longitude = wrap_deg_360(280.460f64 + 0.9856474f64 * d
+        + 1.915f64 * std.f64.sin(anomaly) + 0.020f64 * std.f64.sin(2.0f64 * anomaly)) * DEG_TO_RAD
+    let tilt = (23.439f64 - 4.0e-7f64 * d) * DEG_TO_RAD
+    let s = std.f64.sin(longitude)
+    Vec3.new(std.f64.cos(longitude), std.f64.cos(tilt) * s, std.f64.sin(tilt) * s)
+}
+
+/// Whether sunlight reaches `pos_km`. Earth's shadow is a cylinder, so there is no penumbra.
+/// `sun` is a unit vector in the same frame as the position.
+pub fn is_sunlit(pos_km: Vec3, sun: Vec3) -> Result<bool, OrbitError> {
+    let along = Vec3.dot(pos_km, sun)?
+    let across = Vec3.norm_sq(pos_km)? - along * along
+    .Ok(along >= 0.0f64 || across > R_EARTH_KM * R_EARTH_KM)
 }
 
 /// Transforms an ECI state vector into ECEF using Earth rotation angle `gmst_rad`.
@@ -1260,6 +1294,17 @@ pub fn predict_passes(
     step_s: f64,
     min_el_deg: f64,
 ) -> Result<Vec<PassSummary>, OrbitError> {
+    let _ = check_pass_window(obs_geo, start_jd, duration_min, step_s, min_el_deg)?
+    predict_passes_coe(tle_to_coe(tle)?, tle.epoch_jd, obs_geo, start_jd, duration_min, step_s, min_el_deg)
+}
+
+priv fn check_pass_window(
+    obs_geo: GeodeticCoord,
+    start_jd: f64,
+    duration_min: f64,
+    step_s: f64,
+    min_el_deg: f64,
+) -> Result<GeodeticCoord, OrbitError> {
     let obs = GeodeticCoord.new(obs_geo.lat_deg, obs_geo.lon_deg, obs_geo.alt_km)?
     let _ = check_finite(start_jd)?
     let _ = check_finite(duration_min)?
@@ -1274,8 +1319,21 @@ pub fn predict_passes(
     if min_el_deg < -90.0f64 || min_el_deg > 90.0f64 {
         return .Err(.InvalidCoordinate)
     }
+    .Ok(obs)
+}
 
-    let coe0 = tle_to_coe(tle)?
+/// Predicts passes for elements `coe0` at `epoch_jd`. Same rules as `predict_passes`, without a TLE.
+pub fn predict_passes_coe(
+    coe0: OrbitalElements,
+    epoch_jd: f64,
+    obs_geo: GeodeticCoord,
+    start_jd: f64,
+    duration_min: f64,
+    step_s: f64,
+    min_el_deg: f64,
+) -> Result<Vec<PassSummary>, OrbitError> {
+    let obs = check_pass_window(obs_geo, start_jd, duration_min, step_s, min_el_deg)?
+    let _ = check_finite(epoch_jd)?
     let total_s = duration_min * 60.0f64
     let step_count = std.f64.ceil(total_s / step_s).to_u64()
     let passes: Vec<PassSummary> = []
@@ -1295,7 +1353,7 @@ pub fn predict_passes(
     for idx in 0u64..(step_count + 1u64) {
         let t_s = std.f64.min(idx.to_f64() * step_s, total_s)
         let jd = start_jd + t_s / SECONDS_PER_DAY
-        let dt_epoch_s = (jd - tle.epoch_jd) * SECONDS_PER_DAY
+        let dt_epoch_s = (jd - epoch_jd) * SECONDS_PER_DAY
         let coe_t = propagate_j2_secular(coe0, dt_epoch_s)?
         let eci_t = coe_to_eci(coe_t)?
         let gmst = gmst_rad_from_jd(jd)?

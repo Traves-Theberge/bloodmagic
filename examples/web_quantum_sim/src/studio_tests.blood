@@ -1,0 +1,243 @@
+namespace web_quantum_sim
+
+priv struct NotOpen {}
+
+priv fn open(w: u64, h: u64, density: f64, query: str = "") -> Studio needs { std.sys.Fs } fails { std.sys.IoError, NotOpen } {
+    let files = [std.sys.Fs.read("docs/fonts/Inter-SemiBold.woff2")?, std.sys.Fs.read("docs/fonts/Inter-Medium.woff2")?]
+    Studio.load(files, w, h, density, query) ?? fail NotOpen {}
+}
+
+priv fn near(a: f64, b: f64, eps: f64 = 1.0e-9) -> bool { std.f64.abs(a - b) <= eps }
+
+priv fn tap(mut s: Studio, p: bm_folio.Point) {
+    s.pointer(1u32, p.x, p.y)
+    s.pointer(2u32, p.x, p.y)
+}
+
+priv fn drag(mut s: Studio, p: bm_folio.Point, q: bm_folio.Point) {
+    s.pointer(1u32, p.x, p.y)
+    s.pointer(0u32, (p.x + q.x) * 0.5, (p.y + q.y) * 0.5)
+    s.pointer(0u32, q.x, q.y)
+    s.pointer(2u32, q.x, q.y)
+}
+
+priv fn pick(mut rng: u64, n: f64) -> u64 { (bm_qubit_sim.next_unit(mut rng) * n).to_u64() }
+
+test "a link keeps one control and one target through every edit" {
+    let c = Circuit.empty()
+    c.place(Cell { wire: 0u64, col: 1u64 }, .Control)
+    assert c.at(Cell { wire: 1u64, col: 1u64 }) == .Target
+    c.shift(Cell { wire: 1u64, col: 1u64 }, Cell { wire: 2u64, col: 1u64 })
+    assert c.at(Cell { wire: 0u64, col: 1u64 }) == .Control && c.at(Cell { wire: 1u64, col: 1u64 }) == .None
+    assert c.at(Cell { wire: 2u64, col: 1u64 }) == .Target
+    // Dropping one end on the other swaps them.
+    c.shift(Cell { wire: 0u64, col: 1u64 }, Cell { wire: 2u64, col: 1u64 })
+    assert c.at(Cell { wire: 2u64, col: 1u64 }) == .Control && c.at(Cell { wire: 0u64, col: 1u64 }) == .Target
+    c.shift(Cell { wire: 2u64, col: 1u64 }, Cell { wire: 1u64, col: 4u64 })
+    assert c.at(Cell { wire: 1u64, col: 4u64 }) == .Control && c.at(Cell { wire: 0u64, col: 4u64 }) == .Target
+    assert !c.busy(1u64)
+    c.place(Cell { wire: 0u64, col: 4u64 }, .H)
+    assert c.at(Cell { wire: 1u64, col: 4u64 }) == .None && c.at(Cell { wire: 0u64, col: 4u64 }) == .H
+    // Any sequence of edits leaves columns with a whole link or none.
+    let rng = 5u64
+    for _ in 0u64..4000u64 {
+        let p = Cell { wire: pick(mut rng, 3.0), col: pick(mut rng, 7.0) }
+        let q = Cell { wire: pick(mut rng, 3.0), col: pick(mut rng, 7.0) }
+        match pick(mut rng, 3.0) { 0u64 => c.place(p, TRAY[pick(mut rng, 6.0)]), 1u64 => c.shift(p, q), _ => c.clear(p) }
+        for col in 0u64..COLS {
+            let a = 0u64
+            let b = 0u64
+            for w in 0u64..3u64 {
+                if c.cells[w][col] == .Control { a += 1u64 }
+                if c.cells[w][col] == .Target { b += 1u64 }
+            }
+            assert a == b && a <= 1u64
+        }
+        assert near(c.state(7.0).norm_sq(), 1.0)
+    }
+}
+
+test "the playhead follows the circuit through each gate" {
+    let c = Circuit.opening()
+    assert c.end() == 4u64
+    let start = c.state(0.0)
+    assert near(start.prob(0u64)?, 1.0)
+    let half = c.state(0.5)
+    assert near(half.norm_sq(), 1.0) && half.prob(1u64)? > 0.0 && half.prob(1u64)? < 0.5
+    let split = c.state(1.0)
+    assert near(split.prob(0u64)?, 0.5) && near(split.prob(1u64)?, 0.5) && near(split.entropy_bits(0u64)?, 0.0, 1.0e-7)
+    let bell = c.state(2.0)
+    assert near(bell.prob(3u64)?, 0.5) && near(bell.entropy_bits(0u64)?, 1.0)
+    let whole = c.state(7.0)
+    for i in [0u64, 3u64, 4u64, 7u64] { assert near(whole.prob(i)?, 0.25) }
+    // S turns the ropes that pass through 1 on qubit C by a quarter circle.
+    let turn = bm_qubit_sim.C64.phase(whole.amps[4]) - bm_qubit_sim.C64.phase(whole.amps[0])
+    assert near(turn, RIGHT)
+}
+
+test "measuring one end of a link settles the other" {
+    let seen = [0u64; 2]
+    for seed in 0u64..200u64 {
+        let m = Model.new()
+        m.rng = seed * 977u64 + 3u64
+        m.measure(0u64)
+        let got = m.result[0]
+        seen[got.to_u64()] += 1u64
+        assert near(m.odds(1u64), got.to_f64()) && near(m.odds(2u64), 0.5)
+        assert m.note.contains("settled") && m.note.contains("B is $got") && !m.note.contains("C is")
+        assert near(m.shared(0u64), 0.0, 1.0e-7) && near(m.shared(1u64), 0.0, 1.0e-7)
+        m.measure(1u64)
+        assert m.result[1] == got && m.note.contains("certain")
+        m.measure(0u64)
+        assert m.result[0] == got && m.note.contains("still")
+    }
+    assert seen[0] > 70u64 && seen[1] > 70u64
+}
+
+test "a link seen from another angle is still called a link" {
+    // H after the link leaves B at even odds, but measuring A still turns its phase.
+    let m = Model.new()
+    m.circuit = Circuit.bell()
+    m.circuit.cells[1][2] = .H
+    m.scrub(7.0)
+    assert near(m.shared(0u64), 1.0)
+    m.measure(0u64)
+    assert near(m.odds(1u64), 0.5) && near(m.shared(1u64), 0.0, 1.0e-7)
+    assert m.note.contains("changed the rest of the link") && !m.note.contains("not linked")
+    let free = Model.new()
+    free.measure(2u64)
+    assert free.note.contains("not linked, so A and B can")
+}
+
+test "the Bell bench predicts the state, surveys its reach and counts towards it" {
+    let m = Model.new()
+    assert near(m.bench.predicted, 2.0) && near(m.bench.reach, bm_qubit_sim.QUANTUM_LIMIT)
+    m.bench.turn = [0.0, RIGHT * 0.5]
+    m.bench.aim(m.circuit.state(7.0))
+    assert near(m.bench.predicted, bm_qubit_sim.QUANTUM_LIMIT)
+    let steps = 0u64
+    while m.bench.tally.total() < MOST_PAIRS && steps < 4000u64 { let _ = m.bench.run(1.0 / 60.0, mut m.rng); steps += 1u64 }
+    assert m.bench.tally.total() == MOST_PAIRS && m.bench.motes.len() == MOST_PAIRS / PAIRS_PER_MOTE
+    // The count takes seconds, not minutes, and starts slowly enough to watch.
+    assert steps > 240u64 && steps < 900u64
+    let .Some(found) = m.bench.tally.estimate() else { assert false; return }
+    assert std.f64.abs(found.0 - m.bench.predicted) < 4.0 * found.1
+    // Three linked qubits leave any two of them with only ordinary correlation.
+    let c = Circuit.bell()
+    c.cells[1][2] = .Control
+    c.cells[2][2] = .Target
+    m.bench.survey(c.state(7.0))
+    assert m.bench.reach < 1.4143 && m.bench.reach > 1.41
+    m.bench.survey(Circuit.empty().state(7.0))
+    assert m.bench.reach <= 2.0 + 1.0e-9
+}
+
+test "pointer: drag, tap, scrub, remove and measure on wide and narrow stages" {
+    provide { std.sys.Host } {
+        for size in [(1440u64, 900u64, 1.0f64), (390u64, 844u64, 1.0), (844u64, 390u64, 1.0), (780u64, 1688u64, 2.0)] {
+            let s = open(size.0, size.1, size.2)?
+            let l = s.at
+            drag(mut s, l.tray(1u64), l.slot(Cell { wire: 1u64, col: 5u64 }))
+            assert s.model.circuit.at(Cell { wire: 1u64, col: 5u64 }) == .X && s.model.playing
+            drag(mut s, l.slot(Cell { wire: 1u64, col: 5u64 }), bm_folio.pt(l.w * 0.5, l.mid))
+            assert s.model.circuit.at(Cell { wire: 1u64, col: 5u64 }) == .None
+            tap(mut s, l.tray(5u64))
+            assert s.armed == .Control
+            tap(mut s, l.slot(Cell { wire: 0u64, col: 6u64 }))
+            assert s.armed == .None && s.model.circuit.at(Cell { wire: 1u64, col: 6u64 }) == .Target
+            // Empty wire is a track for the playhead.
+            drag(mut s, l.slot(Cell { wire: 2u64, col: 0u64 }), l.slot(Cell { wire: 2u64, col: 1u64 }))
+            assert near(s.model.head, 1.5) && !s.model.playing
+            tap(mut s, l.button(1u64).at(0.5, 0.5))
+            assert s.model.playing && s.model.head == 0.0
+            tap(mut s, bm_folio.pt(l.x[0], l.mid))
+            assert s.model.result[0] >= 0 && !s.model.playing
+            tap(mut s, l.button(2u64).at(0.5, 0.5))
+            assert s.model.circuit.end() == 0u64
+            tap(mut s, l.button(3u64).at(0.5, 0.5))
+            // Nothing is linked now, so the bench says so and offers a Bell pair.
+            assert s.bell && s.offers_pair() && s.message().contains("no turn")
+            tap(mut s, l.pair().at(0.5, 0.5))
+            assert s.bell && !s.offers_pair()
+            let r = l.dial_r
+            drag(mut s, bm_folio.pt(l.dial[1], l.base - r), bm_folio.pt(l.dial[1] + r * 0.7072, l.base - r * 0.7072))
+            assert near(s.model.bench.predicted, bm_qubit_sim.QUANTUM_LIMIT) && s.message().contains("strong")
+            tap(mut s, l.back().at(0.5, 0.5))
+            assert !s.bell
+        }
+    }
+}
+
+test "keyboard reaches everything and hands focus back at both ends" {
+    provide { std.sys.Host } {
+        let s = open(800u64, 600u64, 1.0)?
+        let stops = 0u64
+        while s.tab(false) { stops += 1u64 }
+        assert stops == 9u64 && s.focus == .None
+        for _ in 0u64..5u64 { assert s.tab(false) }
+        assert s.focus == .Slot { wire: 0u64, col: 0u64 }
+        s.key("ArrowRight", false)
+        s.key("ArrowDown", false)
+        s.key("ArrowDown", false)
+        assert s.focus == .Slot { wire: 2u64, col: 1u64 }
+        s.key("t", false)
+        assert s.model.circuit.at(Cell { wire: 2u64, col: 1u64 }) == .T
+        assert s.announce().contains("column 2")
+        assert s.announce() == ""
+        s.key("Delete", false)
+        assert s.model.circuit.at(Cell { wire: 2u64, col: 1u64 }) == .None
+        s.key("2", false)
+        assert s.model.result[1] >= 0
+        s.key("b", false)
+        assert s.bell
+        for _ in 0u64..9u64 { s.key("ArrowRight", false) }
+        assert near(s.model.bench.predicted, bm_qubit_sim.QUANTUM_LIMIT) && s.announce().contains("2.828")
+        s.key("Escape", false)
+        assert !s.bell
+    }
+}
+
+test "every frame is opaque, finite and still when motion is reduced" {
+    provide { std.sys.Host } {
+        for size in [(640u64, 480u64, 1.0f64), (390u64, 700u64, 1.0), (501u64, 333u64, 1.6), (1u64, 1u64, 1.0)] {
+            let s = open(size.0, size.1, size.2, "#bell")?
+            assert s.bell && s.frame(0.0, true, 1798329600000.0) && !s.frame(0.1, true, 1.0)
+            assert s.model.bench.tally.total() == MOST_PAIRS
+            s.key("Escape", false)
+            assert s.frame(0.2, true, 1.0) && !s.frame(0.3, true, 1.0)
+            let first = s.canvas.pixels.clone()
+            for i in 0u64..size.0 * size.1 { if s.canvas.pixels[i * 4u64 + 3u64] != 255u8 { assert false } }
+            s.dirty = true
+            assert s.frame(0.4, true, 1.0) && std.slice.eq(first, s.canvas.pixels)
+            for i in 0u64..8u64 { assert s.frame(0.5 + i.to_f64() * 0.016, false, 1.0) }
+        }
+        let s = open(640u64, 480u64, 1.0)?
+        assert !s.resize(0u64, 10u64, 1.0) && !s.resize(10u64, 10u64, 0.0) && s.resize(300u64, 200u64, 2.0)
+    }
+}
+
+test "browser entry points reject stale handles and wrong buffers" {
+    provide { std.sys.Host } {
+        let bad = files()
+        assert append(bad, [1u8, 2u8]) && append(bad, [3u8])
+        assert start(bad, 64u32, 64u32, 1.0, []) == 0u64 && !append(bad, [])
+        let page = std.sys.Fs.read_text("docs/web_quantum_sim/index.html")?
+        assert page.contains("data-files=\"../fonts/Inter-SemiBold.woff2 ../fonts/Inter-Medium.woff2\"")
+        let up = files()
+        assert append(up, std.sys.Fs.read("docs/fonts/Inter-SemiBold.woff2")?)
+        assert append(up, std.sys.Fs.read("docs/fonts/Inter-Medium.woff2")?)
+        let id = start(up, 320u32, 480u32, 1.0, std.bytes.of_str("?mode=2"))
+        assert id != 0u64 && mode(id) == 0u32
+        let pixels = Vec.filled(320u64 * 480u64 * 4u64, 0u8)
+        assert !frame(id, 0.0, false, mut pixels[0u64..40u64], -1.0, 1.0)
+        assert frame(id, 0.0, false, mut pixels, -1.0, 1.0) && pixels[3] == 255u8
+        route(id, std.bytes.of_str("#bell"))
+        assert mode(id) == 1u32 && tab(id, false)
+        key(id, std.bytes.of_str("ArrowRight"), false, true)
+        pointer(id, 1u32, 5.0, 5.0)
+        let words = Vec.filled(1024u64, 0u8)
+        assert announce(id, mut words) > 0u32
+        assert !resize(id, 0u32, 600u32, 1.0) && resize(id, 200u32, 300u32, 2.0)
+        assert stop(id) && !stop(id) && !resize(id, 10u32, 10u32, 1.0)
+    }
+}

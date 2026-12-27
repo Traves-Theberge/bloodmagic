@@ -4992,5 +4992,100 @@ export async function loadGpuStudies(stage) {
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
 
+  // Study 46 (id=45): Arcane Runic Hands — non-MSAA MRT r8unorm bloom mask + electric amethyst AgX Punchy.
+  try {
+    const s46Code = await fetchWgsl("./study_46_arcane_runic_hands.wgsl");
+    const s46Pipe = stage.createMsaaPipeline(s46Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      label: "s46-runic-hands",
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+    });
+    let s46Cached = null, s46BG = null;
+    registry.set(45, {
+      gpu: [532, 788],
+      gpuHi: [860, 1280],
+      evalSize: [394, 582],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0035,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.98,
+        bloomStrength: 0.20,
+        anamorphicGlare: 0.025,
+        caStrength: 0.0003,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        const maskView = stage.getBloomMaskView();
+        if (s46Cached !== uBuf) {
+          s46Cached = uBuf;
+          s46BG = dev.createBindGroup({
+            layout: s46Pipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0008, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(s46Pipe); p.setBindGroup(0, s46BG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 46 GPU load failed:", e); }
+
+  const BATCH4_SPECS = [
+    [45, "./study_46_arcane_runic_hands.wgsl", "s46-runic-hands", [532, 788], [860, 1280], [394, 582]],
+    [46, "./study_47_crimson_ascension_rift.wgsl", "s47-ascension-rift", [530, 792], [854, 1280], [392, 586]],
+    [47, "./study_48_obsidian_halo_sage.wgsl", "s48-halo-sage", [486, 864], [718, 1280], [358, 640]],
+    [48, "./study_49_fractured_porcelain_core.wgsl", "s49-porcelain-core", [588, 714], [1052, 1280], [434, 528]],
+    [49, "./study_50_starfield_beacon_eyes.wgsl", "s50-starfield-eyes", [486, 864], [718, 1280], [358, 640]],
+    [50, "./study_51_obsidian_thorn_mask.wgsl", "s51-thorn-mask", [720, 720], [1024, 1024], [480, 474]],
+    [51, "./study_52_opal_warp_torus.wgsl", "s52-opal-torus", [486, 864], [720, 1280], [360, 638]],
+    [52, "./study_53_abyssal_jade_idol.wgsl", "s53-jade-idol", [530, 792], [854, 1280], [392, 586]],
+    [53, "./study_54_crimson_ring_seraph.wgsl", "s54-ring-seraph", [562, 746], [964, 1280], [416, 552]],
+    [54, "./study_55_wireframe_face_mesh.wgsl", "s55-wireframe-mesh", [486, 864], [720, 1280], [360, 638]],
+    [55, "./study_56_glitch_ocular_aperture.wgsl", "s56-ocular-aperture", [580, 724], [1026, 1280], [430, 534]],
+    [56, "./study_57_storm_vein_sentinel.wgsl", "s57-storm-sentinel", [486, 864], [718, 1280], [358, 640]],
+    [57, "./study_58_amber_crt_automaton.wgsl", "s58-crt-automaton", [530, 792], [854, 1280], [392, 586]],
+    [58, "./study_59_macro_blood_iris.wgsl", "s59-blood-iris", [720, 720], [1024, 1024], [478, 480]],
+    [59, "./study_60_prism_eclipse_angel.wgsl", "s60-prism-eclipse", [580, 724], [1024, 1280], [428, 536]],
+  ];
+  for (const [id, url, label, gpu, gpuHi, evalSize] of BATCH4_SPECS) {
+    if (registry.has(id)) continue;
+    try {
+      const code = await fetchWgsl(url);
+      const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label });
+      let cached = null, bg = null;
+      registry.set(id, {
+        gpu, gpuHi, evalSize,
+        postOverride: {
+          crtMask: 0,
+          grainStrength: 0.004,
+          selectiveBloom: true,
+          bloomThreshold: 0.85,
+          bloomStrength: 0.36,
+          caStrength: 0.0005,
+          exposure: 1.04,
+          agxLook: 1,
+        },
+        record(enc, sceneView, uBuf) {
+          if (cached !== uBuf) {
+            cached = uBuf;
+            bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          }
+          const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0006, a: 0 } }] });
+          p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        },
+      });
+    } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
+  }
+
   return registry;
 }
