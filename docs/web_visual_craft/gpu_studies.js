@@ -3579,6 +3579,142 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 36 GPU load failed:", e); }
+||||||| parent of 8ebe6af (feat(visual_craft): creative director pass on Batch 3 study 35 (abyssal_monolith_tear))
+  // Study 35 (id=34): Abyssal Monolith Tear (half-res crimson smoke + full-res MRT r8unorm mask + instanced shards/embers)
+  try {
+    const code = await fetchWgsl("./study_35_abyssal_monolith_tear.wgsl");
+    const smokePipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_smoke", stdlib: true, label: "s35-smoke" });
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s35-monolith-tear-mrt",
+    });
+    const shardPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_shard",
+      fsEntry: "fs_shard",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [
+        {
+          format: stage.sceneFormat,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        },
+        {
+          format: "r8unorm",
+          blend: {
+            color: { srcFactor: "one", dstFactor: "one", operation: "max" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "max" },
+          },
+        },
+      ],
+      label: "s35-shards-mrt",
+    });
+
+    // Deterministic PRNG for tumbling obsidian ash flakes & rising crimson embers.
+    let s35Seed = 0x35ab1507 >>> 0;
+    const rand35 = () => {
+      s35Seed = (Math.imul(s35Seed, 1664525) + 1013904223) >>> 0;
+      return s35Seed / 4294967296;
+    };
+    const shardCount = 96;
+    const shardData = new Float32Array(shardCount * 8);
+    for (let i = 0; i < shardCount; i++) {
+      const isEmber = i >= 60;
+      const base = i * 8;
+      // Bias dark ash flecks along the rift & flanking chasm walls; micro crimson embers rise from the hands.
+      const side = rand35() < 0.5 ? -1 : 1;
+      const spreadX = isEmber ? side * (0.045 + rand35() * 0.21) : (rand35() - 0.5) * 0.44;
+      const baseY = isEmber ? (rand35() * 0.52 - 0.04) : (rand35() * 0.88 - 0.48);
+      shardData[base + 0] = spreadX;
+      shardData[base + 1] = baseY;
+      shardData[base + 2] = 0.006 + rand35() * 0.018;
+      shardData[base + 3] = isEmber ? 0.65 + rand35() * 1.15 : 0.30 + rand35() * 0.78;
+      shardData[base + 4] = isEmber ? 0.0014 + rand35() * 0.0020 : 0.0018 + rand35() * 0.0040;
+      shardData[base + 5] = rand35() * Math.PI * 2;
+      shardData[base + 6] = (rand35() - 0.5) * (isEmber ? 0.5 : 1.3);
+      shardData[base + 7] = (isEmber ? 1.0 : 0.0) + rand35() * 0.999;
+    }
+    const shardBuf = stage.createStorageBuffer(shardData.byteLength, shardData);
+    let smoke = null, cachedU = null, cachedSmokeV = null, smokeBG = null, mainBG = null, shardBG = null;
+
+    registry.set(34, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [358, 636],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.006,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.88,
+        bloomStrength: 0.28,
+        anamorphicGlare: 0.04,
+        caStrength: 0.00045,
+        exposure: 1.02,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const sw = Math.max(16, Math.round(rw * 0.5));
+        const sh = Math.max(16, Math.round(rh * 0.5));
+        if (!smoke || smoke.width !== sw || smoke.height !== sh) {
+          smoke?.destroy();
+          smoke = stage.createSmokeTarget(0.5);
+          cachedSmokeV = null;
+        }
+        const maskView = stage.getBloomMaskView();
+        const smokeOut = smoke.writeView;
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          smokeBG = dev.createBindGroup({
+            layout: smokePipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          shardBG = dev.createBindGroup({
+            layout: shardPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 3, resource: { buffer: shardBuf } },
+            ],
+          });
+          cachedSmokeV = null;
+        }
+        if (cachedSmokeV !== smokeOut) {
+          cachedSmokeV = smokeOut;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: smokeOut },
+            ],
+          });
+        }
+        const p0 = enc.beginRenderPass({
+          colorAttachments: [{ view: smokeOut, loadOp: "clear", storeOp: "store", clearValue: { r: 0.04, g: 0.0, b: 0.0, a: 1 } }],
+        });
+        p0.setPipeline(smokePipe); p0.setBindGroup(0, smokeBG); p0.draw(3); p0.end();
+
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0, b: 0.0, a: 0 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p1.setPipeline(mainPipe); p1.setBindGroup(0, mainBG); p1.draw(3);
+        p1.setPipeline(shardPipe); p1.setBindGroup(0, shardBG); p1.draw(6, shardCount);
+        p1.end();
+      },
+    });
+  } catch (e) { console.warn("Study 35 GPU load failed:", e); }
 
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
