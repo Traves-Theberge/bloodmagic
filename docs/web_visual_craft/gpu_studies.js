@@ -11,21 +11,31 @@ export async function loadGpuStudies(stage) {
     return r.text();
   }
 
-  // Study 01 (id=0): Thermal Topographic Bezel
+  // Study 01 (id=0): Abyssal Reliquary Caldera (full-bleed gothic topographic sanctuary, selective bloom)
   try {
     const code = await fetchWgsl("./study_01_thermal_bezel.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s01-bezel" });
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s01-caldera" });
     let cached = null, bg = null;
     registry.set(0, {
       gpu: [504, 896],
       gpuHi: [756, 1344],
       evalSize: [360, 640],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.85,
+        bloomStrength: 0.36,
+        caStrength: 0.0005,
+        exposure: 1.0,
+        agxLook: 1,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
           bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.005, g: 0.008, b: 0.012, a: 1 } }] });
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0007, b: 0.0014, a: 0 } }] });
         p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
       },
     });
@@ -143,7 +153,7 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 07 GPU load failed:", e); }
 
-  // Study 02 (id=1): Chromatic Filament Torus (2-pass offscreen HDR torus + 57,344 AA micro-filaments + live pixel-sort waterfall)
+  // Study 02 (id=1): Relic Eclipse — 4-Tier Layered Gothic Filament Torus (2-pass HDR + 72,000 counter-rotating AA micro-filaments + multi-depth spires/curtains)
   try {
     const code = await fetchWgsl("./study_02_filament_torus.wgsl");
     const bgPipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_torus_bg", label: "s02-torus-bg" });
@@ -166,6 +176,7 @@ export async function loadGpuStudies(stage) {
       gpu: [480, 854],
       gpuHi: [768, 1366],
       evalSize: [360, 640],
+      postOverride: { crtMask: 0, grainStrength: 0.004, selectiveBloom: true, bloomThreshold: 0.85, bloomStrength: 0.36 },
       record(enc, sceneView, uBuf, w, h) {
         const rw = w || stage.width;
         const rh = h || stage.height;
@@ -202,11 +213,11 @@ export async function loadGpuStudies(stage) {
           colorAttachments: [{ view: torusView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
         });
         p1.setPipeline(bgPipe); p1.setBindGroup(0, bgBG); p1.draw(3);
-        p1.setPipeline(hairPipe); p1.setBindGroup(0, hairBG); p1.draw(6, 57344);
+        p1.setPipeline(hairPipe); p1.setBindGroup(0, hairBG); p1.draw(6, 72000);
         p1.end();
 
         const p2 = enc.beginRenderPass({
-          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0005, b: 0.0006, a: 1 } }],
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0003, g: 0.0002, b: 0.0005, a: 0 } }],
         });
         p2.setPipeline(sortPipe); p2.setBindGroup(0, sortBG); p2.draw(3);
         p2.end();
@@ -379,22 +390,361 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 08 GPU load failed:", e); }
 
-  // Study 10 (id=9): Mycelial Dial
+  // Study 10 (id=9): Mycelial Dial v5 (3D depth-sculpted anastomosing coral reef + cavity SSAO + astrolabe)
   try {
     const code = await fetchWgsl("./study_10_mycelial_dial.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s10-mycelial" });
-    let cached = null, bg = null;
+    const brPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_branch",
+      fsEntry: "fs_branch",
+      sampleCount: 1,
+      stdlib: true,
+      depthCompare: "less",
+      depthWrite: true,
+      label: "s10-branches",
+    });
+    const flPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_floret",
+      fsEntry: "fs_floret",
+      sampleCount: 1,
+      stdlib: true,
+      depthCompare: "less",
+      depthWrite: true,
+      label: "s10-florets",
+    });
+    const webPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_branch",
+      fsEntry: "fs_web",
+      sampleCount: 1,
+      stdlib: true,
+      depthCompare: "less",
+      depthWrite: false,
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s10-webs",
+    });
+    const spPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_floret",
+      fsEntry: "fs_spore",
+      sampleCount: 1,
+      stdlib: true,
+      depthCompare: "always",
+      depthWrite: false,
+      blend: {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      },
+      label: "s10-spores",
+    });
+    const compPipe = stage.createPipeline(code, {
+      vsEntry: "vs_quad",
+      fsEntry: "fs_composite_dial",
+      stdlib: true,
+      label: "s10-composite",
+    });
+
+    // Deterministic mulberry32 PRNG for reproducible Museum-plate mycelial skeleton.
+    let rngState = 0x9e3779b9;
+    const rnd = () => {
+      rngState = (rngState + 0x6d2b79f5) | 0;
+      let z = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+      z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const branches = [];
+    const webs = [];
+    const florets = [];
+    const spores = [];
+
+    const pushSeg = (arr, x0, y0, x1, y1, r0, r1, z0, z1, s0, s1, layer, seed) => {
+      arr.push(x0, y0, x1, y1, r0, r1, z0, z1, s0, s1, layer + seed * 0.99, 0);
+    };
+    const pushCurve = (arr, x0, y0, cx, cy, x1, y1, r0, r1, z0, z1, s0, s1, layer, seed, steps) => {
+      let px = x0, py = y0;
+      for (let i = 1; i <= steps; i++) {
+        const u1 = i / steps;
+        const u0 = (i - 1) / steps;
+        const iv = 1 - u1;
+        const nx = iv * iv * x0 + 2 * iv * u1 * cx + u1 * u1 * x1;
+        const ny = iv * iv * y0 + 2 * iv * u1 * cy + u1 * u1 * y1;
+        pushSeg(
+          arr, px, py, nx, ny,
+          r0 + (r1 - r0) * u0, r0 + (r1 - r0) * u1,
+          z0 + (z1 - z0) * u0, z0 + (z1 - z0) * u1,
+          s0 + (s1 - s0) * u0, s0 + (s1 - s0) * u1,
+          layer, seed
+        );
+        px = nx; py = ny;
+      }
+    };
+    const pushFloret = (arr, x, y, rad, z, sDist, seed, kind, hue) => {
+      arr.push(x, y, rad, z, sDist, seed, kind, hue);
+    };
+
+    // Asymmetric gothic crown radius: sweeping uneven plumes & sculpted lower cradle for the oculus.
+    const crownReach = (ang) => {
+      let base = 0.56;
+      base += 0.105 * Math.cos(ang + 1.50);
+      base += 0.075 * Math.cos(ang * 2.0 + 0.42);
+      base += 0.055 * Math.sin(ang * 3.0 - 0.75);
+      base += 0.032 * Math.cos(ang * 5.0 + 1.20);
+      const dRos = Math.sin((ang - 1.51) * 0.5);
+      base -= 0.155 * Math.exp(-(dRos * dRos) / 0.068);
+      return base;
+    };
+
+    const spawnCluster = (x, y, baseRad, sDist, zBase, count, kind, hueBias) => {
+      // Smaller, denser lacy micro-clusters eliminate chunky hydrangea pebbles!
+      const r0 = baseRad * (kind === 0 ? 0.66 : 0.90);
+      pushFloret(florets, x, y, r0, zBase, sDist, rnd(), kind, Math.min(1, Math.max(0, hueBias + (rnd() - 0.5) * 0.35)));
+      for (let i = 0; i < count; i++) {
+        const a = rnd() * Math.PI * 2;
+        const d = r0 * (0.55 + rnd() * 1.25);
+        const r = r0 * (0.36 + rnd() * 0.44);
+        pushFloret(florets, x + Math.cos(a) * d, y + Math.sin(a) * d, r, Math.max(0.06, zBase + (rnd() - 0.5) * 0.05), Math.min(1, sDist + 0.05), rnd(), kind, Math.min(1, Math.max(0, hueBias + (rnd() - 0.5) * 0.45)));
+      }
+    };
+
+    // Recursive dichotomous coral-mycelium generator.
+    const growBranch = (x, y, ang, len, rad, sDist, depth, maxDepth, layer, reachLim, tipsOut) => {
+      const curl = (rnd() - 0.5) * (0.72 + depth * 0.10);
+      const nx = x + Math.cos(ang) * len;
+      const ny = y + Math.sin(ang) * len;
+      const mx = (x + nx) * 0.5 + Math.cos(ang + Math.PI * 0.5) * len * curl * 0.42;
+      const my = (y + ny) * 0.5 + Math.sin(ang + Math.PI * 0.5) * len * curl * 0.42;
+      const rNext = rad * (depth < 2 ? 0.80 : 0.72);
+      const sNext = Math.min(1, sDist + len / 0.48);
+      const z0 = layer === 0 ? 0.78 - sDist * 0.10 : layer === 1 ? 0.56 - sDist * 0.14 : 0.36 - sDist * 0.15;
+      const z1 = layer === 0 ? 0.78 - sNext * 0.10 : layer === 1 ? 0.56 - sNext * 0.14 : 0.36 - sNext * 0.15;
+      pushCurve(branches, x, y, mx, my, nx, ny, rad, rNext, z0 + (rnd() - 0.5) * 0.02, z1 + (rnd() - 0.5) * 0.02, sDist, sNext, layer, rnd(), depth < 2 ? 4 : 2);
+
+      // Fine lacy lichen clusters tucked delicately along upper twig forks.
+      if (layer >= 1 && depth >= 2 && rnd() < (layer === 2 ? 0.88 : 0.54)) {
+        const budR = Math.max(0.0085, rad * (layer === 2 ? 2.10 : 1.55) * (0.75 + rnd() * 0.45));
+        spawnCluster(nx, ny, budR, sNext, Math.max(0.08, z1 - 0.04), layer === 2 ? 6 : 3, 0, rnd());
+      }
+
+      const nr = Math.hypot(nx, ny);
+      if (depth >= maxDepth || nr > reachLim) {
+        if (layer >= 1) {
+          spawnCluster(nx, ny, Math.max(0.010, 0.018 * (0.78 + rnd() * 0.58) * (layer === 2 ? 1.05 : 0.82)), Math.min(1, sNext + 0.08), Math.max(0.06, z1 - 0.06), layer === 2 ? 7 : 4, 0, rnd());
+        }
+        if (tipsOut && nr < 0.74) tipsOut.push([nx, ny, ang, sNext]);
+        if (layer >= 1 && rnd() < 0.72) {
+          const cnt = layer === 2 ? 3 : 2;
+          for (let k = 0; k < cnt; k++) {
+            const sa = ang + (rnd() - 0.5) * 1.1;
+            const sd = 0.02 + rnd() * 0.16;
+            const sx = nx + Math.cos(sa) * sd;
+            const sy = ny + Math.sin(sa) * sd;
+            if (Math.hypot(sx, sy) < 0.89) {
+              pushFloret(spores, sx, sy, 0.0028 + rnd() * 0.006, 0.14, Math.min(1, sNext + 0.2), rnd(), 2, rnd());
+            }
+          }
+        }
+        return;
+      }
+
+      const forks = depth === 0 ? 2 : (rnd() < (layer === 2 ? 0.64 : 0.50) ? 2 : 3);
+      const spread = forks === 2 ? (0.36 + rnd() * 0.30) : (0.48 + rnd() * 0.32);
+      for (let f = 0; f < forks; f++) {
+        const uF = forks === 1 ? 0 : (f / (forks - 1)) * 2 - 1;
+        const fa = ang + uF * spread + (rnd() - 0.5) * 0.22;
+        const fl = len * (0.74 + rnd() * 0.22);
+        growBranch(nx, ny, fa, fl, rNext * 0.96, sNext, depth + 1, maxDepth, layer, reachLim, tipsOut);
+      }
+    };
+
+    // 1. Primary anastomosing ossuary root trunks (11 asymmetric gothic bone pillars).
+    const N_TRUNKS = 11;
+    const collarInner = [];
+    const collarMid = [];
+    const tipsMain = [];
+    for (let k = 0; k < N_TRUNKS; k++) {
+      const a = (k / N_TRUNKS) * Math.PI * 2 - Math.PI * 0.5 + (rnd() - 0.5) * 0.18;
+      const rIn = 0.166 + (rnd() - 0.5) * 0.018;
+      const rM = 0.258 + (rnd() - 0.5) * 0.044;
+      const aM = a + (rnd() - 0.5) * 0.22;
+      const x0 = Math.cos(a) * rIn, y0 = Math.sin(a) * rIn;
+      const x1 = Math.cos(aM) * rM, y1 = Math.sin(aM) * rM;
+      const cx = Math.cos((a + aM) * 0.5 + (rnd() - 0.5) * 0.12) * (rIn + rM) * 0.51;
+      const cy = Math.sin((a + aM) * 0.5 + (rnd() - 0.5) * 0.12) * (rIn + rM) * 0.51;
+      collarInner.push([x0, y0, a]);
+      collarMid.push([x1, y1, aM]);
+
+      pushCurve(branches, x0, y0, cx, cy, x1, y1, 0.022, 0.014, 0.34, 0.32, 0.0, 0.20, 2, rnd(), 4);
+      spawnCluster(x0 + Math.cos(a) * 0.016, y0 + Math.sin(a) * 0.016, 0.012, 0.06, 0.40, 2, 1, 0.10);
+
+      const reach = crownReach(aM);
+      growBranch(x1, y1, aM + (rnd() - 0.5) * 0.14, 0.095 + rnd() * 0.032, 0.014, 0.20, 0, 5, 2, reach, tipsMain);
+      growBranch(x1, y1, aM + (rnd() - 0.5) * 0.48, 0.085 + rnd() * 0.028, 0.011, 0.20, 0, 4, 1, reach * 1.06, null);
+    }
+
+    // Deep under-canopy indigo-slate coral stratum (18 offset trunks).
+    for (let k = 0; k < 18; k++) {
+      const a = (k / 18) * Math.PI * 2 + (rnd() - 0.5) * 0.24;
+      const rStart = 0.175 + rnd() * 0.03;
+      const reach = crownReach(a) * 1.06;
+      growBranch(Math.cos(a) * rStart, Math.sin(a) * rStart, a, 0.09 + rnd() * 0.03, 0.012, 0.08, 0, 3, 0, reach, null);
+    }
+
+    // 2. Gothic pointed-arch anastomosing lacunae.
+    for (let k = 0; k < N_TRUNKS; k++) {
+      const n = (k + 1) % N_TRUNKS;
+      const [ix0, iy0, ia0] = collarInner[k];
+      const [ix1, iy1, ia1] = collarInner[n];
+      const [mx0, my0, ma0] = collarMid[k];
+      const [mx1, my1, ma1] = collarMid[n];
+      const midA = ia0 + ((ia1 - ia0 + Math.PI * 3) % (Math.PI * 2) - Math.PI) * 0.5;
+      pushCurve(branches, ix0, iy0, Math.cos(midA) * (0.158 + (rnd() - 0.5) * 0.014), Math.sin(midA) * (0.158 + (rnd() - 0.5) * 0.014), ix1, iy1, 0.013, 0.013, 0.36, 0.36, 0.03, 0.03, 2, rnd(), 4);
+      const midM = ma0 + ((ma1 - ma0 + Math.PI * 3) % (Math.PI * 2) - Math.PI) * 0.5;
+      const apexR = 0.255 + rnd() * 0.125;
+      pushCurve(branches, mx0, my0, Math.cos(midM) * apexR, Math.sin(midM) * apexR, mx1, my1, 0.010, 0.010, 0.35, 0.35, 0.22, 0.22, 2, rnd(), 5);
+      if (rnd() < 0.72) {
+        const apexR2 = 0.34 + rnd() * 0.14;
+        pushCurve(branches, mx0 * 1.16, my0 * 1.16, Math.cos(midM) * apexR2, Math.sin(midM) * apexR2, mx1 * 1.16, my1 * 1.16, 0.008, 0.008, 0.50, 0.50, 0.34, 0.34, 1, rnd(), 4);
+      }
+      for (let w = 0; w < 3; w++) {
+        const wa = ia0 + (midA - ia0) * (rnd() * 1.9);
+        const reachIn = 0.088 + rnd() * 0.056;
+        const aTip = wa + (rnd() - 0.5) * 0.35;
+        pushCurve(webs, Math.cos(wa) * 0.165, Math.sin(wa) * 0.165, Math.cos(wa + 0.14) * 0.132, Math.sin(wa + 0.14) * 0.132, Math.cos(aTip) * reachIn, Math.sin(aTip) * reachIn, 0.0020, 0.0005, 0.30, 0.30, 0.10, 0.85, 4, rnd(), 3);
+      }
+    }
+
+    // 3. Creeping eldritch veins clamped cleanly inside r <= 0.922!
+    const rosX = 0.032, rosY = 0.562, rosR = 0.170;
+    const growRhizo = (x, y, ang, stepLen, rad, sD, depth) => {
+      const curl = (rnd() - 0.5) * 0.72;
+      let nx = x + Math.cos(ang) * stepLen;
+      let ny = y + Math.sin(ang) * stepLen;
+      const nr = Math.hypot(nx, ny);
+      if (nr > 0.920) {
+        nx *= 0.920 / nr;
+        ny *= 0.920 / nr;
+      }
+      const mx = (x + nx) * 0.5 + Math.cos(ang + Math.PI * 0.5) * stepLen * curl * 0.42;
+      const my = (y + ny) * 0.5 + Math.sin(ang + Math.PI * 0.5) * stepLen * curl * 0.42;
+      const rN = rad * 0.78;
+      const sN = Math.min(1, sD + 0.16);
+      pushCurve(webs, x, y, mx, my, nx, ny, rad, rN, 0.25, 0.25, sD, sN, 4, rnd(), 3);
+      if (depth >= 4 || nr >= 0.918 || Math.hypot(nx - rosX, ny - rosY) < rosR + 0.018) return;
+      const forks = rnd() < 0.48 ? 2 : 1;
+      for (let f = 0; f < forks; f++) {
+        const fa = ang + (forks === 2 ? (f === 0 ? -1 : 1) * (0.28 + rnd() * 0.28) : (rnd() - 0.5) * 0.38);
+        growRhizo(nx, ny, fa, stepLen * (0.82 + rnd() * 0.22), rN, sN, depth + 1);
+      }
+    };
+
+    for (let i = 0; i < tipsMain.length; i++) {
+      const [tx, ty, ta, ts] = tipsMain[i];
+      for (let j = i + 1; j < Math.min(tipsMain.length, i + 7); j++) {
+        const [ux, uy] = tipsMain[j];
+        const d = Math.hypot(ux - tx, uy - ty);
+        if (d > 0.04 && d < 0.16 && rnd() < 0.36) {
+          pushCurve(webs, tx, ty, (tx + ux) * 0.5 + (rnd() - 0.5) * 0.04, (ty + uy) * 0.5 + (rnd() - 0.5) * 0.04, ux, uy, 0.0014, 0.0011, 0.30, 0.30, ts, ts, 3, rnd(), 3);
+        }
+      }
+      const dRos = Math.hypot(tx - rosX, ty - rosY);
+      if (ty > 0.18 && dRos < 0.46 && rnd() < 0.65) {
+        const aTo = Math.atan2(ty - rosY, tx - rosX);
+        const rx = rosX + Math.cos(aTo) * rosR;
+        const ry = rosY + Math.sin(aTo) * rosR;
+        pushCurve(webs, tx, ty, (tx + rx) * 0.5 + (rnd() - 0.5) * 0.05, (ty + ry) * 0.5, rx, ry, 0.0017, 0.0010, 0.26, 0.26, ts, 0.9, 4, rnd(), 4);
+      }
+      if (rnd() < 0.22 && Math.hypot(tx, ty) < 0.86) {
+        growRhizo(tx, ty, ta + (rnd() - 0.5) * 0.5, 0.075 + rnd() * 0.045, 0.0028 + rnd() * 0.0012, ts * 0.5, 0);
+      }
+    }
+
+    const brCount = branches.length / 12;
+    const webCount = webs.length / 12;
+    const flCount = florets.length / 8;
+    const spCount = spores.length / 8;
+
+    const brBuf = stage.createStorageBuffer(branches.length * 4, new Float32Array(branches));
+    const webBuf = stage.createStorageBuffer(webs.length * 4, new Float32Array(webs));
+    const flBuf = stage.createStorageBuffer(florets.length * 4, new Float32Array(florets));
+    const spBuf = stage.createStorageBuffer(spores.length * 4, new Float32Array(spores));
+
+    let reefTex = null, reefView = null, reefDepthTex = null, reefDepthView = null, rw0 = 0, rh0 = 0;
+    let cached = null, brBG = null, webBG = null, flBG = null, spBG = null, compBG = null;
+
     registry.set(9, {
       gpu: [720, 720],
       gpuHi: [1024, 1024],
       evalSize: [480, 480],
-      record(enc, sceneView, uBuf) {
+      postOverride: {
+        selectiveBloom: true,
+        bloomStrength: 0.36,
+        bloomThreshold: 0.78,
+        caStrength: 0.00042,
+        grainStrength: 0.0028,
+        crtMask: 0.0,
+        exposure: 1.06,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        if (!reefTex || rw0 !== rw || rh0 !== rh) {
+          reefTex?.destroy();
+          reefDepthTex?.destroy();
+          rw0 = rw;
+          rh0 = rh;
+          reefTex = dev.createTexture({
+            size: [rw, rh],
+            format: stage.sceneFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+            label: "s10-reef-hdr",
+          });
+          reefView = reefTex.createView();
+          reefDepthTex = dev.createTexture({
+            size: [rw, rh],
+            format: "depth24plus",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+            label: "s10-reef-depth",
+          });
+          reefDepthView = reefDepthTex.createView();
+          compBG = null;
+        }
         if (cached !== uBuf) {
           cached = uBuf;
-          bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          brBG = dev.createBindGroup({ layout: brPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: brBuf } }] });
+          webBG = dev.createBindGroup({ layout: webPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: webBuf } }] });
+          flBG = dev.createBindGroup({ layout: flPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: flBuf } }] });
+          spBG = dev.createBindGroup({ layout: spPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }, { binding: 1, resource: { buffer: spBuf } }] });
+          compBG = null;
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.003, g: 0.004, b: 0.006, a: 1 } }] });
-        p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
+        if (!compBG) {
+          compBG = dev.createBindGroup({
+            layout: compPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 2, resource: stage.sampler },
+              { binding: 3, resource: reefView },
+            ],
+          });
+        }
+
+        // Pass 1: depth-tested 3D coral-mycelium reef + translucent cobwebs & cryo-spores.
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [{ view: reefView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+          depthStencilAttachment: { view: reefDepthView, depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "discard" },
+        });
+        p1.setPipeline(brPipe); p1.setBindGroup(0, brBG); p1.draw(6, brCount);
+        p1.setPipeline(flPipe); p1.setBindGroup(0, flBG); p1.draw(6, flCount);
+        p1.setPipeline(webPipe); p1.setBindGroup(0, webBG); p1.draw(6, webCount);
+        p1.setPipeline(spPipe); p1.setBindGroup(0, spBG); p1.draw(6, spCount);
+        p1.end();
+
+        // Pass 2: SSAO cavity shading, volumetric cryo-mist, aperture & razor astrolabe dial.
+        const p2 = enc.beginRenderPass({
+          colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0005, g: 0.0006, b: 0.0009, a: 0 } }],
+        });
+        p2.setPipeline(compPipe); p2.setBindGroup(0, compBG); p2.draw(3);
+        p2.end();
       },
     });
   } catch (e) { console.warn("Study 10 GPU load failed:", e); }
