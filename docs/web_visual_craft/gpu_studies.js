@@ -1154,21 +1154,31 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 14 GPU load failed:", e); }
 
-  // Study 15 (id=14): Hypnotic Spiral
+  // Study 15 (id=14): Obsidian Maelstrom (analytic Jacobian AA + 4x RGSS, sculpted gothic spiral, selective bloom)
   try {
     const code = await fetchWgsl("./study_15_hypnotic_spiral.wgsl");
-    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", label: "s15-spiral" });
+    const pipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_main", stdlib: true, label: "s15-spiral" });
     let cached = null, bg = null;
     registry.set(14, {
       gpu: [720, 720],
       gpuHi: [1000, 1000],
       evalSize: [480, 480],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.004,
+        selectiveBloom: true,
+        bloomThreshold: 0.92,
+        bloomStrength: 0.30,
+        caStrength: 0.0005,
+        exposure: 1.0,
+        agxLook: 0,
+      },
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
           bg = dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
         }
-        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.003, g: 0.003, b: 0.003, a: 1 } }] });
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0006, a: 0 } }] });
         p.setPipeline(pipe); p.setBindGroup(0, bg); p.draw(3); p.end();
       },
     });
