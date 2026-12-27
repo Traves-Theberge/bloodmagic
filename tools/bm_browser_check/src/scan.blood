@@ -1,0 +1,170 @@
+namespace bm_browser_check
+
+// A migration inventory, not a parser for untrusted documents. Keep the
+// exceptions path-specific. Importing an old application in a new page is new
+// behavior too. Never follow symbolic links from a source tree.
+const LOADER: str = "docs/shared/blood_surface.js"
+const RECORD: str = "tools/bm_browser_check/legacy.txt"
+
+fn is_script(path: str) -> bool {
+    let p=path.lower()
+    if p.ends_with(".d.ts") {return false}
+    for ext in [".js",".cjs",".mjs",".jsx",".ts",".cts",".mts",".tsx"] {
+        if p.ends_with(ext) { return true }
+    }
+    false
+}
+
+fn space(b: u8) -> bool { b==' ' || b=='\n' || b=='\r' || b=='\t' || b==12 }
+
+// Attribute names must be complete tokens. Quoted values (including text
+// such as "data-src=") cannot introduce another attribute.
+fn attributes(tag: str, mut events: Vec<str>) -> str {
+    let src=""
+    let i=0u64
+    while i<tag.len {
+        if space(tag.byte(i)) || tag.byte(i)=='/' { i+=1; continue }
+        let from=i
+        while i<tag.len && !space(tag.byte(i)) && tag.byte(i)!='=' { i+=1 }
+        let key=tag[from..i].lower()
+        while i<tag.len && space(tag.byte(i)) { i+=1 }
+        if i>=tag.len || tag.byte(i)!='=' { continue }
+        i+=1
+        while i<tag.len && space(tag.byte(i)) { i+=1 }
+        if i>=tag.len { break }
+        let quote=tag.byte(i)
+        let quoted=quote=='"' || quote==39
+        if quoted { i+=1 }
+        let left=i
+        while i<tag.len {
+            let b=tag.byte(i)
+            if (quoted && b==quote) || (!quoted && space(b)) { break }
+            i+=1
+        }
+        let value=tag[left..i].trim()
+        if quoted && i<tag.len {i+=1}
+        if key=="src" { src=value.clone() }
+        if (key.starts_with("on") && key.len>2) || value.lower().starts_with("javascript:") {
+            events.push("handler ${key}")
+        }
+    }
+    src
+}
+
+fn close_tag(html: str, from: u64) -> u64 {
+    let at=from
+    while at<html.len {
+        let mark=html.find_from("</",at) ?? html.len
+        if mark+8>html.len {return html.len}
+        let expected: [u8;6]=b"script"
+        let same=true
+        for j in 0u64..6u64 {
+            if std.text.ascii_lower(html.byte(mark+2+j))!=expected[j] {same=false;break}
+        }
+        if same { return mark }
+        at=mark+2
+    }
+    html.len
+}
+
+// Recognize script tags, event handlers and JavaScript URLs. The reference
+// generator has a fixed pair of site imports shared by hundreds of API pages.
+fn page(path: str, html: str, mut entries: Vec<str>) {
+    let i=0u64
+    let actions: Vec<str>=[]
+    let allowed="../shared/blood_surface.js"
+    if !path.starts_with("docs/") { allowed="" }
+    let surfaces=0u64
+    while i<html.len {
+        let start=html.find_from("<",i) ?? html.len
+        if start==html.len {break}
+        i=start+1
+        if i+3<=html.len && html.byte(i)==33 && html.byte(i+1)==45 && html.byte(i+2)==45 {
+            let end=html.find_from("-->",i+3) ?? html.len
+            i=end+3
+            continue
+        }
+        if i>=html.len || html.byte(i)=='/' || html.byte(i)=='!' {continue}
+        let name=i
+        while i<html.len && !space(html.byte(i)) && html.byte(i)!='>' {i+=1}
+        let script=html[name..i].lower()=="script"
+        let begin=i
+        let quote=0u8
+        while i<html.len {
+            let b=html.byte(i)
+            if quote!=0 { if b==quote {quote=0} }
+            else if b=='"' || b==39 {quote=b}
+            else if b=='>' {break}
+            i+=1
+        }
+        let src=attributes(html[begin..i],mut actions)
+        i+=1
+        if !script {continue}
+        let end=close_tag(html,i)
+        if i>end {
+            actions.push("malformed script")
+            break
+        }
+        let body=html[i..end].trim()
+        i=end
+        if src.is_empty() || !body.is_empty() {
+            actions.push("inline ${std.hash.crc32(body)}")
+        }
+        if src.is_empty() { continue }
+        if src==allowed {
+            surfaces+=1
+            if surfaces>1 {actions.push("duplicate loader")}
+        } else if !(path.starts_with("docs/api/") && (src=="../studio.js" || src=="../api.js")) {
+            actions.push("imports ${src}")
+        }
+    }
+    if !actions.is_empty() {entries.push("page ${path}  ${std.text.join(actions,", ")}")}
+}
+
+fn inspect(path: str, mut entries: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_script(path) {
+        if path!=LOADER { entries.push("file ${path}") }
+        return
+    }
+    let lower=path.lower()
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        page(path,std.text.from_utf8_lossy(std.sys.Fs.read(path)?),mut entries)
+    } else if lower.ends_with(".blood") && !lower.ends_with("tests.blood")
+              && path!="tools/bm_cli_scaffold/src/browser.blood"
+              && !path.starts_with("tools/bm_browser_check/") {
+        let source=std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        if embedded(source) { entries.push("emitter ${path}") }
+    } else if lower.ends_with(".sh") {
+        let source=std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        if source.contains("node -e") || source.contains("node <<") {entries.push("inline node ${path}")}
+    }
+}
+
+fn embedded(source: str) -> bool {
+    if source.contains("document.getElementById(") || source.contains("document.querySelector(")
+       || source.contains("document.createElement(") || source.contains("window.addEventListener(")
+       || source.contains("WebAssembly.instantiate(") { return true }
+    // Keep the shared loader and the generated catalog out of the app list.
+    if !source.contains("push_file(") && !source.contains("emit(") && !source.contains("Fs.write") { return false }
+    let clean=source.replace("blood_surface.js","").replace("docs/storybook/catalog.js","")
+    clean.contains(".js\"") || clean.contains(".mjs\"") || clean.contains(".cjs\"")
+}
+
+fn scan(dir: str, mut entries: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in std.sys.Fs.list(dir)? {
+        if (f.name.starts_with(".") && f.name!=".github") || f.name=="node_modules" || f.name=="target" || f.name=="out" || f.name.ends_with(".app") {continue}
+        let path=if dir=="." { f.name.clone() } else { "${dir}/${f.name}" }
+        match f.kind {
+            .Dir => {scan(path,mut entries)?}
+            .File => {inspect(path,mut entries)?}
+            _ => {}
+        }
+    }
+}
+
+fn inventory() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str>=[]
+    scan(".",mut found)?
+    found.sort()
+    found
+}
