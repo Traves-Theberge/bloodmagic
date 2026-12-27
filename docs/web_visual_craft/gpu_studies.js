@@ -4149,6 +4149,240 @@ export async function loadGpuStudies(stage) {
       },
     });
   } catch (e) { console.warn("Study 38 GPU load failed:", e); }
+  // Study 39 (id=38): Prismatic Drift Form (half-res smoke wake + full-res MRT r8unorm bloom mask + instanced spectral prism shards)
+  try {
+    const code = await fetchWgsl("./study_39_prismatic_drift_form.wgsl");
+    const smokePipe = stage.createPipeline(code, { vsEntry: "vs_main", fsEntry: "fs_smoke", stdlib: true, label: "s39-smoke" });
+    const mainPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+      label: "s39-drift-form-mrt",
+    });
+    const prismPipe = stage.createMsaaPipeline(code, {
+      vsEntry: "vs_prism",
+      fsEntry: "fs_prism",
+      stdlib: true,
+      depth: false,
+      sampleCount: 1,
+      targets: [
+        {
+          format: stage.sceneFormat,
+          blend: {
+            color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          },
+        },
+        {
+          format: "r8unorm",
+          blend: {
+            color: { srcFactor: "one", dstFactor: "one", operation: "max" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "max" },
+          },
+        },
+      ],
+      label: "s39-prism-shards-mrt",
+    });
+
+    // Deterministic PRNG seeding ~384 wind-aligned prism shards, light needles, and micro flecks.
+    let s39Seed = 0x39d71f7a >>> 0;
+    const rand39 = () => {
+      s39Seed = (Math.imul(s39Seed, 1664525) + 1013904223) >>> 0;
+      return s39Seed / 4294967296;
+    };
+    const shardCount = 384;
+    const shardData = new Float32Array(shardCount * 12);
+    const lerp39 = (a, b, t) => a + (b - a) * t;
+    for (let i = 0; i < shardCount; i++) {
+      const b = i * 12;
+      let ax = 0.5, ay = 0.5, angOff = 0, speedCyc = 1;
+      let lenP = 0.03, widP = 0.004, phase = rand39(), hue = rand39();
+      let drift = 0.035, inten = 1.6, bloomW = 0.7, kind = 0;
+
+      if (i < 54) {
+        // Zone A: head crown & right temple/jaw encrustation (compact so face stays dark!)
+        const isCrown = i < 24;
+        if (isCrown) {
+          ax = 0.475 + rand39() * 0.105;
+          ay = 0.095 + rand39() * 0.042;
+          kind = rand39() < 0.70 ? 1 : 0;
+          lenP = 0.012 + rand39() * 0.022;
+          widP = 0.0012 + rand39() * 0.0020;
+          inten = 1.45 + rand39() * 1.25;
+          hue = 0.50 + rand39() * 0.35;
+        } else {
+          const ang = -0.80 + rand39() * 2.35;
+          ax = 0.502 + Math.cos(ang) * (0.056 + rand39() * 0.018);
+          ay = 0.150 + Math.sin(ang) * (0.042 + rand39() * 0.018);
+          kind = rand39() < 0.48 ? 2 : 0;
+          lenP = 0.006 + rand39() * 0.012;
+          widP = 0.0012 + rand39() * 0.0020;
+          inten = 1.65 + rand39() * 1.45;
+          hue = rand39();
+        }
+        angOff = (rand39() - 0.5) * 0.14;
+        drift = 0.008 + rand39() * 0.012;
+      } else if (i < 164) {
+        // Zone B: chest sternum & shoulder spectral prism shards shining through slate-rose mist
+        const u = rand39();
+        const v = (rand39() - 0.5);
+        ax = lerp39(0.28, 0.72, u) + v * 0.05;
+        ay = lerp39(0.285, 0.45, u) + v * 0.10;
+        kind = rand39() < 0.28 ? 1 : (rand39() < 0.76 ? 0 : 2);
+        lenP = kind === 1 ? (0.022 + rand39() * 0.044) : (0.010 + rand39() * 0.024);
+        widP = kind === 1 ? (0.0011 + rand39() * 0.0020) : (0.0018 + rand39() * 0.0034);
+        inten = kind === 1 ? (0.85 + rand39() * 0.85) : (1.85 + rand39() * 1.85);
+        hue = rand39();
+        angOff = (rand39() - 0.5) * 0.12;
+        drift = 0.018 + rand39() * 0.030;
+        speedCyc = rand39() < 0.6 ? 1 : 2;
+      } else if (i < 228) {
+        // Zone C: right arm / wing smoky white wisps & crisp iridescent upper-shoulder shards
+        const u = rand39();
+        const v = (rand39() - 0.5);
+        ax = lerp39(0.54, 0.94, u) + v * 0.045;
+        ay = lerp39(0.32, 0.62, u) + v * 0.11;
+        kind = rand39() < 0.48 ? 1 : (rand39() < 0.84 ? 0 : 2);
+        lenP = kind === 1 ? (0.024 + rand39() * 0.050) : (0.012 + rand39() * 0.026);
+        widP = kind === 1 ? (0.0011 + rand39() * 0.0020) : (0.0016 + rand39() * 0.0030);
+        inten = kind === 1 ? (0.72 + rand39() * 0.78) : (1.70 + rand39() * 1.65);
+        hue = rand39() < 0.45 ? (0.46 + rand39() * 0.22) : (rand39() < 0.78 ? (0.76 + rand39() * 0.22) : (rand39() * 0.22));
+        angOff = (rand39() - 0.5) * 0.10;
+        drift = 0.032 + rand39() * 0.046;
+        speedCyc = rand39() < 0.5 ? 1 : 2;
+      } else if (i < 276) {
+        // Zone D: hanging left arm & graceful wind-dissolved skeletal fingers
+        const isHand = i >= 246;
+        if (isHand) {
+          ax = 0.185 + rand39() * 0.095;
+          ay = 0.605 + rand39() * 0.105;
+          kind = rand39() < 0.60 ? 2 : 0;
+          lenP = 0.005 + rand39() * 0.011;
+          widP = 0.0009 + rand39() * 0.0016;
+          inten = 1.25 + rand39() * 1.25;
+          drift = 0.008 + rand39() * 0.012;
+        } else {
+          const u = rand39();
+          ax = lerp39(0.132, 0.195, u) + (rand39() - 0.5) * 0.028;
+          ay = lerp39(0.35, 0.59, u) + (rand39() - 0.5) * 0.03;
+          kind = rand39() < 0.6 ? 0 : 2;
+          lenP = 0.009 + rand39() * 0.020;
+          widP = 0.0012 + rand39() * 0.0022;
+          inten = 1.55 + rand39() * 1.45;
+          drift = 0.014 + rand39() * 0.018;
+        }
+        hue = rand39();
+        angOff = (rand39() - 0.5) * 0.18;
+      } else {
+        // Zone E: cohesive lower torso / bridged hip-to-leg trailing scarlet-amber-magenta + emerald accents
+        const u = rand39();
+        const isFrontEdge = rand39() < 0.62;
+        ax = (isFrontEdge ? lerp39(0.28, 0.64, u) : lerp39(0.46, 0.86, u)) + (rand39() - 0.5) * 0.07;
+        ay = lerp39(0.46, 0.93, u) + (rand39() - 0.5) * 0.05;
+        kind = rand39() < 0.56 ? 0 : (rand39() < 0.86 ? 2 : 1);
+        lenP = kind === 1 ? (0.020 + rand39() * 0.038) : (0.010 + rand39() * 0.024);
+        widP = 0.0013 + rand39() * 0.0026;
+        inten = 1.95 + rand39() * 1.95;
+        if (isFrontEdge) {
+          const rH = rand39();
+          hue = rH < 0.44 ? (rH * 0.25) : (rH < 0.72 ? (0.86 + rand39() * 0.14) : (0.36 + rand39() * 0.18));
+        } else {
+          hue = 0.44 + rand39() * 0.48;
+        }
+        angOff = (rand39() - 0.5) * 0.14;
+        drift = 0.020 + rand39() * 0.032;
+        speedCyc = rand39() < 0.65 ? 1 : 2;
+      }
+
+      shardData[b + 0] = ax;
+      shardData[b + 1] = ay;
+      shardData[b + 2] = angOff;
+      shardData[b + 3] = speedCyc;
+      shardData[b + 4] = lenP;
+      shardData[b + 5] = widP;
+      shardData[b + 6] = phase;
+      shardData[b + 7] = hue % 1.0;
+      shardData[b + 8] = drift;
+      shardData[b + 9] = inten;
+      shardData[b + 10] = kind === 1 ? 0.62 : (0.72 + rand39() * 0.28);
+      shardData[b + 11] = kind;
+    }
+    const shardBuf = stage.createStorageBuffer(shardData.byteLength, shardData);
+    let smoke = null, cachedU = null, cachedSmokeV = null, smokeBG = null, mainBG = null, prismBG = null;
+
+    registry.set(38, {
+      gpu: [480, 854],
+      gpuHi: [720, 1280],
+      evalSize: [358, 636],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0068,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.74,
+        bloomStrength: 0.36,
+        anamorphicGlare: 0.025,
+        caStrength: 0.00045,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const sw = Math.max(16, Math.round(rw * 0.5));
+        const sh = Math.max(16, Math.round(rh * 0.5));
+        if (!smoke || smoke.width !== sw || smoke.height !== sh) {
+          smoke?.destroy();
+          smoke = stage.createSmokeTarget(0.5);
+          cachedSmokeV = null;
+        }
+        const maskView = stage.getBloomMaskView();
+        const smokeOut = smoke.writeView;
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          smokeBG = dev.createBindGroup({
+            layout: smokePipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+          prismBG = dev.createBindGroup({
+            layout: prismPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 3, resource: { buffer: shardBuf } },
+            ],
+          });
+          cachedSmokeV = null;
+        }
+        if (cachedSmokeV !== smokeOut) {
+          cachedSmokeV = smokeOut;
+          mainBG = dev.createBindGroup({
+            layout: mainPipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: stage.sampler },
+              { binding: 2, resource: smokeOut },
+            ],
+          });
+        }
+        const p0 = enc.beginRenderPass({
+          colorAttachments: [{ view: smokeOut, loadOp: "clear", storeOp: "store", clearValue: { r: 0.017, g: 0.018, b: 0.020, a: 1 } }],
+        });
+        p0.setPipeline(smokePipe); p0.setBindGroup(0, smokeBG); p0.draw(3); p0.end();
+
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.011, g: 0.011, b: 0.012, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p1.setPipeline(mainPipe); p1.setBindGroup(0, mainBG); p1.draw(3);
+        p1.setPipeline(prismPipe); p1.setBindGroup(0, prismBG); p1.draw(6, shardCount);
+        p1.end();
+      },
+    });
+  } catch (e) { console.warn("Study 39 GPU load failed:", e); }
 
   const BATCH3_SPECS = [
     [30, "./study_31_celestial_veil_halo.wgsl", "s31-veil-halo", [480, 856], [718, 1280], [360, 642]],
