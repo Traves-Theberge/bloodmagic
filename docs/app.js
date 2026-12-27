@@ -388,42 +388,6 @@ pub fn timeline_eval(track_id: u32, t_s: f32) -> f32 {
 }`
   },
   {
-    id: "vector_studio",
-    cmdId: 5,
-    name: "Vector Studio",
-    primitive: "bm_vector",
-    wasmSize: "12.2 KB",
-    wasmBytes: "12,530 B",
-    gpuMs: "0.24 ms",
-    wgslLines: "Paths + MIT earcut + 33 Icons",
-    href: "./web_vector_studio/",
-    tagline: "Pure-Blood 2D vector paths, MIT bleeding-earcut polygon triangulation with holes, stroke joins/caps, linear/radial gradients & 33 UI icons.",
-    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
-    code: `// bm_vector — pure-Blood paths + MIT bleeding-earcut holes (caps: [])
-pub fn triangulate_path(rings: [[Vec2]], opts: TriOptions) -> VecMesh {
-    // Flatten cubic Beziers -> bleeding_earcut Delaunay-refined mesh
-    triangulate_rings(rings, opts)
-}`
-  },
-  {
-    id: "devtools_studio",
-    cmdId: 6,
-    name: "DevTools Inspector",
-    primitive: "bm_devtools",
-    wasmSize: "13.5 KB",
-    wasmBytes: "13,806 B",
-    gpuMs: "1.76 ms",
-    wgslLines: "Box Model + FocusTree + Audit",
-    href: "./web_devtools_studio/",
-    tagline: "In-app Cmd+Shift+I UI inspector with box-model overlay, FocusTree tab-order graph, modal focus trap, WCAG AA audit & 120-frame GPU budget waterfall.",
-    guarantees: "caps: [] · 0 WASM imports · Pure Blood WASM",
-    code: `// bm_devtools — pure-Blood inspector core (caps: [])
-pub fn run_audit(tree: InspectTree, focus: FocusTree) -> AuditReport {
-    // Overlap errors, clip overflow, WCAG AA contrast & unlabeled focus checks
-    audit_layout_and_a11y(tree, focus)
-}`
-  },
-  {
     id: "signature_showcase",
     cmdId: 7,
     name: "Aetheria Optics Compositor",
@@ -439,24 +403,6 @@ pub fn run_audit(tree: InspectTree, focus: FocusTree) -> AuditReport {
 pub fn step_compositor(mut s: AetheriaState, dt: f32) {
     let vals = s.timeline.eval_all(s.playhead);
     s.optics.apply_dag(s.graph.solve(vals));
-}`
-  },
-  {
-    id: "effects_studio",
-    cmdId: 8,
-    name: "Effects Studio",
-    primitive: "bm_effects + bm_parallel + bm_verify",
-    wasmSize: "8.9 KB",
-    wasmBytes: "9,124 B",
-    gpuMs: "3.22 ms",
-    wgslLines: "Services + Linear Guards + SIMD + Verify",
-    href: "./web_effects_studio/",
-    tagline: "Interactive showcase of Blood 0.0.19 UI services/layers, linear guard lifecycles, @derive(std.SoA) SIMD f32x4 benchmarks & formal verify proofs.",
-    guarantees: "caps: [] · 0 WASM imports · 19 exports",
-    code: `// bm_effects — scoped UI services + linear guards
-provide { ThemeService.Paper, ThemeService.WithReducedMotion(true) } {
-    let g = FocusTrapGuard.enter_svc(901u32);
-    FocusTrapGuard.release_svc(move g);
 }`
   },
   {
@@ -508,38 +454,6 @@ tree.move_node(src, dst, DropPos.Inside)?;
 let rows = tree.visible_slice(scroll_y, view_h, 24.0);`
   },
   {
-    id: "toast_studio",
-    cmdId: 12,
-    name: "Toast & Sheet Studio",
-    primitive: "bm_toast_sheet",
-    wasmSize: "15.5 KB",
-    wasmBytes: "15,848 B",
-    gpuMs: "0.005 ms",
-    wgslLines: "Spring Toasts + CancelToken + Sheets",
-    href: "./web_toast_studio/",
-    tagline: "Physics-stacked swipe-to-dismiss toasts, CancelToken task progress queues, 4-edge snap-detent drawers/sheets & linear dismissal guards.",
-    guarantees: "0 WASM imports · 33 exports · 6.48 ns snap",
-    code: `// bm_toast_sheet — linear ToastGuard + CancelToken queue
-let g = stack.push_progress(job_id, token);
-stack.dismiss(move g);`
-  },
-  {
-    id: "prism_canvas",
-    cmdId: 13,
-    name: "Prism Canvas",
-    primitive: "bm_studio · Spatial workspace",
-    wasmSize: "8.3 KB",
-    wasmBytes: "8,499 B",
-    gpuMs: "0.42 ms",
-    wgslLines: "Canvas + MD + Tree + DAG + DevTools",
-    href: "./web_prism_canvas/",
-    tagline: "Flagship next-gen spatial workspace uniting 10 core BloodMagic libraries live (0.42 ms M2 Max GPU, 0 allocs, 4 themes, Cmd+Shift+I DevTools).",
-    guarantees: "caps: [] · 0 WASM imports · 0.42 ms native GPU",
-    code: `// prism_canvas — 10-library flagship spatial workspace
-let sum = signals.flush(); // 5 + 7 = 12 (0 glitch)
-let vis = tree.visible_slice(scroll_y, view_h, 24.0);`
-  },
-  {
     id: "collab_studio",
     cmdId: 13,
     name: "Collab Studio",
@@ -554,22 +468,6 @@ let vis = tree.visible_slice(scroll_y, view_h, 24.0);`
     code: `// web_collab_studio — zero-import 2-peer CRDT convergence
 let delta = peer_a.export_delta_since(peer_b.clock);
 peer_b.apply_delta(delta); // SEC-convergent`
-  },
-  {
-    id: "magic_page",
-    cmdId: 13,
-    name: "Magic Page",
-    primitive: "bm_magic_motion + bm_magic_world + bm_magic_instruments + bm_magic_looks + bm_magic_map",
-    wasmSize: "26.0 KB",
-    wasmBytes: "26,585 B",
-    gpuMs: "1.53 ms",
-    wgslLines: "ARM Wavefront + Island Map + Halftone",
-    href: "./web_magic_page/",
-    tagline: "Flagship 4-page kinetic console: plain-to-lit ARM wavefront, 2,000-dot Swarm, Iris, Meridian Island bathymetry/isolines/A*, 1+6 FeedWall & HALFTONE FanDial.",
-    guarantees: "caps: [] · 0 WASM imports · 49 exports · 1.53 ms Metal",
-    code: `// web_magic_page — zero-import Magic Page engine
-magic_toggle_arm();         // circular plain <-> lit wavefront
-magic_set_look(2);          // LIT | BONE | HALFTONE | CRT | ASCII`
   },
   {
     id: "map_studio",
@@ -611,22 +509,6 @@ let deck = bm_map_plans.Level {
 let frame = deck.lift(a, b, .Frame)`
   },
   {
-    id: "cinema_studio",
-    cmdId: 15,
-    name: "Cinema Studio",
-    primitive: "bm_cinema_core + bm_motion_script + bm_scene_dsl + bm_pathtrace",
-    wasmSize: "27.0 KB",
-    wasmBytes: "27,667 B",
-    gpuMs: "1.14 ms",
-    wgslLines: "5-Shot PBR + BeatGrid + SRT + Cornell PT + OKLCH",
-    href: "./web_cinema_studio/",
-    tagline: "Programmatic 5-shot cinema engine with rational fps timecode, BeatGrid, 3D PBR/wireframe framing audit, SRT cues, progressive 64x64 Cornell Box path tracer & OKLCH WCAG audit.",
-    guarantees: "caps: [] · 0 WASM imports · 36 exports · 1.14 ms Metal",
-    code: `// web_cinema_studio — zero-import cinema + path-trace engine
-set_bpm(120); set_pathtrace_enabled(1);
-step_studio(dt_ms); run_oklch_audit();`
-  },
-  {
     id: "fluid_sdf",
     cmdId: 16,
     name: "Floating Ink",
@@ -641,54 +523,6 @@ step_studio(dt_ms); run_oklch_audit();`
     tagline: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve.",
     guarantees: "Runs in the browser",
     code: `blood --frozen test bm_marbling`
-  },
-  {
-    id: "vfx_icons",
-    cmdId: 17,
-    name: "Materials & VFX Studio",
-    primitive: "bm_materials + bm_particles_gpu + bm_gestures + bm_icon_pack",
-    wasmSize: "24.0 KB",
-    wasmBytes: "24,563 B",
-    gpuMs: "0.73 ms",
-    wgslLines: "PBR Forge + 16K Particles + Gestures + 48 SDF Icons",
-    href: "./web_vfx_icons/",
-    tagline: "Tileable procedural PBR materials, swirl/curl particle & ribbon VFX, iOS rubber-band momentum/spring physics & analytical SDF R8 icon rasterizer.",
-    guarantees: "caps: [] · 0 WASM imports · 30 exports · 0.73 ms Metal",
-    code: `// web_vfx_icons — zero-import VFX + PBR + icon engine
-set_mode(0); vfx_burst(0.5, 0.5);
-step_studio(dt_ms);`
-  },
-  {
-    id: "agent_driver",
-    cmdId: 18,
-    name: "Agent Driver Studio",
-    primitive: "bm_ui_driver",
-    wasmSize: "15.6 KB",
-    wasmBytes: "15,959 B",
-    gpuMs: "1.12 ms",
-    wgslLines: "@eN Tree + NDJSON Protocol + MCP Manifest",
-    href: "./web_agent_driver/",
-    tagline: "App control console with semantic @eN snapshots, NDJSON click/type/navigate/assert_state, trace replay, MCP tool manifest & window.__bloodmagic API.",
-    guarantees: "caps: [] · 0 WASM imports · 34 exports · MCP + trace",
-    code: `// window.__bloodmagic — universal automation bridge
-window.__bloodmagic.click("@e3");
-window.__bloodmagic.assertState("#route", "2");`
-  },
-  {
-    id: "synth_rig",
-    cmdId: 19,
-    name: "Synth & Rig Studio",
-    primitive: "bm_synth_dsp + bm_postfx + bm_rig_ik + bm_lsystem",
-    wasmSize: "20.5 KB",
-    wasmBytes: "20,981 B",
-    gpuMs: "0.59 ms",
-    wgslLines: "FABRIK IK + PolyBLEP/FFT + 3D L-System",
-    href: "./web_synth_rig/",
-    tagline: "FABRIK IK puppet w/ spring tail, PolyBLEP synth + 128-pt FFT spectrum (WebAudio on click), 3D L-System growth & window.__bloodmagic automation.",
-    guarantees: "caps: [] · 0 WASM imports · 28 exports · 0.59 ms Metal",
-    code: `// web_synth_rig — zero-import synth + IK + L-system
-set_mode(0); ik_set_target(0.6, 0.7);
-step_studio(dt_ms);`
   },
   {
     id: "xpbd_motion",
@@ -707,22 +541,6 @@ step_studio(dt_ms);`
     code: `blood --frozen test bm_xpbd`
   },
   {
-    id: "avatar_voxel",
-    cmdId: 21,
-    name: "Avatar & Voxel GI Studio",
-    primitive: "bm_voxel_gi + bm_avatar_director + bm_shader_graph + bm_driver_suite",
-    wasmSize: "21.9 KB",
-    wasmBytes: "22,446 B",
-    gpuMs: "0.67 ms",
-    wgslLines: "Voxel DDA + 52-Ch Gaze/Visemes + Shader Graph",
-    href: "./web_avatar_voxel/",
-    tagline: "3D DDA voxel room w/ AO & lanterns, spring-damped gaze/emotion/viseme avatar, procedural shader graph sphere + WGSL & window.__bloodmagic.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.67 ms Metal",
-    code: `// web_avatar_voxel — zero-import voxel + avatar + shader
-set_mode(1); avatar_set_emotion(1);
-step_studio(dt_ms);`
-  },
-  {
     id: "ocean_vol",
     cmdId: 22,
     name: "Slow Water",
@@ -737,270 +555,6 @@ step_studio(dt_ms);`
     tagline: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph.",
     guarantees: "Runs in the browser",
     code: `blood --frozen test bm_water_fft`
-  },
-  {
-    id: "terrain_audio",
-    cmdId: 23,
-    name: "Terrain & Audio Studio",
-    primitive: "bm_terrain_erosion + bm_bvh_accel + bm_audio_graph + bm_layout_flex",
-    wasmSize: "23.7 KB",
-    wasmBytes: "24,275 B",
-    gpuMs: "0.81 ms",
-    wgslLines: "Erosion + SAH BVH + Audio DAG + Flexbox Solver",
-    href: "./web_terrain_audio/",
-    tagline: "Hydraulic/thermal eroded alpine terrain, 8-bucket SAH BVH raycast, modular DSP audio graph (WebAudio on click) & live CSS Flexbox solver.",
-    guarantees: "caps: [] · 0 WASM imports · 38 exports · 0.81 ms Metal",
-    code: `// web_terrain_audio — zero-import terrain + BVH + DSP + Flex
-erode_step(); rebuild_bvh();
-solve_flex();`
-  },
-  {
-    id: "csg_nav",
-    cmdId: 24,
-    name: "CSG & NavMesh Studio",
-    primitive: "bm_csg_solid + bm_navmesh + bm_svg_dom + bm_color_lut",
-    wasmSize: "27.1 KB",
-    wasmBytes: "27,704 B",
-    gpuMs: "0.80 ms",
-    wgslLines: "CSG BSP + NavMesh A*/Funnel + SVG + 3D LUT",
-    href: "./web_csg_nav/",
-    tagline: "BSP CSG booleans, clickable NavMesh A* + Simple Stupid Funnel, SVG Bezier flattener & 3D LUT + ASC CDL color grading.",
-    guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.80 ms Metal",
-    code: `// web_csg_nav — zero-import CSG + NavMesh + SVG + LUT
-csg_set_op(1); nav_toggle_cell(4, 8);
-lut_set_preset(1);`
-  },
-  {
-    id: "atmos_cmd",
-    cmdId: 25,
-    name: "Atmos & Cmd Studio",
-    primitive: "bm_sky_atmos + bm_decals + bm_command_palette + bm_undo_tree",
-    wasmSize: "26.8 KB",
-    wasmBytes: "27,455 B",
-    gpuMs: "0.63 ms",
-    wgslLines: "Rayleigh/Mie Sky + OBB Decals + Fuzzy Cmd + Undo DAG",
-    href: "./web_atmos_cmd/",
-    tagline: "Rayleigh/Mie/Ozone atmospheric scattering, 3D OBB decal projector, live DP fuzzy command palette & branching undo/redo DAG tree.",
-    guarantees: "caps: [] · 0 WASM imports · 49 exports · 0.63 ms Metal",
-    code: `// web_atmos_cmd — zero-import sky + decals + cmd + undo
-sky_set_preset(0); cmd_eval_query();
-dag_fork();`
-  },
-  {
-    id: "cine_lod",
-    cmdId: 26,
-    name: "Cine & LOD Studio",
-    primitive: "bm_camera_rig + bm_lod_mesh + bm_color_harmony + bm_task_graph",
-    wasmSize: "24.0 KB",
-    wasmBytes: "24,627 B",
-    gpuMs: "1.15 ms",
-    wgslLines: "Camera Rail + LOD Geomorph + OKLCH/CVD + DAG Gantt",
-    href: "./web_cine_lod/",
-    tagline: "Catmull-Rom camera rail & trauma shake, LOD hysteresis/geomorph ladder, OKLCH harmony + WCAG/CVD lab & DAG task critical-path Gantt.",
-    guarantees: "caps: [] · 0 WASM imports · 31 exports · 1.15 ms Metal",
-    code: `// web_cine_lod — zero-import camera + LOD + OKLCH + Gantt
-cam_add_trauma(0.45); lod_set_dist(21.5);
-color_set_scheme(1);`
-  },
-  {
-    id: "strand_hsm",
-    cmdId: 27,
-    name: "Strand & HSM Studio",
-    primitive: "bm_spline_mesh + bm_cloth_hair + bm_table_pivot + bm_state_machine",
-    wasmSize: "25.6 KB",
-    wasmBytes: "26,244 B",
-    gpuMs: "0.73 ms",
-    wgslLines: "Bishop Spline + XPBD Hair + CSV Pivot + HSM Statechart",
-    href: "./web_strand_hsm/",
-    tagline: "Bishop parallel-transport spline sweeper, XPBD hair strands w/ Kajiya-Kay shading, live CSV pivot aggregator & hierarchical statechart.",
-    guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.73 ms Metal",
-    code: `// web_strand_hsm — zero-import spline + hair + pivot + HSM
-spl_set_preset(1); hair_gust(1.2);
-hsm_send("pause");`
-  },
-  {
-    id: "shadow_midi",
-    cmdId: 28,
-    name: "Shadow & MIDI Studio",
-    primitive: "bm_soft_shadows + bm_sdf_font_fx + bm_rich_editor + bm_midi_seq",
-    wasmSize: "27.7 KB",
-    wasmBytes: "28,344 B",
-    gpuMs: "0.60 ms",
-    wgslLines: "CSM/PCSS Shadows + SDF Emblem FX + Rich Editor + MIDI Arp",
-    href: "./web_shadow_midi/",
-    tagline: "CSM/PCSS soft shadows, SDF bevel/glow emblems, XSS-safe block editor & 16-step MIDI sequencer/arpeggiator (WebAudio on click).",
-    guarantees: "caps: [] · 0 WASM imports · 35 exports · 0.60 ms Metal",
-    code: `// web_shadow_midi — zero-import shadows + SDF FX + editor + MIDI
-doc_toggle_check(0); seq_toggle_step(4);
-seq_step_once();`
-  },
-  {
-    id: "probe_graph",
-    cmdId: 29,
-    name: "Probe & Graph Studio",
-    primitive: "bm_gi_probes + bm_chart_network + bm_hotkey_router + bm_binary_pack",
-    wasmSize: "27.5 KB",
-    wasmBytes: "28,198 B",
-    gpuMs: "0.68 ms",
-    wgslLines: "L2 SH9 Probes + Barnes-Hut Graph + Hotkey Router + TLV/CRC32C",
-    href: "./web_probe_graph/",
-    tagline: "L2 SH9 GI probe grid w/ Chebyshev leak guard, Barnes-Hut/DAG graph layout, scoped modal hotkey router & TLV/CRC32C packet inspector.",
-    guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.68 ms Metal",
-    code: `// web_probe_graph — zero-import GI + graph + hotkeys + TLV
-sh_sample(); gr_step();
-pk_encode();`
-  },
-  {
-    id: "fluid_sheet",
-    cmdId: 30,
-    name: "Fluid & Sheet Studio",
-    primitive: "bm_fluid_3d + bm_procedural_tex + bm_spreadsheet_eval + bm_regex_lite",
-    wasmSize: "31.7 KB",
-    wasmBytes: "32,433 B",
-    gpuMs: "0.64 ms",
-    wgslLines: "3D Fluid Smoke + Procedural PBR + Formula DAG + Thompson NFA",
-    href: "./web_fluid_sheet/",
-    tagline: "3D Eulerian smoke plume, seamless Worley/Warp/Hex/Carbon PBR tiles, reactive spreadsheet DAG w/ cycle guard & linear-time Thompson NFA.",
-    guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.64 ms Metal",
-    code: `// web_fluid_sheet — zero-import fluid + PBR + DAG + NFA
-fluid_step(); sheet_recalc();
-rx_match();`
-  },
-  {
-    id: "sigint_feed",
-    cmdId: 31,
-    name: "SIGINT Feed Studio",
-    primitive: "bm_media_ingest + bm_video_surface + bm_sensor_bus + bm_device_discovery",
-    wasmSize: "31.3 KB",
-    wasmBytes: "32,042 B",
-    gpuMs: "0.63 ms",
-    wgslLines: "Multiview YUV/NV12 + SRTLA/HLS + Sensor Bus + UPnP/DB Discovery",
-    href: "./web_sigint_feed/",
-    tagline: "1+5 multiview YUV/NV12/UYVY/P010 mosaic, SRTLA bonding, HLS ladder, MQTT sensor bus & XXE-proof UPnP/DB discovery w/ URI redaction.",
-    guarantees: "caps: [] · 0 WASM imports · 58 exports · 0.63 ms Metal",
-    code: `// web_sigint_feed — zero-import multiview + ingest + sensors + discovery
-mv_step(); in_set_uri();
-dd_sweep_ttl();`
-  },
-  {
-    id: "voice_vqe",
-    cmdId: 33,
-    name: "Voice VQE Lab",
-    primitive: "bm_audio_vqe + bm_audio_spectral + bm_audio_ab_compare + bm_audio_capture_ui",
-    wasmSize: "22.9 KB",
-    wasmBytes: "23,482 B",
-    gpuMs: "0.71 ms",
-    wgslLines: "NLMS AEC + DOA Beamformer + Mel/YIN/LPC + A/B Quality + Routing DAG",
-    href: "./web_voice_vqe/",
-    tagline: "Compare voice quality, track pitch and formants, and test a simulated microphone array and routing matrix.",
-    guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.71 ms Metal",
-    code: `// web_voice_vqe — zero-import AEC + Mel/formant + A/B + routing
-step(); rt_toggle(5, 1);`
-  },
-  {
-    id: "motion_comp",
-    cmdId: 34,
-    name: "Motion Comp Studio",
-    primitive: "bm_compositor_nodes + bm_kinetic_type + bm_optical_flow + bm_video_scopes",
-    wasmSize: "27.4 KB",
-    wasmBytes: "28,020 B",
-    gpuMs: "0.79 ms",
-    wgslLines: "Node DAG + Chroma/Glow + Kinetic Type + Optical Flow + Video Scopes",
-    href: "./web_motion_comp/",
-    tagline: "Blend layers, animate type, inspect motion vectors and read the waveform and vectorscope.",
-    guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.79 ms Metal",
-    code: `// web_motion_comp — zero-import compositor + type + flow + scopes
-step(); toggle_false_color();`
-  },
-  {
-    id: "gpui_agent",
-    cmdId: 36,
-    name: "GPUI Agent Studio",
-    primitive: "bm_gpui_bridge + bm_ui_inspector_mcp + bm_dock_layout_v2 + bm_perf_profiler",
-    wasmSize: "17.7 KB",
-    wasmBytes: "18,122 B",
-    gpuMs: "0.83 ms",
-    wgslLines: "ABI v6 Swapchain + AI Tree Diff/MCP + Dock v2 + Flamegraph",
-    href: "./web_gpui_agent/",
-    tagline: "Step the ABI v6 swapchain, diff semantic widget trees, tear off panes and inspect CPU/GPU flamegraphs.",
-    guarantees: "caps: [] · 0 WASM imports · 27 exports · 0.83 ms Metal",
-    code: `// web_gpui_agent — zero-import bridge + inspector + dock + flamegraph
-set_mode("bridge"); step();`
-  },
-  {
-    id: "sync_telemetry",
-    cmdId: 37,
-    name: "Sync Telemetry Studio",
-    primitive: "bm_wire_rpc + bm_crdt_state + bm_timeseries_db + bm_event_replay",
-    wasmSize: "25.4 KB",
-    wasmBytes: "25,972 B",
-    gpuMs: "0.69 ms",
-    wgslLines: "19B Wire RPC + CRDTs + Gorilla TSDB + Event Replay DAG",
-    href: "./web_sync_telemetry/",
-    tagline: "Multiplexed CRC32C wire RPC with backpressure, 3-node CRDT convergence, Gorilla DoD+XOR LTTB time-series & branching event replay DAG.",
-    guarantees: "caps: [] · 0 WASM imports · 47 exports · 0.69 ms Metal",
-    code: `// web_sync_telemetry — zero-import RPC + CRDT + TSDB + replay
-set_mode(2); step_studio(0.016);`
-  },
-  {
-    id: "vault_cas",
-    cmdId: 39,
-    name: "Vault CAS Studio",
-    primitive: "bm_crypto_hash + bm_compress_lz + bm_merkle_cas + bm_patch_diff",
-    wasmSize: "23.9 KB",
-    wasmBytes: "24,474 B",
-    gpuMs: "0.81 ms",
-    wgslLines: "SHA-256/HKDF + LZ4F/Huffman + Merkle CAS + BPD1/Diff3",
-    href: "./web_vault_cas/",
-    tagline: "SHA-256/BLAKE2s/HKDF ladder, LZ4F/Delta/Huffman codecs w/ entropy, domain-separated Merkle CAS proofs & GC, BPD1 delta & 3-way merge.",
-    guarantees: "caps: [] · 0 WASM imports · 37 exports · 0.81 ms Metal",
-    code: `// web_vault_cas — zero-import crypto + LZ + Merkle + patch
-set_mode(2); step_studio(0.016);`
-  },
-  {
-    id: "net_proto",
-    cmdId: 40,
-    name: "Net Proto Studio",
-    primitive: "bm_http_codec + bm_dns_wire + bm_pcap_inspect + bm_net_sim",
-    wasmSize: "25.6 KB",
-    wasmBytes: "26,200 B",
-    gpuMs: "0.78 ms",
-    wgslLines: "HTTP/WS + DNS Wire + PCAP/BPF-lite + 3-Hop Net Sim",
-    href: "./web_net_proto/",
-    tagline: "HTTP/1.1 & RFC 6455 WS framing w/ smuggling guards, DNS/mDNS compression DoS guards, PCAP/BPF-lite flows & deterministic 3-hop AIMD/GE net sim.",
-    guarantees: "caps: [] · 0 WASM imports · 36 exports · 0.78 ms Metal",
-    code: `// web_net_proto — zero-import HTTP/WS + DNS + PCAP + Net Sim
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "transport_raft",
-    cmdId: 41,
-    name: "Transport Raft Studio",
-    primitive: "bm_raft_core + bm_quic_frame + bm_tls_record + bm_sdp_rtp",
-    wasmSize: "24.8 KB",
-    wasmBytes: "25,424 B",
-    gpuMs: "0.79 ms",
-    wgslLines: "5-Node Raft + QUIC v1 + TLS 1.3 Framing + SDP/RTP",
-    href: "./web_transport_raft/",
-    tagline: "5-node Raft consensus w/ split-brain safety, RFC 9000 QUIC varint/frame codec, TLS 1.3 wire framing (not crypto) & SDP/RTP/RTCP jitter.",
-    guarantees: "caps: [] · 0 WASM imports · 46 exports · 0.79 ms Metal",
-    code: `// web_transport_raft — zero-import Raft + QUIC + TLS + RTP
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "ai_sandbox",
-    cmdId: 42,
-    name: "AI Sandbox Studio",
-    primitive: "bm_tensor_ops + bm_bpe_token + bm_vector_ann + bm_expr_vm",
-    wasmSize: "27.8 KB",
-    wasmBytes: "28,417 B",
-    gpuMs: "0.82 ms",
-    wgslLines: "Tensor/RoPE + BPE + IVF-Flat ANN + BXVM v1",
-    href: "./web_ai_sandbox/",
-    tagline: "F32/int8 tensor ops & RoPE, lossless byte-level BPE w/ UTF-8 & CRC32C, IVF-Flat vector ANN w/ recall@5, and fuel-bounded BXVM v1 bytecode VM.",
-    guarantees: "caps: [] · 0 WASM imports · 42 exports · 0.82 ms Metal",
-    code: `// web_ai_sandbox — zero-import Tensor + BPE + ANN + VM
-set_mode(0); step_studio(0.016);`
   },
   {
     id: "robotics_slam",
@@ -1019,68 +573,6 @@ set_mode(0); step_studio(0.016);`
     code: `blood --frozen test bm_lidar_slam`
   },
   {
-    id: "spatial_master",
-    cmdId: 44,
-    name: "Spatial Master Studio",
-    primitive: "bm_spatial_hrtf + bm_dynamics_master + bm_pitch_time + bm_granular_synth",
-    wasmSize: "23.6 KB",
-    wasmBytes: "24,151 B",
-    gpuMs: "0.94 ms",
-    wgslLines: "HRTF/FOA + 4x TP Limiter + PV/WSOLA + Granular",
-    href: "./web_spatial_master/",
-    tagline: "Woodworth ITD/ILD HRTF & FOA ACN/SN3D, LR4 3-band dynamics & 4x true-peak limiter, phase-vocoder/WSOLA pitch-time & granular shimmer synth.",
-    guarantees: "caps: [] · 0 WASM imports · 40 exports · 0.94 ms Metal",
-    code: `// web_spatial_master — zero-import HRTF + Dyn + Pitch + Gran
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "policy_mesh",
-    cmdId: 45,
-    name: "Policy Mesh Studio",
-    primitive: "bm_policy_eval + bm_token_claims + bm_rate_governor + bm_circuit_mesh",
-    wasmSize: "25.3 KB",
-    wasmBytes: "25,952 B",
-    gpuMs: "0.83 ms",
-    wgslLines: "RBAC/ABAC + JWT Claims + Rate Gov + Circuit Mesh",
-    href: "./web_policy_mesh/",
-    tagline: "Explicit-deny RBAC/ABAC w/ CIDR & BMPE v1, wire-only JWS claims audit (redacted, no crypto), 4 rate limiters + Vegas AIMD & circuit-breaker mesh.",
-    guarantees: "caps: [] · 0 WASM imports · 41 exports · 0.83 ms Metal",
-    code: `// web_policy_mesh — zero-import Policy + Claims + Rate + Mesh
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "sci_compute",
-    cmdId: 49,
-    name: "Sci Compute Studio",
-    tag: "STATS / LINALG / OPT / ODE",
-    primitive: "bm_stats_prob + bm_linalg_dense + bm_opt_solver + bm_ode_sim",
-    wasmSize: "26.9 KB",
-    wasmBytes: "27,556 B",
-    gpuMs: "0.89 ms",
-    wgslLines: "Stats/OLS + LU/Cholesky/SVD + BFGS/LP + Lorenz/Verlet ODE",
-    href: "./web_sci_compute/",
-    tagline: "Statistical inference & bootstrap CIs, dense LU/Cholesky/QR/Eig/SVD, BFGS/Nelder-Mead/2-phase Simplex LP & RK45/Velocity-Verlet/stiff ODEs.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.89 ms Metal",
-    code: `// web_sci_compute — zero-import Stats + LinAlg + Opt + ODE
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "reach_mesh",
-    cmdId: 51,
-    name: "Reach Mesh & Doors Studio",
-    tag: "REACH / KIT / MEDIA / DOORS / PAIRING",
-    primitive: "bm_reach_core + bm_reach_kit + bm_reach_media + bm_reach_client + bm_reach_pairing + bm_reach_doors + bm_reach_wake + bm_reach_blobs",
-    wasmSize: "15.1 KB",
-    wasmBytes: "15,417 B",
-    gpuMs: "0.66 ms",
-    wgslLines: "13-ALPN AcceptGate + Conformance Kit + AES67 Media + ConnectRace + Doors & Pairing",
-    href: "./web_reach_mesh/",
-    tagline: "Carrier-neutral Reach wire contract (13 ALPNs, fail-closed AcceptGate 4001..4009, stand-alone Door, framing-only), conformance fault kit, AES67/video RTP, ConnectRace, pairing custody, DoorSeatPool, WoL/Presence & Merkle blobs.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.66 ms Metal",
-    code: `// web_reach_mesh — zero-import Reach Core + Kit + Media + Client + Doors
-set_mode(0); step_studio(0.016);`
-  },
-  {
     id: "film_render",
     cmdId: 53,
     name: "Film Render Studio",
@@ -1097,54 +589,6 @@ set_mode(0); step_studio(0.016);`
 set_mode(2); step_studio(0.016);`
   },
   {
-    id: "broadcast_show",
-    cmdId: 54,
-    name: "Broadcast Show Studio",
-    tag: "ISOBMFF / MPEG-TS / ABR / OSC-DMX",
-    primitive: "bm_mp4_isobmff + bm_mpeg_ts + bm_dash_hls + bm_osc_dmx",
-    wasmSize: "24.8 KB",
-    wasmBytes: "25,362 B",
-    gpuMs: "0.77 ms",
-    wgslLines: "CMAF Box Tree + 188B MPEG-2 TS + BOLA/EWMA ABR + OSC/DMX512/Art-Net/sACN",
-    href: "./web_broadcast_show/",
-    tagline: "Broadcast packaging & show-control: ISO BMFF/CMAF muxer & seek, 188B MPEG-2 TS PAT/PMT/PES & 33-bit PTS rollover, BOLA+EWMA HLS/DASH ABR & framing-only OSC/DMX512/Art-Net 4/sACN.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.77 ms Metal",
-    code: `// web_broadcast_show — zero-import ISOBMFF + MPEG-TS + ABR + OSC/DMX
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "pipeline_ops",
-    cmdId: 55,
-    name: "Pipeline Ops Studio",
-    tag: "BUILD DAG / SAGA FSM / TOML / TEMPLATES",
-    primitive: "bm_build_dag + bm_workflow_fsm + bm_config_toml + bm_template_ast",
-    wasmSize: "26.6 KB",
-    wasmBytes: "27,248 B",
-    gpuMs: "0.69 ms",
-    wgslLines: "SHA-256 Build DAG + LIFO Saga FSM + Layered TOML + XSS-Safe Template AST",
-    href: "./web_pipeline_ops/",
-    tagline: "Declarative pipeline & workflow engine: content-addressed SHA-256 Kahn build DAG, durable CRC32C Saga workflow FSM, 3-layer TOML/.env provenance w/ secret redaction & sandboxed template AST.",
-    guarantees: "caps: [] · 0 WASM imports · 22 exports · 0.69 ms Metal",
-    code: `// web_pipeline_ops — zero-import Build DAG + Saga FSM + TOML + Templates
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "industrial_bus",
-    cmdId: 56,
-    name: "Industrial Bus Studio",
-    tag: "MODBUS / GNSS / TRACE-CEF / G-CODE",
-    primitive: "bm_modbus_wire + bm_nmea_gnss + bm_syslog_cef + bm_gcode_cnc",
-    wasmSize: "31.8 KB",
-    wasmBytes: "32,581 B",
-    gpuMs: "0.78 ms",
-    wgslLines: "Modbus RTU/TCP + NMEA/UBX Sky-Plot + W3C Trace/PII Redactor + CNC G-Code",
-    href: "./web_industrial_bus/",
-    tagline: "Industrial telemetry & embedded protocols: framing-only Modbus RTU/TCP & NMEA/UBX GNSS sky-plot (redacted), W3C traceparent waterfall + 5-class CEF PII redactor & CNC G-code lookahead planner.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
-    code: `// web_industrial_bus — zero-import Modbus + GNSS + Trace/CEF + G-Code
-set_mode(1); step_studio(0.016);`
-  },
-  {
     id: "audio_master",
     cmdId: 57,
     name: "Audio Pro & Mastering Studio",
@@ -1158,38 +602,6 @@ set_mode(1); step_studio(0.016);`
     tagline: "Broadcast audio mastering, capture & pro DSP: ITU-R BS.1770-4/EBU R128 loudness normalizer, STFT Wiener denoiser + split-band de-esser + Hermite de-clicker, 8x8 FDN reverb, BWF/RF64/Fixed-LPC lossless, PeakCache capture & 6-band RBJ EQ.",
     guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.78 ms Metal",
     code: `// web_audio_master — zero-import LUFS + Restore + FDN Reverb + BWF/LPC
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "quant_ledger",
-    cmdId: 58,
-    name: "Quant Ledger Studio",
-    tag: "LEDGER / LOB / BSM-VaR / FIX 4.4",
-    primitive: "bm_ledger_double + bm_orderbook_lob + bm_quant_risk + bm_fix_wire",
-    wasmSize: "29.0 KB",
-    wasmBytes: "29,706 B",
-    gpuMs: "0.77 ms",
-    wgslLines: "Int128 SHA-256 Ledger + FIFO L2 Order Book + BSM/IV/VaR + Redacted FIX 4.4",
-    href: "./web_quant_ledger/",
-    tagline: "Quant finance & double-entry accounting: exact Int128 SHA-256 hash-chained ledger with FX residual sweep, FIFO L2 matching engine, BSM Greeks + IV + VaR/CVaR/MaxDD & redacted FIX 4.4 framing (framing-only).",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.77 ms Metal",
-    code: `// web_quant_ledger — zero-import Ledger + LOB + BSM/VaR + FIX 4.4 (framing-only)
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "storage_engine",
-    cmdId: 59,
-    name: "Storage Engine Studio",
-    tag: "LSM / SKETCH / MAGLEV / WAL-PAGE",
-    primitive: "bm_lsm_memtable + bm_prob_sketch + bm_consistent_ring + bm_wal_frames",
-    wasmSize: "31.2 KB",
-    wasmBytes: "31,973 B",
-    gpuMs: "0.70 ms",
-    wgslLines: "LSM Leveled Compaction + Bloom/HLL++/CMS/Quantile + Maglev Ring + 4KB Slotted Page/S3-FIFO",
-    href: "./web_storage_engine/",
-    tagline: "Distributed storage & streaming sketches: prefix-compressed CRC32C SSTables & tombstone GC, Blocked Bloom/HLL++/Count-Min/Quantile/MinHash, zone-aware Hash Ring + Maglev O(1) & 4KB slotted-page S3-FIFO buffer pool.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.70 ms Metal",
-    code: `// web_storage_engine — zero-import LSM + Sketches + Maglev Ring + WAL/PageCache
 set_mode(0); step_studio(0.016);`
   },
   {
@@ -1209,38 +621,6 @@ set_mode(0); step_studio(0.016);`
 set_mode(0); step_studio(0.016);`
   },
   {
-    id: "flight_control",
-    cmdId: 61,
-    name: "Flight Control Studio",
-    tag: "AHRS-EKF / DARE-LQG / MAVLINK v2 / DUBINS",
-    primitive: "bm_ekf_fusion + bm_lqr_dare + bm_mavlink_wire + bm_motion_traj",
-    wasmSize: "31.2 KB",
-    wasmBytes: "31,938 B",
-    gpuMs: "0.75 ms",
-    wgslLines: "Mahony AHRS + 9-State Joseph EKF + SDA DARE/LQG + Redacted MAVLink v2 + Dubins/S-Curve",
-    href: "./web_flight_control/",
-    tagline: "250+ Primitives Milestone — Robotics & flight control: 9-DoF AHRS + Joseph-form EKF w/ Mahalanobis GPS spoof gate, DARE/LQR/LQG optimal stabilization, redacted MAVLink v2 framing (framing-only) & 6-word Dubins + S-curve tracking.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.75 ms Metal",
-    code: `// web_flight_control — zero-import EKF + DARE/LQG + MAVLink v2 (framing-only) + Dubins
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "crypto_wire",
-    cmdId: 62,
-    name: "Crypto Wire Studio",
-    tag: "DER-X509 / CDE-COSE / AEAD-HKDF / SSHSIG",
-    primitive: "bm_asn1_x509 + bm_cbor_cose + bm_aead_hkdf + bm_ssh_wire",
-    wasmSize: "31.3 KB",
-    wasmBytes: "32,057 B",
-    gpuMs: "0.76 ms",
-    wgslLines: "Strict DER/X.509v3 + RFC 8949 CDE/COSE + RFC 8439 ChaCha20-Poly1305/HKDF + OpenSSH SSHSIG",
-    href: "./web_crypto_wire/",
-    tagline: "Cryptographic wire framing & RFC-verified primitives: strict ASN.1 DER/X.509v3 (framing-only, redacted), RFC 8949 CDE CBOR/COSE, RFC 8439 ChaCha20-Poly1305 + HKDF-SHA256 & OpenSSH SSHSIG/cert-v01.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.76 ms Metal",
-    code: `// web_crypto_wire — zero-import DER/X.509 + CBOR/COSE + ChaCha20-Poly1305/HKDF + SSHSIG
-set_mode(0); step_studio(0.016);`
-  },
-  {
     id: "physics_sim",
     cmdId: 63,
     name: "One Orbit",
@@ -1255,22 +635,6 @@ set_mode(0); step_studio(0.016);`
     tagline: "Pull a satellite off course and watch where it passes over the Earth. Gravity includes the bulge at the equator, and city lights come from satellite data.",
     guarantees: "Runs in the browser",
     code: `blood --frozen test bm_orbit_sgp4`
-  },
-  {
-    id: "formal_verify",
-    cmdId: 64,
-    name: "Formal Verify Studio",
-    tag: "CDCL-SAT / DATALOG / EXACT-Q-SMT / WASM-VM",
-    primitive: "bm_sat_cdcl + bm_datalog_fixpoint + bm_smt_simplex + bm_wasm_validate",
-    wasmSize: "30.7 KB",
-    wasmBytes: "31,487 B",
-    gpuMs: "0.60 ms",
-    wgslLines: "CDCL 2WL+RUP SAT + Stratified Datalog + Exact Rational Simplex/Farkas + WASM 1.0 Fuel VM",
-    href: "./web_formal_verify/",
-    tagline: "Formal verification & symbolic compute: CDCL SAT w/ RUP refutation proofs, stratified Datalog provenance, exact-rational Simplex/Diff-Logic & zero-import WASM 1.0 validator + fuel VM.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.60 ms Metal",
-    code: `// web_formal_verify — zero-import CDCL SAT + Datalog + Exact-Q SMT + WASM Fuel VM
-set_mode(0); step_studio(0.016);`
   },
   {
     id: "genomics_bio",
@@ -1305,22 +669,6 @@ set_mode(0); step_studio(0.016);`
     code: `blood --frozen test bm_lbm_cfd`
   },
   {
-    id: "algebra_compute",
-    cmdId: 67,
-    name: "Algebra Compute Studio",
-    tag: "BIGINT-NT / NTT-GF(p) / SYM-DIFF / INTERVAL-BB",
-    primitive: "bm_bigint_nt + bm_poly_ntt + bm_sym_diff + bm_interval_arith",
-    wasmSize: "30.1 KB",
-    wasmBytes: "30,842 B",
-    gpuMs: "0.67 ms",
-    wgslLines: "Karatsuba/CRT/Pollard-Rho + Radix-2 NTT/Shamir + Symbolic Taylor + Interval Newton/2D B&B",
-    href: "./web_algebra_compute/",
-    tagline: "Computer algebra & verified compute: 8192-bit BigInt/NT, exact radix-2 NTT & redacted Shamir over GF(p), symbolic AST diff/Taylor/Hessian & certified Interval Newton + 2D Moore-Skelboe B&B.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.67 ms Metal",
-    code: `// web_algebra_compute — zero-import BigInt NT + NTT + SymDiff + Interval B&B
-set_mode(0); step_studio(0.016);`
-  },
-  {
     id: "quantum_sim",
     cmdId: 69,
     name: "Entangled",
@@ -1335,70 +683,6 @@ set_mode(0); step_studio(0.016);`
     tagline: "Drag gates onto the wires to link qubits, measure one, and see what it settles for the others. A Bell test counts the results and compares them with the classical limit.",
     guarantees: "Runs in the browser",
     code: `blood --frozen test bm_qubit_sim`
-  },
-  {
-    id: "glyphfit",
-    cmdId: 70,
-    name: "Terminal 3D & GlyphFit Studio",
-    tag: "6D-SHAPEVEC / TERM-3D / 2-MEANS-COLOR / STICKY-ANSI",
-    primitive: "bm_glyphfit_core + bm_glyphfit_charsets + bm_glyphfit_color + bm_glyphfit_sticky + bm_term_3d + bm_term_mesh_gen + bm_term_chart + bm_term_diff",
-    wasmSize: "30.6 KB",
-    wasmBytes: "31,300 B",
-    gpuMs: "0.71 ms",
-    wgslLines: "2x3 6D ShapeVector + Term 3D/Braille Charts + 2-Means RGBA + Sticky Anti-Flicker & ANSI Diff",
-    href: "./web_glyphfit/",
-    tagline: "Direction-aware 6D ShapeVector terminal glyph fitting vs 1D density (up to 9.8x edge sharpness gain), 11 analytical charsets, 2-cluster K-Means RGBA color, temporal stickiness (78% shimmer reduction), zero-alloc 3D terminal rasterization, Braille charts & DEC ?2026h ANSI diff.",
-    guarantees: "caps: [] · 0 WASM imports · 24 exports · 0.71 ms Metal",
-    code: `// web_glyphfit — zero-import 6D ShapeVector + 2-Means Color + Sticky Anti-Flicker
-set_mode(0); set_charset(2); set_sticky_tol(0.05); step_studio(0.016);`
-  },
-  {
-    id: "edge_ml",
-    cmdId: 71,
-    name: "Edge ML Studio",
-    tag: "Q8-Q4K-QUANT / ROPE-GQA-KV / LOG-MEL-VAD / LORA-CALIB",
-    primitive: "bm_tensor_quant + bm_attn_kv + bm_mel_vad + bm_lora_adapt",
-    wasmSize: "22.4 KB",
-    wasmBytes: "22,942 B",
-    gpuMs: "0.60 ms",
-    wgslLines: "Q8_0/Q4_0/Q4_K + RoPE/GQA KV-Cache + 80-bin Log-Mel/VAD + LoRA/TempScale PR-Floors",
-    href: "./web_edge_ml/",
-    tagline: "Zero-alloc on-device neural inference workbench — Q8_0/Q4_0/Q4_K quantization & RMSNorm/SwiGLU, Standard/NTK/YaRN RoPE + 8:2 GQA SlidingWindow KV-cache, 63.2 KiB 80-bin Log-Mel/MFCC/VAD, and multi-rank LoRA + Temperature Scaling ECE & Recall@PrecisionFloor.",
-    guarantees: "caps: [] · 0 WASM imports · 31 exports · 0.60 ms Metal",
-    code: `// web_edge_ml — zero-import Quant + RoPE/KV + Log-Mel/VAD + LoRA/Calib
-set_mode(0); set_quant_scheme(2); step_studio(0.016);`
-  },
-  {
-    id: "cad_geom",
-    cmdId: 72,
-    name: "CAD & NURBS Geometry Studio",
-    tag: "HALF-EDGE-QEM / DELAUNAY-CVT / 3D-CSG-BVH / NURBS-CAD",
-    primitive: "bm_halfedge_mesh + bm_delaunay_voronoi + bm_csg_bsp + bm_nurbs_cad + bm_nurbs_surf + bm_vector_path + bm_cad_constraints + bm_mesh_io",
-    wasmSize: "31.5 KB",
-    wasmBytes: "32,287 B",
-    gpuMs: "1.15 ms",
-    wgslLines: "Loop/QEM/Gauss-Bonnet + Shewchuk CDT/Voronoi CVT + BSP CSG/SAH BVH + Rational NURBS & Mesh I/O",
-    href: "./web_cad_geom/",
-    tagline: "Computational geometry & CAD workbench — Loop/Catmull-Clark/QEM half-edge meshes (Gauss-Bonnet <1e-10), Shewchuk exact Delaunay/CDT + clipped Voronoi CVT, 3D BSP CSG booleans + SAH BVH, rational NURBS curves/surfaces, 2D vector booleans, LM sketch constraints & OBJ/STL/PLY I/O.",
-    guarantees: "caps: [] · 0 WASM imports · 26 exports · 1.15 ms Metal",
-    code: `// web_cad_geom — zero-import Half-Edge + Delaunay/CVT + 3D CSG/BVH + NURBS CAD
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "compiler_ssa",
-    cmdId: 73,
-    name: "Compiler, SSA & Graph Studio",
-    tag: "CFG-DOM-SSA / SCCP-GVN-LICM / REGALLOC-DAG / PEG-VM",
-    primitive: "bm_cfg_ssa + bm_ssa_opt + bm_regalloc_ls + bm_bytecode_jit + bm_peg_parser + bm_graph_algos + bm_cron_sched + bm_schema_valid",
-    wasmSize: "29.7 KB",
-    wasmBytes: "30,423 B",
-    gpuMs: "0.85 ms",
-    wgslLines: "CHK Dominators & Cytron SSA + 4-Pass Opt + LinearScan/Chaitin-Briggs + 4.5 KiB TCO VM & PEG/Graph",
-    href: "./web_compiler_ssa/",
-    tagline: "Pure-Blood compiler, graph & VM workbench — CHK dominators & Cytron-Ferrante SSA, SCCP/GVN/ADCE/LICM passes w/ 100% equivalence proof, Linear Scan vs Chaitin-Briggs regalloc + 2.0x DAG scheduler, 4.5 KiB fixed-slab TCO VM, packrat PEG parser, Tarjan/Dinic graphs, cron & JSON Schema.",
-    guarantees: "caps: [] · 0 WASM imports · 37 exports · 0.85 ms Metal",
-    code: `// web_compiler_ssa — zero-import CFG/SSA + 4-Pass Opt + RegAlloc + TCO Bytecode VM
-set_mode(0); step_studio(0.016);`
   },
   {
     id: "umbra_studio",
@@ -1488,22 +772,6 @@ let print = stage.svg(true)`
 set_mode(0); step_studio(0.016);`
   },
   {
-    id: "db_engine",
-    cmdId: 76,
-    name: "SQL & Columnar DB Studio",
-    tag: "SQL-AST / SYSTEM-R-DP / MVCC-SSI / COLUMNAR-FULLTEXT",
-    primitive: "bm_sql_parse + bm_rel_plan + bm_mvcc_txn + bm_columnar_vec + bm_fulltext_index + bm_btree_kv + bm_sql_lite + bm_json_query",
-    wasmSize: "23.8 KB",
-    wasmBytes: "24,333 B",
-    gpuMs: "0.59 ms",
-    wgslLines: "Pratt SQL+Checker + Bitmask DP Join Opt + SSI Write-Skew Abort + 0-Alloc Columnar & BM25F/B+Tree",
-    href: "./web_db_engine/",
-    tagline: "Vectorized columnar SQL, query & transactional engine workbench — Pratt SQL parser/type-checker, System-R bitmask DP join optimizer, PostgreSQL-style MVCC/SSI catching Write Skew & Phantom anomalies, 1024-row vectorized HashAgg/RadixJoin w/ RLE/Dict/Delta codecs, BM25F full-text, B+Tree KV & JSONPath.",
-    guarantees: "caps: [] · 0 WASM imports · 18 exports · 23.8 KB · 0.59 ms Metal",
-    code: `// web_db_engine — zero-import SQL AST + System-R DP + MVCC/SSI + Vectorized Columnar
-set_mode(0); step_studio(0.016);`
-  },
-  {
     id: "history_studio",
     cmdId: 77,
     name: "Survey History",
@@ -1523,22 +791,6 @@ let after = bm_map_time.Acquisition {
     year: 2007u32, month: 7u32, day: 5u32
 }
 let days = bm_map_time.elapsed(before, after)`
-  },
-  {
-    id: "codec_lab",
-    cmdId: 78,
-    name: "Codec Lab Studio",
-    tag: "LZ77-DP / rANS-tANS / SA-IS-BWT / WAVELET-CDF",
-    primitive: "bm_lz_match + bm_ans_entropy + bm_bwt_mtf + bm_wavelet_codec",
-    wasmSize: "28.3 KB",
-    wasmBytes: "28,999 B",
-    gpuMs: "1.18 ms",
-    wgslLines: "Optimal-DP LZ77 + rANS4/tANS (<0.05 b/sym H) + O(n) SA-IS BWT+MTF + Prefix-Truncatable CDF 5/3 & 9/7",
-    href: "./web_codec_lab/",
-    tagline: "Zero-alloc lossless & wavelet compression workbench — Greedy/Lazy/OptimalDp LZ77 with pre-trained dict boost (>2x), 32-bit rANS4/tANS/Order-1 within <0.05 b/sym of Shannon H(X) (>2x-3x vs Huffman), O(n) SA-IS BWT+MTF+RLE0 (Fibonacci 2-run theorem, >85-90% MTF zeros), and 2D Mallat CDF 5/3 (0-err lossless) & CDF 9/7 progressive bitplane codec.",
-    guarantees: "caps: [] · 0 WASM imports · 19 exports · 28.3 KB · 1.18 ms Metal",
-    code: `// web_codec_lab — zero-import LZ77-DP + rANS/tANS + BWT/MTF + CDF 5/3 & 9/7 Wavelet
-set_mode(0); step_studio(0.016);`
   },
   {
     id: "field_studies",
@@ -1710,70 +962,6 @@ let stats = window.envelope(t, v, mut bins)`
     tagline: "Bow a metal plate and watch sand gather where it stands still. Press a finger down to change the pattern, or sweep the tone through the resonances.",
     guarantees: "Runs in the browser",
     code: `blood --frozen test bm_sparse_csr`
-  },
-  {
-    id: "bayes_causal",
-    cmdId: 81,
-    name: "Bayes + Causal Studio",
-    tag: "UKF-PF-RTS / BOCPD-PELT / HMC-NUTS / PEARL-DAG",
-    primitive: "bm_kalman_pf + bm_changepoint + bm_mcmc_hmc + bm_causal_dag",
-    wasmSize: "31.3 KB",
-    wasmBytes: "32,084 B",
-    gpuMs: "0.77 ms",
-    wgslLines: "UKF/SIR-PF/RTS (>=2.2x MSE) + BOCPD/Bit-Exact PELT + Symplectic HMC/NUTS + Pearl do-Calculus AIPW",
-    href: "./web_bayes_causal/",
-    tagline: "Zero-alloc Bayesian inference, time-series & Pearl causal workbench — Merwe UKF, RTS backward smoother (>=2.2x MSE cut) & Kitagawa-Gordon SIR Particle Filter, Adams-MacKay BOCPD + bit-exact PELT + >=90% split conformal intervals, Symplectic Leapfrog HMC/NUTS + 4-chain Split-Rhat (<1.05), and 64-node Bayes-Ball d-separation resolving Simpson's Paradox via Backdoor/Frontdoor/Doubly-Robust AIPW.",
-    guarantees: "caps: [] · 0 WASM imports · 17 exports · 31.3 KB · 0.77 ms Metal",
-    code: `// web_bayes_causal — zero-import UKF/PF + BOCPD/PELT + HMC/NUTS + Pearl Causal DAG
-set_mode(0); step_studio(0.016);`
-  },
-  {
-    id: "sim_reliability",
-    cmdId: 82,
-    name: "Sim + Reliability Studio",
-    tag: "DES-FEL / JACKSON-MVA / GSPN-CTMC / FTA-WEIBULL",
-    primitive: "bm_des_sim + bm_queue_net + bm_petri_net + bm_reliability_ft",
-    wasmSize: "27.8 KB",
-    wasmBytes: "28,437 B",
-    gpuMs: "0.45 ms",
-    wgslLines: "Zero-Alloc DES FEL + Jackson/MVA Queueing + GSPN/CTMC Uniformization + MOCUS Fault Tree/Weibull/Markov",
-    href: "./web_sim_reliability/",
-    tagline: "Zero-alloc discrete-event simulation, queueing networks, stochastic Petri nets & reliability workbench — indexed min-heap FEL & 95% Student-t batch-means CIs, overflow-free Erlang-B/C, 5-node Jackson open & exact Gordon-Newell Closed MVA with ABA/BJB bounds, GSPN vanishing-state elimination & CTMC uniformization, and exact 5-component bridge Fault Tree MOCUS MCS, Birnbaum/FV/RAW importance, Weibull median-rank fit & Markov 2-of-3 availability.",
-    guarantees: "caps: [] · 0 WASM imports · 41 exports · 27.8 KB · 0.45 ms Metal",
-    code: `// web_sim_reliability — zero-import DES + Jackson/MVA + GSPN/CTMC + Fault Tree
-set_stage(0); step(16.0);`
-  },
-  {
-    id: "channel_code",
-    cmdId: 83,
-    name: "Channel Code Studio",
-    tag: "LDPC-BP / POLAR-SCL / TURBO-EXIT / FOUNTAIN-LT",
-    primitive: "bm_ldpc_bp + bm_polar_code + bm_turbo_bcjr + bm_rateless_lt",
-    wasmSize: "31.5 KB",
-    wasmBytes: "32,221 B",
-    gpuMs: "0.53 ms",
-    wgslLines: "Zero-Alloc QC-LDPC Layered BP + 5G-NR Polar CA-SCL + LTE Turbo BCJR EXIT Chart + Raptor-Lite GF(2) Fountain",
-    href: "./web_channel_code/",
-    tagline: "Zero-alloc capacity-approaching channel coding & rateless fountain workbench — QC-LDPC Tanner bipartite graph with Flooding Sum-Product / NMS / Row-Serial Layered BP, Arikan N=256 Bhattacharyya channel polarization & CRC-11 CA-SCL list decoding, 3GPP LTE 8-state RSC Turbo BCJR Log-MAP with live EXIT Chart tunnel staircase, and Raptor-Lite Robust Soliton peeling + GF(2) inactivation recovering 40% burst erasures at <5% overhead.",
-    guarantees: "caps: [] · 0 WASM imports · 43 exports · 31.5 KB · 0.53 ms Metal",
-    code: `// web_channel_code — zero-import LDPC BP + Polar CA-SCL + Turbo BCJR + Fountain LT
-set_stage(0); step(16.0);`
-  },
-  {
-    id: "manifold_opt",
-    cmdId: 84,
-    name: "Manifold Opt Studio",
-    tag: "IPM-QP / LORENTZ-ADMM / GOMORY-MIP / MINCOST-FLOW",
-    primitive: "bm_ipm_qp + bm_admm_cone + bm_mip_bnb + bm_mincost_flow",
-    wasmSize: "31.8 KB",
-    wasmBytes: "32,608 B",
-    gpuMs: "2.17 ms",
-    wgslLines: "Full-Bleed 3D Raymarched Optical Sculptures (WebGL2 + MSL Bloom/ACES) · Interactive 3D Sculpting · Zero-Alloc Solvers",
-    href: "./web_manifold_opt/",
-    tagline: "Full-bleed 3D raymarched optical instrument for convex, conic, integer & network optimization — Mehrotra interior-point central path descending a translucent glass paraboloid, refractive Lorentz ice-cone snapping Moreau orthogonal beams via ADMM, Gomory laser planes shearing a floating crystal MILP polytope, and glowing Johnson-potential min-cost flow conduits + Hungarian loom. Drag to orbit; Shift+Drag to sculpt live.",
-    guarantees: "caps: [] · 0 WASM imports · 42 exports · 31.8 KB · 2.17 ms Metal · WebGL2",
-    code: `// web_manifold_opt — 3D raymarched IPM QP + Lorentz ADMM + Gomory MILP + Min-Cost Flow
-set_stage(0); set_sculpt(0.5, 0.5); step(16.0);`
   },
   {
     id: "visual_craft",

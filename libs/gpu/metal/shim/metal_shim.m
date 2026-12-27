@@ -108,7 +108,8 @@ int32_t bm_device_supports_family(uint64_t device, uint32_t family) {
         case 6: f = MTLGPUFamilyApple7; break;
         case 7: f = MTLGPUFamilyApple8; break;
         case 8: f = MTLGPUFamilyApple9; break;
-        case 9: f = MTLGPUFamilyApple10; break;
+        // SDKs before macOS 26 do not name these two
+        case 9: f = (MTLGPUFamily)1010; break;
         case 10: f = (MTLGPUFamily)1011; break;
         case 11: f = MTLGPUFamilyMac2; break;
         case 12: f = MTLGPUFamilyCommon1; break;
