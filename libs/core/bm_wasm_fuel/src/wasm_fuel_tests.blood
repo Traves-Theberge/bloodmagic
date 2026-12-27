@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wasm_fuel
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn bytes_from_vec(xs: Vec<u8>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push_byte(xs[i])
+    }
+    move out
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    move out
+}
+
+priv fn must_vm(wasm_bytes: std.bytes.Bytes, cfg: FuelConfig) -> WasmVm {
+    match WasmVm.from_bytes(wasm_bytes, cfg) {
+        .Ok(vm) => vm,
+        .Err(_) => {
+            assert false
+            let empty = WasmModuleBuilder.new().build_bytes()
+            match WasmVm.from_bytes(empty, FuelConfig.default_config()) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    let types: Vec<FuncType> = []
+                    let imports: Vec<ImportFuncDef> = []
+                    let funcs: Vec<FuncCode> = []
+                    let globals: Vec<GlobalDef> = []
+                    let exports: Vec<ExportDef> = []
+                    let data: Vec<DataDef> = []
+                    let mem: Vec<u8> = []
+                    let gvals: Vec<WasmVal> = []
+                    WasmVm {
+                        module: ParsedModule {
+                            types: move types,
+                            imports: move imports,
+                            funcs: move funcs,
+                            memory: .None,
+                            globals: move globals,
+                            exports: move exports,
+                            data: move data,
+                        },
+                        config: cfg,
+                        host: HostSandbox.new(),
+                        memory: move mem,
+                        memory_pages: 0u32,
+                        memory_max_pages: 0u32,
+                        has_memory: false,
+                        globals: move gvals,
+                        fuel_remaining: 0u64,
+                        fuel_consumed: 0u64,
+                        instructions_executed: 0u64,
+                        max_call_depth_reached: 0u64,
+                        max_stack_depth_reached: 0u64,
+                        last_trap: .None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn expect_i32(rep: ExecReport, expected: i32) {
+    assert rep.ok
+    assert rep.results.len() == 1u64
+    assert match rep.results[0u64] { .I32(v) => v == expected, _ => false }
+}
+
+priv fn expect_i64(rep: ExecReport, expected: i64) {
+    assert rep.ok
+    assert rep.results.len() == 1u64
+    assert match rep.results[0u64] { .I64(v) => v == expected, _ => false }
+}
+
+priv fn expect_f32(rep: ExecReport, expected: f32) {
+    assert rep.ok
+    assert rep.results.len() == 1u64
+    assert match rep.results[0u64] { .F32(v) => std.f64.abs(v.to_f64() - expected.to_f64()) <= 1.0e-5f64, _ => false }
+}
+
+priv fn expect_f64(rep: ExecReport, expected: f64) {
+    assert rep.ok
+    assert rep.results.len() == 1u64
+    assert match rep.results[0u64] { .F64(v) => std.f64.abs(v - expected) <= 1.0e-9f64, _ => false }
+}
+
+priv fn expect_trap(rep: ExecReport, expected: TrapKind) {
+    assert !rep.ok
+    assert match rep.trap { .Some(t) => t.kind == expected, .None => false }
+}
+
+priv fn expect_parse_err(raw: std.bytes.Bytes, max_pages: u32, expected: ParseErrorKind) {
+    assert match parse_wasm_module(raw, max_pages) {
+        .Ok(_) => false,
+        .Err(e) => e.kind == expected,
+    }
+}
+
+test "1: i32 and i64 arithmetic, bitwise, shift, locals, and mutable globals" {
+    let mb = WasmModuleBuilder.new()
+    let t_ii_i = mb.add_type([.I32, .I32], [.I32])
+    let t_ll_l = mb.add_type([.I64, .I64], [.I64])
+    let t_i_i = mb.add_type([.I32], [.I32])
+    let g_acc = mb.add_global(.I32, true, .I32(10i32))
+    let g_const = mb.add_global(.I64, false, .I64(1000000000000i64))
+
+    // mix32(a, b) -> ((a + b) ^ (a << 2)) + local.tee tmp + (b >>u 1)
+    let c_mix = CodeBuilder.new()
+    c_mix.emit_local_get(0u32)
+    c_mix.emit_local_get(1u32)
+    c_mix.emit_op(OP_I32_ADD)
+    c_mix.emit_local_tee(2u32)
+    c_mix.emit_local_get(0u32)
+    c_mix.emit_i32_const(2i32)
+    c_mix.emit_op(OP_I32_SHL)
+    c_mix.emit_op(OP_I32_XOR)
+    c_mix.emit_local_get(2u32)
+    c_mix.emit_op(OP_I32_ADD)
+    c_mix.emit_local_get(1u32)
+    c_mix.emit_i32_const(1i32)
+    c_mix.emit_op(OP_I32_SHR_U)
+    c_mix.emit_op(OP_I32_ADD)
+    let f_mix = mb.add_function(t_ii_i, [.I32], c_mix)
+    mb.add_export_func("mix32", f_mix)
+
+    // bump_global(delta) -> global[0] = global[0] + delta; return global[0]
+    let c_bump = CodeBuilder.new()
+    c_bump.emit_global_get(g_acc)
+    c_bump.emit_local_get(0u32)
+    c_bump.emit_op(OP_I32_ADD)
+    c_bump.emit_global_set(g_acc)
+    c_bump.emit_global_get(g_acc)
+    let f_bump = mb.add_function(t_i_i, [], c_bump)
+    mb.add_export_func("bump_global", f_bump)
+
+    // add64(a, b) -> a * b + global[1]
+    let c_64 = CodeBuilder.new()
+    c_64.emit_local_get(0u32)
+    c_64.emit_local_get(1u32)
+    c_64.emit_op(OP_I64_MUL)
+    c_64.emit_global_get(g_const)
+    c_64.emit_op(OP_I64_ADD)
+    let f_64 = mb.add_function(t_ll_l, [], c_64)
+    mb.add_export_func("mul_plus_g64", f_64)
+
+    // bits32(x) -> clz(x) + ctz(x) + popcnt(x)
+    let c_bits = CodeBuilder.new()
+    c_bits.emit_local_get(0u32)
+    c_bits.emit_op(OP_I32_CLZ)
+    c_bits.emit_local_get(0u32)
+    c_bits.emit_op(OP_I32_CTZ)
+    c_bits.emit_op(OP_I32_ADD)
+    c_bits.emit_local_get(0u32)
+    c_bits.emit_op(OP_I32_POPCNT)
+    c_bits.emit_op(OP_I32_ADD)
+    let f_bits = mb.add_function(t_i_i, [], c_bits)
+    mb.add_export_func("bits32", f_bits)
+
+    let vm = must_vm(mb.build_bytes(), FuelConfig.default_config())
+    // a=7, b=6 => a+b=13, a<<2=28, 13^28=17, 17+13=30, 6>>1=3 => 33
+    expect_i32(invoke_export(mut vm, "mix32", [.I32(7i32), .I32(6i32)], 1000u64), 33i32)
+    expect_i32(invoke_export(mut vm, "bump_global", [.I32(5i32)], 1000u64), 15i32)
+    expect_i32(invoke_export(mut vm, "bump_global", [.I32(27i32)], 1000u64), 42i32)
+    assert match vm.global_value(g_acc) { .Some(.I32(42i32)) => true, _ => false }
+    expect_i64(invoke_export(mut vm, "mul_plus_g64", [.I64(3000i64), .I64(-4000i64)], 1000u64), 999988000000i64)
+    // 0x000000f0 => clz=24, ctz=4, popcnt=4 => 32
+    expect_i32(invoke_export(mut vm, "bits32", [.I32(0x000000f0i32)], 1000u64), 32i32)
+}
+
+test "2: f32 and f64 arithmetic, comparisons, select, drop, and conversions" {
+    let mb = WasmModuleBuilder.new()
+    let t_ff_f = mb.add_type([.F32, .F32], [.F32])
+    let t_dd_d = mb.add_type([.F64, .F64], [.F64])
+    let t_dd_i = mb.add_type([.F64, .F64], [.I32])
+
+    // hypot32(a, b) -> sqrt(a*a + b*b)
+    let c_hyp = CodeBuilder.new()
+    c_hyp.emit_local_get(0u32)
+    c_hyp.emit_local_get(0u32)
+    c_hyp.emit_op(OP_F32_MUL)
+    c_hyp.emit_local_get(1u32)
+    c_hyp.emit_local_get(1u32)
+    c_hyp.emit_op(OP_F32_MUL)
+    c_hyp.emit_op(OP_F32_ADD)
+    c_hyp.emit_op(OP_F32_SQRT)
+    let f_hyp = mb.add_function(t_ff_f, [], c_hyp)
+    mb.add_export_func("hypot32", f_hyp)
+
+    // f64_ops(a, b) -> max(abs(a), neg(b)) + (a / b)
+    let c_d = CodeBuilder.new()
+    c_d.emit_local_get(0u32)
+    c_d.emit_op(OP_F64_ABS)
+    c_d.emit_local_get(1u32)
+    c_d.emit_op(OP_F64_NEG)
+    c_d.emit_op(OP_F64_MAX)
+    c_d.emit_local_get(0u32)
+    c_d.emit_local_get(1u32)
+    c_d.emit_op(OP_F64_DIV)
+    c_d.emit_op(OP_F64_ADD)
+    let f_d = mb.add_function(t_dd_d, [], c_d)
+    mb.add_export_func("f64_ops", f_d)
+
+    // cmp_select(a, b) -> select(100, 200, a < b), with a dropped decoy value
+    let c_cmp = CodeBuilder.new()
+    c_cmp.emit_i32_const(999i32)
+    c_cmp.emit_op(OP_DROP)
+    c_cmp.emit_i32_const(100i32)
+    c_cmp.emit_i32_const(200i32)
+    c_cmp.emit_local_get(0u32)
+    c_cmp.emit_local_get(1u32)
+    c_cmp.emit_op(OP_F64_LT)
+    c_cmp.emit_op(OP_SELECT)
+    let f_cmp = mb.add_function(t_dd_i, [], c_cmp)
+    mb.add_export_func("cmp_select", f_cmp)
+
+    let vm = must_vm(mb.build_bytes(), FuelConfig.default_config())
+    expect_f32(invoke_export(mut vm, "hypot32", [.F32(3.0f32), .F32(4.0f32)], 1000u64), 5.0f32)
+    // a=-8.0, b=2.0 => max(8.0, -2.0) + (-4.0) = 4.0
+    expect_f64(invoke_export(mut vm, "f64_ops", [.F64(-8.0f64), .F64(2.0f64)], 1000u64), 4.0f64)
+    expect_i32(invoke_export(mut vm, "cmp_select", [.F64(1.5f64), .F64(2.5f64)], 1000u64), 100i32)
+    expect_i32(invoke_export(mut vm, "cmp_select", [.F64(3.5f64), .F64(2.5f64)], 1000u64), 200i32)
+    // NaN < 1.0 is false => selects 200
+    expect_i32(invoke_export(mut vm, "cmp_select", [.F64(std.f64.NAN), .F64(1.0f64)], 1000u64), 200i32)
+}
+
+test "3: structured control flow (block/loop/if/else/br_if) iterative factorial and Fibonacci" {
+    let mb = WasmModuleBuilder.new()
+    let t_i_i = mb.add_type([.I32], [.I32])
+
+    // fact(n): local 0 = n, local 1 = acc
+    let c_fact = CodeBuilder.new()
+    c_fact.emit_i32_const(1i32)
+    c_fact.emit_local_set(1u32)
+    c_fact.emit_block(.Empty)
+    c_fact.emit_loop(.Empty)
+    c_fact.emit_local_get(0u32)
+    c_fact.emit_i32_const(1i32)
+    c_fact.emit_op(OP_I32_LE_S)
+    c_fact.emit_br_if(1u32)
+    c_fact.emit_local_get(1u32)
+    c_fact.emit_local_get(0u32)
+    c_fact.emit_op(OP_I32_MUL)
+    c_fact.emit_local_set(1u32)
+    c_fact.emit_local_get(0u32)
+    c_fact.emit_i32_const(1i32)
+    c_fact.emit_op(OP_I32_SUB)
+    c_fact.emit_local_set(0u32)
+    c_fact.emit_br(0u32)
+    c_fact.emit_end()
+    c_fact.emit_end()
+    c_fact.emit_local_get(1u32)
+    let f_fact = mb.add_function(t_i_i, [.I32], c_fact)
+    mb.add_export_func("fact", f_fact)
+
+    // fib_iter(n): local 0 = n, local 1 = a (0), local 2 = b (1), local 3 = tmp
+    let c_fib = CodeBuilder.new()
+    c_fib.emit_i32_const(0i32)
+    c_fib.emit_local_set(1u32)
+    c_fib.emit_i32_const(1i32)
+    c_fib.emit_local_set(2u32)
+    c_fib.emit_block(.Empty)
+    c_fib.emit_loop(.Empty)
+    c_fib.emit_local_get(0u32)
+    c_fib.emit_op(OP_I32_EQZ)
+    c_fib.emit_br_if(1u32)
+    c_fib.emit_local_get(1u32)
+    c_fib.emit_local_get(2u32)
+    c_fib.emit_op(OP_I32_ADD)
+    c_fib.emit_local_set(3u32)
+    c_fib.emit_local_get(2u32)
+    c_fib.emit_local_set(1u32)
+    c_fib.emit_local_get(3u32)
+    c_fib.emit_local_set(2u32)
+    c_fib.emit_local_get(0u32)
+    c_fib.emit_i32_const(1i32)
+    c_fib.emit_op(OP_I32_SUB)
+    c_fib.emit_local_set(0u32)
+    c_fib.emit_br(0u32)
+    c_fib.emit_end()
+    c_fib.emit_end()
+    c_fib.emit_local_get(1u32)
+    let f_fib = mb.add_function(t_i_i, [.I32, .I32, .I32], c_fib)
+    mb.add_export_func("fib_iter", f_fib)
+
+    let vm = must_vm(mb.build_bytes(), FuelConfig.default_config())
+    expect_i32(invoke_export(mut vm, "fact", [.I32(0i32)], 10000u64), 1i32)
+    expect_i32(invoke_export(mut vm, "fact", [.I32(10i32)], 10000u64), 3628800i32)
+    expect_i32(invoke_export(mut vm, "fib_iter", [.I32(0i32)], 10000u64), 0i32)
+    expect_i32(invoke_export(mut vm, "fib_iter", [.I32(12i32)], 10000u64), 144i32)
+    expect_i32(invoke_export(mut vm, "fib_iter", [.I32(20i32)], 10000u64), 6765i32)
+}
+
+test "4: recursive call Fibonacci and call-stack overflow trap" {
+    let mb = WasmModuleBuilder.new()
+    let t_i_i = mb.add_type([.I32], [.I32])
+
+    // fib_rec(n) = if n <= 1 { n } else { fib_rec(n-1) + fib_rec(n-2) }
+    let c_rec = CodeBuilder.new()
+    c_rec.emit_local_get(0u32)
+    c_rec.emit_i32_const(1i32)
+    c_rec.emit_op(OP_I32_LE_S)
+    c_rec.emit_if(.Value(.I32))
+    c_rec.emit_local_get(0u32)
+    c_rec.emit_else()
+    c_rec.emit_local_get(0u32)
+    c_rec.emit_i32_const(1i32)
+    c_rec.emit_op(OP_I32_SUB)
+    c_rec.emit_call(0u32)
+    c_rec.emit_local_get(0u32)
+    c_rec.emit_i32_const(2i32)
+    c_rec.emit_op(OP_I32_SUB)
+    c_rec.emit_call(0u32)
+    c_rec.emit_op(OP_I32_ADD)
+    c_rec.emit_end()
+    let f_rec = mb.add_function(t_i_i, [], c_rec)
+    mb.add_export_func("fib_rec", f_rec)
+
+    // deep(n) = if n == 0 { 0 } else { deep(n-1) }
+    let c_deep = CodeBuilder.new()
+    c_deep.emit_local_get(0u32)
+    c_deep.emit_op(OP_I32_EQZ)
+    c_deep.emit_if(.Empty)
+    c_deep.emit_i32_const(0i32)
+    c_deep.emit_op(OP_RETURN)
+    c_deep.emit_end()
+    c_deep.emit_local_get(0u32)
+    c_deep.emit_i32_const(1i32)
+    c_deep.emit_op(OP_I32_SUB)
+    c_deep.emit_call(1u32)
+    let f_deep = mb.add_function(t_i_i, [], c_deep)
+    mb.add_export_func("deep", f_deep)
+
+    let cfg = FuelConfig.default_config()
+    cfg.max_call_depth = 16u64
+    let vm = must_vm(mb.build_bytes(), cfg)
+
+    let rep_fib = invoke_export(mut vm, "fib_rec", [.I32(10i32)], 100000u64)
+    expect_i32(rep_fib, 55i32)
+    assert rep_fib.max_call_depth_reached == 10u64
+
+    expect_i32(invoke_export(mut vm, "deep", [.I32(15i32)], 100000u64), 0i32)
+    expect_trap(invoke_export(mut vm, "deep", [.I32(20i32)], 100000u64), .CallStackOverflow)
+}
+
+test "5: linear memory data init, load/store/load8_u/store8, memory.grow, and OOB trap" {
+    let mb = WasmModuleBuilder.new()
+    let t_i_i = mb.add_type([.I32], [.I32])
+    let t_ii_v = mb.add_type([.I32, .I32], [])
+    let t_v_i = mb.add_type([], [.I32])
+
+    mb.set_memory(1u32, .Some(2u32))
+    mb.add_export_memory("memory")
+    // Data at offset 16: [0x78, 0x56, 0x34, 0x12] => i32 0x12345678
+    mb.add_data(16u32, bytes_from_vec([0x78u8, 0x56u8, 0x34u8, 0x12u8]))
+
+    // load32(addr)
+    let c_ld = CodeBuilder.new()
+    c_ld.emit_local_get(0u32)
+    c_ld.emit_mem_op(OP_I32_LOAD, 2u32, 0u32)
+    let f_ld = mb.add_function(t_i_i, [], c_ld)
+    mb.add_export_func("load32", f_ld)
+
+    // store32(addr, val)
+    let c_st = CodeBuilder.new()
+    c_st.emit_local_get(0u32)
+    c_st.emit_local_get(1u32)
+    c_st.emit_mem_op(OP_I32_STORE, 2u32, 0u32)
+    let f_st = mb.add_function(t_ii_v, [], c_st)
+    mb.add_export_func("store32", f_st)
+
+    // store8_load8u(addr, val)
+    let c_b8 = CodeBuilder.new()
+    c_b8.emit_local_get(0u32)
+    c_b8.emit_local_get(1u32)
+    c_b8.emit_mem_op(OP_I32_STORE8, 0u32, 0u32)
+    c_b8.emit_local_get(0u32)
+    c_b8.emit_mem_op(OP_I32_LOAD8_U, 0u32, 0u32)
+    let t_ii_i = mb.add_type([.I32, .I32], [.I32])
+    let f_b8 = mb.add_function(t_ii_i, [], c_b8)
+    mb.add_export_func("store8_load8u", f_b8)
+
+    // mem_size()
+    let c_ms = CodeBuilder.new()
+    c_ms.emit_memory_size()
+    let f_ms = mb.add_function(t_v_i, [], c_ms)
+    mb.add_export_func("mem_size", f_ms)
+
+    // mem_grow(delta)
+    let c_mg = CodeBuilder.new()
+    c_mg.emit_local_get(0u32)
+    c_mg.emit_memory_grow()
+    let f_mg = mb.add_function(t_i_i, [], c_mg)
+    mb.add_export_func("mem_grow", f_mg)
+
+    let cfg = FuelConfig.default_config()
+    cfg.memory_grow_per_page_cost = 50u64
+    let vm = must_vm(mb.build_bytes(), cfg)
+
+    expect_i32(invoke_export(mut vm, "load32", [.I32(16i32)], 1000u64), 0x12345678i32)
+    assert invoke_export(mut vm, "store32", [.I32(64i32), .I32(-123456i32)], 1000u64).ok
+    expect_i32(invoke_export(mut vm, "load32", [.I32(64i32)], 1000u64), -123456i32)
+    expect_i32(invoke_export(mut vm, "store8_load8u", [.I32(100i32), .I32(0x1fdu32.to_i32())], 1000u64), 0xfdi32)
+    expect_i32(invoke_export(mut vm, "mem_size", [], 1000u64), 1i32)
+
+    // Out of bounds at end of 1 page (65536 bytes): 65533 + 4 > 65536
+    expect_trap(invoke_export(mut vm, "load32", [.I32(65533i32)], 1000u64), .MemoryOutOfBounds)
+
+    // Grow by 1 page: returns previous size (1), charges memory_grow_per_page_cost (50) + op cost
+    let rep_grow = invoke_export(mut vm, "mem_grow", [.I32(1i32)], 1000u64)
+    expect_i32(rep_grow, 1i32)
+    assert rep_grow.memory_pages == 2u32
+    assert rep_grow.fuel_consumed == 52u64
+    // Now address 65536 is valid
+    assert invoke_export(mut vm, "store32", [.I32(65536i32), .I32(777i32)], 1000u64).ok
+    expect_i32(invoke_export(mut vm, "load32", [.I32(65536i32)], 1000u64), 777i32)
+
+    // Growing past max_pages=2 returns -1 cleanly without trapping
+    expect_i32(invoke_export(mut vm, "mem_grow", [.I32(1i32)], 1000u64), -1i32)
+    // Out of bounds past 2 pages still traps
+    expect_trap(invoke_export(mut vm, "load32", [.I32(131072i32)], 1000u64), .MemoryOutOfBounds)
+}
+
+test "6: infinite loop deterministic OutOfFuel halt and custom FuelConfig costs" {
+    let mb = WasmModuleBuilder.new()
+    let t_v_v = mb.add_type([], [])
+
+    // spin(): loop { br 0 }
+    let c_spin = CodeBuilder.new()
+    c_spin.emit_loop(.Empty)
+    c_spin.emit_br(0u32)
+    c_spin.emit_end()
+    let f_spin = mb.add_function(t_v_v, [], c_spin)
+    mb.add_export_func("spin", f_spin)
+
+    let cfg = FuelConfig.default_config()
+    cfg.branch_cost = 3u64
+    let vm = must_vm(mb.build_bytes(), cfg)
+
+    // Fuel budget 30: loop (3) + 9 * br (27) = 30 consumed, next br traps OutOfFuel.
+    let rep = invoke_export(mut vm, "spin", [], 30u64)
+    expect_trap(rep, .OutOfFuel)
+    assert rep.fuel_remaining == 0u64
+    assert rep.fuel_consumed == 30u64
+    assert rep.instructions_executed == 10u64
+
+    // Zero fuel halts immediately with 0 instructions executed.
+    let rep0 = invoke_export(mut vm, "spin", [], 0u64)
+    expect_trap(rep0, .OutOfFuel)
+    assert rep0.instructions_executed == 0u64
+}
+
+test "7: divide-by-zero, signed division overflow, and unreachable traps" {
+    let mb = WasmModuleBuilder.new()
+    let t_ii_i = mb.add_type([.I32, .I32], [.I32])
+    let t_ll_l = mb.add_type([.I64, .I64], [.I64])
+    let t_v_v = mb.add_type([], [])
+
+    let c_divs = CodeBuilder.new()
+    c_divs.emit_local_get(0u32)
+    c_divs.emit_local_get(1u32)
+    c_divs.emit_op(OP_I32_DIV_S)
+    mb.add_export_func("div_s", mb.add_function(t_ii_i, [], c_divs))
+
+    let c_rems = CodeBuilder.new()
+    c_rems.emit_local_get(0u32)
+    c_rems.emit_local_get(1u32)
+    c_rems.emit_op(OP_I32_REM_S)
+    mb.add_export_func("rem_s", mb.add_function(t_ii_i, [], c_rems))
+
+    let c_div64 = CodeBuilder.new()
+    c_div64.emit_local_get(0u32)
+    c_div64.emit_local_get(1u32)
+    c_div64.emit_op(OP_I64_DIV_S)
+    mb.add_export_func("div64_s", mb.add_function(t_ll_l, [], c_div64))
+
+    let c_unr = CodeBuilder.new()
+    c_unr.emit_op(OP_UNREACHABLE)
+    mb.add_export_func("trap_now", mb.add_function(t_v_v, [], c_unr))
+
+    let vm = must_vm(mb.build_bytes(), FuelConfig.default_config())
+    let i32_min = -2147483647i32 - 1i32
+    let i64_min = -9223372036854775807i64 - 1i64
+
+    expect_trap(invoke_export(mut vm, "div_s", [.I32(10i32), .I32(0i32)], 100u64), .DivByZero)
+    expect_trap(invoke_export(mut vm, "div_s", [.I32(i32_min), .I32(-1i32)], 100u64), .IntOverflow)
+    expect_i32(invoke_export(mut vm, "rem_s", [.I32(i32_min), .I32(-1i32)], 100u64), 0i32)
+    expect_trap(invoke_export(mut vm, "rem_s", [.I32(7i32), .I32(0i32)], 100u64), .DivByZero)
+    expect_trap(invoke_export(mut vm, "div64_s", [.I64(i64_min), .I64(-1i64)], 100u64), .IntOverflow)
+    expect_trap(invoke_export(mut vm, "div64_s", [.I64(1i64), .I64(0i64)], 100u64), .DivByZero)
+    expect_trap(invoke_export(mut vm, "trap_now", [], 100u64), .Unreachable)
+}
+
+test "8: malformed binary rejection (header, LEB128, sections, indices, memory caps)" {
+    // Truncated header
+    expect_parse_err(bytes_from_vec([0x00u8, 0x61u8, 0x73u8]), 16u32, .UnexpectedEof)
+    // Bad magic
+    expect_parse_err(bytes_from_vec([0x01u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]), 16u32, .BadMagic)
+    // Unsupported version (2)
+    expect_parse_err(bytes_from_vec([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]), 16u32, .UnsupportedVersion)
+    // Unknown section id (99)
+    expect_parse_err(bytes_from_vec([0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 99u8, 0x00u8]), 16u32, .UnknownSectionId)
+    // Malformed LEB128 (6 continuation bytes for section size)
+    expect_parse_err(bytes_from_vec([
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8,
+    ]), 16u32, .MalformedLeb128)
+    // Truncated section payload
+    expect_parse_err(bytes_from_vec([
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x05u8, 0x01u8,
+    ]), 16u32, .UnexpectedEof)
+    // Oversized memory limits exceeding max_pages cap (min=8, cap=4)
+    let mb_mem = WasmModuleBuilder.new()
+    mb_mem.set_memory(8u32, .Some(16u32))
+    expect_parse_err(mb_mem.build_bytes(), 4u32, .MemoryLimitExceeded)
+    // Invalid limits min > max
+    let mb_bad_lim = WasmModuleBuilder.new()
+    mb_bad_lim.set_memory(5u32, .Some(2u32))
+    expect_parse_err(mb_bad_lim.build_bytes(), 16u32, .InvalidLimits)
+    // Out-of-bounds type index in function section
+    let mb_bad_type = WasmModuleBuilder.new()
+    let c_empty = CodeBuilder.new()
+    let _ = mb_bad_type.add_function(9u32, [], c_empty)
+    expect_parse_err(mb_bad_type.build_bytes(), 16u32, .TypeIndexOutOfBounds)
+    // Out-of-bounds local index
+    let mb_bad_loc = WasmModuleBuilder.new()
+    let t0 = mb_bad_loc.add_type([], [.I32])
+    let c_bl = CodeBuilder.new()
+    c_bl.emit_local_get(3u32)
+    let _ = mb_bad_loc.add_function(t0, [], c_bl)
+    expect_parse_err(mb_bad_loc.build_bytes(), 16u32, .LocalIndexOutOfBounds)
+    // Out-of-bounds call func index
+    let mb_bad_call = WasmModuleBuilder.new()
+    let t1 = mb_bad_call.add_type([], [])
+    let c_bc = CodeBuilder.new()
+    c_bc.emit_call(42u32)
+    let _ = mb_bad_call.add_function(t1, [], c_bc)
+    expect_parse_err(mb_bad_call.build_bytes(), 16u32, .FuncIndexOutOfBounds)
+    // Immutable global.set rejected
+    let mb_immut = WasmModuleBuilder.new()
+    let t2 = mb_immut.add_type([], [])
+    let g0 = mb_immut.add_global(.I32, false, .I32(1i32))
+    let c_ig = CodeBuilder.new()
+    c_ig.emit_i32_const(2i32)
+    c_ig.emit_global_set(g0)
+    let _ = mb_immut.add_function(t2, [], c_ig)
+    expect_parse_err(mb_immut.build_bytes(), 16u32, .ImmutableGlobalSet)
+}
+
+test "9: pure HostSandbox stdin/stdout/stderr/args with zero OS syscalls and JSON execution receipt" {
+    let mb = WasmModuleBuilder.new()
+    let t_ii_i = mb.add_type([.I32, .I32], [.I32])
+    let t_v_i = mb.add_type([], [.I32])
+
+    let f_read = mb.add_import_func("env", "read_stdin", t_ii_i)
+    let f_out = mb.add_import_func("env", "write_stdout", t_ii_i)
+    let f_err = mb.add_import_func("env", "write_stderr", t_ii_i)
+    let f_argc = mb.add_import_func("env", "arg_count", t_v_i)
+
+    mb.set_memory(1u32, .Some(1u32))
+    mb.add_data(256u32, bytes_from_str("warn:demo"))
+
+    // run(): n = read_stdin(0, 64); write_stdout(0, n); write_stderr(256, 9); return n + arg_count()
+    let c_run = CodeBuilder.new()
+    c_run.emit_i32_const(0i32)
+    c_run.emit_i32_const(64i32)
+    c_run.emit_call(f_read)
+    c_run.emit_local_tee(0u32)
+    c_run.emit_i32_const(0i32)
+    c_run.emit_local_get(0u32)
+    c_run.emit_call(f_out)
+    c_run.emit_op(OP_DROP)
+    c_run.emit_i32_const(256i32)
+    c_run.emit_i32_const(9i32)
+    c_run.emit_call(f_err)
+    c_run.emit_op(OP_DROP)
+    c_run.emit_local_get(0u32)
+    c_run.emit_call(f_argc)
+    c_run.emit_op(OP_I32_ADD)
+    let f_run = mb.add_function(t_v_i, [.I32], c_run)
+    mb.add_export_func("run", f_run)
+
+    let sb = HostSandbox.with_input("hello-wasm", ["prog", "--fast"])
+    let vm = match WasmVm.from_bytes_with_host(mb.build_bytes(), FuelConfig.default_config(), sb) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rep = invoke_export(mut vm, "run", [], 10000u64)
+    expect_i32(rep, 12i32)
+    assert vm.host.stdout_str() == "hello-wasm"
+    assert vm.host.stderr_str() == "warn:demo"
+    assert rep.stdout_bytes == 10u64
+    assert rep.stderr_bytes == 9u64
+
+    let json = render_exec_report_json(rep)
+    assert str_contains(json, "\"ok\":true")
+    assert str_contains(json, "\"export\":\"run\"")
+    assert str_contains(json, "\"results\":[{\"type\":\"i32\",\"value\":12}]")
+    assert str_contains(json, "\"trap\":null")
+    assert str_contains(json, "\"stdout_bytes\":10")
+    assert str_contains(json, "\"stderr_bytes\":9")
+
+    // Verify trapped JSON receipt formatting too.
+    let trap_rep = invoke_export(mut vm, "missing_fn", [], 100u64)
+    expect_trap(trap_rep, .ExportNotFound)
+    let trap_json = render_exec_report_json(trap_rep)
+    assert str_contains(trap_json, "\"ok\":false")
+    assert str_contains(trap_json, "\"kind\":\"export_not_found\"")
+}
+
+test "10: export validation errors and value stack overflow trap" {
+    let mb = WasmModuleBuilder.new()
+    let t_i_i = mb.add_type([.I32], [.I32])
+    mb.set_memory(1u32, .Some(1u32))
+    mb.add_export_memory("mem")
+
+    // push_five(x): pushes 5 constants without popping, overflowing a tiny stack limit.
+    let c_p = CodeBuilder.new()
+    c_p.emit_local_get(0u32)
+    c_p.emit_i32_const(1i32)
+    c_p.emit_i32_const(2i32)
+    c_p.emit_i32_const(3i32)
+    c_p.emit_i32_const(4i32)
+    c_p.emit_op(OP_I32_ADD)
+    c_p.emit_op(OP_I32_ADD)
+    c_p.emit_op(OP_I32_ADD)
+    c_p.emit_op(OP_I32_ADD)
+    mb.add_export_func("push_five", mb.add_function(t_i_i, [], c_p))
+
+    let cfg = FuelConfig.default_config()
+    cfg.max_stack_depth = 3u64
+    let vm = must_vm(mb.build_bytes(), cfg)
+
+    expect_trap(invoke_export(mut vm, "mem", [], 100u64), .ExportNotFunction)
+    expect_trap(invoke_export(mut vm, "push_five", [], 100u64), .ArgCountMismatch)
+    expect_trap(invoke_export(mut vm, "push_five", [.I64(1i64)], 100u64), .ArgTypeMismatch)
+    expect_trap(invoke_export(mut vm, "push_five", [.I32(1i32)], 100u64), .ValueStackOverflow)
+}
+
+test "11: property: randomized arithmetic and fuel budgets are deterministic" {
+    let mb = WasmModuleBuilder.new()
+    let t_ii_i = mb.add_type([.I32, .I32], [.I32])
+    let t_v_v = mb.add_type([], [])
+
+    let c_lin = CodeBuilder.new()
+    c_lin.emit_local_get(0u32)
+    c_lin.emit_local_get(1u32)
+    c_lin.emit_op(OP_I32_MUL)
+    c_lin.emit_local_get(0u32)
+    c_lin.emit_op(OP_I32_ADD)
+    c_lin.emit_local_get(1u32)
+    c_lin.emit_op(OP_I32_SUB)
+    mb.add_export_func("lin", mb.add_function(t_ii_i, [], c_lin))
+
+    let c_inf = CodeBuilder.new()
+    c_inf.emit_loop(.Empty)
+    c_inf.emit_br(0u32)
+    c_inf.emit_end()
+    mb.add_export_func("inf", mb.add_function(t_v_v, [], c_inf))
+
+    let wasm_bytes = mb.build_bytes()
+    verify.property(seed: 20261227u64, trials: 80u64, name: "wasm_fuel_deterministic_arith_and_halt") { mut rng =>
+        let a = (rng.pick(2001u64).to_i64() - 1000i64).to_i32()
+        let b = (rng.pick(2001u64).to_i64() - 1000i64).to_i32()
+        let budget = 1u64 + rng.pick(200u64)
+        let vm = match WasmVm.from_bytes(wasm_bytes, FuelConfig.default_config()) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let r1 = invoke_export(mut vm, "lin", [.I32(a), .I32(b)], 1000u64)
+        let arith_ok = r1.ok && r1.results.len() == 1u64 &&
+            WasmVal.bit_equals(r1.results[0u64], .I32(a * b + a - b))
+        let r2 = invoke_export(mut vm, "inf", [], budget)
+        let halt_ok = !r2.ok && r2.fuel_remaining == 0u64 && r2.fuel_consumed == budget &&
+            match r2.trap { .Some(t) => t.kind == .OutOfFuel, .None => false }
+        arith_ok && halt_ok
+    }
+}
