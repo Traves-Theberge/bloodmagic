@@ -501,3 +501,146 @@ test "bm_postfx MSL split UI composite preserves sRGB text accuracy against AgX 
         ()
     }
 }
+
+test "bm_postfx MSL v5 painterly shading stdlib executes cleanly on Metal GPU" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let src = std.bytes.Bytes.with_capacity(bm_postfx.MSL_POSTFX_LIB.len() + 2048u64)
+        src.push_str(bm_postfx.MSL_POSTFX_LIB)
+        src.push_str("""
+
+kernel void test_v5_stdlib_eval(
+    device float4* out [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= 16u || gid.y >= 16u) return;
+    float2 uv = float2((float(gid.x) + 0.5f) / 16.0f, (float(gid.y) + 0.5f) / 16.0f);
+    uint base = (gid.y * 16u + gid.x) * 5u;
+    float3 cloth = bm_cloth_fold_normal(uv, float2(0.1f, 1.0f), 8.0f, 1.2f, 0.4f);
+    float brush = bm_painterly_brush(uv, float2(0.8f, 0.6f), 6.0f, 0.8f);
+    float2 hair = bm_hair_strand_aniso(uv, float2(0.2f, 1.0f), float3(0.0f, 0.0f, 1.0f), float3(0.35f, 0.25f, 0.90f), 0.05f, 1.7f);
+    float2 cloud = bm_volumetric_cloud_layer(uv, float2(0.65f, 0.35f), 1.3f, 0.62f, 0.8f);
+    float charcoal = bm_charcoal_grain(uv, 0.5f, 10.0f);
+    float3 sss0 = bm_sss_wrap(0.0f, 0.55f, float3(0.95f, 0.28f, 0.14f), 0.2f);
+    float2 rib_c = bm_calligraphy_ribbon(float2(0.5f, 0.375f), float2(0.1f, 0.2f), float2(0.5f, 0.55f), float2(0.9f, 0.2f), 0.06f, 0.04f, 0.7f);
+    float2 rib_f = bm_calligraphy_ribbon(float2(2.5f, 2.5f), float2(0.1f, 0.2f), float2(0.5f, 0.55f), float2(0.9f, 0.2f), 0.06f, 0.04f, 0.7f);
+    out[base + 0u] = float4(cloth, brush);
+    out[base + 1u] = float4(hair, cloud);
+    out[base + 2u] = float4(charcoal, sss0);
+    out[base + 3u] = float4(rib_c, rib_f);
+    out[base + 4u] = float4(
+        bm_sss_wrap(0.0f, 0.0f, float3(0.95f, 0.28f, 0.14f), 0.0f).x,
+        bm_sss_wrap(1.0f, 0.55f, float3(0.95f, 0.28f, 0.14f), 0.0f).x,
+        bm_sss_wrap(-1.0f, 1.0f, float3(0.95f, 0.28f, 0.14f), 0.0f).x,
+        bm_sss_wrap(0.0f, 0.55f, float3(0.95f, 0.28f, 0.14f), 0.8f).x
+    );
+}
+""")
+        let src_str = match (try { src.into_str()? }) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert false
+                ""
+            }
+        }
+        let lib = dev.new_library(src_str)?
+        defer lib.close()
+        let fn_k = lib.new_function("test_v5_stdlib_eval")?
+        defer fn_k.close()
+        let pipe = dev.new_pipeline(fn_k)?
+        defer pipe.close()
+        let out_buf = dev.new_buffer(256u64 * 5u64 * 16u64)?
+        defer out_buf.close()
+
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(pipe)?
+        enc.set_buffers(0, [out_buf.at(0)])?
+        enc.dispatch_threads(16, 16, 1, 8, 8, 1)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let px: [f32; 5120] = [0.0; 5120]
+        out_buf.read_f32(0, mut px)?
+        for i in 0u64..5120u64 {
+            assert std.f32.is_finite(px[i])
+        }
+
+        let cloth_x_min: f32 = 10.0f32
+        let cloth_x_max: f32 = -10.0f32
+        let brush_min: f32 = 10.0f32
+        let brush_max: f32 = -10.0f32
+        let hair_a_min: f32 = 10.0f32
+        let hair_a_max: f32 = -10.0f32
+        let hair_s_min: f32 = 10.0f32
+        let hair_s_max: f32 = -10.0f32
+        let cloud_d_min: f32 = 10.0f32
+        let cloud_d_max: f32 = -10.0f32
+        let cloud_r_min: f32 = 10.0f32
+        let cloud_r_max: f32 = -10.0f32
+        let char_min: f32 = 10.0f32
+        let char_max: f32 = -10.0f32
+
+        for p in 0u64..256u64 {
+            let b = p * 20u64
+            let cx = px[b + 0u64]
+            let cy = px[b + 1u64]
+            let cz = px[b + 2u64]
+            let br = px[b + 3u64]
+            let ha = px[b + 4u64]
+            let hs = px[b + 5u64]
+            let cd = px[b + 6u64]
+            let cr = px[b + 7u64]
+            let cg = px[b + 8u64]
+
+            let nlen = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+            assert nlen > 0.999f32 && nlen < 1.001f32 && cz > 0.0f32
+            assert br >= 0.0f32 && br <= 1.0f32
+            assert ha >= 0.0f32 && ha <= 1.0f32 && hs >= 0.0f32 && hs <= 2.0f32
+            assert cd >= 0.0f32 && cd <= 1.0f32 && cr >= 0.0f32 && cr <= 4.0f32
+            assert cg >= 0.0f32 && cg <= 1.0f32
+
+            if cx < cloth_x_min { cloth_x_min = cx }
+            if cx > cloth_x_max { cloth_x_max = cx }
+            if br < brush_min { brush_min = br }
+            if br > brush_max { brush_max = br }
+            if ha < hair_a_min { hair_a_min = ha }
+            if ha > hair_a_max { hair_a_max = ha }
+            if hs < hair_s_min { hair_s_min = hs }
+            if hs > hair_s_max { hair_s_max = hs }
+            if cd < cloud_d_min { cloud_d_min = cd }
+            if cd > cloud_d_max { cloud_d_max = cd }
+            if cr < cloud_r_min { cloud_r_min = cr }
+            if cr > cloud_r_max { cloud_r_max = cr }
+            if cg < char_min { char_min = cg }
+            if cg > char_max { char_max = cg }
+        }
+
+        assert cloth_x_max - cloth_x_min > 0.10f32
+        assert brush_max - brush_min > 0.25f32
+        assert hair_a_max - hair_a_min > 0.25f32
+        assert hair_s_max - hair_s_min > 0.05f32
+        assert cloud_d_max - cloud_d_min > 0.20f32
+        assert cloud_r_max - cloud_r_min > 0.05f32
+        assert char_max - char_min > 0.15f32
+
+        let sss_r = px[9u64]
+        let sss_g = px[10u64]
+        let sss_b = px[11u64]
+        assert sss_r > 0.25f32 && sss_r > sss_g && sss_g > sss_b && sss_b > 0.0f32 && sss_r <= 1.0f32
+        assert px[16u64] == 0.0f32
+        assert px[17u64] > 0.5f32 && px[17u64] <= 1.0f32
+        assert px[18u64] == 0.0f32
+        assert px[19u64] < sss_r
+
+        assert px[12u64] > 0.8f32 && px[13u64] < 0.0f32
+        assert px[14u64] == 0.0f32 && px[15u64] > 0.5f32
+        ()
+    }
+}
