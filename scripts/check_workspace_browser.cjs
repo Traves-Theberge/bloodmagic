@@ -119,7 +119,7 @@ async function views(p){
   await p.keyboard.insertText("West rim");await press(p,"Enter");
   const bookmarked=(await manifest(p)).datasets[1].bookmarks.at(-1);
   assert.equal(bookmarked.name,"West rim");assert.equal(bookmarked.pose.yaw,moved.pose.yaw);
-  await press(p,"3");await press(p,"]");await press(p,"n");
+  await press(p,"3");await say(p,"480 EVENTS");await press(p,"]");await press(p,"n");
   await p.keyboard.insertText("Flow measurement");await press(p,"Enter");
   assert.match(String(await download(p,"notes")),/Flow measurement/);
   await press(p,"1");await press(p,"p");await press(p,"5");

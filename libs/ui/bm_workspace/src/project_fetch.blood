@@ -1,0 +1,114 @@
+namespace bm_workspace
+
+// Indices match the immutable file table in the project host. A project
+// or shared link can name a sample but can never supply a network address.
+@derive(Copy,Eq)
+enum SampleUse { None, Select, Link, Choice, Tour }
+
+struct SampleRequest {
+    action:SampleUse=.None
+    index:u64=0
+    mask:u32=0
+    name:str=""
+    query:str=""
+    on_ready:str=""
+}
+
+fn sample_key(i:u64) -> str {
+    match i {1=>"rim",2=>"bench",3=>"trails",4=>"bedretto",_=>"campus"}
+}
+
+fn ProjectAssets.needed(a:ProjectAssets,name:str) -> u32 {
+    if name=="rim" && a.flight.is_empty() {return 16}
+    if name=="bench" && a.log.is_empty() {return 32}
+    if name=="trails" {
+        let mask=if a.route.is_empty() {64u32} else {0u32}
+        if a.terrain.is_empty() {mask+=128}
+        return mask
+    }
+    if name=="bedretto" && a.scan.is_empty() {return 256}
+    0
+}
+
+fn ProjectAssets.forget(mut a:ProjectAssets,name:str) {
+    if name=="rim" {a.flight=[]}
+    if name=="bench" {a.log=[]}
+    if name=="trails" {a.route=[];a.terrain=[]}
+    if name=="bedretto" {a.scan=[]}
+}
+
+fn Workspace.cancel_sample(mut a:Workspace) {
+    if a.loading.action==.None {return}
+    if a.loading.action!=.Tour {a.status="";a.message=""}
+    a.loading=SampleRequest {}
+    a.dirty=true
+}
+
+fn Workspace.defer_sample(mut a:Workspace,name:str,action:SampleUse,index:u64,query:str="") -> bool {
+    if !a.sparse || !a.browser {return false}
+    let mask=a.assets.needed(name)
+    if mask==0 {return false}
+    a.loading=SampleRequest {action,index,mask,name:name.clone(),query:query.clone()}
+    if action!=.Tour {
+        let label=if name=="rim" {"Crater rim"} else if name=="bench" {"Loopback"}
+            else if name=="trails" {"Mount St. Helens"} else {"Bedretto tunnel"}
+        a.say("Opening ${label}…  Esc cancels.")
+    }
+    true
+}
+
+fn Workspace.request_dataset(mut a:Workspace,index:u64) -> bool {
+    if !a.sparse || index>=a.book.project.datasets.len() {return false}
+    let .Some(k)=a.book.project.datasets[index].r#ref.builtin else {return false}
+    let name=k.clone()
+    a.defer_sample(name,.Select,index)
+}
+
+fn Workspace.supply(mut a:Workspace,i:u32,bytes:[u8]) -> bool {
+    if i<4 || i>8 || a.loading.mask==0 {return false}
+    let bit=[16u32,32,64,128,256][i.to_u64()-4]
+    if (a.loading.mask & bit)==0 {return false}
+    let valid= !bytes.is_empty() && bytes.len()<=8388608 && ((i!=4 && i!=8) || scan_header(bytes))
+    if valid {
+        if i==4 {a.assets.flight=bytes.to_vec()}
+        if i==5 {a.assets.log=bytes.to_vec()}
+        if i==6 {a.assets.route=bytes.to_vec()}
+        if i==7 {a.assets.terrain=bytes.to_vec()}
+        if i==8 {a.assets.scan=bytes.to_vec()}
+        a.loading.mask-=bit
+        if a.loading.mask!=0 {return true}
+    }
+    let job=std.mem.replace(mut a.loading,SampleRequest {})
+    a.dirty=true
+    if job.action==.Tour {
+        if !valid && !a.tour.is_empty() {a.tour[0].failed[job.index]=true}
+        return valid
+    }
+    if !valid {a.say("Sample unavailable. Select it again to retry.",true);return false}
+    if job.action==.Choice {
+        a.dialog_action(CHOICE,job.index)
+        if !a.error {return true}
+    } else if job.action==.Select {
+        if a.select(job.index) {
+            if job.on_ready!="" {a.say(job.on_ready)}
+            return true
+        }
+    } else if job.action==.Link {
+        if a.route(job.query) {return true}
+        a.say("This sample or view could not be opened.",true)
+    }
+    a.assets.forget(job.name)
+    false
+}
+
+/// The bits denote missing entries in the shared host's asset table.
+/// Standalone hosts and fully bundled workspaces never request a slot.
+pub fn Viewer.want_files(a:Viewer) -> u32 {
+    if a.workspace() {a.projects[0].loading.mask} else {0u32}
+}
+
+/// A slot can be filled once per request. An empty reply reports a
+/// download failure. Late replies cannot change another document.
+pub fn Viewer.supply(mut a:Viewer,index:u32,bytes:[u8]) -> bool {
+    a.workspace() && a.projects[0].supply(index,bytes)
+}
