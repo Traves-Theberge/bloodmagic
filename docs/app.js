@@ -725,18 +725,18 @@ step_studio(dt_ms);`
   {
     id: "ocean_vol",
     cmdId: 22,
-    name: "Ocean & Volumetric Studio",
-    primitive: "bm_water_fft + bm_mesh_ops + bm_volumetrics + bm_mcp_server",
-    wasmSize: "17.1 KB",
-    wasmBytes: "17,499 B",
-    gpuMs: "1.01 ms",
-    wgslLines: "FFT Ocean + God-Rays + Loop/QEM Arch + MCP 2024-11-05",
+    name: "Slow Water",
+    primitive: "bm_water_fft + bm_sky_atmos",
+    wasmSize: "957 KB",
+    wasmBytes: "957 KB",
+    wgslLines: "A long-exposure sea",
+    summary: "A long-exposure sea",
+    metrics: [["Waves", "JONSWAP spectrum"], ["Export", "Photograph"]],
+    preview: "./covers/ocean_vol.webp",
     href: "./web_ocean_vol/",
-    tagline: "Abyssal FFT storm ocean & Jacobian foam, twilight volumetric god-rays, subdivided sculptural arch & live MCP JSON-RPC 2.0 console.",
-    guarantees: "caps: [] · 0 WASM imports · 35 exports · 1.01 ms Metal",
-    code: `// web_ocean_vol — zero-import ocean + volumetrics + MCP
-set_wind(16.5); set_cloud_cov(0.56);
-mcp_exec("tools/list");`
+    tagline: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_water_fft`
   },
   {
     id: "terrain_audio",
@@ -1242,18 +1242,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "physics_sim",
     cmdId: 63,
-    name: "Physics Sim Studio",
-    tag: "ORBIT-J2 / 2D-FDTD / SPICE-MNA / THERMAL-FEM",
-    primitive: "bm_orbit_sgp4 + bm_fdtd_wave + bm_spice_mna + bm_thermal_fem",
-    wasmSize: "30.2 KB",
-    wasmBytes: "30,947 B",
-    gpuMs: "0.76 ms",
-    wgslLines: "RK4+J2 TLE Orbits + 2D Yee FDTD Double-Slit + SPICE Bode/Diode + 2D P1 Thermal FEM",
+    name: "One Orbit",
+    primitive: "bm_orbit_sgp4",
+    wasmSize: "1002 KB",
+    wasmBytes: "1002 KB",
+    wgslLines: "Earth and one satellite",
+    summary: "Earth and one satellite",
+    metrics: [["Try", "Drag the satellite"], ["Presets", "Molniya and others"]],
+    preview: "./covers/physics_sim.webp",
     href: "./web_physics_sim/",
-    tagline: "Scientific physics & PDE engine: NORAD TLE RK4+J2 orbital ground-track & pass radar (redacted observer), 2D Yee FDTD Maxwell waves, SPICE MNA Bode/rectifier & 2D Triangular Thermal FEM.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.76 ms Metal",
-    code: `// web_physics_sim — zero-import Orbit J2 + 2D FDTD + SPICE MNA + Thermal FEM
-set_mode(0); step_studio(0.016);`
+    tagline: "Pull a satellite off course and watch where it passes over the Earth. Gravity includes the bulge at the equator, and city lights come from satellite data.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_orbit_sgp4`
   },
   {
     id: "formal_verify",
@@ -1290,18 +1290,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "mech_aero",
     cmdId: 66,
-    name: "Mech Aero Studio",
-    tag: "TRUSS-FEA / NACA-PANEL / D2Q9-LBM / GJK-EPA-TOI",
-    primitive: "bm_truss_fea + bm_airfoil_panel + bm_lbm_cfd + bm_gjk_epa",
-    wasmSize: "32.0 KB",
-    wasmBytes: "32,741 B",
-    gpuMs: "1.22 ms",
-    wgslLines: "Pratt/Warren/Cantilever FEA + Hess-Smith NACA Streamlines + D2Q9 CFD + 2D/3D GJK-EPA",
+    name: "Smoke Tunnel",
+    primitive: "bm_lbm_cfd",
+    wasmSize: "853 KB",
+    wasmBytes: "853 KB",
+    wgslLines: "Smoke lines in a live flow",
+    summary: "Smoke lines in a live flow",
+    metrics: [["Flow", "D2Q9 lattice"], ["Checked", "Drag and Strouhal number"]],
+    preview: "./covers/mech_aero.webp",
     href: "./web_mech_aero/",
-    tagline: "300+ API Packages Milestone — Engineering & continuum mechanics: direct-stiffness truss/beam FEA, Hess-Smith NACA airfoil panel Cp/streamlines, D2Q9 LBM CFD vorticity & 2D/3D GJK/EPA/TOI.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 1.22 ms Metal",
-    code: `// web_mech_aero — zero-import Truss FEA + NACA Panel + D2Q9 LBM CFD + GJK/EPA
-set_mode(0); step_studio(0.016);`
+    tagline: "Drag a wing until the air lets go, spin a cylinder, or draw your own shape. Lift, drag and shedding are plotted against theory and experiment.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_lbm_cfd`
   },
   {
     id: "algebra_compute",
@@ -1322,18 +1322,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "quantum_sim",
     cmdId: 69,
-    name: "Quantum Sim Studio",
-    tag: "QASM-STATEVEC / GROVER-QPE / SURFACE-QEC / LINDBLAD",
-    primitive: "bm_qubit_sim + bm_quantum_algos + bm_stabilizer_qec + bm_density_matrix",
-    wasmSize: "26.1 KB",
-    wasmBytes: "26,722 B",
-    gpuMs: "0.84 ms",
-    wgslLines: "OpenQASM 2.0 + Grover/QPE/Teleport + d=5 Surface Code MWPM + 3D Bloch Lindblad RK4",
+    name: "Entangled",
+    primitive: "bm_qubit_sim",
+    wasmSize: "878 KB",
+    wasmBytes: "878 KB",
+    wgslLines: "Three qubits as light",
+    summary: "Three qubits as light",
+    metrics: [["State", "Three qubits, exact"], ["Test", "CHSH Bell inequality"]],
+    preview: "./covers/quantum_sim.webp",
     href: "./web_quantum_sim/",
-    tagline: "Quantum computing & QEC workbench: 12Q statevector & CHSH Bell violation, Grover/QPE/Teleportation, 256Q CHP stabilizer & d=5 Surface Code MWPM, and RK4 Lindblad Bloch-sphere dynamics.",
-    guarantees: "caps: [] · 0 WASM imports · 20 exports · 0.84 ms Metal",
-    code: `// web_quantum_sim — zero-import Statevector + Grover/QPE + Surface QEC + Lindblad
-set_mode(0); step_studio(0.016);`
+    tagline: "Drag gates onto the wires to link qubits, measure one, and see what it settles for the others. A Bell test counts the results and compares them with the classical limit.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_qubit_sim`
   },
   {
     id: "glyphfit",
@@ -1455,20 +1455,20 @@ let segments = bm_schematic.section(
     id: "strata_studio",
     cmdId: 74,
     name: "Strata Studio",
-    primitive: "bm_strata + bm_plot",
-    wasmSize: "91.6 KB",
-    wasmBytes: "93,787 B",
+    primitive: "bm_strata_view + bm_relief",
+    preview: "./web_strata_studio/cover.png",
+    wasmSize: "1.55 MB",
+    wasmBytes: "1,550,730 B",
     summary: "Spatial plates · Terrain · Flow",
     metrics: [["Plates", "5"], ["Export", "PNG + SVG"]],
     wgslLines: "Relief · Sections · Halftone",
     href: "./web_strata_studio/",
     tagline: "Orbit a forest of points, cut a section through a city or follow a device through six floors. Open a local GeoTIFF and print a section.",
-    guarantees: "0 WASM imports · WebGL 2 + Canvas",
-    code: `let camera = bm_strata.orbit(-0.58f32, 0.665f32)
-let point = bm_strata.Point {
-    x: 0.2f32, y: 0.1f32, z: 0.3f32
-}
-let screen = camera.project(point)`
+    guarantees: "Blood renderer · Native + WASM",
+    code: `let stage = bm_strata_view.Stage.blackpine(.Layers)
+let _ = stage.move_to(0.30f32, 0.45f32)
+let metres = stage.height()
+let print = stage.svg(true)`
   },
   {
     id: "vision_cv",
@@ -1588,8 +1588,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 90,
     name: "Cloud Section",
     primitive: "bm_cloud_section",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "LiDAR · Cutting plane · Cross sections",
     metrics: [["Returns", "327,263"], ["Views", "05"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1609,8 +1609,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 89,
     name: "Trail Survey",
     primitive: "bm_section_view",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Terrain · Elevation · Field notes",
     metrics: [["Sections", "09"], ["Stations", "8,907"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1630,8 +1630,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 88,
     name: "Layer Inspector",
     primitive: "bm_blueprint_view",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Layer tree · Plan · Wireframe",
     metrics: [["Placements", "256"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",
@@ -1652,8 +1652,8 @@ let dwell = bm_route_trace.at_distance(calls, 42.0)`
     cmdId: 86,
     name: "Project Workspace",
     primitive: "bm_map_workspace",
-    wasmSize: "2.66 MB",
-    wasmBytes: "2,658,276 B",
+    wasmSize: "2.67 MB",
+    wasmBytes: "2,670,893 B",
     summary: "Site survey · Sources · Field notes",
     metrics: [["Examples", "05"], ["Storeys", "06"]],
     wgslLines: "Native Blood · Blood WASM",

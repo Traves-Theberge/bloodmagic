@@ -1,0 +1,276 @@
+namespace web_mech_aero
+
+/// Keyboard order. The body comes last so Tab meets the plain controls first.
+fn stops() -> [(u32,u64);13] {
+    [(SHAPE,0u64),(SHAPE,1u64),(SHAPE,2u64),(SHAPE,3u64),(EXPORT,0u64),(TILT,0u64),(REYNOLDS,0u64),
+     (SWEEP,0u64),(PLAY,0u64),(SHUTTER,0u64),(SHUTTER,1u64),(SHUTTER,2u64),(BODY,0u64)]
+}
+
+fn Studio.focus_area(s: Studio, i: u64) -> Option<bm_folio.Rect> {
+    let (id,index) = stops()[i]
+    if id==BODY {
+        let v = s.window()
+        let r = (match s.rig.shape { .Cylinder => 24.0, .Wing => 96.0, _ => 78.0 })*v.scale
+        let p = v.at(PIVOT_X+(if s.rig.shape==.Wing { 30.0 } else { 0.0 }),PIVOT_Y)
+        let x = std.f64.max(v.x,p.x-r)
+        return .Some(bm_folio.rect(x*s.density,(p.y-0.5*r)*s.density,(p.x+r-x)*s.density,r*s.density))
+    }
+    for t in s.board.targets() { if t.id==id && t.index==index { return .Some(t.area) } }
+    .None
+}
+
+fn Studio.hit(s: Studio, p: bm_folio.Point) -> Option<bm_surface.Target> { s.board.hit(p) }
+
+fn Studio.on_stage(s: Studio, p: bm_folio.Point) -> bool {
+    let v = s.window()
+    p.x>=v.x*s.density && p.y>=v.y*s.density && p.x<(v.x+v.w)*s.density && p.y<(v.y+v.h)*s.density
+}
+
+/// Logical position to a place in the tunnel.
+fn Studio.spot(s: Studio, p: bm_folio.Point) -> bm_lbm_cfd.Vec2 { s.window().back(bm_folio.pt(p.x/s.density,p.y/s.density)) }
+
+/// Direction from the pivot to the pointer in degrees, clockwise as the tilt is.
+fn Studio.bearing(s: Studio, p: bm_folio.Point) -> f64 {
+    let q = s.spot(p)
+    -std.f64.atan2(q.y-PIVOT_Y,q.x-PIVOT_X)*DEGREES
+}
+
+fn Studio.near_body(s: Studio, p: bm_folio.Point) -> bool {
+    if s.rig.outline.is_empty() { return false }
+    let q = s.spot(p)
+    let v = s.window()
+    let reach = (if s.touch { 26.0 } else { 14.0 })/v.scale
+    let body = s.rig.placed()
+    let best: f64 = 1e9
+    let inside = false
+    for i in 0u64..body.len() {
+        let a = body[i]
+        let b = body[(i+1)%body.len()]
+        let dx = b.x-a.x
+        let dy = b.y-a.y
+        let t = bm_folio.clamp(((q.x-a.x)*dx+(q.y-a.y)*dy)/std.f64.max(1e-9,dx*dx+dy*dy))
+        best = std.f64.min(best,std.f64.hypot(q.x-a.x-t*dx,q.y-a.y-t*dy))
+        if (a.y>q.y)!=(b.y>q.y) && q.x<a.x+(q.y-a.y)/(b.y-a.y)*dx { inside = !inside }
+    }
+    inside || best<reach
+}
+
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave.
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x,y)
+    s.touch = touch
+    s.dirty = true
+    match phase {
+        0u32 => s.move_to(p)
+        1u32 => s.press(p)
+        2u32 => { s.move_to(p); s.release(true) }
+        3u32 => s.release(false)
+        _ => { if s.hand==.Idle { s.hover = .None } }
+    }
+}
+
+fn Studio.press(mut s: Studio, p: bm_folio.Point) {
+    s.down = p
+    s.moved = false
+    s.focus = .None
+    s.hover = .Some(p)
+    if s.hit(p) is .Some(t) {
+        s.hand = if t.id==TILT || t.id==REYNOLDS { Hand.Scaling { id: t.id } } else { Hand.Pressing }
+        if t.id==TILT || t.id==REYNOLDS { s.put(t.id,t.fraction(p)) }
+        return
+    }
+    if !s.on_stage(p) { return }
+    if s.rig.shape==.Drawn && !s.near_body(p) {
+        s.path = [s.spot(p)]
+        s.hand = .Drawing
+        return
+    }
+    s.sweep.clear()
+    s.hand = .Turning { from: s.bearing(p), start: if s.rig.shape==.Cylinder { s.rig.spin } else { s.rig.goal } }
+}
+
+fn Studio.move_to(mut s: Studio, p: bm_folio.Point) {
+    if p.distance(s.down)/s.density>=(if s.touch { 6.0 } else { 3.0 }) { s.moved = true }
+    match s.hand {
+        .Idle => { s.hover = .Some(p) }
+        .Pressing => {}
+        .Scaling { id } => { for t in s.board.targets() { if t.id==id { s.put(id,t.fraction(p)); break } } }
+        .Turning { from, start } => {
+            if !s.moved { return }
+            let turn = std.f64.rem_euclid(s.bearing(p)-from+180.0,360.0)-180.0
+            if s.rig.shape==.Cylinder { s.rig.set_spin(start-turn/90.0) } else { s.rig.turn_to(start+turn) }
+            s.redevelop()
+        }
+        .Drawing => {
+            let q = s.spot(p)
+            let x = std.f64.clamp(q.x,RAKE+16.0,RAKE+200.0)
+            let y = std.f64.clamp(q.y,PIVOT_Y-76.0,PIVOT_Y+76.0)
+            let last = s.path[s.path.len()-1]
+            if std.f64.hypot(x-last.x,y-last.y)>1.0 && s.path.len()<3000u64 { s.path.push(v2(x,y)) }
+        }
+    }
+}
+
+fn Studio.release(mut s: Studio, done: bool) {
+    let hand = s.hand
+    s.hand = .Idle
+    if hand==.Drawing {
+        if done && s.moved { let line = std.mem.take(mut s.path); let _ = s.rig.draw(line); s.speak = true; s.redevelop() }
+        s.path.clear()
+    }
+    if hand is .Turning { .. } || hand is .Scaling { .. } { s.speak = true; s.redevelop() }
+    if s.touch { s.hover = .None }
+    if done && !s.moved && hand==.Pressing { if s.hit(s.down) is .Some(t) { s.choose(t.id,t.index) } }
+}
+
+fn Studio.share(s: Studio, id: u32) -> f64 {
+    if id==REYNOLDS { let (low,high) = s.rig.range(); return std.f64.ln(s.rig.reynolds/low)/std.f64.ln(high/low) }
+    if s.rig.shape==.Cylinder { return (s.rig.spin+2.0)/4.0 }
+    let (low,high) = s.rig.tilts()
+    (s.rig.goal-low)/(high-low)
+}
+
+/// Set one figure from its place on the slider.
+fn Studio.put(mut s: Studio, id: u32, share: f64) {
+    if id==REYNOLDS {
+        let (low,high) = s.rig.range()
+        s.rig.set_reynolds(low*std.f64.exp(share*std.f64.ln(high/low)))
+    } else if s.rig.shape==.Cylinder { s.rig.set_spin(share*4.0-2.0) }
+    else {
+        let (low,high) = s.rig.tilts()
+        s.sweep.clear()
+        s.rig.turn_to(std.f64.round((low+share*(high-low))*2.0)*0.5)
+    }
+    s.redevelop()
+}
+
+fn Studio.choose(mut s: Studio, id: u32, index: u64) {
+    s.dirty = true
+    s.speak = true
+    match id {
+        SHAPE => {
+            s.sweep.clear()
+            s.rig.choose([Shape.Wing,Shape.Cylinder,Shape.Plate,Shape.Drawn][index])
+            s.redevelop()
+        }
+        PLAY => { s.playing = !s.playing; s.develop = 0.0; s.lag = 0.016 }
+        SHUTTER => { s.shutter = index; if !s.playing { s.redevelop() } }
+        SWEEP => {
+            if !s.sweep.is_empty() { s.sweep.clear() }
+            else if s.rig.shape==.Wing || s.rig.shape==.Plate {
+                s.sweep = if s.rig.shape==.Wing { [28.0,24.0,20.0,16.0,12.0,8.0,4.0] } else { [90.0,75.0,60.0,45.0,30.0,20.0,10.0] }
+                s.rig.turn_to(0.0)
+                s.playing = true
+            }
+        }
+        EXPORT => { s.file = .Some(s.board.c.png()); s.speak = false }
+        _ => {}
+    }
+}
+
+/// Returns false when focus leaves the page, so the browser moves on.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let n = stops().len
+    let next = if s.focus is .Some(i) { if back { if i==0 { n } else { i-1 } } else { i+1 } } else if back { n-1 } else { 0u64 }
+    // Skip what this shape does not offer.
+    while next<n && stops()[next].0==SWEEP && !s.can_sweep() { next = if back { next-1 } else { next+1 } }
+    s.focus = if next<n { .Some(next) } else { .None }
+    s.dirty = true
+    s.speak = next<n
+    next<n
+}
+
+fn Studio.can_sweep(s: Studio) -> bool { s.rig.shape==.Wing || s.rig.shape==.Plate }
+
+/// A half disc with its flat side to the wind, for use without a pointer.
+fn Studio.sample_shape(mut s: Studio) {
+    let line: Vec<bm_lbm_cfd.Vec2> = []
+    for i in 0u64..=40u64 {
+        let a = (i.to_f64()/40.0-0.5)*std.f64.PI
+        line.push(v2(PIVOT_X+20.0*std.f64.cos(a),PIVOT_Y+20.0*std.f64.sin(a)))
+    }
+    let _ = s.rig.draw(line)
+    s.redevelop()
+}
+
+pub fn Studio.key(mut s: Studio, key: str, shift: bool = false) {
+    let id = if s.focus is .Some(i) { stops()[i].0 } else { 0u32 }
+    let index = if s.focus is .Some(i) { stops()[i].1 } else { 0u64 }
+    s.dirty = true
+    let along: f64 = match key { "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, _ => 0.0 }
+    if along!=0.0 {
+        s.speak = true
+        let big = if shift { 5.0 } else { 1.0 }
+        if id==REYNOLDS { s.rig.set_reynolds(s.rig.reynolds+along*big*(if s.rig.shape==.Cylinder { 5.0 } else { 20.0 })) }
+        else if s.rig.shape==.Cylinder { s.rig.set_spin(s.rig.spin+along*big*0.1) }
+        else { s.sweep.clear(); s.rig.turn_to(std.f64.round(s.rig.goal)+along*big) }
+        s.redevelop()
+        return
+    }
+    match key {
+        "Wing" => s.choose(SHAPE,0u64)
+        "Cylinder" => s.choose(SHAPE,1u64)
+        "Plate" => s.choose(SHAPE,2u64)
+        "Draw" => s.choose(SHAPE,3u64)
+        "1" | "2" | "3" | "4" => s.choose(SHAPE,(key.byte(0)-49u8).to_u64())
+        "e" | "E" | "Export" => s.choose(EXPORT,0u64)
+        "Play" => s.choose(PLAY,0u64)
+        "s" | "S" => { if s.can_sweep() { s.choose(SWEEP,0u64) } }
+        " " | "Enter" => {
+            if id==BODY { if s.rig.shape==.Drawn { s.sample_shape() } }
+            else if id!=0u32 && id!=TILT && id!=REYNOLDS { s.choose(id,index) }
+            else if key==" " { s.choose(PLAY,0u64) }
+        }
+        "Escape" => { s.focus = .None; s.hand = .Idle; s.path.clear() }
+        _ => {}
+    }
+}
+
+fn figure(part: str, name: str) -> Option<f64> {
+    if !part.starts_with(name) { return .None }
+    let v = std.num.parse_f64(part.replace(name,"")) ?? std.f64.NAN
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// `?shape=cylinder&re=100&tilt=12&shutter=long` in the query or the fragment.
+pub fn Studio.route(mut s: Studio, text: str) {
+    let parts = text.replace("?","&").replace("#","&").split("&")
+    for part in parts {
+        // Links to the page before this one: 1 was the airfoil and 2 the flow round a cylinder.
+        if part=="shape=wing" || part=="mode=1" { s.choose(SHAPE,0u64) }
+        if part=="shape=cylinder" || part=="mode=2" { s.choose(SHAPE,1u64) }
+        if part=="shape=plate" { s.choose(SHAPE,2u64) }
+        if part=="shape=draw" { s.choose(SHAPE,3u64); s.sample_shape() }
+        if part=="shutter=flash" { s.shutter = 0u64 }
+        if part=="shutter=short" { s.shutter = 1u64 }
+        if part=="shutter=long" { s.shutter = 2u64 }
+    }
+    for part in parts {
+        if figure(part,"re=") is .Some(v) { s.rig.set_reynolds(v) }
+        if figure(part,"tilt=") is .Some(v) { s.rig.turn_to(v) }
+        if s.rig.shape==.Cylinder { if figure(part,"spin=") is .Some(v) { s.rig.set_spin(v) } }
+    }
+    s.speak = false
+    s.dirty = true
+}
+
+pub fn Studio.announcement(mut s: Studio) -> str {
+    if !s.speak { return "" }
+    s.speak = false
+    let r = s.rig
+    let pose = if r.shape==.Cylinder { "Spin ${tenths(r.spin)}." } else { "Tilt ${tenths(r.goal)}°." }
+    let read = if r.outline.is_empty() { "Tunnel empty. Enter on the tunnel puts in a sample shape." } else { "$pose Reynolds number ${whole(r.reynolds)}. Lift coefficient ${hundredths(r.lift)}, drag ${hundredths(r.drag)}." }
+    let .Some(i) = s.focus else { return "${s.title()}. $read" }
+    let (id,index) = stops()[i]
+    match id {
+        SHAPE => "${["Wing","Cylinder","Plate","Draw a shape"][index]}. $read"
+        EXPORT => "Export a PNG of this view."
+        TILT => "$pose Arrows change it. Lift coefficient ${hundredths(r.lift)}."
+        REYNOLDS => "Reynolds number ${whole(r.reynolds)}. Arrows change it."
+        SWEEP => if s.sweep.is_empty() { "Sweep the tilt and plot the lift." } else { "Sweep running. Press to stop." }
+        PLAY => if s.playing { "Pause." } else { "Play." }
+        SHUTTER => "${["Flash","Short","Long"][index]} exposure.${if s.shutter==index { " Selected." } else { "" }}"
+        _ => "Tunnel. $read"
+    }
+}

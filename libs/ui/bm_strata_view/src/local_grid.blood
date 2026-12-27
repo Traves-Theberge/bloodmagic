@@ -1,0 +1,122 @@
+namespace bm_strata_view
+
+pub const LIMIT:u32=268435456
+
+struct SurveyFile {
+    bytes:Vec<u8>
+    info:bm_geotiff.Elevation
+    selection:Selection
+    title:str="Field study"
+    maximum:u64
+    preview:Vec<u8>
+    w:u64=0
+    h:u64=0
+}
+
+fn overview(source:bm_geotiff.Elevation,data:[u8]) -> (Vec<u8>,u64,u64) {
+    let width=source.width()
+    let height=source.height()
+    if width*height>4194304 {return ([],0,0)}
+    let window=bm_geotiff.Window {x:0,y:0,width,height}
+    let .Ok(values)=try source.read_f32(data,window) else {return ([],0,0)}
+    let low=1.0e35f32
+    let high= -1.0e35f32
+    for v in values {
+        if !std.f32.is_finite(v) {continue}
+        low=std.f32.min(low,v)
+        high=std.f32.max(high,v)
+    }
+    if high<low {return ([],0,0)}
+    let step=std.f64.ceil(std.f64.max(height.to_f64(),width.to_f64())/334.0).to_u64()
+    let rows=(height+step-1)/step
+    let cols=(width+step-1)/step
+    let out=Vec.filled(cols*rows,0u8)
+    let span=std.f32.max(0.000001f32,high-low)
+    for j in 0u64..rows {
+        for i in 0u64..cols {
+            let v=values[(j*width+i)*step]
+            if !std.f32.is_finite(v) {continue}
+            out[j*cols+i]=(1.0f32+254.0f32*(v-low)/span).to_u8()
+        }
+    }
+    (move out,cols,rows)
+}
+
+fn SurveyFile.read(data:[u8],sample:bool) -> SurveyFile fails {Issue} {
+    let .Ok(source)=try bm_geotiff.elevation(data) else {fail Issue.Format}
+    let max=registration(source)?
+    let side=if max>513 {513u64} else {max}
+    let x=(source.width()-side)/2
+    let y=(source.height()-side)/2
+    let unit=if sample && source.reference.unit==0 {9001u32} else {source.reference.unit}
+    let selection=Selection {x,y,side,unit}
+    let (preview,w,h)=overview(source,data)
+    SurveyFile {bytes:data.to_vec(),info:move source,maximum:max,selection,preview:move preview,w,h}
+}
+
+fn SurveyFile.crop(mut file:SurveyFile,u:f64,v:f64) {
+    let w=file.info.width()
+    let h=file.info.height()
+    let n=file.selection.side
+    let x=std.f64.round(w.to_f64()*u-n.to_f64()*0.5)
+    let y=std.f64.round(h.to_f64()*v-n.to_f64()*0.5)
+    file.selection.x=bm_folio.clamp(x,0.0,(w-n).to_f64()).to_u64()
+    file.selection.y=bm_folio.clamp(y,0.0,(h-n).to_f64()).to_u64()
+}
+
+fn Viewer.crop(mut a:Viewer,t:bm_surface.Target,p:bm_folio.Point) {
+    if a.local.is_empty() || !a.commit_text() {return}
+    a.local[0].crop(t.fraction(p),bm_folio.clamp((p.y-t.area.y)/t.area.h))
+    a.dirty=true
+}
+
+fn Viewer.use_file(mut a:Viewer,move file:SurveyFile) {
+    a.local.clear()
+    a.local.push(move file)
+    a.note=""
+    a.open(.Terrain)
+    a.notice="Grid ready. Choose a square window and confirm its height unit."
+}
+
+fn Viewer.try_rim(mut a:Viewer) {
+    if a.obtain(.Local) {return}
+    let item=try {SurveyFile.read(a.assets[4],true)?} catch {e=>{a.say(e.message());return}}
+    a.use_file(move item)
+}
+
+pub fn Viewer.file_id(a:Viewer) -> u32 {a.serial}
+
+pub fn Viewer.take_request(mut a:Viewer) -> u32 {
+    if !a.wanted {return 0}
+    a.wanted=false
+    LIMIT
+}
+
+pub fn Viewer.upload(mut a:Viewer,name:str,data:[u8],failure:u32=0) -> bool {
+    a.open(.Terrain)
+    if failure!=0 || data.len>LIMIT.to_u64() {
+        a.say("Choose a readable GeoTIFF up to 256 MiB.")
+        return false
+    }
+    let next=try {SurveyFile.read(data,false)?} catch {e=>{a.say(e.message());return false}}
+    a.use_file(move next)
+    true
+}
+
+fn Viewer.draw_local(mut a:Viewer) {
+    if a.local.is_empty() || !a.commit_text() {return}
+    let f=a.local[0]
+    let stage=try {Stage.survey(f.bytes,f.selection,f.title)?} catch {e=>{a.say(e.message());return}}
+    stage.annotated=a.stage.annotated
+    a.install(move stage)
+}
+
+fn Viewer.clear_local(mut a:Viewer) {
+    a.local.clear()
+    a.serial=a.serial.wrapping_add(1)
+    a.note=""
+    a.prompt=.None
+    a.value=""
+    if a.stage.place()==.Local {a.stage=Stage.blackpine()}
+    a.open(.None)
+}

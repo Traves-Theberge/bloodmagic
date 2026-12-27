@@ -637,6 +637,7 @@ export async function createHdrStage(canvas, opts = {}) {
   }
 
   function getMsaaAttachments() {
+    if (!sceneTex) resize(canvas.width || 720, canvas.height || 720);
     if (!msaaColorTex) {
       msaaColorTex = device.createTexture({
         size: [width, height],
@@ -796,6 +797,191 @@ export async function createHdrStage(canvas, opts = {}) {
     });
     device.queue.writeBuffer(buf, 0, typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
     return buf;
+  }
+
+  function createMultiPassRig(spec = {}) {
+    const useMaskMrt = Boolean(spec.bloomMaskMrt);
+    const useMsaa = Number(spec.msaa) === 4;
+    const useDepth = Boolean(spec.depth);
+    const useBlueNoise = Boolean(spec.blueNoise);
+    const smokeScale = spec.smokeTarget === true ? 0.5 : (Number(spec.smokeTarget) > 0 ? Number(spec.smokeTarget) : 0);
+    const ppSpec = spec.pingPong;
+    const ppScale = ppSpec === true ? 0.5
+      : (typeof ppSpec === "number" && ppSpec > 0 ? ppSpec
+        : (ppSpec && typeof ppSpec === "object" ? (Number(ppSpec.scale) || 0.5) : 0));
+    const ppFormat = (ppSpec && typeof ppSpec === "object" && typeof ppSpec.format === "string")
+      ? ppSpec.format
+      : sceneFormat;
+    const blurSpec = spec.depthBlurPyramid;
+    const blurScales = blurSpec === true ? [0.5, 0.25, 0.125] : (blurSpec ? blurSpec : null);
+
+    let smoke = null;
+    let pingPong = null;
+    let depthBlur = null;
+    let depthTex = null;
+    let depthView = null;
+    let depthW = 0;
+    let depthH = 0;
+    let bn = null;
+
+    function ensure(w, h) {
+      const rw = Math.max(16, Math.round(w || width || 720));
+      const rh = Math.max(16, Math.round(h || height || 720));
+      if (useBlueNoise && !bn) bn = getBlueNoise64();
+      if (smokeScale > 0) {
+        const sw = Math.max(16, Math.round(rw * smokeScale));
+        const sh = Math.max(16, Math.round(rh * smokeScale));
+        if (!smoke || smoke.width !== sw || smoke.height !== sh) {
+          smoke?.destroy();
+          smoke = createSmokeTarget(smokeScale);
+        }
+      }
+      if (ppScale > 0) {
+        const pw = Math.max(16, Math.round(rw * ppScale));
+        const ph = Math.max(16, Math.round(rh * ppScale));
+        if (!pingPong || pingPong.width !== pw || pingPong.height !== ph || pingPong.format !== ppFormat) {
+          pingPong?.destroy();
+          pingPong = createPingPong(ppScale, ppFormat);
+        }
+      }
+      if (blurScales && !depthBlur) {
+        depthBlur = createDepthBlurPyramid(blurScales);
+      }
+      if (useDepth && !useMsaa && (!depthTex || depthW !== rw || depthH !== rh)) {
+        depthTex?.destroy();
+        depthW = rw;
+        depthH = rh;
+        depthTex = device.createTexture({
+          size: [rw, rh],
+          format: "depth24plus",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          label: "bm-hdr-rig-depth",
+        });
+        depthView = depthTex.createView();
+      }
+      return { smoke, pingPong, depthBlur, blueNoise: bn };
+    }
+
+    function createRigPipeline(wgslCode, desc = {}) {
+      const merged = {
+        ...desc,
+        stdlib: desc.stdlib !== undefined ? desc.stdlib : (spec.stdlib !== false),
+        depth: desc.depth !== undefined ? desc.depth : useDepth,
+      };
+      if (useMaskMrt && desc.mrt !== false) {
+        return createMrtPipeline(wgslCode, {
+          ...merged,
+          sampleCount: useMsaa ? 4 : 1,
+          maskBlend: desc.maskBlend !== undefined ? desc.maskBlend : spec.maskBlend,
+        });
+      }
+      if (useMsaa && desc.msaa !== false) {
+        return createMsaaPipeline(wgslCode, { ...merged, sampleCount: 4 });
+      }
+      return createPipeline(wgslCode, merged);
+    }
+
+    function beginScenePass(enc, targetSceneView, clearColor = { r: 0.0004, g: 0.0004, b: 0.0006, a: 1 }, maskClear = { r: 0, g: 0, b: 0, a: 0 }) {
+      const passDesc = {};
+      if (useMsaa) {
+        const ma = useMaskMrt ? getMsaaBloomMaskAttachments() : getMsaaAttachments();
+        passDesc.colorAttachments = [{
+          view: ma.colorView,
+          resolveTarget: ma.resolveView,
+          loadOp: "clear",
+          storeOp: "discard",
+          clearValue: clearColor,
+        }];
+        if (useMaskMrt) {
+          passDesc.colorAttachments.push({
+            view: ma.bloomMaskMsaaView,
+            resolveTarget: ma.bloomMaskResolveView,
+            loadOp: "clear",
+            storeOp: "discard",
+            clearValue: maskClear,
+          });
+        }
+        if (useDepth) {
+          passDesc.depthStencilAttachment = {
+            view: ma.depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          };
+        }
+      } else {
+        passDesc.colorAttachments = [{
+          view: targetSceneView,
+          loadOp: "clear",
+          storeOp: "store",
+          clearValue: clearColor,
+        }];
+        if (useMaskMrt) {
+          passDesc.colorAttachments.push({
+            view: getBloomMaskView(),
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: maskClear,
+          });
+        }
+        if (useDepth) {
+          if (!depthTex) ensure(width, height);
+          passDesc.depthStencilAttachment = {
+            view: depthView,
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "discard",
+          };
+        }
+      }
+      return enc.beginRenderPass(passDesc);
+    }
+
+    function postOverride(base = {}) {
+      const out = { ...base };
+      const keys = [
+        "bloomStrength", "bloomThreshold", "caStrength", "exposure",
+        "grainStrength", "crtMask", "agxEnabled", "agxLook",
+        "bloomMaskMrt", "selectiveBloom", "receiverMask",
+        "anamorphicGlare", "glareAngle",
+      ];
+      for (const k of keys) {
+        if (spec[k] !== undefined) out[k] = spec[k];
+      }
+      if (useMaskMrt) out.bloomMaskMrt = true;
+      if (spec.receiverMask === true) out.receiverMask = true;
+      return out;
+    }
+
+    function blueNoiseEntries(samplerBinding = 1, texBinding = 2) {
+      if (!bn) bn = getBlueNoise64();
+      return [
+        { binding: samplerBinding, resource: bn.sampler },
+        { binding: texBinding, resource: bn.view },
+      ];
+    }
+
+    return {
+      useMaskMrt,
+      useMsaa,
+      useDepth,
+      useBlueNoise,
+      get smoke() { return smoke; },
+      get pingPong() { return pingPong; },
+      get depthBlur() { return depthBlur; },
+      get blueNoise() { if (useBlueNoise && !bn) bn = getBlueNoise64(); return bn; },
+      ensure,
+      createPipeline: createRigPipeline,
+      beginScenePass,
+      postOverride,
+      blueNoiseEntries,
+      destroy() {
+        smoke?.destroy(); smoke = null;
+        pingPong?.destroy(); pingPong = null;
+        depthBlur?.destroy(); depthBlur = null;
+        depthTex?.destroy(); depthTex = null; depthView = null;
+      },
+    };
   }
 
   function createTexture2D(w, h, format = "rgba8unorm", data = null, texOpts = {}) {
@@ -992,6 +1178,7 @@ export async function createHdrStage(canvas, opts = {}) {
     createMsaaPipeline,
     createMrtPipeline,
     createDepthBlurPyramid,
+    createMultiPassRig,
     getBlueNoise64,
     allocUniform,
     writeUniform,

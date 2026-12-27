@@ -18,6 +18,8 @@ There are already more than 400. Extend an existing one if you can. A new packag
 Core packages depend only on core packages, and the catalog check enforces that.
 
 ## Before you write a helper
+This is a Blood library. Write tools, checks and generators in Blood too, and use another language only where the docs or a browser page need it. Live I/O belongs in [bloodstream](https://github.com/voidfab/bloodstream).
+
 Look in `std` first with `blood map --sig`. Blood 0.0.24 already has:
 
 | Need | Use |
@@ -40,12 +42,20 @@ Look in `std` first with `blood map --sig`. Blood 0.0.24 already has:
 ## Test
 ```sh
 blood check
-blood test bm_forms form_studio                          # what you changed
-python3 scripts/test_packages.py --changed origin/main   # the same, worked out for you
-python3 scripts/build_catalog.py --check
+blood test bm_forms form_studio              # what you changed
+blood run bm_catalog.main -- --check         # lists, tables and gallery
 python3 scripts/check_docs.py
 ```
-The full suite takes about half an hour. Run one slice with `python3 scripts/test_packages.py --shard 1/12` after `scripts/compile_wgsl.sh`.
+
+To work out the packages from a diff, or run one slice of the full suite:
+
+```sh
+blood test $(git diff --name-only origin/main...HEAD | blood run bm_catalog.main -- --changed)
+./scripts/compile_wgsl.sh                    # once, before the full suite
+blood test $(blood run bm_catalog.main -- --shard 1/12) --all-reaching --timeout 180
+```
+
+The full suite takes about half an hour.
 
 - Never loosen a tolerance or golden value to make a test pass. Find out why it moved.
 - `docs/api` and `docs/storybook/catalog.js` are generated. Do not edit them by hand.

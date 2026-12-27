@@ -4992,5 +4992,256 @@ export async function loadGpuStudies(stage) {
     } catch (e) { console.warn(`Study ${id + 1} GPU load failed:`, e); }
   }
 
+  // Study 46 (id=45): Arcane Runic Hands — non-MSAA MRT r8unorm bloom mask + electric amethyst AgX Punchy.
+  try {
+    const s46Code = await fetchWgsl("./study_46_arcane_runic_hands.wgsl");
+    const s46Pipe = stage.createMsaaPipeline(s46Code, {
+      vsEntry: "vs_main",
+      fsEntry: "fs_main",
+      stdlib: true,
+      label: "s46-runic-hands",
+      sampleCount: 1,
+      depth: false,
+      targets: [{ format: stage.sceneFormat }, { format: "r8unorm" }],
+    });
+    let s46Cached = null, s46BG = null;
+    registry.set(45, {
+      gpu: [532, 788],
+      gpuHi: [860, 1280],
+      evalSize: [394, 582],
+      postOverride: {
+        crtMask: 0,
+        grainStrength: 0.0035,
+        bloomMaskMrt: true,
+        bloomThreshold: 0.98,
+        bloomStrength: 0.20,
+        anamorphicGlare: 0.025,
+        caStrength: 0.0003,
+        exposure: 1.04,
+        agxLook: 1,
+      },
+      record(enc, sceneView, uBuf) {
+        const maskView = stage.getBloomMaskView();
+        if (s46Cached !== uBuf) {
+          s46Cached = uBuf;
+          s46BG = dev.createBindGroup({
+            layout: s46Pipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: uBuf } }],
+          });
+        }
+        const p = enc.beginRenderPass({
+          colorAttachments: [
+            { view: sceneView, loadOp: "clear", storeOp: "store", clearValue: { r: 0.0004, g: 0.0004, b: 0.0008, a: 1 } },
+            { view: maskView, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } },
+          ],
+        });
+        p.setPipeline(s46Pipe); p.setBindGroup(0, s46BG); p.draw(3); p.end();
+      },
+    });
+  } catch (e) { console.warn("Study 46 GPU load failed:", e); }
+
+  function stripWgslComments(src) {
+    return src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  }
+
+  function hasGroup0Binding(cleanWgsl, bindingIdx) {
+    const re = new RegExp(`@group\\s*\\(\\s*0\\s*\\)\\s*@binding\\s*\\(\\s*${bindingIdx}\\s*\\)`);
+    return re.test(cleanWgsl);
+  }
+
+  async function registerDeclarativeStudy(spec) {
+    const [id, url, label, gpu, gpuHi, evalSize, opts = {}] = spec;
+    if (registry.has(id)) return false;
+    const code = await fetchWgsl(url);
+    const clean = stripWgslComments(code);
+    const rig = stage.createMultiPassRig({
+      stdlib: opts.stdlib !== false,
+      bloomMaskMrt: opts.bloomMaskMrt,
+      selectiveBloom: opts.selectiveBloom,
+      receiverMask: opts.receiverMask,
+      anamorphicGlare: opts.anamorphicGlare,
+      glareAngle: opts.glareAngle,
+      bloomThreshold: opts.bloomThreshold,
+      bloomStrength: opts.bloomStrength,
+      caStrength: opts.caStrength,
+      exposure: opts.exposure,
+      grainStrength: opts.grainStrength,
+      crtMask: opts.crtMask,
+      agxEnabled: opts.agxEnabled,
+      agxLook: opts.agxLook,
+      blueNoise: opts.blueNoise,
+      smokeTarget: opts.smokeTarget,
+      depthBlurPyramid: opts.depthBlurPyramid,
+      msaa: opts.msaa,
+      depth: opts.depth,
+      pingPong: opts.pingPong,
+      maskBlend: opts.maskBlend,
+    });
+
+    const basePost = {
+      crtMask: 0,
+      grainStrength: 0.004,
+      ...(opts.bloomMaskMrt ? {} : { selectiveBloom: true }),
+      bloomThreshold: 0.85,
+      bloomStrength: 0.36,
+      caStrength: 0.0005,
+      exposure: 1.04,
+      agxLook: 1,
+      ...(opts.postOverride || {}),
+    };
+    const postOverride = rig.postOverride(basePost);
+
+    const smokeEntry = opts.smokeEntry || (opts.smokeTarget && /fn\s+fs_smoke\s*\(/.test(clean) ? "fs_smoke" : null);
+    const smokePipe = smokeEntry
+      ? stage.createPipeline(code, { vsEntry: opts.vsEntry || "vs_main", fsEntry: smokeEntry, stdlib: opts.stdlib !== false, label: `${label}-smoke` })
+      : null;
+    const blurSrcEntry = opts.blurSrcEntry || (opts.depthBlurPyramid && /fn\s+fs_occluder\s*\(/.test(clean) ? "fs_occluder" : null);
+    const blurSrcPipe = blurSrcEntry
+      ? stage.createPipeline(code, { vsEntry: opts.vsEntry || "vs_main", fsEntry: blurSrcEntry, stdlib: opts.stdlib !== false, label: `${label}-blur-src` })
+      : null;
+    const ppEntry = opts.pingPongEntry || null;
+    const ppPipe = ppEntry
+      ? stage.createPipeline(code, { vsEntry: opts.vsEntry || "vs_main", fsEntry: ppEntry, stdlib: opts.stdlib !== false, label: `${label}-pp` })
+      : null;
+    const mainPipe = rig.createPipeline(code, {
+      vsEntry: opts.vsEntry || "vs_main",
+      fsEntry: opts.fsEntry || "fs_main",
+      stdlib: opts.stdlib !== false,
+      additive: opts.additive,
+      blend: opts.blend,
+      label,
+    });
+
+    const clearColor = opts.clearColor || { r: 0.0004, g: 0.0004, b: 0.0006, a: rig.useMaskMrt ? 1 : 0 };
+    const smokeClear = opts.smokeClear || clearColor;
+    const blurClear = opts.blurClear || { r: 0, g: 1, b: 0, a: 1 };
+    const drawCount = opts.drawCount || 3;
+    const instanceCount = opts.instanceCount || 1;
+    const warmupSteps = opts.warmupSteps || 0;
+    const autoBnDefault = smokePipe && ppPipe ? [5, 6] : (smokePipe || ppPipe ? [3, 4] : (blurSrcPipe ? [5, 6] : [1, 2]));
+    const bnBindings = Array.isArray(opts.blueNoiseBindings) && opts.blueNoiseBindings.length === 2
+      ? opts.blueNoiseBindings
+      : autoBnDefault;
+    const bindBn = Boolean(rig.useBlueNoise && hasGroup0Binding(clean, bnBindings[0]) && hasGroup0Binding(clean, bnBindings[1]));
+
+    if (typeof opts.record === "function") {
+      registry.set(id, {
+        gpu, gpuHi, evalSize, postOverride, multiPass: rig,
+        record(enc, sceneView, uBuf, w, h) {
+          rig.ensure(w, h);
+          opts.record(enc, sceneView, uBuf, w, h, { rig, mainPipe, smokePipe, blurSrcPipe, ppPipe });
+        },
+      });
+      return true;
+    }
+
+    let cachedU = null, cachedAuxKey = "", mainBG = null, smokeBG = null, blurSrcBG = null, ppWarmed = false;
+    let ppBGs = new WeakMap();
+    registry.set(id, {
+      gpu, gpuHi, evalSize, postOverride, multiPass: rig,
+      record(enc, sceneView, uBuf, w, h) {
+        const rw = w || stage.width;
+        const rh = h || stage.height;
+        const res = rig.ensure(rw, rh);
+        const auxParts = [];
+
+        if (cachedU !== uBuf) {
+          cachedU = uBuf;
+          ppBGs = new WeakMap();
+          smokeBG = smokePipe ? dev.createBindGroup({ layout: smokePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] }) : null;
+          blurSrcBG = blurSrcPipe ? dev.createBindGroup({ layout: blurSrcPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] }) : null;
+          mainBG = null;
+        }
+
+        let auxEntries = [];
+        if (smokePipe && res.smoke) {
+          const smokeOut = res.smoke.writeView;
+          const ps = enc.beginRenderPass({ colorAttachments: [{ view: smokeOut, loadOp: "clear", storeOp: "store", clearValue: smokeClear }] });
+          ps.setPipeline(smokePipe); ps.setBindGroup(0, smokeBG); ps.draw(3); ps.end();
+          auxEntries.push({ binding: 1, resource: stage.sampler }, { binding: 2, resource: smokeOut });
+          auxParts.push(`s:${res.smoke.width}x${res.smoke.height}:${smokeOut === res.smoke.readView ? 0 : 1}`);
+        }
+        if (ppPipe && res.pingPong) {
+          const pp = res.pingPong;
+          const steps = ppWarmed ? 1 : Math.max(1, warmupSteps);
+          if (!ppWarmed) {
+            pp.clear(enc, smokeClear);
+            ppWarmed = true;
+          }
+          const ppBGL = ppPipe.getBindGroupLayout(0);
+          for (let i = 0; i < steps; i++) {
+            const rv = pp.readView;
+            let pbg = ppBGs.get(rv);
+            if (!pbg) {
+              pbg = dev.createBindGroup({
+                layout: ppBGL,
+                entries: [
+                  { binding: 0, resource: stage.sampler },
+                  { binding: 1, resource: rv },
+                  { binding: 2, resource: { buffer: uBuf } },
+                ],
+              });
+              ppBGs.set(rv, pbg);
+            }
+            const pa = enc.beginRenderPass({ colorAttachments: [{ view: pp.writeView, loadOp: "clear", storeOp: "store", clearValue: smokeClear }] });
+            pa.setPipeline(ppPipe); pa.setBindGroup(0, pbg); pa.draw(3); pa.end();
+            pp.swap();
+          }
+          auxEntries.push({ binding: 1, resource: stage.sampler }, { binding: 2, resource: pp.readView });
+          auxParts.push(`p:${pp.width}x${pp.height}:${pp.readView === pp.writeView ? 0 : 1}`);
+        }
+        if (blurSrcPipe && res.depthBlur) {
+          const srcTarget = stage.getTempTarget(`${label}-blur-src`, rw, rh, stage.sceneFormat);
+          const pb = enc.beginRenderPass({ colorAttachments: [{ view: srcTarget.view, loadOp: "clear", storeOp: "store", clearValue: blurClear }] });
+          pb.setPipeline(blurSrcPipe); pb.setBindGroup(0, blurSrcBG); pb.draw(3); pb.end();
+          const views = res.depthBlur.encode(enc, srcTarget.view, rw, rh, opts.blurOpts || {});
+          auxEntries.push({ binding: 1, resource: stage.sampler }, { binding: 2, resource: srcTarget.view });
+          for (let i = 0; i < views.length; i++) auxEntries.push({ binding: 3 + i, resource: views[i] });
+          auxParts.push(`d:${rw}x${rh}:${views.length}`);
+        }
+        if (bindBn && res.blueNoise) {
+          auxEntries.push(...rig.blueNoiseEntries(bnBindings[0], bnBindings[1]));
+          auxParts.push("bn");
+        }
+        const auxKey = auxParts.join("|");
+        if (!mainBG || cachedAuxKey !== auxKey || ppPipe) {
+          cachedAuxKey = auxKey;
+          const entries = [{ binding: 0, resource: { buffer: uBuf } }, ...auxEntries];
+          mainBG = dev.createBindGroup({ layout: mainPipe.getBindGroupLayout(0), entries });
+        }
+        const p = rig.beginScenePass(enc, sceneView, clearColor);
+        p.setPipeline(mainPipe);
+        p.setBindGroup(0, mainBG);
+        p.draw(drawCount, instanceCount);
+        p.end();
+      },
+    });
+    return true;
+  }
+
+  const BATCH4_SPECS = [
+    [45, "./study_46_arcane_runic_hands.wgsl", "s46-runic-hands", [532, 788], [860, 1280], [394, 582]],
+    [46, "./study_47_crimson_ascension_rift.wgsl", "s47-ascension-rift", [530, 792], [854, 1280], [392, 586]],
+    [47, "./study_48_obsidian_halo_sage.wgsl", "s48-halo-sage", [486, 864], [718, 1280], [358, 640]],
+    [48, "./study_49_fractured_porcelain_core.wgsl", "s49-porcelain-core", [588, 714], [1052, 1280], [434, 528]],
+    [49, "./study_50_starfield_beacon_eyes.wgsl", "s50-starfield-eyes", [486, 864], [718, 1280], [358, 640]],
+    [50, "./study_51_obsidian_thorn_mask.wgsl", "s51-thorn-mask", [720, 720], [1024, 1024], [480, 474]],
+    [51, "./study_52_opal_warp_torus.wgsl", "s52-opal-torus", [486, 864], [720, 1280], [360, 638]],
+    [52, "./study_53_abyssal_jade_idol.wgsl", "s53-jade-idol", [530, 792], [854, 1280], [392, 586]],
+    [53, "./study_54_crimson_ring_seraph.wgsl", "s54-ring-seraph", [562, 746], [964, 1280], [416, 552]],
+    [54, "./study_55_wireframe_face_mesh.wgsl", "s55-wireframe-mesh", [486, 864], [720, 1280], [360, 638]],
+    [55, "./study_56_glitch_ocular_aperture.wgsl", "s56-ocular-aperture", [580, 724], [1026, 1280], [430, 534]],
+    [56, "./study_57_storm_vein_sentinel.wgsl", "s57-storm-sentinel", [486, 864], [718, 1280], [358, 640]],
+    [57, "./study_58_amber_crt_automaton.wgsl", "s58-crt-automaton", [530, 792], [854, 1280], [392, 586]],
+    [58, "./study_59_macro_blood_iris.wgsl", "s59-blood-iris", [720, 720], [1024, 1024], [478, 480]],
+    [59, "./study_60_prism_eclipse_angel.wgsl", "s60-prism-eclipse", [580, 724], [1024, 1280], [428, 536]],
+  ];
+  for (const spec of BATCH4_SPECS) {
+    if (registry.has(spec[0])) continue;
+    try {
+      await registerDeclarativeStudy(spec);
+    } catch (e) { console.warn(`Study ${spec[0] + 1} GPU load failed:`, e); }
+  }
+
   return registry;
 }

@@ -1,21 +1,32 @@
-// Each call decodes one LAZ chunk. Keep the reusable WASM heap inside a
-// disposable worker. The prefix and the compressed bytes are read-only.
+// The worker owns one freestanding Blood instance. The host only lends
+// temporary byte ranges. Reacquire views after any call that can grow memory.
+export function take(codec,n,run,message){
+  if(!n)throw Error(message);
+  const dst=codec.blood_alloc(n,16)>>>0;
+  try{
+    if(!dst||!run(dst,n))throw Error(message);
+    return new Uint8Array(codec.memory.buffer,dst,n).slice();
+  }finally{if(dst)codec.blood_free(dst,n);}
+}
+
 export function decodeNode(codec,prefix,chunk,count){
-  const size=new DataView(prefix.buffer,prefix.byteOffset,prefix.byteLength).getUint16(105,true);
   const n=prefix.length+chunk.length;
-  const at=codec.reserve(n);
-  if(!at)throw Error("Point block exceeds the decoder limit.");
-  const data=new Uint8Array(codec.memory.buffer,at,n);
-  data.set(prefix);
-  data.set(chunk,prefix.length);
-  const out=codec.decode_node(prefix.length,count,size);
-  if(!out)throw Error("Inconsistent COPC node size, layout or point count.");
-  return new Uint8Array(codec.memory.buffer,out,size*count).slice();
+  if(codec.input_size(n)!==n||!n)throw Error("Point block exceeds the decoder limit.");
+  const at=codec.blood_alloc(n,16)>>>0;
+  if(!at)throw Error("Unable to allocate a point block.");
+  try{
+    const data=new Uint8Array(codec.memory.buffer,at,n);
+    data.set(prefix);
+    data.set(chunk,prefix.length);
+    const args=[at,n,prefix.length,count];
+    return take(codec,codec.node_size(...args),(dst,len)=>codec.decode_node(...args,dst,len),
+      "Inconsistent COPC node size, layout or point count.");
+  }finally{codec.blood_free(at,n);}
 }
 
 export function pointDecoder(prefix,signal){
   signal?.throwIfAborted();
-  const worker=new Worker(new URL("./copc-worker.js",import.meta.url),{type:"module"});
+  const worker=new Worker(new URL("./laz-worker.js?blood=1",import.meta.url),{type:"module"});
   let pending,failed;
   const close=(err)=>{
     worker.terminate();

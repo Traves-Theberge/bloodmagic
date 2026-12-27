@@ -1,0 +1,121 @@
+namespace bm_catalog
+
+const USAGE: str = "Usage: bm_catalog [--check | --shard N/TOTAL | --changed]\n  (no option)  write README.md, CATALOG.md and docs/index.html\n  --check      fail if a generated file is stale or a package or studio is unlisted\n  --shard      print one slice of the workspace\n  --changed    read changed paths from standard input and print their packages"
+
+priv fn load(mut errors: Vec<str>) -> Repo needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    Repo {
+        sections: parse_packages(std.sys.Fs.read_text("catalog/packages.txt")?, mut errors),
+        walls: parse_studios(std.sys.Fs.read_text("catalog/studios.txt")?, mut errors),
+        groups: parse_groups(std.sys.Fs.read_text("catalog/examples.txt")?, mut errors),
+        members: members(std.sys.Fs.read_text("workspace.blood")?),
+    }
+}
+
+priv fn validate(repo: Repo, mut errors: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let tiers = Map.new<str, str>()
+    let listed: Vec<str> = []
+    for s in repo.sections { for p in s.parts { for x in p.packages {
+        listed.push(x.name.clone())
+        tiers.insert(x.name.clone(), x.tier.clone())
+    } } }
+    let packages: Vec<str> = []
+    let examples: Vec<str> = []
+    for m in repo.members {
+        if m.starts_with("libs/") || m.starts_with("tools/") { packages.push(base_name(m)) }
+        if m.starts_with("examples/") { examples.push(base_name(m)) }
+    }
+    compare("package", listed, packages, mut errors)
+    for name in listed {
+        let at = path_of(repo, name)
+        if at.is_empty() || tiers.lookup(name).unwrap_or("") != "core" { continue }
+        for dep in dependencies(std.sys.Fs.read_text("${at}/package.blood")?) {
+            let tier = tiers.lookup(dep).unwrap_or("core")
+            if tier != "core" { errors.push("core package ${name} depends on ${tier} package ${dep}") }
+        }
+    }
+
+    let slugs: Vec<str> = []
+    for w in repo.walls { for s in w.studios {
+        slugs.push(s.slug.clone())
+        let cover = "docs/covers/${s.slug}.webp"
+        if s.tier == "core" && !std.sys.Fs.exists(cover)? { errors.push("${s.slug}: a core studio needs ${cover}") }
+    } }
+    let pages: Vec<str> = []
+    for entry in std.sys.Fs.list("docs")? {
+        if entry.name.starts_with("web_") && std.sys.Fs.exists("docs/${entry.name}/index.html")? {
+            pages.push(entry.name[4u64..entry.name.len()].clone())
+        }
+    }
+    compare("studio", slugs, pages, mut errors)
+    for g in repo.groups { for x in g.examples { if !examples.contains(x) { errors.push("unknown example: ${x}") } } }
+}
+
+priv fn build(check: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let errors: Vec<str> = []
+    let repo = load(mut errors)?
+    validate(repo, mut errors)?
+    let names = ["README.md", "CATALOG.md", "docs/index.html"]
+    let texts = [
+        readme(repo, std.sys.Fs.read_text("README.md")?, mut errors),
+        catalog(repo),
+        gallery(repo, std.sys.Fs.read_text("catalog/gallery.html")?),
+    ]
+    let notes = [texts[0].clone(), texts[1].clone(), std.sys.Fs.read_text("NOTES.md")?, std.sys.Fs.read_text("CONTRIBUTING.md")?]
+    for text in notes {
+        for target in local_links(text) {
+            if target != "CATALOG.md" && !std.sys.Fs.exists(target)? { errors.push("broken link: ${target}") }
+        }
+    }
+    if check {
+        for i in 0u64..names.len() {
+            if !std.sys.Fs.exists(names[i])? || std.sys.Fs.read_text(names[i])? != texts[i] {
+                errors.push("${names[i]} is stale. Run blood run bm_catalog.main")
+            }
+        }
+    }
+    if !errors.is_empty() {
+        for e in errors { std.sys.Stdio.eprintln(e) }
+        return false
+    }
+    if !check { for i in 0u64..names.len() { std.sys.Fs.write_atomic(names[i], std.bytes.of_str(texts[i]))? } }
+    std.sys.Stdio.eprintln("Catalog: ${count_of(repo, "core")} core, ${count_of(repo, "app")} app, ${count_of(repo, "lab")} experimental libraries; ${studios_of(repo, "core")} core and ${studios_of(repo, "lab")} experimental studios.")
+    true
+}
+
+priv fn parse_shard(text: str) -> (u64, u64) fails { std.Malformed, std.Overflow } {
+    let parts = text.split("/")
+    if parts.len() != 2 { fail std.Malformed { at: 0 } }
+    let index = std.num.parse_u64(parts[0])?
+    let total = std.num.parse_u64(parts[1])?
+    if index == 0 || index > total { fail std.Malformed { at: 0 } }
+    (index, total)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let mode = if args.is_empty() { "" } else { args[0].clone() }
+    let sharded = mode == "--shard" && args.len() == 2
+    if !sharded && (args.len() > 1 || (mode != "" && mode != "--check" && mode != "--changed")) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        if !sharded && mode != "--changed" { return if build(mode == "--check")? { 0 } else { 1 } }
+        let all = members(std.sys.Fs.read_text("workspace.blood")?)
+        let names: Vec<str> = []
+        if sharded {
+            let (index, total) = parse_shard(args[1])?
+            names = shard(all, index, total)
+        } else {
+            let paths = std.sys.Stdio.read_all_bytes(16777216)?.to_str()?
+            names = changed(all, paths.lines())
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("${std.text.join(names, " ")}\n"))?
+        return 0
+    } catch {
+        std.Malformed { .. } => std.sys.Stdio.eprintln(USAGE),
+        std.Overflow { .. } => std.sys.Stdio.eprintln(USAGE),
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Unable to read or write the source tree. Run from the BloodMagic root."),
+    }
+    2
+}

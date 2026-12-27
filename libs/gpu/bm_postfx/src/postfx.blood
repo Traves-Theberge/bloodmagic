@@ -1260,4 +1260,627 @@ kernel void postfx_screen_fx_composite(
         255u
     );
 }
+
+// Layer 8 / B3 HDR render-pass parity with shaders/bm_postfx_hdr.wgsl.
+struct PostFxHdrUniforms {
+    float4 u0; // time_s, width, height, dpr
+    float4 u1; // p0, p1, p2, study_id
+    float4 u2; // bloom_strength, bloom_threshold, ca_strength, exposure
+    float4 u3; // grain_strength, crt_mask, agx_enabled, agx_look (0=Default, 1=Punchy, 2=Golden; +10 src.a, +20 bloom_mask_tex.r MRT, +40 receiver_mask)
+};
+
+struct PostFxHdrPassParams {
+    float2 texel;
+    float radius;
+    float weight;
+    float4 extra; // x = glare_angle_rad (0.0 = horizontal), yzw reserved
+};
+
+struct PostFxHdrVsOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+static inline float3 postfx_hdr_safe(float3 c) {
+    float3 v = max(c, float3(0.0f));
+    v.x = isfinite(v.x) ? v.x : 0.0f;
+    v.y = isfinite(v.y) ? v.y : 0.0f;
+    v.z = isfinite(v.z) ? v.z : 0.0f;
+    return clamp(v, float3(0.0f), float3(64.0f));
+}
+
+static inline int postfx_hdr_flags(float raw_look) {
+    return int(floor((max(raw_look, 0.0f) + 0.5f) * 0.1f));
+}
+
+static inline float3 postfx_hdr_soft_threshold(float3 c, float thresh) {
+    float br = max(c.x, max(c.y, c.z));
+    float knee = max(thresh * 0.45f, 0.001f);
+    float soft = clamp(br - thresh + knee, 0.0f, 2.0f * knee);
+    soft = (soft * soft) / (4.0f * knee + 0.00001f);
+    float contrib = max(soft, br - thresh) / max(br, 0.00001f);
+    return c * max(contrib, 0.0f);
+}
+
+static inline float3 postfx_hdr_agx_tonemap(float3 color) {
+    float3x3 agx_mat = float3x3(
+        float3(0.842479062253094f, 0.0423282422610123f, 0.0423756549057051f),
+        float3(0.0784335999999992f, 0.878468636469772f, 0.0784336f),
+        float3(0.0792237451477643f, 0.0791661274605434f, 0.879142973793104f)
+    );
+    float3x3 agx_mat_inv = float3x3(
+        float3(1.19687900512017f, -0.0528968517574562f, -0.0529716355144438f),
+        float3(-0.0980208811401368f, 1.15190312990417f, -0.0980434501171241f),
+        float3(-0.0990297440797205f, -0.0989611768448433f, 1.15107367264116f)
+    );
+    float3 val = agx_mat * max(color, float3(0.0f));
+    val = clamp(log2(max(val, float3(1e-10f))), float3(-12.47393f), float3(4.026069f));
+    val = (val - float3(-12.47393f)) / (4.026069f - (-12.47393f));
+    val = float3(postfx_agx_poly(val.x), postfx_agx_poly(val.y), postfx_agx_poly(val.z));
+    val = agx_mat_inv * val;
+    return clamp(pow(max(val, float3(0.0f)), float3(2.2f)), float3(0.0f), float3(1.0f));
+}
+
+static inline float3 postfx_hdr_apply_agx_look(float3 c, float look_code) {
+    if (look_code > 1.5f) {
+        float3 p = clamp(c, float3(0.0f), float3(1.0f));
+        float3 gld = float3(pow(p.x, 1.25f) * 1.04f, pow(p.y, 1.32f), pow(p.z, 1.48f) * 0.90f);
+        float lw = postfx_luma(gld);
+        return clamp(float3(lw) + (gld - float3(lw)) * 1.28f, float3(0.0f), float3(1.0f));
+    }
+    if (look_code > 0.5f) {
+        float3 p = pow(clamp(c, float3(0.0f), float3(1.0f)), float3(1.35f));
+        float lw = postfx_luma(p);
+        return clamp(float3(lw) + (p - float3(lw)) * 1.40f, float3(0.0f), float3(1.0f));
+    }
+    return c;
+}
+
+static inline float postfx_hdr_ign(float2 p) {
+    return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+}
+
+static inline float3 postfx_hdr_linear_to_srgb(float3 c) {
+    float3 v = max(c, float3(0.0f));
+    float3 lo = v * 12.92f;
+    float3 hi = 1.055f * pow(v, float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, v <= float3(0.0031308f));
+}
+
+static inline float3 postfx_hdr_split_ui_composite(
+    float3 scene_col,
+    float3 bloom_col,
+    float bloom_str,
+    float recv_m,
+    float exposure,
+    bool agx_on,
+    float agx_look,
+    float3 ui_linear_rgb,
+    float ui_alpha,
+    float ui_bloom_mask
+) {
+    float3 hdr = (scene_col + bloom_col * (bloom_str * recv_m)) * exposure;
+    float3 room = agx_on
+        ? postfx_hdr_apply_agx_look(postfx_hdr_agx_tonemap(hdr), agx_look)
+        : clamp(hdr, float3(0.0f), float3(1.0f));
+    float a = clamp(ui_alpha, 0.0f, 1.0f);
+    float m = clamp(ui_bloom_mask, 0.0f, 1.0f);
+    float3 ui = clamp(postfx_hdr_safe(ui_linear_rgb) + bloom_col * (bloom_str * m * exposure), float3(0.0f), float3(1.0f));
+    return clamp(mix(room, ui, a), float3(0.0f), float3(1.0f));
+}
+
+vertex PostFxHdrVsOut postfx_hdr_vs_quad(uint vid [[vertex_id]]) {
+    PostFxHdrVsOut out;
+    float x = float((vid << 1u) & 2u);
+    float y = float(vid & 2u);
+    out.uv = float2(x, 1.0f - y);
+    out.pos = float4(x * 2.0f - 1.0f, y * 2.0f - 1.0f, 0.0f, 1.0f);
+    return out;
+}
+
+fragment float4 postfx_hdr_fs_prefilter(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    texture2d<float> bloom_mask_tex [[texture(2)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrUniforms& post_u [[buffer(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float2 t = pass_p.texel * 0.5f;
+    int flags = postfx_hdr_flags(post_u.u3.w);
+    int mask_mode = ((flags & 2) != 0) ? 2 : (((flags & 1) != 0) ? 1 : 0);
+    float2 uv0 = in.uv + float2(-t.x, -t.y);
+    float2 uv1 = in.uv + float2( t.x, -t.y);
+    float2 uv2 = in.uv + float2(-t.x,  t.y);
+    float2 uv3 = in.uv + float2( t.x,  t.y);
+    float4 r0 = src_tex.sample(u_sampler, uv0);
+    float4 r1 = src_tex.sample(u_sampler, uv1);
+    float4 r2 = src_tex.sample(u_sampler, uv2);
+    float4 r3 = src_tex.sample(u_sampler, uv3);
+    float m0 = 1.0f, m1 = 1.0f, m2 = 1.0f, m3 = 1.0f;
+    if (mask_mode == 2) {
+        m0 = clamp(bloom_mask_tex.sample(u_sampler, uv0, level(0.0f)).r, 0.0f, 1.0f);
+        m1 = clamp(bloom_mask_tex.sample(u_sampler, uv1, level(0.0f)).r, 0.0f, 1.0f);
+        m2 = clamp(bloom_mask_tex.sample(u_sampler, uv2, level(0.0f)).r, 0.0f, 1.0f);
+        m3 = clamp(bloom_mask_tex.sample(u_sampler, uv3, level(0.0f)).r, 0.0f, 1.0f);
+    } else if (mask_mode == 1) {
+        m0 = clamp(r0.a, 0.0f, 1.0f);
+        m1 = clamp(r1.a, 0.0f, 1.0f);
+        m2 = clamp(r2.a, 0.0f, 1.0f);
+        m3 = clamp(r3.a, 0.0f, 1.0f);
+    }
+    float3 s0 = postfx_hdr_safe(r0.rgb) * m0;
+    float3 s1 = postfx_hdr_safe(r1.rgb) * m1;
+    float3 s2 = postfx_hdr_safe(r2.rgb) * m2;
+    float3 s3 = postfx_hdr_safe(r3.rgb) * m3;
+    float w0 = 1.0f / (1.0f + postfx_luma(s0));
+    float w1 = 1.0f / (1.0f + postfx_luma(s1));
+    float w2 = 1.0f / (1.0f + postfx_luma(s2));
+    float w3 = 1.0f / (1.0f + postfx_luma(s3));
+    float3 avg = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / (w0 + w1 + w2 + w3);
+    return float4(postfx_hdr_soft_threshold(avg, post_u.u2.y), 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_kawase_down(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float x = pass_p.texel.x;
+    float y = pass_p.texel.y;
+    float2 uv = in.uv;
+    float3 a = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-2.0f * x,  2.0f * y)).rgb);
+    float3 b = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 0.0f,      2.0f * y)).rgb);
+    float3 c = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 2.0f * x,  2.0f * y)).rgb);
+    float3 d = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-2.0f * x,  0.0f)).rgb);
+    float3 e = postfx_hdr_safe(src_tex.sample(u_sampler, uv).rgb);
+    float3 f = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 2.0f * x,  0.0f)).rgb);
+    float3 g = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-2.0f * x, -2.0f * y)).rgb);
+    float3 h = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 0.0f,     -2.0f * y)).rgb);
+    float3 i = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( 2.0f * x, -2.0f * y)).rgb);
+    float3 j = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-x,  y)).rgb);
+    float3 k = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( x,  y)).rgb);
+    float3 l = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2(-x, -y)).rgb);
+    float3 m = postfx_hdr_safe(src_tex.sample(u_sampler, uv + float2( x, -y)).rgb);
+    float3 out = e * 0.125f
+               + (a + c + g + i) * 0.03125f
+               + (b + d + f + h) * 0.0625f
+               + (j + k + l + m) * 0.125f;
+    return float4(out, 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_kawase_up(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float x = pass_p.texel.x * pass_p.radius;
+    float y = pass_p.texel.y * pass_p.radius;
+    float2 uv = in.uv;
+    float3 a = src_tex.sample(u_sampler, uv + float2(-x,  y)).rgb;
+    float3 b = src_tex.sample(u_sampler, uv + float2( 0.0f, y)).rgb;
+    float3 c = src_tex.sample(u_sampler, uv + float2( x,  y)).rgb;
+    float3 d = src_tex.sample(u_sampler, uv + float2(-x,  0.0f)).rgb;
+    float3 e = src_tex.sample(u_sampler, uv).rgb;
+    float3 f = src_tex.sample(u_sampler, uv + float2( x,  0.0f)).rgb;
+    float3 g = src_tex.sample(u_sampler, uv + float2(-x, -y)).rgb;
+    float3 h = src_tex.sample(u_sampler, uv + float2( 0.0f, -y)).rgb;
+    float3 i = src_tex.sample(u_sampler, uv + float2( x, -y)).rgb;
+    float3 out = (e * 4.0f + (b + d + f + h) * 2.0f + (a + c + g + i)) * (1.0f / 16.0f);
+    return float4(out * pass_p.weight, 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_anamorphic_glare(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrPassParams& pass_p [[buffer(1)]]
+) {
+    float r = max(pass_p.radius, 0.5f);
+    float tx = pass_p.texel.x * r;
+    float ty = pass_p.texel.y * r;
+    float ang = pass_p.extra.x;
+    float ca = cos(ang);
+    float sa = sin(ang);
+    float2 dir_h = float2(ca * tx, sa * ty);
+    float2 dir_v = float2(-sa * tx, ca * ty);
+    float3 h_acc = postfx_hdr_safe(src_tex.sample(u_sampler, in.uv).rgb) * 0.18f;
+    float h_w = 0.18f;
+    for (int i = 1; i <= 7; i = i + 1) {
+        float fi = float(i);
+        float2 off = dir_h * (fi * 2.25f);
+        float w = exp(-fi * 0.42f);
+        h_acc += (postfx_hdr_safe(src_tex.sample(u_sampler, in.uv + off).rgb)
+                + postfx_hdr_safe(src_tex.sample(u_sampler, in.uv - off).rgb)) * w;
+        h_w += 2.0f * w;
+    }
+    float3 v_acc = float3(0.0f);
+    float v_w = 0.0f;
+    for (int j = 1; j <= 4; j = j + 1) {
+        float fj = float(j);
+        float2 off = dir_v * (fj * 2.0f);
+        float w = exp(-fj * 0.72f);
+        v_acc += (postfx_hdr_safe(src_tex.sample(u_sampler, in.uv + off).rgb)
+                + postfx_hdr_safe(src_tex.sample(u_sampler, in.uv - off).rgb)) * w;
+        v_w += 2.0f * w;
+    }
+    float3 streak = (h_acc / h_w) + (v_acc / max(v_w, 1e-4f)) * 0.22f;
+    return float4(streak * max(pass_p.weight, 0.0f), 0.0f);
+}
+
+fragment float4 postfx_hdr_fs_composite(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    texture2d<float> bloom_tex [[texture(1)]],
+    texture2d<float> bloom_mask_tex [[texture(2)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrUniforms& post_u [[buffer(0)]]
+) {
+    float2 uv = in.uv;
+    float time_s = post_u.u0.x;
+    float bloom_str = post_u.u2.x;
+    float ca_str = post_u.u2.z;
+    float exposure = post_u.u2.w;
+    float grain_str = post_u.u3.x;
+    float crt_mask = post_u.u3.y;
+    bool agx_on = post_u.u3.z > 0.5f;
+    float raw_look = post_u.u3.w;
+    int flags = postfx_hdr_flags(raw_look);
+    float agx_look = (raw_look >= 9.5f) ? (raw_look - float(flags) * 10.0f) : raw_look;
+    bool recv_mask_on = (flags & 4) != 0;
+
+    float2 ctr = uv - float2(0.5f);
+    float r2 = dot(ctr, ctr);
+    float2 ca_off = ctr * (ca_str * (0.35f + 2.2f * r2));
+    float scene_r = postfx_hdr_safe(src_tex.sample(u_sampler, uv + ca_off).rgb).r;
+    float4 scene_g_sample = src_tex.sample(u_sampler, uv);
+    float scene_g = postfx_hdr_safe(scene_g_sample.rgb).g;
+    float scene_b = postfx_hdr_safe(src_tex.sample(u_sampler, uv - ca_off).rgb).b;
+    float3 scene_col = float3(scene_r, scene_g, scene_b);
+
+    float3 bloom_col = postfx_hdr_safe(bloom_tex.sample(u_sampler, uv).rgb);
+    float recv_m = 1.0f;
+    if (recv_mask_on) {
+        if ((flags & 1) != 0 && (flags & 2) == 0) {
+            recv_m = clamp(scene_g_sample.a, 0.0f, 1.0f);
+        } else {
+            recv_m = clamp(bloom_mask_tex.sample(u_sampler, uv, level(0.0f)).r, 0.0f, 1.0f);
+        }
+    }
+    float3 hdr = (scene_col + bloom_col * (bloom_str * recv_m)) * exposure;
+    float3 mapped = agx_on
+        ? postfx_hdr_apply_agx_look(postfx_hdr_agx_tonemap(hdr), agx_look)
+        : clamp(hdr, float3(0.0f), float3(1.0f));
+    float out_luma = postfx_luma(mapped);
+
+    if (crt_mask > 0.001f) {
+        float2 p = in.pos.xy;
+        float mx = sin(p.x * 2.0943951f) * 0.5f + 0.5f;
+        float my = sin(p.y * 1.5707963f) * 0.5f + 0.5f;
+        float mask_mod = 1.0f - crt_mask * (0.65f * (1.0f - mx) + 0.35f * (1.0f - my)) * (1.0f - smoothstep(0.42f, 0.90f, out_luma));
+        mapped *= mask_mod;
+    }
+    if (grain_str > 0.0005f) {
+        float frame_off = fract(time_s * 17.31f) * 47.0f;
+        float grain_mask = smoothstep(0.015f, 0.14f, out_luma);
+        float g = (postfx_hdr_ign(in.pos.xy + float2(frame_off, frame_off * 0.7f)) - 0.5f) * grain_str * grain_mask;
+        mapped = clamp(mapped + float3(g), float3(0.0f), float3(1.0f));
+    }
+    float d0 = postfx_hdr_ign(in.pos.xy);
+    float d1 = postfx_hdr_ign(in.pos.xy + float2(17.13f, 31.47f));
+    float tri = (d0 - d1) * (0.5f / 255.0f);
+    return float4(clamp(postfx_hdr_linear_to_srgb(mapped) + float3(tri), float3(0.0f), float3(1.0f)), 1.0f);
+}
+
+fragment float4 postfx_hdr_fs_split_composite(
+    PostFxHdrVsOut in [[stage_in]],
+    texture2d<float> src_tex [[texture(0)]],
+    texture2d<float> bloom_tex [[texture(1)]],
+    texture2d<float> bloom_mask_tex [[texture(2)]],
+    texture2d<float> ui_tex [[texture(3)]],
+    sampler u_sampler [[sampler(0)]],
+    constant PostFxHdrUniforms& post_u [[buffer(0)]]
+) {
+    float2 uv = in.uv;
+    float time_s = post_u.u0.x;
+    float bloom_str = post_u.u2.x;
+    float ca_str = post_u.u2.z;
+    float exposure = post_u.u2.w;
+    float grain_str = post_u.u3.x;
+    float crt_mask = post_u.u3.y;
+    bool agx_on = post_u.u3.z > 0.5f;
+    float raw_look = post_u.u3.w;
+    int flags = postfx_hdr_flags(raw_look);
+    float agx_look = (raw_look >= 9.5f) ? (raw_look - float(flags) * 10.0f) : raw_look;
+    bool recv_mask_on = (flags & 4) != 0;
+
+    float2 ctr = uv - float2(0.5f);
+    float r2 = dot(ctr, ctr);
+    float2 ca_off = ctr * (ca_str * (0.35f + 2.2f * r2));
+    float scene_r = postfx_hdr_safe(src_tex.sample(u_sampler, uv + ca_off).rgb).r;
+    float4 scene_g_sample = src_tex.sample(u_sampler, uv);
+    float scene_g = postfx_hdr_safe(scene_g_sample.rgb).g;
+    float scene_b = postfx_hdr_safe(src_tex.sample(u_sampler, uv - ca_off).rgb).b;
+    float3 scene_col = float3(scene_r, scene_g, scene_b);
+
+    float3 bloom_col = postfx_hdr_safe(bloom_tex.sample(u_sampler, uv).rgb);
+    float mask_val = clamp(bloom_mask_tex.sample(u_sampler, uv, level(0.0f)).r, 0.0f, 1.0f);
+    float recv_m = 1.0f;
+    if (recv_mask_on) {
+        if ((flags & 1) != 0 && (flags & 2) == 0) {
+            recv_m = clamp(scene_g_sample.a, 0.0f, 1.0f);
+        } else {
+            recv_m = mask_val;
+        }
+    }
+    float4 ui_sample = ui_tex.sample(u_sampler, uv);
+    float ui_a = clamp(ui_sample.a, 0.0f, 1.0f);
+    float3 mapped = postfx_hdr_split_ui_composite(
+        scene_col,
+        bloom_col,
+        bloom_str,
+        recv_m,
+        exposure,
+        agx_on,
+        agx_look,
+        ui_sample.rgb,
+        ui_a,
+        mask_val
+    );
+    // Preserve crisp non-bloomed UI text pixels without phosphor mask, grain, or dither.
+    float room_fx_w = 1.0f - ui_a * (1.0f - mask_val);
+    float out_luma = postfx_luma(mapped);
+
+    if (crt_mask > 0.001f && room_fx_w > 0.0f) {
+        float2 p = in.pos.xy;
+        float mx = sin(p.x * 2.0943951f) * 0.5f + 0.5f;
+        float my = sin(p.y * 1.5707963f) * 0.5f + 0.5f;
+        float mask_mod = 1.0f - (crt_mask * room_fx_w) * (0.65f * (1.0f - mx) + 0.35f * (1.0f - my)) * (1.0f - smoothstep(0.42f, 0.90f, out_luma));
+        mapped *= mask_mod;
+    }
+    if (grain_str > 0.0005f && room_fx_w > 0.0f) {
+        float frame_off = fract(time_s * 17.31f) * 47.0f;
+        float grain_mask = smoothstep(0.015f, 0.14f, out_luma);
+        float g = (postfx_hdr_ign(in.pos.xy + float2(frame_off, frame_off * 0.7f)) - 0.5f) * grain_str * grain_mask * room_fx_w;
+        mapped = clamp(mapped + float3(g), float3(0.0f), float3(1.0f));
+    }
+    float d0 = postfx_hdr_ign(in.pos.xy);
+    float d1 = postfx_hdr_ign(in.pos.xy + float2(17.13f, 31.47f));
+    float tri = (d0 - d1) * (0.5f / 255.0f) * room_fx_w;
+    return float4(clamp(postfx_hdr_linear_to_srgb(mapped) + float3(tri), float3(0.0f), float3(1.0f)), 1.0f);
+}
+
+// v5 — Painterly, sculptural & volumetric shading helpers (mirror of docs/components/hdr-stdlib.wgsl v5).
+static constant float POSTFX_V5_PI = 3.14159265359f;
+static constant float POSTFX_V5_TAU = 6.28318530718f;
+
+static inline float postfx_v5_hash21(float2 p) {
+    float2 q = fract(p * float2(127.1f, 311.7f));
+    q = q + dot(q, q + 34.5f);
+    return fract(q.x * q.y);
+}
+
+static inline float postfx_v5_vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 sm = f * f * (3.0f - 2.0f * f);
+    return mix(
+        mix(postfx_v5_hash21(i), postfx_v5_hash21(i + float2(1.0f, 0.0f)), sm.x),
+        mix(postfx_v5_hash21(i + float2(0.0f, 1.0f)), postfx_v5_hash21(i + float2(1.0f, 1.0f)), sm.x),
+        sm.y
+    );
+}
+
+static inline float postfx_v5_fbm4(float2 p_in) {
+    float2 p = p_in;
+    float acc = 0.0f;
+    float amp = 0.5f;
+    float2x2 rot = float2x2(float2(0.80f, 0.60f), float2(-0.60f, 0.80f));
+    for (int i = 0; i < 4; i = i + 1) {
+        acc = acc + amp * postfx_v5_vnoise(p);
+        p = rot * p * 2.04f + float2(7.1f, 13.7f);
+        amp = amp * 0.5f;
+    }
+    return acc;
+}
+
+static inline float postfx_v5_pow_safe(float base, float e) {
+    return select(0.0f, pow(max(base, 1e-6f), e), base > 0.0f);
+}
+
+static inline float3 postfx_v5_safe_norm(float3 v) {
+    return v * rsqrt(max(dot(v, v), 1e-14f));
+}
+
+static inline float3 postfx_v5_sd_taper_qbez(float2 p, float2 p0, float2 p1, float2 p2, float r0, float r1) {
+    float dmin = 1e6f;
+    float tmin = 0.0f;
+    float across = 0.0f;
+    float2 prev = p0;
+    for (int k = 1; k <= 8; k = k + 1) {
+        float s = float(k) / 8.0f;
+        float inv = 1.0f - s;
+        float2 curr = inv * inv * p0 + 2.0f * inv * s * p1 + s * s * p2;
+        float2 pa = p - prev;
+        float2 ba = curr - prev;
+        float ba2 = dot(ba, ba);
+        float h = clamp(dot(pa, ba) / max(ba2, 1e-6f), 0.0f, 1.0f);
+        float2 diff = pa - ba * h;
+        float d = length(diff);
+        if (d < dmin) {
+            dmin = d;
+            tmin = (float(k - 1) + h) / 8.0f;
+            float side = ba.x * diff.y - ba.y * diff.x;
+            across = select(0.0f, side * rsqrt(max(ba2, 1e-12f)), ba2 > 1e-10f);
+        }
+        prev = curr;
+    }
+    float rad = max(mix(r0, r1, tmin), 1e-5f);
+    return float3(dmin - rad, tmin, across / rad);
+}
+
+static inline float3 bm_sss_wrap(float n_dot_l, float wrap, float3 scatter_rgb, float micro_pore) {
+    float ndl = clamp(n_dot_l, -1.0f, 1.0f);
+    float w = clamp(wrap, 0.0f, 1.0f);
+    float pore = clamp(micro_pore, 0.0f, 1.0f);
+    float3 sc = clamp(scatter_rgb, float3(0.0f), float3(1.0f));
+    float lambert = max(ndl, 0.0f);
+    float diff_w = clamp((ndl + w) / (1.0f + w), 0.0f, 1.0f);
+    float pore_atten = 1.0f - 0.22f * pore * (0.4f + 0.6f * lambert);
+    float base_diff = mix(lambert, diff_w * (1.0f - 0.45f * w * (1.0f - lambert)), select(1.0f, 0.0f, w <= 0.0f)) * pore_atten;
+    float term_center = -0.12f * w;
+    float term_width = max(0.18f + 0.32f * w, 0.12f);
+    float dist = (ndl - term_center) / term_width;
+    float bleed = exp(-dist * dist * 2.2f) * smoothstep(-max(w, 0.01f), 0.02f, ndl) * (0.72f * w) * pore_atten;
+    float energy_norm = 1.0f / (1.0f + 0.30f * w);
+    return clamp((float3(base_diff) + sc * bleed) * energy_norm, float3(0.0f), float3(1.0f));
+}
+
+static inline float postfx_v5_cloth_height(float2 uv, float2 d, float2 perp, float freq, float t) {
+    float2 p = float2(dot(uv, perp) * freq, dot(uv, d) * freq * 0.42f);
+    float2 w = float2(
+        postfx_v5_fbm4(p * 0.55f + float2(0.0f, t * 0.14f)),
+        postfx_v5_fbm4(p * 0.55f + float2(4.3f, 1.9f - t * 0.10f))
+    ) - float2(0.5f);
+    float sway = 0.28f * sin(p.y * 0.85f + t * 0.65f) + 0.85f * w.x;
+    float ph1 = p.x * POSTFX_V5_TAU * 0.5f + sway * 1.45f;
+    float o1 = sin(ph1) + 0.22f * sin(ph1 * 2.0f + 0.65f);
+    float o2 = 0.48f * sin(p.x * POSTFX_V5_TAU * 1.07f + w.x * 2.2f + w.y * 0.9f - p.y * 0.65f);
+    float o3 = 0.22f * sin(p.x * POSTFX_V5_TAU * 2.13f + w.y * 2.8f + p.y * 1.15f);
+    return (o1 + o2 + o3) * (1.0f / 1.92f);
+}
+
+static inline float3 bm_cloth_fold_normal(float2 uv, float2 drape_dir, float fold_freq, float crease_depth, float t) {
+    float dl2 = dot(drape_dir, drape_dir);
+    float2 d = select(float2(0.0f, 1.0f), drape_dir * rsqrt(max(dl2, 1e-12f)), dl2 > 1e-10f);
+    float2 perp = float2(-d.y, d.x);
+    float freq = clamp(fold_freq, 0.25f, 64.0f);
+    float depth = clamp(crease_depth, 0.0f, 4.0f);
+    float eps = clamp(0.015f / freq, 0.0008f, 0.015f);
+    float inv2e = 0.5f / eps;
+    float gx = (postfx_v5_cloth_height(uv + float2(eps, 0.0f), d, perp, freq, t) - postfx_v5_cloth_height(uv - float2(eps, 0.0f), d, perp, freq, t)) * inv2e;
+    float gy = (postfx_v5_cloth_height(uv + float2(0.0f, eps), d, perp, freq, t) - postfx_v5_cloth_height(uv - float2(0.0f, eps), d, perp, freq, t)) * inv2e;
+    float k = depth * 0.12f / max(freq * 0.25f, 0.5f);
+    return postfx_v5_safe_norm(float3(-gx * k, -gy * k, 1.0f));
+}
+
+static inline float2 bm_hair_strand_aniso(float2 uv, float2 tangent, float3 view_dir, float3 light_dir, float shift, float seed) {
+    float tl2 = dot(tangent, tangent);
+    float2 t2 = select(float2(0.0f, 1.0f), tangent * rsqrt(max(tl2, 1e-12f)), tl2 > 1e-10f);
+    float2 n2 = float2(-t2.y, t2.x);
+    float u = dot(uv, n2);
+    float v = dot(uv, t2);
+    float sd = seed * 1.37f;
+    float curl = (postfx_v5_fbm4(float2(u * 3.5f + sd, v * 1.8f - sd * 0.6f)) - 0.5f) * 0.22f;
+    float n_coarse = postfx_v5_vnoise(float2((u + curl * 0.5f) * 18.0f + sd, v * 2.4f));
+    float n_mid = postfx_v5_vnoise(float2((u + curl) * 46.0f + sd * 2.3f + 7.1f, v * 4.5f + 3.7f));
+    float n_fine = postfx_v5_vnoise(float2((u + curl * 1.3f) * 112.0f - sd * 1.7f + 13.3f, v * 7.5f - 5.1f));
+    float clump = smoothstep(0.18f, 0.86f, n_coarse * 0.55f + n_mid * 0.45f);
+    float alpha = clamp(smoothstep(0.16f, 0.72f, clump * 0.62f + n_fine * 0.52f), 0.0f, 1.0f);
+    float strand_slope = (n_mid - 0.5f) * 0.35f + (n_fine - 0.5f) * 0.25f;
+    float3 surf_n = postfx_v5_safe_norm(float3(n2 * strand_slope, 1.0f));
+    float3 t3 = postfx_v5_safe_norm(float3(t2, strand_slope * 0.25f));
+    float sh = clamp(shift, -1.0f, 1.0f);
+    float jitter = (n_mid - 0.5f) * 0.16f + (n_coarse - 0.5f) * 0.12f;
+    float3 t_primary = postfx_v5_safe_norm(t3 + surf_n * (sh - 0.08f + jitter));
+    float3 t_secondary = postfx_v5_safe_norm(t3 + surf_n * (sh + 0.14f + jitter * 1.35f));
+    float3 l_dir = postfx_v5_safe_norm(light_dir);
+    float3 h = postfx_v5_safe_norm(postfx_v5_safe_norm(view_dir) + l_dir);
+    float th1 = clamp(dot(t_primary, h), -1.0f, 1.0f);
+    float th2 = clamp(dot(t_secondary, h), -1.0f, 1.0f);
+    float spec1 = postfx_v5_pow_safe(sqrt(max(1.0f - th1 * th1, 0.0f)), 48.0f) * 1.15f;
+    float spec2 = postfx_v5_pow_safe(sqrt(max(1.0f - th2 * th2, 0.0f)), 14.0f) * 0.55f * (0.45f + 0.55f * n_mid);
+    float ndl_fade = smoothstep(-0.25f, 0.35f, dot(surf_n, l_dir));
+    float spec = clamp((spec1 + spec2) * (0.25f + 0.75f * alpha) * ndl_fade, 0.0f, 2.0f);
+    return float2(alpha, spec);
+}
+
+static inline float bm_painterly_brush(float2 uv, float2 flow_dir, float scale, float bristle) {
+    float fl2 = dot(flow_dir, flow_dir);
+    float2 fdir = select(float2(1.0f, 0.0f), flow_dir * rsqrt(max(fl2, 1e-12f)), fl2 > 1e-10f);
+    float2 perp = float2(-fdir.y, fdir.x);
+    float sc = clamp(scale, 0.25f, 64.0f);
+    float br = clamp(bristle, 0.0f, 1.0f);
+    float2 q = float2(dot(uv, fdir) * sc * 0.42f, dot(uv, perp) * sc * 2.15f);
+    float warp = postfx_v5_fbm4(q * float2(0.55f, 0.28f)) - 0.5f;
+    float2 qw = float2(q.x + warp * 0.65f, q.y + warp * 1.15f);
+    float dab = postfx_v5_vnoise(qw * float2(0.65f, 1.0f) + float2(2.7f, 5.1f));
+    float streak1 = postfx_v5_vnoise(float2(qw.x * 0.85f + 11.3f, qw.y * 5.2f + 3.7f));
+    float streak2 = postfx_v5_vnoise(float2(qw.x * 1.45f - 4.9f, qw.y * 11.4f + 9.2f));
+    float hair = streak1 * 0.62f + streak2 * 0.38f;
+    float impasto = mix(dab, dab * 0.42f + hair * 0.58f, br);
+    float dry_gap = smoothstep(0.18f + 0.16f * br, 0.78f - 0.10f * br, impasto);
+    float ridge = (1.0f - fabs(hair * 2.0f - 1.0f)) * 0.18f * br;
+    return clamp(dry_gap + ridge * (0.4f + 0.6f * dab), 0.0f, 1.0f);
+}
+
+static inline float bm_charcoal_grain(float2 uv, float luma, float scale) {
+    float l = clamp(luma, 0.0f, 1.0f);
+    float sc = clamp(scale, 0.5f, 256.0f);
+    float2 p = uv * sc;
+    float2 rot = float2(p.x * 0.80f - p.y * 0.60f, p.x * 0.60f + p.y * 0.80f);
+    float tooth_lo = postfx_v5_vnoise(p * 1.05f);
+    float tooth_mid = postfx_v5_vnoise(rot * 2.65f + float2(7.3f, 2.9f));
+    float tooth_hi = postfx_v5_vnoise(float2(p.x * 5.3f - p.y * 2.1f, p.x * 2.1f + p.y * 5.3f) + float2(13.1f, 4.7f));
+    float paper = tooth_lo * 0.44f + tooth_mid * 0.34f + tooth_hi * 0.22f;
+    float2 chisel_p = float2(p.x * 0.70710678f + p.y * 0.70710678f, -p.x * 0.70710678f + p.y * 0.70710678f);
+    float chisel = postfx_v5_vnoise(float2(chisel_p.x * 0.65f, chisel_p.y * 3.4f) + float2(3.7f, 11.9f));
+    float grain = mix(paper, chisel, 0.32f);
+    float mid_amp = 0.28f + 0.62f * (4.0f * l * (1.0f - l));
+    float modulated = l + (grain - 0.5f) * mid_amp;
+    return clamp(mix(modulated, smoothstep(0.14f, 0.86f, modulated), 0.45f), 0.0f, 1.0f);
+}
+
+static inline float2 bm_calligraphy_ribbon(float2 p, float2 a, float2 b, float2 c, float w0, float w1, float pressure) {
+    float pr = clamp(pressure, 0.0f, 1.0f);
+    float r0 = max(w0, 1e-4f);
+    float r1 = max(w1, 1e-4f);
+    float3 base = postfx_v5_sd_taper_qbez(p, a, b, c, r0, r1);
+    float r_lin = max(mix(r0, r1, base.y), 1e-4f);
+    float center_dist = base.x + r_lin;
+    float swell = 0.55f + (0.60f + 0.55f * pr) * sin(clamp(base.y, 0.0f, 1.0f) * POSTFX_V5_PI);
+    float r_eff = max(r_lin * swell, 1e-4f);
+    float edge_dist = center_dist - r_eff;
+    float rel = fabs(center_dist / r_eff);
+    float n_edge = postfx_v5_vnoise(float2(base.y * 18.0f + pr * 3.1f, base.z * 3.5f + 7.4f)) - 0.5f;
+    float dry_amp = (1.0f - 0.55f * pr) * r_eff * 0.28f;
+    float disp_dist = edge_dist + n_edge * dry_amp * smoothstep(0.25f, 0.95f, rel);
+    float aa = max(r_eff * 0.14f, 1e-4f);
+    float cov_body = 1.0f - smoothstep(-aa, aa, disp_dist);
+    float dry_gap = 1.0f - smoothstep(0.55f, 1.05f, rel) * max(n_edge, 0.0f) * (1.0f - pr) * 0.65f;
+    return float2(clamp(cov_body * dry_gap, 0.0f, 1.0f), edge_dist);
+}
+
+static inline float2 bm_volumetric_cloud_layer(float2 uv, float2 light_pos, float density, float g, float t) {
+    float dens_k = clamp(density, 0.0f, 4.0f);
+    float g_c = clamp(g, -0.85f, 0.85f);
+    float2 drift = float2(t * 0.045f, t * 0.012f);
+    float2 p = uv * 3.1f + drift;
+    float2 warp = float2(
+        postfx_v5_fbm4(p * 0.85f + float2(1.7f, 9.2f)),
+        postfx_v5_fbm4(p * 0.85f + float2(8.3f, 2.8f))
+    ) - float2(0.5f);
+    float f_base = postfx_v5_fbm4(p + warp * 1.15f);
+    float f_detail = postfx_v5_fbm4(p * 2.15f - warp * 0.7f + float2(4.1f, -3.3f));
+    float d = clamp(smoothstep(0.24f, 0.86f, clamp(f_base * 0.76f + f_detail * 0.28f, 0.0f, 1.0f)) * dens_k, 0.0f, 1.0f);
+    float2 to_light = light_pos - uv;
+    float l2 = dot(to_light, to_light);
+    float2 ldir = select(float2(0.0f, 1.0f), to_light * rsqrt(max(l2, 1e-12f)), l2 > 1e-10f);
+    float f1 = postfx_v5_fbm4((uv + ldir * 0.045f) * 3.1f + drift + warp * 1.05f);
+    float f2 = postfx_v5_fbm4((uv + ldir * 0.11f) * 3.1f + drift + warp * 0.90f);
+    float tau = (smoothstep(0.24f, 0.86f, f1) * 0.55f + smoothstep(0.24f, 0.86f, f2) * 0.45f) * dens_k * 2.8f;
+    float trans = exp(-tau);
+    float powder = 1.0f - exp(-d * 3.2f);
+    float r_norm = sqrt(l2);
+    float cos_theta = clamp(1.0f / sqrt(1.0f + r_norm * r_norm * 6.5f), -1.0f, 1.0f);
+    float g2 = g_c * g_c;
+    float denom = max(1.0f + g2 - 2.0f * g_c * cos_theta, 0.04f);
+    float hg = (1.0f - g2) / (4.0f * POSTFX_V5_PI * denom * sqrt(denom));
+    float phase = clamp(hg * 0.85f + 0.15f, 0.0f, 3.5f);
+    float silver_edge = (1.0f - smoothstep(0.32f, 0.95f, d)) * smoothstep(0.02f, 0.35f, d) * 2.2f;
+    float rim = clamp(trans * powder * (0.45f + silver_edge) * phase, 0.0f, 4.0f);
+    return float2(d, rim);
+}
 """

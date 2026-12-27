@@ -1,0 +1,143 @@
+namespace spatial_plates
+
+fn usage() -> u8 needs {std.sys.Stdio} {
+    std.sys.Stdio.eprintln("spatial_plates [--assets docs] [--query '?mode=2&view=flow&tag=CAM-202'] [--quiet] [--width px --height px]")
+    std.sys.Stdio.eprintln("               [--terrain grid.tif --window column row side [--unit m|ft|us-ft] [--title name]]")
+    std.sys.Stdio.eprintln("               [--png path | --plate path [--edge px] | --svg path [--paper] | --smoke | --memory [--wait] [--frames path]]")
+    1u8
+}
+
+fn read_files(root:str) -> Vec<Vec<u8>> needs {std.sys.Fs} {
+    let files:Vec<Vec<u8>>=[]
+    for name in [
+        "fonts/IBMPlexSansCondensed-SemiBold.woff2",
+        "fonts/Inter-Medium.woff2",
+        "fonts/JetBrainsMono-Regular.woff2",
+        "web_project_studio/data/cascade.blueprint.json.gz",
+        "web_map_studio/data/rim-elevation.tif",
+        "web_map_studio/data/rim.las.gz",
+        "web_map_studio/data/globe/world.json",
+        "web_map_studio/data/globe/night.jpg",
+        "web_map_studio/data/globe/height.i16.gz"
+    ] {
+        let path="${root}/${name}"
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded(path,bm_strata_view.ASSET_LIMIT.to_u64()) else {
+            files.push([])
+            continue
+        }
+        files.push(bytes.view_of().to_vec())
+    }
+    move files
+}
+
+priv fn unsigned(value:str) -> Option<u64> {
+    let number:Option<u64>=try std.num.parse_u64(value)
+    number
+}
+
+fn launch() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process,ui.WindowHost}
+    fails {std.sys.IoError} {
+    let args=std.os.args()
+    let root="docs"
+    let w=1440u64
+    let h=886u64
+    let query=""
+    let terrain=""
+    let title="Field study"
+    let q=bm_strata_view.Selection {x:0,y:0,side:0}
+    let edge=0u64
+    let output=""
+    let kind=""
+    let paper=false
+    let smoke=false
+    let quiet=false
+    let memory=false
+    let wait=false
+    let frames=""
+    let i=0u64
+    while i<args.len() {
+        let key=args[i]
+        i+=1
+        if key=="--paper" {paper=true;continue}
+        if key=="--quiet" {quiet=true;continue}
+        if key=="--smoke" {smoke=true;continue}
+        if key=="--memory" {memory=true;continue}
+        if key=="--wait" {wait=true;continue}
+        if i>=args.len() {return usage()}
+        match key {
+            "--assets"=>{root=args[i].clone()},
+            "--query"=>{query=args[i].clone()},
+            "--edge"=>{
+                let .Some(n)=unsigned(args[i]) else {return usage()}
+                edge=n
+                if edge<64 || edge>4096 {return usage()}
+            },
+            "--width"=>{let .Some(n)=unsigned(args[i]) else {return usage()};w=n},
+            "--height"=>{let .Some(n)=unsigned(args[i]) else {return usage()};h=n},
+            "--terrain"=>{terrain=args[i].clone()},
+            "--title"=>{title=args[i].clone()},
+            "--frames"=>{frames=args[i].clone()},
+            "--unit"=>{q.unit=match args[i] {"m"=>9001,"ft"=>9002,"us-ft"=>9003,_=>{return usage()}}},
+            "--window"=>{
+                if i+2>=args.len() {return usage()}
+                let .Some(n)=unsigned(args[i]) else {return usage()}
+                q.x=n
+                let .Some(n)=unsigned(args[i+1]) else {return usage()}
+                q.y=n
+                let .Some(n)=unsigned(args[i+2]) else {return usage()}
+                q.side=n
+                if q.side<2 || q.side>1025 {return usage()}
+                i+=2
+            },
+            "--png" | "--plate" | "--svg"=>{
+                if output!="" || args[i]=="" {return usage()}
+                output=args[i].clone()
+                kind=key.clone()
+            },
+            _=>{return usage()}
+        }
+        i+=1
+    }
+    if edge!=0 && kind!="--plate" {return usage()}
+    if query.len>4096 || w<320 || h<300 || w>4096 || h>4096 || w*h>9437184 {return usage()}
+    if (terrain=="")!=(q.side==0) || (terrain=="" && (title!="Field study" || q.unit!=0)) {return usage()}
+    if (memory && (smoke || output!="" || terrain!="" || query!="" || w!=1440 || h!=886)) ||
+        (!memory && (wait || frames!="")) || (smoke && output!="") || (paper && kind!="--svg") {return usage()}
+    let files=read_files(root)
+    let .Some(app)=bm_strata_view.Viewer.load(move files,w,h,1.0,if terrain=="" {query.clone()} else {""}) else {
+        std.sys.Stdio.eprintln("Cannot open the canvas or its fonts.")
+        return 2u8
+    }
+    if app.problem()!="" {std.sys.Stdio.eprintln(app.problem());return 3u8}
+    if terrain!="" {
+        let data=std.sys.Fs.read_regular_bounded(terrain,bm_strata_view.LIMIT.to_u64())?
+        if !app.open_survey(data.view_of(),q,title) {std.sys.Stdio.eprintln(app.problem());return 3u8}
+        app.local_settings(query)
+    }
+    if memory {return profile(mut app,wait,frames)}
+    if output!="" {
+        if kind=="--png" {
+            let _=app.frame(0.0,true)
+            std.sys.Fs.write_atomic(output,app.png())?
+        } else if kind=="--plate" {
+            let .Some(bytes)=app.plate_png(if edge==0 {3840u64} else {edge}) else {return 4u8}
+            std.sys.Fs.write_atomic(output,bytes)?
+        } else {
+            let .Some(svg)=app.plate_svg(paper) else {
+                std.sys.Stdio.eprintln("Vector prints require a terrain grid.")
+                return 4u8
+            }
+            std.sys.Fs.write_atomic(output,std.bytes.of_str(svg))?
+        }
+        return 0u8
+    }
+    run(mut app,if smoke {HostMode.Smoke} else {.Interactive},quiet)
+}
+
+pub fn main() -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    provide {ui.WindowHost} {
+        try {launch()?} catch {
+            _=>{std.sys.Stdio.eprintln("Cannot read a source file or write the requested output.");2u8}
+        }
+    }
+}

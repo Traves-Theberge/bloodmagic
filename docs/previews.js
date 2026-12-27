@@ -1,56 +1,5 @@
 import {section} from "./web_history_studio/data/section.js";
 
-// The playground uses a small schematic. Storybook supplies Blackpine
-// samples and an orthographic frame from the Blood module on demand.
-let sketch;
-function reliefSketch() {
-  if (sketch) return sketch;
-  const n = 81;
-  const z = new Float32Array(n*n);
-  for (let j=0; j<n; ++j) for (let i=0; i<n; ++i) {
-    const u=i/(n-1), v=j/(n-1);
-    const hill=(x,y,w)=>Math.exp(-((u-x)**2+(v-y)**2)*w);
-    const crest=.2*hill(.23,.27,16)+.16*hill(.75,.55,24)+.1*hill(.25,.78,40);
-    const bank=Math.min(1,Math.abs(u-.5-.09*Math.sin(v*7))*7);
-    z[j*n+i]=bank*crest*(1+.1*Math.cos(36*u+4*Math.sin(10*v))+.035*Math.sin(69*v-104*u));
-  }
-  return sketch=z;
-}
-
-export function reliefDrawing(ctx, colors, camera, z, section) {
-  const {bg, text, accent, muted} = colors;
-  const n = Math.sqrt(z.length), d = n-1;
-  const [rx, ry, , dx, dy, dz] = camera;
-  const w = 334 / (Math.abs(rx)+Math.abs(ry));
-  const h = 161 / (Math.abs(dx)+Math.abs(dy)-.25*dz);
-  const step = d/40;
-  function line(row, selected) {
-    const y = row/d-.5;
-    const left = 200+w*(ry*y-rx*.5), right = left+w*rx;
-    const base = 87+h*(dy*y+dx*.5-.125*dz);
-    ctx.beginPath();
-    for (let i=0; i<n; i++) {
-      ctx.lineTo(left+w*rx*i/d, base+h*(dx*(i/d-1)+dz*z[row*n+i]));
-    }
-    ctx.lineTo(right,base);
-    ctx.lineTo(left,base-h*dx);
-    ctx.closePath();
-    ctx.fillStyle=bg;
-    ctx.fill();
-    ctx.strokeStyle=selected?accent:row%4?muted:text;
-    ctx.globalAlpha=selected?1:.75;
-    ctx.lineWidth=selected?1.8:.72;
-    ctx.stroke();
-    ctx.globalAlpha=1;
-  }
-  ctx.save();
-  ctx.lineJoin="round";
-  const cut = Math.round(section*d);
-  for (let j=0; j<=40; j++) line(Math.round(step*j),false);
-  line(cut,true);
-  ctx.restore();
-}
-
 // A measured cross-section from USGS OFR 2008-1169. Leave gaps in each
 // line where a flight did not cover this part of the dome.
 export function historyDrawing(ctx, colors, a, b, probe) {
@@ -534,10 +483,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     }
     path([[244,141],[244,149],[373,149],[373,141]],muted,.9);
     label("SECTION  A–A",271,162,muted,10);
-  } else if (id === "strata_studio") {
-    const yaw = -.57+.15*Math.sin(.42*t);
-    const a = Math.cos(yaw), b = Math.sin(yaw);
-    reliefDrawing(ctx, c, [a,-b,0,b*.41,a*.41,-.912], reliefSketch(), .49+.31*Math.sin(.65*t));
   } else if (id === "blueprint_studio") {
     grid();
     // Cascade 17 ground plan and orbit. Keep card previews independent of the model bundle.
@@ -630,9 +575,8 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     }
     pane(262,28,126,119,"SHADER GRAPH");
     list(272,76,100,["SDF","ALBEDO","OCCLUSION"]);
-  } else if (id === "ocean_vol" || id === "terrain_audio") {
+  } else if (id === "terrain_audio") {
     grid();
-    const ocean = id === "ocean_vol";
     for (let j=0; j<21; j++) {
       const y = j/20;
       ctx.beginPath();
@@ -640,13 +584,13 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
         const x = i/100;
         const wave = Math.sin(20*x+5*y-t*1.5)+.65*Math.cos(32*x-9*y-t);
         const ridge = Math.exp(-((x-.43-.13*y)**2)*23)*(44+8*Math.cos(11*x+3*y));
-        ctx.lineTo(200+(x-.5)*(260+134*y), 73+y*74-(ocean ? 14*wave : ridge+6*wave));
+        ctx.lineTo(200+(x-.5)*(260+134*y), 73+y*74-ridge-6*wave);
       }
       ctx.strokeStyle = j===13 ? accent : j%4===0 ? accent2 : muted+"6b";
       ctx.lineWidth = j===13 ? 2 : 1;
       ctx.stroke();
     }
-    if (!ocean) trace(248,8,124,42,ok,0);
+    trace(248,8,124,42,ok,0);
   } else if (id === "csg_nav") {
     grid();
     for (const [x,y,w,h] of [[85,11,54,83],[201,76,53,89],[305,30,57,52]]) {
@@ -1441,36 +1385,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     label("ED25519 · VALID", 230, 139, ok, 10);
     rect(230, 149, 152, 6, bg);
     rect(230, 149, 64 + Math.round(78 * (0.5 + 0.5 * Math.sin(t * 1.2))), 6, accent2);
-  } else if (id === "physics_sim") {
-    pane(6, 8, 212, 76, "GROUND TRACK");
-    for (let i = 0; i < 4; i++) rect(16, 40 + i * 11, 192, 1, border);
-    const gt = [];
-    for (let i = 0; i <= 32; i++) {
-      const u = i / 32;
-      gt.push([16 + u * 192, 57 - 15 * Math.sin(u * TAU + t * 0.6)]);
-    }
-    path(gt, accent2, 1.6);
-    const si = Math.floor(((t * 8) % 32));
-    ctx.beginPath();
-    ctx.arc(gt[si][0], gt[si][1], 8, 0, TAU);
-    ctx.strokeStyle = ok;
-    ctx.stroke();
-    rect(gt[si][0] - 3, gt[si][1] - 3, 6, 6, accent);
-    pane(6, 90, 212, 76, "THERMAL FEM");
-    for (let col = 0; col < 8; col++) for (let r = 0; r < 3; r++) {
-      const heat = 0.5 + 0.5 * Math.sin(col * 0.45 - t * 1.2 + r * 0.4);
-      const ink = heat > 0.72 ? fault : (heat > 0.48 ? accent : (heat > 0.25 ? ok : accent2));
-      rect(16 + col * 24, 123 + r * 12, 22, 10, ink + "bb");
-      path([[16 + col * 24, 123 + r * 12], [38 + col * 24, 133 + r * 12]], bg + "88", 1);
-    }
-    pane(226, 8, 168, 158, "YEE 2D FDTD");
-    for (let r = 0; r < 14; r++) for (let col = 0; col < 15; col++) {
-      const d1 = Math.hypot(col - 4.5, r - 6.5);
-      const d2 = Math.hypot(col - 10.5, r - 6.5);
-      const w = Math.sin(d1 * 1.5 - t * 3.2) + Math.sin(d2 * 1.5 - t * 3.2);
-      const ink = w > 1.1 ? text : (w > 0.35 ? accent2 : (w < -1.1 ? fault : (w < -0.35 ? accent : bg)));
-      rect(236 + col * 10, 41 + r * 8.5, 9, 7.5, ink);
-    }
   } else if (id === "formal_verify") {
     pane(6, 8, 198, 100, "CDCL IMPLICATION");
     const gn = [[22, 48, "x1", accent2], [78, 42, "x2", ok], [78, 74, "x3", ok], [142, 56, "K", fault]];
@@ -1535,52 +1449,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
       ctx.lineWidth = i === Math.floor(t * 1.5) % arcs.length ? 2.2 : 1.2;
       ctx.stroke();
     });
-  } else if (id === "mech_aero") {
-    pane(6, 8, 198, 76, "PRATT TRUSS");
-    const defl = 8 * (0.5 + 0.5 * Math.sin(t * 1.6));
-    const top = [[22, 48], [62, 48 + defl * 0.5], [102, 48 + defl], [142, 48 + defl * 0.5], [182, 48]];
-    const bot = [[22, 70], [62, 70 + defl * 0.5], [102, 70 + defl], [142, 70 + defl * 0.5], [182, 70]];
-    path([[22, 48], [182, 48]], border, 1);
-    path(top, fault, 1.8);
-    path(bot, ok, 1.8);
-    for (let i = 0; i < 5; i++) {
-      path([top[i], bot[i]], accent2, 1.2);
-      if (i < 4) path(i < 2 ? [top[i], bot[i + 1]] : [bot[i], top[i + 1]], accent, 1.2);
-    }
-    pane(6, 90, 198, 76, "NACA AIRFOIL");
-    const foil = [[32, 144], [52, 134], [96, 132], [150, 139], [182, 144], [140, 147], [76, 148], [32, 144]];
-    ctx.beginPath();
-    foil.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
-    ctx.fillStyle = surface;
-    ctx.fill();
-    path(foil, text, 1.6);
-    for (let k = 0; k < 3; k++) {
-      const st = [];
-      for (let i = 0; i <= 20; i++) {
-        const u = i / 20;
-        const bump = Math.exp(-Math.pow((u - 0.38) * 3.8, 2)) * (14 - k * 3);
-        st.push([16 + u * 178, 126 + k * 6 - bump + 1.5 * Math.sin(u * 10 - t * 3)]);
-      }
-      path(st, k === 0 ? accent : (k === 1 ? accent2 : ok), 1.2);
-    }
-    pane(212, 8, 182, 158, "LBM KARMAN WAKE");
-    ctx.beginPath();
-    ctx.arc(244, 100, 12, 0, TAU);
-    ctx.fillStyle = text;
-    ctx.fill();
-    for (let k = 0; k < 6; k++) {
-      const shift = ((t * 36 + k * 24) % 130);
-      const vx = 258 + shift;
-      const vy = 100 + (k % 2 ? -18 : 18) * (0.6 + shift / 240);
-      ctx.beginPath();
-      ctx.arc(vx, vy, 8 + shift * 0.05, 0, TAU);
-      ctx.strokeStyle = k % 2 ? accent : accent2;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-    }
-    const wake = [];
-    for (let i = 0; i <= 24; i++) wake.push([258 + i * 5.2, 100 + 16 * Math.sin(i * 0.55 - t * 2.8)]);
-    path(wake, ok, 1.4);
   } else if (id === "algebra_compute") {
     pane(6, 8, 198, 158, "RADIX-2 NTT");
     const stg = Math.floor(t * 1.4) % 3;
@@ -1614,40 +1482,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     panel(244, 131, 46, 18, ok + "24", ok);
     panel(256 + pulse, 135, 18, 10, accent + "40", accent);
     label("MIN", 296, 141, accent, 8);
-  } else if (id === "quantum_sim") {
-    pane(6, 8, 240, 158, "4-QUBIT CIRCUIT");
-    for (let q = 0; q < 4; q++) {
-      const y = 52 + q * 28;
-      label("q" + q, 14, y, muted, 9);
-      path([[32, y], [234, y]], border, 1.3);
-    }
-    const gates = [[48, 0, "H", accent2], [48, 2, "H", accent2], [116, 1, "Rz", ok], [174, 3, "T", accent]];
-    for (const [x, q, nm, ink] of gates) {
-      const y = 52 + q * 28;
-      panel(x, y - 9, 24, 18, surface, ink);
-      label(nm, x + (nm.length > 1 ? 5 : 8), y, ink, 9);
-    }
-    for (const [cx, q1, q2, ink] of [[92, 0, 1, accent], [154, 1, 2, accent2], [208, 2, 3, ok]]) {
-      const y1 = 52 + q1 * 28, y2 = 52 + q2 * 28;
-      path([[cx, y1], [cx, y2]], ink, 1.6);
-      ctx.beginPath(); ctx.arc(cx, y1, 3.5, 0, TAU); ctx.fillStyle = ink; ctx.fill();
-      ctx.beginPath(); ctx.arc(cx, y2, 6, 0, TAU); ctx.strokeStyle = ink; ctx.stroke();
-      path([[cx - 6, y2], [cx + 6, y2]], ink, 1.2);
-    }
-    const scan = 36 + ((t * 40) % 196);
-    rect(scan, 40, 1.5, 112, accent);
-    pane(254, 8, 140, 158, "BLOCH SPHERE");
-    const bx = 324, by = 98, br = 42;
-    ctx.beginPath(); ctx.arc(bx, by, br, 0, TAU); ctx.strokeStyle = border; ctx.lineWidth = 1.3; ctx.stroke();
-    ctx.beginPath(); ctx.ellipse(bx, by, br, 13, 0, 0, TAU); ctx.strokeStyle = muted; ctx.stroke();
-    path([[bx, by - br - 4], [bx, by + br + 4]], border, 1);
-    const theta = 0.7 + 0.5 * Math.sin(t * 0.9), phi = t * 1.4;
-    const px = bx + br * Math.sin(theta) * Math.cos(phi);
-    const py = by - br * Math.cos(theta) + 8 * Math.sin(theta) * Math.sin(phi);
-    path([[bx, by], [px, py]], accent, 2);
-    ctx.beginPath(); ctx.arc(px, py, 4, 0, TAU); ctx.fillStyle = ok; ctx.fill();
-    label("|0>", bx - 7, 48, muted, 9);
-    label("|1>", bx - 7, 152, muted, 9);
   } else if (id === "glyphfit") {
     pane(6, 8, 126, 158, "6D SHAPE CELL");
     for (let r = 0; r < 3; r++) for (let col = 0; col < 2; col++) {

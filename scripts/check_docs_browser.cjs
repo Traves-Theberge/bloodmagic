@@ -214,6 +214,11 @@ async function main() {
         const mode = searchParams.get("mode");
         if (mode !== null) {
           await page.waitForFunction(index => {
+            if (document.querySelector('canvas[data-blood="./plates.wasm"]')) {
+              const label = document.querySelector("[data-blood-live]")?.textContent;
+              return document.body.hasAttribute("data-ready") &&
+                label?.startsWith(["BLACKPINE,", "MERIDIAN,", "CASCADE 17,", "ST. HELENS,", "RELAY,"][index]);
+            }
             if (document.querySelector('canvas[data-blood="./signals.wasm"]')) {
               const label = document.querySelector("[data-blood-live]")?.textContent;
               return label?.startsWith(["Radar ", "Channels.", "ADD DATA"][index]);
