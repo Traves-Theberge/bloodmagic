@@ -1,0 +1,145 @@
+namespace bm_geotiff
+
+fn example(w:u64,h:u64) -> Output {
+    let transform=bm_geo.GeoTransform {
+        origin:bm_geo.XY {x:533921.0,y:5113271.0}
+        column:bm_geo.XY {x:2.0,y:0.0}
+        row:bm_geo.XY {x:0.0,y:-2.0}
+    }
+    Output {width:w,height:h,epsg:26910,transform}
+}
+
+test "native export keeps an affine transform, a datum, zero and gaps" {
+    let o=example(3,2)
+    o.transform.column.y=0.25
+    o.transform.row.x=0.75
+    let z=[-4.25f32,nan().to_f32(),0.0,10.25,11.5,12.0]
+    let raw=o.heights(z,5703,"Test")?
+    let t=elevation(raw)?
+    assert t.reference.epsg==26910 && t.reference.vertical==5703
+    assert t.reference.unit==9001
+    let p=t.reference.transform.world(0.5,0.5)
+    assert p.x==533922.375 && p.y==5113270.125
+    let w=Window {x:0,y:0,width:3,height:2}
+    let back=t.read(raw,w)?
+    assert back[0]==-4.25 && !std.f64.is_finite(back[1]) && back[2]==0.0 && back[4]==11.5
+    let input=raster(raw)?
+    assert input.elevation() && input.count()==1
+    let p2=input.read(raw,w)?
+    compare(p2.heights,z)
+    assert p2.rgba.is_empty()
+    assert (try o.heights(z,1234)) is .Err(.Reference)
+    assert (try o.heights(z[0..3])) is .Err(.Size)
+}
+
+test "a measurement product cannot become an absolute source height" {
+    let o=example(2,1)
+    let z=[-1.5f32,1.0]
+    let bytes=o.analysis(z,"height_change",.Metres)?
+    assert (try elevation(bytes)) is .Err(.Band)
+    assert (try raster(bytes)) is .Err(.Band)
+    assert (try o.analysis(z,"height+change",.Degrees)) is .Err(.Band)
+    assert (try o.analysis(z,"",.Dimensionless)) is .Err(.Band)
+    assert (try o.analysis(z,"5m",.Metres)) is .Err(.Band)
+    let raw=o.heights(z)?
+    let t=elevation(raw)?
+    assert t.reference.vertical==0 && t.reference.unit==9001
+}
+
+test "strips read from a header and disjoint ranges preserve straight RGBA" {
+    let o=example(512,260)
+    let pixels=Vec.filled(4*512*260,255u8)
+    for i in 0u64..pixels.len() {pixels[i]=((i*23+i/2048)%256).to_u8()}
+    let raw=o.colour(pixels)?
+    let h=raw.len()-pixels.len()
+    let prefix=raw[0..h]
+    let t=raster(prefix,raw.len())?
+    assert !t.elevation() && t.width()==512 && t.height()==260
+    assert t.reference.epsg==26910 && t.reference.vertical==0 && t.reference.unit==0
+    assert (try elevation(raw)) is .Err(.Band)
+    assert (try raster(prefix,h-1)) is .Err(.Bounds)
+    let w=Window {x:510,y:127,width:2,height:2}
+    let r=t.reader(prefix,w)?
+    assert r.count()==2 && r.bytes()==524288 && r.received()==0
+    assert (try t.reader(prefix,w,1)) is .Err(.Window)
+    assert (try t.reader(prefix[0..h-1],w)) is .Err(.Bounds)
+    assert (try t.read(prefix,w)) is .Err(.Bounds)
+    assert (try r.accept(h+1,raw[h..h+262144])) is .Err(.Bounds)
+    assert (try r.accept(h,raw[h..h+8])) is .Err(.Bounds)
+    assert r.next()==.Some(Span {start:h,length:262144})
+    r.accept(h,raw[h..h+262144])?
+    assert r.received()==1
+    r.accept(h+262144,raw[h+262144..h+524288])?
+    assert r.next() is .None
+    assert (try r.accept(h,raw)) is .Err(.Block)
+    let out=r.finish()?
+    assert out.rgba.len()==16 && out.heights.is_empty()
+    for i in 0u64..16 {
+        assert out.rgba[i]==pixels[(127+i/8)*2048+2040+i%8]
+    }
+    let whole=raster(raw)?
+    let direct=whole.read(raw,w)?
+    assert direct.rgba==out.rgba
+    // A provider may return the whole file after a successful header read.
+    let fallback=t.read(raw,w)?
+    assert fallback.rgba==out.rgba
+    let incomplete=t.reader(prefix,w)?
+    assert (try incomplete.finish()) is .Err(.Block)
+}
+
+test "interleaved predictor resets per row and alpha is unpremultiplied" {
+    let data=[90u8,8,254,111,12,6,127,20,31,2,251,9]
+    let tile=Tile {span:Span {start:0,length:12},top:0,left:0,rows:2,stride:6,mask:false}
+    restore_rgb(mut data,tile,3)
+    assert data[3]==201 && data[4]==20 && data[5]==4
+    assert data[6]==127 && data[9]==129 && data[10]==15 && data[11]==40
+    assert straight(0,0)==0 && straight(64,128)==128 && straight(255,1)==255
+    let raw=example(1,1).colour([80u8,32,10,128])?
+    let t=raster(raw)?
+    let w=Window {x:0,y:0,width:1,height:1}
+    let rgba=t.read(raw,w)?
+    assert rgba.rgba[0]==80 && rgba.rgba[3]==128
+    let m=t.base
+    m.alpha=1
+    let target=Pixels {window:w,rgba:Vec.filled(4,0u8)}
+    let block=Tile {span:Span {start:0,length:4},top:0,left:0,rows:1,stride:4,mask:false}
+    paint(m,block,rgba.rgba,mut target)
+    assert target.rgba[0]==159 && target.rgba[1]==64 && target.rgba[3]==128
+    m.mask=true
+    paint(m,block,[0u8],mut target)
+    assert target.rgba[3]==0
+}
+
+test "a block table is bounded by the complete object even when the prefix is valid" {
+    let raw=example(2,1).colour([0u8,1,2,255,3,4,5,255])?
+    let t=raster(raw[0..raw.len()-8],raw.len()-1)?
+    let w=Window {x:0,y:0,width:2,height:1}
+    assert (try t.reader(raw[0..raw.len()-8],w)) is .Err(.Bounds)
+    assert (try t.reader(raw[0..raw.len()-8],Window {x:1,y:0,width:2,height:1})) is .Err(.Window)
+    assert (try example(1,1).colour([])) is .Err(.Size)
+    assert (try example(1,1).colour([1u8,2,3])) is .Err(.Size)
+}
+
+test "a rotated overview and its base share outer edges and cropped sample centres" {
+    let o=example(5,3)
+    o.transform.row.x=0.75
+    o.transform.column.y=0.25
+    let bytes=o.heights(Vec.filled(15u64,1.0f32))?
+    let t=raster(bytes)?
+    let level=t.base
+    level.width=3
+    level.height=2
+    t.levels.push(Level {data:level})
+    let w=Window {x:1,y:1,width:2,height:1}
+    let .Some(crop)=t.window_transform(w) else {assert false;return}
+    let a=o.transform.world(1.5,1.5)
+    let b=crop.world(0.5,0.5)
+    assert a.x==b.x && a.y==b.y
+    let .Some(reduced)=t.window_transform(w,1) else {assert false;return}
+    let edge=reduced.world(2.0,1.0)
+    let right=o.transform.world(5.0,3.0)
+    assert std.f64.abs(edge.x-right.x)<1.0e-8 && std.f64.abs(edge.y-right.y)<1.0e-8
+    assert t.window_transform(w,2) is .None
+    assert t.window_transform(Window {x:1,y:2,width:2,height:1},1) is .None
+    assert t.window_transform(Window {x:0,y:0,width:0,height:1}) is .None
+}

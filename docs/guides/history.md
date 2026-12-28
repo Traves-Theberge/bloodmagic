@@ -88,6 +88,55 @@ let change = grid.compare(a, b, 1.0, mut delta)
 
 Use `Acquisition.bounds` and `elapsed` for Gregorian dates. Day zero preserves month precision. Use `compare_rgba` for display colour. The WebAssembly bridge has no host imports. The browser keeps one bounded row of pair results for the selected A and threshold and prepares later observations in a worker when available.
 
+### Load a dated series
+
+[`bm_survey_pair`](../api/bm_survey_pair.html) keeps the original dates, sample centres, units, transforms and masks with the registered grid. To compare the included USGS surveys, pass the bytes of `dome.json` and `dome.bin` to `dome`. The first survey has month precision. Use the elapsed range when reporting a rate.
+
+```blood
+let series = bm_survey_pair.dome(index, archive)?
+let comparison = series.compare(0, 26, 5.0)?
+let elapsed = series.elapsed(0, 26)
+let surface = series.geotiff(26)?
+let change = series.difference(0, 26)?
+```
+
+The two dates share 213,413 elevation samples and 849,964 m² of measured triangles. The signed volume is about +73.22 million m³. The 5 m threshold applies to reported areas, leaving every valid height difference available in `comparison.field`. Each missing value stays missing in the export. The elevation file carries NAVD88. The signed difference is a separate measurement band that the elevation reader rejects.
+
+For `snow.json` and `snow.bin`, call `sentinel`. Call `series.mask(.Strict)` to exclude topographic shadow and unclassified pixels. Calling `series.mask(.Standard)` restores them. The third argument to `series.difference(a, b, true)` selects the snow and ice band. A value of +1 marks gain, −1 marks loss and 0 marks unchanged class membership. Missing observations remain gaps.
+
+### Register a GeoTIFF window
+
+Use [`bm_geotiff`](../api/bm_geotiff.html) to inspect each source. The reader supports tiled and stripped elevations, interleaved RGB and RGBA, internal masks, compatible overviews and JPEG colour tiles. It accepts a complete file or a directory prefix with the file's exact byte length. Keep the prefix and total length associated with the same file throughout the read.
+
+1. Call `bm_geotiff.raster(bytes)` on each file. Use `bm_survey_pair.Source.from_raster` and the acquisition date to construct each `Survey`. If the file omits its height unit, supply the unit explicitly. `date_hint` suggests a date only for an unambiguous name.
+2. Pass the surveys to `Registration.plan`. The reference index refers to the input order. Column and row start at zero. The grid origin is the centre of the first sample. Confirm a shared vertical datum only after checking the sources. If any source omits that metadata, the exported vertical code remains unspecified.
+3. Each `next()` returns a source index and the source window with interpolation margins. Read that window and call `accept`. The plan handles acquisition order. Finish the plan to get the registered series, then call `first_pair` and `centre` to find an opening comparison with common coverage.
+
+This example accepts two complete elevation files with a north-up reference grid. Both need coverage at the requested window. The inputs can arrive in either date order.
+
+```blood
+let a = bm_geotiff.raster(before)?
+let b = bm_geotiff.raster(after)?
+let list: Vec<bm_survey_pair.Survey> = [
+    bm_survey_pair.Survey {source: bm_survey_pair.Source.from_raster(a), date: "2024-04"},
+    bm_survey_pair.Survey {source: bm_survey_pair.Source.from_raster(b), date: "2024-10-17"}
+]
+let plan = bm_survey_pair.Registration.plan(move list, 0, 0, 0, 256)?
+while plan.next() is .Some(job) {
+    let pixels = if job.index == 0 {
+        a.read(before, job.window)?
+    } else {
+        b.read(after, job.window)?
+    }
+    plan.accept(job.index, pixels)?
+}
+let series = plan.finish()?
+```
+
+To recognise a public Sentinel-2 colour scene, pass its full URL to `Scene.for_url`. For example, `Scene.for_id("S2A_12SWG_20230417_0_L2A")` resolves the Lake Powell scene from 17 April 2023. Use the resulting ID and date for the survey. The plan checks the expected UTM zone and the series carries the applicable Copernicus credits.
+
+For remote data, call `raster(prefix, length)`, then `reader(prefix, job.window)`. Each `Reader.next()` gives a byte offset and length. Read exactly that span, verify the response against the same object version and pass its start and bytes to `Reader.accept`. `Reader.finish` yields the same pixels as a local read. Bound each request to the advertised span. One window can use at most 8,388,608 pixels, 65,536 blocks, 64 MiB per block and 256 MiB of block work.
+
 ## Rebuild and verify
 
 Run the following from the repository root. The source cache should live outside the checkout. The first two commands fetch the [USGS elevation archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges. They require Node 24, curl and unzip. The browser checks use the [temporary Playwright installation](industrial-components.md).
@@ -96,7 +145,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```

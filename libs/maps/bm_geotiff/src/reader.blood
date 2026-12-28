@@ -1,0 +1,124 @@
+namespace bm_geotiff
+
+/// A half-open byte range in the original file.
+@derive(Copy, Show, Eq)
+pub struct Span {
+    pub start:u64
+    pub length:u64
+}
+
+@derive(Copy)
+struct Tile {
+    span:Span
+    left:u64
+    top:u64
+    rows:u64
+    stride:u64
+    mask:bool
+}
+
+/// Exactly one buffer is populated. Heights include scale and offset
+/// in the declared source unit. Colour is straight RGBA. Masked pixels
+/// have no elevation or zero opacity.
+pub struct Pixels {
+    pub window:Window
+    pub heights:Vec<f64>=[]
+    pub rgba:Vec<u8>=[]
+}
+
+/// Incremental reader for a window. Request one span at a time. Decoding
+/// data before the mask avoids an extra copy of either full-sized raster.
+pub struct Reader {
+    priv level:Level
+    priv reference:Reference
+    priv tiles:Vec<Tile>
+    priv tables:Vec<u8>
+    priv pixels:Pixels
+    priv at:u64=0
+    priv transfer:u64=0
+}
+
+pub fn Reader.count(r:Reader) -> u64 {r.tiles.len()}
+pub fn Reader.received(r:Reader) -> u64 {r.at}
+pub fn Reader.bytes(r:Reader) -> u64 {r.transfer}
+
+pub fn Reader.next(r:Reader) -> Option<Span> {
+    if r.at>=r.tiles.len() {return .None}
+    .Some(r.tiles[r.at].span)
+}
+
+pub fn Reader.finish(move r:Reader) -> Pixels fails {Issue} {
+    if r.at!=r.tiles.len() {fail Issue.Block}
+    move r.pixels
+}
+
+// Full-file reads and range requests must charge exactly the same budget.
+// A tiled image pads its bottom edge. The last strip can be shorter.
+fn Image.block(t:Image,raw:[u8],length:u64,tx:u64,ty:u64,mut budget:Budget) -> Tile fails {Issue} {
+    let bpp=if t.codec==7 {4u64} else {t.bytes*t.bands}
+    let stride=if t.mask {(t.columns+7)/8} else {t.columns*bpp}
+    let top=ty*t.rows
+    let rows=if t.tiled {t.rows} else {smaller(t.rows,t.height-top)}
+    let i=ty*t.across+tx
+    let start=t.offsets.element(raw,i)
+    let n=t.lengths.element(raw,i)
+    if start==0 || n==0 || !fits(length,start,n) {fail Issue.Bounds}
+    let cost=larger(stride*rows,n)
+    if budget.blocks==0 || cost>67108864 || cost>budget.remaining {fail Issue.Size}
+    budget.blocks-=1
+    budget.remaining-=cost
+    Tile {span:Span {start,length:n},left:tx*t.columns,top,rows,stride,mask:t.mask}
+}
+
+fn Image.restore(t:Image,tile:Tile,raw:[u8]) -> Vec<u8> fails {Issue} {
+    let data=decompress(raw,t.codec,tile.stride*tile.rows)?
+    if t.predictor!=1 && t.bands>1 {
+        restore_rgb(mut data,tile,t.bands)
+    } else {predict(mut data,t.predictor,t.columns,tile.rows,t.bytes,t.offsets.le)?}
+    move data
+}
+
+fn enqueue(t:Image,raw:[u8],length:u64,w:Window,mut tiles:Vec<Tile>,mut budget:Budget) -> u64 fails {Issue} {
+    let x1=(w.x+w.width-1)/t.columns+1
+    let y1=(w.y+w.height-1)/t.rows+1
+    let total=0u64
+    for ty in (w.y/t.rows)..y1 {
+        for tx in (w.x/t.columns)..x1 {
+            let tile=t.block(raw,length,tx,ty,mut budget)?
+            total+=tile.span.length
+            tiles.push(tile)
+        }
+    }
+    total
+}
+
+/// Plan reads for at most 8,388,608 output pixels. The same directory
+/// prefix used in raster() must be supplied. The working set covers the
+/// selected window, a bounded block list and one decoded strip or tile.
+pub fn Raster.reader(t:Raster,raw:[u8],w:Window,level:u64=0) -> Reader fails {Issue} {
+    if raw.len()!=t.prefix {fail Issue.Bounds}
+    let .Some(l)=t.level(level) else {fail Issue.Window}
+    let b=l.data
+    if w.width==0 || w.height==0 || !fits(b.width,w.x,w.width) ||
+        !fits(b.height,w.y,w.height) || w.width*w.height>8388608 {fail Issue.Window}
+    let tiles:Vec<Tile> = []
+    let budget=Budget {}
+    let transfer=enqueue(b,raw,t.length,w,mut tiles,mut budget)?
+    if l.mask is .Some(m) {transfer+=enqueue(m,raw,t.length,w,mut tiles,mut budget)?}
+    let tables:Vec<u8> = []
+    if b.tables is .Some(f) {tables=raw[f.start..f.start+f.count].to_vec()}
+    let pixels=Pixels {window:w}
+    if b.bands==1 {pixels.heights=Vec.filled(w.width*w.height,nan())}
+    else {pixels.rgba=Vec.filled(w.width*w.height*4,0u8)}
+    Reader {level:l,reference:t.reference,tiles:move tiles,tables:move tables,pixels:move pixels,transfer}
+}
+
+/// Decode a complete in-memory TIFF through the same block reader.
+pub fn Raster.read(t:Raster,raw:[u8],w:Window,level:u64=0) -> Pixels fails {Issue} {
+    if raw.len()!=t.length {fail Issue.Bounds}
+    let r=t.reader(raw[0..t.prefix],w,level)?
+    while r.next() is .Some(p) {
+        r.accept(p.start,raw[p.start..p.start+p.length])?
+    }
+    r.finish()?
+}
