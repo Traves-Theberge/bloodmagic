@@ -1,6 +1,6 @@
 # Cartography in Map Atlas
 
-[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/?mode=3) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
+[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
 
 For routes with height profiles, open [Mount St. Helens trails](../web_project_studio/?dataset=trails) in Project Workspace. The [workspace guide](./workspace.md) covers GPX, GeoJSON, terrain sampling and section export.
 
@@ -69,8 +69,8 @@ The [world archive](../web_map_studio/data/globe/world.pmtiles) uses the Natural
 ```sh
 python scripts/build_street_samples.py washington-260101.osm.pbf /path/to/streets-cache
 python scripts/build_world_sample.py /path/to/globe-cache
-blood run bm_wasm_build.main -- atlas_globe atlas_analysis atlas_galaxy atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
-blood test bm_geo bm_map_vector bm_map_tiles bm_map_galaxy bm_map_topo
+blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
+blood test bm_geo bm_globe bm_globe_view globe_wasm globe_studio bm_map_vector bm_map_tiles bm_map_galaxy bm_map_topo
 node --test scripts/check_vectors.mjs scripts/check_atlas.mjs
 node scripts/check_vectors_browser.cjs http://localhost:8080/
 ```
@@ -79,14 +79,19 @@ The browser checks use the [temporary Playwright setup](?read=industrial-compone
 
 ## Follow a route around Earth
 
-The Globe opens with a small overview of the satellite, relief and night layers. You can move the globe and set a route immediately. While elevations load, the profile shows distance along that route. When the full grid arrives the same selection shows height and depth, and the GeoJSON and profile exports become available. If a download fails, **Retry heights** or **Retry full imagery** keeps the current route.
+[Open Globe](../web_map_studio/globe.html) and select **Play tour** or press **T**. The six stops follow a route across the Atlantic, move the July sunset across Europe, trace the lights along the Nile and cross the date line. At the final stop you can [inspect the deepest sampled station](../web_map_studio/globe.html?layer=relief&a=35.68696,139.74946&b=21.30882,-157.85994&station=36&lon=142.967429&lat=35.781015&zoom=3&roll=13&day=0).
 
-The first view shows the shortest spherical route from Denver to Rome. Drag to rotate, scroll or pinch to zoom and use **Home** to fit Earth. The arrow keys rotate the focused globe and Enter selects its centre. **Rotate** runs until paused or interrupted. Use the **Roll** control to view the route at a different angle.
+- **Space** pauses or resumes. Use **Left** and **Right** to change stops. **Explore here** or **Enter** keeps the current camera and route for editing. **Exit** or **Escape** restores your survey. The tour respects reduced motion.
+- Drag to rotate. Scroll or pinch to zoom at the pointer. **Home** fits the hemisphere. The arrow keys turn the globe and **Enter** selects its centre. **Rotate** runs until paused or interrupted. **Roll** turns the grid around the line of sight. Press **1**, **2** or **3** inside the globe for Satellite, Relief or Night.
+- An overview lets you pick places while detailed imagery and heights load. Use **Retry** after an interrupted transfer. The route and selection are independent of the imagery.
 
-1. Click a label, click anywhere on Earth, or find a place in the local gazetteer. Coordinate entry uses latitude first, for example `46.195, -122.189`. Use signed decimal degrees.
-2. Choose **Set start**. Locate a second point and choose **Set end**. Click **Fit route** to face the midpoint or either place name to centre that endpoint.
-3. Follow the profile with the pointer. Orange shows land heights above zero and blue shows negative heights, including the seafloor. Use the arrow keys in the graph to step through stations, Shift to jump, Enter to select and Escape to clear.
-4. Choose **Export** to save the view as PNG, the points and path as GeoJSON, or all 769 stations as CSV. GeoJSON uses longitude first. An arc crossing the date line is split into parts at ±180°.
+### Build and share a transect
+
+1. Press **/** to search by place or country. Try `sao paulo` or signed decimal latitude and longitude such as `46.195, -122.189`. You can also select a city label or a position on Earth. On a phone, **Locate** shows the current point.
+2. Choose **Set start**, select a second point, then choose **Set end**. Use **Route** on a small screen. Choose **Fit route** or press **F** to face the midpoint. Select an endpoint to centre it.
+3. Move across the profile to inspect stations. Orange marks positive heights. Blue marks depths below zero. Press **P**, then use arrows for single steps or Shift and arrows for 24 steps. **Enter** pins a station. Moving the pointer away restores the pin. **Escape** clears the active inspection.
+4. **Export** or **E** offers a 3840 × 2160 PNG, a landscape PDF, GeoJSON with the selected point and endpoints, and a CSV with all 769 profile stations. GeoJSON uses longitude first. A route crossing the date line splits at ±180°. CSV requires a unique, nonzero route. Both data exports require the height grid.
+5. Use **Open share link in browser** to open the standalone view from the [Atlas tab](../web_map_studio/?mode=3) or the native app. The URL includes the coordinates, camera, layers and pinned station. Review the coordinates before sharing.
 
 The orthographic view shows one hemisphere. A hidden endpoint stays in the route and profile. A location outside the Web Mercator latitude range has no XYZ address. The displayed PMTiles ID is the address at the selected zoom, independent of the archive contents.
 
@@ -112,9 +117,28 @@ The elevation readout uses a separate global grid of 10 arc minute cells, about 
 - **Relief** and the profile come from [NOAA NCEI ETOPO 2022](https://doi.org/10.25921/fd45-gt74), the 60 arc second ice-surface grid. The rendered relief uses aggregated elevations, a custom colour scale and northwest light.
 - Place names, cartographic boundaries, land, lakes and rivers come from [Natural Earth](https://www.naturalearthdata.com/downloads/), 1:50 million. Boundaries are generalized. The Mount St. Helens point links the geography to the survey sample.
 
-The sources load from the documentation site only when Globe opens. The CPU renderer is available with [renderer=canvas](../web_map_studio/?mode=3&renderer=canvas). To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them. Run `python3 scripts/build_globe_sample.py --overview-only` to rebuild just the 1,024-pixel overview from the bundled JPEGs.
+Globe requests its own files only when opened. Native Blood and Blood WebAssembly use the same CPU renderer. During motion the continuous raster uses a coarser sampling grid. Borders, place labels, routes and pointer tests use display coordinates throughout. Stills and exports render at their requested resolution.
 
-Use `blood run bm_wasm_build.main --` with a package name to rebuild a standalone Blood module. `catalog/wasm.txt` lists them. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
+### Use Globe from Blood
+
+The [geographic library](../api/bm_globe.html) holds the camera, gazetteer, terrain grid and route. The [view library](../api/bm_globe_view.html) adds the interactive studio and the individual map and profile components. For a custom map, use `Plate.raster` for each north-up 2:1 RGBA source, `Imagery.from_plates` for the three layers and `Elevation.grid` for a north-first signed 16-bit grid. Use `Track.between` and `Track.measure` for an independent cross-section.
+
+Run these commands from the repository root. Use `--assets` to supply another directory with the paths listed by `bm_globe_view.asset`. An interactive window opens when no output option is set. The desktop host uses the macOS save panel where available. Elsewhere it creates a new file in the current directory.
+
+```sh
+blood run globe_studio.main -- --tour
+blood run globe_studio.main -- --query '?layer=relief&lon=-105&lat=39' --plate earth.png
+blood run globe_studio.main -- --query '?a=35.68696,139.74946&b=21.30882,-157.85994' --csv pacific.csv
+blood run globe_studio.main -- --profile
+```
+
+Use `--png` for the full interface, `--pdf` for the print plate and `--geojson` for the route. `--profile` writes per-frame timings, allocated bytes, buffer copies, process peak memory and pixel checksums for a repeatable sequence. It excludes display and file I/O.
+
+### Rebuild the samples
+
+To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them. Run `python3 scripts/build_globe_sample.py --overview-only` to rebuild just the 1,024-pixel overview from the bundled JPEGs.
+
+Use `blood run bm_wasm_build.main --` with a package name to rebuild a standalone Blood module. `catalog/wasm.txt` lists them. Run `blood test bm_globe bm_globe_view globe_wasm globe_studio` for Globe and `node --test scripts/check_atlas.mjs` for the remaining Atlas views. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
 
 ## Explore a simulated galaxy
 

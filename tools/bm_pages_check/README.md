@@ -13,7 +13,7 @@ blood run bm_pages_check.main -- --verbose
 
 The local check compares `catalog/studios.txt` with the gallery and `docs/web_*/index.html`. It also checks for missing files, empty responses and invalid WebAssembly and WebP headers. Unit tests use in-memory HTTP responses.
 
-Omit `--local` to check [the published gallery](https://voidfab.github.io/bloodmagic/). The checker opens the same directory URLs as the gallery. It compares the deployed bytes with this checkout for the gallery, each studio, core covers, scripts and stylesheets referenced by studio HTML, declared surface assets and studio WebAssembly files. Shared files are checked once. The checker only requests paths under the public site. It follows no redirects and sends no local contents.
+Omit `--local` to check [the published gallery](https://voidfab.github.io/bloodmagic/). The checker opens the same directory URLs as the gallery. It compares the deployed bytes with this checkout for the gallery, each studio and its secondary pages, core covers, scripts and stylesheets referenced by studio HTML, declared surface assets and studio WebAssembly files. It includes nested views such as the field recorder and checks each page’s assets relative to that page. Shared files are checked once. The checker only requests paths under the public site. It follows no redirects and sends no local contents.
 
 Groups contain at most three requests. Each request has a 20-second timeout and a 32 MiB response limit. A transient network failure or selected server error gets one more attempt at the end of the run. The command exits nonzero on a missing file, incorrect media type or stale bytes. With `--verbose`, each line reports the elapsed time for a group, including local reads.
 

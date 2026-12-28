@@ -47,78 +47,13 @@ async function run(browser){
       assert.deepEqual(bad,[],view+" at "+width+" px");
     }
   };
-  const g=id=>`#globe [data-id="${id}"]`;
-  async function locate(input){
-    await p.fill(g("query"),input);await p.press(g("query"),"Enter");
-  }
-  // Hold all four large assets. The overview alone must be interactive.
-  const layers=/\/globe\/(?:july\.jpg|relief\.jpg|night\.jpg|height\.i16\.gz)$/;
-  let resume;
-  const gate=new Promise(resolve=>resume=resolve);
-  await p.route(layers,async route=>{await gate;await route.continue();});
-  await open(3,"globe");
-  assert.equal((await snap()).detail,false);
-  assert.equal((await snap()).elevations,false);
+  // Interaction, retry and export coverage belongs to bm_globe_view
+  // and globe_wasm. Check the Atlas frame and tab handoff here.
+  await p.goto(site.href+"?mode=3",{waitUntil:"domcontentloaded"});
+  const earth=p.frameLocator("#globe").locator("body[data-ready]");
+  await earth.waitFor({state:"visible",timeout:transferTime});
   assert.ok(requests.some(path=>path.endsWith("/globe/overview.jpg")));
   assert.equal(requests.some(x=>x.endsWith(".pmtiles")),false);
-  assert.ok((await snap()).metres>8900000);
-  const r=await p.locator("#globe-map").boundingBox();
-  await p.touchscreen.tap(r.x+r.width/2,r.y+r.height/2);
-  const [x,y]=(await snap()).point;
-  assert.ok(Math.abs(x+40)<.4&&Math.abs(y-30)<.4);
-  await p.focus("#globe-map");await p.keyboard.press("ArrowRight");await p.keyboard.press("Enter");
-  assert.equal((await snap()).point[0],-35);
-  await locate("Reykjavik");assert.equal((await snap()).place,"Reykjavík");
-  await locate("48, 174");await click(g("from"));
-  await locate("48, -171");await click(g("to"));
-  const metres=(await snap()).metres;
-  assert.ok(metres>1000000&&metres<1200000);
-  await click(g("align"));await click(g("reverse"));assert.ok(Math.abs((await snap()).metres-metres)<.01);
-  await p.focus(g("plot"));await p.keyboard.press("ArrowRight");
-  const before=await snap();
-  assert.equal(before.station,385);
-  await click("#export-btn");
-  assert.equal(await p.locator("#chart-export div button:disabled").count(),2);
-  resume();
-  const detailed=()=>p.waitForFunction(()=>{
-    const a=window.__bloodmagic.snapshot().atlas;return a.detail&&a.elevations;
-  },null,{timeout:transferTime});
-  await detailed();
-  await p.unroute(layers);
-  assert.equal((await snap()).station,before.station);
-  assert.equal((await snap()).metres,before.metres);
-  assert.deepEqual((await snap()).center,before.center);
-  assert.equal(await p.locator("#chart-export div button:disabled").count(),0);
-  await p.keyboard.press("Escape");
-  await p.focus(g("plot"));await p.keyboard.press("Escape");
-  const geo=JSON.parse(await file("Selected point"));
-  assert.equal(geo.features.at(-1).geometry.type,"MultiLineString");
-  assert.equal((await file("profile")).toString().trim().split("\n").length,770);
-  assert.ok((await file("Earth view")).length>25000);
-  await p.focus(g("plot"));await p.keyboard.press("ArrowLeft");
-  assert.equal((await snap()).station,383);
-  await p.keyboard.press("Escape");assert.equal((await snap()).station,null);
-  await click(g("night"));assert.equal(await p.isDisabled(g("utc")),true);
-  await click(g("relief"));await locate("90,0");
-  assert.equal((await snap()).tile,"Outside Mercator");
-  await click("#btn-reset");await widths("globe");
-  const local=["127.0.0.1","localhost","[::1]"].includes(site.hostname);
-  // Deliberately truncate one elevation and one image response on a local
-  // fixture. Preserve the user's selection when each layer is retried.
-  if(local)await p.route(layers,route=>/height|relief/.test(route.request().url())
-    ?route.fulfill({status:200,body:"truncated"}):route.continue());
-  await open(3,"globe","&renderer=canvas");
-  assert.equal((await snap()).renderer,"canvas");
-  if(local){
-    await p.waitForSelector(g("retryImages"));
-    await p.waitForSelector(g("retryHeight"));
-    await click(g("night"));
-    await p.unroute(layers);
-    await click(g("retryImages"));await click(g("retryHeight"));
-    await detailed();assert.equal((await snap()).style,"night");
-  }else await detailed();
-  assert.ok((await file("Earth view")).length>25000);
-
   await tab(4,"galaxy");
   const d=id=>`#galaxy [data-id="${id}"]`;
   assert.equal((await snap()).stars,120000);
@@ -142,7 +77,8 @@ async function run(browser){
   await p.fill(d("seed"),"4099");await p.press(d("seed"),"Enter");
   assert.equal((await snap()).seed,4099);
   assert.ok((await file("Current view")).length>24000);
-  await tab(3,"globe");await tab(4,"galaxy");assert.equal((await snap()).seed,4099);
+  await click('[data-mode="3"]');await earth.waitFor({state:"visible"});
+  await tab(4,"galaxy");assert.equal((await snap()).seed,4099);
   await widths("galaxy");
   await open(4,"galaxy","&renderer=canvas");
   assert.equal((await snap()).distance,first.distance);

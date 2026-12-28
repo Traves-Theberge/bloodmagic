@@ -1,6 +1,6 @@
 # Package catalog
 
-448 libraries and 15 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+450 libraries and 15 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-87 packages in `libs/ui`: components, editors, charts and complete workspaces.
+88 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -383,6 +383,7 @@
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | App | Isometric technical drawings and exploded views |
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
+| [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
@@ -562,11 +563,12 @@
 
 ## Maps
 
-25 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+26 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
 | [`bm_geo`](libs/maps/bm_geo/) | Core | Datums, projections, geoid heights and LAS records |
+| [`bm_globe`](libs/maps/bm_globe/) | Experimental | Rolled orthographic cameras, gazetteers, ETOPO heights and great-circle sections |
 | [`bm_map_tiles`](libs/maps/bm_map_tiles/) | Experimental | PMTiles archives, tile math and caching |
 | [`bm_map_vector`](libs/maps/bm_map_vector/) | Experimental | Vector tiles and street routing |
 | [`bm_map_topo`](libs/maps/bm_map_topo/) | Experimental | Terrain profiles, sightlines, hillshade and contours |

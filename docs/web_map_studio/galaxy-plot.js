@@ -1,7 +1,19 @@
 import {mono,context,number} from "./atlas.js";
 import {clamp} from "./cartography.js";
 import {planetOrbit,sectors} from "./stellar.js";
-import {starField} from "./globe-plot.js";
+
+function starField(c,w,h,x,y,r){
+  let seed=49713;
+  const rnd=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
+  c.save();
+  c.fillStyle="#cde0f7";
+  for(let i=0;i<w*h/980;i++){
+    const px=rnd()*w,py=rnd()*h,size=.6+.85*rnd()**4;
+    c.globalAlpha=.11+.57*rnd()**3;
+    if((px-x)**2+(py-y)**2>(r+4)**2)c.fillRect(px,py,size,size);
+  }
+  c.restore();
+}
 
 const orange="#ff7944",ice="#a4d2e5",black="#080b0e",white="#f1efea",tau=2*Math.PI;
 
