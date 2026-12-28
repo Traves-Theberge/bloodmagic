@@ -371,6 +371,10 @@ Route board events as for `Station` above. This example uses targets 200 through
 - Outside a tour, **1**, **2** and **3** select Wipe, Change or B alone. **P** switches between orbit and plan on terrain, or toggles snow labels on classified imagery. **C** toggles contours, **R** toggles the section line and **Q** switches the scene mask. **I** opens measurements on small screens.
 - Drag across the row profile or use the arrow keys on the map to move the probe. Shift increases the step to ten samples. Tab to a threshold or divider to adjust it with arrows. Brackets move B through time. Hold Shift to move A. Date playback requires three or more observations.
 
+Moving the probe or changing labels reuses the terrain beneath them. When you drag the wipe divider, the workbench repaints the strip that changes dates. A camera movement uses the preview mesh and the settled view returns to full resolution.
+
+Each study retains at most 12 MiB of map pixels. For a field up to 1,048,576 physical pixels it can keep one layer per comparison mode. Larger fields share one layer up to 3,145,728 pixels and draw directly above that size. Depth, survey data and board storage are separate. Use `dates` and `band` for edits to an existing comparison. To replace the source measurements, construct a fresh `Study`. The lower-level `Survey.draw` and print exports always draw directly.
+
 ### Restore a shared view
 
 The workbenches also accept links from the hosted examples. Parse the query with `bm_history_view.Address.parse(text)`. Its `example` field selects the dome, Sentinel, Cascade or the local import panel. Load that dataset first, then call `widget.model.restore_link(address)` before drawing. Use `widget.model.query()` to copy the resulting selection. For example, [this camera link](../web_history_studio/?mode=2&a=2025-07-24&b=2025-10-09&tag=CAM-202&separate=1) retains the tag across two construction stages.

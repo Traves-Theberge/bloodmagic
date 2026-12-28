@@ -844,7 +844,7 @@ set_mode(0); step_studio(0.016);`
     name: "Survey History",
     primitive: "bm_history_studio + bm_history_view",
     wasmSize: "1.97 MiB",
-    wasmBytes: "2,063,117 B",
+    wasmBytes: "2,064,783 B",
     preview: "./covers/history_studio.webp",
     summary: "Dated surveys · Change detection",
     metrics: [["DEMs", "27"], ["Scenes", "7"]],
