@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT
+namespace bm_scene_script
+
+priv fn ext_test_approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn ext_test_vec3_approx(a: Vec3, b: Vec3, tol: f64) -> bool {
+    ext_test_approx(a.x, b.x, tol) && ext_test_approx(a.y, b.y, tol) && ext_test_approx(a.z, b.z, tol)
+}
+
+priv fn ext_test_rig(interp: CameraInterp) -> Result<CameraRigTrack, SceneRigError> {
+    let keys: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 2.0f64, 10.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 40.0f64),
+        CameraKeyframe.new(2.0f64, Vec3.new(4.0f64, 4.0f64, 10.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 60.0f64),
+        CameraKeyframe.new(6.0f64, Vec3.new(8.0f64, 2.0f64, 10.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 50.0f64),
+    ]
+    CameraRigTrack.new(move keys, interp)
+}
+
+test "camera rig interpolation endpoints, clamping, smoothness, and determinism" {
+    let .Ok(lin) = ext_test_rig(.Linear) else { assert false; return }
+    let .Ok(ease) = ext_test_rig(.EaseInOut) else { assert false; return }
+    let .Ok(cub) = ext_test_rig(.Cubic) else { assert false; return }
+
+    let .Ok(dur) = camera_rig_duration(lin) else { assert false; return }
+    assert ext_test_approx(dur, 6.0f64, 1.0e-9f64)
+
+    let .Ok(before) = sample_camera_rig(lin, -5.0f64) else { assert false; return }
+    assert ext_test_vec3_approx(before.pos, Vec3.new(0.0f64, 2.0f64, 10.0f64), 1.0e-9f64)
+    assert ext_test_approx(before.fov_deg, 40.0f64, 1.0e-9f64)
+
+    let .Ok(after) = sample_camera_rig(cub, 99.0f64) else { assert false; return }
+    assert ext_test_vec3_approx(after.pos, Vec3.new(8.0f64, 2.0f64, 10.0f64), 1.0e-9f64)
+    assert ext_test_approx(after.fov_deg, 50.0f64, 1.0e-9f64)
+
+    let .Ok(lin_mid) = sample_camera_rig(lin, 1.0f64) else { assert false; return }
+    assert ext_test_vec3_approx(lin_mid.pos, Vec3.new(2.0f64, 3.0f64, 10.0f64), 1.0e-9f64)
+    assert ext_test_approx(lin_mid.fov_deg, 50.0f64, 1.0e-9f64)
+
+    let .Ok(ease_q) = sample_camera_rig(ease, 0.5f64) else { assert false; return }
+    assert ease_q.pos.x < 1.0f64 && ease_q.pos.x > 0.0f64
+    let .Ok(ease_mid) = sample_camera_rig(ease, 1.0f64) else { assert false; return }
+    assert ext_test_vec3_approx(ease_mid.pos, Vec3.new(2.0f64, 3.0f64, 10.0f64), 1.0e-9f64)
+
+    let .Ok(cub_knot) = sample_camera_rig(cub, 2.0f64) else { assert false; return }
+    assert ext_test_vec3_approx(cub_knot.pos, Vec3.new(4.0f64, 4.0f64, 10.0f64), 1.0e-9f64)
+    let .Ok(cub_a) = sample_camera_rig(cub, 1.25f64) else { assert false; return }
+    let .Ok(cub_b) = sample_camera_rig(cub, 1.25f64) else { assert false; return }
+    assert cub_a.pos.x.to_bits() == cub_b.pos.x.to_bits()
+    assert cub_a.fov_deg.to_bits() == cub_b.fov_deg.to_bits()
+    assert cub_a.fov_deg >= 40.0f64 && cub_a.fov_deg <= 60.0f64
+
+    // Extreme FOV jump stays clamped within (5, 160) under cubic interpolation.
+    let jump_keys: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 0.0f64, 10.0f64), Vec3.zero(), 5.1f64),
+        CameraKeyframe.new(1.0f64, Vec3.new(1.0f64, 0.0f64, 10.0f64), Vec3.zero(), 159.9f64),
+        CameraKeyframe.new(2.0f64, Vec3.new(2.0f64, 0.0f64, 10.0f64), Vec3.zero(), 159.9f64),
+        CameraKeyframe.new(3.0f64, Vec3.new(3.0f64, 0.0f64, 10.0f64), Vec3.zero(), 5.1f64),
+    ]
+    let .Ok(jump_rig) = CameraRigTrack.new(move jump_keys, .Cubic) else { assert false; return }
+    let .Ok(jump_mid) = sample_camera_rig(jump_rig, 1.5f64) else { assert false; return }
+    assert jump_mid.fov_deg > RIG_MIN_FOV_DEG && jump_mid.fov_deg < RIG_MAX_FOV_DEG
+}
+
+test "camera rig rejects empty, overflow, non-monotonic, duplicate, non-finite, degenerate, and FOV violations" {
+    let empty_keys: Vec<CameraKeyframe> = []
+    assert match CameraRigTrack.new(move empty_keys, .Linear) { .Err(.EmptyTrack) => true, _ => false }
+
+    let many: Vec<CameraKeyframe> = []
+    for i in 0u64..(MAX_CAMERA_KEYFRAMES + 1u64) {
+        many.push(CameraKeyframe.new(i.to_f64(), Vec3.new(0.0f64, 1.0f64, 5.0f64), Vec3.zero(), 45.0f64))
+    }
+    assert match CameraRigTrack.new(move many, .Linear) { .Err(.TooManyKeyframes) => true, _ => false }
+
+    let neg_t: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(-0.1f64, Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+    ]
+    assert match CameraRigTrack.new(move neg_t, .Linear) { .Err(.NegativeTime) => true, _ => false }
+
+    let dup_t: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(1.0f64, Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+        CameraKeyframe.new(1.0f64, Vec3.new(1.0f64, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+    ]
+    assert match CameraRigTrack.new(move dup_t, .Linear) { .Err(.DuplicateTime) => true, _ => false }
+
+    let back_t: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(2.0f64, Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+        CameraKeyframe.new(1.0f64, Vec3.new(1.0f64, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+    ]
+    assert match CameraRigTrack.new(move back_t, .Linear) { .Err(.NonMonotonicTime) => true, _ => false }
+
+    let nan_val = 0.0f64 / 0.0f64
+    let inf_val = 1.0f64 / 0.0f64
+    let nan_pos: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(nan_val, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+    ]
+    assert match CameraRigTrack.new(move nan_pos, .Linear) { .Err(.NonFiniteValue) => true, _ => false }
+
+    let inf_t: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(inf_val, Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), 45.0f64),
+    ]
+    assert match CameraRigTrack.new(move inf_t, .Linear) { .Err(.NonFiniteValue) => true, _ => false }
+
+    let degen: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(2.0f64, 3.0f64, 4.0f64), Vec3.new(2.0f64, 3.0f64, 4.0f64), 45.0f64),
+    ]
+    assert match CameraRigTrack.new(move degen, .Linear) { .Err(.DegenerateLookAt) => true, _ => false }
+
+    let low_fov: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), 5.0f64),
+    ]
+    assert match CameraRigTrack.new(move low_fov, .Linear) { .Err(.InvalidFov) => true, _ => false }
+
+    let high_fov: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), 160.0f64),
+    ]
+    assert match CameraRigTrack.new(move high_fov, .Linear) { .Err(.InvalidFov) => true, _ => false }
+
+    let .Ok(ok_rig) = ext_test_rig(.Linear) else { assert false; return }
+    assert match sample_camera_rig(ok_rig, nan_val) { .Err(.NonFiniteValue) => true, _ => false }
+    assert match sample_camera_rig(ok_rig, inf_val) { .Err(.NonFiniteValue) => true, _ => false }
+}
+
+test "scene contact audit passes clean grounded scene and detects floating, sinking, interpenetration, and frustum misses" {
+    let clean_src = "box left pos -1 0.5 0 size 1 1 1 color 0.8 0.2 0.2\nbox right pos 0 0.5 0 size 1 1 1 color 0.2 0.8 0.2\nsphere orb pos 1.2 0.5 0 radius 0.5 color 0.2 0.2 0.8\n"
+    let .Ok(clean_doc) = parse_scene_script(clean_src) else { assert false; return }
+    let wide_keys: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 2.0f64, 12.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 50.0f64),
+        CameraKeyframe.new(2.0f64, Vec3.new(2.0f64, 2.5f64, 12.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 55.0f64),
+    ]
+    let .Ok(wide_rig) = CameraRigTrack.new(move wide_keys, .EaseInOut) else { assert false; return }
+    let .Ok(clean_audit) = audit_scene_contacts(clean_doc, 0.0f64, DEFAULT_GROUND_TOLERANCE, wide_rig, 5u64, 1.5f64) else { assert false; return }
+    assert clean_audit.passed
+    assert clean_audit.grounded_count == 3u64
+    assert clean_audit.floating_count == 0u64
+    assert clean_audit.sinking_count == 0u64
+    assert clean_audit.interpenetrations.len() == 0u64
+    assert clean_audit.out_of_frustum_pose_count == 0u64
+    assert clean_audit.pose_checks.len() == 5u64
+
+    // Bad scene: floating box, sinking cylinder, overlapping pair, plus pose looking away.
+    let bad_src = "box float_box pos 0 1.2 0 size 1 1 1 color 0.8 0.2 0.2\ncylinder sink_cyl pos 0.4 0.3 0 radius 0.4 height 1.0 color 0.2 0.8 0.2\n"
+    let .Ok(bad_doc) = parse_scene_script(bad_src) else { assert false; return }
+    let miss_keys: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 2.0f64, 12.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 50.0f64),
+        CameraKeyframe.new(1.0f64, Vec3.new(0.0f64, 2.0f64, 12.0f64), Vec3.new(0.0f64, 2.0f64, 25.0f64), 50.0f64),
+    ]
+    let .Ok(miss_rig) = CameraRigTrack.new(move miss_keys, .Linear) else { assert false; return }
+    let .Ok(bad_audit) = audit_scene_contacts(bad_doc, 0.0f64, 0.01f64, miss_rig, 3u64, 1.0f64) else { assert false; return }
+    assert !bad_audit.passed
+    assert bad_audit.floating_count == 1u64
+    assert bad_audit.sinking_count == 1u64
+    assert bad_audit.interpenetrations.len() == 1u64
+    assert bad_audit.interpenetrations[0u64].a == "float_box"
+    assert bad_audit.interpenetrations[0u64].b == "sink_cyl"
+    assert bad_audit.interpenetrations[0u64].overlap_volume > 0.0f64
+    assert bad_audit.out_of_frustum_pose_count >= 1u64
+    assert bad_audit.pose_checks[0u64].fully_in_frustum
+    assert !bad_audit.pose_checks[2u64].fully_in_frustum
+
+    assert match audit_scene_contacts(clean_doc, 0.0f64, -0.01f64, wide_rig, 1u64, 1.0f64) {
+        .Err(.InvalidTolerance) => true,
+        _ => false,
+    }
+    assert match audit_scene_contacts(clean_doc, 0.0f64, 0.01f64, wide_rig, 0u64, 1.0f64) {
+        .Err(.InvalidSampleCount) => true,
+        _ => false,
+    }
+    assert match audit_scene_contacts(clean_doc, 0.0f64, 0.01f64, wide_rig, 1u64, 0.0f64) {
+        .Err(.InvalidAspect) => true,
+        _ => false,
+    }
+}
+
+test "render_scene_audit_json escapes controls/DEL, redacts host paths, and emits deterministic digests" {
+    let src = "box crate pos 0 0.5 0 size 1 1 1 color 0.7 0.7 0.7\n"
+    let .Ok(doc) = parse_scene_script(src) else { assert false; return }
+    let keys: Vec<CameraKeyframe> = [
+        CameraKeyframe.new(0.0f64, Vec3.new(0.0f64, 2.0f64, 8.0f64), Vec3.new(0.0f64, 0.5f64, 0.0f64), 50.0f64),
+    ]
+    let .Ok(rig) = CameraRigTrack.new(move keys, .Linear) else { assert false; return }
+    let .Ok(audit) = audit_scene_contacts(doc, -0.0f64, 0.01f64, rig, 1u64, 1.0f64) else { assert false; return }
+
+    let raw_label = "bench /Users/alice/scenes/demo.scn /tmp/run1 C:\\Users\\bob\\a.scn \"q\"\\\n\t\x7f"
+    let .Ok(j1) = render_scene_audit_json(audit, raw_label) else { assert false; return }
+    let .Ok(j2) = render_scene_audit_json(audit, raw_label) else { assert false; return }
+    assert j1 == j2
+    assert !j1.contains("/Users/")
+    assert !j1.contains("/tmp/")
+    assert !j1.contains("C:\\\\Users")
+    assert j1.contains("<redacted>")
+    assert j1.contains("\\u007f")
+    assert j1.contains("\"passed\":true")
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(j1))
+    assert cur.field("schema")?.as_str()? == SCENE_AUDIT_SCHEMA_VERSION
+    let sha1 = cur.field("digest_sha256")?.as_str()?
+    assert sha1.len() == 64u64
+    assert cur.field("digest_fnv1a64")?.as_str()?.len() == 16u64
+
+    let .Ok(j_other) = render_scene_audit_json(audit, "bench other") else { assert false; return }
+    let sha2 = std.json.Cursor.new(std.bytes.of_str(j_other)).field("digest_sha256")?.as_str()?
+    assert sha1 != sha2
+
+    // Every ASCII byte 0..128 (including all C0 controls and DEL) round-trips cleanly through JSON.
+    let ctrl_bytes: Vec<u8> = []
+    for i in 0u64..128u64 {
+        ctrl_bytes.push(i.to_u8())
+    }
+    let ctrl_text = std.text.from_utf8_slice(ctrl_bytes)?
+    let .Ok(j_ctrl) = render_scene_audit_json(audit, ctrl_text) else { assert false; return }
+    assert j_ctrl.contains("\\u0000")
+    assert j_ctrl.contains("\\u001f")
+    assert j_ctrl.contains("\\u007f")
+    assert std.json.Cursor.new(std.bytes.of_str(j_ctrl)).field("scene_label")?.as_str()? == ctrl_text
+}
