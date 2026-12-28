@@ -2,7 +2,7 @@
 
 [Measure the dome](../web_history_studio/) · [Inspect snow and ice](../web_history_studio/?mode=1&view=change&band=snow&a=2024-06-25&b=2024-11-07) · [Follow a station build](../web_history_studio/?mode=2&separate=1) · [Open your files](../web_history_studio/?mode=3)
 
-Survey History holds a viewpoint and a probe fixed while you move through observations. **A** is earlier and **B** is later. Start with the [USGS dome section in Storybook](../storybook/?story=bm_map_time). Its 97 points sample one west–east row at 10 m intervals. The thin lines between the two selected profiles show intervening surveys. Move **Probe**, then choose **Open section** to visit those dates and that position on the full 2 m grid.
+Survey History holds a viewpoint and a probe fixed while you move through observations. **A** is earlier and **B** is later. Start with the [USGS dome section in Storybook](../storybook/?story=bm_map_time). Its 97 points sample one west–east row at 10 m intervals. The thin lines between the two selected profiles show intervening surveys. Drag the probe or use the arrow keys, then choose **Open section** to visit those dates and that position on the full 2 m grid.
 
 For instrument readings at a fixed station, open [Field Signals](./signals.md). It keeps the sample clock, units and missing values for each channel and can align observations with individual radar rays.
 
@@ -15,6 +15,12 @@ For instrument readings at a fixed station, open [Field Signals](./signals.md). 
 
 Links to the examples remember the pair, projection, comparison, divider and selection. A local study keeps its files, dates, field coordinates and equipment tags out of the link. Choose **+ Local** to edit the window or clear the selection. Switching to an example releases the imported series.
 
+## Open a guided tour
+
+In [Survey History](../web_history_studio/), choose **Play tour** or press **T**. Space pauses the tour, the arrow keys change stops and Escape restores the comparison. The same controls work on desktop. In **Help**, adjust the interval for observation playback. This leaves the tour timing unchanged.
+
+The browser draws the same Blood view as the desktop application. The shared [browser loader](../shared/blood_surface.js) transfers input, presents the pixels and handles file and network requests. It loads only the selected dataset. The local panel starts without any example data.
+
 ## Run the desktop studio
 
 The [History studio](../api/bm_history_studio.html) owns the file selection, menus and exports. [History view](../api/bm_history_view.html) supplies the workbenches, so a standalone application can put them in a different layout. Run these commands at the repository root.
@@ -26,7 +32,7 @@ blood run history_studio.main -- --query '?mode=1&band=snow' --plate snow.png
 blood run history_studio.main -- --powell --window 2048 5120 1024 --pdf powell.pdf
 ```
 
-**Play tour** or **T** starts a walkthrough. Space pauses the tour, the arrow keys change stops and Escape restores your comparison. Use **Help** or **?** to adjust date playback. The three intervals leave the narrated tour timing unchanged. **O** opens local files and **E** opens Export. Use **+ Local** to edit an accepted crop. A failed or cancelled replacement keeps the last accepted comparison available.
+**O** opens local files and **E** opens Export. Use **+ Local** to edit an accepted crop. A failed or cancelled replacement keeps the last accepted comparison available.
 
 The examples load only the requested dataset. The desktop host uses the three fonts and the sample files under `docs`. Use `--assets path` to point to another copy. On macOS the file dialogs use the system picker. You can pass `--open` once per file on the command line. Only `--powell` or a deliberate **Read headers** action requests remote imagery. The native transport uses the system HTTPS client at `/usr/bin/curl` with header reporting (7.84 or newer). It omits credentials and refuses redirects. The local reader seeks to the required file ranges and checks the file version before and after each read.
 
@@ -58,13 +64,13 @@ The source is [USGS Open-File Report 2008–1169](https://pubs.usgs.gov/publicat
 
 ## Interpret satellite colour
 
-The [seven 2024 scenes](../web_history_studio/?mode=1) use [Sentinel-2 Level-2A COGs](https://registry.opendata.aws/sentinel-2-l2a-cogs/) for tile 10TES. **Contains modified Copernicus Sentinel data 2024.** Open **About** for the Earth Search records for A and B.
+The [seven 2024 scenes](../web_history_studio/?mode=1) use [Sentinel-2 Level-2A COGs](https://registry.opendata.aws/sentinel-2-l2a-cogs/) for tile 10TES. **Contains modified Copernicus Sentinel data 2024.** Open **Help** for the Earth Search records for A and B.
 
 **RGB** applies one fixed display curve to the 10 m red, green and blue bands. The change value is the root mean square of the three channel differences on a 0–255 display scale. Lighting, atmosphere and season can all change this number. The profile and the timeline show displayed luma.
 
 **Snow** compares [scene classification](https://custom-scripts.sentinel-hub.com/custom-scripts/sentinel-2/scene-classification/) class 11, snow or ice. A 20 m class label applies to four 10 m centres. Fractions use centres retained on both dates. Orange indicates class loss, blue indicates gain, and light grey indicates snow or ice on both dates. Hatching marks gaps. Strips below the profile show class 11 at A and B. White ticks on the timeline mark that class at the probe.
 
-The default mask keeps classes 4, 5, 6 and 11. In Display, uncheck **Exclude terrain shadows and unclassified pixels** to include 2 and 7 too. Both settings exclude cloud, cloud shadow, cirrus, defective and missing data. Compare [strict](../web_history_studio/?mode=1&band=snow&view=change&a=2024-06-25&b=2024-11-07&mask=strict) and [standard](../web_history_studio/?mode=1&band=snow&view=change&a=2024-06-25&b=2024-11-07&mask=standard) on 25 June and 7 November. Class loss changes from 1,075 of 499,992 paired centres to 31,314 of 589,804. Check shadow coverage before interpreting any apparent retreat.
+The default mask keeps classes 4, 5, 6 and 11. Turn off **Strict mask** to include 2 and 7 too. Both settings exclude cloud, cloud shadow, cirrus, defective and missing data. Compare [strict](../web_history_studio/?mode=1&band=snow&view=change&a=2024-06-25&b=2024-11-07&mask=strict) and [standard](../web_history_studio/?mode=1&band=snow&view=change&a=2024-06-25&b=2024-11-07&mask=standard) on 25 June and 7 November. Class loss changes from 1,075 of 499,992 paired centres to 31,314 of 589,804. Check shadow coverage before interpreting any apparent retreat.
 
 ## Register dated rasters
 
@@ -74,13 +80,13 @@ The default mask keeps classes 4, 5, 6 and 11. In Display, uncheck **Exclude ter
 4. For elevations, verify the source units. The reader honours scalar GDAL scale, offset and unit metadata. It converts metres, international feet and US survey feet to metres. Conflicting vertical reference codes block comparison. When a code is missing, confirm that all heights refer to the same datum. A change in vertical datum requires a separate transformation.
 5. Pick the grid with the reference radio button. Drag the square or set a zero-based column, row and side. Windows span 2–1,025 samples per side, with at most 8,388,608 output samples across the series. **Compare surveys** reads full-resolution data for the window. Elevation uses bilinear sampling and leaves gaps wherever a required neighbour is missing. RGB uses nearest neighbours and requires two fully opaque observations.
 
-Local file selection reads in the browser. To use remote sources, expand **Open public Cloud Optimized GeoTIFFs** and enter one public HTTPS address per line. Requests omit credentials. The host must allow cross-origin byte ranges and expose `Content-Range`. If requests fail, download the files and open them locally. Shrink the crop or use tiled sources if the selected blocks exceed the read budget.
+Use **Choose files** or drop a batch onto the studio. Local data stays on the device. For remote sources, enter one public HTTPS address per line under **Public GeoTIFFs** and select **Read headers**. Requests omit credentials and refuse redirects. The host must allow cross-origin byte ranges and expose `Content-Range`. If requests fail, download the files and open them locally. Shrink the crop or use tiled sources if the selected blocks exceed the read budget.
 
 To try this with real measurements, open [two USGS flights](../web_history_studio/?mode=0&a=2005-02-21&b=2007-07-05). Export **A** and **B** as elevation GeoTIFFs. Select those two files together in **+ Local**, use the full square and compare. The new study should cover the same ground as the original pair.
 
 ## Try an external archive
 
-Choose [**+ Local**](../web_history_studio/?mode=3), expand **Open public Cloud Optimized GeoTIFFs**, then choose **Use Lake Powell example**. Inspect the three HTTPS addresses and click **Read headers**. This contacts the public Sentinel archive on Amazon S3. Review the 1,024 × 1,024 window at column 2,048 and row 5,120 or move it to a different branch of the reservoir. Choose **Compare surveys**.
+Choose [**+ Local**](../web_history_studio/?mode=3), then choose **Use Lake Powell example**. Inspect the three HTTPS addresses and click **Read headers**. This contacts the public Sentinel archive on Amazon S3. Review the 1,024 × 1,024 window at column 2,048 and row 5,120 or move it to a different branch of the reservoir. Choose **Compare surveys**.
 
 The three [Sentinel true-colour images](https://registry.opendata.aws/sentinel-2-l2a-cogs/) cover [17 April](https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/S2A_12SWG_20230417_0_L2A), [28 June](https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/S2B_12SWG_20230628_0_L2A) and [5 August 2023](https://earth-search.aws.element84.com/v1/collections/sentinel-2-l2a/items/S2A_12SWG_20230805_0_L2A). **Contains modified Copernicus Sentinel data 2023.** The reader uses a small overview for positioning, then requests the blocks that intersect the window. Compare the water and exposed banks in Wipe before measuring RGB differences. Changes in colour alone cannot tell you the water level.
 
@@ -99,7 +105,7 @@ To try your own comparison, save two or more calibrated [Blueprint Studio projec
 
 ## Export and audit
 
-**Export** provides a 3840 × 2160 PNG, a measurement report in JSON and two CSV tables. Raster tables contain a time series at the probe and a west–east section. Plan tables contain revision totals and placement changes with before and after coordinates.
+**Export** provides a 3840 × 2160 PNG, a 16 × 9 inch PDF, a measurement report in JSON and two CSV tables. Raster tables contain a time series at the probe and a west–east section. Plan tables contain revision totals and placement changes with before and after coordinates.
 
 The A and B GeoTIFFs share the comparison grid. The transform starts at the upper-left pixel corner. Elevations are floating-point metres. NAVD88 is tagged on absolute heights when known. Keep the JSON alongside the rasters for the coordinate epoch, vertical code and original transforms. The change GeoTIFF holds B minus A in metres, RGB distance, or snow-class change (−1 lost, 0 unchanged, +1 gained). Missing pairs are NaN. The change layer retains values inside the threshold and carries a measurement name to distinguish it from absolute heights.
 
@@ -326,6 +332,19 @@ For your own series, pass the result of `Registration.finish()` to `Station.new`
 - **Wipe**, **Change** and **Model** use the same camera. **Plan** isolates one storey. **F** reframes it. Drag the enlarged equipment view to rotate it independently.
 - For a smaller integration use `Model.camera`, `Model.draw` and `Model.pick`. [WireDetail](../api/bm_blueprint_view.html) draws a single placement at a fitted or fixed scale. The `Interval` and `Track` controls also work with numeric observations. Give missing values as `.None` to leave a gap.
 
+### Plot a single elevation transect
+
+The [Storybook profile](../web_history_studio/section.html) loads a compact JSON file with 97 readings for each of 27 flights. To draw the same section from an existing [registered series](../api/bm_survey_pair.html), take every fifth sample of row 264. This gives a 10 m step on the USGS grid. A probe at index 36 selects column 180. Draw after `board.begin()` and pass the control ID to your pointer handling code.
+
+```blood
+let .Some(profile) = bm_history_view.Transect.from_row(series, 264, 5) else { return }
+if profile.select(0, 26, 36) {
+    profile.plot(mut board, panel, 1u32)
+}
+```
+
+For measured lines from another source, supply dated `HeightProfile` values to [Transect.new](../api/bm_history_view.html). Use metres for spacing and elevations. NaN marks a gap. A missing endpoint leaves the difference empty. All dates share a vertical scale.
+
 ### Embed the survey workbench
 
 [Study](../api/bm_history_view.html) combines a map, a west–east section, measurements and a timeline. It accepts calibrated terrain or imagery from the [survey pair library](../api/bm_survey_pair.html). The board owns the canvas and fonts. The widget owns the observations and reuses its comparison buffers.
@@ -407,15 +426,22 @@ fn render(view:bm_history_view.Survey,mut canvas:bm_folio.Canvas,
 
 ## Rebuild and verify
 
-Run the following from the repository root. The source cache should live outside the checkout. The first two commands fetch the [USGS elevation archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges. They require Node 24, curl and unzip. The browser checks use the [temporary Playwright installation](industrial-components.md).
+Run the following at the repository root. Normal builds use the packaged data. Both browser modules share the canvas loader. The section uses a separate, smaller module so it can open without downloading terrain or imagery.
 
 ```sh
-node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
-node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
-blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_history_studio history_studio bm_blueprint_view bm_relief --timeout 180
-node --test scripts/check_history_studio.mjs
-python3 -m http.server 8080 --directory docs --bind 127.0.0.1
+blood run bm_wasm_build.main -- history_surface history_section
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_history_studio history_studio history_wasm history_section bm_history_data bm_blueprint_view bm_relief --timeout 180
+blood run bm_pages_check.main -- --docs
 ```
 
-In a second terminal, run `node scripts/check_history_browser.cjs http://127.0.0.1:8080/`. Set `HISTORY_SENTINEL=1` on the browser command to include the external Lake Powell test. The [software renderer](../web_history_studio/?renderer=canvas) uses the same terrain facets and measurements on devices without WebGL 2.
+The [Blood data builder](https://github.com/voidfab/bloodmagic/blob/main/tools/bm_history_data/src/main.blood) accepts `dome`, `snow` or `all`. Give it a cache directory outside the checkout. It can fetch the [USGS archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges with curl 7.84 or newer. It reads the elevation grids and decodes the image windows in Blood. Use `--offline` to forbid downloads and `--check` to compare the manifests, the short profile and every decoded sample against a destination without writing there.
+
+```sh
+cache="$HOME/.cache/bloodmagic/surveys"
+blood run bm_history_data.main -- --check all "$cache"
+blood run bm_history_data.main -- --offline all "$cache" "$cache/rebuilt"
+```
+
+Omit the optional output directory to rebuild `docs/web_history_studio/data`. The builder verifies the source archive and both decoded payloads before publication. Two gzip encoders can produce different byte streams from identical observations.
+
+To review the result locally, serve `docs` over HTTP, open `web_history_studio/` and try the [two-flight round trip](#register-dated-rasters). In Storybook, open `bm_map_time`, choose 1 September and 15 December 2005 and move the probe to 540 m. **Open section** should show the same −5.9 m measurement.
