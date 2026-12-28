@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: MIT
+namespace bm_ui_cues
+
+/// Minimum supported sample rate in Hz for incident alert stems.
+pub const INCIDENT_MIN_SAMPLE_RATE_HZ: u32 = 8000u32
+/// Maximum supported sample rate in Hz for incident alert stems.
+pub const INCIDENT_MAX_SAMPLE_RATE_HZ: u32 = 192000u32
+/// Maximum supported duration in milliseconds for a single incident alert stem (`10 s`).
+pub const INCIDENT_MAX_DURATION_MS: u32 = 10_000u32
+/// Post-limiter absolute peak ceiling shared with broadcast stems.
+pub const INCIDENT_PEAK_CEILING: f32 = 0.95f32
+/// Schema identifier emitted in incident stem JSON headroom reports.
+pub const INCIDENT_REPORT_SCHEMA: str = "bm_ui_cues.incident_stem_report.v1"
+/// Maximum accepted byte length for report labels.
+pub const MAX_INCIDENT_LABEL_BYTES: u64 = 128u64
+
+priv const INCIDENT_REPORT_SCALE_U64: u64 = 1_000_000u64
+priv const INCIDENT_REPORT_SCALE_F64: f64 = 1_000_000.0f64
+priv const INCIDENT_DB_MAX: f32 = 60.0f32
+
+/// Typed incident severity motifs synthesized as deterministic mono alert stems.
+@derive(Copy, Eq, Show)
+pub enum IncidentMotif {
+    InfoPulse,
+    WarnDouble,
+    CritKlaxon,
+    ResolvedChime,
+}
+
+/// Fail-closed error variants returned by incident stem synthesis, analysis, and reporting.
+@derive(Copy, Eq, Show)
+pub enum IncidentStemError {
+    InvalidSampleRate,
+    InvalidGain,
+    InvalidDuration,
+    EmptyAudio,
+    NonFiniteSample,
+    DataTooLarge,
+    EmptyLabel,
+    LabelTooLong,
+    ControlCharForbidden,
+    HostPathForbidden,
+    InvalidUtf8,
+}
+
+/// Configuration for deterministic mono incident alert stem synthesis.
+@derive(Copy)
+pub struct IncidentStemSpec {
+    pub motif: IncidentMotif,
+    pub sample_rate_hz: u32,
+    pub gain: f32,
+    pub duration_ms: u32,
+}
+
+/// Finite, bounded headroom metrics evaluated against `INCIDENT_PEAK_CEILING`.
+@derive(Copy)
+pub struct StemHeadroomReport {
+    pub frame_count: u64,
+    pub peak_abs: f32,
+    pub peak_dbfs: f32,
+    pub rms: f32,
+    pub rms_dbfs: f32,
+    pub dc_offset: f32,
+    pub ceiling: f32,
+    pub headroom_margin: f32,
+    pub headroom_db: f32,
+    pub within_ceiling: bool,
+    pub clipped_samples: u64,
+}
+
+/// Synthesized mono PCM + RIFF/WAVE stem paired with headroom analysis and FNV-1a-64 digest.
+pub struct IncidentStem {
+    pub motif: IncidentMotif,
+    pub sample_rate_hz: u32,
+    pub duration_ms: u32,
+    pub frames: u64,
+    pub pcm: Vec<f32>,
+    pub wav_bytes: Vec<u8>,
+    pub headroom: StemHeadroomReport,
+    pub digest_fnv1a64: u64,
+}
+
+/// Returns all four `IncidentMotif` variants in canonical order.
+pub fn all_incident_motifs() -> Vec<IncidentMotif> {
+    let out: Vec<IncidentMotif> = Vec.with_capacity<IncidentMotif>(4u64)
+    out.push(.InfoPulse)
+    out.push(.WarnDouble)
+    out.push(.CritKlaxon)
+    out.push(.ResolvedChime)
+    out
+}
+
+/// Returns the canonical snake_case name for `motif`.
+pub fn IncidentMotif.name(motif: IncidentMotif) -> str {
+    match motif {
+        .InfoPulse => "info_pulse",
+        .WarnDouble => "warn_double",
+        .CritKlaxon => "crit_klaxon",
+        .ResolvedChime => "resolved_chime",
+    }
+}
+
+/// Returns the nominal duration in milliseconds for `motif`.
+pub fn IncidentMotif.default_duration_ms(motif: IncidentMotif) -> u32 {
+    match motif {
+        .InfoPulse => 180u32,
+        .WarnDouble => 360u32,
+        .CritKlaxon => 480u32,
+        .ResolvedChime => 420u32,
+    }
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn IncidentStemError.as_str(err: IncidentStemError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .InvalidGain => "invalid_gain",
+        .InvalidDuration => "invalid_duration",
+        .EmptyAudio => "empty_audio",
+        .NonFiniteSample => "non_finite_sample",
+        .DataTooLarge => "data_too_large",
+        .EmptyLabel => "empty_label",
+        .LabelTooLong => "label_too_long",
+        .ControlCharForbidden => "control_char_forbidden",
+        .HostPathForbidden => "host_path_forbidden",
+        .InvalidUtf8 => "invalid_utf8",
+    }
+}
+
+/// Constructs a default `IncidentStemSpec` (`48000 Hz`, gain `0.8`, motif nominal duration).
+pub fn IncidentStemSpec.default_for(motif: IncidentMotif) -> IncidentStemSpec {
+    IncidentStemSpec {
+        motif: motif,
+        sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+        gain: 0.8f32,
+        duration_ms: motif.default_duration_ms(),
+    }
+}
+
+/// Constructs an `IncidentStemSpec` with explicit parameters.
+pub fn IncidentStemSpec.new(
+    motif: IncidentMotif,
+    sample_rate_hz: u32,
+    gain: f32,
+    duration_ms: u32,
+) -> IncidentStemSpec {
+    IncidentStemSpec {
+        motif: motif,
+        sample_rate_hz: sample_rate_hz,
+        gain: gain,
+        duration_ms: duration_ms,
+    }
+}
+
+priv fn validate_incident_spec(spec: IncidentStemSpec) -> Result<u64, IncidentStemError> {
+    if spec.sample_rate_hz < INCIDENT_MIN_SAMPLE_RATE_HZ || spec.sample_rate_hz > INCIDENT_MAX_SAMPLE_RATE_HZ {
+        return .Err(.InvalidSampleRate)
+    }
+    if !std.f32.is_finite(spec.gain) || spec.gain < 0.0f32 || spec.gain > 1.0f32 {
+        return .Err(.InvalidGain)
+    }
+    if spec.duration_ms == 0u32 || spec.duration_ms > INCIDENT_MAX_DURATION_MS {
+        return .Err(.InvalidDuration)
+    }
+    let frames_f = std.f64.round(spec.duration_ms.to_f64() * 0.001f64 * spec.sample_rate_hz.to_f64())
+    if !std.f64.is_finite(frames_f) || frames_f < 1.0f64 {
+        return .Err(.InvalidDuration)
+    }
+    let frames = frames_f.to_u64()
+    if frames > MAX_WAV_DATA_BYTES / 2u64 {
+        return .Err(.DataTooLarge)
+    }
+    .Ok(frames)
+}
+
+priv fn add_tone_pulse(
+    mut mono: Vec<f32>,
+    sr: f32,
+    start_frac: f32,
+    len_frac: f32,
+    f_start_hz: f32,
+    f_end_hz: f32,
+    h2_amp: f32,
+    h3_amp: f32,
+    amp: f32,
+    decay_k: f32,
+) {
+    let frames = mono.len()
+    if frames == 0u64 {
+        return
+    }
+    let start_f = std.f64.round(frames.to_f64() * start_frac.to_f64()).to_u64()
+    if start_f >= frames {
+        return
+    }
+    let raw_len = std.f64.round(frames.to_f64() * len_frac.to_f64()).to_u64()
+    let max_len = frames - start_f
+    let pulse_len = if raw_len == 0u64 { 1u64 } else if raw_len > max_len { max_len } else { raw_len }
+    let denom = if pulse_len > 1u64 { (pulse_len - 1u64).to_f32() } else { 1.0f32 }
+    let inv_sr = 1.0f32 / sr
+    let ph = 0.0f32
+    let ph2 = 0.0f32
+    let ph3 = 0.0f32
+    for j in 0u64..pulse_len {
+        let u = j.to_f32() / denom
+        let atk = if u < 0.08f32 { 0.5f32 * (1.0f32 - std.f32.cos(PI_F32 * (u / 0.08f32))) } else { 1.0f32 }
+        let rel = if u > 0.88f32 { 0.5f32 * (1.0f32 - std.f32.cos(PI_F32 * ((1.0f32 - u) / 0.12f32))) } else { 1.0f32 }
+        let env = atk * rel * std.f32.exp(-u * decay_k)
+        let f = f_start_hz + (f_end_hz - f_start_hz) * u
+        ph = ph + TAU_F32 * f * inv_sr
+        if ph >= TAU_F32 { ph = ph - TAU_F32 }
+        ph2 = ph2 + TAU_F32 * (f * 2.0f32) * inv_sr
+        if ph2 >= TAU_F32 { ph2 = ph2 - TAU_F32 }
+        ph3 = ph3 + TAU_F32 * (f * 3.0f32) * inv_sr
+        if ph3 >= TAU_F32 { ph3 = ph3 - TAU_F32 }
+        let s = std.f32.sin(ph) * nyquist_gain(f, sr)
+            + std.f32.sin(ph2) * h2_amp * nyquist_gain(f * 2.0f32, sr)
+            + std.f32.sin(ph3) * h3_amp * nyquist_gain(f * 3.0f32, sr)
+        let idx = start_f + j
+        mono[idx] = mono[idx] + s * amp * env
+    }
+}
+
+priv fn render_incident_motif_raw(motif: IncidentMotif, frames: u64, sr: f32) -> Vec<f32> {
+    let mono = zero_vec_f32(frames)
+    match motif {
+        .InfoPulse => {
+            add_tone_pulse(mut mono, sr, 0.0f32, 1.0f32, 523.25f32, 587.33f32, 0.22f32, 0.0f32, 0.90f32, 2.2f32)
+            normalize_mono(mut mono, 0.78f32)
+        },
+        .WarnDouble => {
+            add_tone_pulse(mut mono, sr, 0.0f32, 0.42f32, 587.33f32, 587.33f32, 0.28f32, 0.08f32, 0.88f32, 2.0f32)
+            add_tone_pulse(mut mono, sr, 0.52f32, 0.48f32, 659.25f32, 659.25f32, 0.30f32, 0.10f32, 0.95f32, 1.8f32)
+            normalize_mono(mut mono, 0.86f32)
+        },
+        .CritKlaxon => {
+            add_tone_pulse(mut mono, sr, 0.0f32, 0.24f32, 740.0f32, 554.37f32, 0.36f32, 0.24f32, 1.0f32, 0.55f32)
+            add_tone_pulse(mut mono, sr, 0.25f32, 0.24f32, 554.37f32, 740.0f32, 0.36f32, 0.24f32, 1.0f32, 0.55f32)
+            add_tone_pulse(mut mono, sr, 0.50f32, 0.24f32, 740.0f32, 554.37f32, 0.36f32, 0.24f32, 1.0f32, 0.55f32)
+            add_tone_pulse(mut mono, sr, 0.75f32, 0.25f32, 554.37f32, 740.0f32, 0.36f32, 0.24f32, 1.0f32, 0.70f32)
+            normalize_mono(mut mono, 0.92f32)
+        },
+        .ResolvedChime => {
+            add_tone_pulse(mut mono, sr, 0.0f32, 0.46f32, 523.25f32, 523.25f32, 0.18f32, 0.0f32, 0.76f32, 2.4f32)
+            add_tone_pulse(mut mono, sr, 0.24f32, 0.50f32, 659.25f32, 659.25f32, 0.16f32, 0.0f32, 0.80f32, 2.2f32)
+            add_tone_pulse(mut mono, sr, 0.48f32, 0.52f32, 783.99f32, 783.99f32, 0.14f32, 0.0f32, 0.88f32, 2.0f32)
+            normalize_mono(mut mono, 0.82f32)
+        },
+    }
+    apply_boundary_fades(mut mono, sr)
+    mono
+}
+
+priv fn amp_to_dbfs(amp: f32) -> f32 {
+    if amp <= 1.0e-6f32 {
+        MIN_RMS_DB
+    } else {
+        clamp_f32(std.f32.ln(amp) * DB_SCALE_AMP, MIN_RMS_DB, INCIDENT_DB_MAX)
+    }
+}
+
+/// Computes finite peak, RMS, dBFS, DC offset, and headroom margin against `INCIDENT_PEAK_CEILING`.
+pub fn analyze_stem_headroom(samples: Vec<f32>) -> Result<StemHeadroomReport, IncidentStemError> {
+    let n = samples.len()
+    if n == 0u64 {
+        return .Err(.EmptyAudio)
+    }
+    let peak_abs = 0.0f32
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    let clipped = 0u64
+    for i in 0u64..n {
+        let s = samples[i]
+        if !std.f32.is_finite(s) {
+            return .Err(.NonFiniteSample)
+        }
+        let a = std.f32.abs(s)
+        if a > peak_abs {
+            peak_abs = a
+        }
+        if a > INCIDENT_PEAK_CEILING {
+            clipped = clipped + 1u64
+        }
+        let sf = s.to_f64()
+        sum = sum + sf
+        sum_sq = sum_sq + sf * sf
+    }
+    let n_f = n.to_f64()
+    let dc_offset = (sum / n_f).to_f32()
+    let rms = std.f32.sqrt((sum_sq / n_f).to_f32())
+    if !std.f32.is_finite(dc_offset) || !std.f32.is_finite(rms) {
+        return .Err(.NonFiniteSample)
+    }
+    let peak_dbfs = amp_to_dbfs(peak_abs)
+    let rms_dbfs = amp_to_dbfs(rms)
+    let ceiling_dbfs = std.f32.ln(INCIDENT_PEAK_CEILING) * DB_SCALE_AMP
+    let headroom_margin = INCIDENT_PEAK_CEILING - peak_abs
+    let headroom_db = ceiling_dbfs - peak_dbfs
+    .Ok(StemHeadroomReport {
+        frame_count: n,
+        peak_abs: peak_abs,
+        peak_dbfs: peak_dbfs,
+        rms: rms,
+        rms_dbfs: rms_dbfs,
+        dc_offset: dc_offset,
+        ceiling: INCIDENT_PEAK_CEILING,
+        headroom_margin: headroom_margin,
+        headroom_db: headroom_db,
+        within_ceiling: peak_abs <= INCIDENT_PEAK_CEILING,
+        clipped_samples: clipped,
+    })
+}
+
+priv fn encode_mono_incident_wav(pcm: Vec<f32>, sample_rate_hz: u32) -> Result<Vec<u8>, IncidentStemError> {
+    if sample_rate_hz < INCIDENT_MIN_SAMPLE_RATE_HZ || sample_rate_hz > INCIDENT_MAX_SAMPLE_RATE_HZ {
+        return .Err(.InvalidSampleRate)
+    }
+    let frames = pcm.len()
+    if frames == 0u64 {
+        return .Err(.EmptyAudio)
+    }
+    if frames > MAX_WAV_DATA_BYTES / 2u64 {
+        return .Err(.DataTooLarge)
+    }
+    for i in 0u64..frames {
+        if !std.f32.is_finite(pcm[i]) {
+            return .Err(.NonFiniteSample)
+        }
+    }
+    let data_bytes_u64 = frames * 2u64
+    let data_size = data_bytes_u64.to_u32()
+    let riff_size = 36u32 + data_size
+    let byte_rate = sample_rate_hz * 2u32
+    let out: Vec<u8> = Vec.with_capacity<u8>(WAV_HEADER_BYTES + data_bytes_u64)
+    out.push(0x52u8)
+    out.push(0x49u8)
+    out.push(0x46u8)
+    out.push(0x46u8)
+    push_u32_le(mut out, riff_size)
+    out.push(0x57u8)
+    out.push(0x41u8)
+    out.push(0x56u8)
+    out.push(0x45u8)
+    out.push(0x66u8)
+    out.push(0x6du8)
+    out.push(0x74u8)
+    out.push(0x20u8)
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 1u16)
+    push_u32_le(mut out, sample_rate_hz)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, 2u16)
+    push_u16_le(mut out, 16u16)
+    out.push(0x64u8)
+    out.push(0x61u8)
+    out.push(0x74u8)
+    out.push(0x61u8)
+    push_u32_le(mut out, data_size)
+    for i in 0u64..frames {
+        push_u16_le(mut out, i16_to_u16_bits(f32_to_pcm16(pcm[i])))
+    }
+    .Ok(out)
+}
+
+/// Synthesizes a deterministic mono incident alert stem, WAV bytes, headroom report, and FNV-1a-64 digest.
+pub fn synthesize_incident_stem(spec: IncidentStemSpec) -> Result<IncidentStem, IncidentStemError> {
+    let frames = validate_incident_spec(spec)?
+    let mono = render_incident_motif_raw(spec.motif, frames, spec.sample_rate_hz.to_f32())
+    for i in 0u64..frames {
+        mono[i] = broadcast_soft_limit(mono[i] * spec.gain)
+    }
+    let headroom = analyze_stem_headroom(mono)?
+    let wav = encode_mono_incident_wav(mono, spec.sample_rate_hz)?
+    let digest = fnv1a_64_bytes(wav)
+    .Ok(IncidentStem {
+        motif: spec.motif,
+        sample_rate_hz: spec.sample_rate_hz,
+        duration_ms: spec.duration_ms,
+        frames: frames,
+        pcm: move mono,
+        wav_bytes: move wav,
+        headroom: headroom,
+        digest_fnv1a64: digest,
+    })
+}
+
+priv fn inc_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn inc_to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn inc_is_path_delim(b: u8) -> bool {
+    b == 32u8 || b == 34u8 || b == 39u8 || b == 61u8 || b == 40u8 || b == 91u8 || b == 60u8
+}
+
+priv fn inc_starts_with_ci(s: str, pos: u64, needle: str) -> bool {
+    let m = needle.len()
+    if pos + m > s.len() {
+        return false
+    }
+    for j in 0u64..m {
+        if inc_to_lower(s.byte(pos + j)) != inc_to_lower(needle.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn inc_has_host_root(s: str, pos: u64) -> bool {
+    inc_starts_with_ci(s, pos, "/users/")
+        || inc_starts_with_ci(s, pos, "/home/")
+        || inc_starts_with_ci(s, pos, "/tmp/")
+        || inc_starts_with_ci(s, pos, "/var/")
+        || inc_starts_with_ci(s, pos, "/etc/")
+        || inc_starts_with_ci(s, pos, "/opt/")
+        || inc_starts_with_ci(s, pos, "/root/")
+        || inc_starts_with_ci(s, pos, "/volumes/")
+        || inc_starts_with_ci(s, pos, "/system/")
+        || inc_starts_with_ci(s, pos, "/library/")
+        || inc_starts_with_ci(s, pos, "/applications/")
+}
+
+priv fn validate_incident_label(label: str) -> Result<(), IncidentStemError> {
+    let n = label.len()
+    if n == 0u64 {
+        return .Err(.EmptyLabel)
+    }
+    if n > MAX_INCIDENT_LABEL_BYTES {
+        return .Err(.LabelTooLong)
+    }
+    for i in 0u64..n {
+        let b = label.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return .Err(.ControlCharForbidden)
+        }
+        if b == 0xc2u8 && i + 1u64 < n {
+            let nb = label.byte(i + 1u64)
+            if nb >= 0x80u8 && nb <= 0x9fu8 {
+                return .Err(.ControlCharForbidden)
+            }
+        }
+        if b == 0xe2u8 && i + 2u64 < n && label.byte(i + 1u64) == 0x80u8 {
+            let nb = label.byte(i + 2u64)
+            if nb == 0xa8u8 || nb == 0xa9u8 {
+                return .Err(.ControlCharForbidden)
+            }
+        }
+        let at_boundary = i == 0u64 || inc_is_path_delim(label.byte(i - 1u64))
+        if b == 47u8 && (at_boundary || inc_has_host_root(label, i)) {
+            return .Err(.HostPathForbidden)
+        }
+        if b == 92u8 && at_boundary {
+            return .Err(.HostPathForbidden)
+        }
+        if b == 126u8 && at_boundary {
+            if i + 1u64 == n || label.byte(i + 1u64) == 47u8 || label.byte(i + 1u64) == 92u8 {
+                return .Err(.HostPathForbidden)
+            }
+        }
+        if b == 46u8 && i + 1u64 < n && label.byte(i + 1u64) == 46u8 {
+            if i + 2u64 < n && (label.byte(i + 2u64) == 47u8 || label.byte(i + 2u64) == 92u8) {
+                return .Err(.HostPathForbidden)
+            }
+        }
+        if b == 46u8 && i + 1u64 < n && at_boundary {
+            if label.byte(i + 1u64) == 47u8 || label.byte(i + 1u64) == 92u8 {
+                return .Err(.HostPathForbidden)
+            }
+        }
+        if b == 58u8 && i + 2u64 < n && label.byte(i + 1u64) == 47u8 && label.byte(i + 2u64) == 47u8 {
+            return .Err(.HostPathForbidden)
+        }
+        if inc_is_ascii_alpha(b) && i + 2u64 < n && label.byte(i + 1u64) == 58u8 {
+            let nx = label.byte(i + 2u64)
+            if nx == 47u8 || nx == 92u8 {
+                return .Err(.HostPathForbidden)
+            }
+        }
+        if b == 37u8 && i + 2u64 < n && label.byte(i + 1u64) == 50u8 && inc_to_lower(label.byte(i + 2u64)) == 102u8 {
+            return .Err(.HostPathForbidden)
+        }
+        if b == 37u8 && i + 2u64 < n && label.byte(i + 1u64) == 53u8 && inc_to_lower(label.byte(i + 2u64)) == 99u8 {
+            return .Err(.HostPathForbidden)
+        }
+    }
+    .Ok(())
+}
+
+priv fn push_fixed_6(mut out: std.bytes.Bytes, x: f32) -> Result<(), IncidentStemError> {
+    if !std.f32.is_finite(x) {
+        return .Err(.NonFiniteSample)
+    }
+    let xf = x.to_f64()
+    let ax = std.f64.abs(xf)
+    if ax > 1.0e12f64 {
+        return .Err(.NonFiniteSample)
+    }
+    let scaled = std.f64.round(ax * INCIDENT_REPORT_SCALE_F64).to_u64()
+    if xf < 0.0f64 && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    let whole = scaled / INCIDENT_REPORT_SCALE_U64
+    let frac = scaled % INCIDENT_REPORT_SCALE_U64
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    let div = 100_000u64
+    while div > 0u64 {
+        let digit = ((frac / div) % 10u64).to_u8()
+        out.push_byte(48u8 + digit)
+        div = div / 10u64
+    }
+    .Ok(())
+}
+
+priv fn inc_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Renders an escaped, deterministic JSON headroom report with FNV-1a-64 digest, refusing control bytes and host paths.
+pub fn render_incident_stem_report_json(stem: IncidentStem, label: str) -> Result<str, IncidentStemError> {
+    validate_incident_label(label)?
+    let h = stem.headroom
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":")
+    push_json_str(mut out, INCIDENT_REPORT_SCHEMA)
+    out.push_str(",\"label\":")
+    push_json_str(mut out, label)
+    out.push_str(",\"motif\":")
+    push_json_str(mut out, stem.motif.name())
+    out.push_str(",\"sample_rate_hz\":")
+    out.push_u64(stem.sample_rate_hz.to_u64())
+    out.push_str(",\"channels\":1,\"duration_ms\":")
+    out.push_u64(stem.duration_ms.to_u64())
+    out.push_str(",\"frames\":")
+    out.push_u64(stem.frames)
+    out.push_str(",\"wav_bytes\":")
+    out.push_u64(stem.wav_bytes.len())
+    out.push_str(",\"peak_abs\":")
+    push_fixed_6(mut out, h.peak_abs)?
+    out.push_str(",\"peak_dbfs\":")
+    push_fixed_6(mut out, h.peak_dbfs)?
+    out.push_str(",\"rms\":")
+    push_fixed_6(mut out, h.rms)?
+    out.push_str(",\"rms_dbfs\":")
+    push_fixed_6(mut out, h.rms_dbfs)?
+    out.push_str(",\"dc_offset\":")
+    push_fixed_6(mut out, h.dc_offset)?
+    out.push_str(",\"ceiling\":")
+    push_fixed_6(mut out, h.ceiling)?
+    out.push_str(",\"headroom_margin\":")
+    push_fixed_6(mut out, h.headroom_margin)?
+    out.push_str(",\"headroom_db\":")
+    push_fixed_6(mut out, h.headroom_db)?
+    out.push_str(",\"within_ceiling\":")
+    inc_push_bool(mut out, h.within_ceiling)
+    out.push_str(",\"clipped_samples\":")
+    out.push_u64(h.clipped_samples)
+    out.push_str(",\"digest_fnv1a64\":\"")
+    out.push_hex(stem.digest_fnv1a64, 16u64, .Lower)
+    out.push_str("\"}")
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}

@@ -1,0 +1,87 @@
+namespace bm_survey_pair
+
+fn layer_shape(f:Observation,kind:Kind,size:u64,classified:bool) fails {Issue} {
+    if !(f.spacing>0.0 && std.f64.is_finite(f.spacing)) {fail Issue.Grid}
+    if kind==.Surface {
+        if !f.pixels.is_empty() || !f.codes.is_empty() {fail Issue.Kind}
+        if f.z.len()!=size {fail Issue.Length}
+    } else {
+        if !f.z.is_empty() {fail Issue.Kind}
+        if f.pixels.len()!=4*size {fail Issue.Length}
+        if f.codes.len()!=(if classified {size} else {0u64}) {fail Issue.Classes}
+    }
+}
+
+/// Check the dimensions, calendar and ordering once before binding a
+/// series to a view. This does not reread rasters or rescan the pixels.
+pub fn Series.validate(s:Series) fails {Issue} {
+    let count=s.frames.len()
+    if count<2 || count>32 {fail Issue.Count}
+    let .Some(n)=s.grid.samples(count) else {fail Issue.Grid}
+    if !projected(s.grid.epsg) {fail Issue.Projection}
+    if s.grid.epoch is .Some(year) && !(year>=1.0 && year<10000.0) {fail Issue.Epoch}
+    if s.base>=count {fail Issue.Reference}
+    let last=0u32
+    for f in s.frames {
+        let .Some(stamp)=Stamp.read(f.stamp.text) else {fail Issue.Date}
+        let date=f.stamp.calendar
+        if stamp.days.first!=f.stamp.days.first || stamp.days.last!=f.stamp.days.last ||
+            date.day!=stamp.calendar.day || date.month!=stamp.calendar.month || date.year!=stamp.calendar.year {
+            fail Issue.Date
+        }
+        if stamp.days.first<=last {fail Issue.Overlap}
+        last=stamp.days.last
+        layer_shape(f,s.kind,n,s.classified())?
+    }
+}
+
+fn image_coverage(mut f:Observation) -> u64 fails {Issue} {
+    if !f.codes.is_empty() {
+        for code in f.codes {if code>11 {fail Issue.Classes}}
+        apply_mask(mut f,.Standard)
+        return f.valid
+    }
+    let count=0u64
+    for i in 0u64..f.pixels.len()/4 {if f.pixels[4*i+3]==255 {count+=1}}
+    count
+}
+
+/// Attach already aligned measurements without encoding intermediate files.
+/// Supply oldest first. Use metres and NaN gaps for heights. For RGBA use
+/// alpha 255 for valid samples. Optional Sentinel-2 SCL codes on every date
+/// replace alpha, with class 0 for missing data. The caller supplies the
+/// common datum and projection. Use Registration for unaligned sources.
+pub fn Series.registered(move grid:Grid,move frames:Vec<Observation>,kind:Kind,
+                         title:str="Field study",credit:str="",base:u64=0) -> Series fails {Issue} {
+    let datum=if kind==.Image {"RGB"} else if grid.vertical==5703 {"NAVD88"} else {"m"}
+    let s=Series {kind,grid:move grid,frames:move frames,title:title.clone(),credit:credit.clone(),
+        datum,base,local:true,detail:if kind==.Image {"Imagery"} else {"Elevation"}}
+    s.validate()?
+    if kind==.Image {
+        s.high=255.0
+        for i in 0u64..s.frames.len() {
+            let count=image_coverage(mut s.frames[i])?
+            if count==0 {fail Issue.NoSamples}
+            s.frames[i].valid=count
+        }
+    } else {
+        let low=std.f64.INFINITY
+        let high= -std.f64.INFINITY
+        for i in 0u64..s.frames.len() {
+            let count=0u64
+            for sample in s.frames[i].z {
+                if std.f32.is_finite(sample) {
+                    let z=sample.to_f64()
+                    if z<low {low=z}
+                    if z>high {high=z}
+                    count+=1
+                }
+            }
+            if count==0 {fail Issue.NoSamples}
+            s.frames[i].valid=count
+        }
+        s.low=low
+        s.high=high
+    }
+    move s
+}
