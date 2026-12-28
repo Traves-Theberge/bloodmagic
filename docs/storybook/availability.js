@@ -50,7 +50,7 @@ const StudioAvailability = (() => {
 
   // Only describe a platform requirement when the example really needs it.
   const native = {
-    bm_light_metal: "This renderer needs an Apple Metal device. Build examples/umbra on macOS to use it. The browser studio uses WebGL 2 with the same Blood projection.",
+    bm_light_metal: "This renderer needs an Apple Metal device. Build examples/umbra on macOS to use it.",
     bm_cabi: "The C bridge connects a native host to Blood widgets. Running it requires a linked library and a Metal surface.",
     bm_ui_draw: "The renderer submits draws to Metal. The design preview illustrates its geometry and the panel comparison uses native reference images.",
     bm_text_gpu: "The text engine draws from a Metal glyph atlas. The design preview uses the browser’s text renderer to show the available type styles.",
@@ -120,7 +120,7 @@ const StudioAvailability = (() => {
 
   // Some studios open on a different tool than their primary package.
   function entryMode(name) {
-    return { bm_light_controls: 0, bm_schematic: 2, bm_map_tiles: 9, bm_materials: 1, bm_synth_dsp: 1, bm_media_ingest: 1 }[name];
+    return { bm_light_controls: 0, bm_schematic: 2, bm_map_tiles: 9, bm_materials: 1, bm_media_ingest: 1 }[name];
   }
 
   return { forStory, entryMode };

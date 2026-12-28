@@ -228,6 +228,10 @@ On macOS the example displays a silent visualization. It reads mono or stereo WA
 
 ## Inspect a recording in Umbra
 
+Choose **Play tour** or press **P**. The tour takes about 23 seconds. It finds the strongest passage in your current recording and plays that same excerpt in three views. Compare the stereo scope, frequency relief and overhead frequency map, then watch the signal drive the orbit and iris movements.
+
+**M** toggles sound. Space pauses, the left and right arrows change steps, and Escape restores your loop, playhead and view. Changing tabs pauses the tour and silences the output. Reduced motion and recordings shorter than twelve seconds use still views.
+
 [Open Cassini’s spectrum](../web_umbra_studio/?source=cassini&view=spectrum&time=23.90&still=1) or [play the original score](../web_umbra_studio/). The studio opens muted. Press M to enable sound and Space to play or pause. Drop a local file or choose **Open audio**. Blood reads PCM WAV, AIFF and FLAC locally, then resamples to 48 kHz. For additional encodings such as MP3, the browser can provide a decoder. Use a mono or stereo recording from 0.25 to 300 seconds, up to 64 MiB.
 
 1. Select **Spectrum**. In **Relief**, drag vertically through time and move across the highlighted trace to inspect frequency. In **Map**, time runs left to right and frequency increases upward. Choose a narrower frequency range or lower the floor to reveal quieter bands. The inspector button opens these settings on small screens.
@@ -235,6 +239,8 @@ On macOS the example displays a silent visualization. It reads mono or stereo WA
 3. In **Light**, drag to bend the sheet. Shift-drag to orbit or use the arrow keys while the field has focus. Scroll to change scale. With sound on, tap or press 1–5 to play individual voices. Press F to hide controls and Escape to restore them.
 4. Scrub the waveform. Shift-drag to select a loop. Drag the top handle to adjust the start or the bottom handle to adjust the end. On a phone you can also use **In** and **Out**. The bracket keys set these boundaries. Leave at least 100 ms between the two marks. **Clear** restores the entire track. The sample peak button jumps to the loudest analysis block.
 5. Export a PNG with a 3,840-pixel long edge or a 48 kHz, stereo, 16-bit PCM WAV. The WAV uses the chosen interval and gain. Reduce gain if the peak exceeds full scale. Live notes are excluded from the meters and file.
+
+On the web the original score opens without downloading the Cassini recording. Open the source menu labeled **Original score** and choose **Cassini RPWS**, or press **A** then **C**, to request it. Escape cancels the request. Direct Cassini links wait for the recording and open at the linked time and view. If the sample is unavailable you can retry without losing a local loop.
 
 The original 96-second score and four movements share one clock. With a different source, Umbra maps the movements across its duration. The light responds to measured RMS level, channel balance, phase correlation and changes between consecutive samples. Lower **Audio response** to zero to see the underlying choreography. **Quiet** removes light from the dial. Reduced motion starts paused. The studio renders to a software surface and runs without WebGL. Press **?** to see shortcuts, **W** to focus the waveform and **G** to focus gain. Arrow keys step by 10 ms or 0.1 dB respectively. Hold Shift for 1 second or 1 dB.
 
@@ -286,15 +292,15 @@ The window check reads back three frames. The device check queues digital silenc
 
 ### Cassini attribution
 
-[Audio from “The Big Empty” near Saturn](https://space.physics.uiowa.edu/space-audio/cassini/rev271rpx/) is courtesy of NASA and The University of Iowa, © 2017 The University of Iowa, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The copy in `data/rev271.wav` is the original mono, 8-bit PCM file at 27,778 Hz. The [source notes](https://github.com/voidfab/bloodmagic/blob/main/docs/web_umbra_studio/data/README.md) include the checksum and attribution.
+[Audio from “The Big Empty” near Saturn](https://space.physics.uiowa.edu/space-audio/cassini/rev271rpx/) is courtesy of NASA and The University of Iowa, © 2017 The University of Iowa, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The copy in `data/rev271.wav` is the original mono, 8-bit PCM file at 27,778 Hz. The web studio transfers a lossless FLAC encoding of the same samples. The [source notes](https://github.com/voidfab/bloodmagic/blob/main/docs/web_umbra_studio/data/README.md) include the checksum and attribution.
 
 Umbra reports elapsed time, frequency and amplitude in the distributed audio. The [orbital drawing](../web_schematic_studio/?mode=3&pass=1&instruments=1&action=approach) uses a separate mission clock and interpolated positions. Use that drawing for trajectory measurements. Cassini exports embed the credit and license. Retain them when sharing derivatives and describe edits, including any resampling, gain or trims.
 
 ## Build and check
 
 ```sh
-blood run bm_wasm_build.main -- umbra_wasm
-blood test bm_umbra bm_schematic bm_audio_io umbra_wasm bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
+blood run bm_wasm_build.main -- umbra_surface
+blood test bm_umbra bm_schematic bm_audio_io umbra_wasm umbra_surface bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
 # Shared optical kernel used by the other embedded instruments
 blood run bm_wasm_build.main -- umbra_studio
 node --test scripts/check_umbra_studio.mjs

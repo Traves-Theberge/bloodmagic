@@ -1,0 +1,196 @@
+namespace bm_umbra
+
+const TOUR:u32=46u32
+
+@derive(Copy)
+struct Setup {
+    view:View
+    optics:Optics
+    spectrum:Spectrum
+    probe:Option<Probe>
+    cursor:u64
+    first:u64
+    last:u64
+    playing:bool
+    sound:bool
+    release:f64
+}
+
+struct Guide {
+    time:bm_surface.Tour=bm_surface.Tour.new()
+    saved:Option<Setup>=.None
+    stamp:f64= -1.0
+    anchor:u64=0
+}
+
+const EXCERPT:f64=3.25
+
+fn Guide.title(g:Guide) -> str {
+    match g.time.cue() {
+        0=>"Corona follows the signal",
+        1=>"Bend the wave into focus",
+        2=>"Compare the stereo channels",
+        3=>"Read the loudest passage in relief",
+        4=>"Find it on the frequency map",
+        5=>"Orbit the light field",
+        _=>"Open the iris",
+    }
+}
+
+/// The score, Cassini and imported files all use their own stereo frames.
+/// Replay the same peak in three views so their measurements can be compared.
+fn excerpt(t:Track, cue:u64) -> u64 {
+    let span=t.frames()
+    let phase=match cue {
+        0=>3.5f64, 1=>35.0, 5=>53.0, 6=>82.0,
+        _=>96.0*t.strongest.to_f64()/span.to_f64(),
+    }
+    let center=ticks(phase*t.duration()/96.0)
+    let pad=ticks(EXCERPT*0.5)
+    if span<2*pad {return center%span}
+    if center<pad {return 0}
+    if center+pad>span {return span-2*pad}
+    center-pad
+}
+
+pub fn Studio.tour(a:Studio) -> bm_surface.Tour {a.session.guide.time}
+
+fn Session.start_guide(mut s:Session) -> bool {
+    if s.guide.time.active() || s.bench.active() || s.ui.menu!=.None || s.ui.drag.is_some() ||
+        s.ui.open || s.ui.pending!=0 || s.ui.output!=0 {return false}
+    s.cancel_archive()
+    let saved=Setup {view:s.view,optics:s.optics,spectrum:s.spectrum,probe:s.ui.probe,
+        cursor:s.deck.cursor,first:s.deck.first,last:s.deck.last,playing:s.deck.playing,
+        sound:s.deck.sound,release:s.ui.release}
+    s.guide=Guide {saved:.Some(saved)}
+    s.deck.play(false)
+    s.deck.listen(false)
+    if saved.playing && saved.sound {s.deck.listen(true)}
+    s.deck.first=0
+    s.deck.last=s.deck.track.frames()
+    s.spectrum=Spectrum.for_source(s.deck.track.source)
+    s.ui.startup=false
+    s.ui.focus=.None
+    s.ui.probe=.None
+    s.ui.release= -1.0
+    s.ui.describe=true
+    s.ui.dirty=true
+    s.guide.time.start(7)
+}
+
+/// Start a guided tour without enabling a muted output or duplicating PCM.
+pub fn Studio.play_tour(mut a:Studio) -> bool {
+    if !a.session.start_guide() {return false}
+    a.board.modal()
+    true
+}
+
+fn Session.leave_guide(mut s:Session) {
+    let .Some(saved)=s.guide.saved else {return}
+    s.deck.play(false)
+    s.deck.cursor=saved.cursor
+    s.deck.first=saved.first
+    s.deck.last=saved.last
+    s.deck.listen(saved.sound)
+    s.deck.play(saved.playing)
+    s.optics=saved.optics
+    s.view=saved.view
+    s.spectrum=saved.spectrum
+    s.ui.probe=saved.probe
+    s.ui.release=saved.release
+    s.ui.last= -1.0
+    s.ui.device= -1.0
+    s.ui.drag=.None
+    s.ui.focus=.None
+    s.ui.describe=true
+    s.ui.dirty=true
+    s.guide=Guide {}
+    s.sheet.invalidate()
+}
+
+pub fn Studio.end_tour(mut a:Studio) {
+    if !a.tour().active() {return}
+    a.session.leave_guide()
+    a.board.modal()
+}
+
+// Returning from a hidden page or a failed audio device must not re-enable
+// the saved stream. An explicit mute during playback also wins over restore.
+fn Session.mute_return(mut s:Session, stop:bool) {
+    if s.guide.saved is .Some(saved) {
+        let state=saved
+        state.sound=false
+        if stop {state.playing=false}
+        s.guide.saved=.Some(state)
+    }
+}
+
+fn Session.guide_command(mut s:Session, i:u64) {
+    if !s.guide.time.active() {
+        if i==bm_surface.TOUR_PLAY {let _=s.start_guide()}
+    } else if i==bm_surface.TOUR_EXIT {
+        s.leave_guide()
+    } else if s.guide.time.command(i) {
+        s.ui.focus=.None
+        s.deck.play(false)
+    }
+}
+
+fn Session.guide_label(s:Session) -> str {
+    if s.ui.outline && s.ui.focus is .Some(h) {
+        if h.id==TOUR {return s.guide.time.label(h.index)}
+        if h.id==SOUND {return s.label(h)}
+    }
+    let t=s.guide.time
+    if t.playback()==.Finished {return "Tour complete. Replay or exit."}
+    let state=if t.playing() {"Tour"} else {"Paused"}
+    let audio=if s.deck.sound {"Sound on."} else {"Muted."}
+    "${state} ${t.cue()+1} of ${t.length()}. ${s.guide.title()}. ${audio}"
+}
+
+fn Session.guide_tick(mut s:Session,now:f64,reduced:bool) -> bool {
+    if reduced && !s.ui.reduced {
+        s.ui.reduced=true
+        s.ui.quiet=true
+        s.ui.dirty=true
+        if s.guide.saved is .Some(saved) {
+            let next=saved
+            next.playing=false
+            next.release= -1.0
+            next.optics.wake=[0.0f32;4]
+            s.guide.saved=.Some(next)
+        }
+    }
+    let changed=s.guide.time.advance(now,EXCERPT)
+    let enter=s.guide.time.enter()
+    let t=s.guide.time
+    // Use small slices before the cut. At 20 updates/s the grid is ready
+    // in under eight seconds, before the fourth scene starts at 9.75 s.
+    if t.playing() && t.cue()<3 && s.deck.track.columns()==0 {
+        let _=s.deck.track.prepare(10)
+    }
+    if enter {
+        let cue=t.cue()
+        s.guide.anchor=excerpt(s.deck.track,cue)
+        s.ui.probe=.None
+        s.spectrum.flat=cue==4
+        let view=match cue {2=>View.Split,3 | 4=>View.Spectrum,_=>View.Light}
+        s.select(view)
+        s.ui.dirty=true
+        s.ui.describe=true
+    }
+    // Position and audio use real seconds. Seek only at a cut, so the
+    // device can keep its queued samples across ordinary paint frames.
+    let offset=ticks(t.progress()*EXCERPT)
+    let n=s.deck.track.frames()
+    let at=s.guide.anchor+offset
+    s.deck.cursor=if at>=n && n>=ticks(EXCERPT) {n-1} else {at%n}
+    if enter || t.playing()!=s.deck.playing {s.deck.play(t.playing())}
+    if changed && !t.playing() {s.ui.dirty=true;s.ui.describe=true}
+    let still=s.ui.reduced || s.deck.track.duration()<12.0
+    if !s.ui.dirty && (!changed || still || now-s.guide.stamp<0.031) {return false}
+    s.guide.stamp=now
+    s.ui.dirty=false
+    s.sheet.invalidate()
+    true
+}
