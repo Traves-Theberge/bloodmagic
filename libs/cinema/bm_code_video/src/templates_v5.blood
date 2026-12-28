@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: MIT
+namespace bm_code_video
+
+/// Minimum node count allowed in a `TopologyPulse` shot.
+pub const MIN_TOPOLOGY_NODES: u64 = 4u64
+/// Maximum node count allowed in a `TopologyPulse` shot.
+pub const MAX_TOPOLOGY_NODES: u64 = 6u64
+/// Minimum link count allowed in a `TopologyPulse` shot.
+pub const MIN_TOPOLOGY_EDGES: u64 = 1u64
+/// Maximum link count allowed in a `TopologyPulse` shot.
+pub const MAX_TOPOLOGY_EDGES: u64 = 12u64
+/// Minimum changelog item count allowed in a `ReleaseChangelog` shot.
+pub const MIN_CHANGELOG_ITEMS: u64 = 3u64
+/// Maximum changelog item count allowed in a `ReleaseChangelog` shot.
+pub const MAX_CHANGELOG_ITEMS: u64 = 5u64
+
+priv fn topology_state_valid(state: str) -> bool {
+    state == "OK" || state == "WARN" || state == "CRIT"
+}
+
+priv fn topology_state_rank(state: str) -> u32 {
+    if state == "CRIT" {
+        return 2u32
+    }
+    if state == "WARN" {
+        return 1u32
+    }
+    0u32
+}
+
+priv fn topology_state_color(state: str) -> Rgb8 {
+    if state == "CRIT" {
+        return pi_signal()
+    }
+    if state == "WARN" {
+        return pi_amber()
+    }
+    pi_ok()
+}
+
+priv fn changelog_kind_valid(kind: str) -> bool {
+    kind == "FEAT" || kind == "FIX" || kind == "PERF" || kind == "SEC"
+}
+
+priv fn changelog_kind_color(kind: str) -> Rgb8 {
+    if kind == "FEAT" {
+        return pi_ok()
+    }
+    if kind == "FIX" {
+        return pi_info()
+    }
+    if kind == "PERF" {
+        return pi_amber()
+    }
+    pi_signal()
+}
+
+priv fn frac01(v: f64) -> f64 {
+    v - std.f64.floor(v)
+}
+
+priv fn ease_out_cubic(t: f64) -> f64 {
+    let inv = 1.0f64 - clamp01(t)
+    1.0f64 - inv * inv * inv
+}
+
+priv fn format_count_label(count: u64, singular: str, plural: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if count < 10u64 { out.push_byte(48u8) }
+    out.push_u64(count)
+    out.push_byte(32u8)
+    if count == 1u64 { out.push_str(singular) } else { out.push_str(plural) }
+    bytes_to_str_fallback(out, plural)
+}
+
+priv fn format_tally_summary(kinds: Vec<str>) -> str {
+    let n_feat = 0u64
+    let n_fix = 0u64
+    let n_perf = 0u64
+    let n_sec = 0u64
+    for i in 0u64..kinds.len() {
+        let k = kinds[i]
+        if k == "FEAT" { n_feat += 1u64 }
+        else if k == "FIX" { n_fix += 1u64 }
+        else if k == "PERF" { n_perf += 1u64 }
+        else if k == "SEC" { n_sec += 1u64 }
+    }
+    let out = std.bytes.Bytes.new()
+    let wrote = false
+    if n_feat > 0u64 {
+        out.push_u64(n_feat)
+        out.push_str(" FEAT")
+        wrote = true
+    }
+    if n_fix > 0u64 {
+        if wrote { out.push_str("  /  ") }
+        out.push_u64(n_fix)
+        out.push_str(" FIX")
+        wrote = true
+    }
+    if n_perf > 0u64 {
+        if wrote { out.push_str("  /  ") }
+        out.push_u64(n_perf)
+        out.push_str(" PERF")
+        wrote = true
+    }
+    if n_sec > 0u64 {
+        if wrote { out.push_str("  /  ") }
+        out.push_u64(n_sec)
+        out.push_str(" SEC")
+    }
+    bytes_to_str_fallback(out, "0 ITEMS")
+}
+
+priv fn topology_node_uv(node_count: u64, idx: u64) -> (f64, f64) {
+    if node_count <= 4u64 {
+        match idx {
+            0u64 => (0.14f64, 0.50f64),
+            1u64 => (0.50f64, 0.25f64),
+            2u64 => (0.50f64, 0.75f64),
+            _ => (0.86f64, 0.50f64),
+        }
+    } else if node_count == 5u64 {
+        match idx {
+            0u64 => (0.14f64, 0.50f64),
+            1u64 => (0.49f64, 0.26f64),
+            2u64 => (0.49f64, 0.74f64),
+            3u64 => (0.86f64, 0.26f64),
+            _ => (0.86f64, 0.74f64),
+        }
+    } else {
+        match idx {
+            0u64 => (0.14f64, 0.27f64),
+            1u64 => (0.14f64, 0.73f64),
+            2u64 => (0.50f64, 0.24f64),
+            3u64 => (0.50f64, 0.76f64),
+            4u64 => (0.86f64, 0.27f64),
+            _ => (0.86f64, 0.73f64),
+        }
+    }
+}
+
+priv fn quad_bezier_point(
+    x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64, t: f64,
+) -> (f64, f64) {
+    let u = 1.0f64 - t
+    let a = u * u
+    let b = 2.0f64 * u * t
+    let c = t * t
+    (a * x0 + b * cx + c * x1, a * y0 + b * cy + c * y1)
+}
+
+priv fn draw_packet_pulse(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    x0: f64,
+    y0: f64,
+    cx: f64,
+    cy: f64,
+    x1: f64,
+    y1: f64,
+    u_head: f64,
+    color: Rgb8,
+    px_scale: f64,
+) {
+    let tail_steps = 6u64
+    let tail_len = 0.12f64
+    let head_pt = quad_bezier_point(x0, y0, cx, cy, x1, y1, u_head)
+    let px_prev = head_pt.0
+    let py_prev = head_pt.1
+    let core_r = if 2.4f64 * px_scale < 1.0f64 { 1.0f64 } else { 2.4f64 * px_scale }
+    for ti in 1u64..(tail_steps + 1u64) {
+        let frac = ti.to_f64() / tail_steps.to_f64()
+        let ut = u_head - frac * tail_len
+        if ut >= 0.0f64 {
+            let pt = quad_bezier_point(x0, y0, cx, cy, x1, y1, ut)
+            let fade = (1.0f64 - frac) * (1.0f64 - frac)
+            draw_aa_segment_glow(mut rgb, w, h, px_prev, py_prev, pt.0, pt.1, core_r * 2.8f64, color, 0.24f64 * fade)
+            draw_aa_segment(mut rgb, w, h, px_prev, py_prev, pt.0, pt.1, core_r * (1.0f64 - 0.55f64 * frac), color, 0.92f64 * fade)
+            px_prev = pt.0
+            py_prev = pt.1
+        }
+    }
+    let edge_fade = clamp01(u_head * 8.0f64) * clamp01((1.0f64 - u_head) * 8.0f64)
+    if edge_fade > 0.02f64 {
+        draw_aa_disc(mut rgb, w, h, head_pt.0, head_pt.1, 10.5f64 * px_scale, color, 0.26f64 * edge_fade)
+        draw_aa_disc(mut rgb, w, h, head_pt.0, head_pt.1, 5.0f64 * px_scale, color, 0.96f64 * edge_fade)
+        draw_aa_disc(mut rgb, w, h, head_pt.0, head_pt.1, 2.3f64 * px_scale, Rgb8.white(), 1.0f64 * edge_fade)
+    }
+}
+
+priv fn preflight_v5_template(
+    shot: Shot,
+    idx: i64,
+    base_scale: u32,
+    safe_w: u32,
+    mut findings: Vec<PreflightFinding>,
+) {
+    match shot.template {
+        .TopologyPulse { title, subtitle, node_labels, node_states, edge_from, edge_to, edge_load, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "topology pulse text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            let nn = node_labels.len()
+            if nn < MIN_TOPOLOGY_NODES || nn > MAX_TOPOLOGY_NODES || node_states.len() != nn {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "topology pulse requires 4..6 aligned node labels and states",
+                })
+            }
+            let bad_node = false
+            let bad_text = text_pixel_width(title, base_scale) > safe_w
+                || text_pixel_width(subtitle, base_scale) > safe_w
+            for ni in 0u64..nn {
+                if node_labels[ni].len() == 0u64 || node_labels[ni].len() > 16u64 {
+                    bad_node = true
+                }
+                if text_pixel_width(node_labels[ni], base_scale) > safe_w / 3u32 {
+                    bad_text = true
+                }
+            }
+            for si in 0u64..node_states.len() {
+                if !topology_state_valid(node_states[si]) {
+                    bad_node = true
+                }
+            }
+            if bad_node {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "topology pulse nodes require 1..16 byte labels and OK, WARN, or CRIT states",
+                })
+            }
+            if bad_text {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "topology pulse text overflows 5% TV safe area",
+                })
+            }
+            let en = edge_from.len()
+            if en < MIN_TOPOLOGY_EDGES || en > MAX_TOPOLOGY_EDGES || edge_to.len() != en || edge_load.len() != en {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "topology pulse requires 1..12 aligned edge endpoints and loads",
+                })
+            }
+            let bad_edge = false
+            for ei in 0u64..en {
+                let u = edge_from[ei].to_u64()
+                let v = if ei < edge_to.len() { edge_to[ei].to_u64() } else { nn }
+                let lv = if ei < edge_load.len() { edge_load[ei].to_f64() } else { -1.0f64 }
+                if u >= nn || v >= nn || u == v || !std.f64.is_finite(lv) || lv < 0.0f64 || lv > 1.0f64 {
+                    bad_edge = true
+                }
+            }
+            if bad_edge {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "topology pulse edges require distinct valid node indices and finite loads in 0.0..1.0",
+                })
+            }
+        },
+        .ReleaseChangelog { title, version, commit_sha, tag, kinds, items, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "release changelog text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            if version.len() == 0u64 || version.len() > 16u64
+                || commit_sha.len() == 0u64 || commit_sha.len() > 40u64
+                || tag.len() == 0u64 || tag.len() > 20u64
+            {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "release changelog requires bounded non-empty version, commit_sha, and tag",
+                })
+            }
+            let cnt = items.len()
+            if cnt < MIN_CHANGELOG_ITEMS || cnt > MAX_CHANGELOG_ITEMS || kinds.len() != cnt {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "release changelog requires 3..5 aligned category/item entries",
+                })
+            }
+            let bad_item = false
+            for ki in 0u64..kinds.len() {
+                if !changelog_kind_valid(kinds[ki]) {
+                    bad_item = true
+                }
+            }
+            let bad_text = text_pixel_width(title, base_scale) > safe_w
+                || text_pixel_width(version, base_scale) > safe_w / 2u32
+                || text_pixel_width(commit_sha, base_scale) > safe_w / 2u32
+                || text_pixel_width(tag, base_scale) > safe_w / 2u32
+            for ii in 0u64..cnt {
+                if items[ii].len() == 0u64 {
+                    bad_item = true
+                }
+                if text_pixel_width(items[ii], base_scale) > safe_w {
+                    bad_text = true
+                }
+            }
+            if bad_item {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "release changelog items must be non-empty with kind FEAT, FIX, PERF, or SEC",
+                })
+            }
+            if bad_text {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "release changelog text overflows 5% TV safe area",
+                })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn emit_v5_template_bloodshot(tmpl: ShotTemplate, mut out: std.bytes.Bytes) {
+    match tmpl {
+        .TopologyPulse { title, subtitle, node_labels, node_states: _, edge_from, edge_to: _, edge_load: _, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.topology_pulse(\"")
+            push_source_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, subtitle)
+            out.push_str("\", ")
+            out.push_u64(node_labels.len())
+            out.push_str("u64, ")
+            out.push_u64(edge_from.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        .ReleaseChangelog { title, version, commit_sha, tag, kinds: _, items, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.release_changelog(\"")
+            push_source_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, version)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, commit_sha)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, tag)
+            out.push_str("\", ")
+            out.push_u64(items.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        _ => {},
+    }
+}
+
+priv fn render_topology_pulse(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    title: str,
+    subtitle: str,
+    node_labels: Vec<str>,
+    node_states: Vec<str>,
+    edge_from: Vec<u32>,
+    edge_to: Vec<u32>,
+    edge_load: Vec<f32>,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(9u8, 11u8, 14u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+    let card_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.042f64) } else { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64) }
+    let card_bot = if is_dark { pi_face() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+
+    let worst_rank = 0u32
+    for si in 0u64..node_states.len() {
+        let r = topology_state_rank(node_states[si])
+        if r > worst_rank { worst_rank = r }
+    }
+    let overall_lbl = if worst_rank == 2u32 { "CRIT" } else if worst_rank == 1u32 { "DEGRADED" } else { "NOMINAL" }
+    let overall_c = if worst_rank == 2u32 { pi_signal() } else if worst_rank == 1u32 { pi_amber() } else { pi_ok() }
+    let pulse_wave = 0.5f64 + 0.5f64 * std.f64.sin(p_clamped * 12.566370614359172f64)
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, text_rgb, 0.20f64)
+
+    let inset_x = 14.0f64 * px_scale
+    let content_l = mxf + inset_x
+    let content_r = mxf + swf - inset_x
+    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+
+    let top_bar_y = myf + 4.0f64 * px_scale
+    let top_bar_h = 3.5f64 * hairline
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, top_bar_y, content_w, top_bar_h, 0.0f64, track_bg, 0.92f64)
+    let top_fw = content_w * p_clamped
+    if top_fw > 1.0f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, top_bar_y, top_fw, top_bar_h, 0.0f64, overall_c, accent_rgb, 0.96f64, overall_c, 0.0f64)
+        fill_rounded_rect_aa(mut rgb, w, h, content_l + top_fw - 3.0f64 * hairline, top_bar_y, 3.0f64 * hairline, top_bar_h, 0.0f64, Rgb8.white(), 0.90f64)
+    }
+
+    let header_y = top_bar_y + top_bar_h + 14.0f64 * px_scale
+    let bar_w = 4.0f64 * px_scale
+    let title_cap = fit_vector_cap_h(title, content_w * 0.64f64, hf * 0.044f64, hf * 0.024f64, 0.06f64)
+    let sub_cap = fit_vector_cap_h(subtitle, content_w * 0.64f64, hf * 0.019f64, hf * 0.014f64, 0.13f64)
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, header_y, bar_w, title_cap + sub_cap + 10.0f64 * px_scale, 0.0f64, accent_rgb, 0.96f64)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y, title, title_cap, 0.056f64, 0.06f64, text_rgb, 1.0f64, is_dark)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y + title_cap + 9.0f64 * px_scale, subtitle, sub_cap, 0.044f64, 0.13f64, muted, 0.88f64, false)
+
+    let p_cap = fit_vector_cap_h(overall_lbl, content_w * 0.24f64, hf * 0.020f64, hf * 0.014f64, 0.11f64)
+    let p_tw = measure_vector_text(overall_lbl, p_cap, 0.11f64)
+    let dot_r = 4.2f64 * px_scale
+    let p_pad_x = 14.0f64 * px_scale
+    let p_pad_y = 7.0f64 * px_scale
+    let p_gap = 10.0f64 * px_scale
+    let pill_w = p_pad_x * 2.0f64 + dot_r * 2.0f64 + p_gap + p_tw
+    let pill_h = p_cap + p_pad_y * 2.0f64
+    let pill_x = content_r - pill_w
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, pill_x, header_y, pill_w, pill_h, pill_h * 0.48f64, overall_c, overall_c, 0.14f64, overall_c, 0.76f64)
+    let dot_cx = pill_x + p_pad_x + dot_r
+    let dot_cy = header_y + pill_h * 0.5f64
+    draw_aa_disc(mut rgb, w, h, dot_cx, dot_cy, dot_r * (1.45f64 + 0.55f64 * pulse_wave), overall_c, 0.22f64 + 0.22f64 * pulse_wave)
+    draw_aa_disc(mut rgb, w, h, dot_cx, dot_cy, dot_r, overall_c, 0.98f64)
+    draw_vector_text(mut rgb, w, h, dot_cx + dot_r + p_gap, header_y + p_pad_y, overall_lbl, p_cap, 0.052f64, 0.11f64, overall_c, 0.98f64, false)
+
+    let nn = node_labels.len()
+    let en = edge_from.len()
+    let meta_txt = concat_str(
+        concat_str(format_count_label(nn, "NODE", "NODES"), " // "),
+        format_count_label(en, "LINK", "LINKS"),
+    )
+    draw_vector_text_right(mut rgb, w, h, content_r, header_y + pill_h + 7.0f64 * px_scale, meta_txt, hf * 0.014f64, 0.044f64, 0.10f64, muted, 0.84f64, false)
+
+    let sep_y = header_y + title_cap + sub_cap + 24.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, rule_c, 0.88f64, hairline)
+
+    let footer_h = 54.0f64 * px_scale
+    let footer_b = (h - my).to_f64() - 8.0f64 * px_scale
+    let footer_y = footer_b - footer_h
+    let stage_t = sep_y + 14.0f64 * px_scale
+    let stage_b = footer_y - 14.0f64 * px_scale
+    let stage_h = if stage_b > stage_t { stage_b - stage_t } else { 1.0f64 }
+    let rad = 3.0f64 * px_scale
+
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, stage_t, content_w, stage_h, rad, card_top, card_bot, 0.96f64, rule_c, 0.86f64)
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, stage_t, content_w, 2.5f64 * hairline, 0.0f64, overall_c, 0.90f64)
+
+    let strip_h = 34.0f64 * px_scale
+    let st_cap = hf * 0.014f64
+    let st_pad = 22.0f64 * px_scale
+    draw_vector_text(mut rgb, w, h, content_l + st_pad, stage_t + 12.0f64 * px_scale, "SERVICE MESH // TOPOLOGY PULSE", st_cap, 0.044f64, 0.12f64, muted, 0.82f64, false)
+
+    let leg_y = stage_t + 12.0f64 * px_scale + st_cap * 0.5f64
+    let leg_r = 3.6f64 * px_scale
+    let lx_crit = content_r - st_pad - measure_vector_text("CRIT", st_cap, 0.10f64)
+    draw_vector_text(mut rgb, w, h, lx_crit, stage_t + 12.0f64 * px_scale, "CRIT", st_cap, 0.046f64, 0.10f64, pi_signal(), 0.94f64, false)
+    draw_aa_disc(mut rgb, w, h, lx_crit - 10.0f64 * px_scale, leg_y, leg_r, pi_signal(), 0.96f64)
+    let lx_warn = lx_crit - 34.0f64 * px_scale - measure_vector_text("WARN", st_cap, 0.10f64)
+    draw_vector_text(mut rgb, w, h, lx_warn, stage_t + 12.0f64 * px_scale, "WARN", st_cap, 0.046f64, 0.10f64, pi_amber(), 0.94f64, false)
+    draw_aa_disc(mut rgb, w, h, lx_warn - 10.0f64 * px_scale, leg_y, leg_r, pi_amber(), 0.96f64)
+    let lx_ok = lx_warn - 34.0f64 * px_scale - measure_vector_text("OK", st_cap, 0.10f64)
+    draw_vector_text(mut rgb, w, h, lx_ok, stage_t + 12.0f64 * px_scale, "OK", st_cap, 0.046f64, 0.10f64, pi_ok(), 0.94f64, false)
+    draw_aa_disc(mut rgb, w, h, lx_ok - 10.0f64 * px_scale, leg_y, leg_r, pi_ok(), 0.96f64)
+
+    let graph_t = stage_t + strip_h
+    let graph_b = stage_b - 14.0f64 * px_scale
+    let graph_h = if graph_b > graph_t { graph_b - graph_t } else { 1.0f64 }
+    let graph_l = content_l + 24.0f64 * px_scale
+    let graph_r = content_r - 24.0f64 * px_scale
+    let graph_w = if graph_r > graph_l { graph_r - graph_l } else { 1.0f64 }
+
+    draw_hairline_h(mut rgb, w, h, content_l + 14.0f64 * px_scale, content_r - 14.0f64 * px_scale, graph_t, rule_c, 0.52f64, hairline)
+    for gi in 1u32..4u32 {
+        let gf = gi.to_f64() * 0.25f64
+        draw_hairline_h(mut rgb, w, h, graph_l, graph_r, graph_t + graph_h * gf, rule_c, 0.24f64, hairline)
+        draw_hairline_v(mut rgb, w, h, graph_l + graph_w * gf, graph_t + 8.0f64 * px_scale, graph_b - 8.0f64 * px_scale, rule_c, 0.24f64, hairline)
+    }
+
+    let node_xs: Vec<f64> = []
+    let node_ys: Vec<f64> = []
+    for ni in 0u64..nn {
+        let uv = topology_node_uv(nn, ni)
+        node_xs.push(graph_l + graph_w * uv.0)
+        node_ys.push(graph_t + graph_h * uv.1)
+    }
+
+    let segs = 28u64
+    let arc_sr = if 1.55f64 * px_scale < 1.0f64 { 1.0f64 } else { 1.55f64 * px_scale }
+    for ei in 0u64..en {
+        let u = edge_from[ei].to_u64()
+        let v = edge_to[ei].to_u64()
+        if u >= nn || v >= nn {
+            continue
+        }
+        let x0 = node_xs[u]
+        let y0 = node_ys[u]
+        let x1 = node_xs[v]
+        let y1 = node_ys[v]
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let dist = std.f64.sqrt(dx * dx + dy * dy)
+        let nx = if dist > 1.0f64 { -dy / dist } else { 0.0f64 }
+        let ny = if dist > 1.0f64 { dx / dist } else { -1.0f64 }
+        let sign = if (ei % 2u64) == 0u64 { -1.0f64 } else { 1.0f64 }
+        let curve_mag = dist * 0.17f64 * sign
+        let cx = (x0 + x1) * 0.5f64 + nx * curve_mag
+        let cy = (y0 + y1) * 0.5f64 + ny * curve_mag
+
+        let su = if u < node_states.len() { topology_state_rank(node_states[u]) } else { 0u32 }
+        let sv = if v < node_states.len() { topology_state_rank(node_states[v]) } else { 0u32 }
+        let erank = if su > sv { su } else { sv }
+        let ec = if erank == 2u32 { pi_signal() } else if erank == 1u32 { pi_amber() } else { pi_ok() }
+        let base_link_c = Rgb8.lerp(rule_c, ec, 0.34f64)
+        let load_v = if ei < edge_load.len() { clamp01(edge_load[ei].to_f64()) } else { 0.5f64 }
+
+        let px0 = x0
+        let py0 = y0
+        for si in 1u64..(segs + 1u64) {
+            let t = si.to_f64() / segs.to_f64()
+            let pt = quad_bezier_point(x0, y0, cx, cy, x1, y1, t)
+            draw_aa_segment_glow(mut rgb, w, h, px0, py0, pt.0, pt.1, arc_sr * 2.5f64, ec, 0.07f64 + 0.06f64 * load_v)
+            draw_aa_segment(mut rgb, w, h, px0, py0, pt.0, pt.1, arc_sr, base_link_c, 0.88f64)
+            px0 = pt.0
+            py0 = pt.1
+        }
+
+        let speed = 1.0f64 + load_v * 1.25f64
+        let u_head = frac01(p_clamped * speed + ei.to_f64() * 0.27f64)
+        draw_packet_pulse(mut rgb, w, h, x0, y0, cx, cy, x1, y1, u_head, ec, px_scale)
+        if load_v >= 0.70f64 {
+            let u_head2 = frac01(u_head + 0.50f64)
+            draw_packet_pulse(mut rgb, w, h, x0, y0, cx, cy, x1, y1, u_head2, ec, px_scale)
+        }
+    }
+
+    let node_w = 172.0f64 * px_scale
+    let max_node_w = graph_w * 0.25f64
+    if node_w > max_node_w { node_w = max_node_w }
+    let node_h = 74.0f64 * px_scale
+    let max_node_h = graph_h * 0.30f64
+    if node_h > max_node_h { node_h = max_node_h }
+    let nrad = 4.0f64 * px_scale
+    let node_bg_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.078f64) } else { Rgb8.white() }
+    let node_bg_bot = if is_dark { Rgb8.new(17u8, 20u8, 25u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+
+    for ni in 0u64..nn {
+        let nx_c = node_xs[ni]
+        let ny_c = node_ys[ni]
+        let nx_l = nx_c - node_w * 0.5f64
+        let ny_t = ny_c - node_h * 0.5f64
+        let st_txt = if ni < node_states.len() { node_states[ni] } else { "OK" }
+        let lbl_txt = node_labels[ni]
+        let sc = topology_state_color(st_txt)
+        let is_alert = st_txt != "OK"
+        let glow_a = if is_alert { 0.16f64 + 0.16f64 * pulse_wave } else { 0.08f64 }
+        let border_c = Rgb8.lerp(rule_c, sc, if is_alert { 0.72f64 } else { 0.42f64 })
+
+        fill_rounded_rect_aa(mut rgb, w, h, nx_l, ny_t + 6.0f64 * px_scale, node_w, node_h, nrad, Rgb8.new(2u8, 4u8, 7u8), if is_dark { 0.46f64 } else { 0.12f64 })
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, nx_l, ny_t, node_w, node_h, nrad, node_bg_top, node_bg_bot, 0.99f64, border_c, 0.92f64)
+        fill_rounded_rect_aa(mut rgb, w, h, nx_l, ny_t, 4.0f64 * px_scale, node_h, 0.0f64, sc, 0.98f64)
+
+        let pad_x = 16.0f64 * px_scale
+        let led_r = 4.6f64 * px_scale
+        let led_cx = nx_l + pad_x + led_r
+        let led_cy = ny_t + node_h * 0.30f64
+        draw_aa_disc(mut rgb, w, h, led_cx, led_cy, led_r * (1.85f64 + 0.65f64 * pulse_wave), sc, glow_a)
+        draw_aa_disc(mut rgb, w, h, led_cx, led_cy, led_r, sc, 0.98f64)
+        draw_aa_disc(mut rgb, w, h, led_cx - 1.2f64 * px_scale, led_cy - 1.2f64 * px_scale, 1.4f64 * px_scale, Rgb8.white(), 0.72f64)
+
+        let top_cap = hf * 0.014f64
+        draw_vector_text(mut rgb, w, h, led_cx + led_r + 8.0f64 * px_scale, led_cy - top_cap * 0.5f64, format_two_digit_index(ni + 1u64), top_cap, 0.046f64, 0.08f64, muted, 0.88f64, false)
+        draw_vector_text_right(mut rgb, w, h, nx_l + node_w - 14.0f64 * px_scale, led_cy - top_cap * 0.5f64, st_txt, top_cap, 0.050f64, 0.10f64, sc, 0.98f64, false)
+
+        let lbl_cap = fit_vector_cap_h(lbl_txt, node_w - pad_x * 2.0f64, node_h * 0.28f64, hf * 0.018f64, 0.08f64)
+        draw_vector_text(mut rgb, w, h, nx_l + pad_x, ny_t + node_h * 0.55f64, lbl_txt, lbl_cap, 0.056f64, 0.08f64, text_rgb, 1.0f64, is_dark)
+    }
+
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, footer_y, content_w, footer_h, rad, card_top, bg_rgb, 0.96f64, rule_c, 0.85f64)
+    let f_pad = 22.0f64 * px_scale
+    let f_lbl_cap = hf * 0.015f64
+    let f_lbl_w = 136.0f64 * px_scale
+    let f_pct_w = 64.0f64 * px_scale
+    let f_tl = content_l + f_pad + f_lbl_w
+    let f_tr = content_r - f_pad - f_pct_w
+    let f_tw = if f_tr > f_tl { f_tr - f_tl } else { 1.0f64 }
+    let f_bh = 8.0f64 * px_scale
+    let f_by = footer_y + (footer_h - f_bh) * 0.5f64
+    draw_vector_text(mut rgb, w, h, content_l + f_pad, footer_y + (footer_h - f_lbl_cap) * 0.5f64, "MESH SYNC", f_lbl_cap, 0.046f64, 0.11f64, muted, 0.88f64, false)
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, f_tl, f_by, f_tw, f_bh, 0.0f64, track_bg, track_bg, 0.96f64, rule_c, 0.74f64)
+    for ti in 1u32..4u32 {
+        let tx = f_tl + f_tw * (ti.to_f64() * 0.25f64)
+        draw_hairline_v(mut rgb, w, h, tx, f_by - 4.0f64 * px_scale, f_by + f_bh + 4.0f64 * px_scale, rule_c, 0.65f64, hairline)
+    }
+    let f_fw = f_tw * p_clamped
+    if f_fw > 1.5f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, f_tl, f_by, f_fw, f_bh, 0.0f64, pi_ok(), overall_c, 0.96f64, overall_c, 0.0f64)
+        fill_rounded_rect_aa(mut rgb, w, h, f_tl + f_fw - 2.5f64 * hairline, f_by - 3.0f64 * px_scale, 2.5f64 * hairline, f_bh + 6.0f64 * px_scale, 0.0f64, Rgb8.white(), 0.94f64)
+    }
+    draw_vector_text_right(mut rgb, w, h, content_r - f_pad, footer_y + (footer_h - f_lbl_cap) * 0.5f64, format_pct_u64(p_clamped), f_lbl_cap, 0.048f64, 0.06f64, text_rgb, 0.95f64, false)
+}
+
+priv struct ChangelogMeta {
+    title: str,
+    version: str,
+    commit_sha: str,
+    tag: str,
+}
+
+priv fn render_release_changelog(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    meta: ChangelogMeta,
+    kinds: Vec<str>,
+    items: Vec<str>,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let title = meta.title
+    let version = meta.version
+    let commit_sha = meta.commit_sha
+    let tag = meta.tag
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(9u8, 11u8, 14u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+    let card_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.042f64) } else { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64) }
+    let card_bot = if is_dark { pi_face() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, text_rgb, 0.20f64)
+
+    let inset_x = 14.0f64 * px_scale
+    let card_l = mxf + inset_x
+    let card_r = mxf + swf - inset_x
+    let card_w = if card_r > card_l { card_r - card_l } else { swf }
+    let card_t = myf + 8.0f64 * px_scale
+    let card_b = (h - my).to_f64() - 8.0f64 * px_scale
+    let card_h = if card_b > card_t { card_b - card_t } else { 1.0f64 }
+    let rad = 3.0f64 * px_scale
+
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, card_l, card_t, card_w, card_h, rad, card_top, card_bot, 0.96f64, rule_c, 0.88f64)
+    fill_rounded_rect_aa(mut rgb, w, h, card_l, card_t, card_w, 3.0f64 * hairline, 0.0f64, accent_rgb, 0.96f64)
+
+    let pad_x = 30.0f64 * px_scale
+    let inner_l = card_l + pad_x
+    let inner_r = card_r - pad_x
+    let inner_w = if inner_r > inner_l { inner_r - inner_l } else { card_w }
+
+    let header_y = card_t + 26.0f64 * px_scale
+    let title_cap = fit_vector_cap_h(title, inner_w * 0.66f64, hf * 0.044f64, hf * 0.024f64, 0.06f64)
+    let kicker = concat_str("RELEASE NOTES // ", tag)
+    let kick_cap = fit_vector_cap_h(kicker, inner_w * 0.66f64, hf * 0.018f64, hf * 0.012f64, 0.13f64)
+    fill_rounded_rect_aa(mut rgb, w, h, inner_l, header_y, 4.0f64 * px_scale, title_cap + kick_cap + 10.0f64 * px_scale, 0.0f64, accent_rgb, 0.96f64)
+    draw_vector_text(mut rgb, w, h, inner_l + 18.0f64 * px_scale, header_y, title, title_cap, 0.056f64, 0.06f64, text_rgb, 1.0f64, is_dark)
+    draw_vector_text(mut rgb, w, h, inner_l + 18.0f64 * px_scale, header_y + title_cap + 9.0f64 * px_scale, kicker, kick_cap, 0.044f64, 0.13f64, muted, 0.88f64, false)
+
+    let v_cap = fit_vector_cap_h(version, inner_w * 0.24f64, hf * 0.026f64, hf * 0.016f64, 0.09f64)
+    let v_tw = measure_vector_text(version, v_cap, 0.09f64)
+    let v_px = 18.0f64 * px_scale
+    let v_py = 9.0f64 * px_scale
+    let badge_w = v_tw + v_px * 2.0f64
+    let badge_h = v_cap + v_py * 2.0f64
+    let badge_x = inner_r - badge_w
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, badge_x, header_y, badge_w, badge_h, 3.0f64 * px_scale, accent_rgb, accent_rgb, 0.16f64, accent_rgb, 0.82f64)
+    fill_rounded_rect_aa(mut rgb, w, h, badge_x, header_y, 3.0f64 * px_scale, badge_h, 0.0f64, accent_rgb, 0.98f64)
+    draw_vector_text(mut rgb, w, h, badge_x + v_px, header_y + v_py, version, v_cap, 0.056f64, 0.09f64, accent_rgb, 0.98f64, false)
+
+    let cnt = items.len()
+    draw_vector_text_right(mut rgb, w, h, inner_r, header_y + badge_h + 7.0f64 * px_scale, format_count_label(cnt, "ENTRY", "ENTRIES"), hf * 0.014f64, 0.044f64, 0.11f64, muted, 0.84f64, false)
+
+    let sep_y = header_y + title_cap + kick_cap + 28.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, inner_l, inner_r, sep_y, rule_c, 0.88f64, hairline)
+
+    let footer_h = 74.0f64 * px_scale
+    let footer_y = card_b - footer_h
+    draw_hairline_h(mut rgb, w, h, inner_l, inner_r, footer_y, rule_c, 0.88f64, hairline)
+
+    let list_t = sep_y + 20.0f64 * px_scale
+    let list_b = footer_y - 20.0f64 * px_scale
+    let list_h = if list_b > list_t { list_b - list_t } else { 1.0f64 }
+
+    if cnt > 0u64 {
+        let gap_y = 14.0f64 * px_scale
+        let row_h = (list_h - gap_y * (cnt - 1u64).to_f64()) / cnt.to_f64()
+        let max_row_h = 84.0f64 * px_scale
+        if row_h > max_row_h { row_h = max_row_h }
+        let total_rows_h = row_h * cnt.to_f64() + gap_y * (cnt - 1u64).to_f64()
+        let start_y = list_t + (list_h - total_rows_h) * 0.5f64
+        let badge_col_w = 88.0f64 * px_scale
+        let row_top_c = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.064f64) } else { Rgb8.white() }
+        let row_bot_c = if is_dark { Rgb8.new(18u8, 21u8, 26u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+
+        for ii in 0u64..cnt {
+            let stagger = ii.to_f64() * 0.13f64
+            let lp = ease_out_cubic(clamp01((p_clamped - stagger) / 0.36f64))
+            let slide_x = (1.0f64 - lp) * 24.0f64 * px_scale
+            let rx = inner_l + slide_x
+            let rw = inner_w - slide_x
+            let ry = start_y + ii.to_f64() * (row_h + gap_y)
+            let rcy = ry + row_h * 0.5f64
+            let kind_txt = if ii < kinds.len() { kinds[ii] } else { "FEAT" }
+            let kc = changelog_kind_color(kind_txt)
+            let row_border = Rgb8.lerp(rule_c, kc, 0.38f64)
+
+            if lp > 0.01f64 {
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, rx, ry, rw, row_h, rad, row_top_c, row_bot_c, 0.96f64 * lp, row_border, 0.84f64 * lp)
+                fill_rounded_rect_aa(mut rgb, w, h, rx, ry, 4.0f64 * px_scale, row_h, 0.0f64, kc, 0.96f64 * lp)
+
+                let bp_x = rx + 20.0f64 * px_scale
+                let bp_h = 30.0f64 * px_scale
+                if bp_h > row_h * 0.62f64 { bp_h = row_h * 0.62f64 }
+                let bp_y = rcy - bp_h * 0.5f64
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, bp_x, bp_y, badge_col_w, bp_h, 2.0f64 * px_scale, kc, kc, 0.15f64 * lp, kc, 0.78f64 * lp)
+                let k_cap = hf * 0.017f64
+                draw_vector_text_centered(mut rgb, w, h, bp_x + badge_col_w * 0.5f64, rcy - k_cap * 0.5f64, kind_txt, k_cap, 0.052f64, 0.11f64, kc, 0.98f64 * lp, false)
+
+                let txt_x = bp_x + badge_col_w + 22.0f64 * px_scale
+                let idx_reserve = 56.0f64 * px_scale
+                let max_txt_w = if rx + rw - idx_reserve > txt_x { rx + rw - idx_reserve - txt_x } else { 1.0f64 }
+                let item_cap = fit_vector_cap_h(items[ii], max_txt_w, hf * 0.025f64, hf * 0.015f64, 0.055f64)
+                draw_vector_text(mut rgb, w, h, txt_x, rcy - item_cap * 0.5f64, items[ii], item_cap, 0.052f64, 0.055f64, text_rgb, 0.98f64 * lp, is_dark)
+
+                let idx_cap = hf * 0.016f64
+                draw_vector_text_right(mut rgb, w, h, rx + rw - 20.0f64 * px_scale, rcy - idx_cap * 0.5f64, format_two_digit_index(ii + 1u64), idx_cap, 0.046f64, 0.08f64, muted, 0.76f64 * lp, false)
+            } else {
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, inner_l, ry, inner_w, row_h, rad, track_bg, bg_rgb, 0.45f64, rule_c, 0.35f64)
+            }
+        }
+    }
+
+    let f_cy = footer_y + (footer_h - 8.0f64 * px_scale) * 0.5f64
+    let f_cap = hf * 0.016f64
+    let sha_lbl = "COMMIT"
+    let sha_lbl_w = measure_vector_text(sha_lbl, hf * 0.014f64, 0.12f64)
+    draw_vector_text(mut rgb, w, h, inner_l, f_cy - hf * 0.007f64, sha_lbl, hf * 0.014f64, 0.044f64, 0.12f64, muted, 0.80f64, false)
+    let sha_bx = inner_l + sha_lbl_w + 14.0f64 * px_scale
+    let sha_tw = measure_vector_text(commit_sha, f_cap, 0.09f64)
+    let sha_bw = sha_tw + 24.0f64 * px_scale
+    let sha_bh = f_cap + 14.0f64 * px_scale
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, sha_bx, f_cy - sha_bh * 0.5f64, sha_bw, sha_bh, 2.0f64 * px_scale, track_bg, bg_rgb, 0.96f64, rule_c, 0.88f64)
+    draw_vector_text(mut rgb, w, h, sha_bx + 12.0f64 * px_scale, f_cy - f_cap * 0.5f64, commit_sha, f_cap, 0.050f64, 0.09f64, text_rgb, 0.95f64, false)
+
+    let tally = format_tally_summary(kinds)
+    let tally_cap = hf * 0.015f64
+    draw_vector_text_centered(mut rgb, w, h, inner_l + inner_w * 0.5f64, f_cy - tally_cap * 0.5f64, tally, tally_cap, 0.046f64, 0.10f64, muted, 0.88f64, false)
+
+    let tag_tw = measure_vector_text(tag, f_cap, 0.11f64)
+    let tag_bw = tag_tw + 26.0f64 * px_scale
+    let tag_bh = f_cap + 14.0f64 * px_scale
+    let tag_bx = inner_r - tag_bw
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, tag_bx, f_cy - tag_bh * 0.5f64, tag_bw, tag_bh, 2.0f64 * px_scale, accent_rgb, accent_rgb, 0.14f64, accent_rgb, 0.78f64)
+    draw_vector_text_centered(mut rgb, w, h, tag_bx + tag_bw * 0.5f64, f_cy - f_cap * 0.5f64, tag, f_cap, 0.052f64, 0.11f64, accent_rgb, 0.98f64, false)
+
+    let rail_h = 4.0f64 * hairline
+    let rail_y = card_b - rail_h
+    fill_rounded_rect_aa(mut rgb, w, h, card_l, rail_y, card_w, rail_h, 0.0f64, track_bg, 0.92f64)
+    let rail_fw = card_w * p_clamped
+    if rail_fw > 1.0f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, card_l, rail_y, rail_fw, rail_h, 0.0f64, pi_ok(), accent_rgb, 0.96f64, accent_rgb, 0.0f64)
+    }
+}
