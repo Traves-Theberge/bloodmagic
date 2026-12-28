@@ -104,6 +104,30 @@ The two dates share 213,413 elevation samples and 849,964 m² of measured triang
 
 For `snow.json` and `snow.bin`, call `sentinel`. Call `series.mask(.Strict)` to exclude topographic shadow and unclassified pixels. Calling `series.mask(.Standard)` restores them. The third argument to `series.difference(a, b, true)` selects the snow and ice band. A value of +1 marks gain, −1 marks loss and 0 marks unchanged class membership. Missing observations remain gaps.
 
+### Use your own aligned arrays
+
+Use `Series.registered` when an instrument or a reader has already put every observation on the same square UTM grid. The caller supplies one projection, one horizontal grid and a common vertical reference. For different grids, follow [Register a GeoTIFF window](#register-a-geotiff-window).
+
+The first sample is at the given west and north coordinates. Columns run east, rows run south. `grid.step` describes the common grid and each observation's `spacing` records its source resolution. Enter heights in metres and use NaN for a missing value. This example raises all four corners by 1 m.
+
+```blood
+fn aligned() -> bm_survey_pair.Series fails {bm_survey_pair.Issue} {
+    let grid=bm_survey_pair.Grid {n:2,step:4.0,west:500000.0,north:4500000.0,epsg:32610}
+    let frames:Vec<bm_survey_pair.Observation>=[]
+    for j in 0u64..2 {
+        let .Some(stamp)=bm_survey_pair.Stamp.read(["2026-01","2026-02"][j])
+            else {fail bm_survey_pair.Issue.Date}
+        let z=Vec.filled(4,100.0f32+j.to_f32())
+        frames.push(bm_survey_pair.Observation {stamp:move stamp,spacing:4.0,z:move z})
+    }
+    bm_survey_pair.Series.registered(move grid,move frames,.Surface)?
+}
+```
+
+Give observations in chronological order. Month-only dates are valid when their possible days do not overlap. For imagery use `.Image` and four bytes per centre in `pixels`, with alpha 255 for a valid observation. You can also supply one Sentinel-2 scene classification code per centre on every date. In that case the class mask determines validity. Set unmeasured codes to zero. The constructor computes the sample counts and marks the series as local.
+
+To compare a sequence without allocating a new difference grid each time, use `series.compare_into(a, b, threshold, mut comparison)?` after the first `compare`. Read the output only after a successful call.
+
 ### Register a GeoTIFF window
 
 Use [`bm_geotiff`](../api/bm_geotiff.html) to inspect each source. The reader supports tiled and stripped elevations, interleaved RGB and RGBA, internal masks, compatible overviews and JPEG colour tiles. It accepts a complete file or a directory prefix with the file's exact byte length. Keep the prefix and total length associated with the same file throughout the read.
@@ -191,6 +215,32 @@ For your own series, pass the result of `Registration.finish()` to `Station.new`
 - **Wipe**, **Change** and **Model** use the same camera. **Plan** isolates one storey. **F** reframes it. Drag the enlarged equipment view to rotate it independently.
 - For a smaller integration use `Model.camera`, `Model.draw` and `Model.pick`. [WireDetail](../api/bm_blueprint_view.html) draws a single placement at a fitted or fixed scale. The `Interval` and `Track` controls also work with numeric observations. Give missing values as `.None` to leave a gap.
 
+### Draw a measured surface or photograph
+
+[Survey](../api/bm_history_view.html) accepts the same series from `dome`, `sentinel`, `Series.registered` or `Registration.finish`. Use [Depth](../api/bm_relief.html) once per canvas and reuse it across frames. The following draws the last observation against the first, with an area for the rest of the application outside the view.
+
+```blood
+fn field(move series:bm_survey_pair.Series) -> bm_history_view.Survey fails {bm_survey_pair.Issue} {
+    let view=bm_history_view.Survey.new(move series)?
+    let last=view.interval().length-1
+    let _=view.dates(0,last)
+    view.view=.Change
+    move view
+}
+
+fn render(view:bm_history_view.Survey,mut canvas:bm_folio.Canvas,
+          mut depth:bm_relief.Depth,dragging:bool) -> bool {
+    let area=bm_folio.rect(16.0,32.0,800.0,540.0)
+    let .Some(f)=view.camera(area) else {return false}
+    view.draw(mut canvas,mut depth,f,1.0,dragging)
+}
+```
+
+- Pass the frame and the pointer in canvas pixels to `view.pick`. Use `view.read()` for the probe and `view.track()` for the timeline. The camera fits the union of all dates, so neither the position nor the scale jumps when coverage changes.
+- `view.view` accepts `.Wipe`, `.Change` or `.Single`. The wipe tests the date visible at the cursor. In plan view a gap can be selected to inspect the other dates. In 3D a ray passes through missing triangles and ignores sidewalls.
+- For heights, call `view.band(metres)` to change the coloured areas. Elevation, volume and contour spacing stay in survey units even when `view.scale.gain` compresses a very steep field. Use `dragging=false` for a settled frame or export.
+- For photographs, the trace is display luma. The change value is RGB distance. On a classified series, set `view.snow=true` to compare snow and ice. `view.quality(.Strict)` omits terrain shadow and unclassified pixels. Call `view.quality(.Standard)` to restore them.
+
 ## Rebuild and verify
 
 Run the following from the repository root. The source cache should live outside the checkout. The first two commands fetch the [USGS elevation archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges. They require Node 24, curl and unzip. The browser checks use the [temporary Playwright installation](industrial-components.md).
@@ -199,7 +249,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_blueprint_view --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_blueprint_view bm_relief --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```

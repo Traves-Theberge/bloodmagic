@@ -1,0 +1,173 @@
+namespace bm_history_view
+
+/// One probe shared by the view, the row profile and the time series.
+/// Grid indices increase east and south from the north-west sample.
+@derive(Copy,Eq)
+pub struct Probe {pub x:u64,pub y:u64}
+
+@derive(Copy)
+pub struct Reading {
+    pub easting:f64
+    pub northing:f64
+    pub a:Option<f64>
+    pub b:Option<f64>
+    pub difference:Option<f64>
+    pub first:Option<u8>
+    pub last:Option<u8>
+}
+
+/// Registered height or imagery comparison. The two terrain meshes own
+/// shading and picking data for just the visible pair. Use dates(), band()
+/// and quality() to keep measurements and display samples in sync.
+pub struct Survey {
+    pub series:bm_survey_pair.Series
+    pub pair:bm_survey_pair.Pair
+    pub scale:SurveyScale
+    pub pose:Pose
+    pub probe:Probe
+    pub view:View
+    pub divider:f64=0.5
+    pub snow:bool=false
+    pub contours:bool=true
+    pub section:bool=true
+    pub annotations:bool=true
+    priv bounds:Vec<Box3>
+    priv first:Option<bm_relief.Elevation>=.None
+    priv last:Option<bm_relief.Elevation>=.None
+}
+
+fn sheet(s:bm_survey_pair.Series,k:u64,w:SurveyScale) -> Option<bm_relief.Elevation> {
+    if s.kind!=.Surface || k>=s.frames.len() {return .None}
+    bm_relief.Elevation.new(s.frames[k].z,s.grid.n,s.grid.step,w.datum,w.gain)
+}
+
+pub fn Survey.new(move s:bm_survey_pair.Series) -> Survey fails {bm_survey_pair.Issue} {
+    s.validate()?
+    let .Some(scale)=scale_for(s) else {fail bm_survey_pair.Issue.Range}
+    let pose=survey_pose(s)
+    let a=0u64
+    let b=s.frames.len()-1
+    let probe=Probe {x:s.grid.n/2,y:s.grid.n/2}
+    if dome_study(s) {probe=Probe {x:179,y:264}}
+    else if snow_study(s) {
+        b=5
+        probe=Probe {x:368,y:405}
+        if !s.mask(.Strict) {fail bm_survey_pair.Issue.Classes}
+    } else {
+        if s.first_pair() is .Some(p) {a=p.0;b=p.1}
+        if s.centre(a,b) is .Some(q) {probe=Probe {x:q.0,y:q.1}}
+    }
+    let view=if s.kind==.Surface {View.Change} else {View.Wipe}
+    let pair=s.compare(a,b,scale.threshold)?
+    let first=sheet(s,a,scale)
+    let last=sheet(s,b,scale)
+    if s.kind==.Surface && (first is .None || last is .None) {fail bm_survey_pair.Issue.Range}
+    let bounds=bounds_of(s)
+    Survey {bounds:move bounds,series:move s,pair:move pair,scale,pose,probe,view,first:move first,last:move last}
+}
+
+pub fn Survey.interval(m:Survey) -> Interval {
+    Interval {a:m.pair.a,b:m.pair.b,length:m.series.frames.len()}
+}
+
+pub fn Survey.track(m:Survey) -> Track {
+    let t=Track {}
+    let pos=m.probe
+    let n=m.series.grid.n
+    if pos.x>=n || pos.y>=n {return t}
+    for j in 0u64..m.series.frames.len() {t.set(j,m.series.frames[j].value(pos.y*n+pos.x))}
+    t
+}
+
+pub fn Survey.select(mut m:Survey,x:u64,y:u64) -> bool {
+    if x>=m.series.grid.n || y>=m.series.grid.n {return false}
+    m.probe=Probe {x,y}
+    true
+}
+
+/// For imagery A and B are display luma, and difference is RGB distance.
+/// For a height field all three values are metres, with signed B minus A.
+/// Keep an isolated sample readable even where no triangle was measured.
+pub fn Survey.read(m:Survey) -> Option<Reading> {
+    let g=m.series.grid
+    let p=m.probe
+    let q=g.coordinates(p.x,p.y)?
+    let i=p.y*g.n+p.x
+    let v=m.interval()
+    if !v.valid() || i>=m.pair.field.len() {return .None}
+    let a=m.series.frames[v.a]
+    let b=m.series.frames[v.b]
+    let av=a.value(i)
+    let bv=b.value(i)
+    let delta=m.pair.field[i]
+    let change:Option<f64>=.None
+    if av is .Some(_) && bv is .Some(_) && std.f32.is_finite(delta) {change=.Some(delta.to_f64())}
+    .Some(Reading {easting:q.0,northing:q.1,a:av,b:bv,difference:change,first:a.class_at(i),last:b.class_at(i)})
+}
+
+fn Survey.measure(mut m:Survey,a:u64,b:u64,limit:f64) -> bool {
+    let prev=m.interval()
+    let value=m.pair.threshold
+    if (try m.series.compare_into(a,b,limit,mut m.pair)) is .Ok(_) {return true}
+    // Invalid input keeps the last valid pair. A numeric failure may have
+    // written some of the new deltas, so recompute the previous field.
+    let _=try m.series.compare_into(prev.a,prev.b,value,mut m.pair)
+    false
+}
+
+fn update_sheet(mut slot:Option<bm_relief.Elevation>,values:[f32]) -> bool {
+    let .Some(sheet)=std.mem.replace(mut slot,.None) else {return false}
+    let ok=sheet.update(values)
+    slot=.Some(move sheet)
+    ok
+}
+
+/// Changing the pair preserves the camera, divider, row and probe. Retain
+/// the unchanged endpoint and update the other sheet in place. If either
+/// update fails restore both dates and their measured differences.
+pub fn Survey.dates(mut m:Survey,a:u64,b:u64) -> bool {
+    if a>=b || b>=m.series.frames.len() {return false}
+    let old=m.interval()
+    if a==old.a && b==old.b {return true}
+    let first=a!=old.a && m.series.kind==.Surface
+    let last=b!=old.b && m.series.kind==.Surface
+    if first && !update_sheet(mut m.first,m.series.frames[a].z) {return false}
+    if last && !update_sheet(mut m.last,m.series.frames[b].z) {
+        if first {let _=update_sheet(mut m.first,m.series.frames[old.a].z)}
+        return false
+    }
+    let threshold=m.pair.threshold
+    if m.measure(a,b,threshold) {return true}
+    if first {let _=update_sheet(mut m.first,m.series.frames[old.a].z)}
+    if last {let _=update_sheet(mut m.last,m.series.frames[old.b].z)}
+    false
+}
+
+pub fn Survey.band(mut m:Survey,value:f64) -> bool {
+    if !(value>=0.0 && value<=m.scale.limit) {return false}
+    if value==m.pair.threshold {return true}
+    let dates=m.interval()
+    m.measure(dates.a,dates.b,value)
+}
+
+pub fn Survey.quality(mut m:Survey,q:bm_survey_pair.Quality) -> bool {
+    if !m.series.classified() {return false}
+    let prev=m.series.quality()
+    if q==prev {return true}
+    let v=m.interval()
+    let threshold=m.pair.threshold
+    if !m.series.mask(q) {return false}
+    if (try m.series.compare_into(v.a,v.b,threshold,mut m.pair)) is .Err(_) {
+        let _=m.series.mask(prev)
+        let _=try m.series.compare_into(v.a,v.b,threshold,mut m.pair)
+        return false
+    }
+    true
+}
+
+pub fn Survey.mesh_bytes(m:Survey) -> u64 {
+    let count=0u64
+    if m.first is .Some(a) {count+=a.bytes()}
+    if m.last is .Some(b) {count+=b.bytes()}
+    count
+}

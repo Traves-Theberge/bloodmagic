@@ -1,0 +1,178 @@
+namespace bm_relief
+
+/// A square terrain in east, south, up coordinates. The original metres
+/// stay with the caller. Carry gaps through projection, shading and picking.
+/// Pass a common datum and vertical scale to compare successive dates.
+pub struct Elevation {
+    pub side:u64
+    pub spacing:f64
+    pub datum:f64
+    pub gain:f64
+    pub measured:u64
+    pub min_z:f32
+    pub max_z:f32
+    priv grid:Vec<f32>
+    priv light:Vec<u8>
+    priv border:Vec<Rim>
+    priv gaps:Vec<u32>
+}
+
+@derive(Copy)
+struct Rim {i:u32,j:u32}
+
+fn Elevation.edge(mut e:Elevation,i:u64,j:u64) {
+    if e.border.len()<60001 {e.border.push(Rim {i:i.to_u32(),j:j.to_u32()})}
+}
+
+@inline(always)
+fn Elevation.finite(e:Elevation,i:u64) -> bool {std.f32.is_finite(e.grid[i])}
+
+// Each valid face contributes only its exposed edges. A missing vertex can
+// cut a cell along the diagonal. Sidewalls never enter a metric calculation.
+fn Elevation.perimeter(mut e:Elevation) {
+    let n=e.side
+    let m=n-1
+    for y in 0u64..m {
+        for x in 0u64..m {
+            let a=x+y*n
+            let b=a+1
+            let c=a+n
+            let d=c+1
+            if !e.finite(b) || !e.finite(c) {continue}
+            let first=e.finite(a)
+            let second=e.finite(d)
+            if first {
+                if y==0 || !e.finite(b-n) {e.edge(a,b)}
+                if x==0 || !e.finite(c-1) {e.edge(c,a)}
+                if !second {e.edge(b,c)}
+            }
+            if second {
+                if y+1==m || !e.finite(c+n) {e.edge(d,c)}
+                if x+1==m || !e.finite(b+1) {e.edge(b,d)}
+                if !first {e.edge(c,b)}
+            }
+            if e.border.len()>60000 {e.border.clear();return}
+        }
+    }
+}
+
+@inline(always)
+fn value_or(sample:f32,default_z:f32) -> f32 {
+    if std.f32.is_finite(sample) {sample} else {default_z}
+}
+
+fn Elevation.exposure(e:Elevation,i:u64,x:u64,y:u64) -> u8 {
+    let z=e.grid[i]
+    if !std.f32.is_finite(z) {return 0}
+    let n=e.side
+    let k=(n-1).to_f32()
+    let left=if x==0 {z} else {value_or(e.grid[i-1],z)}
+    let right=if x+1==n {z} else {value_or(e.grid[i+1],z)}
+    let top=if y==0 {z} else {value_or(e.grid[i-n],z)}
+    let bottom=if y+1==n {z} else {value_or(e.grid[i+n],z)}
+    let dx=(right-left)*0.5f32*k
+    let dy=(bottom-top)*0.5f32*k
+    let diffuse=unit((0.72f32*dx+0.542f32*dy+0.431f32)/std.f32.sqrt(1.0f32+dx*dx+dy*dy))
+    let distance=2u64
+    let horizon=0.625f32
+    while distance<=x && distance<y*2 && distance*4<n {
+        let row=(distance*2+1)/3
+        if row>y {break}
+        let h=e.grid[i-distance-row*n]
+        if std.f32.is_finite(h) {
+            horizon=std.f32.max(horizon,(h-z)*k/distance.to_f32())
+        }
+        distance+=1+distance/2
+    }
+    channel((34.0f32+221.0f32*diffuse)/(1.0f32+1.4f32*(horizon-0.625f32)))
+}
+
+// A summed area table lets a coarse, moving preview reject a whole block
+// that would span a missing sample. Solid fields need no extra table.
+fn Elevation.illuminate(mut e:Elevation) {
+    let n=e.side
+    let missing=e.measured<n*n
+    if missing && e.gaps.len()!=(n+1)*(n+1) {e.gaps=Vec.filled((n+1)*(n+1),0u32)}
+    for y in 0u64..n {
+        let holes=0u32
+        for x in 0u64..n {
+            let i=x+y*n
+            let power=e.exposure(i,x,y)
+            e.light[i]=power
+            if missing {
+                if !e.finite(i) {holes+=1}
+                let top=x+1+y*(n+1)
+                e.gaps[top+n+1]=holes+e.gaps[top]
+            }
+        }
+    }
+}
+
+fn Elevation.complete(e:Elevation,x0:u64,y0:u64,x1:u64,y1:u64) -> bool {
+    if e.measured==e.side*e.side {return true}
+    let row=e.side+1
+    let a=y0*row
+    let b=(y1+1)*row
+    e.gaps[b+x1+1]+e.gaps[a+x0]==e.gaps[b+x0]+e.gaps[a+x1+1]
+}
+
+pub fn Elevation.new(data:[f32],side:u64,spacing:f64,datum:f64,gain:f64=1.0) -> Option<Elevation> {
+    if side<2 || side>2048 || data.len()!=side*side || !(spacing>0.0 && gain>0.0) ||
+        !std.f64.is_finite(spacing+gain) || !std.f64.is_finite(datum) {return .None}
+    let e=Elevation {side,spacing,datum,gain,measured:0,min_z:0.0f32,max_z:0.0f32,
+        grid:Vec.filled(data.len(),0.0f32),light:Vec.filled(data.len(),0u8),border:[],gaps:[]}
+    if !e.update(data) {return .None}
+    .Some(move e)
+}
+
+/// Replace measurements on the same grid while retaining the shading,
+/// coverage and edge buffers. A bad sample count or an out-of-range
+/// height leaves the current sheet intact.
+pub fn Elevation.update(mut e:Elevation,data:[f32]) -> bool {
+    let n=e.side
+    if n<2 || n>2048 || data.len()!=n*n || data.len()!=e.grid.len() ||
+        e.light.len()!=data.len() || !(e.spacing>0.0 && e.gain>0.0) {return false}
+    let k=e.gain/((n-1).to_f64()*e.spacing)
+    if !(k>0.0) || !std.f64.is_finite(k) || !std.f64.is_finite(e.datum) {return false}
+    let low=std.f32.from_bits(0x7f800000u32)
+    let high= -low
+    let valid=0u64
+    for z in data {
+        if !std.f32.is_finite(z) {continue}
+        if z<low {low=z}
+        if z>high {high=z}
+        valid+=1
+    }
+    let bottom=if valid==0 {0.0f32} else {((low.to_f64()-e.datum)*k).to_f32()}
+    let top=if valid==0 {0.0f32} else {((high.to_f64()-e.datum)*k).to_f32()}
+    if !(bottom>= -100000.0f32 && top<=100000.0f32) {return false}
+    let missing=std.f32.from_bits(0x7fc00000u32)
+    for i in 0u64..data.len() {
+        let z=data[i]
+        e.grid[i]=if std.f32.is_finite(z) {((z.to_f64()-e.datum)*k).to_f32()} else {missing}
+    }
+    e.min_z=bottom
+    e.max_z=top
+    e.measured=valid
+    e.border.clear()
+    e.illuminate()
+    e.perimeter()
+    true
+}
+
+/// Height in fractions of the width, after applying the display gain.
+pub fn Elevation.height(e:Elevation,x:u64,y:u64) -> Option<f32> {
+    if x>=e.side || y>=e.side {return .None}
+    let i=y*e.side+x
+    if e.finite(i) {.Some(e.grid[i])} else {.None}
+}
+
+/// Full-resolution intersection. Never hit a skirt or a gap.
+pub fn Elevation.pick(e:Elevation,camera:Camera,x:f32,y:f32) -> Option<bm_strata.Point> {
+    camera.pick(e.grid,e.side.to_u32(),x,y)
+}
+
+/// Bytes in the stored samples and edge indices, excluding vector slack.
+pub fn Elevation.bytes(e:Elevation) -> u64 {
+    e.grid.len()*4+e.light.len()+e.border.len()*8+e.gaps.len()*4
+}
