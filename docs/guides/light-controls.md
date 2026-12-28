@@ -39,6 +39,8 @@ The [schematic package](../api/bm_schematic.html) also works independently of th
 
 [Download the signal inspector](../components/bloodmagic-light-controls.zip) or select **Download signal starter** in [Storybook](../storybook/?story=bm_light_controls). Extract the ZIP. Start a static server with `python3 -m http.server 8080 --bind 127.0.0.1` in the extracted directory and open `http://127.0.0.1:8080/`. The included WASM, fonts and browser loader work offline.
 
+Choose **Play tour** or press **G** to find the extremes of the current series and inspect the largest amplitude. Space pauses, the left and right arrows step and Escape restores the previous probe, selection and zoom.
+
 The native example and browser use the same `bm_instruments.SignalView`. Try the arrow keys, Home, End and Page Up or Page Down. Press `[` and `]` to set the selection, `z` to zoom, `f` to restore, `m` to jump to the minimum or Shift+M to jump to the maximum. Press `q` for a quiet dial. Reduced motion starts with this setting on. Reset restores the synthetic sweep.
 
 ### Bind your own samples
