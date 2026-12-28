@@ -13,3 +13,7 @@ The optional Lake Powell example requests public true-colour assets directly fro
 ## Encoding
 
 All grids run north to south, with west to east samples on each row. The manifest origin is the centre of the northwest sample. Both binary assets are gzip streams with chronological frames. The dome uses two planes of unsigned bytes with a two-dimensional predictor. A reconstructed zero is missing. The satellite uses four byte planes with row-wise prediction and a zero class for missing data. The resolution, coordinate system and frame sequence are in the matching JSON files.
+
+Each acquisition has one gzip member. Decompressing the complete file yields the original planes in date order. In `archive.offsets`, consecutive entries mark the first byte of a member and the first byte after it. The final offset gives the file size. Each value in `archive.checksums` is the CRC32 of one compressed member. Keep the index and its binary together when deploying.
+
+The dome index also stores `limits` for the camera. Divide the sample grid into 23 × 23 blocks of up to 21 × 21 samples each, in row order. Each 32-bit word packs the minimum in its high half and the maximum in its low half across **all** surveys. The codes use the same centimetres above 1,900 m as the binary. A zero word marks a block without a measurement. This keeps the view fixed as the timeline loads. Only the decoded samples contribute to the measurements.
