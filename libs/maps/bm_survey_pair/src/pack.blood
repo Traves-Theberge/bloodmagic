@@ -16,37 +16,18 @@ fn check_date(date:str,previous:u32) -> Stamp fails {Issue} {
     move stamp
 }
 
-@derive(std.Json)
-priv struct Plane {
-    id:str
-    date:str
-    valid:u64
-    spacing:f64
-}
-
-@derive(std.Json)
-priv struct ModelIndex {
-    format:u32
-    n:u64
-    base:f64
-    west:f64
-    north:f64
-    epsg:u32
-    step:f64
-    vertical:u32
-    frames:Vec<Plane>
-}
-
 // Each row holds the vertical differences from the row above. Integrate
 // across first, then down, using modular u16 arithmetic on both planes.
 // A single row suffices. Missing samples still take part in prediction.
-priv fn restore(raw:[u8],n:u64,base:f64,move stamp:Stamp,meta:Plane) -> Observation fails {Issue} {
+fn restore(raw:[u8],n:u64,base:f64,move stamp:Stamp,meta:Layer,mut levels:Levels) -> Observation fails {Issue} {
     let size=n*n
     if raw.len()!=2*size {fail Issue.Length}
     let row=Vec.filled(n,0u16)
     let gap=std.f32.from_bits(0x7fc00000u32)
     let z=Vec.filled(size,gap)
     let valid=0u64
+    let low=65535u16
+    let high=0u16
     for y in 0u64..n {
         let step=0u16
         for x in 0u64..n {
@@ -56,43 +37,22 @@ priv fn restore(raw:[u8],n:u64,base:f64,move stamp:Stamp,meta:Plane) -> Observat
             let value=row[x].wrapping_add(step)
             row[x]=value
             if value==0 {continue}
+            if value<low {low=value}
+            if value>high {high=value}
             z[k]=(base+value.to_f64()/100.0).to_f32()
             valid+=1
         }
     }
     if valid==0 || valid!=meta.valid {fail Issue.Coverage}
+    // Compare the stored codes while restoring the grid. This avoids
+    // rereading every height on the last arriving date.
+    levels.low=std.f64.min(levels.low,(base+low.to_f64()/100.0).to_f32().to_f64())
+    levels.high=std.f64.max(levels.high,(base+high.to_f64()/100.0).to_f32().to_f64())
     Observation {stamp:move stamp,id:meta.id.clone(),spacing:meta.spacing,z:move z,valid,source_unit:9001,source_vertical:5703}
 }
 
 /// USGS OFR 2008-1169. The first DEM has 10 m source spacing, resampled
 /// on the common 2 m grid. Its acquisition date has month precision.
 pub fn dome(index:[u8],bytes:[u8]) -> Series fails {Issue} {
-    if index.len()>65536 {fail Issue.Source}
-    let .Ok(meta)=try std.json.decode_bytes<ModelIndex>(index) else {fail Issue.Source}
-    if meta.format!=1 || meta.frames.len()!=27 || meta.n!=481 || meta.step!=2.0 ||
-        meta.epsg!=26910 || meta.vertical!=5703 || meta.base!=1900.0 ||
-        meta.west!=562160.0 || meta.north!=5116600.0 {fail Issue.Source}
-    let grid=Grid {n:meta.n,step:meta.step,epsg:meta.epsg,vertical:meta.vertical,west:meta.west,north:meta.north}
-    let .Some(count)=grid.samples(meta.frames.len()) else {fail Issue.Grid}
-    let stride=count*2
-    let raw=expand(bytes,stride*meta.frames.len())?
-    let frames:Vec<Observation>=Vec.with_capacity(meta.frames.len())
-    let last=0u32
-    let low=1.0e9f64
-    let high= -1.0e9f64
-    for i in 0u64..meta.frames.len() {
-        let f=meta.frames[i]
-        let stamp=check_date(f.date,last)?
-        last=stamp.days.last
-        if f.spacing!=(if i==0 {10.0} else {2.0}) || f.id.len>128 || f.id=="" {fail Issue.Source}
-        let layer=restore(raw[stride*i..stride*(i+1)],grid.n,meta.base,move stamp,f)?
-        for z in layer.z {
-            if z.to_f64()<low {low=z.to_f64()}
-            if z.to_f64()>high {high=z.to_f64()}
-        }
-        frames.push(move layer)
-    }
-    Series {kind:.Surface,grid:move grid,frames:move frames,low,high,
-        title:"St. Helens",detail:"Lava dome",credit:"USGS  /  OFR 2008–1169",datum:"NAVD88",
-        reference:"https://doi.org/10.3133/ofr20081169"}
+    read_archive(index,bytes,.Surface)?
 }

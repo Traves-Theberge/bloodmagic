@@ -1,0 +1,143 @@
+namespace bm_survey_pair
+
+@derive(Copy)
+struct Run {first:u64,count:u64}
+
+struct PendingDates {
+    index:u32
+    a:u64
+    b:u64
+    count:u64
+    limits:Vec<u32>
+}
+
+/// Read a registered pair first, then the remaining observations without
+/// asking for any member twice. The caller owns the file or HTTP transport.
+/// A complete file can answer any interval. Failed reads do not advance.
+pub struct Archive {
+    priv meta:Manifest
+    priv index:u32
+    priv runs:Vec<Run>
+    priv a:u64
+    priv b:u64
+    priv step:u64=0
+    priv loaded:u64=0
+    priv detached:bool=false
+    priv layers:Vec<Observation>=[]
+    priv levels:Levels=Levels {}
+}
+
+fn order_runs(count:u64,a:u64,b:u64,batch:u64) -> Vec<Run> {
+    let work:Vec<Run>=[]
+    if a+1==b {work.push(Run {first:a,count:2})}
+    else {
+        work.push(Run {first:a,count:1})
+        work.push(Run {first:b,count:1})
+    }
+    let i=0u64
+    while i<count {
+        if i==a || i==b {i+=1;continue}
+        let start=i
+        while i<count && i!=a && i!=b && i-start<batch {i+=1}
+        work.push(Run {first:start,count:i-start})
+    }
+    move work
+}
+
+/// An older index without a member table can still be read in full
+/// by dome or sentinel. Missing dates keep their usual default value.
+pub fn Archive.open(index:[u8],kind:Kind,first:str="",last:str="") -> Archive fails {Issue} {
+    let m=manifest(index,kind)?
+    if !m.indexed() || (!m.image() && m.limits.is_empty()) {fail Issue.Source}
+    let count=m.frames.len()
+    let initial=if m.image() {5u64} else {count-1}
+    let a=0u64
+    let b=initial
+    for i in 0u64..count {
+        if m.frames[i].date==first {a=i}
+        if m.frames[i].date==last {b=i}
+    }
+    if a>=b {a=0;b=initial}
+    let runs=order_runs(count,a,b,if m.image() {2u64} else {13u64})
+    Archive {meta:move m,index:std.hash.crc32(index),runs:move runs,a,b}
+}
+
+pub fn Archive.count(a:Archive) -> u64 {a.meta.frames.len()}
+pub fn Archive.loaded(a:Archive) -> u64 {a.loaded}
+pub fn Archive.size(a:Archive) -> u64 {a.meta.archive.offsets[a.count()]}
+
+/// Return a file offset and a byte count. After two dates, call take_pair
+/// before requesting the rest. After all the dates, call finish.
+pub fn Archive.next(a:Archive) -> Option<(u64,u64)> {
+    if a.step>=a.runs.len() || (a.loaded==2 && !a.detached) {return .None}
+    let run=a.runs[a.step]
+    let from=a.meta.archive.offsets[run.first]
+    let end=a.meta.archive.offsets[run.first+run.count]
+    .Some((from,end-from))
+}
+
+/// Validate exactly the requested dates, even if the server sent the
+/// entire file. Extra members are never published before validation.
+pub fn Archive.accept(mut a:Archive,data:[u8]) fails {Issue} {
+    let .Some((from,length))=a.next() else {fail Issue.Sequence}
+    let run=a.runs[a.step]
+    let part=if data.len==a.size() {data[from..from+length]} else {data}
+    if part.len!=length {fail Issue.Length}
+    let frames:Vec<Observation>=[]
+    let levels=a.levels
+    read_run(a.meta,run.first,run.count,part,mut frames,mut levels)?
+    a.levels=levels
+    for f in move frames {a.layers.push(move f)}
+    a.loaded+=run.count
+    a.step+=1
+}
+
+/// Transfer ownership of the first two decoded rasters to the viewer.
+pub fn Archive.take_pair(mut a:Archive) -> Series fails {Issue} {
+    if a.detached || a.loaded!=2 {fail Issue.Sequence}
+    let p=PendingDates {index:a.index,a:a.a,b:a.b,count:a.count(),limits:a.meta.limits.clone()}
+    let pair=a.meta.series(std.mem.replace(mut a.layers,[]),a.levels)
+    pair.pending=.Some(move p)
+    a.detached=true
+    move pair
+}
+
+pub fn Series.expected(s:Series) -> u64 {
+    if s.pending is .Some(p) {return p.count}
+    s.frames.len()
+}
+
+/// Packed per-block minimum and maximum centimetres above 1900 m for
+/// the entire USGS series. A partial surface uses the full camera bounds.
+pub fn Series.dome_limits(s:Series) -> Vec<u32> {
+    if s.pending is .Some(p) {return p.limits.clone()}
+    []
+}
+
+/// Attach the rest in chronological order. The indices returned refer to
+/// the same two rasters as before. Keep the active mask, even if it changed
+/// while the remaining dates were arriving.
+pub fn Archive.finish(mut a:Archive,mut s:Series) -> (u64,u64) fails {Issue} {
+    if !a.detached || a.loaded!=a.count() || a.layers.len()+2!=a.count() {fail Issue.Sequence}
+    let .Some(p)=s.pending else {fail Issue.Sequence}
+    if p.index!=a.index || p.a!=a.a || p.b!=a.b || s.local || s.frames.len()!=2 ||
+        s.frames[0].stamp.text!=a.meta.frames[a.a].date || s.frames[1].stamp.text!=a.meta.frames[a.b].date {
+        fail Issue.Sequence
+    }
+    s.validate()?
+    let more=a.meta.series(std.mem.replace(mut a.layers,[]),a.levels)
+    if s.quality()==.Strict && !more.mask(.Strict) {fail Issue.Classes}
+    if more.low<s.low {s.low=more.low}
+    if more.high>s.high {s.high=more.high}
+    for f in move more.frames {s.frames.push(move f)}
+    for i in 1u64..a.b {s.frames.swap(i,i+1)}
+    for i in 0u64..a.a {s.frames.swap(i,i+1)}
+    s.pending=.None
+    (a.a,a.b)
+}
+
+/// Indices in the original archive of the two detached observations.
+pub fn Series.ordinals(s:Series) -> Option<(u64,u64)> {
+    if s.pending is .Some(p) {return .Some((p.a,p.b))}
+    .None
+}
