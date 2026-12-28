@@ -589,6 +589,22 @@ let frame = deck.lift(a, b, .Frame)`
     code: `blood --frozen test web_synth_rig`
   },
   {
+    id: "terrain_audio",
+    cmdId: 95,
+    name: "Terrain Audio",
+    primitive: "bm_relief",
+    wasmSize: "913 KB",
+    wasmBytes: "913 KB",
+    wgslLines: "Four real landscapes",
+    summary: "Four real landscapes",
+    metrics: [["Places", "4"], ["Export", "WAV"]],
+    preview: "./covers/terrain_audio.webp",
+    href: "./web_terrain_audio/",
+    tagline: "Drag a loop over a mountain and play the heights along it as a sound.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test web_terrain_audio`
+  },
+  {
     id: "term_gfx",
     cmdId: 94,
     name: "Type Ball",
