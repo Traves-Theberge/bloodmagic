@@ -119,6 +119,7 @@
     { slug: "web_signature_showcase", title: "Signature Showcase", pkg: "bm_app", desc: "Unified multi-primitive BloodMagic showcase." },
     { slug: "web_spatial_console", title: "Spatial Console", pkg: "bm_security_console_app", desc: "Playable 3D security operator swivel-chair console with 5 interactive mipmapped panels (blueprint, schematic, health, 2x2 camera wall, logs)." },
     { slug: "web_synth_rig", title: "Synth", pkg: "bm_synth_dsp", desc: "Five instruments played by computer keyboard, touch or pointer. The trace and the spectrum are the samples that went to the speakers, and a take can be saved as a WAV file." },
+    { slug: "web_term_gfx", title: "Type Ball", pkg: "bm_glyphfit_core", desc: "Type a letter and the ball of a 1961 typewriter turns to strike it. The picture is ray traced, matched to 95 characters by shape, and exports as coloured text." },
     { slug: "web_timeline_studio", title: "Timeline Studio", pkg: "bm_timeline", desc: "Multi-track keyframe sequencer and easing curves." },
     { slug: "web_tree_studio", title: "Tree Studio", pkg: "bm_tree", desc: "100K-node outliner with fuzzy filter and DnD." },
     { slug: "web_visual_craft", title: "Visual Craft Studio", pkg: "bm_visual_craft", desc: "Eight pure Blood procedural studies (Thermal Bezel, Filament Torus, Gravity Field, Crimson Vortex, Op-Art Corridor, Singularity Plume, Gyro Armillary, Chromatic Knot) with an in-kernel pixel-diff evaluator and 2.4x thermal heatmap." },
