@@ -1,0 +1,210 @@
+namespace bm_drape
+
+/// Links that start at each vertex: along x, along z, both diagonals, and two
+/// that skip a vertex to resist bending.
+pub const LINKS: u64 = 6u64
+
+/// A round cloak cut from a square grid, in metres. The crown is at the middle
+/// and +z runs forward from the brow to the hem.
+@derive(Copy)
+pub struct CloakCut {
+    /// Vertices along one side. Must be a multiple of 64.
+    pub side: u64 = 192u64
+    /// From the crown to the hem in front, at the sides and behind. The front is
+    /// the longest: it has a lap to cross.
+    pub radius: f32 = 1.90f32
+    pub sides: f32 = 1.46f32
+    pub back: f32 = 1.16f32
+    /// Width around the body as a share of a flat disc. 1 is a full circle of
+    /// cloth with deep folds, 0.5 hangs like a cone with few.
+    pub fullness: f32 = 1.0f32
+    /// The opening for the face: from, to and half width.
+    pub brow: f32 = 0.215f32
+    pub throat: f32 = 0.60f32
+    pub face: f32 = 0.115f32
+    /// The front slit: where it starts below the clasp, and half its width at the hem.
+    pub slit: f32 = 0.80f32
+    pub hem: f32 = 0.17f32
+    /// Radius of the head and half the width the hood is held open.
+    pub head: f32 = 0.135f32
+    pub hood: f32 = 0.105f32
+    /// Where each hand holds the cloth, for the side with positive x.
+    pub grip: math.Vec2 = math.Vec2 { x: 0.27f32, y: 1.06f32 }
+    pub grip_size: f32 = 0.07f32
+}
+
+/// A cut pattern ready for the solver. `rest[i * LINKS + k]` is 0 where there is no link.
+pub struct Pattern {
+    pub side: u64
+    pub spacing: f32
+    pub solid: Vec<bool>
+    pub flat: Vec<math.Vec2>
+    pub rest: Vec<f32>
+    /// Shortest way from the crown to each vertex through the cloth.
+    pub reach: Vec<f32>
+    /// Stitches: a point in the head's frame, measured from its centre, and a
+    /// strength from 0 to 1. A negative strength is a grip: x picks the hand and
+    /// the rest is the offset from it.
+    pub stitch: Vec<math.Vec4>
+}
+
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Half width of the opening at a distance z in front of the crown.
+/// Between the throat and the slit the two sides are joined, like a clasp.
+pub fn CloakCut.opening(c: CloakCut, z: f32) -> f32 {
+    if z > c.brow && z < c.throat {
+        let t = (z - c.brow) / (c.throat - c.brow)
+        // An egg: widest a third of the way down.
+        return c.face * std.f32.sin(std.f32.PI * std.f32.pow(t, 0.63f32))
+    }
+    if z >= c.slit { return std.f32.lerp(0.012f32, c.hem, smooth(c.slit, c.radius, z)) }
+    0.0f32
+}
+
+/// Distance from the crown to the hem in the direction of p.
+pub fn CloakCut.hem_at(c: CloakCut, p: math.Vec2) -> f32 {
+    let r = p.length()
+    if r < 1.0e-6f32 { return c.back }
+    let f = p.y / r
+    std.f32.lerp(c.sides, if f > 0.0f32 { c.radius } else { c.back }, f * f)
+}
+
+pub fn CloakCut.covers(c: CloakCut, p: math.Vec2) -> bool {
+    p.length() <= c.hem_at(p) && std.f32.abs(p.x) >= c.opening(p.y)
+}
+
+/// Sewn length of a short step in the flat pattern. Steps around the crown are
+/// gathered by the fullness, steps away from it keep their length.
+pub fn CloakCut.sewn(c: CloakCut, a: math.Vec2, b: math.Vec2) -> f32 {
+    let m = a.add(b).scale(0.5f32)
+    let d = b.sub(a)
+    let r = m.length()
+    if r < 1.0e-6f32 { return d.length() }
+    let out = d.dot(m) / r
+    let round = (d.x * m.y - d.y * m.x) / r * std.f32.lerp(1.0f32, c.fullness, smooth(0.10f32, 0.45f32, r))
+    std.f32.sqrt(out * out + round * round)
+}
+
+/// Column and row steps of each kind of link.
+priv fn step_of(k: u64) -> (i64, i64) {
+    match k { 0 => (1i64, 0i64), 1 => (0i64, 1i64), 2 => (1i64, 1i64), 3 => (-1i64, 1i64), 4 => (2i64, 0i64), _ => (0i64, 2i64) }
+}
+
+pub fn Pattern.cut(c: CloakCut) -> Pattern {
+    let n = c.side
+    // The grid is centred on the cloth, not on the crown.
+    let span = std.f32.max(c.radius + c.back, 2.0f32 * c.sides)
+    let spacing = span / (n - 1u64).to_f32()
+    let ahead = (c.radius - c.back) * 0.5f32
+    let total = n * n
+    let solid: Vec<bool> = Vec.with_capacity(total)
+    let flat: Vec<math.Vec2> = Vec.with_capacity(total)
+    for r in 0u64..n {
+        for q in 0u64..n {
+            let p = math.Vec2.new(q.to_f32() * spacing - span * 0.5f32, r.to_f32() * spacing - span * 0.5f32 + ahead)
+            flat.push(p)
+            solid.push(c.covers(p))
+        }
+    }
+    let rest: Vec<f32> = Vec.filled(total * LINKS, 0.0f32)
+    for r in 0u64..n {
+        for q in 0u64..n {
+            let i = r * n + q
+            if !solid[i] { continue }
+            for k in 0u64..LINKS {
+                let (dq, dr) = step_of(k)
+                let q2 = q.to_i64() + dq
+                let r2 = r.to_i64() + dr
+                if q2 < 0i64 || q2 >= n.to_i64() || r2 >= n.to_i64() { continue }
+                let j = (r2 * n.to_i64() + q2).to_u64()
+                if !solid[j] { continue }
+                if k >= 4u64 && !solid[(i + j) / 2u64] { continue }
+                // An opening narrower than one step is still open.
+                if flat[i].x * flat[j].x < 0.0f32 && c.opening((flat[i].y + flat[j].y) * 0.5f32) > 0.0f32 { continue }
+                rest[i * LINKS + k] = c.sewn(flat[i], flat[j])
+            }
+        }
+    }
+    let p = Pattern { side: n, spacing, solid: move solid, flat: move flat, rest: move rest, reach: [], stitch: [] }
+    p.reach = p.measure()
+    for i in 0u64..total {
+        p.stitch.push(if p.solid[i] { c.stitch_at(p.flat[i], spacing) } else { math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32) })
+    }
+    p
+}
+
+/// Where a point of the hood is held. The crown sits on the head and the rim of
+/// the face opening keeps an arch, as a wired hood does.
+pub fn CloakCut.stitch_at(c: CloakCut, p: math.Vec2, spacing: f32) -> math.Vec4 {
+    let r = p.length()
+    let patch = 0.12f32
+    if r < patch {
+        // Wrapped, not projected: a step from the crown keeps its length over the head.
+        let turn = r / c.head
+        let out = if r > 1.0e-6f32 { c.head * std.f32.sin(turn) / r } else { 1.0f32 }
+        return math.Vec4.new(p.x * out, c.head * std.f32.cos(turn), p.y * out, 0.35f32 * (1.0f32 - r / patch))
+    }
+    let hold = math.Vec2.new(std.f32.abs(p.x), p.y).sub(c.grip)
+    if hold.length() < c.grip_size {
+        let s = if p.x < 0.0f32 { -1.0f32 } else { 1.0f32 }
+        return math.Vec4.new(s, hold.x * 0.5f32, -hold.y * 0.5f32, -0.25f32 * (1.0f32 - hold.length() / c.grip_size))
+    }
+    let side = std.f32.abs(p.x) - c.opening(p.y)
+    if p.y > c.brow - 0.02f32 && p.y < c.throat && side < spacing * 1.6f32 {
+        let t = std.f32.clamp((p.y - c.brow) / (c.throat - c.brow), 0.0f32, 1.0f32)
+        let half = c.hood * std.f32.pow(std.f32.sin(std.f32.PI * std.f32.pow(t, 0.55f32)), 0.6f32) + side
+        let x = if p.x < 0.0f32 { -half } else { half }
+        return math.Vec4.new(x, 0.070f32 - 0.42f32 * t, 0.185f32 - 0.06f32 * t, 0.30f32 * (1.0f32 - smooth(0.55f32, 1.0f32, t)))
+    }
+    math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+/// Relax every vertex over its one-step links until nothing gets shorter.
+priv fn Pattern.measure(p: Pattern) -> Vec<f32> {
+    let n = p.side
+    let far = 1.0e6f32
+    let d: Vec<f32> = Vec.filled(n * n, far)
+    for i in 0u64..n * n {
+        if p.solid[i] && p.flat[i].length() < p.spacing * 2.0f32 { d[i] = p.flat[i].length() }
+    }
+    let moved = true
+    while moved {
+        moved = false
+        for back in 0u64..2u64 {
+            for s in 0u64..n * n {
+                let i = if back == 0u64 { s } else { n * n - 1u64 - s }
+                for k in 0u64..4u64 {
+                    let l = p.rest[i * LINKS + k]
+                    if l <= 0.0f32 { continue }
+                    let (dq, dr) = step_of(k)
+                    let j = (i.to_i64() + dr * n.to_i64() + dq).to_u64()
+                    if d[i] + l < d[j] - 1.0e-6f32 { d[j] = d[i] + l; moved = true }
+                    if d[j] + l < d[i] - 1.0e-6f32 { d[i] = d[j] + l; moved = true }
+                }
+            }
+        }
+    }
+    for i in 0u64..n * n { if d[i] >= far { d[i] = 0.0f32 } }
+    d
+}
+
+pub fn Pattern.vertices(p: Pattern) -> u64 {
+    let n = 0u64
+    for s in p.solid { if s { n += 1u64 } }
+    n
+}
+
+/// Contents of the solver's `cut` buffer: rest lengths, reach, flat x and z,
+/// then stitches. Reach is -1 where there is no cloth.
+pub fn Pattern.table(p: Pattern) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(p.solid.len() * (LINKS + 7u64))
+    for x in p.rest { out.push(x) }
+    for i in 0u64..p.solid.len() { out.push(if p.solid[i] { p.reach[i] } else { -1.0f32 }) }
+    for v in p.flat { out.push(v.x); out.push(v.y) }
+    for v in p.stitch { out.push(v.x); out.push(v.y); out.push(v.z); out.push(v.w) }
+    out
+}

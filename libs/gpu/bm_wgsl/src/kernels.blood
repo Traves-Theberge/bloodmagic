@@ -1,0 +1,161 @@
+namespace bm_wgsl
+
+/// One compute entry point of a translated shader.
+@derive(Eq, Show)
+pub struct Kernel {
+    /// Name in the WGSL text.
+    pub name: str
+    /// Name in the Metal text. The translator renames some, `link_0` for one.
+    pub metal_name: str
+    /// Workgroup size.
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+pub struct KernelText {
+    pub metal_src: str
+    pub kernels: Vec<Kernel>
+}
+
+/// Translate every compute entry point of a shader to Metal. Buffers of group 0
+/// keep their binding numbers. Buffers must have a fixed size: Metal does not
+/// know how long a runtime-sized array is.
+pub fn compile_kernels(wgsl_src: str) -> KernelText fails { ShaderCompileError } {
+    let parsed = try { bnaga.wgsl.parse(wgsl_src, bnaga.wgsl.Options {})? } catch {
+        e => fail ShaderCompileError { message: "wgsl parse: ${e.message}" }
+    }
+    let module = try { bnaga.lower(parsed)? } catch {
+        e => fail ShaderCompileError { message: "wgsl lower: ${e.message}" }
+    }
+    let info = try { bnaga.validate(module, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })? } catch {
+        e => fail ShaderCompileError { message: "wgsl validate: ${std.text.join(e.chain, ": ")}" }
+    }
+    let opts = bnaga.msl.Options {
+        lang_version: bnaga.msl.Version { major: 2u8, minor: 4u8 },
+        fake_missing_bindings: false,
+    }
+    let kernels: Vec<Kernel> = []
+    for e in module.entry_points {
+        if e.stage != .Compute { fail ShaderCompileError { message: "${e.name} is not a compute shader" } }
+        let slots = bnaga.msl.EntryPointResources {}
+        for g in module.globals {
+            match g.binding {
+                .Some(b) => {
+                    if b.group != 0u32 || b.binding > 30u32 { fail ShaderCompileError { message: "buffers must be in group 0, bindings 0 to 30" } }
+                    let mutable = match g.space { .Storage { access } => (access & bnaga.ACCESS_STORE) != 0u32, _ => false }
+                    slots.resources.push(bnaga.msl.BoundResource {
+                        binding: b,
+                        target: bnaga.msl.BindTarget { buffer: .Some(b.binding.to_u8()), mutable },
+                    })
+                }
+                .None => {}
+            }
+        }
+        let _ = opts.per_entry_point.insert(e.name.clone(), slots)
+        kernels.push(Kernel { name: e.name.clone(), metal_name: "", x: e.workgroup_size.x, y: e.workgroup_size.y, z: e.workgroup_size.z })
+    }
+    let out = try { bnaga.msl.write(module, info, opts, bnaga.msl.PipelineOptions {})? } catch {
+        e => fail ShaderCompileError { message: "msl write: ${e.text()}" }
+    }
+    for i in 0u64..kernels.len() {
+        match out.info.entry_point_names[i] {
+            .Ok(name) => { kernels[i].metal_name = name.clone() }
+            .Err(why) => fail ShaderCompileError { message: "${kernels[i].name}: ${why.text()}" }
+        }
+    }
+    KernelText { metal_src: out.text, kernels: move kernels }
+}
+
+/// One dispatch: a kernel and its workgroup counts.
+@derive(Eq, Show)
+pub struct KernelPass {
+    pub kernel: str
+    pub x: u64
+    pub y: u64 = 1u64
+    pub z: u64 = 1u64
+}
+
+/// A many-pass compute shader with its buffers on the native GPU.
+pub struct KernelRunner {
+    dev: metal.Device
+    queue: metal.Queue
+    lib: metal.Library
+    pipes: Vec<metal.Pipeline>
+    bufs: Vec<metal.Buffer>
+    pub kernels: Vec<Kernel>
+}
+
+/// Translate `wgsl_src` and make one zeroed buffer per binding: `sizes[i]` bytes
+/// for `@group(0) @binding(i)`.
+pub fn KernelRunner.open(wgsl_src: str, sizes: [u64]) -> KernelRunner needs { metal.MetalSys } fails { ShaderCompileError, metal.Error } {
+    let text = compile_kernels(wgsl_src)?
+    let dev = metal.Device.system_default()?
+    errdefer dev.close()
+    let queue = dev.new_queue()?
+    errdefer queue.close()
+    let lib = dev.new_library(text.metal_src)?
+    errdefer lib.close()
+    let pipes: Vec<metal.Pipeline> = []
+    for k in text.kernels {
+        let f = lib.new_function(k.metal_name)?
+        defer f.close()
+        pipes.push(dev.new_pipeline(f)?)
+    }
+    let bufs: Vec<metal.Buffer> = []
+    for size in sizes {
+        let b = dev.new_buffer(size)?
+        b.write(0u64, std.bytes.Bytes.zeroed(size).view_of())?
+        bufs.push(b)
+    }
+    KernelRunner { dev, queue, lib, pipes: move pipes, bufs: move bufs, kernels: text.kernels }
+}
+
+pub fn KernelRunner.close(move r: KernelRunner) needs { metal.MetalSys } {
+    for b in r.bufs { b.close() }
+    for p in r.pipes { p.close() }
+    r.lib.close()
+    r.queue.close()
+    r.dev.close()
+}
+
+pub fn KernelRunner.write_f32(r: KernelRunner, binding: u64, first: u64, data: [f32]) needs { metal.MetalSys } fails { metal.Error } {
+    r.bufs[binding].write_f32(first, data)?
+}
+
+pub fn KernelRunner.read_f32(r: KernelRunner, binding: u64, first: u64, mut out: [f32]) needs { metal.MetalSys } fails { metal.Error } {
+    r.bufs[binding].read_f32(first, mut out)?
+}
+
+pub fn KernelRunner.read(r: KernelRunner, binding: u64, first: u64, mut out: [u8]) needs { metal.MetalSys } fails { metal.Error } {
+    r.bufs[binding].read(first, mut out)?
+}
+
+/// Run the passes in order, each after the one before, and wait. Returns
+/// nanoseconds of GPU time.
+pub fn KernelRunner.run(r: KernelRunner, passes: [KernelPass]) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    // Look the kernels up first: an encoder may not be dropped half way.
+    let picks: Vec<u64> = []
+    for p in passes {
+        let at = r.kernels.len()
+        for i in 0u64..r.kernels.len() { if r.kernels[i].name == p.kernel { at = i; break } }
+        if at == r.kernels.len() { fail metal.Error { message: "no kernel named ${p.kernel}" } }
+        picks.push(at)
+    }
+    let cb = r.queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    for i in 0u64..r.bufs.len() { enc.set_buffer(i, r.bufs[i], 0u64)? }
+    for n in 0u64..passes.len() {
+        let k = r.kernels[picks[n]]
+        enc.set_pipeline(r.pipes[picks[n]])?
+        enc.dispatch(passes[n].x, passes[n].y, passes[n].z, k.x.to_u64(), k.y.to_u64(), k.z.to_u64())?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let why = cb.error_message()
+    if why.len() > 0u64 { fail metal.Error { message: why } }
+    cb.gpu_time_ns()
+}

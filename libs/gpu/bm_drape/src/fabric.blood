@@ -1,0 +1,189 @@
+namespace bm_drape
+
+/// How the cloth moves and how large the picture is. These become constants
+/// at the top of the shader text.
+@derive(Copy, Eq, Show)
+pub struct Setup {
+    pub side: u64 = 192u64
+    pub bones: u64 = 14u64
+    /// The first bones are head and trunk: cloth caught inside them while they grow is turned the right way out.
+    pub torso: u64 = 4u64
+    /// Give of the diagonal and bending links. 0 is rigid.
+    pub shear: f32 = 3.0f32
+    pub bend: f32 = 40.0f32
+    /// Closest two folds may come, in metres.
+    pub thick: f32 = 0.016f32
+    pub rub: f32 = 0.12f32
+    /// Grip of the body on the cloth.
+    pub grip: f32 = 0.9f32
+    /// Air drag per second across the cloth and along it.
+    pub air_across: f32 = 5.0f32
+    pub air_along: f32 = 0.5f32
+    /// Head radius. Must match the pattern.
+    pub head: f32 = 0.135f32
+    pub floor: f32 = 0.008f32
+    /// Dots across and down, and samples per dot along each side.
+    pub dots_x: u64 = 240u64
+    pub dots_y: u64 = 360u64
+    pub samples: u64 = 3u64
+    pub shadow: u64 = 1024u64
+    pub dust: u64 = 5000u64
+    /// Pixels per dot in the picture the `paint` kernel writes.
+    pub ink_scale: u64 = 4u64
+    /// Solver steps in 1/60 s. The whole garment hangs from the crown: with fewer, the cloth there stretches.
+    pub substeps: u64 = 16u64
+}
+
+/// Table size for the contact grid.
+const HEADS: u64 = 65536u64
+
+/// Bytes in each of the nine bindings, in order.
+pub fn Setup.sizes(s: Setup) -> [u64; 9] {
+    let v = s.side * s.side
+    let body = s.bones * 64u64 + 144u64
+    [96u64, v * 16u64, v * 32u64, v * (LINKS + 7u64) * 4u64, (HEADS + v) * 4u64, body, v * 32u64, s.image() * 4u64, s.dots_x * s.dots_y * 16u64]
+}
+
+/// Words in the image buffer. While drawing it holds the shadow map and then the
+/// nearest triangles. Afterwards `paint` may write the picture over both.
+pub fn Setup.image(s: Setup) -> u64 {
+    let drawing = s.shadow * s.shadow + s.dots_x * s.dots_y * s.samples * s.samples
+    let picture = s.dots_x * s.dots_y * s.ink_scale * s.ink_scale
+    if drawing > picture { drawing } else { picture }
+}
+
+priv fn put_int(mut o: str, name: str, x: u64) { o.push("const $name: u32 = ${x}u;\n") }
+
+priv fn put_real(mut o: str, name: str, x: f32) { o.push("const $name: f32 = ${x.to_f64()};\n") }
+
+/// Shader constants for this setup.
+pub fn Setup.prelude(s: Setup) -> str {
+    let v = s.side * s.side
+    let o = ""
+    put_int(mut o, "N", s.side)
+    put_int(mut o, "V", v)
+    put_int(mut o, "V2", v * 2u64)
+    put_int(mut o, "CUT", v * (LINKS + 7u64))
+    put_int(mut o, "HEADS", HEADS)
+    put_int(mut o, "BONES", s.bones)
+    put_int(mut o, "TORSO", s.torso)
+    put_int(mut o, "TRIS", (s.side - 1u64) * (s.side - 1u64) * 2u64)
+    put_int(mut o, "SH", s.shadow)
+    put_int(mut o, "SS", s.samples)
+    put_int(mut o, "CW", s.dots_x)
+    put_int(mut o, "CH", s.dots_y)
+    put_int(mut o, "RW", s.dots_x * s.samples)
+    put_int(mut o, "RH", s.dots_y * s.samples)
+    put_int(mut o, "IMG", s.image())
+    put_int(mut o, "CELLS", s.dots_x * s.dots_y)
+    put_int(mut o, "DUST", s.dust)
+    put_int(mut o, "INK_SCALE", s.ink_scale)
+    o.push("const PAPER = vec3f(0.0196, 0.0235, 0.0275);\nconst INK = vec3f(0.953, 0.949, 0.922);\n")
+    put_real(mut o, "SHEAR", s.shear)
+    put_real(mut o, "BEND", s.bend)
+    put_real(mut o, "THICK", s.thick)
+    put_real(mut o, "CELL", s.thick * 1.25f32)
+    put_real(mut o, "RUB", s.rub)
+    put_real(mut o, "GRIP", s.grip)
+    put_real(mut o, "AIR_N", s.air_across)
+    put_real(mut o, "AIR_T", s.air_along)
+    put_real(mut o, "HEAD_R", s.head)
+    put_real(mut o, "FLOOR", s.floor)
+    o
+}
+
+/// One dispatch: a kernel and its workgroup counts.
+@derive(Eq, Show)
+pub struct Pass {
+    pub kernel: str
+    pub x: u64
+    pub y: u64 = 1u64
+}
+
+priv fn groups(items: u64, size: u64) -> u64 { (items + size - 1u64) / size }
+
+/// Direction to the light and its strength.
+pub const LIGHT: [f32; 4] = [0.8542f32, 0.5165f32, 0.0596f32, 0.95f32]
+
+/// What the shaders are told about one step of 1/60 s.
+@derive(Copy)
+pub struct Moment {
+    /// Seconds since the start, for breath and air, and seconds into the scene.
+    pub clock: f32 = 0.0f32
+    pub scene: f32 = 0.0f32
+    pub last: f32 = 0.0f32
+    /// Lay the cloth out afresh.
+    pub fresh: bool = false
+    pub yaw: f32 = -0.2f32
+    pub pitch: f32 = 0.17f32
+    pub distance: f32 = 5.2f32
+    pub focal: f32 = 2.88f32
+}
+
+/// The uniform buffer for a moment, with no hand on the cloth.
+pub fn Setup.uniform(s: Setup, m: Moment) -> [f32; 24] {
+    [
+        1.0f32 / 60.0f32 / s.substeps.to_f32(), s.substeps.to_f32(), m.clock, m.scene,
+        0.0f32, 9.0f32, 0.0f32, 0.22f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        m.yaw, m.pitch, m.distance, m.focal,
+        LIGHT[0], LIGHT[1], LIGHT[2], LIGHT[3],
+        if m.fresh { 1.0f32 } else { 0.0f32 }, m.last, 0.55f32, s.ink_scale.to_f32(),
+    ]
+}
+
+/// Passes of one frame. `start` runs once, `fine` once per substep, `contact`
+/// before every `CONTACT_EVERY`th substep, `draw` once after them.
+pub struct Plan {
+    pub start: Vec<Pass>
+    pub contact: Vec<Pass>
+    pub fine: Vec<Pass>
+    pub draw: Vec<Pass>
+    /// Optional: the picture as bytes.
+    pub paint: Pass
+}
+
+pub const CONTACT_EVERY: u64 = 2u64
+
+pub fn Setup.plan(s: Setup) -> Plan {
+    let v = s.side * s.side
+    let all = groups(v, 64u64)
+    let half = groups(v / 2u64, 64u64)
+    let tris = groups((s.side - 1u64) * (s.side - 1u64) * 2u64, 64u64)
+    let tiles_x = groups(s.dots_x, 8u64)
+    let tiles_y = groups(s.dots_y, 8u64)
+    let fine: Vec<Pass> = [Pass { kernel: "tick", x: 1u64 }, Pass { kernel: "move_free", x: all }]
+    // Bending first, straight links last: they have the final say on length.
+    for k in 0u64..12u64 { fine.push(Pass { kernel: "link_${11u64 - k}", x: half }) }
+    fine.push(Pass { kernel: "touch", x: all })
+    fine.push(Pass { kernel: "meet_body", x: all })
+    Plan {
+        start: [Pass { kernel: "pose", x: 1u64 }, Pass { kernel: "begin", x: all }, Pass { kernel: "normals", x: all }],
+        contact: [Pass { kernel: "grid_clear", x: groups(HEADS, 64u64) }, Pass { kernel: "grid_fill", x: all }],
+        fine: move fine,
+        draw: [
+            Pass { kernel: "normals", x: all },
+            Pass { kernel: "wipe", x: groups(s.image(), 256u64) },
+            Pass { kernel: "draw_shadow", x: tris },
+            Pass { kernel: "draw_view", x: tris },
+            Pass { kernel: "shade", x: tiles_x, y: tiles_y },
+            Pass { kernel: "dust", x: groups(s.dust, 64u64) },
+            Pass { kernel: "screen_dots", x: tiles_x, y: tiles_y },
+        ],
+        paint: Pass { kernel: "paint", x: groups(s.dots_x * s.ink_scale, 8u64), y: groups(s.dots_y * s.ink_scale, 8u64) },
+    }
+}
+
+/// Every pass of one step in order. `start` runs whole on a fresh cloth and
+/// only poses the body after that.
+pub fn Setup.frame(s: Setup, fresh: bool, picture: bool) -> Vec<Pass> {
+    let p = s.plan()
+    let out: Vec<Pass> = []
+    for i in 0u64..(if fresh { p.start.len() } else { 1u64 }) { out.push(p.start[i].clone()) }
+    for i in 0u64..s.substeps {
+        if i % CONTACT_EVERY == 0u64 { for q in p.contact { out.push(q.clone()) } }
+        for q in p.fine { out.push(q.clone()) }
+    }
+    if picture { for q in p.draw { out.push(q.clone()) } } else { out.push(p.draw[0].clone()) }
+    out
+}

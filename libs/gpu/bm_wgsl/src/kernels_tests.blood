@@ -1,0 +1,53 @@
+namespace bm_wgsl
+
+const COUNT_WGSL: str = """
+struct Table { total: atomic<u32>, spare: array<u32, 3> }
+@group(0) @binding(0) var<uniform> P: vec4f;
+@group(0) @binding(1) var<storage, read_write> xs: array<f32, 256>;
+@group(0) @binding(2) var<storage, read> gain: array<f32, 256>;
+@group(0) @binding(3) var<storage, read_write> table: Table;
+@group(0) @binding(4) var<storage, read_write> out: array<f32, 4>;
+@compute @workgroup_size(64) fn step_0(@builtin(global_invocation_id) g: vec3u) { xs[g.x] = xs[g.x] * gain[g.x] + P.x; }
+@compute @workgroup_size(32) fn count(@builtin(global_invocation_id) g: vec3u) { if (xs[g.x] > P.y) { atomicAdd(&table.total, 1u); } }
+@compute @workgroup_size(1) fn finish() { out[0] = f32(atomicLoad(&table.total)); }
+"""
+
+test "every kernel is named, sized and keeps its binding numbers" {
+    let t = try { compile_kernels(COUNT_WGSL)? } catch { _ => { assert false; return } }
+    assert t.kernels.len() == 3u64
+    assert t.kernels[0].name == "step_0" && t.kernels[0].x == 64u32
+    assert t.kernels[2].x == 1u32
+    for k in t.kernels { assert t.metal_src.contains("kernel void ${k.metal_name}(") }
+    assert t.metal_src.contains("[[buffer(4)]]")
+}
+
+test "a runtime-sized array is refused" {
+    let bad = "@group(0) @binding(0) var<storage, read_write> xs: array<f32>;\n@compute @workgroup_size(1) fn f() { xs[arrayLength(&xs) - 1u] = 1.0; }\n"
+    let refused = try { let _ = compile_kernels(bad)?; false } catch { ShaderCompileError { .. } => true }
+    assert refused
+}
+
+test "passes run in order and see each other's writes" {
+    provide { metal.MetalSys } {
+        let r = try { KernelRunner.open(COUNT_WGSL, [16u64, 1024u64, 1024u64, 16u64, 16u64])? } catch { _ => { assert false; return } }
+        defer r.close()
+        let xs: Vec<f32> = []
+        for i in 0u64..256u64 { xs.push(i.to_f32()) }
+        let gain: Vec<f32> = Vec.filled(256u64, 2.0f32)
+        let out: Vec<f32> = [0.0f32, 0.0f32]
+        try {
+            r.write_f32(0u64, 0u64, [1.0f32, 400.0f32, 0.0f32, 0.0f32])?
+            r.write_f32(1u64, 0u64, xs)?
+            r.write_f32(2u64, 0u64, gain)?
+            // Twice: x becomes 4x + 3, above 400 from x = 100 on.
+            let _ = r.run([
+                KernelPass { kernel: "step_0", x: 4u64 }, KernelPass { kernel: "step_0", x: 4u64 },
+                KernelPass { kernel: "count", x: 8u64 }, KernelPass { kernel: "finish", x: 1u64 },
+            ])?
+            r.read_f32(4u64, 0u64, mut out)?
+        } catch { _ => { assert false; return } }
+        assert out[0] == 156.0f32
+        let missing = try { let _ = r.run([KernelPass { kernel: "nothing", x: 1u64 }])?; false } catch { metal.Error { .. } => true }
+        assert missing
+    }
+}

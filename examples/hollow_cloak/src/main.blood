@@ -1,0 +1,127 @@
+namespace hollow_cloak
+
+/// Scene times, in seconds: the figure goes, comes back, and the scene repeats.
+pub const GONE: f32 = 8.0f32
+pub const BACK: f32 = 11.4f32
+pub const LENGTH: f32 = 20.0f32
+
+pub fn kernels(s: bm_drape.Setup) -> str {
+    let o = s.prelude()
+    o.push("const GONE: f32 = ${GONE.to_f64()};\nconst BACK: f32 = ${BACK.to_f64()};\nconst LENGTH: f32 = ${LENGTH.to_f64()};\nconst HEAD_YAW: f32 = -0.22;\n")
+    o.push(bm_drape.SOLVE_WGSL)
+    o.push(FIGURE_WGSL)
+    o.push(bm_drape.RASTER_WGSL)
+    o.push(bm_drape.INK_WGSL)
+    o.push(bm_drape.SHADE_WGSL)
+    o
+}
+
+pub fn present(s: bm_drape.Setup) -> str {
+    let o = s.prelude()
+    o.push(PRESENT_WGSL)
+    o.push(bm_drape.INK_WGSL)
+    o
+}
+
+priv fn put(mut o: str, name: str, passes: Vec<bm_drape.Pass>) {
+    o.push("\"$name\":[")
+    for i in 0u64..passes.len() {
+        if i > 0u64 { o.push(",") }
+        o.push("[\"${passes[i].kernel}\",${passes[i].x},${passes[i].y}]")
+    }
+    o.push("]")
+}
+
+pub fn plan_json(s: bm_drape.Setup) -> str {
+    let p = s.plan()
+    let o = "{\"sizes\":["
+    let sizes = s.sizes()
+    for i in 0u64..9u64 { o.push(if i == 0u64 { "${sizes[i]}" } else { ",${sizes[i]}" }) }
+    o.push("],\"dots\":[${s.dots_x},${s.dots_y}],\"substeps\":${s.substeps},\"every\":${bm_drape.CONTACT_EVERY},\"gone\":${GONE.to_f64()},\"back\":${BACK.to_f64()},\"length\":${LENGTH.to_f64()},")
+    // What a page writes to the uniform buffer. It changes the parts that move.
+    o.push("\"uniform\":[")
+    let u = s.uniform(bm_drape.Moment {})
+    for i in 0u64..24u64 { o.push(if i == 0u64 { "${u[i].to_f64()}" } else { ",${u[i].to_f64()}" }) }
+    o.push("],")
+    put(mut o, "start", p.start)
+    o.push(",")
+    put(mut o, "contact", p.contact)
+    o.push(",")
+    put(mut o, "fine", p.fine)
+    o.push(",")
+    put(mut o, "draw", p.draw)
+    o.push("}\n")
+    o
+}
+
+priv fn bytes_of(xs: Vec<f32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 4u64)
+    for x in xs { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn write_web(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = bm_drape.Setup {}
+    let p = bm_drape.Pattern.cut(bm_drape.CloakCut { side: s.side })
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/cloak.wgsl", kernels(s))?
+    std.sys.write_text("$dir/dots.wgsl", present(s))?
+    std.sys.write_text("$dir/plan.json", plan_json(s))?
+    std.sys.Fs.write("$dir/pattern.bin.gz", std.compress.gzip.compress_level(bytes_of(p.table()), 9u8))?
+}
+
+priv fn save(g: Stage, path: str) needs { std.sys.Fs, std.sys.Stdio, metal.MetalSys } fails { std.sys.IoError, metal.Error, image.Error } {
+    std.sys.Fs.write(path, image.png.encode(g.picture()?)?)?
+    std.sys.Stdio.write_out("$path  ${g.gpu_ns.to_f64() / 1.0e6} ms\n")?
+}
+
+/// One picture at each scene time, in order: times that go back wait for the next round.
+priv fn stills(dir: str, times: [f32]) needs { std.sys.Fs, std.sys.Stdio, metal.MetalSys } fails { std.sys.IoError, metal.Error, image.Error, bm_wgsl.ShaderCompileError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let g = Stage.open(bm_drape.Setup {})?
+    defer g.close()
+    for i in 0u64..times.len() {
+        g.go_to(times[i])?
+        save(g, "$dir/$i.png")?
+    }
+}
+
+/// Thirty pictures a second from one scene time.
+priv fn film(dir: str, from: f32, seconds: f32) needs { std.sys.Fs, std.sys.Stdio, metal.MetalSys } fails { std.sys.IoError, metal.Error, image.Error, bm_wgsl.ShaderCompileError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let g = Stage.open(bm_drape.Setup {})?
+    defer g.close()
+    g.go_to(from)?
+    for i in 0u64..(seconds * 30.0f32).to_u64() {
+        save(g, "$dir/${10000u64 + i}.png")?
+        g.step(true)?
+        g.step(true)?
+    }
+}
+
+const USAGE: str = """
+hollow_cloak web DIR                     shaders, plan and pattern for the page
+hollow_cloak still DIR SECOND...         pictures at scene times, drawn on the GPU
+hollow_cloak film DIR FROM SECONDS       numbered pictures, 30 a second
+"""
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { metal.MetalSys } { run(std.os.args()) }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, metal.MetalSys } {
+    try {
+        let times: Vec<f32> = []
+        for i in 2u64..args.len() { times.push(std.num.parse_f32(args[i])?) }
+        if args.len() == 2u64 && args[0] == "web" { write_web(args[1])? }
+        else if args.len() > 2u64 && args[0] == "still" { stills(args[1], times)? }
+        else if args.len() == 4u64 && args[0] == "film" { film(args[1], times[0], times[1])? }
+        else { std.sys.Stdio.eprintln(USAGE); return 2u8 }
+        0u8
+    } catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln(USAGE); 2u8 }
+        metal.Error { message, .. } => { std.sys.Stdio.eprintln("Metal: $message"); 1u8 }
+        bm_wgsl.ShaderCompileError { message, .. } => { std.sys.Stdio.eprintln("Shader: $message"); 1u8 }
+        _ => { std.sys.Stdio.eprintln("Cannot write to ${args[1]}."); 1u8 }
+    }
+}
