@@ -1,6 +1,6 @@
 # Embedding BloodMagic in GPUI
 
-The host uses the C ABI in `libs/ffi/bm_cabi/include/bm_gpui.h` and the Rust crate in `rust/bloodmagic-gpui`. Build both from the same checkout. The header defines `BM_ABI_VERSION = 4`. A C caller should check `bm_abi_version()` before creating a surface.
+The host uses the C ABI in `tools/bm_cabi/include/bm_gpui.h` and the Rust crate in `rust/bloodmagic-gpui`. Build both from the same checkout. The header defines `BM_ABI_VERSION = 4`. A C caller should check `bm_abi_version()` before creating a surface.
 
 ## Run the example
 

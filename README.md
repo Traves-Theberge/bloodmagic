@@ -156,7 +156,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
 
 <details>
-<summary>41 app packages that power the core studios</summary>
+<summary>40 app packages that power the core studios</summary>
 
 | Package | What it does |
 | --- | --- |
@@ -200,7 +200,6 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_project`](libs/maps/bm_project/) | Portable field projects and review archives |
 | [`bm_map_workspace`](libs/maps/bm_map_workspace/) | Ordered layers, visibility and picking |
 | [`bm_site_survey`](libs/maps/bm_site_survey/) | Ties terrain heights, an orthophoto and laser returns to a registered plan |
-| [`bm_cabi`](libs/ffi/bm_cabi/) | C ABI v4 with ten live Metal widgets, used by the Rust crate |
 
 </details>
 
