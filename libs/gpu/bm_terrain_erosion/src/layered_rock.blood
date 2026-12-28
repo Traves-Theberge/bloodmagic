@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+namespace bm_terrain_erosion
+
+// Layered rock for shaders, with a CPU copy of every function so both can be tested and used
+// off the GPU. A heightfield cannot hold an overhanging bed, so these give the height of each
+// bed and how far it stands out; the shader adds that to its own distance field. The shader
+// text declares no bindings: prepend it to a shader.
+
+/// The WGSL library. `docs/components/layered-rock.wgsl` is this text; bm_wgsl_codegen writes it.
+pub const WGSL_LAYERED_ROCK: str = """
+// SPDX-License-Identifier: MIT
+// Layered rock: beds, worn steps, beds that bend round an opening, and slits along the joints.
+// Generated from bm_terrain_erosion (layered_rock.blood); edit it there.
+//
+// Every name starts with bm_lr_. Nothing here declares a binding.
+
+// Two values from 0 to 1 for a whole number and a seed.
+fn bm_lr_hash(i: i32, seed: i32) -> vec2<f32> {
+  var v = vec2<u32>(bitcast<u32>(i), bitcast<u32>(seed)) * 1664525u + 1013904223u;
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v = v ^ (v >> vec2<u32>(16u));
+  v.x += v.y * 1664525u;
+  v.y += v.x * 1664525u;
+  v = v ^ (v >> vec2<u32>(16u));
+  return vec2<f32>(v >> vec2<u32>(8u)) / 16777216.0;
+}
+
+// The bed at height y, where a bed is one unit thick on average and 0.4 to 1.6 in fact.
+// x is how far it stands out, 0 at each joint and up to 1; edge is the height over which it
+// turns in to the joint. y is the distance to the nearest joint, z the number of the bed and
+// w a second value from 0 to 1 for its colour.
+fn bm_lr_beds(y: f32, seed: i32, edge: f32) -> vec4<f32> {
+  let i = i32(floor(y));
+  var id = i;
+  var lo = f32(i) + 0.6 * bm_lr_hash(i, seed).x;
+  var hi = lo;
+  if (y < lo) {
+    id = i - 1;
+    lo = f32(id) + 0.6 * bm_lr_hash(id, seed).x;
+  } else {
+    hi = f32(i + 1) + 0.6 * bm_lr_hash(i + 1, seed).x;
+  }
+  let own = bm_lr_hash(id, seed + 17);
+  let to = min(y - lo, hi - y);
+  return vec4<f32>(own.x * smoothstep(0.0, max(edge, 1.0e-5), to), to, f32(id), own.y);
+}
+
+// How far one bed stands out, 0 to 1. It is broken along run into blocks about two units long,
+// and turns in between them.
+fn bm_lr_stand(id: i32, seed: i32, run: f32) -> f32 {
+  let own = bm_lr_hash(id, seed + 17);
+  let k = run * 0.5 + own.y * 7.0;
+  let f = fract(k);
+  let whole = smoothstep(0.0, 0.142857, min(f, 1.0 - f));
+  return 0.60 * own.x + 0.40 * bm_lr_hash(i32(floor(k)), id * 31 + seed).x * whole;
+}
+
+// Distance to a wall of beds with square ledges. air is the distance from the plain wall, y the
+// height and run the distance along it; thick is the usual height of a bed, depth how far the
+// furthest stands out and worn the radius of its edges.
+fn bm_lr_ledge(air: f32, y: f32, run: f32, thick: f32, depth: f32, worn: f32, seed: i32) -> f32 {
+  let h = y / thick;
+  let i = i32(floor(h));
+  var id = i;
+  var lo = f32(i) + 0.6 * bm_lr_hash(i, seed).x;
+  var hi = lo;
+  if (h < lo) {
+    id = i - 1;
+    lo = f32(id) + 0.6 * bm_lr_hash(id, seed).x;
+  } else {
+    hi = f32(i + 1) + 0.6 * bm_lr_hash(i + 1, seed).x;
+  }
+  let up = (hi - h) * thick;
+  let down = (h - lo) * thick;
+  let a = air - depth * bm_lr_stand(id, seed, run / thick) + worn;
+  let b = max(air - depth * bm_lr_stand(id + 1, seed, run / thick) + worn, 0.0);
+  let c = max(air - depth * bm_lr_stand(id - 1, seed, run / thick) + worn, 0.0);
+  let v = worn - min(up, down);
+  let own = length(max(vec2<f32>(a, v), vec2<f32>(0.0))) + min(max(a, v), 0.0);
+  let near = min(own, min(length(vec2<f32>(b, up + worn)), length(vec2<f32>(c, down + worn)))) - worn;
+  // The bed after the next is not looked at, and is at least this far away.
+  return min(near, min(up, down) + 0.4 * thick);
+}
+
+// A slope worn into level steps one unit high. rise is the part of each step that climbs.
+fn bm_lr_steps(h: f32, rise: f32) -> f32 {
+  let x = clamp((fract(h) - 1.0 + rise) / max(rise, 1.0e-5), 0.0, 1.0);
+  return floor(h) + x * x * (3.0 - 2.0 * x);
+}
+
+// Beds that bend round an opening between lower (0 or less) and upper (0 or more). x is the
+// height the bed has far from the opening, y the distance above or below the opening, negative
+// inside it. The beds keep their order, and the bend fades over reach.
+fn bm_lr_bend(y: f32, lower: f32, upper: f32, reach: f32) -> vec2<f32> {
+  if (y > upper) { return vec2<f32>(y - upper * exp((upper - y) / reach), y - upper); }
+  if (y < lower) { return vec2<f32>(y - lower * exp((y - lower) / reach), lower - y); }
+  return vec2<f32>(0.0, -min(upper - y, y - lower));
+}
+
+// How much of a slit covers a point: line is the distance from its middle, half its half
+// height there, and soft the width of a pixel. A slit with no height covers nothing.
+fn bm_lr_slit(line: f32, half: f32, soft: f32) -> f32 {
+  let s = max(soft, 1.0e-5);
+  return clamp((half - line) / s + 0.5, 0.0, 1.0) * clamp(2.0 * half / s, 0.0, 1.0);
+}
+"""
+
+priv fn unit(x: f32) -> f32 { min_f32(max_f32(x, 0.0f32), 1.0f32) }
+
+priv fn hypot(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+priv fn ease(x: f32) -> f32 { x * x * (3.0f32 - 2.0f32 * x) }
+
+/// Two values from 0 to 1 for a whole number and a seed.
+@overflow(wrap)
+pub fn rock_hash(i: i32, seed: i32) -> (f32, f32) {
+    let a = i.to_u32() * 1664525u32 + 1013904223u32
+    let b = seed.to_u32() * 1664525u32 + 1013904223u32
+    a = a + b * 1664525u32
+    b = b + a * 1664525u32
+    a = a ^ (a >> 16u32)
+    b = b ^ (b >> 16u32)
+    a = a + b * 1664525u32
+    b = b + a * 1664525u32
+    a = a ^ (a >> 16u32)
+    b = b ^ (b >> 16u32)
+    ((a >> 8u32).to_f32() / 16777216.0f32, (b >> 8u32).to_f32() / 16777216.0f32)
+}
+
+/// One bed of rock at a height.
+pub struct RockBed {
+    /// How far it stands out: 0 at each joint, up to 1.
+    pub stand: f32
+    /// Distance to the nearest joint.
+    pub joint: f32
+    pub id: i32
+    /// A value from 0 to 1 for its colour.
+    pub tone: f32
+}
+
+/// The bed at height `y`. A bed is one unit thick on average, and from 0.4 to 1.6 in fact.
+pub fn rock_bed(y: f32, seed: i32, edge: f32) -> RockBed {
+    let i = std.f32.floor(y).to_i32()
+    let id = i
+    let lo = i.to_f32() + 0.6f32 * rock_hash(i, seed).0
+    let hi = lo
+    if y < lo {
+        id = i - 1i32
+        lo = id.to_f32() + 0.6f32 * rock_hash(id, seed).0
+    } else {
+        hi = (i + 1i32).to_f32() + 0.6f32 * rock_hash(i + 1i32, seed).0
+    }
+    let own = rock_hash(id, seed + 17i32)
+    let to = min_f32(y - lo, hi - y)
+    RockBed { stand: own.0 * ease(unit(to / max_f32(edge, 1.0e-5f32))), joint: to, id, tone: own.1 }
+}
+
+/// How far one bed stands out, 0 to 1, at a distance along the wall in bed heights.
+@overflow(wrap)
+pub fn rock_stand(id: i32, seed: i32, run: f32) -> f32 {
+    let own = rock_hash(id, seed + 17i32)
+    let k = run * 0.5f32 + own.1 * 7.0f32
+    let whole = std.f32.floor(k)
+    let f = k - whole
+    0.60f32 * own.0 + 0.40f32 * rock_hash(whole.to_i32(), id * 31i32 + seed).0 * ease(unit(min_f32(f, 1.0f32 - f) * 7.0f32))
+}
+
+/// The shape of a wall of beds with square ledges.
+pub struct RockWall {
+    /// The usual height of a bed.
+    pub thick: f32
+    /// How far the furthest bed stands out.
+    pub depth: f32
+    /// Radius of the worn edges.
+    pub worn: f32
+    pub seed: i32
+}
+
+/// Signed distance to the wall, from the distance `air` to the plain wall behind it, the
+/// height `y` and the distance `run` along it.
+pub fn RockWall.distance(w: RockWall, air: f32, y: f32, run: f32) -> f32 {
+    let h = y / w.thick
+    let i = std.f32.floor(h).to_i32()
+    let id = i
+    let lo = i.to_f32() + 0.6f32 * rock_hash(i, w.seed).0
+    let hi = lo
+    if h < lo {
+        id = i - 1i32
+        lo = id.to_f32() + 0.6f32 * rock_hash(id, w.seed).0
+    } else {
+        hi = (i + 1i32).to_f32() + 0.6f32 * rock_hash(i + 1i32, w.seed).0
+    }
+    let up = (hi - h) * w.thick
+    let down = (h - lo) * w.thick
+    let at = run / w.thick
+    let a = air - w.depth * rock_stand(id, w.seed, at) + w.worn
+    let b = max_f32(air - w.depth * rock_stand(id + 1i32, w.seed, at) + w.worn, 0.0f32)
+    let c = max_f32(air - w.depth * rock_stand(id - 1i32, w.seed, at) + w.worn, 0.0f32)
+    let v = w.worn - min_f32(up, down)
+    let own = hypot(max_f32(a, 0.0f32), max_f32(v, 0.0f32)) + min_f32(max_f32(a, v), 0.0f32)
+    let near = min_f32(own, min_f32(hypot(b, up + w.worn), hypot(c, down + w.worn))) - w.worn
+    // The bed after the next is not looked at, and is at least this far away.
+    min_f32(near, min_f32(up, down) + 0.4f32 * w.thick)
+}
+
+/// A slope worn into level steps one unit high. `rise` is the part of each step that climbs.
+pub fn rock_steps(h: f32, rise: f32) -> f32 {
+    let whole = std.f32.floor(h)
+    whole + ease(unit((h - whole - 1.0f32 + rise) / max_f32(rise, 1.0e-5f32)))
+}
+
+/// Beds bent round an opening: the height the bed has far away, and the distance from the
+/// opening, which is negative inside it.
+pub fn rock_bend(y: f32, lower: f32, upper: f32, reach: f32) -> (f32, f32) {
+    if y > upper { return (y - upper * std.f32.exp((upper - y) / reach), y - upper) }
+    if y < lower { return (y - lower * std.f32.exp((y - lower) / reach), lower - y) }
+    (0.0f32, 0.0f32 - min_f32(upper - y, y - lower))
+}
+
+/// How much of a slit covers a point `line` away from its middle.
+pub fn rock_slit(line: f32, half: f32, soft: f32) -> f32 {
+    let s = max_f32(soft, 1.0e-5f32)
+    unit((half - line) / s + 0.5f32) * unit(2.0f32 * half / s)
+}
