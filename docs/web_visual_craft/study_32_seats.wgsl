@@ -16,7 +16,9 @@ fn to_limb(p: vec3<f32>, l: mat2x4<f32>) -> f32 {
   var total = 0.0;
   for (var i = 0; i < LIMBS; i++) {
     let l = limb(i, 0.0);
-    total += (length(l[1].xyz - l[0].xyz) + 1.1 * (l[0].w + l[1].w)) * (l[0].w + l[1].w);
+    // More on the head and the arms, which are small and tell the pose.
+    let more = select(1.0, 1.7, i == 0 || (i >= 5 && (i - 5) % 5 < 2));
+    total += (length(l[1].xyz - l[0].xyz) + 1.1 * (l[0].w + l[1].w)) * (l[0].w + l[1].w) * more;
     area[i] = total;
   }
   var found = vec4<f32>(0.0);

@@ -30,3 +30,38 @@
   vel[i] = vec4f(0.0);
   work[V + i] = vec4f(0.0, 1.0, 0.0, 0.0);
 }
+
+// The cloth as the picture shows it: a smooth surface through the grid, with a point between every two.
+// cells holds places, then the ways out, then the ways along a thread. FINE points to a side.
+const FINE: u32 = 2u * N - 1u;
+
+// Weights of six grid points in a row. A point between two leans on both alike.
+fn weights(odd: bool) -> array<f32, 6> {
+  if (odd) { return array<f32, 6>(1.0, 25.0, 70.0, 70.0, 25.0, 1.0); }
+  return array<f32, 6>(8.0, 48.0, 80.0, 48.0, 8.0, 0.0);
+}
+
+@compute @workgroup_size(64) fn show(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= FINE || g.y >= FINE) { return; }
+  let odd = (g.xy & vec2u(1u)) == vec2u(1u);
+  let base = vec2i(g.xy / 2u) - 2;
+  let wx = weights(odd.x); let wy = weights(odd.y);
+  var p = vec3f(0.0); var sum = 0.0; var a = vec3f(0.0); var b = vec3f(0.0);
+  let mid = vec2f(2.0) + select(vec2f(0.0), vec2f(0.5), odd);
+  let own = pos[min(u32(base.y + 2), N - 1u) * N + min(u32(base.x + 2), N - 1u)];
+  for (var y = 0; y < 6; y++) { for (var x = 0; x < 6; x++) {
+    let k = base + vec2i(x, y);
+    let w = wx[x] * wy[y];
+    if (w == 0.0 || k.x < 0 || k.y < 0 || k.x >= i32(N) || k.y >= i32(N)) { continue; }
+    let q = pos[u32(k.y) * N + u32(k.x)];
+    if (q.w == 0.0) { continue; }
+    let d = q.xyz - own.xyz;
+    p += d * w; sum += w;
+    a += d * w * (f32(x) - mid.x); b += d * w * (f32(y) - mid.y);
+  } }
+  let i = g.y * FINE + g.x;
+  let n = cross(b, a);
+  cells[i] = vec4f(own.xyz + p / max(sum, 1.0), select(0.0, 1.0, own.w > 0.0 && sum > 0.0));
+  cells[FINE * FINE + i] = vec4f(n / max(length(n), 1e-9), 0.0);
+  cells[2u * FINE * FINE + i] = vec4f(a / max(length(a), 1e-9), 0.0);
+}

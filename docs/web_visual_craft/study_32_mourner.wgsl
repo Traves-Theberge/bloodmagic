@@ -6,7 +6,7 @@ const STORY: f32 = 28.0;
 const SETTLED: f32 = 8.0;                         // the veil has come down
 const LIFT: vec2<f32> = vec2<f32>(17.0, 22.0);    // it rises off the head
 const LEAVE: f32 = 26.0;                          // the moths go
-const HEAD: vec3<f32> = vec3<f32>(0.0, 0.860, 0.235);
+const HEAD: vec3<f32> = vec3<f32>(0.0, 1.030, 0.175);
 const LIMBS: i32 = 15;
 
 fn ease(a: f32, b: f32, x: f32) -> f32 { let t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
@@ -24,24 +24,26 @@ fn risen(t: f32) -> f32 {
 fn limb(i: i32, t: f32) -> mat2x4<f32> {
   let b = breath(t);
   let up = vec3<f32>(0.0, 0.010, -0.004) * b;
-  let hip = vec3<f32>(0.0, 0.265, -0.17);
-  let chest = vec3<f32>(0.0, 0.590, 0.015) + up;
-  let neck = vec3<f32>(0.0, 0.735, 0.085) + up;
+  let hip = vec3<f32>(0.0, 0.465, -0.095);
+  let chest = vec3<f32>(0.0, 0.780, -0.045) + up;
+  let neck = vec3<f32>(0.0, 0.950, 0.025) + up;
   let head = HEAD + up;
-  if (i == 0) { return mat2x4<f32>(vec4<f32>(head, 0.103), vec4<f32>(head + vec3<f32>(0.0, -0.085, 0.045), 0.072)); }
-  if (i == 1) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(-0.065, 0.0, 0.0), 0.120), vec4<f32>(hip + vec3<f32>(0.065, 0.0, 0.0), 0.120)); }
-  if (i == 2) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(0.0, 0.04, 0.01), 0.125), vec4<f32>(chest, 0.132 + 0.007 * b)); }
-  if (i == 3) { return mat2x4<f32>(vec4<f32>(neck + vec3<f32>(-0.150, -0.055, -0.020), 0.070), vec4<f32>(neck + vec3<f32>(0.150, -0.055, -0.020), 0.070)); }
-  if (i == 4) { return mat2x4<f32>(vec4<f32>(neck + vec3<f32>(0.0, -0.03, -0.02), 0.080), vec4<f32>(head + vec3<f32>(0.0, -0.02, -0.03), 0.072)); }
+  // The head hangs forward, with the chin down.
+  if (i == 0) { return mat2x4<f32>(vec4<f32>(head, 0.096), vec4<f32>(head + vec3<f32>(0.0, -0.085, 0.040), 0.060)); }
+  if (i == 1) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(-0.060, 0.0, 0.0), 0.106), vec4<f32>(hip + vec3<f32>(0.060, 0.0, 0.0), 0.106)); }
+  if (i == 2) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(0.0, 0.06, 0.02), 0.092), vec4<f32>(chest, 0.124 + 0.007 * b)); }
+  if (i == 3) { return mat2x4<f32>(vec4<f32>(neck + vec3<f32>(-0.145, -0.055, -0.030), 0.062), vec4<f32>(neck + vec3<f32>(0.145, -0.055, -0.030), 0.062)); }
+  if (i == 4) { return mat2x4<f32>(vec4<f32>(neck + vec3<f32>(0.0, -0.03, -0.01), 0.056), vec4<f32>(head + vec3<f32>(0.0, -0.02, -0.04), 0.050)); }
   let s = f32((i - 5) / 5) * 2.0 - 1.0;
-  let shoulder = neck + vec3<f32>(s * 0.170, -0.070, -0.010);
-  let elbow = vec3<f32>(s * 0.215, 0.440, 0.120) + up * 0.6;
+  let shoulder = neck + vec3<f32>(s * 0.160, -0.070, -0.020);
+  let elbow = vec3<f32>(s * 0.195, 0.630, 0.100) + up * 0.6;
   let k = (i - 5) % 5;
-  if (k == 0) { return mat2x4<f32>(vec4<f32>(shoulder, 0.056), vec4<f32>(elbow, 0.046)); }
-  if (k == 1) { return mat2x4<f32>(vec4<f32>(elbow, 0.046), vec4<f32>(s * 0.020, 0.500, 0.300, 0.038)); }
-  if (k == 2) { return mat2x4<f32>(vec4<f32>(s * 0.090, 0.225, -0.150, 0.105), vec4<f32>(s * 0.115, 0.125, 0.270, 0.074)); }
-  if (k == 3) { return mat2x4<f32>(vec4<f32>(s * 0.105, 0.070, 0.270, 0.062), vec4<f32>(s * 0.090, 0.060, -0.200, 0.048)); }
-  return mat2x4<f32>(vec4<f32>(s * 0.090, 0.055, -0.200, 0.045), vec4<f32>(s * 0.075, 0.035, -0.320, 0.030));
+  if (k == 0) { return mat2x4<f32>(vec4<f32>(shoulder, 0.046), vec4<f32>(elbow, 0.036)); }
+  if (k == 1) { return mat2x4<f32>(vec4<f32>(elbow, 0.036), vec4<f32>(s * 0.016, 0.730, 0.315, 0.028)); }
+  // Knees on the floor, hips just off the heels, shins lying behind.
+  if (k == 2) { return mat2x4<f32>(vec4<f32>(s * 0.078, 0.420, -0.085, 0.092), vec4<f32>(s * 0.100, 0.100, 0.150, 0.056)); }
+  if (k == 3) { return mat2x4<f32>(vec4<f32>(s * 0.100, 0.062, 0.150, 0.050), vec4<f32>(s * 0.085, 0.046, -0.265, 0.034)); }
+  return mat2x4<f32>(vec4<f32>(s * 0.085, 0.044, -0.265, 0.034), vec4<f32>(s * 0.075, 0.030, -0.370, 0.022));
 }
 
 // Four numbers from 0 to 1 for a moth.
