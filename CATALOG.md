@@ -1,6 +1,6 @@
 # Package catalog
 
-443 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+464 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-208 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+209 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -156,7 +156,7 @@
 | [`bm_mesh_io`](libs/core/bm_mesh_io/) | Experimental | OBJ, STL, PLY and SVG import and export |
 | [`bm_granular_synth`](libs/core/bm_granular_synth/) | Experimental | Granular synthesis |
 | [`bm_pitch_time`](libs/core/bm_pitch_time/) | Experimental | Pitch shifting and time stretching |
-| [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Experimental | Compression, multiband dynamics and limiting |
+| [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Core | Compression, multiband dynamics and limiting |
 | [`bm_spatial_hrtf`](libs/core/bm_spatial_hrtf/) | Experimental | Binaural panning and ambisonics |
 
 ### Terminal graphics
@@ -247,6 +247,7 @@
 | [`bm_delaunay_voronoi`](libs/core/bm_delaunay_voronoi/) | Experimental | Exact Delaunay triangulation and Voronoi cells |
 | [`bm_csg_bsp`](libs/core/bm_csg_bsp/) | Experimental | Solid booleans with BSP trees |
 | [`bm_nurbs_cad`](libs/core/bm_nurbs_cad/) | Experimental | NURBS curves and surfaces for CAD |
+| [`bm_lens`](libs/core/bm_lens/) | Experimental | Photographic lenses: published prescriptions, real glasses, ray tracing, coatings and correction |
 | [`bm_hex_grid`](libs/core/bm_hex_grid/) | Experimental | Hexagonal geographic grid |
 | [`bm_gcode_cnc`](libs/core/bm_gcode_cnc/) | Experimental | G-code parsing and toolpath planning |
 
@@ -290,7 +291,7 @@
 
 ## Interface
 
-85 packages in `libs/ui`: components, editors, charts and complete workspaces.
+92 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -383,6 +384,10 @@
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | App | Isometric technical drawings and exploded views |
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
+| [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
+| [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
+| [`bm_cartography_view`](libs/ui/bm_cartography_view/) | Experimental | Interactive streets, regional survey plans, tile inspection and guided tours |
+| [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
@@ -392,6 +397,7 @@
 | [`bm_point_view`](libs/ui/bm_point_view/) | App | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | App | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
 | [`bm_field_studies`](libs/ui/bm_field_studies/) | App | Shared views for the Field Studies app |
+| [`bm_history_studio`](libs/ui/bm_history_studio/) | App | Survey imports, guided comparisons and exports for native and browser hosts |
 | [`bm_field_recorder`](libs/ui/bm_field_recorder/) | Experimental | Survey playback and recorder controls |
 | [`bm_field_signals`](libs/ui/bm_field_signals/) | App | Radar, terrain, gauge and interval views |
 | [`bm_riser`](libs/ui/bm_riser/) | App | Building network risers and isolation studies |
@@ -401,10 +407,12 @@
 | [`bm_interchange`](libs/ui/bm_interchange/) | App | Transit maps, sections and journey sheets |
 | [`bm_route_trace`](libs/ui/bm_route_trace/) | Core | Draggable route strip with time and distance |
 | [`bm_umbra`](libs/ui/bm_umbra/) | App | Audio-reactive optics and spectral instruments |
+| [`bm_dark_survey`](libs/ui/bm_dark_survey/) | App | Laser survey of a dark hall for LiDAR Scan |
+| [`bm_night_receiver`](libs/ui/bm_night_receiver/) | App | Waterfall, dial and sound of Night Receiver |
 
 ## Graphics
 
-74 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+79 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -418,6 +426,10 @@
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
 | [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |
+| [`bm_fracture`](libs/gpu/bm_fracture/) | Experimental | A shell broken into plates that lift off and return, for shaders |
+| [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
+| [`bm_petal`](libs/gpu/bm_petal/) | Experimental | Petals, leaves, light through them, and flower heads that do not cross, for shaders |
+| [`bm_burn`](libs/gpu/bm_burn/) | Experimental | A fire front through any solid, and the heat, char, cracks and ash it leaves, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
@@ -452,6 +464,7 @@
 | [`bm_procedural_tex`](libs/gpu/bm_procedural_tex/) | Experimental | Procedural texture baker |
 | [`bm_looks`](libs/gpu/bm_looks/) | Experimental | HDR, ASCII, dither, CRT and LED looks |
 | [`bm_postfx`](libs/gpu/bm_postfx/) | Experimental | Bloom, tone mapping, grading and film effects |
+| [`bm_grade`](libs/gpu/bm_grade/) | Experimental | A colour grade from scene light to a film print, with its shader and CDL files |
 | [`bm_color_lut`](libs/gpu/bm_color_lut/) | Experimental | Color lookup tables and CDL grading |
 | [`bm_compositor_nodes`](libs/gpu/bm_compositor_nodes/) | Experimental | Node compositor with keying and mattes |
 | [`bm_video_surface`](libs/gpu/bm_video_surface/) | Core | Video color conversion and multiview |
@@ -507,7 +520,7 @@
 
 ## Audio
 
-21 packages in `libs/audio`: capture, processing, metering and synthesis.
+22 packages in `libs/audio`: capture, processing, metering and synthesis.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -531,11 +544,12 @@
 | [`bm_sound`](libs/audio/bm_sound/) | Experimental | Procedural soundtrack synthesis |
 | [`bm_drone`](libs/audio/bm_drone/) | Experimental | Dark ambient soundscapes |
 | [`bm_voice_fx`](libs/audio/bm_voice_fx/) | Experimental | Formants, intercoms, tape and Morse |
+| [`bm_made_voice`](libs/audio/bm_made_voice/) | Experimental | A synthetic voice that reads digits |
 | [`bm_ui_cues`](libs/audio/bm_ui_cues/) | Experimental | Short interface sounds |
 
 ## Instruments
 
-15 packages in `libs/instruments`: physical-looking controls and displays.
+17 packages in `libs/instruments`: physical-looking controls and displays.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -548,6 +562,8 @@
 | [`bm_tilering`](libs/instruments/bm_tilering/) | Experimental | Curved ring of CRT monitors |
 | [`bm_wm`](libs/instruments/bm_wm/) | Experimental | Spatial window manager |
 | [`bm_lidar`](libs/instruments/bm_lidar/) | Experimental | 65,536-point LiDAR renderer |
+| [`bm_site_scan`](libs/instruments/bm_site_scan/) | Experimental | Panoramic laser scanner and change between two sweeps |
+| [`bm_short_wave`](libs/instruments/bm_short_wave/) | Experimental | A night on short wave: stations, receiver, waterfall and I/Q recordings |
 | [`bm_bathysphere`](libs/instruments/bm_bathysphere/) | Experimental | Brass dials, pressure gauges and sonar |
 | [`bm_camcorder`](libs/instruments/bm_camcorder/) | Experimental | Handheld camera motion and night vision |
 | [`bm_footage`](libs/instruments/bm_footage/) | Experimental | Bodycam, CCTV, thermal and broadcast optics |
@@ -557,11 +573,16 @@
 
 ## Maps
 
-25 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+30 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
 | [`bm_geo`](libs/maps/bm_geo/) | Core | Datums, projections, geoid heights and LAS records |
+| [`bm_exoplanets`](libs/maps/bm_exoplanets/) | Experimental | Import planet catalogs, transform sky coordinates and solve Kepler orbits |
+| [`bm_coast`](libs/maps/bm_coast/) | Experimental | Metric DEMs, survey sections and registered optical bands |
+| [`bm_tile_source`](libs/maps/bm_tile_source/) | Experimental | Bounded PMTiles reads, tile addresses, metadata and exact byte exports |
+| [`bm_cartography`](libs/maps/bm_cartography/) | Experimental | Vector and raster maps, walking routes, WGS 84 measurements and GeoJSON editing |
+| [`bm_globe`](libs/maps/bm_globe/) | Experimental | Rolled orthographic cameras, gazetteers, ETOPO heights and great-circle sections |
 | [`bm_map_tiles`](libs/maps/bm_map_tiles/) | Experimental | PMTiles archives, tile math and caching |
 | [`bm_map_vector`](libs/maps/bm_map_vector/) | Experimental | Vector tiles and street routing |
 | [`bm_map_topo`](libs/maps/bm_map_topo/) | Experimental | Terrain profiles, sightlines, hillshade and contours |
@@ -616,7 +637,7 @@
 
 ## Integration and tools
 
-16 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+19 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -643,3 +664,6 @@
 | [`bm_measure`](tools/bm_measure/) | Tool | Native timing runner for those workloads |
 | [`bm_wasm_build`](tools/bm_wasm_build/) | Tool | Build the browser modules listed in `catalog/wasm.txt` and check that they are current and need no imports |
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |
+| [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
+| [`bm_coast_data`](tools/bm_coast_data/) | Tool | Verify and align NOAA elevation and Sentinel-2 data for Kauai |
+| [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |

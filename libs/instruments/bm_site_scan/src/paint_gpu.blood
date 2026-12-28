@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT
+namespace bm_site_scan
+
+// The same picture as `Painter`, drawn by compute kernels. Cells go to the GPU as they are, one word a
+// return, and the kernels work out where each lies. Light is summed in whole numbers, so the order in
+// which points arrive does not matter.
+
+/// Most sweeps on show at once.
+pub const SLOTS: u32 = 4u32
+/// Most points fired by hand.
+pub const SHOTS: u32 = 131072u32
+/// Areas in which the picture is dimmed, for lettering under it.
+pub const SHADES: u32 = 8u32
+pub const UNIFORM_BYTES: u64 = 384u64
+
+const TYPES_WGSL: str = """
+struct Slot { station: vec4f, look: vec4f };
+struct Frame { eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f, dial: vec4f, dial2: vec4f, slots: array<Slot, 4>, shades: array<vec4f, 8>, shade: array<vec4f, 2> };
+"""
+
+const POINTS_WGSL: str = """
+@group(0) @binding(0) var<uniform> f: Frame;
+@group(0) @binding(1) var<uniform> which: vec4u;
+@group(0) @binding(2) var<storage, read> cells: array<u32>;
+@group(0) @binding(3) var<storage, read> shots: array<vec4u>;
+@group(0) @binding(4) var<storage, read_write> light: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> depth: array<atomic<u32>>;
+const LOWEST = -1.0471976;
+const CHANGED = 1u << 28u; const RENEWED = 1u << 30u; const MIRRORED = 1u << 26u;
+fn metres(c: u32) -> f32 { return f32(c & 262143u) * 0.0005; }
+fn code(c: u32) -> f32 { return f32((c >> 18u) & 255u); }
+fn wide() -> u32 { return u32(f.right.w); }
+fn high() -> u32 { return u32(f.up.w); }
+fn coarse() -> f32 { return f.dial.y; }
+fn across() -> u32 { return u32(f.right.w / f.dial.y) + 1u; }
+struct Seen { at: vec2f, z: f32, ok: bool };
+fn project(p: vec3f) -> Seen {
+  let d = p - f.eye.xyz; let z = dot(d, f.ahead.xyz); var s: Seen; s.ok = z > 0.05; s.z = z; let k = f.eye.w / max(z, 0.05);
+  s.at = vec2f(f.right.w * 0.5 + dot(d, f.right.xyz) * k, f.up.w * 0.5 - dot(d, f.up.xyz) * k);
+  s.ok = s.ok && s.at.x >= 0.0 && s.at.y >= 0.0 && s.at.x < f.right.w && s.at.y < f.up.w; return s;
+}
+// As `Raster.kept`.
+fn scatter(col: u32, row: u32) -> u32 { var h = (col * 0x9e3779b1u) ^ (row * 0x85ebca6bu); h = (h ^ (h >> 15u)) * 0x2c1b3c6du; h = (h ^ (h >> 12u)) * 0x297a2d39u; return h ^ (h >> 15u); }
+fn round_dot(d: vec2f, r: f32) -> f32 { let k = 1.0 - dot(d, d) / (r * r); return select(0.0, k * k + 0.0001, k > 0.0); }
+fn place(i: u32, c: u32) -> vec3f {
+  let s = f.slots[which.x]; let col = i / which.z; let row = i % which.z; let h = scatter(col, row);
+  let a = s.station.w + f.dial.z * (f32(col) + (f32(h & 3u) - 1.5) * 0.25); let e = LOWEST + f.dial.z * (f32(row) + (f32((h >> 2u) & 3u) - 1.5) * 0.25);
+  return s.station.xyz + vec3f(sin(a) * cos(e), sin(e), cos(a) * cos(e)) * metres(c);
+}
+fn hush(a: u32) -> u32 { var h = a * 0x9e3779b1u; h = (h ^ (h >> 15u)) * 0x85ebca6bu; return h ^ (h >> 13u); }
+fn near(at: vec2f) -> u32 { let g = vec2u(clamp(at / coarse(), vec2f(0.0), vec2f(f32(across() - 1u), f.up.w / coarse()))); return g.y * across() + g.x; }
+fn cover(p: vec3f) { let s = project(p); if (s.ok) { atomicMin(&depth[near(s.at)], u32(min(s.z, 1000.0) * 4096.0)); } }
+fn add(p: vec3f, c: u32, spread_m: f32, gain: f32, i: u32) {
+  let s = project(p); if (!s.ok) { return; }
+  // A little scatter hides the edges of the coarse map.
+  let h = hush(i); let off = (vec2f(f32(h & 255u), f32((h >> 8u) & 255u)) / 255.0 - 0.5) * coarse();
+  let z = f32(atomicLoad(&depth[near(s.at + off)])) / 4096.0;
+  let spread = spread_m * f.eye.w / s.z; let dpr = f.dial.x; let changed = (c & CHANGED) != 0u;
+  let x = exp2((code(c) / 19.0 - 10.5) * 0.8); var e = x / (1.0 + 7.0 * x);
+  if (changed) { e = max(0.16, e * 1.5) * f.dial2.y; }
+  e *= gain * clamp(spread * spread, 0.02, 3.0 * dpr * dpr);
+  if (s.z > z * 1.04 + 0.25) { e *= 0.07; }
+  let t = select(smoothstep(70.0, 185.0, code(c)), 0.0, (c & MIRRORED) != 0u);
+  let r = clamp(15.0 / s.z, 0.75, 1.7) * dpr; let r1 = max(r, 1.0); let q = s.at - 0.5; let lo = vec2i(ceil(q - r1)); let hi = vec2i(floor(q + r1));
+  var sum = 0.0;
+  for (var y = lo.y; y <= hi.y; y++) { for (var x1 = lo.x; x1 <= hi.x; x1++) { sum += round_dot(vec2f(f32(x1), f32(y)) - q, r1); } }
+  for (var y = max(lo.y, 0); y <= min(hi.y, i32(high()) - 1); y++) {
+    for (var x1 = max(lo.x, 0); x1 <= min(hi.x, i32(wide()) - 1); x1++) {
+      let v = e * round_dot(vec2f(f32(x1), f32(y)) - q, r1) / max(sum, 0.0001) * 65536.0; let at = (u32(y) * wide() + u32(x1)) * 3u;
+      if (changed) { atomicAdd(&light[at + 2u], u32(v)); } else { atomicAdd(&light[at], u32(v * t)); atomicAdd(&light[at + 1u], u32(v * (1.0 - t))); }
+    }
+  }
+}
+fn skip(c: u32) -> bool { return c == 0u || ((c & RENEWED) != 0u && f.slots[which.x].look.w < 1.5); }
+fn muted(c: u32) -> f32 { return select(f.slots[which.x].look.x, f.slots[which.x].look.y, (c & CHANGED) != 0u); }
+@compute @workgroup_size(256) fn wipe_light(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) n: vec3u) {
+  let i = g.y * n.x * 256u + g.x; if (i < arrayLength(&light)) { atomicStore(&light[i], 0u); } }
+@compute @workgroup_size(256) fn wipe_depth(@builtin(global_invocation_id) g: vec3u) { if (g.x < arrayLength(&depth)) { atomicStore(&depth[g.x], 4096000u); } }
+@compute @workgroup_size(256) fn cover_sweep(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= which.y) { return; } let c = cells[which.w + g.x]; if (skip(c) || muted(c) <= 0.0) { return; } cover(place(g.x, c)); }
+@compute @workgroup_size(256) fn add_sweep(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= which.y) { return; } let c = cells[which.w + g.x]; if (skip(c)) { return; } let k = muted(c); if (k <= 0.0) { return; }
+  // Columns the beam has just left glow.
+  let s = f.slots[which.x]; let half = which.y / which.z / 2u; let age = s.look.z - f32((g.x / which.z) % half);
+  let fresh = select(1.0, 1.0 + 2.2 * exp(-age / 22.0), (u32(s.look.w) & 1u) != 0u && age >= 0.0);
+  add(place(g.x, c), c, f.dial.z * metres(c), k * fresh, g.x); }
+@compute @workgroup_size(256) fn cover_shots(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= u32(f.dial2.x)) { return; } let s = shots[g.x]; cover(bitcast<vec3f>(s.xyz)); }
+@compute @workgroup_size(256) fn add_shots(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= u32(f.dial2.x)) { return; } let s = shots[g.x]; add(bitcast<vec3f>(s.xyz), s.w, f.dial2.z * metres(s.w), f.dial2.w, g.x); }
+"""
+
+const DEVELOP_WGSL: str = """
+@group(0) @binding(0) var<uniform> f: Frame;
+@group(0) @binding(4) var<storage, read> light: array<u32>;
+@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0); }
+@fragment fn develop(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  let at = (u32(p.y) * u32(f.right.w) + u32(p.x)) * 3u; if (at + 2u >= arrayLength(&light)) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+  let e = vec3f(f32(light[at]), f32(light[at + 1u]), f32(light[at + 2u])) / 65536.0;
+  var c = e.x * vec3f(1.0, 0.95, 0.86) + e.y * vec3f(0.22, 0.46, 0.62) + e.z * vec3f(1.0, 0.16, 0.035);
+  var k = f.ahead.w;
+  for (var i = 0u; i < 8u; i++) { let s = f.shades[i]; let q = (p.xy - s.xy) / max(s.zw, vec2f(1.0)); let keep = f.shade[i / 4u][i % 4u];
+    if (all(q >= vec2f(0.0)) && all(q < vec2f(1.0))) { let u = smoothstep(vec2f(0.55), vec2f(1.0), q); k *= select(mix(keep, 1.0, 1.0 - (1.0 - u.x) * (1.0 - u.y)), 0.0, keep <= 0.0); } }
+  c = 1.0 - exp(-c * k);
+  return vec4f(select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c < vec3f(0.0031308)), 1.0);
+}
+"""
+
+/// How one sweep is shown.
+@derive(Copy)
+pub struct Look {
+    pub gain: f32 = 1.0
+    /// For returns that disagree with the other sweep.
+    pub changed: f32 = 1.0
+    /// The column pair the beam is at, while it moves.
+    pub beam: Option<u32> = .None
+    /// Also show returns that a newer sweep has measured again.
+    pub whole: bool = false
+}
+
+/// A dimmed area of the picture in pixels. One that keeps some light ends softly at its right and lower
+/// sides. One that keeps none is cut out whole.
+@derive(Copy)
+pub struct Shade { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub keep: f32 }
+
+/// Share of the light left at a pixel.
+pub fn Shade.at(s: Shade, x: f32, y: f32) -> f32 {
+    let u = (x - s.x) / std.f32.max(s.w, 1.0)
+    let v = (y - s.y) / std.f32.max(s.h, 1.0)
+    if u < 0.0 || v < 0.0 || u >= 1.0 || v >= 1.0 { return 1.0 }
+    if s.keep <= 0.0 { return 0.0 }
+    let t = 1.0 - (1.0 - std.f32.smoothstep(0.55, 1.0, u)) * (1.0 - std.f32.smoothstep(0.55, 1.0, v))
+    s.keep + (1.0 - s.keep) * t
+}
+
+/// Buffers and passes for one picture size.
+pub struct Cloud {
+    pub plan: bm_gpu_plan.Plan
+    pub uniforms: bm_gpu_plan.Ref
+    pub cells: bm_gpu_plan.Ref
+    pub shots: bm_gpu_plan.Ref
+    pub raster: Raster
+    /// Pixels to a CSS pixel.
+    pub density: f32
+    priv wipe: u64
+    priv covers: Vec<u64>
+    priv adds: Vec<u64>
+    priv cover_shots: u64
+    priv add_shots: u64
+    priv develop: u64
+    priv copied: u64
+    pub copy: bm_gpu_plan.Ref
+}
+
+priv fn groups(n: u64) -> u32 { ((n + 255u64) / 256u64).to_u32() }
+
+priv fn coarse_side(density: f32) -> u32 { std.num.max(3u32, (density * COARSE.to_f32()).round().to_u32()) }
+
+pub fn Cloud.new(width: u32, height: u32, format: str, raster: Raster, density: f32) -> Cloud {
+    let p = bm_gpu_plan.Plan.new(width, height)
+    p.configure(format)
+    let both = bm_gpu_plan.BUFFER_STORAGE | bm_gpu_plan.BUFFER_COPY
+    let uniforms = p.buffer("scan uniforms", UNIFORM_BYTES, bm_gpu_plan.BUFFER_UNIFORM | bm_gpu_plan.BUFFER_COPY)
+    let cells = p.buffer("scan cells", raster.cells() * SLOTS.to_u64() * 4u64, both)
+    let shots = p.buffer("scan shots", SHOTS.to_u64() * 16u64, both)
+    let pixels = width.to_u64() * height.to_u64() * 3u64
+    let light = p.buffer("scan light", pixels * 4u64, bm_gpu_plan.BUFFER_STORAGE)
+    let side = coarse_side(density)
+    let blocks = (width / side + 2u32).to_u64() * (height / side + 2u32).to_u64()
+    let depth = p.buffer("scan depth", blocks * 4u64, bm_gpu_plan.BUFFER_STORAGE)
+    let module = p.shader_text("scan points", "${TYPES_WGSL}${POINTS_WGSL}")
+    let (layout, group_layout) = p.shared_layout([.Uniform, .Uniform, .ReadOnly, .ReadOnly, .Storage, .Storage])
+    let same = layout.json()
+    let sets: Vec<bm_gpu_plan.Ref> = []
+    for i in 0u32..SLOTS {
+        let words = std.bytes.Bytes.new()
+        words.push_u32_le(i)
+        words.push_u32_le(raster.cells().to_u32())
+        words.push_u32_le(raster.rows)
+        words.push_u32_le(raster.cells().to_u32() * i)
+        let which = p.filled("scan slot", std.bytes.Bytes.into_vec(move words), bm_gpu_plan.BUFFER_UNIFORM)
+        sets.push(p.group(group_layout, [.Buffer { slot: 0u32, of: uniforms }, .Buffer { slot: 1u32, of: which }, .Buffer { slot: 2u32, of: cells },
+            .Buffer { slot: 3u32, of: shots }, .Buffer { slot: 4u32, of: light }, .Buffer { slot: 5u32, of: depth }]))
+    }
+    let wipe_light = p.compute_pipeline(module, "wipe_light", same)
+    let wipe_depth = p.compute_pipeline(module, "wipe_depth", same)
+    let cover = p.compute_pipeline(module, "cover_sweep", same)
+    let add = p.compute_pipeline(module, "add_sweep", same)
+    let cover_hand = p.compute_pipeline(module, "cover_shots", same)
+    let add_hand = p.compute_pipeline(module, "add_shots", same)
+    let first = bm_gpu_plan.Pass.compute()
+    let rows = groups(pixels) / 4096u32 + 1u32
+    first.dispatch(wipe_light, sets[0], std.num.min(groups(pixels), 4096u32), rows, 1u32)
+    first.dispatch(wipe_depth, sets[0], groups(blocks), 1u32, 1u32)
+    let wipe = p.pass(first)
+    let covers: Vec<u64> = []
+    let adds: Vec<u64> = []
+    for i in 0u64..SLOTS.to_u64() {
+        let a = bm_gpu_plan.Pass.compute()
+        a.dispatch(cover, sets[i], groups(raster.cells()), 1u32, 1u32)
+        covers.push(p.pass(a))
+        let b = bm_gpu_plan.Pass.compute()
+        b.dispatch(add, sets[i], groups(raster.cells()), 1u32, 1u32)
+        adds.push(p.pass(b))
+    }
+    let c = bm_gpu_plan.Pass.compute()
+    c.dispatch(cover_hand, sets[0], groups(SHOTS.to_u64()), 1u32, 1u32)
+    let cover_shots = p.pass(c)
+    let d = bm_gpu_plan.Pass.compute()
+    d.dispatch(add_hand, sets[0], groups(SHOTS.to_u64()), 1u32, 1u32)
+    let add_shots = p.pass(d)
+    let picture = p.shader_text("scan picture", "${TYPES_WGSL}${DEVELOP_WGSL}")
+    let copy = p.texture(bm_gpu_plan.Texture { label: "scan copy", width, height, format: "rgba8unorm", usage: bm_gpu_plan.TEXTURE_TARGET | bm_gpu_plan.TEXTURE_READ })
+    let copy_view = p.view(copy).json()
+    let last: Vec<u64> = []
+    for (kind, view) in [(format.clone(), "{\"$\":\"canvas\"}"), ("rgba8unorm", copy_view)] {
+        let pipeline = p.render_pipeline(picture, "corner", "develop", "{\"format\":${bm_gpu_plan.quote(kind)}}")
+        let group = p.bind(pipeline, [.Buffer { slot: 0u32, of: uniforms }, .Buffer { slot: 4u32, of: light }])
+        let e = bm_gpu_plan.Pass.render("\"colorAttachments\":[{\"view\":${view},\"clearValue\":[0,0,0,1],\"loadOp\":\"clear\",\"storeOp\":\"store\"}]")
+        e.draw(pipeline, group, 3u32, 1u32)
+        last.push(p.pass(e))
+    }
+    Cloud { plan: move p, uniforms, cells, shots, raster, density, wipe, covers: move covers, adds: move adds, cover_shots, add_shots,
+        develop: last[0], copied: last[1], copy }
+}
+
+/// Passes of a frame that shows the slots in `used`, and the hand-fired points if there are any.
+pub fn Cloud.run(c: Cloud, used: [u32], hand: bool, copied: bool = false) -> Vec<u64> {
+    let out: Vec<u64> = [c.wipe]
+    for i in used { out.push(c.covers[i.to_u64()]) }
+    if hand { out.push(c.cover_shots) }
+    for i in used { out.push(c.adds[i.to_u64()]) }
+    if hand { out.push(c.add_shots) }
+    out.push(c.develop)
+    if copied { out.push(c.copied) }
+    move out
+}
+
+/// Where a sweep was taken from.
+@derive(Copy)
+pub struct Tripod { pub station: Vec3, pub yaw: f32 }
+pub fn Sweep.tripod(s: Sweep) -> Tripod { Tripod { station: s.station, yaw: s.yaw } }
+
+/// Uniform bytes of a frame. `sweeps` and `looks` are by slot.
+pub fn Cloud.uniform_bytes(c: Cloud, v: View, exposure: f32, sweeps: [Tripod], looks: [Look], shots: u64, shades: [Shade]) -> Vec<u8> {
+    let f: Vec<f32> = Vec.with_capacity(UNIFORM_BYTES / 4u64)
+    for (a, w) in [(v.eye, v.focal), (v.right, v.width.to_f32()), (v.up, v.height.to_f32()), (v.ahead, exposure)] { for x in [a.x, a.y, a.z, w] { f.push(x) } }
+    for x in [c.density, coarse_side(c.density).to_f32(), c.raster.step(), 0.0f32] { f.push(x) }
+    for x in [shots.to_f32(), 1.0f32, c.raster.step() * 0.6, 1.0] { f.push(x) }
+    for i in 0u64..SLOTS.to_u64() {
+        let on = i < sweeps.len
+        let s = if on { sweeps[i].station } else { vec3(0.0, 0.0, 0.0) }
+        let k = if i < looks.len { looks[i] } else { Look {} }
+        for x in [s.x, s.y, s.z, if on { sweeps[i].yaw } else { 0.0 }, k.gain, k.changed, (k.beam ?? 0u32).to_f32(), (if k.beam is .Some(_) { 1.0f32 } else { 0.0 }) + (if k.whole { 2.0f32 } else { 0.0 })] { f.push(x) }
+    }
+    for i in 0u64..SHADES.to_u64() {
+        let s = if i < shades.len { shades[i] } else { Shade { x: 0.0, y: 0.0, w: 0.0, h: 0.0, keep: 1.0 } }
+        for x in [s.x, s.y, s.w, s.h] { f.push(x) }
+    }
+    for i in 0u64..8u64 { f.push(if i < shades.len { shades[i].keep } else { 1.0 }) }
+    bm_gpu_plan.float_bytes(f)
+}
+
+/// Copy columns `from..to` into the bytes of a buffer write.
+pub fn Sweep.column_bytes(s: Sweep, from: u32, to: u32, mut out: [u8]) -> u64 {
+    let rows = s.raster.rows.to_u64()
+    let base = from.to_u64() * rows
+    let n = (to - from).to_u64() * rows
+    if out.len != n * 4u64 { return 0u64 }
+    for i in 0u64..n { std.bytes.store_u32_le_slice(mut out, i * 4u64, s.cells[base + i]) }
+    out.len
+}
+
+pub fn Shots.bytes(s: Shots, from: u64, to: u64, mut out: [u8]) -> u64 {
+    if out.len != (to - from) * 16u64 { return 0u64 }
+    for i in from..to {
+        let p = s.points[i]
+        let at = (i - from) * 16u64
+        std.bytes.store_u32_le_slice(mut out, at, p.x.to_bits())
+        std.bytes.store_u32_le_slice(mut out, at + 4u64, p.y.to_bits())
+        std.bytes.store_u32_le_slice(mut out, at + 8u64, p.z.to_bits())
+        std.bytes.store_u32_le_slice(mut out, at + 12u64, s.cells[i])
+    }
+    out.len
+}

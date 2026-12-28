@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MIT
+namespace bm_site_scan
+
+// Solid shapes and the first one a ray meets. Metres, y up. A box tree keeps the search short.
+
+@derive(Copy)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.times(a: Vec3, k: f32) -> Vec3 { vec3(a.x * k, a.y * k, a.z * k) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 { vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+pub fn Vec3.length(a: Vec3) -> f32 { a.dot(a).sqrt() }
+pub fn Vec3.unit(a: Vec3) -> Vec3 {
+    let n = a.length()
+    if n > 0.0 { a.times(1.0 / n) } else { vec3(0.0, 0.0, 1.0) }
+}
+
+/// Three axes at right angles.
+@derive(Copy)
+pub struct Frame3 { pub u: Vec3, pub v: Vec3, pub w: Vec3 }
+
+pub fn level() -> Frame3 { Frame3 { u: vec3(1.0, 0.0, 0.0), v: vec3(0.0, 1.0, 0.0), w: vec3(0.0, 0.0, 1.0) } }
+
+/// Turn a frame about an axis by an angle in radians.
+pub fn Frame3.turned(f: Frame3, axis: Vec3, angle: f32) -> Frame3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    let k = axis.unit()
+    Frame3 { u: spin(f.u, k, s, c), v: spin(f.v, k, s, c), w: spin(f.w, k, s, c) }
+}
+
+/// Turn a vector about a unit axis.
+pub fn Vec3.turned(a: Vec3, axis: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    spin(a, axis.unit(), s, c)
+}
+
+priv fn spin(a: Vec3, k: Vec3, s: f32, c: f32) -> Vec3 {
+    a.times(c).add(k.cross(a).times(s)).add(k.times(k.dot(a) * (1.0 - c)))
+}
+
+@derive(Copy, Eq)
+pub enum Shape {
+    /// Half sizes along the three axes.
+    Block,
+    /// Inner radius, outer radius and half length along w. An inner radius of zero makes it solid.
+    Tube,
+    /// The half of a tube on the side v points to.
+    Arch,
+    /// Radius in the first size.
+    Ball,
+}
+
+/// What the beam finds on a surface. Shares are of the light sent.
+@derive(Copy)
+pub struct Matter {
+    /// Light scattered back by a surface that faces the scanner.
+    pub albedo: f32
+    /// Light mirrored rather than scattered.
+    pub gloss: f32 = 0.0
+    /// Edge of the panels in metres, 0 for none.
+    pub panel: f32 = 0.0
+    /// How strongly stains vary the albedo.
+    pub stain: f32 = 0.0
+    /// A level pool that mirrors the beam. Only a beam near the vertical comes straight back.
+    pub pool: bool = false
+}
+
+@derive(Copy)
+pub struct Solid {
+    pub shape: Shape
+    pub at: Vec3
+    pub frame: Frame3
+    pub size: Vec3
+    /// Index into the list of materials.
+    pub matter: u32
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub range: f32
+    pub normal: Vec3
+    pub solid: u32
+    /// Where on the solid, in its own frame.
+    pub local: Vec3
+}
+
+@derive(Copy)
+priv struct Node { lo: Vec3, hi: Vec3, first: u32, count: u32 }
+
+/// Solids sorted into a tree of boxes.
+pub struct World {
+    pub solids: Vec<Solid>
+    pub matters: Vec<Matter>
+    priv nodes: Vec<Node>
+}
+
+const LEAF: u64 = 2u64
+const FAR: f32 = 1000000.0
+
+priv fn reach(s: Solid) -> Vec3 {
+    let e = match s.shape {
+        .Block => s.size,
+        .Tube => vec3(s.size.y, s.size.y, s.size.z),
+        .Arch => vec3(s.size.y, s.size.y, s.size.z),
+        .Ball => vec3(s.size.x, s.size.x, s.size.x),
+    }
+    let f = s.frame
+    vec3(f.u.x.abs() * e.x + f.v.x.abs() * e.y + f.w.x.abs() * e.z,
+        f.u.y.abs() * e.x + f.v.y.abs() * e.y + f.w.y.abs() * e.z,
+        f.u.z.abs() * e.x + f.v.z.abs() * e.y + f.w.z.abs() * e.z)
+}
+
+priv fn least(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y), std.f32.min(a.z, b.z)) }
+priv fn most(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f32.max(a.x, b.x), std.f32.max(a.y, b.y), std.f32.max(a.z, b.z)) }
+
+priv fn side(v: Vec3, axis: u32) -> f32 { if axis == 0u32 { v.x } else if axis == 1u32 { v.y } else { v.z } }
+
+priv fn area(lo: Vec3, hi: Vec3) -> f32 {
+    let d = hi.sub(lo)
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+pub fn World.build(solids: [Solid], matters: [Matter]) -> World {
+    let w = World { solids: solids.to_vec(), matters: matters.to_vec(), nodes: [] }
+    if w.solids.len() > 0u64 {
+        w.nodes.push(Node { lo: vec3(0.0, 0.0, 0.0), hi: vec3(0.0, 0.0, 0.0), first: 0u32, count: 0u32 })
+        w.split(0u64, 0u64, solids.len, 0u64)
+    }
+    move w
+}
+
+/// Bounds of everything in the world.
+pub fn World.bounds(w: World) -> (Vec3, Vec3) {
+    if w.nodes.is_empty() { (vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0)) } else { (w.nodes[0].lo, w.nodes[0].hi) }
+}
+
+const BINS: u64 = 12u64
+
+priv fn World.split(mut w: World, node: u64, from: u64, to: u64, depth: u64) {
+    let lo = vec3(FAR, FAR, FAR)
+    let hi = vec3(-FAR, -FAR, -FAR)
+    let near = lo
+    let far = hi
+    for i in from..to {
+        let s = w.solids[i]
+        let r = reach(s)
+        lo = least(lo, s.at.sub(r))
+        hi = most(hi, s.at.add(r))
+        near = least(near, s.at)
+        far = most(far, s.at)
+    }
+    let n = to - from
+    if n <= LEAF || depth > 24u64 {
+        w.nodes[node] = Node { lo, hi, first: from.to_u32(), count: n.to_u32() }
+        return
+    }
+    // The cut with the least expected work, tried at a few places along each axis.
+    let best = FAR * FAR
+    let axis = 0u32
+    let cut = 0.0f32
+    for a in 0u32..3u32 {
+        let start = side(near, a)
+        let long = side(far, a) - start
+        if long < 0.0001 { continue }
+        for b in 1u64..BINS {
+            let at = start + long * b.to_f32() / BINS.to_f32()
+            let (llo, lhi, rlo, rhi) = (vec3(FAR, FAR, FAR), vec3(-FAR, -FAR, -FAR), vec3(FAR, FAR, FAR), vec3(-FAR, -FAR, -FAR))
+            let left = 0u64
+            for i in from..to {
+                let s = w.solids[i]
+                let r = reach(s)
+                if side(s.at, a) < at { llo = least(llo, s.at.sub(r)); lhi = most(lhi, s.at.add(r)); left += 1u64 }
+                else { rlo = least(rlo, s.at.sub(r)); rhi = most(rhi, s.at.add(r)) }
+            }
+            if left == 0u64 || left == n { continue }
+            let cost = area(llo, lhi) * left.to_f32() + area(rlo, rhi) * (n - left).to_f32()
+            if cost < best { best = cost; axis = a; cut = at }
+        }
+    }
+    let mid = from
+    if best < FAR * FAR {
+        for i in from..to {
+            if side(w.solids[i].at, axis) < cut {
+                let keep = w.solids[mid]
+                w.solids[mid] = w.solids[i]
+                w.solids[i] = keep
+                mid += 1u64
+            }
+        }
+    }
+    if mid == from || mid == to { mid = (from + to) / 2u64 }
+    let left = w.nodes.len()
+    w.nodes.push(w.nodes[node])
+    w.nodes.push(w.nodes[node])
+    w.nodes[node] = Node { lo, hi, first: left.to_u32(), count: 0u32 }
+    w.split(left, from, mid, depth + 1u64)
+    w.split(left + 1u64, mid, to, depth + 1u64)
+}
+
+@inline(always)
+priv fn enters(n: Node, o: Vec3, inv: Vec3, limit: f32) -> f32 {
+    let ax = (n.lo.x - o.x) * inv.x
+    let bx = (n.hi.x - o.x) * inv.x
+    let ay = (n.lo.y - o.y) * inv.y
+    let by = (n.hi.y - o.y) * inv.y
+    let az = (n.lo.z - o.z) * inv.z
+    let bz = (n.hi.z - o.z) * inv.z
+    let t0 = std.f32.max(std.f32.max(std.f32.min(ax, bx), std.f32.min(ay, by)), std.f32.max(std.f32.min(az, bz), 0.0))
+    let t1 = std.f32.min(std.f32.min(std.f32.max(ax, bx), std.f32.max(ay, by)), std.f32.min(std.f32.max(az, bz), limit))
+    if t0 <= t1 { t0 } else { FAR }
+}
+
+priv fn safe(d: f32) -> f32 { if d.abs() < 0.0000001 { if d < 0.0 { -10000000.0 } else { 10000000.0 } } else { 1.0 / d } }
+
+/// Range to one solid, or FAR.
+priv fn meet(s: Solid, o: Vec3, d: Vec3, limit: f32) -> f32 {
+    let r = o.sub(s.at)
+    let p = vec3(r.dot(s.frame.u), r.dot(s.frame.v), r.dot(s.frame.w))
+    let q = vec3(d.dot(s.frame.u), d.dot(s.frame.v), d.dot(s.frame.w))
+    match s.shape {
+        .Block => {
+            let ix = safe(q.x)
+            let iy = safe(q.y)
+            let iz = safe(q.z)
+            let ax = (-s.size.x - p.x) * ix
+            let bx = (s.size.x - p.x) * ix
+            let ay = (-s.size.y - p.y) * iy
+            let by = (s.size.y - p.y) * iy
+            let az = (-s.size.z - p.z) * iz
+            let bz = (s.size.z - p.z) * iz
+            let t0 = std.f32.max(std.f32.max(std.f32.min(ax, bx), std.f32.min(ay, by)), std.f32.min(az, bz))
+            let t1 = std.f32.min(std.f32.min(std.f32.max(ax, bx), std.f32.max(ay, by)), std.f32.max(az, bz))
+            if t0 > t1 || t1 < 0.0 { FAR } else if t0 > 0.0 { t0 } else { t1 }
+        }
+        .Ball => {
+            let b = p.dot(q)
+            let k = b * b - p.dot(p) + s.size.x * s.size.x
+            if k < 0.0 { return FAR }
+            let e = k.sqrt()
+            if -b - e > 0.0 { -b - e } else if -b + e > 0.0 { -b + e } else { FAR }
+        }
+        .Tube => tube(p, q, s.size, false, limit),
+        .Arch => tube(p, q, s.size, true, limit),
+    }
+}
+
+priv fn tube(p: Vec3, q: Vec3, size: Vec3, half: bool, limit: f32) -> f32 {
+    let best = limit
+    let found = false
+    let a = q.x * q.x + q.y * q.y
+    let b = p.x * q.x + p.y * q.y
+    let c = p.x * p.x + p.y * p.y
+    if a > 0.00000001 {
+        // Both walls, near side and far side.
+        for k in 0u32..2u32 {
+            let r = if k == 0u32 { size.y } else { size.x }
+            if r <= 0.0 { continue }
+            let e = b * b - a * (c - r * r)
+            if e < 0.0 { if k == 0u32 { return FAR }; continue }
+            let root = e.sqrt()
+            for t in [(-b - root) / a, (-b + root) / a] {
+                if t > 0.0 && t < best && (p.z + q.z * t).abs() <= size.z && (!half || p.y + q.y * t >= 0.0) { best = t; found = true }
+            }
+        }
+    }
+    if q.z.abs() > 0.0000001 {
+        for end in [-size.z, size.z] {
+            let t = (end - p.z) / q.z
+            if t > 0.0 && t < best {
+                let x = p.x + q.x * t
+                let y = p.y + q.y * t
+                let rr = x * x + y * y
+                if rr <= size.y * size.y && rr >= size.x * size.x && (!half || y >= 0.0) { best = t; found = true }
+            }
+        }
+    }
+    if found { best } else { FAR }
+}
+
+priv fn facing(s: Solid, l: Vec3) -> Vec3 {
+    let n = match s.shape {
+        .Block => {
+            let x = s.size.x - l.x.abs()
+            let y = s.size.y - l.y.abs()
+            let z = s.size.z - l.z.abs()
+            if x <= y && x <= z { vec3(std.f32.signum(l.x), 0.0, 0.0) } else if y <= z { vec3(0.0, std.f32.signum(l.y), 0.0) } else { vec3(0.0, 0.0, std.f32.signum(l.z)) }
+        }
+        .Ball => l.times(1.0 / s.size.x),
+        _ => {
+            let r = (l.x * l.x + l.y * l.y).sqrt()
+            let end = s.size.z - l.z.abs()
+            let wall = std.f32.min((s.size.y - r).abs(), if s.size.x > 0.0 { (r - s.size.x).abs() } else { FAR })
+            if end < wall { vec3(0.0, 0.0, std.f32.signum(l.z)) } else if r > 0.0 { vec3(l.x / r, l.y / r, 0.0) } else { vec3(0.0, 0.0, 1.0) }
+        }
+    }
+    s.frame.u.times(n.x).add(s.frame.v.times(n.y)).add(s.frame.w.times(n.z))
+}
+
+/// The first surface along a unit direction, closer than `limit`. The normal faces the ray.
+pub fn World.cast(w: World, o: Vec3, d: Vec3, limit: f32) -> Option<Hit> {
+    if w.nodes.is_empty() { return .None }
+    let inv = vec3(safe(d.x), safe(d.y), safe(d.z))
+    let best = limit
+    let found = 0u32
+    let any = false
+    let stack = [0u32; 64]
+    let top = 1u64
+    let nodes = w.nodes.view_of()
+    let solids = w.solids.view_of()
+    while top > 0u64 {
+        top -= 1u64
+        let n = nodes[stack[top].to_u64()]
+        if enters(n, o, inv, best) >= FAR { continue }
+        if n.count > 0u32 {
+            for i in n.first..n.first + n.count {
+                let t = meet(solids[i.to_u64()], o, d, best)
+                if t < best && t > 0.0005 { best = t; found = i; any = true }
+            }
+            continue
+        }
+        let a = enters(nodes[n.first.to_u64()], o, inv, best)
+        let b = enters(nodes[n.first.to_u64() + 1u64], o, inv, best)
+        // Nearer child last, so that it is searched first.
+        if a <= b {
+            if b < FAR { stack[top] = n.first + 1u32; top += 1u64 }
+            if a < FAR { stack[top] = n.first; top += 1u64 }
+        } else {
+            if a < FAR { stack[top] = n.first; top += 1u64 }
+            stack[top] = n.first + 1u32
+            top += 1u64
+        }
+    }
+    if !any { return .None }
+    let s = solids[found.to_u64()]
+    let r = o.add(d.times(best)).sub(s.at)
+    let local = vec3(r.dot(s.frame.u), r.dot(s.frame.v), r.dot(s.frame.w))
+    let n = facing(s, local)
+    .Some(Hit { range: best, normal: if n.dot(d) > 0.0 { n.times(-1.0) } else { n }, solid: found, local })
+}

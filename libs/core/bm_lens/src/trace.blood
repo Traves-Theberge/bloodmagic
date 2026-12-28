@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lens
+
+// Sequential ray tracing through spheres. A ray meets the surfaces in order, or in reverse when it
+// runs back towards the subject.
+
+/// A point and a unit direction.
+@derive(Copy)
+pub struct Ray { pub x: f64, pub y: f64, pub z: f64, pub dx: f64, pub dy: f64, pub dz: f64 }
+
+/// How a ray left the lens, or what stopped it.
+@derive(Copy, Eq)
+pub enum End { Through, Rim, Blades, Reflected, Missed }
+
+/// A surface at one wavelength, with the index on both sides.
+@derive(Copy)
+pub struct Face { pub x: f64, pub curve: f64, pub reach: f64, pub before: f64, pub after: f64, pub iris: bool }
+
+/// The lens at one wavelength.
+pub struct Train { pub faces: Vec<Face>, pub film: f64, pub iris: u64 }
+
+pub fn Lens.train(l: Lens, wave: f64) -> Train {
+    let faces: Vec<Face> = Vec.with_capacity(l.surfaces.len())
+    let x = l.front
+    let n = 1.0
+    for s in l.surfaces {
+        let next = if s.glass is .Some(g) { g.index(wave) } else { 1.0 }
+        faces.push(Face { x, curve: s.curve, reach: if s.iris { std.f64.min(l.open, s.reach) } else { s.reach }, before: n, after: next, iris: s.iris })
+        n = next
+        x += s.gap
+    }
+    Train { faces: move faces, film: l.end(), iris: l.iris() }
+}
+
+/// Snell's law for unit vectors. `n` is the normal on the side the ray comes from, so that
+/// `d . n < 0`, and `ratio` the index there over the index behind. Nothing for total reflection.
+pub fn refract(d: [f64; 3], n: [f64; 3], ratio: f64) -> Option<[f64; 3]> {
+    let c = -(d[0] * n[0] + d[1] * n[1] + d[2] * n[2])
+    let k = 1.0 - ratio * ratio * (1.0 - c * c)
+    if k < 0.0 { return .None }
+    let m = ratio * c - k.sqrt()
+    .Some([ratio * d[0] + m * n[0], ratio * d[1] + m * n[1], ratio * d[2] + m * n[2]])
+}
+
+/// Distance along the ray to the face, or nothing if it passes by.
+pub fn Face.reach_of(f: Face, r: Ray) -> Option<f64> {
+    let px = r.x - f.x
+    let a = f.curve * (px * px + r.y * r.y + r.z * r.z) - 2.0 * px
+    let b = r.dx - f.curve * (px * r.dx + r.y * r.dy + r.z * r.dz)
+    let k = b * b - f.curve * a
+    if k < 0.0 { return .None }
+    let q = b + std.f64.copysign(k.sqrt(), r.dx)
+    if std.f64.abs(q) < 1e-14 { return .None }
+    .Some(a / q)
+}
+
+/// Take a ray to a face and through it. `r` is left on the face when it is stopped there.
+/// Without `clip` the glass has no rim and the iris no blades.
+pub fn Face.cross(f: Face, mut r: Ray, clip: bool) -> End {
+    let .Some(t) = f.reach_of(r) else { return .Missed }
+    r.x += t * r.dx
+    r.y += t * r.dy
+    r.z += t * r.dz
+    if clip && r.y * r.y + r.z * r.z > f.reach * f.reach * (1.0 + 1e-12) { return if f.iris { .Blades } else { .Rim } }
+    if f.before == f.after { return .Through }
+    let on = r.dx > 0.0
+    let side = if on { -1.0 } else { 1.0 }
+    let n = [side * (1.0 - f.curve * (r.x - f.x)), -side * f.curve * r.y, -side * f.curve * r.z]
+    let .Some(d) = refract([r.dx, r.dy, r.dz], n, if on { f.before / f.after } else { f.after / f.before }) else { return .Reflected }
+    r.dx = d[0]
+    r.dy = d[1]
+    r.dz = d[2]
+    .Through
+}
+
+/// Trace from face `from` to face `to`, both included. Counts down when `to < from`.
+pub fn Train.run(t: Train, mut r: Ray, from: u64, to: u64, clip: bool = true) -> End {
+    let i = from
+    loop {
+        let e = t.faces[i].cross(mut r, clip)
+        if e != .Through { return e }
+        if i == to { return .Through }
+        if to > from { i += 1 } else { i -= 1 }
+    }
+}
+
+/// Trace the whole lens towards the film, or from the film out to the subject.
+pub fn Train.through(t: Train, mut r: Ray, clip: bool = true) -> End {
+    let last = t.faces.len() - 1u64
+    if r.dx > 0.0 { t.run(mut r, 0u64, last, clip) } else { t.run(mut r, last, 0u64, clip) }
+}
+
+/// The ray where it crosses the plane at `x`.
+pub fn Ray.to(r: Ray, x: f64) -> Ray {
+    let t = (x - r.x) / r.dx
+    Ray { x, y: r.y + t * r.dy, z: r.z + t * r.dz, ..r }
+}
+
+/// A ray from one point towards another.
+pub fn Ray.towards(x: f64, y: f64, z: f64, tx: f64, ty: f64, tz: f64) -> Ray {
+    let (a, b, c) = (tx - x, ty - y, tz - z)
+    let n = (a * a + b * b + c * c).sqrt()
+    Ray { x, y, z, dx: a / n, dy: b / n, dz: c / n }
+}
+
+/// First-order optics. Positions are on the lens axis, in the lens's own coordinates.
+@derive(Copy)
+pub struct Order {
+    /// Effective focal length.
+    pub focal: f64
+    /// Where parallel light meets, from the last vertex: the back focus.
+    pub back: f64
+    pub entrance: f64
+    pub entrance_radius: f64
+    pub exit: f64
+    pub exit_radius: f64
+}
+
+pub fn Order.stop_number(o: Order) -> f64 { std.f64.abs(o.focal) / (2.0 * o.entrance_radius) }
+
+/// `y = a y + b nu`, `nu = c y + d nu`.
+@derive(Copy)
+struct Matrix { a: f64, b: f64, c: f64, d: f64 }
+
+/// The paraxial matrix of the faces from `from` up to `to`, without the space after the last.
+fn Train.matrix(t: Train, from: u64, to: u64) -> Matrix {
+    let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0 }
+    for i in from..to {
+        let f = t.faces[i]
+        if i > from {
+            let s = (f.x - t.faces[i - 1].x) / f.before
+            m = Matrix { a: m.a + s * m.c, b: m.b + s * m.d, ..m }
+        }
+        let p = (f.after - f.before) * f.curve
+        m = Matrix { c: m.c - p * m.a, d: m.d - p * m.b, ..m }
+    }
+    m
+}
+
+pub fn Train.order(t: Train) -> Order {
+    let n = t.faces.len()
+    let all = t.matrix(0u64, n)
+    let stop = t.faces[t.iris]
+    let first = t.faces[0]
+    let last = t.faces[n - 1]
+    let (entrance, er) = if t.iris == 0u64 { (stop.x, stop.reach) } else {
+        let m = t.matrix(0u64, t.iris)
+        let s = stop.x - t.faces[t.iris - 1].x
+        let (a, b) = (m.a + s * m.c, m.b + s * m.d)
+        (first.x + b / a, stop.reach / std.f64.abs(a))
+    }
+    let (exit, xr) = if t.iris + 1u64 == n { (stop.x, stop.reach) } else {
+        let m = t.matrix(t.iris + 1, n)
+        let s = t.faces[t.iris + 1].x - stop.x
+        let (b, d) = (m.a * s + m.b, m.c * s + m.d)
+        (last.x - b / d, stop.reach / std.f64.abs(d))
+    }
+    Order { focal: -1.0 / all.c, back: -all.a / all.c, entrance, entrance_radius: er, exit, exit_radius: xr }
+}

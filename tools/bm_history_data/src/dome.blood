@@ -1,0 +1,120 @@
+namespace bm_history_data
+
+const USGS:str="https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip"
+const ORIGINAL:str="9a26b1fd071ee1d7148fa416d7e2a5ffc1741902e9e002c501ec4a848f188c2f"
+const MODELS:str="8045de9602c0b7aec0775267bb0de976a345c2524949f1eb06ba69b5f5da5187"
+
+@derive(std.Json)
+struct Flight {date:str,id:str,spacing:u64,valid:u64}
+@derive(std.Json)
+struct Dome {
+    format:u64=1,epsg:u64=26910,vertical:u64=5703,n:u64=481,
+    west:u64=562160,north:u64=5116600,step:u64=2,base:u64=1900,
+    frames:Vec<Flight>=[]
+    limits:Vec<u32>
+    archive:bm_survey_pair.Members=bm_survey_pair.Members {}
+}
+@derive(std.Json)
+struct Profile {date:str,heights:Vec<u16>}
+
+// USGS OFR 2008–1169, supplemental_DEM_info.doc. The September 2000
+// survey only has month precision because the two source dates disagree.
+fn flights() -> Vec<(str,str)> {
+    [
+        ("2000-09","msh00_83.e00"),
+        ("2004-10-04","msh104_83.e00"),
+        ("2004-10-11","msh1011_83.e00"),
+        ("2004-10-13","msh1013_83.e00"),
+        ("2004-11-04","msh1104_83.e00"),
+        ("2004-11-29","msh1129_83.e00"),
+        ("2004-12-11","msh1211_83.e00"),
+        ("2005-01-03","msh13_83.e00"),
+        ("2005-02-01","msh0201_83.e00"),
+        ("2005-02-21","msh221_83.e00"),
+        ("2005-03-10","msh310_83.e00"),
+        ("2005-04-19","msh419_83.e00"),
+        ("2005-06-15","msh615_83.e00"),
+        ("2005-07-14","msh714_83.e00"),
+        ("2005-08-10","msh810_83.e00"),
+        ("2005-09-01","msh91_83.e00"),
+        ("2005-09-20","msh920_83.e00"),
+        ("2005-10-24","msh1024_83.e00"),
+        ("2005-12-15","msh1215_83.e00"),
+        ("2006-02-09","msh209_83.e00"),
+        ("2006-04-18","msh418_83.e00"),
+        ("2006-05-30","msh530_83.e00"),
+        ("2006-08-18","msh818_83.e00"),
+        ("2006-10-21","msh1021_83.e00"),
+        ("2006-12-06","msh126_83.e00"),
+        ("2007-04-20","msh420_83.e00"),
+        ("2007-07-05","msh705_83.e00")
+    ]
+}
+
+fn Dome.encode(mut d:Dome,dem:Dem,date:str,name:str,mut raw:[u8]) -> Profile fails {Rejected} {
+    let step=if d.frames.is_empty() {10u64} else {2u64}
+    let n=d.n
+    if dem.step!=step.to_f64() || raw.len!=2*n*n {fail Rejected {why:"Unexpected grid for ${name}."}}
+    let valid=0u64
+    let q=Vec.filled(n*n,0u16)
+    for y in 0u64..n {
+        let north=(d.north-y*d.step).to_f64()
+        for x in 0u64..n {
+            let k=y*n+x
+            if dem.sample((d.west+x*d.step).to_f64(),north) is .Some(h) {
+                let v=std.f64.round((h-d.base.to_f64())*100.0)
+                if v<1.0 || v>65535.0 {fail Rejected {why:"Height outside the stored range."}}
+                q[k]=v.to_u64().to_u16()
+                // Union of all acquisition dates, in stored centimetres.
+                // These 21 by 21 sample blocks keep the camera registered
+                // while only the requested dates have reached the viewer.
+                let tile=y/21*23+x/21
+                let r=d.limits[tile]
+                let low=r>>16u32
+                let high=r&65535
+                let z=q[k].to_u32()
+                let a=if low==0 || z<low {z} else {low}
+                let b=if z>high {z} else {high}
+                d.limits[tile]=(a<<16u32)|b
+                valid+=1
+            }
+            let delta=q[k]
+            if x>0 {delta=delta.wrapping_sub(q[k-1])}
+            if y>0 {delta=delta.wrapping_sub(q[k-n])}
+            if x>0 && y>0 {delta=delta.wrapping_add(q[k-n-1])}
+            raw[k]=(delta&255).to_u8()
+            raw[n*n+k]=(delta>>8u16).to_u8()
+        }
+    }
+    d.frames.push(Flight {date:date.clone(),id:name.clone(),spacing:step,valid})
+    let heights:Vec<u16>=[]
+    for i in 0u64..97 {heights.push(q[264*n+5*i])}
+    Profile {date:date.clone(),heights:move heights}
+}
+
+fn Build.dome(b:Build) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Rejected,std.sys.IoError} {
+    let file="${b.cache}/MSH_DEMs.zip"
+    let fresh=!std.sys.Fs.exists(file)?
+    let zip=if fresh {b.fetch(USGS,32000000)?} else {std.sys.Fs.read(file)?}
+    if digest(zip)!=ORIGINAL {fail Rejected {why:"Unexpected USGS archive. Check MSH_DEMs.zip."}}
+    if fresh {std.sys.Fs.write_atomic(file,zip)?}
+    let d=Dome {limits:Vec.filled(23*23,0u32)}
+    let rows="[\n"
+    let sources=flights()
+    let stride=2*d.n*d.n
+    let raw=Vec.filled(stride*sources.len(),0u8)
+    for i in 0u64..sources.len() {
+        let (date,name)=sources[i]
+        let year=date[0..4]
+        let bytes=member(zip,"MSH_DEMs/year${year}DEM/${name}")?
+        let dem=grid(bytes)?
+        let p=d.encode(dem,date,name,mut raw[stride*i..stride*(i+1)])?
+        if i!=0 {rows.push(",\n")}
+        rows.push("  ")
+        rows.push(std.json.encode(p))
+    }
+    rows.push("\n]\n")
+    d.archive=b.archive("dome",raw,stride,MODELS)?
+    b.text("dome.json","${std.json.encode_pretty(d)}\n")?
+    b.text("section.json",rows)?
+}

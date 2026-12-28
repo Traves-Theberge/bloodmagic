@@ -128,17 +128,17 @@ pub fn step_patchbay(dt_s: f32) -> u32 {
 }`
   },
   {
-    id: 9, title: "bm_lidar", cat: 1, layer: "Viz & Showcase",
-    desc: "Real-time volumetric point-cloud radar sweep with acoustic ping decay and depth heatmaps.",
-    memory: "16 KB BSS / 11.9 KB WASM", targets: "Metal + WebGPU WGSL",
+    id: 9, title: "bm_site_scan", cat: 1, layer: "Viz & Showcase",
+    desc: "A panoramic laser scanner with beam spread, range noise and lost returns, and a comparison that finds what moved between two sweeps.",
+    memory: "10.9 MB a sweep", targets: "WebGPU WGSL + processor",
     showcaseId: "lidar_scan",
-    code: `// bm_lidar — volumetric radar sweep & point-cloud decay solver
-@export("step_lidar")
-pub fn step_lidar(dt_s: f32) -> u32 {
-    // 360-deg beam sweep, surface echo scatter & phosphor decay buffer
-    // Zero heap allocations, 0 WASM imports, 11.9 KB freestanding WASM
-    advance_radar_sweep(dt_s)
-}`
+    code: `// bm_site_scan: sweep a place twice and mark what disagrees
+let raster = bm_site_scan.sixteenth()
+let first = bm_site_scan.Sweep.new(raster, station, 0.0, 1u32)
+let later = bm_site_scan.Sweep.new(raster, station, 0.0, 2u32)
+while first.advance(before) is .Some(_) {}
+while later.advance(after) is .Some(_) {}
+for col in 0u32..raster.cols { let _ = later.compare(first, col, false, mut space) }`
   },
   {
     id: 10, title: "bm_lighting", cat: 2, layer: "GPU & Type",
@@ -218,15 +218,18 @@ const SHOWCASES = [
   {
     id: "lidar_scan",
     cmdId: 9,
-    name: "LidarScan",
-    primitive: "bm_lidar",
-    wasmSize: "11.9 KB",
-    wasmBytes: "12,142 B",
-    gpuMs: "0.41 ms",
-    wgslLines: "lidar.wgsl (28 KB)",
+    name: "LiDAR Scan",
+    primitive: "bm_site_scan",
+    wasmSize: "1.0 MB",
+    wasmBytes: "1.0 MB",
+    wgslLines: "Two sweeps of a dark hall",
+    summary: "Two sweeps of a dark hall",
+    metrics: [["Sweep", "2.7 M points"], ["Export", "CSV · Picture"]],
+    preview: "./covers/lidar_scan.webp",
     href: "./web_lidar_scan/",
-    tagline: "Real-time volumetric point-cloud radar sweep with acoustic ping decay and WebGPU depth shaders.",
-    guarantees: "caps: [] · 0 WASM imports · 16 KB BSS slab"
+    tagline: "A laser sweeps a hall with no light. Compare each sweep with the first and see what has moved.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_site_scan`
   },
   {
     id: "nodegraph_studio",
@@ -257,22 +260,18 @@ const SHOWCASES = [
   {
     id: "optics_glass",
     cmdId: 10,
-    name: "Optics Glass",
-    primitive: "bm_optics",
-    wasmSize: "13.6 KB",
-    wasmBytes: "13,892 B",
-    gpuMs: "0.35 ms",
-    wgslLines: "bm_optics.wgsl (36 KB)",
+    name: "Lens Bench",
+    primitive: "bm_lens + bm_gpu_plan",
+    wasmSize: "1.1 MB",
+    wasmBytes: "1.1 MB",
+    wgslLines: "A lens cut open, and its picture",
+    summary: "A lens cut open, and its picture",
+    metrics: [["Lenses", "Four prescriptions"], ["Export", "Picture"]],
+    preview: "./covers/optics_glass.webp",
     href: "./web_optics_glass/",
-    tagline: "Single-source WGSL liquid-glass refraction, chromatic dispersion & specular caustics compiled via bnaga to Metal, SPIR-V, HLSL & WebGPU.",
-    guarantees: "caps: [] · 0 WASM imports · 4 KB BSS slab",
-    code: `// bm_optics — single-source WGSL -> Metal/SPIR-V/HLSL/WebGPU liquid glass
-@export("step_optics")
-pub fn step_optics(dt_s: f32) -> u32 {
-    // Updates refractive IOR, dispersion, Fresnel rim & lens spring trajectory
-    // 13.6 KB freestanding Blood WASM, 0 imports, identical shader on all GPUs
-    step_optics_impl(dt_s)
-}`
+    tagline: "Move the glass of a real photographic lens and watch the rays, the focus and the photograph follow.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test lens_bench`
   },
   {
     id: "code_canvas",
@@ -639,18 +638,18 @@ let frame = deck.lift(a, b, .Frame)`
   {
     id: "film_render",
     cmdId: 53,
-    name: "Film Render Studio",
-    tag: "NLE / SPRINGS / RASTER / CAPTIONS",
-    primitive: "bm_film_timeline + bm_motion_spring + bm_frame_render + bm_subtitle_caption",
-    wasmSize: "24.8 KB",
-    wasmBytes: "25,392 B",
-    gpuMs: "0.72 ms",
-    wgslLines: "29.97 DF NLE + Closed-Form Springs + Live 160x100 RGBA8 Raster + Karaoke VTT",
+    name: "Grading Room",
+    primitive: "bm_grade + bm_film_timeline + bm_gpu_plan",
+    wasmSize: "1.9 MB",
+    wasmBytes: "1.9 MB",
+    wgslLines: "A short film to grade, print and cut",
+    summary: "A short film to grade, print and cut",
+    metrics: [["Shots", "Four, traced live"], ["Export", "CDL, cube, EDL"]],
+    preview: "./covers/film_render.webp",
     href: "./web_film_render/",
-    tagline: "Programmable motion-film engine: SMPTE 29.97 DF/60fps NLE & precomps, analytical springs & Catmull-Rom choreography, live 2D SDF RGBA8 rasterizer w/ FNV-1a locks & broadcast karaoke captions.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.72 ms Metal",
-    code: `// web_film_render — zero-import NLE + Springs + Raster + Captions
-set_mode(2); step_studio(0.016);`
+    tagline: "Grade a short film that is traced as you watch, print it on film stock, and cut it.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test grading_room`
   },
   {
     id: "audio_master",
@@ -671,18 +670,18 @@ set_mode(0); step_studio(0.016);`
   {
     id: "sigint_sdr",
     cmdId: 60,
-    name: "SIGINT SDR & RF Bus Studio",
-    tag: "I/Q WATERFALL / COSTAS / ADS-B-AIS / FEC-BUS",
-    primitive: "bm_sdr_iq + bm_rf_demod + bm_adsb_ais + bm_rf_channel + bm_rf_dsp + bm_fec_codec + bm_ble_gatt + bm_can_bus",
-    wasmSize: "30.4 KB",
-    wasmBytes: "31,134 B",
-    gpuMs: "0.79 ms",
-    wgslLines: "I/Q DDC/CIC/PSD Waterfall + QPSK/16-QAM Costas + Redacted ADS-B/AIS + RF Link, FEC & Bus",
+    name: "Night Receiver",
+    primitive: "bm_short_wave",
+    wasmSize: "1.1 MB",
+    wasmBytes: "1.1 MB",
+    wgslLines: "A short-wave band at night",
+    summary: "A short-wave band at night",
+    metrics: [["Listen", "AM, SSB, CW, FM"], ["Files", "I/Q in and out"]],
+    preview: "./covers/sigint_sdr.webp",
     href: "./web_sigint_sdr/",
-    tagline: "SIGINT SDR, RF DSP & bus protocols: cu8/cs16/cf32 DDC+CIC+Welch waterfall, BPSK/QPSK/16-QAM/CPFSK + Costas lock, Mode-S CRC-24 1-bit repair + AIS !AIVDM (framing-only, redacted), Fresnel/ITU-R link budget, RS/Viterbi FEC, BLE GATT & CAN-FD/DBC.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.79 ms Metal",
-    code: `// web_sigint_sdr — zero-import SDR I/Q + Costas + ADS-B/AIS (framing-only) + RF Link
-set_mode(0); step_studio(0.016);`
+    tagline: "Tune by hand through a band at night and hear what the waterfall shows. Measure a signal, record the band or open an I/Q file.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_short_wave`
   },
   {
     id: "physics_sim",
@@ -839,15 +838,16 @@ set_mode(0); step_studio(0.016);`
     id: "history_studio",
     cmdId: 77,
     name: "Survey History",
-    primitive: "bm_map_time + bm_map_topo",
-    wasmSize: "7.4 KB",
-    wasmBytes: "7,606 B",
+    primitive: "bm_history_studio + bm_history_view",
+    wasmSize: "2.00 MiB",
+    wasmBytes: "2,098,135 B",
+    preview: "./covers/history_studio.webp",
     summary: "Dated surveys · Change detection",
     metrics: [["DEMs", "27"], ["Scenes", "7"]],
     wgslLines: "Elevation · Imagery · Plans",
     href: "./web_history_studio/",
     tagline: "Measure how the St. Helens dome grew, compare a season of satellite scenes or follow a device through construction. Open dated GeoTIFFs or Blueprint projects.",
-    guarantees: "0 WASM imports · 4K plates · GeoTIFF",
+    guarantees: "Native and WASM · Guided tours · 4K plates · GeoTIFF",
     code: `let before = bm_map_time.Acquisition {
     year: 2000u32, month: 9u32, day: 0u32
 }

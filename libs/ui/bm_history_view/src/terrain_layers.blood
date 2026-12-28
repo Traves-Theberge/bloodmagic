@@ -1,0 +1,111 @@
+namespace bm_history_view
+
+// The workbench paints an opaque ground before the survey, then adds
+// the probe, section and controls. Keep only the map between those steps.
+// The layers live with their source survey. A new dataset starts empty.
+@derive(Copy,Eq)
+enum TerrainPass {Settled,Divider,Preview}
+
+@derive(Eq)
+struct TerrainKey {
+    area:bm_folio.Rect
+    clip:bm_folio.Rect
+    view:View
+    preview:bool=false
+    ground:u32
+    density:f64
+    x:f32
+    y:f32
+    scale:f32
+    plan:bool
+    yaw:f64
+    pitch:f64
+    contour:f64
+    lines:bool
+    earlier:u64
+    later:u64
+    range:f64
+    limit:f64
+}
+
+struct TerrainLayer {
+    cut:f64=0.0
+    key:Option<TerrainKey>=.None
+    image:bm_folio.Layer=bm_folio.Layer.empty()
+}
+
+struct TerrainLayers {
+    large:bool=false
+    change:TerrainLayer=TerrainLayer {}
+    single:TerrainLayer=TerrainLayer {}
+    wipe:TerrainLayer=TerrainLayer {}
+}
+
+// A change to the divider alone exposes one strip of the other date.
+// Return the previous cut so the caller can repaint just that strip.
+fn TerrainLayer.show(s:TerrainLayer,mut c:bm_folio.Canvas,key:TerrainKey) -> Option<f64> {
+    let .Some(prev)=s.key else {return .None}
+    if prev!=key || !c.restore(s.image) {return .None}
+    .Some(s.cut)
+}
+
+fn TerrainLayer.save(mut s:TerrainLayer,c:bm_folio.Canvas,move key:TerrainKey,cut:f64) {
+    c.capture_into(key.clip,mut s.image)
+    s.key=.Some(move key)
+    s.cut=cut
+}
+
+fn Survey.key_for_field(m:Survey,c:bm_folio.Canvas,f:SurveyFrame,density:f64,ground:u32) -> TerrainKey {
+    let cam=f.camera
+    let compare=m.view==.Change
+    // The visible pair keeps these ordinals when the timeline expands.
+    let dates=m.series.ordinals() ?? (m.pair.a,m.pair.b)
+    TerrainKey {area:f.area,clip:c.scissor(),view:m.view,ground,density,x:cam.x,y:cam.y,scale:cam.scale,plan:f.plan,
+        yaw:m.pose.yaw,pitch:m.pose.pitch,contour:m.scale.contour,lines:m.contours,
+        earlier:if m.view==.Single {0u64} else {dates.0},later:dates.1,
+        range:if compare {m.scale.range} else {0.0},limit:if compare {m.pair.threshold} else {0.0}}
+}
+
+fn Survey.background(mut m:Survey,mut c:bm_folio.Canvas,mut depth:bm_relief.Depth,f:SurveyFrame,
+                     density:f64,motion:TerrainPass,ground:u32) {
+    let moving=motion!=.Settled
+    if motion==.Preview || m.series.kind!=.Surface {
+        let _=m.draw(mut c,mut depth,f,density,moving)
+        return
+    }
+    let key=m.key_for_field(c,f,density,ground)
+    key.preview=moving
+    // Keep at most 12 MiB of pixels. A high-density screen can reuse the
+    // last view for probe and label changes. Larger plates draw directly.
+    let pixels=key.clip.w*key.clip.h
+    if pixels<1.0 || pixels>3145728.0 {
+        m.terrain=TerrainLayers {}
+        let _=m.draw(mut c,mut depth,f,density,moving)
+        return
+    }
+    let large=pixels>1048576.0
+    if large!=m.terrain.large {m.terrain=TerrainLayers {large}}
+    let slot=if large {View.Change} else {m.view}
+    let hit=match slot {
+        .Single=>m.terrain.single.show(mut c,key),
+        .Wipe=>m.terrain.wipe.show(mut c,key),
+        .Change=>m.terrain.change.show(mut c,key)
+    }
+    let divider=if m.view==.Wipe {m.cut(f.area)} else {0.0}
+    if hit is .Some(cut) {
+        if cut==divider {return}
+        let x=std.f64.min(cut,divider)
+        let strip=bm_folio.rect(x,key.clip.y,std.f64.abs(cut-divider),key.clip.h)
+        let .Some(span)=crop(strip,key.clip) else {return}
+        let _=c.clip(span)
+        c.fill(span,ground)
+    }
+    let ok=m.draw(mut c,mut depth,f,density,moving)
+    let _=c.clip(key.clip)
+    if !ok {return}
+    match slot {
+        .Single=>m.terrain.single.save(c,move key,divider),
+        .Wipe=>m.terrain.wipe.save(c,move key,divider),
+        .Change=>m.terrain.change.save(c,move key,divider)
+    }
+}

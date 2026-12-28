@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+priv fn wg_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for s in 0u64..limit {
+        let ok = true
+        for k in 0u64..needle.len() {
+            if hay.byte(s + k) != needle.byte(k) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn wg_rect_overlaps(a: OmniRect, b: OmniRect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+test "1. OperatorMode OmniCanvas keeps neutral overview glare and existing semantics" {
+    let rig = SwivelChairRig.new()
+    rig.mode = .OmniCanvas
+    assert !rig.is_in_primary()
+    assert !rig.is_in_inspect()
+    assert match rig.primary_panel_id() { .None => true, _ => false }
+    assert std.f32.abs(rig.glass_glare_factor() - GLARE_FREE_SWIVEL) <= 1.0e-5f32
+    rig.step(0.05f32)
+    assert std.f32.abs(rig.glass_glare_factor() - GLARE_FREE_SWIVEL) <= 1.0e-5f32
+    assert rig.swipe_next(5u32)
+    assert rig.is_in_primary()
+    assert match rig.primary_panel_id() { .Some(1u32) => true, _ => false }
+    rig.mode = .OmniCanvas
+    rig.exit_primary_to_arc()
+    assert rig.mode == .SwivelFree
+}
+
+test "2. WorkspaceGrid default layout, bounds, and PanelKindId roundtrip" {
+    let grid = WorkspaceGrid.default_security_layout()
+    assert grid.panel_count() == 5u64
+    assert grid.active_panel_id == 0u32
+    assert grid.next_panel_id == 5u32
+    assert grid.panels[0u64].kind == .Blueprint && grid.panels[0u64].coord.col == -2i32 && grid.panels[0u64].coord.row == 0i32 && grid.panels[0u64].active
+    assert grid.panels[1u64].kind == .Schematic && grid.panels[1u64].coord.col == -1i32
+    assert grid.panels[2u64].kind == .Health && grid.panels[2u64].coord.col == 0i32
+    assert grid.panels[3u64].kind == .Cameras && grid.panels[3u64].coord.col == 1i32
+    assert grid.panels[4u64].kind == .Logs && grid.panels[4u64].coord.col == 2i32 && grid.panels[4u64].coord.row == 0i32
+
+    assert GridCoord.new(GRID_MIN_COL, GRID_MIN_ROW).in_bounds()
+    assert GridCoord.new(GRID_MAX_COL, GRID_MAX_ROW).in_bounds()
+    assert !GridCoord.new(GRID_MIN_COL - 1i32, 0i32).in_bounds()
+    assert !GridCoord.new(0i32, GRID_MAX_ROW + 1i32).in_bounds()
+    assert match PanelKindId.from_str(PanelKindId.as_str(.AssetList)) { .Some(.AssetList) => true, _ => false }
+    assert match PanelKindId.from_str("missing") { .None => true, _ => false }
+    assert PanelKindId.default_title(.Telemetry) == "Telemetry"
+}
+
+test "3. WorkspaceGrid spawn explicit, spiral auto-place, occupied error, and max limit" {
+    let grid = WorkspaceGrid.default_security_layout()
+    assert match grid.spawn_panel(.Spectrum, "RF", .Some(GridCoord.new(0i32, 0i32))) {
+        .Err(.CoordOccupied) => true,
+        _ => false,
+    }
+    assert match grid.spawn_panel(.Spectrum, "RF", .Some(GridCoord.new(9i32, 0i32))) {
+        .Err(.CoordOutOfBounds) => true,
+        _ => false,
+    }
+    let id_auto = match grid.spawn_panel(.Spectrum, "", .None) {
+        .Ok(id) => id,
+        .Err(_) => { assert false; 0u32 }
+    }
+    assert id_auto == 5u32
+    assert grid.panels[5u64].title == "Spectrum"
+    assert std.f64.abs(grid.panels[5u64].coord.col.to_f64()) + std.f64.abs(grid.panels[5u64].coord.row.to_f64()) == 1.0f64
+
+    let id_exp = match grid.spawn_panel(.Telemetry, "Bus", .Some(GridCoord.new(3i32, 2i32))) {
+        .Ok(id) => id,
+        .Err(_) => { assert false; 0u32 }
+    }
+    assert id_exp == 6u32
+    assert GridCoord.eq(grid.panels[6u64].coord, GridCoord.new(3i32, 2i32))
+
+    let count = grid.panel_count()
+    while count < MAX_WORKSPACE_PANELS {
+        assert match grid.spawn_panel(.Custom, "Extra", .None) { .Ok(_) => true, _ => false }
+        count += 1u64
+    }
+    assert grid.panel_count() == MAX_WORKSPACE_PANELS
+    assert match grid.spawn_panel(.Custom, "Overflow", .None) {
+        .Err(.MaxPanelsReached) => true,
+        _ => false,
+    }
+}
+
+test "4. WorkspaceGrid move, atomic swap, clamp, close neighbor focus shift, and last-panel guard" {
+    let grid = WorkspaceGrid.default_security_layout()
+    // Move out-of-bounds clamps to edge (3, 2).
+    assert match grid.move_panel(0u32, 10i32, 10i32) {
+        .Ok(c) => GridCoord.eq(c, GridCoord.new(3i32, 2i32)),
+        _ => false,
+    }
+    // Swap panel 1 (-1, 0) with panel 2 (0, 0).
+    assert match grid.move_panel(1u32, 0i32, 0i32) {
+        .Ok(c) => GridCoord.eq(c, GridCoord.new(0i32, 0i32)),
+        _ => false,
+    }
+    assert GridCoord.eq(grid.panels[2u64].coord, GridCoord.new(-1i32, 0i32))
+
+    // Move panel 0 next to panel 2 so closing active panel 0 shifts focus to nearest Manhattan neighbor.
+    assert match grid.move_panel(0u32, -2i32, 0i32) { .Ok(_) => true, _ => false }
+    assert match grid.close_panel(0u32) {
+        .Ok(new_active) => new_active == 2u32,
+        _ => false,
+    }
+    assert grid.panel_count() == 4u64
+    assert match grid.close_panel(999u32) { .Err(.PanelNotFound) => true, _ => false }
+
+    assert match grid.close_panel(1u32) { .Ok(_) => true, _ => false }
+    assert match grid.close_panel(3u32) { .Ok(_) => true, _ => false }
+    assert match grid.close_panel(4u32) { .Ok(_) => true, _ => false }
+    assert grid.panel_count() == 1u64
+    assert match grid.close_panel(2u32) {
+        .Err(.LastPanelRequired) => true,
+        _ => false,
+    }
+}
+
+test "5. WorkspaceGrid 4-way navigation across a 2D cluster" {
+    let grid = WorkspaceGrid.default_security_layout()
+    let id_up = match grid.spawn_panel(.Telemetry, "Top", .Some(GridCoord.new(0i32, -1i32))) { .Ok(v) => v, _ => { assert false; 0u32 } }
+    let id_down_offset = match grid.spawn_panel(.AssetList, "DownOff", .Some(GridCoord.new(1i32, 1i32))) { .Ok(v) => v, _ => { assert false; 0u32 } }
+    let id_down_far = match grid.spawn_panel(.Spectrum, "DownFar", .Some(GridCoord.new(0i32, 2i32))) { .Ok(v) => v, _ => { assert false; 0u32 } }
+
+    assert match grid.neighbor_in_dir(2u32, .Left) { .Some(1u32) => true, _ => false }
+    assert match grid.neighbor_in_dir(2u32, .Right) { .Some(3u32) => true, _ => false }
+    assert match grid.neighbor_in_dir(2u32, .Up) { .Some(id) => id == id_up, _ => false }
+    // Exact axis alignment (0, 2) must win over closer off-axis (1, 1).
+    assert match grid.neighbor_in_dir(2u32, .Down) { .Some(id) => id == id_down_far, _ => false }
+    assert match grid.neighbor_in_dir(id_down_offset, .Down) { .Some(id) => id == id_down_far, _ => false }
+    assert match grid.neighbor_in_dir(id_down_far, .Down) { .None => true, _ => false }
+    assert match grid.neighbor_in_dir(0u32, .Left) { .None => true, _ => false }
+    assert match grid.neighbor_in_dir(4u32, .Right) { .None => true, _ => false }
+}
+
+test "6. 3D arc bounds, Omni projection non-overlap, and hit-testing" {
+    let grid = WorkspaceGrid.default_security_layout()
+    let _p1 = match grid.spawn_panel(.AssetList, "TL", .Some(GridCoord.new(GRID_MIN_COL, GRID_MIN_ROW))) { .Ok(v) => v, _ => 0u32 }
+    let _p2 = match grid.spawn_panel(.Telemetry, "BR", .Some(GridCoord.new(GRID_MAX_COL, GRID_MAX_ROW))) { .Ok(v) => v, _ => 0u32 }
+
+    for i in 0u64..grid.panels.len() {
+        let (yaw, pitch) = grid.project_to_3d_arc(grid.panels[i])
+        assert std.f32.is_finite(yaw) && yaw >= NECK_MIN_YAW_RAD && yaw <= NECK_MAX_YAW_RAD
+        assert std.f32.is_finite(pitch) && pitch >= NECK_MIN_PITCH_RAD && pitch <= NECK_MAX_PITCH_RAD
+    }
+    for i in 0u64..grid.panels.len() {
+        let ri = grid.project_to_omni_rect(grid.panels[i], 1280.0f32, 720.0f32, 10.0f32, 0.0f32, 0.0f32)
+        assert std.f32.is_finite(ri.x) && std.f32.is_finite(ri.y) && ri.w > 0.0f32 && ri.h > 0.0f32
+        for j in (i + 1u64)..grid.panels.len() {
+            let rj = grid.project_to_omni_rect(grid.panels[j], 1280.0f32, 720.0f32, 10.0f32, 0.0f32, 0.0f32)
+            assert !wg_rect_overlaps(ri, rj)
+        }
+    }
+
+    let r0 = grid.project_to_omni_rect(grid.panels[0u64], 1280.0f32, 720.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert match grid.omni_hit_test(r0.close_x, r0.close_y, 1280.0f32, 720.0f32, 1.0f32, 0.0f32, 0.0f32) {
+        .CloseBtn(0u32) => true,
+        _ => false,
+    }
+    assert match grid.omni_hit_test(r0.x + r0.w * 0.25f32, r0.y + r0.h * 0.5f32, 1280.0f32, 720.0f32, 1.0f32, 0.0f32, 0.0f32) {
+        .Panel(0u32) => true,
+        _ => false,
+    }
+    let empty_dummy = WorkspacePanel {
+        id: 99u32,
+        kind: .Custom,
+        title: "Dummy",
+        coord: GridCoord.new(0i32, 1i32),
+        closable: true,
+        active: false,
+    }
+    let re = grid.project_to_omni_rect(empty_dummy, 1280.0f32, 720.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert match grid.omni_hit_test(re.x + re.w * 0.5f32, re.y + re.h * 0.5f32, 1280.0f32, 720.0f32, 1.0f32, 0.0f32, 0.0f32) {
+        .EmptyCell(c) => GridCoord.eq(c, GridCoord.new(0i32, 1i32)),
+        _ => false,
+    }
+    assert match grid.omni_hit_test(9999.0f32, 9999.0f32, 1280.0f32, 720.0f32, 1.0f32, 0.0f32, 0.0f32) {
+        .None => true,
+        _ => false,
+    }
+}
+
+test "7. SwipeTransition2D axis lock, cooldown, and smoothstep progress" {
+    let st = SwipeTransition2D.new()
+    // Horizontal dominates so vertical component is ignored while locked.
+    assert match st.feed_delta(24.0f32, 10.0f32, 16.0f32) { .None => true, _ => false }
+    assert st.axis == .Horizontal
+    assert match st.feed_delta(0.0f32, 100.0f32, 16.0f32) { .None => true, _ => false }
+    assert match st.feed_delta(22.0f32, 0.0f32, 16.0f32) { .Some(.Right) => true, _ => false }
+    // Cooldown suppresses immediate follow-up flick.
+    assert match st.feed_delta(60.0f32, 0.0f32, 16.0f32) { .None => true, _ => false }
+    for _i in 0u32..20u32 { st.step(0.02f32) }
+    // Vertical swipe after cooldown.
+    assert match st.feed_delta(2.0f32, -50.0f32, 0.0f32) { .Some(.Up) => true, _ => false }
+
+    st.begin_swipe(0u32, 1u32, .Down)
+    assert st.active && st.axis == .Vertical && st.progress == 0.0f32
+    let prev = 0.0f32
+    for _i in 0u32..16u32 {
+        st.step(0.02f32)
+        assert st.progress >= prev && st.progress <= 1.0f32
+        prev = st.progress
+    }
+    assert !st.active && std.f32.abs(st.progress - 1.0f32) <= 1.0e-5f32
+}
+
+test "8. CommandModalState fuzzy ranking, selection movement, and open/close" {
+    let modal = CommandModalState.new()
+    assert !modal.is_open && modal.filtered.len() == 16u64
+    modal.open()
+    assert modal.is_open
+    modal.set_query("logs")
+    assert modal.filtered.len() >= 1u64
+    assert match modal.selected_command() {
+        .Some(c) => c.kind == .SpawnPanel(.Logs),
+        _ => false,
+    }
+    modal.set_query("omni")
+    assert match modal.selected_command() {
+        .Some(c) => c.kind == .ToggleOmni,
+        _ => false,
+    }
+    modal.set_query("zzzz")
+    assert modal.filtered.len() == 0u64
+    assert match modal.selected_command() { .None => true, _ => false }
+    modal.move_selection(1i32)
+    assert modal.selected_idx == 0u64
+    modal.set_query("SPWN")
+    assert modal.filtered.len() >= 2u64
+    let first_id = match modal.selected_command() { .Some(c) => c.id, _ => "" }
+    modal.move_selection(1i32)
+    let second_id = match modal.selected_command() { .Some(c) => c.id, _ => "" }
+    assert first_id != second_id
+    modal.move_selection(-1i32)
+    assert match modal.selected_command() { .Some(c) => c.id == first_id, _ => false }
+    modal.close()
+    assert !modal.is_open && modal.query == ""
+}
+
+test "9. WorkspaceGrid deterministic FNV-1a-64 digest and JSON escaping" {
+    let g1 = WorkspaceGrid.default_security_layout()
+    let g2 = WorkspaceGrid.default_security_layout()
+    assert match g1.spawn_panel(.Custom, "Cam \"A\" \\ B\nLine2", .Some(GridCoord.new(0i32, -1i32))) { .Ok(_) => true, _ => false }
+    assert match g2.spawn_panel(.Custom, "Cam \"A\" \\ B\nLine2", .Some(GridCoord.new(0i32, -1i32))) { .Ok(_) => true, _ => false }
+    let d1 = g1.workspace_digest_fnv1a64()
+    let d2 = g2.workspace_digest_fnv1a64()
+    assert d1 == d2 && d1 != 0u64
+    let j1 = g1.render_workspace_json()
+    let j2 = g2.render_workspace_json()
+    assert j1 == j2
+    assert wg_contains(j1, "\"title\":\"Cam \\\"A\\\" \\\\ B\\nLine2\"")
+    assert wg_contains(j1, "\"digest_fnv1a64\":\"")
+    assert match g2.move_panel(0u32, -3i32, 0i32) { .Ok(_) => true, _ => false }
+    assert g2.workspace_digest_fnv1a64() != d1
+}

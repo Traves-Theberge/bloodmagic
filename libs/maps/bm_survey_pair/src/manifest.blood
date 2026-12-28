@@ -1,0 +1,100 @@
+namespace bm_survey_pair
+
+@derive(std.Json)
+struct Layer {
+    id:str
+    date:str
+    valid:u64
+    spacing:f64=0.0
+    utc:str=""
+    snow:Option<u64>=.None
+}
+
+@derive(std.Json)
+struct Manifest {
+    format:u32
+    n:u64
+    base:f64=0.0
+    west:f64
+    north:f64
+    epsg:u32
+    step:f64
+    vertical:u32=0
+    frames:Vec<Layer>
+    archive:Members=Members {}
+    limits:Vec<u32>=[]
+}
+
+fn Manifest.grid(m:Manifest) -> Grid {
+    Grid {n:m.n,step:m.step,epsg:m.epsg,vertical:m.vertical,west:m.west,north:m.north}
+}
+
+fn Manifest.image(m:Manifest) -> bool {m.epsg==32610}
+
+fn Manifest.stride(m:Manifest) -> u64 {m.n*m.n*(if m.image() {4u64} else {2u64})}
+
+fn Manifest.indexed(m:Manifest) -> bool {
+    !m.archive.offsets.is_empty() || !m.archive.checksums.is_empty()
+}
+
+fn manifest(index:[u8],kind:Kind) -> Manifest fails {Issue} {
+    if index.len>65536 {fail Issue.Source}
+    let .Ok(m)=try std.json.decode_bytes<Manifest>(index) else {fail Issue.Source}
+    let count=m.frames.len()
+    if m.format!=1 || (m.indexed() && !m.archive.valid(count)) {fail Issue.Source}
+    if kind==.Surface {
+        if count!=27 || m.n!=481 || m.step!=2.0 || m.epsg!=26910 || m.vertical!=5703 ||
+            m.base!=1900.0 || m.west!=562160.0 || m.north!=5116600.0 {fail Issue.Source}
+        if !m.limits.is_empty() && !valid_blocks(m.limits) {fail Issue.Source}
+    } else if count!=7 || m.n!=768 || m.step!=10.0 || !m.image() || m.vertical!=0 ||
+        m.west!=558865.0 || m.north!=5120015.0 {fail Issue.Source}
+    if m.grid().samples(count) is .None {fail Issue.Grid}
+    let last=0u32
+    for i in 0u64..count {
+        let f=m.frames[i]
+        let stamp=check_date(f.date,last)?
+        last=stamp.days.last
+        if f.id.len>128 || f.id=="" {fail Issue.Source}
+        if f.valid==0 || f.valid>m.n*m.n {fail Issue.Coverage}
+        if m.image() {
+            let .Some(ice)=f.snow else {fail Issue.Source}
+            if !f.utc.starts_with(f.date) || f.date.len!=10 || ice>f.valid {fail Issue.Source}
+        } else if f.spacing!=(if i==0 {10.0} else {2.0}) {fail Issue.Source}
+    }
+    move m
+}
+
+// One low and one high centimetre code per block of the 481² grid.
+// Zero marks a block outside the coverage of every survey.
+fn valid_blocks(limits:[u32]) -> bool {
+    if limits.len!=23*23 {return false}
+    let found=false
+    for value in limits {
+        if value==0 {continue}
+        let low=value>>16u32
+        if low==0 || low>(value&65535) {return false}
+        found=true
+    }
+    found
+}
+
+@derive(Copy)
+struct Levels {low:f64=1.0e9f64,high:f64= -1.0e9f64}
+
+fn Manifest.decode(m:Manifest,i:u64,raw:[u8],mut levels:Levels) -> Observation fails {Issue} {
+    let f=m.frames[i]
+    let stamp=check_date(f.date,0)?
+    if m.image() {return unpack_image(raw,m.n,move stamp,f)?}
+    restore(raw,m.n,m.base,move stamp,f,mut levels)?
+}
+
+fn Manifest.series(m:Manifest,move frames:Vec<Observation>,levels:Levels) -> Series {
+    let grid=m.grid()
+    if m.image() {
+        return Series {kind:.Image,grid:move grid,frames:move frames,high:255.0,datum:"RGB",
+            title:"St. Helens",detail:"Sentinel-2",credit:"Contains modified Copernicus Sentinel data 2024"}
+    }
+    Series {kind:.Surface,grid:move grid,frames:move frames,low:levels.low,high:levels.high,
+        title:"St. Helens",detail:"Lava dome",credit:"USGS  /  OFR 2008–1169",datum:"NAVD88",
+        reference:"https://doi.org/10.3133/ofr20081169"}
+}

@@ -1,5 +1,3 @@
-// The same PMTiles index serves vector basemaps, field imagery and the byte
-// inspector. Clip requests to the intersection of viewport and coverage.
 import {PMTiles,collect,tileId} from "./pmtiles.js";
 import {mercator,geographic,HALF,WORLD} from "./survey.js";
 import {clamp} from "./cartography.js";
@@ -17,37 +15,11 @@ export const sources={
 export const formats=[null,["MVT","mvt","application/vnd.mapbox-vector-tile"],["PNG","png","image/png"],
   ["JPEG","jpg","image/jpeg"],["WebP","webp","image/webp"],["AVIF","avif","image/avif"]];
 
-export function tileForId(id){
-  if(!Number.isSafeInteger(id)||id<0||id>=(4**27-1)/3)return null;
-  let z=0;
-  while(id>=(4**(z+1)-1)/3)z++;
-  let index=id-(4**z-1)/3,x=0,y=0;
-  for(let s=1;s<2**z;s*=2){
-    const a=Math.floor(index/2)&1,b=(index&1)^a;
-    if(!b){
-      if(a){x=s-1-x;y=s-1-y;}
-      [x,y]=[y,x];
-    }
-    x+=a*s;y+=b*s;index=Math.floor(index/4);
-  }
-  return {z,x,y,id,key:z+"/"+x+"/"+y};
-}
-
-export function xyz(v){
-  const input=v.trim(),parts=input.split(/[ /,]+/);
-  if(!parts.every(s=>/^\d+$/.test(s)))return null;
-  if(parts.length===1)return tileForId(Number(input));
-  if(parts.length!==3)return null;
-  const [z,x,y]=parts.map(Number);
-  try{return {z,x,y,key:z+"/"+x+"/"+y,id:tileId(z,x,y)};}catch{return null;}
-}
-
 export function world([lon,lat]){
   const [x,y]=mercator(lon,lat);
   return [(x+HALF)/WORLD,(HALF-y)/WORLD];
 }
 export const ll=([x,y])=>geographic(x*WORLD-HALF,HALF-y*WORLD);
-export const tileCentre=({z,x,y})=>ll([(x+.5)/2**z,(y+.5)/2**z]);
 
 export class Camera{
   constructor(header){
@@ -150,14 +122,6 @@ export async function openArchive(source,signal){
   if(!meta||typeof meta!=="object")throw Error("Invalid PMTiles metadata");
   const wasm=h.type===1?await vectorModule():null;
   return {pm,h,meta,source,wasm};
-}
-
-export function archiveURL(raw){
-  const u=new URL(raw);
-  if(u.username||u.password||(u.protocol!=="https:"&&!(u.protocol==="http:"&&["localhost","127.0.0.1","[::1]"].includes(u.hostname)))){
-    throw Error("Use an HTTPS URL or local server without embedded credentials.");
-  }
-  return u.href;
 }
 
 async function rasterBitmap(bytes,type){

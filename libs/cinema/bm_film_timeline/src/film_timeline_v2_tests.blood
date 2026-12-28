@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MIT
+namespace bm_film_timeline
+
+priv fn ft2t_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn ft2t_must_str(bs: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push_byte(bs[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn ft2t_expect_err(res: Result<TimelineV2Report, FilmTimelineV2Error>, expected: FilmTimelineV2Error) {
+    assert match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn ft2t_clean_spec() -> TimelineV2Spec {
+    let r = FrameRate.fps_24()
+    let spec = TimelineV2Spec.new(r)
+    spec.add_shot(TimelineV2Shot.new(1u64, "reel_a", "Open", 0i64, 48i64, r))
+    spec.add_shot(TimelineV2Shot.new(2u64, "reel_b", "Mid", 48i64, 48i64, r))
+    spec.add_shot(TimelineV2Shot.new(3u64, "reel_c", "Close", 96i64, 24i64, r))
+    spec.add_audio_cue(TimelineV2AudioCue.new(
+        10u64, "vo_1", "Host", 48i64, 48i64, r, -14.2f64, -1.8f64, 6i64, 10i64, false,
+    ))
+    spec.add_audio_cue(TimelineV2AudioCue.new(
+        11u64, "sfx_1", "Tail", 96i64, 24i64, r, -13.5f64, -1.2f64, 0i64, 16i64, false,
+    ))
+    move spec
+}
+
+test "film_timeline v2 1: clean timeline passes video continuity, audio loudness/headroom, J/L cuts, and runtime summary" {
+    let lim = TimelineV2Limits.default()
+    let rep = match audit_film_timeline_v2("pilot-cut-v2", ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert rep.passed
+    assert rep.video.video_ok
+    assert rep.video.shot_count == 3u64
+    assert rep.video.valid_shot_count == 3u64
+    assert rep.video.gap_count == 0u64
+    assert rep.video.overlap_count == 0u64
+    assert rep.video.zero_duration_count == 0u64
+    assert rep.video.negative_duration_count == 0u64
+    assert rep.video.video_end_frame == 120u64
+    assert rep.audio.audio_ok
+    assert rep.audio.active_cue_count == 2u64
+    assert rep.audio.loudness_violation_count == 0u64
+    assert rep.audio.true_peak_violation_count == 0u64
+    assert rep.audio.j_cut_excess_count == 0u64
+    assert rep.audio.l_cut_excess_count == 0u64
+    assert rep.audio.max_j_cut_frames_seen == 6u64
+    assert rep.audio.max_l_cut_frames_seen == 16u64
+    assert rep.audio.audio_end_frame == 136u64
+    assert rep.summary.timebase_ok
+    assert rep.summary.runtime_budget_ok
+    assert rep.summary.continuity_ok
+    assert rep.summary.total_frames == 136u64
+    assert rep.summary.total_runtime_ms == 5667u64
+    assert rep.summary.cut_count == 2u64
+    assert rep.summary.contiguous_cut_count == 2u64
+    assert rep.summary.cut_continuity_bps == 10000u64
+    assert ft2_is_valid_sha256_hex(rep.digest_sha256)
+}
+
+test "film_timeline v2 2: detects gap, nested overlap, zero/negative duration, overflow, loudness, true-peak, J/L-cut, and rate mismatch" {
+    let r24 = FrameRate.fps_24()
+    let r30 = FrameRate.fps_30()
+    let bad_rate = FrameRate { num: 24u64, den: 1u64, drop_frame: true }
+    let spec = TimelineV2Spec.new(r24)
+    spec.add_shot(TimelineV2Shot.new(1u64, "a", "S1", 10i64, 100i64, r24))
+    spec.add_shot(TimelineV2Shot.new(2u64, "b", "Nested", 20i64, 20i64, r24))
+    spec.add_shot(TimelineV2Shot.new(3u64, "c", "NestedOv", 50i64, 30i64, r30))
+    spec.add_shot(TimelineV2Shot.new(4u64, "d", "GapAfter", 125i64, 15i64, r24))
+    spec.add_shot(TimelineV2Shot.new(5u64, "e", "Zero", 140i64, 0i64, r24))
+    spec.add_shot(TimelineV2Shot.new(6u64, "f", "Neg", 140i64, -5i64, bad_rate))
+    spec.add_shot(TimelineV2Shot.new(7u64, "g", "OvEnd", FT2_I64_MAX - 2i64, 10i64, r24))
+
+    let z = 0.0f64
+    spec.add_audio_cue(TimelineV2AudioCue.new(
+        20u64, "vo", "LoudClip", 10i64, 30i64, r24, -10.5f64, -0.2f64, 60i64, 55i64, false,
+    ))
+    spec.add_audio_cue(TimelineV2AudioCue.new(
+        21u64, "sfx", "UnderflowNegL", 4i64, 20i64, r30, z / z, -2.0f64, 10i64, -3i64, false,
+    ))
+    spec.add_audio_cue(TimelineV2AudioCue.new(
+        22u64, "bed", "MutedQuiet", 0i64, 10i64, r24, -40.0f64, -30.0f64, 0i64, 0i64, true,
+    ))
+    spec.add_audio_cue(TimelineV2AudioCue.new(
+        23u64, "ov", "SpanOv", FT2_I64_MAX - 1i64, 10i64, r24, -14.0f64, -1.5f64, 0i64, 0i64, false,
+    ))
+
+    let lim = TimelineV2Limits.default()
+    lim.max_runtime_ms = 2000u64
+    let rep = match audit_film_timeline_v2("defect-cut", spec, lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep.passed
+    assert !rep.video.video_ok
+    assert rep.video.leading_gap_frames == 10u64
+    assert rep.video.gap_count == 2u64
+    assert rep.video.total_gap_frames == 25u64
+    assert rep.video.max_gap_frames == 15u64
+    assert rep.video.overlap_count == 2u64
+    assert rep.video.total_overlap_frames == 50u64
+    assert rep.video.zero_duration_count == 1u64
+    assert rep.video.negative_duration_count == 1u64
+    assert rep.video.span_overflow_count == 1u64
+    assert !rep.audio.audio_ok
+    assert rep.audio.active_cue_count == 3u64
+    assert rep.audio.loudness_violation_count == 1u64
+    assert rep.audio.non_finite_loudness_count == 1u64
+    assert rep.audio.true_peak_violation_count == 1u64
+    assert rep.audio.min_headroom_db < 0.0f64
+    assert rep.audio.j_cut_excess_count == 1u64
+    assert rep.audio.l_cut_excess_count == 1u64
+    assert rep.audio.l_cut_negative_count == 1u64
+    assert rep.audio.audio_start_overflow
+    assert rep.audio.span_overflow_count == 1u64
+    assert !rep.summary.timebase_ok
+    assert rep.summary.invalid_rate_count == 1u64
+    assert rep.summary.rate_mismatch_count == 2u64
+    assert !rep.summary.runtime_budget_ok
+    assert !rep.summary.continuity_ok
+}
+
+test "film_timeline v2 3: rejects invalid limits, host paths, control bytes, empty input, bad rate, bad digest, and schema mismatch" {
+    let lim = TimelineV2Limits.default()
+    ft2t_expect_err(audit_film_timeline_v2("", ft2t_clean_spec(), lim), .InvalidLabel)
+    ft2t_expect_err(audit_film_timeline_v2("/Users/alice/cut.otio", ft2t_clean_spec(), lim), .HostPathForbidden)
+    ft2t_expect_err(audit_film_timeline_v2("file:///etc/passwd", ft2t_clean_spec(), lim), .HostPathForbidden)
+    ft2t_expect_err(audit_film_timeline_v2("C:\\Temp\\reel.edl", ft2t_clean_spec(), lim), .HostPathForbidden)
+    ft2t_expect_err(audit_film_timeline_v2(ft2t_must_str([97u8, 0x00u8, 98u8]), ft2t_clean_spec(), lim), .ControlByte)
+    ft2t_expect_err(audit_film_timeline_v2(ft2t_must_str([97u8, 0x7fu8, 98u8]), ft2t_clean_spec(), lim), .ControlByte)
+    ft2t_expect_err(audit_film_timeline_v2(ft2t_must_str([97u8, 0xc2u8, 0x85u8, 98u8]), ft2t_clean_spec(), lim), .ControlByte)
+
+    let host_shot_spec = TimelineV2Spec.new(FrameRate.fps_24())
+    host_shot_spec.add_shot(TimelineV2Shot.new(1u64, "/home/editor/clip.mov", "Open", 0i64, 24i64, FrameRate.fps_24()))
+    ft2t_expect_err(audit_film_timeline_v2("ok", host_shot_spec, lim), .HostPathForbidden)
+
+    ft2t_expect_err(audit_film_timeline_v2("ok", TimelineV2Spec.new(FrameRate.fps_24()), lim), .EmptyInput)
+    ft2t_expect_err(audit_film_timeline_v2("ok", TimelineV2Spec.new(FrameRate { num: 0u64, den: 1u64, drop_frame: false }), lim), .InvalidFrameRate)
+
+    let bad_shots = TimelineV2Limits.default()
+    bad_shots.max_shots = 0u64
+    ft2t_expect_err(audit_film_timeline_v2("ok", ft2t_clean_spec(), bad_shots), .InvalidLimits)
+
+    let bad_tp = TimelineV2Limits.default()
+    bad_tp.max_true_peak_dbtp = 0.5f64
+    ft2t_expect_err(audit_film_timeline_v2("ok", ft2t_clean_spec(), bad_tp), .InvalidLimits)
+
+    let bad_nan = TimelineV2Limits.default()
+    let z = 0.0f64
+    bad_nan.target_lufs = z / z
+    ft2t_expect_err(audit_film_timeline_v2("ok", ft2t_clean_spec(), bad_nan), .NonFiniteInput)
+
+    let bad_dig = match audit_film_timeline_v2("ok", ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_dig.digest_sha256 = "bad-digest"
+    assert match render_film_timeline_v2_receipt_json(bad_dig) { .Err(.InvalidDigest) => true, _ => false }
+
+    let bad_schema = match audit_film_timeline_v2("ok", ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_schema.schema = "bm.film_timeline.audit.v1"
+    assert match render_film_timeline_v2_receipt_json(bad_schema) { .Err(.SchemaMismatch) => true, _ => false }
+
+    let bad_host = match audit_film_timeline_v2("ok", ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_host.label = "/tmp/timeline.json"
+    assert match render_film_timeline_v2_receipt_json(bad_host) { .Err(.HostPathForbidden) => true, _ => false }
+
+    let bad_ctrl = match audit_film_timeline_v2("ok", ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_ctrl.label = ft2t_must_str([97u8, 0x0au8, 98u8])
+    assert match render_film_timeline_v2_receipt_json(bad_ctrl) { .Err(.ControlByte) => true, _ => false }
+}
+
+test "film_timeline v2 4: strict JSON escaping incl C0/DEL/C1/U+2028/U+2029 and 2x byte-exact determinism" {
+    let esc_buf = std.bytes.Bytes.new()
+    ft2_push_json_str_strict(
+        mut esc_buf,
+        ft2t_must_str([
+            0x22u8, 0x5cu8, 0x08u8, 0x0cu8, 0x0au8, 0x0du8, 0x09u8,
+            0x01u8, 0x7fu8, 0xc2u8, 0x85u8, 0xe2u8, 0x80u8, 0xa8u8, 0xe2u8, 0x80u8, 0xa9u8,
+        ]),
+    )
+    let esc_str = match ft2_bytes_to_str(esc_buf) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert ft2_str_eq(esc_str, "\"\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u007f\\u0085\\u2028\\u2029\"")
+
+    let lim = TimelineV2Limits.default()
+    let lbl = ft2t_must_str([99u8, 0x22u8, 0x5cu8, 0xe2u8, 0x80u8, 0xa8u8, 0xe2u8, 0x80u8, 0xa9u8, 116u8])
+    let r1 = match audit_film_timeline_v2(lbl, ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r2 = match audit_film_timeline_v2(lbl, ft2t_clean_spec(), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert ft2_str_eq(r1.digest_sha256, r2.digest_sha256)
+    assert r1.digest_fnv1a64 == r2.digest_fnv1a64
+    let j1 = match render_film_timeline_v2_receipt_json(r1) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let j2 = match render_film_timeline_v2_receipt_json(r2) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert ft2_str_eq(j1, j2)
+    assert ft2t_contains(j1, "\"schema\":\"bm.film_timeline.audit.v2\"")
+    assert ft2t_contains(j1, "\"label\":\"c\\\"\\\\\\u2028\\u2029t\"")
+    assert ft2t_contains(j1, "\"digest_sha256\":\"")
+    assert ft2t_contains(j1, "\"digest_fnv1a64\":\"")
+    assert ft2t_contains(j1, "\"passed\":true")
+}

@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+pub const GRID_MIN_COL: i32 = -3i32
+pub const GRID_MAX_COL: i32 = 3i32
+pub const GRID_MIN_ROW: i32 = -2i32
+pub const GRID_MAX_ROW: i32 = 2i32
+pub const MAX_WORKSPACE_PANELS: u64 = 16u64
+pub const OMNI_MIN_ZOOM: f32 = 0.25f32
+pub const OMNI_MAX_ZOOM: f32 = 1.5f32
+
+priv const WG_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const WG_FNV64_PRIME: u64 = 0x100000001b3u64
+priv const WG_MAX_TITLE_BYTES: u64 = 256u64
+priv const WG_GRID_COLS_F: f32 = 7.6f32
+priv const WG_GRID_ROWS_F: f32 = 5.6f32
+priv const WG_GUTTER_FRAC: f32 = 0.14f32
+priv const WG_ARC_YAW_STEP: f32 = 0.42f32
+priv const WG_ARC_PITCH_STEP: f32 = -0.24f32
+priv const WG_B_QUOTE: u8 = 34u8
+priv const WG_B_MINUS: u8 = 45u8
+priv const WG_B_RBRACE: u8 = 125u8
+
+@derive(Copy, Eq, Show)
+pub struct GridCoord {
+    pub col: i32,
+    pub row: i32,
+}
+
+pub fn GridCoord.new(col: i32, row: i32) -> GridCoord {
+    GridCoord { col: col, row: row }
+}
+
+pub fn GridCoord.in_bounds(c: GridCoord) -> bool {
+    c.col >= GRID_MIN_COL && c.col <= GRID_MAX_COL && c.row >= GRID_MIN_ROW && c.row <= GRID_MAX_ROW
+}
+
+pub fn GridCoord.eq(a: GridCoord, b: GridCoord) -> bool {
+    a.col == b.col && a.row == b.row
+}
+
+@derive(Copy, Eq, Show)
+pub enum SwipeDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SwipeAxis {
+    None,
+    Horizontal,
+    Vertical,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelKindId {
+    Blueprint,
+    Schematic,
+    Health,
+    Cameras,
+    Logs,
+    AssetList,
+    Spectrum,
+    Telemetry,
+    Custom,
+}
+
+pub fn PanelKindId.as_str(kind: PanelKindId) -> str {
+    match kind {
+        .Blueprint => "blueprint",
+        .Schematic => "schematic",
+        .Health => "health",
+        .Cameras => "cameras",
+        .Logs => "logs",
+        .AssetList => "asset_list",
+        .Spectrum => "spectrum",
+        .Telemetry => "telemetry",
+        .Custom => "custom",
+    }
+}
+
+pub fn PanelKindId.from_str(name: str) -> Option<PanelKindId> {
+    if name == "blueprint" { return .Some(.Blueprint) }
+    if name == "schematic" { return .Some(.Schematic) }
+    if name == "health" { return .Some(.Health) }
+    if name == "cameras" { return .Some(.Cameras) }
+    if name == "logs" { return .Some(.Logs) }
+    if name == "asset_list" { return .Some(.AssetList) }
+    if name == "spectrum" { return .Some(.Spectrum) }
+    if name == "telemetry" { return .Some(.Telemetry) }
+    if name == "custom" { return .Some(.Custom) }
+    .None
+}
+
+pub fn PanelKindId.default_title(kind: PanelKindId) -> str {
+    match kind {
+        .Blueprint => "Blueprint",
+        .Schematic => "Schematic",
+        .Health => "Health",
+        .Cameras => "Cameras",
+        .Logs => "Logs",
+        .AssetList => "Asset List",
+        .Spectrum => "Spectrum",
+        .Telemetry => "Telemetry",
+        .Custom => "Custom",
+    }
+}
+
+pub struct WorkspacePanel {
+    pub id: u32,
+    pub kind: PanelKindId,
+    pub title: str,
+    pub coord: GridCoord,
+    pub closable: bool,
+    pub active: bool,
+}
+
+@derive(Copy, Show)
+pub struct OmniRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub close_x: f32,
+    pub close_y: f32,
+    pub close_r: f32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OmniHit {
+    Panel(u32),
+    CloseBtn(u32),
+    EmptyCell(GridCoord),
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceGridError {
+    MaxPanelsReached,
+    CoordOutOfBounds,
+    CoordOccupied,
+    PanelNotFound,
+    PanelNotClosable,
+    LastPanelRequired,
+    NoOpenCell,
+    InvalidTitle,
+}
+
+pub fn WorkspaceGridError.code(err: WorkspaceGridError) -> str {
+    match err {
+        .MaxPanelsReached => "max_panels_reached",
+        .CoordOutOfBounds => "coord_out_of_bounds",
+        .CoordOccupied => "coord_occupied",
+        .PanelNotFound => "panel_not_found",
+        .PanelNotClosable => "panel_not_closable",
+        .LastPanelRequired => "last_panel_required",
+        .NoOpenCell => "no_open_cell",
+        .InvalidTitle => "invalid_title",
+    }
+}
+
+pub struct WorkspaceGrid {
+    pub panels: Vec<WorkspacePanel>,
+    pub active_panel_id: u32,
+    pub next_panel_id: u32,
+}
+
+priv fn wg_abs_i32(v: i32) -> i32 {
+    if v < 0i32 { 0i32 - v } else { v }
+}
+
+priv fn wg_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn wg_find_panel_idx(grid: WorkspaceGrid, id: u32) -> Option<u64> {
+    for i in 0u64..grid.panels.len() {
+        if grid.panels[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wg_find_coord_idx(grid: WorkspaceGrid, coord: GridCoord) -> Option<u64> {
+    for i in 0u64..grid.panels.len() {
+        if GridCoord.eq(grid.panels[i].coord, coord) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wg_sync_active(mut grid: WorkspaceGrid) {
+    for i in 0u64..grid.panels.len() {
+        grid.panels[i].active = grid.panels[i].id == grid.active_panel_id
+    }
+}
+
+priv fn wg_spiral_open_cell(grid: WorkspaceGrid) -> Option<GridCoord> {
+    let max_dist = wg_abs_i32(GRID_MAX_COL) + wg_abs_i32(GRID_MAX_ROW)
+    let best: Option<GridCoord> = .None
+    for d in 0i32..(max_dist + 1i32) {
+        let best_row_abs = 1000i32
+        let best_col_abs = 1000i32
+        let row = GRID_MIN_ROW
+        while row <= GRID_MAX_ROW {
+            let col = GRID_MIN_COL
+            while col <= GRID_MAX_COL {
+                let ra = wg_abs_i32(row)
+                let ca = wg_abs_i32(col)
+                if ra + ca == d {
+                    let cand = GridCoord { col: col, row: row }
+                    if match wg_find_coord_idx(grid, cand) { .None => true, .Some(_) => false } {
+                        let better = match best {
+                            .None => true,
+                            .Some(cur) => {
+                                if ra != best_row_abs {
+                                    ra < best_row_abs
+                                } else if ca != best_col_abs {
+                                    ca < best_col_abs
+                                } else if row != cur.row {
+                                    row < cur.row
+                                } else {
+                                    col < cur.col
+                                }
+                            }
+                        }
+                        if better {
+                            best = .Some(cand)
+                            best_row_abs = ra
+                            best_col_abs = ca
+                        }
+                    }
+                }
+                col += 1i32
+            }
+            row += 1i32
+        }
+        if match best { .Some(_) => true, .None => false } {
+            return best
+        }
+    }
+    .None
+}
+
+priv fn wg_omni_params(vw: f32, vh: f32, zoom: f32, pan_x: f32, pan_y: f32) -> (f32, f32, f32, f32, f32) {
+    let w = if std.f32.is_finite(vw) && vw > 1.0f32 { vw } else { 1280.0f32 }
+    let h = if std.f32.is_finite(vh) && vh > 1.0f32 { vh } else { 720.0f32 }
+    let z = if std.f32.is_finite(zoom) {
+        std.f32.clamp(zoom, OMNI_MIN_ZOOM, OMNI_MAX_ZOOM)
+    } else {
+        1.0f32
+    }
+    let px = if std.f32.is_finite(pan_x) { pan_x } else { 0.0f32 }
+    let py = if std.f32.is_finite(pan_y) { pan_y } else { 0.0f32 }
+    (w, h, z, px, py)
+}
+
+priv fn wg_omni_cell_rect(
+    coord: GridCoord,
+    vw: f32,
+    vh: f32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> OmniRect {
+    let (svw, svh, z, px, py) = wg_omni_params(vw, vh, zoom, pan_x, pan_y)
+    let cell_w = svw / WG_GRID_COLS_F
+    let cell_h = svh / WG_GRID_ROWS_F
+    let rw = cell_w * (1.0f32 - WG_GUTTER_FRAC) * z
+    let rh = cell_h * (1.0f32 - WG_GUTTER_FRAC) * z
+    let cx = svw * 0.5f32 + (coord.col.to_f32() * cell_w + px) * z
+    let cy = svh * 0.5f32 + (coord.row.to_f32() * cell_h + py) * z
+    let x = cx - rw * 0.5f32
+    let y = cy - rh * 0.5f32
+    let min_dim = std.f32.min(rw, rh)
+    let close_r = std.f32.max(2.0f32, std.f32.min(12.0f32 * z, min_dim * 0.18f32))
+    let inset_x = std.f32.min(4.0f32 * z, rw * 0.05f32)
+    let inset_y = std.f32.min(4.0f32 * z, rh * 0.05f32)
+    OmniRect {
+        x: x,
+        y: y,
+        w: rw,
+        h: rh,
+        close_x: x + rw - close_r - inset_x,
+        close_y: y + close_r + inset_y,
+        close_r: close_r,
+    }
+}
+
+pub fn WorkspaceGrid.default_security_layout() -> WorkspaceGrid {
+    let panels: Vec<WorkspacePanel> = [
+        WorkspacePanel {
+            id: 0u32,
+            kind: .Blueprint,
+            title: "Blueprint",
+            coord: GridCoord { col: -2i32, row: 0i32 },
+            closable: true,
+            active: true,
+        },
+        WorkspacePanel {
+            id: 1u32,
+            kind: .Schematic,
+            title: "Schematic",
+            coord: GridCoord { col: -1i32, row: 0i32 },
+            closable: true,
+            active: false,
+        },
+        WorkspacePanel {
+            id: 2u32,
+            kind: .Health,
+            title: "Health",
+            coord: GridCoord { col: 0i32, row: 0i32 },
+            closable: true,
+            active: false,
+        },
+        WorkspacePanel {
+            id: 3u32,
+            kind: .Cameras,
+            title: "Cameras",
+            coord: GridCoord { col: 1i32, row: 0i32 },
+            closable: true,
+            active: false,
+        },
+        WorkspacePanel {
+            id: 4u32,
+            kind: .Logs,
+            title: "Logs",
+            coord: GridCoord { col: 2i32, row: 0i32 },
+            closable: true,
+            active: false,
+        },
+    ]
+    WorkspaceGrid {
+        panels: panels,
+        active_panel_id: 0u32,
+        next_panel_id: 5u32,
+    }
+}
+
+pub fn WorkspaceGrid.panel_count(grid: WorkspaceGrid) -> u64 {
+    grid.panels.len()
+}
+
+pub fn WorkspaceGrid.spawn_panel(
+    mut grid: WorkspaceGrid,
+    kind: PanelKindId,
+    title: str,
+    opt_coord: Option<GridCoord>,
+) -> Result<u32, WorkspaceGridError> {
+    if grid.panels.len() >= MAX_WORKSPACE_PANELS {
+        return .Err(.MaxPanelsReached)
+    }
+    if title.len() > WG_MAX_TITLE_BYTES {
+        return .Err(.InvalidTitle)
+    }
+    let coord = match opt_coord {
+        .Some(c) => {
+            if !c.in_bounds() {
+                return .Err(.CoordOutOfBounds)
+            }
+            if match wg_find_coord_idx(grid, c) { .Some(_) => true, .None => false } {
+                return .Err(.CoordOccupied)
+            }
+            c
+        }
+        .None => match wg_spiral_open_cell(grid) {
+            .Some(c) => c,
+            .None => { return .Err(.NoOpenCell) }
+        },
+    }
+    let final_title = if title.len() == 0u64 { kind.default_title() } else { title }
+    let id = grid.next_panel_id
+    grid.next_panel_id = grid.next_panel_id + 1u32
+    grid.panels.push(WorkspacePanel {
+        id: id,
+        kind: kind,
+        title: final_title,
+        coord: coord,
+        closable: true,
+        active: false,
+    })
+    .Ok(id)
+}
+
+pub fn WorkspaceGrid.close_panel(mut grid: WorkspaceGrid, id: u32) -> Result<u32, WorkspaceGridError> {
+    let idx = match wg_find_panel_idx(grid, id) {
+        .Some(i) => i,
+        .None => { return .Err(.PanelNotFound) }
+    }
+    if !grid.panels[idx].closable {
+        return .Err(.PanelNotClosable)
+    }
+    if grid.panels.len() <= 1u64 {
+        return .Err(.LastPanelRequired)
+    }
+    let removed_coord = grid.panels[idx].coord
+    let was_active = grid.active_panel_id == id
+    let kept: Vec<WorkspacePanel> = Vec.with_capacity<WorkspacePanel>(grid.panels.len() - 1u64)
+    for i in 0u64..grid.panels.len() {
+        if i != idx {
+            kept.push(WorkspacePanel {
+                id: grid.panels[i].id,
+                kind: grid.panels[i].kind,
+                title: grid.panels[i].title.clone(),
+                coord: grid.panels[i].coord,
+                closable: grid.panels[i].closable,
+                active: grid.panels[i].active,
+            })
+        }
+    }
+    grid.panels = kept
+    if was_active {
+        let best_id = grid.panels[0u64].id
+        let best_dist = wg_abs_i32(grid.panels[0u64].coord.col - removed_coord.col)
+            + wg_abs_i32(grid.panels[0u64].coord.row - removed_coord.row)
+        let best_row_d = wg_abs_i32(grid.panels[0u64].coord.row - removed_coord.row)
+        for i in 1u64..grid.panels.len() {
+            let p = grid.panels[i]
+            let dr = wg_abs_i32(p.coord.row - removed_coord.row)
+            let dc = wg_abs_i32(p.coord.col - removed_coord.col)
+            let dist = dc + dr
+            let better = if dist != best_dist {
+                dist < best_dist
+            } else if dr != best_row_d {
+                dr < best_row_d
+            } else {
+                p.id < best_id
+            }
+            if better {
+                best_id = p.id
+                best_dist = dist
+                best_row_d = dr
+            }
+        }
+        grid.active_panel_id = best_id
+    }
+    wg_sync_active(mut grid)
+    .Ok(grid.active_panel_id)
+}
+
+pub fn WorkspaceGrid.move_panel(
+    mut grid: WorkspaceGrid,
+    id: u32,
+    col: i32,
+    row: i32,
+) -> Result<GridCoord, WorkspaceGridError> {
+    let idx = match wg_find_panel_idx(grid, id) {
+        .Some(i) => i,
+        .None => { return .Err(.PanelNotFound) }
+    }
+    let dst = GridCoord {
+        col: wg_clamp_i32(col, GRID_MIN_COL, GRID_MAX_COL),
+        row: wg_clamp_i32(row, GRID_MIN_ROW, GRID_MAX_ROW),
+    }
+    let src = grid.panels[idx].coord
+    if GridCoord.eq(src, dst) {
+        return .Ok(dst)
+    }
+    match wg_find_coord_idx(grid, dst) {
+        .Some(other_idx) => {
+            grid.panels[other_idx].coord = src
+            grid.panels[idx].coord = dst
+        }
+        .None => {
+            grid.panels[idx].coord = dst
+        }
+    }
+    .Ok(dst)
+}
+
+pub fn WorkspaceGrid.neighbor_in_dir(grid: WorkspaceGrid, from_id: u32, dir: SwipeDir) -> Option<u32> {
+    let from_idx = match wg_find_panel_idx(grid, from_id) {
+        .Some(i) => i,
+        .None => { return .None }
+    }
+    let origin = grid.panels[from_idx].coord
+    let best_id: Option<u32> = .None
+    let best_perp = 1000i32
+    let best_prim = 1000i32
+    let best_tie = 0xffffffffu32
+    for i in 0u64..grid.panels.len() {
+        let p = grid.panels[i]
+        if p.id == from_id { continue }
+        let dc = p.coord.col - origin.col
+        let dr = p.coord.row - origin.row
+        let (ok, prim, perp) = match dir {
+            .Left => (dc < 0i32, 0i32 - dc, wg_abs_i32(dr)),
+            .Right => (dc > 0i32, dc, wg_abs_i32(dr)),
+            .Up => (dr < 0i32, 0i32 - dr, wg_abs_i32(dc)),
+            .Down => (dr > 0i32, dr, wg_abs_i32(dc)),
+        }
+        if !ok { continue }
+        let better = if perp != best_perp {
+            perp < best_perp
+        } else if prim != best_prim {
+            prim < best_prim
+        } else {
+            p.id < best_tie
+        }
+        if better {
+            best_id = .Some(p.id)
+            best_perp = perp
+            best_prim = prim
+            best_tie = p.id
+        }
+    }
+    best_id
+}
+
+pub fn WorkspaceGrid.project_to_3d_arc(_grid: WorkspaceGrid, panel: WorkspacePanel) -> (f32, f32) {
+    let yaw = std.f32.clamp(panel.coord.col.to_f32() * WG_ARC_YAW_STEP, NECK_MIN_YAW_RAD, NECK_MAX_YAW_RAD)
+    let pitch = std.f32.clamp(panel.coord.row.to_f32() * WG_ARC_PITCH_STEP, NECK_MIN_PITCH_RAD, NECK_MAX_PITCH_RAD)
+    (yaw, pitch)
+}
+
+pub fn WorkspaceGrid.project_to_omni_rect(
+    _grid: WorkspaceGrid,
+    panel: WorkspacePanel,
+    vw: f32,
+    vh: f32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> OmniRect {
+    wg_omni_cell_rect(panel.coord, vw, vh, zoom, pan_x, pan_y)
+}
+
+pub fn WorkspaceGrid.omni_hit_test(
+    grid: WorkspaceGrid,
+    px: f32,
+    py: f32,
+    vw: f32,
+    vh: f32,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+) -> OmniHit {
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) {
+        return .None
+    }
+    for i in 0u64..grid.panels.len() {
+        let p = grid.panels[i]
+        if p.closable {
+            let r = wg_omni_cell_rect(p.coord, vw, vh, zoom, pan_x, pan_y)
+            let dx = px - r.close_x
+            let dy = py - r.close_y
+            if dx * dx + dy * dy <= r.close_r * r.close_r {
+                return .CloseBtn(p.id)
+            }
+        }
+    }
+    for i in 0u64..grid.panels.len() {
+        let p = grid.panels[i]
+        let r = wg_omni_cell_rect(p.coord, vw, vh, zoom, pan_x, pan_y)
+        if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+            return .Panel(p.id)
+        }
+    }
+    let (svw, svh, z, panx, pany) = wg_omni_params(vw, vh, zoom, pan_x, pan_y)
+    let cell_w = svw / WG_GRID_COLS_F
+    let cell_h = svh / WG_GRID_ROWS_F
+    let fcol = ((px - svw * 0.5f32) / z - panx) / cell_w
+    let frow = ((py - svh * 0.5f32) / z - pany) / cell_h
+    if !std.f32.is_finite(fcol) || !std.f32.is_finite(frow) {
+        return .None
+    }
+    let col = std.f64.round(fcol.to_f64()).to_i32()
+    let row = std.f64.round(frow.to_f64()).to_i32()
+    let coord = GridCoord { col: col, row: row }
+    if coord.in_bounds() && match wg_find_coord_idx(grid, coord) { .None => true, .Some(_) => false } {
+        let r = wg_omni_cell_rect(coord, vw, vh, zoom, pan_x, pan_y)
+        if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+            return .EmptyCell(coord)
+        }
+    }
+    .None
+}
+
+priv fn wg_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn wg_push_i32_be(mut buf: Vec<u8>, v: i32) {
+    wg_push_u64_be(mut buf, v.to_i64().to_u64())
+}
+
+priv fn wg_push_lp_str(mut buf: Vec<u8>, s: str) {
+    wg_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+@overflow(wrap)
+priv fn wg_fnv1a64_bytes(data: [u8]) -> u64 {
+    let h = WG_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= WG_FNV64_PRIME
+    }
+    h
+}
+
+priv fn wg_u64_hex16(v: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    wg_push_u64_be(mut raw, v)
+    std.enc.hex_str(raw)
+}
+
+pub fn WorkspaceGrid.workspace_digest_fnv1a64(grid: WorkspaceGrid) -> u64 {
+    let pre: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    wg_push_lp_str(mut pre, "bm.workspace_grid.v1")
+    wg_push_u64_be(mut pre, grid.active_panel_id.to_u64())
+    wg_push_u64_be(mut pre, grid.next_panel_id.to_u64())
+    wg_push_u64_be(mut pre, grid.panels.len())
+    for i in 0u64..grid.panels.len() {
+        let p = grid.panels[i]
+        wg_push_u64_be(mut pre, p.id.to_u64())
+        wg_push_lp_str(mut pre, p.kind.as_str())
+        wg_push_lp_str(mut pre, p.title)
+        wg_push_i32_be(mut pre, p.coord.col)
+        wg_push_i32_be(mut pre, p.coord.row)
+        pre.push(if p.closable { 1u8 } else { 0u8 })
+        pre.push(if p.active { 1u8 } else { 0u8 })
+    }
+    wg_fnv1a64_bytes(pre)
+}
+
+priv fn wg_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(WG_B_QUOTE)
+    for i in 0u64..s.len() {
+        std.json.push_escape_byte(mut out, s.byte(i))
+    }
+    out.push_byte(WG_B_QUOTE)
+}
+
+priv fn wg_push_i32_json(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0i32 {
+        out.push_byte(WG_B_MINUS)
+        out.push_u64((0i64 - v.to_i64()).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+pub fn WorkspaceGrid.render_workspace_json(grid: WorkspaceGrid) -> str {
+    let digest = grid.workspace_digest_fnv1a64()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"active_panel_id\":")
+    out.push_u64(grid.active_panel_id.to_u64())
+    out.push_str(",\"next_panel_id\":")
+    out.push_u64(grid.next_panel_id.to_u64())
+    out.push_str(",\"digest_fnv1a64\":")
+    wg_push_json_str(mut out, wg_u64_hex16(digest))
+    out.push_str(",\"panels\":[")
+    for i in 0u64..grid.panels.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let p = grid.panels[i]
+        out.push_str("{\"id\":")
+        out.push_u64(p.id.to_u64())
+        out.push_str(",\"kind\":")
+        wg_push_json_str(mut out, p.kind.as_str())
+        out.push_str(",\"title\":")
+        wg_push_json_str(mut out, p.title)
+        out.push_str(",\"col\":")
+        wg_push_i32_json(mut out, p.coord.col)
+        out.push_str(",\"row\":")
+        wg_push_i32_json(mut out, p.coord.row)
+        out.push_str(",\"closable\":")
+        out.push_str(if p.closable { "true" } else { "false" })
+        out.push_str(",\"active\":")
+        out.push_str(if p.active { "true" } else { "false" })
+        out.push_byte(WG_B_RBRACE)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+@derive(Copy, Show)
+pub struct SwipeTransition2D {
+    pub active: bool,
+    pub axis: SwipeAxis,
+    pub dir: Option<SwipeDir>,
+    pub from_panel: u32,
+    pub to_panel: u32,
+    pub progress: f32,
+    pub accum_dx: f32,
+    pub accum_dy: f32,
+    pub cooldown_ms: f32,
+    raw_t: f64,
+}
+
+pub fn SwipeTransition2D.new() -> SwipeTransition2D {
+    SwipeTransition2D {
+        active: false,
+        axis: .None,
+        dir: .None,
+        from_panel: 0u32,
+        to_panel: 0u32,
+        progress: 1.0f32,
+        accum_dx: 0.0f32,
+        accum_dy: 0.0f32,
+        cooldown_ms: 0.0f32,
+        raw_t: 1.0f64,
+    }
+}
+
+pub fn SwipeTransition2D.begin_swipe(
+    mut st: SwipeTransition2D,
+    from_panel: u32,
+    to_panel: u32,
+    dir: SwipeDir,
+) {
+    st.active = true
+    st.axis = match dir {
+        .Left => .Horizontal,
+        .Right => .Horizontal,
+        .Up => .Vertical,
+        .Down => .Vertical,
+    }
+    st.dir = .Some(dir)
+    st.from_panel = from_panel
+    st.to_panel = to_panel
+    st.progress = 0.0f32
+    st.accum_dx = 0.0f32
+    st.accum_dy = 0.0f32
+    st.cooldown_ms = SWIPE_COOLDOWN_MS
+    st.raw_t = 0.0f64
+}
+
+pub fn SwipeTransition2D.feed_delta(
+    mut st: SwipeTransition2D,
+    dx: f32,
+    dy: f32,
+    dt_ms: f32,
+) -> Option<SwipeDir> {
+    if std.f32.is_finite(dt_ms) && dt_ms > 0.0f32 {
+        let clamped_dt = std.f32.min(dt_ms, RIG_MAX_DT_S * 1000.0f32)
+        if st.cooldown_ms > 0.0f32 {
+            st.cooldown_ms = std.f32.max(0.0f32, st.cooldown_ms - clamped_dt)
+        }
+        if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) || (std.f32.abs(dx) < 0.5f32 && std.f32.abs(dy) < 0.5f32) {
+            let decay = std.f64.exp(0.0f64 - clamped_dt.to_f64() / 120.0f64)
+            let nx = st.accum_dx.to_f64() * decay
+            let ny = st.accum_dy.to_f64() * decay
+            st.accum_dx = if std.f64.abs(nx) < 0.25f64 { 0.0f32 } else { nx.to_f32() }
+            st.accum_dy = if std.f64.abs(ny) < 0.25f64 { 0.0f32 } else { ny.to_f32() }
+        }
+    }
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return .None
+    }
+    if st.cooldown_ms > 0.0f32 {
+        st.accum_dx = 0.0f32
+        st.accum_dy = 0.0f32
+        return .None
+    }
+    if st.axis == .None && (std.f32.abs(dx) >= 1.0f32 || std.f32.abs(dy) >= 1.0f32) {
+        st.axis = if std.f32.abs(dx) >= std.f32.abs(dy) { .Horizontal } else { .Vertical }
+    }
+    match st.axis {
+        .Horizontal => {
+            if (dx > 1.0f32 && st.accum_dx < 0.0f32) || (dx < -1.0f32 && st.accum_dx > 0.0f32) {
+                st.accum_dx = dx
+            } else {
+                st.accum_dx = st.accum_dx + dx
+            }
+            if st.accum_dx >= SWIPE_THRESHOLD_PX {
+                st.accum_dx = 0.0f32
+                st.accum_dy = 0.0f32
+                st.axis = .None
+                st.cooldown_ms = SWIPE_COOLDOWN_MS
+                return .Some(.Right)
+            }
+            if st.accum_dx <= 0.0f32 - SWIPE_THRESHOLD_PX {
+                st.accum_dx = 0.0f32
+                st.accum_dy = 0.0f32
+                st.axis = .None
+                st.cooldown_ms = SWIPE_COOLDOWN_MS
+                return .Some(.Left)
+            }
+        }
+        .Vertical => {
+            if (dy > 1.0f32 && st.accum_dy < 0.0f32) || (dy < -1.0f32 && st.accum_dy > 0.0f32) {
+                st.accum_dy = dy
+            } else {
+                st.accum_dy = st.accum_dy + dy
+            }
+            if st.accum_dy >= SWIPE_THRESHOLD_PX {
+                st.accum_dx = 0.0f32
+                st.accum_dy = 0.0f32
+                st.axis = .None
+                st.cooldown_ms = SWIPE_COOLDOWN_MS
+                return .Some(.Down)
+            }
+            if st.accum_dy <= 0.0f32 - SWIPE_THRESHOLD_PX {
+                st.accum_dx = 0.0f32
+                st.accum_dy = 0.0f32
+                st.axis = .None
+                st.cooldown_ms = SWIPE_COOLDOWN_MS
+                return .Some(.Up)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn SwipeTransition2D.step(mut st: SwipeTransition2D, dt_s: f32) {
+    if !std.f32.is_finite(dt_s) || dt_s <= 0.0f32 {
+        return
+    }
+    let dt = std.f32.clamp(dt_s, 0.0f32, RIG_MAX_DT_S).to_f64()
+    if st.cooldown_ms > 0.0f32 {
+        st.cooldown_ms = std.f32.max(0.0f32, st.cooldown_ms - dt.to_f32() * 1000.0f32)
+    }
+    if std.f32.abs(st.accum_dx) > 0.0f32 || std.f32.abs(st.accum_dy) > 0.0f32 {
+        let decay = std.f64.exp(0.0f64 - dt / 0.12f64)
+        let nx = st.accum_dx.to_f64() * decay
+        let ny = st.accum_dy.to_f64() * decay
+        st.accum_dx = if std.f64.abs(nx) < 0.25f64 { 0.0f32 } else { nx.to_f32() }
+        st.accum_dy = if std.f64.abs(ny) < 0.25f64 { 0.0f32 } else { ny.to_f32() }
+        if !st.active && st.accum_dx == 0.0f32 && st.accum_dy == 0.0f32 {
+            st.axis = .None
+        }
+    }
+    if st.active {
+        st.raw_t = std.f64.min(1.0f64, st.raw_t + dt / SWIPE_DURATION_S.to_f64())
+        let t = st.raw_t
+        st.progress = (t * t * (3.0f64 - 2.0f64 * t)).to_f32()
+        if t >= 1.0f64 {
+            st.active = false
+            st.progress = 1.0f32
+            st.axis = .None
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandKind {
+    SpawnPanel(PanelKindId),
+    ClosePanel,
+    MovePanel,
+    ConnectLink,
+    ToggleOmni,
+    ToggleArc3d,
+    ConnectTv,
+    ResetLayout,
+}
+
+pub struct CommandEntry {
+    pub id: str,
+    pub label: str,
+    pub keywords: str,
+    pub kind: CommandKind,
+    pub score: i32,
+}
+
+pub struct CommandModalState {
+    pub is_open: bool,
+    pub query: str,
+    pub selected_idx: u64,
+    entries: Vec<CommandEntry>,
+    pub filtered: Vec<CommandEntry>,
+}
+
+priv fn wg_clone_cmd(c: CommandEntry, score: i32) -> CommandEntry {
+    CommandEntry {
+        id: c.id.clone(),
+        label: c.label.clone(),
+        keywords: c.keywords.clone(),
+        kind: c.kind,
+        score: score,
+    }
+}
+
+priv fn wg_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn wg_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn wg_is_sep(b: u8) -> bool {
+    b == 32u8 || b == 95u8 || b == 45u8 || b == 58u8 || b == 47u8
+}
+
+priv fn wg_contains_ci(hay: str, needle: str, nstart: u64, nend: u64) -> bool {
+    let nlen = nend - nstart
+    if nlen == 0u64 { return true }
+    if nlen > hay.len() { return false }
+    let limit = hay.len() - nlen + 1u64
+    for s in 0u64..limit {
+        let ok = for k in 0u64..nlen {
+            if wg_ascii_lower(hay.byte(s + k)) != wg_ascii_lower(needle.byte(nstart + k)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn wg_fuzzy_score_slice(hay: str, q: str, qstart: u64, qend: u64) -> Option<i32> {
+    let qlen = qend - qstart
+    if qlen == 0u64 { return .Some(0i32) }
+    let qi = qstart
+    let score = 0i32
+    let prev = -1i64
+    let first = -1i64
+    for hi in 0u64..hay.len() {
+        if qi >= qend { break }
+        if wg_ascii_lower(hay.byte(hi)) == wg_ascii_lower(q.byte(qi)) {
+            if first < 0i64 { first = hi.to_i64() }
+            score += 10i32
+            if hi == 0u64 || wg_is_sep(hay.byte(hi - 1u64)) {
+                score += 12i32
+            }
+            if prev >= 0i64 {
+                let gap = hi.to_i64() - prev - 1i64
+                if gap == 0i64 {
+                    score += 15i32
+                } else {
+                    let pen = if gap > 8i64 { 8i32 } else { gap.to_i32() }
+                    score -= pen
+                }
+            }
+            prev = hi.to_i64()
+            qi += 1u64
+        }
+    }
+    if qi < qend {
+        return .None
+    }
+    if first == 0i64 {
+        score += 25i32
+    }
+    if qlen == hay.len() && first == 0i64 {
+        score += 100i32
+    }
+    if wg_contains_ci(hay, q, qstart, qend) {
+        score += 20i32
+    }
+    let extra = if hay.len() > qlen { hay.len() - qlen } else { 0u64 }
+    score -= if extra > 40u64 { 40i32 } else { extra.to_i32() }
+    .Some(score)
+}
+
+priv fn wg_default_commands() -> Vec<CommandEntry> {
+    [
+        CommandEntry { id: "spawn.blueprint", label: "Spawn Blueprint Panel", keywords: "new add panel blueprint", kind: .SpawnPanel(.Blueprint), score: 0i32 },
+        CommandEntry { id: "spawn.schematic", label: "Spawn Schematic Panel", keywords: "new add panel schematic diagram", kind: .SpawnPanel(.Schematic), score: 0i32 },
+        CommandEntry { id: "spawn.health", label: "Spawn Health Panel", keywords: "new add panel health status", kind: .SpawnPanel(.Health), score: 0i32 },
+        CommandEntry { id: "spawn.cameras", label: "Spawn Cameras Panel", keywords: "new add panel cameras video", kind: .SpawnPanel(.Cameras), score: 0i32 },
+        CommandEntry { id: "spawn.logs", label: "Spawn Logs Panel", keywords: "new add panel logs events", kind: .SpawnPanel(.Logs), score: 0i32 },
+        CommandEntry { id: "spawn.asset_list", label: "Spawn Asset List Panel", keywords: "new add panel asset list inventory", kind: .SpawnPanel(.AssetList), score: 0i32 },
+        CommandEntry { id: "spawn.spectrum", label: "Spawn Spectrum Panel", keywords: "new add panel spectrum audio fft", kind: .SpawnPanel(.Spectrum), score: 0i32 },
+        CommandEntry { id: "spawn.telemetry", label: "Spawn Telemetry Panel", keywords: "new add panel telemetry metrics", kind: .SpawnPanel(.Telemetry), score: 0i32 },
+        CommandEntry { id: "spawn.custom", label: "Spawn Custom Panel", keywords: "new add panel custom", kind: .SpawnPanel(.Custom), score: 0i32 },
+        CommandEntry { id: "panel.close", label: "Close Active Panel", keywords: "remove delete close panel", kind: .ClosePanel, score: 0i32 },
+        CommandEntry { id: "panel.move", label: "Move Panel", keywords: "swap reposition drag cell move", kind: .MovePanel, score: 0i32 },
+        CommandEntry { id: "link.connect", label: "Connect Data Link", keywords: "wire pipe connect link edge", kind: .ConnectLink, score: 0i32 },
+        CommandEntry { id: "view.omni", label: "Toggle Omni Canvas", keywords: "overview grid zoom omni", kind: .ToggleOmni, score: 0i32 },
+        CommandEntry { id: "view.arc3d", label: "Toggle 3D Arc View", keywords: "swivel arc 3d rig view", kind: .ToggleArc3d, score: 0i32 },
+        CommandEntry { id: "tv.connect", label: "Connect TV Display", keywords: "cast mirror screen tv display", kind: .ConnectTv, score: 0i32 },
+        CommandEntry { id: "layout.reset", label: "Reset Workspace Layout", keywords: "default restore reset layout", kind: .ResetLayout, score: 0i32 },
+    ]
+}
+
+pub fn CommandModalState.new() -> CommandModalState {
+    let entries = wg_default_commands()
+    let filtered = wg_default_commands()
+    CommandModalState {
+        is_open: false,
+        query: "",
+        selected_idx: 0u64,
+        entries: entries,
+        filtered: filtered,
+    }
+}
+
+pub fn CommandModalState.filter_commands(m: CommandModalState, query: str) -> Vec<CommandEntry> {
+    let qs = 0u64
+    let qe = query.len()
+    while qs < qe && wg_is_ws(query.byte(qs)) {
+        qs += 1u64
+    }
+    while qe > qs && wg_is_ws(query.byte(qe - 1u64)) {
+        qe -= 1u64
+    }
+    let out: Vec<CommandEntry> = []
+    if qs >= qe {
+        for i in 0u64..m.entries.len() {
+            out.push(wg_clone_cmd(m.entries[i], 0i32))
+        }
+        return out
+    }
+    for i in 0u64..m.entries.len() {
+        let e = m.entries[i]
+        let ls = wg_fuzzy_score_slice(e.label, query, qs, qe)
+        let ks = wg_fuzzy_score_slice(e.keywords, query, qs, qe)
+        let best: Option<i32> = match ls {
+            .Some(a) => match ks {
+                .Some(b) => .Some(if a >= b - 10i32 { a } else { b - 10i32 }),
+                .None => .Some(a),
+            },
+            .None => match ks {
+                .Some(b) => .Some(b - 10i32),
+                .None => .None,
+            },
+        }
+        match best {
+            .Some(sc) => {
+                out.push(wg_clone_cmd(e, sc))
+            }
+            .None => {}
+        }
+    }
+    // Stable insertion sort descending by score (catalog size is tiny).
+    for i in 1u64..out.len() {
+        let cur = wg_clone_cmd(out[i], out[i].score)
+        let j = i
+        while j > 0u64 && out[j - 1u64].score < cur.score {
+            out[j] = wg_clone_cmd(out[j - 1u64], out[j - 1u64].score)
+            j -= 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+pub fn CommandModalState.open(mut m: CommandModalState) {
+    m.is_open = true
+    m.query = ""
+    m.selected_idx = 0u64
+    m.filtered = m.filter_commands("")
+}
+
+pub fn CommandModalState.close(mut m: CommandModalState) {
+    m.is_open = false
+    m.query = ""
+    m.selected_idx = 0u64
+    m.filtered = m.filter_commands("")
+}
+
+pub fn CommandModalState.set_query(mut m: CommandModalState, query: str) {
+    m.query = query.clone()
+    m.filtered = m.filter_commands(query)
+    m.selected_idx = 0u64
+}
+
+pub fn CommandModalState.move_selection(mut m: CommandModalState, delta: i32) {
+    let n = m.filtered.len()
+    if n == 0u64 {
+        m.selected_idx = 0u64
+        return
+    }
+    let ni = n.to_i64()
+    let raw = (m.selected_idx.to_i64() + delta.to_i64()) % ni
+    let wrapped = if raw < 0i64 { raw + ni } else { raw }
+    m.selected_idx = wrapped.to_u64()
+}
+
+pub fn CommandModalState.selected_command(m: CommandModalState) -> Option<CommandEntry> {
+    if m.filtered.len() == 0u64 {
+        return .None
+    }
+    let idx = if m.selected_idx < m.filtered.len() { m.selected_idx } else { 0u64 }
+    .Some(wg_clone_cmd(m.filtered[idx], m.filtered[idx].score))
+}

@@ -19,14 +19,37 @@ const GROUPS: [str; 4] = ["Forms", "Elements", "Figures", "Signs"]
 /// The first study id of each group. The last group takes all that follow.
 const STARTS: [u32; 4] = [0u32, 15u32, 30u32, 45u32]
 
-/// The page's file slot with the stored picture. It is fetched only when it has to be shown.
-const STILL: u32 = 3u32
+/// The page's file slots with stored pictures. Each is fetched only when it has to be shown.
+const DOTS: u32 = 3u32
+/// Photographs, one to a slot, from here on.
+const PHOTO: u32 = 4u32
+const ALTAR_PHOTO: u32 = 5u32
+const GARDEN: u32 = 6u32
+const TEAR_PHOTO: u32 = 7u32
+const HELIX: u32 = 8u32
 /// Frames drawn after a change while paused, so that layers which read themselves settle.
 const SETTLE: u32 = 6u32
 /// Times a lost device is asked for again before the processor takes over.
 const RETRIES: u32 = 3u32
 
 /// What the page's GPU stage tells the module, in the loader's numbering.
+/// A picture kept in a file, for browsers without WebGPU.
+enum Stored { Missing, Dots(bm_drape.Print), Photo(Photo) }
+struct Photo { w: u32, h: u32, pixels: Vec<u8> }
+
+fn Stored.dots(data: [u8]) -> Stored {
+    let s = bm_drape.Setup {}
+    let radii = try { std.compress.gzip.decompress(data, 1048576u64)? } catch { _ => [] }
+    if radii.len() != s.dots_x * s.dots_y { return .Missing }
+    .Dots(bm_drape.Print { dots_x: s.dots_x, dots_y: s.dots_y, radii: move radii })
+}
+
+/// Decoded at full size: the last number is the scale in eighths.
+fn Stored.photo(data: [u8]) -> Stored {
+    let .Ok(p) = try image.jpeg_decode(data, image.Caps { max_pixels: 2097152 }, 8u32) else { return .Missing }
+    .Photo(Photo { w: p.w, h: p.h, pixels: move p.pixels })
+}
+
 @derive(Copy, Eq)
 pub enum Signal { Unavailable, Ready, Lost, Built, Failed, Shown, Hidden }
 
@@ -74,14 +97,18 @@ pub struct Room {
     /// Where the stage was last told to be.
     priv spot: str = ""
     priv saving: bool = false
+    /// Frames sent since the stage began to time one, and whether the last was held back.
+    priv ahead: u32 = 0u32
+    priv waits: bool = false
     // Processor
     priv soft: Vec<u8> = []
     priv soft_size: [u32; 2] = [0u32, 0u32]
     priv soft_from: f64 = -1.0
     priv soft_wait: f64 = 0.0
-    /// The stored picture, and whether the page has answered.
-    priv still: Option<bm_drape.Print> = .None
-    priv still_asked: bool = false
+    /// The stored pictures the page has answered for, by slot.
+    priv stored: Vec<(u32, Stored)> = []
+    /// The seats of the wreath, once it has been shown.
+    priv bed: Option<Bed> = .None
     // Input
     priv dirty: bool = true
     priv list: bool = false
@@ -217,7 +244,9 @@ fn Room.rebuild(mut r: Room, hide: bool = true) {
     r.order = ""
     if r.engine == .Software || r.format.is_empty() { return }
     let (w, h) = r.target()
-    let .Some(work) = Work.open(r.entries[r.at].id, w, h, r.format, hide) else { return }
+    // The flowers take a while to set out, so they are kept for every later size.
+    if r.entries[r.at].id == WREATH && r.bed.is_none() { r.bed = .Some(wr_bed()) }
+    let .Some(work) = Work.open(r.entries[r.at].id, w, h, r.format, hide, r.bed) else { return }
     r.pace.restart()
     if work.fault() is .Some(text) { r.fall_back("Bad plan, ${text}"); return }
     r.plan = work.plan_json()
@@ -305,6 +334,7 @@ pub fn Room.signal(mut r: Room, s: Signal, text: str) -> bool {
             r.losses += 1u32
             r.format = ""
             r.work = .None
+            r.ahead = 0u32
             if r.losses > RETRIES { r.fall_back("The GPU stopped"); return false }
             if r.engine != .Software { r.engine = .Waiting }
             r.dirty = true
@@ -342,8 +372,11 @@ pub fn Room.plan_size(mut r: Room, ratio: f64) -> u64 {
 
 /// How long the GPU took over a frame, in milliseconds.
 pub fn Room.timed(mut r: Room, ms: f64) {
+    r.ahead = 0u32
     if r.engine != .Running || !r.playing || r.large || r.size.is_some() || r.entries[r.at].fixed { return }
     if r.work is .Some(work) {
+        // Filling a study's textures says nothing about the cost of its picture.
+        if work.filling() { r.pace.restart(); return }
         let (w, h) = work.size()
         r.pace.note(r.at, ms, w.to_f64() * h.to_f64())
     }
@@ -364,6 +397,9 @@ pub fn Room.order_size(mut r: Room) -> u64 {
 
 pub fn Room.take_order(mut r: Room) -> str { std.mem.take(mut r.order) }
 
+/// Frames the GPU may be behind by before the next one waits.
+const AHEAD: u32 = 5u32
+
 fn Room.compose(mut r: Room) -> str {
     if r.engine == .Software && !r.spot.is_empty() {
         // The processor draws on the surface below, so the stage's canvas has to go.
@@ -376,6 +412,9 @@ fn Room.compose(mut r: Room) -> str {
     let late = if r.work is .Some(w) { w.behind(r.seconds) } else { false }
     let moving = r.playing || r.settle > 0u32 || late
     if !moving && spot == r.spot { return "" }
+    // The GPU has not finished what it has. More would only queue up, and show late.
+    r.waits = moving && r.ahead >= AHEAD
+    if r.waits { return "" }
     r.spot = spot.clone()
     if !moving { return spot }
     let .Some(work) = std.mem.take(mut r.work) else { return "" }
@@ -386,6 +425,7 @@ fn Room.compose(mut r: Room) -> str {
     // A study that is still catching up delivers the saved picture later.
     if f.read.is_some() { r.saving = false }
     if r.settle > 0u32 { r.settle -= 1u32 }
+    if !f.run.is_empty() { r.ahead += 1u32 }
     f.json()
 }
 
@@ -401,7 +441,7 @@ pub fn Room.step(mut r: Room, now: f64, reduced: bool) -> bool {
     }
     let gap = if r.last < 0.0 { 0.0 } else { now - r.last }
     r.last = now
-    if r.engine == .Running && r.playing { r.pace.shown(gap * 1000.0) }
+    if r.engine == .Running && r.playing { r.pace.shown(gap * 1000.0, !r.waits) }
     let live = r.engine == .Running || r.engine == .Software
     if r.playing && r.shown && live { r.seconds += std.f64.max(0.0, std.f64.min(gap, 0.25)) }
     let drew = r.engine == .Software && r.shown && r.soften(now, gap)
@@ -421,7 +461,7 @@ fn Room.soften(mut r: Room, now: f64, gap: f64) -> bool {
         if !r.playing || now - r.soft_from < r.soft_wait { return false }
     }
     let e = r.entries[r.at]
-    if e.still { return r.soften_still(now) }
+    if e.still > 0u32 { return r.soften_still(now) }
     let .Some(kind) = study_kind(e.id) else { return false }
     let (w, h) = r.pixels()
     let shrink = std.f64.min(1.0, (150000.0 / (w.to_f64() * h.to_f64())).sqrt())
@@ -438,10 +478,18 @@ fn Room.soften(mut r: Room, now: f64, gap: f64) -> bool {
 fn Room.soften_still(mut r: Room, now: f64) -> bool {
     if r.soft_from >= 0.0 { return false }
     r.soft_size = [0u32, 0u32]
-    let .Some(p) = r.still else { return false }
-    let k = r.pixels().0.to_u64() / p.dots_x
-    r.soft = p.draw(std.num.max(k, 1u64))
-    r.soft_size = [(p.dots_x * std.num.max(k, 1u64)).to_u32(), (p.dots_y * std.num.max(k, 1u64)).to_u32()]
+    match r.stored_now() {
+        .Some(.Dots(p)) => {
+            let k = std.num.max(r.pixels().0.to_u64() / p.dots_x, 1u64)
+            r.soft = p.draw(k)
+            r.soft_size = [(p.dots_x * k).to_u32(), (p.dots_y * k).to_u32()]
+        }
+        .Some(.Photo(p)) => {
+            r.soft = p.pixels.clone()
+            r.soft_size = [p.w, p.h]
+        }
+        _ => return false,
+    }
     r.soft_from = now
     // Words belong on top of it.
     r.dirty = true
@@ -449,19 +497,27 @@ fn Room.soften_still(mut r: Room, now: f64) -> bool {
 }
 
 /// True while the study on show is a stored picture.
-fn Room.holds_still(r: Room) -> bool { r.engine == .Software && r.entries[r.at].still }
+fn Room.holds_still(r: Room) -> bool { r.engine == .Software && r.entries[r.at].still > 0u32 }
+
+/// The page's answer for the study on show, if it has one.
+fn Room.stored_now(r: Room) -> Option<Stored> {
+    for (slot, s) in r.stored { if slot == r.entries[r.at].still { return .Some(s.clone()) } }
+    .None
+}
 
 /// Files the page should fetch now, one bit for each slot.
-pub fn Room.want_files(r: Room) -> u32 { if r.holds_still() && !r.still_asked { 1u32 << STILL } else { 0u32 } }
+pub fn Room.want_files(r: Room) -> u32 { if r.holds_still() && r.stored_now().is_none() { 1u32 << r.entries[r.at].still } else { 0u32 } }
 
 /// A fetched file. It is empty if the page could not get it.
 pub fn Room.supply(mut r: Room, slot: u32, data: [u8]) -> bool {
-    if slot != STILL { return false }
-    r.still_asked = true
-    let s = bm_drape.Setup {}
-    let radii = try { std.compress.gzip.decompress(data, 1048576u64)? } catch { _ => [] }
-    let ok = radii.len() == s.dots_x * s.dots_y
-    if ok { r.still = .Some(bm_drape.Print { dots_x: s.dots_x, dots_y: s.dots_y, radii: move radii }) }
+    for (known, _) in r.stored { if known == slot { return false } }
+    let s = match slot {
+        DOTS => Stored.dots(data),
+        PHOTO | ALTAR_PHOTO | GARDEN | TEAR_PHOTO | HELIX => Stored.photo(data),
+        _ => return false,
+    }
+    let ok = !(s is .Missing)
+    r.stored.push((slot, move s))
     r.change()
     ok
 }

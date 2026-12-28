@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dark_survey
+
+// Lettering, controls and the two small pictures. The cloud itself is drawn by the GPU over this, or
+// by the processor into it.
+
+/// Shown when a chosen point came by way of the water.
+const MIRROR: str = "A reflection. The beam bounced off the water."
+
+const CROSS: [(f64, f64); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+
+/// Parts of the picture that are dimmed because lettering lies under them.
+fn Studio.shades(s: Studio) -> Vec<bm_site_scan.Shade> {
+    let v = s.view()
+    let k = (v.height.to_f64() / s.lay.stage.h).to_f32()
+    let small = s.lay.below
+    let high = s.lay.stage.h.to_f32()
+    let out: Vec<bm_site_scan.Shade> = [bm_site_scan.Shade { x: 0.0, y: 0.0, w: (if small { 390.0f32 } else { 560.0 }) * k, h: (if small { 164.0f32 } else { 250.0 }) * k, keep: 0.16 }]
+    if s.tab != AIM { out.push(bm_site_scan.Shade { x: 16.0 * k, y: (high - 50.0) * k, w: 290.0 * k, h: 36.0 * k, keep: 0.0 }) }
+    for t in s.tags { out.push(bm_site_scan.Shade { x: t.x.to_f32() * k, y: t.y.to_f32() * k, w: t.w.to_f32() * k, h: t.h.to_f32() * k, keep: 0.0 }) }
+    move out
+}
+
+fn Studio.paint(mut s: Studio) {
+    let hover = s.hover
+    s.board.renew(hover)
+    let page = s.board.page()
+    s.tags.clear()
+    let l = s.lay
+    s.board.c.fill(page.box(l.stage.x, l.stage.y, l.stage.w, l.stage.h), 0x050607u32)
+    s.board.register(page.box(l.stage.x, l.stage.y, l.stage.w, l.stage.h), STAGE)
+    if s.gpu.engine == .Processor || s.gpu.engine == .Waiting { s.paint_cloud() }
+    s.paint_stage(page.inset(l.stage.x, l.stage.y, l.stage.w, l.stage.h))
+    s.paint_strip(page.inset(l.strip.x, l.strip.y, l.strip.w, l.strip.h))
+    let panel = page.inset(l.panel.x, l.panel.y, l.panel.w, l.panel.h)
+    if l.below { s.paint_small_panel(panel) } else { s.paint_panel(panel) }
+    let tab = s.tab
+    let end = s.board.bar(page.inset(0.0, 0.0, page.w, l.bar), "LIDAR SCAN", TABS, .Some(tab), TAB, "Export", EXPORT)
+    let quiet = if s.sound { "Sound on" } else { "Sound off" }
+    if !l.below {
+        s.board.button(page, end - 92.0, (l.bar - 32.0) * 0.5, 82.0, 32.0, quiet, SOUND, .Transparent)
+        s.board.button(page, end - 164.0, (l.bar - 32.0) * 0.5, 66.0, 32.0, "Picture", PICTURE, .Transparent)
+    }
+    if l.status > 0.0 {
+        let hint = s.hint()
+        let state = s.state_line()
+        s.board.status(page.inset(0.0, page.h - l.status, page.w, l.status), s.class_line(), hint, state)
+    }
+    s.paint_choice(page)
+    if s.focus is .Some(f) {
+        for t in s.board.targets().to_vec() { if t.id == f.0 && t.index == f.1 { s.board.focus(t.area) } }
+    }
+}
+
+fn Studio.state_line(s: Studio) -> str {
+    if !s.message.is_empty() { return s.message.clone() }
+    let by = if s.gpu.engine == .Running { if s.gpu.ms > 0.0 { "GPU ${fixed(s.gpu.ms, 1u32)} ms" } else { "GPU" } } else if s.gpu.engine == .Processor { "PROCESSOR" } else { "STARTING" }
+    "${counted(s.total())} POINTS · ${by}"
+}
+
+/// The scanner's class, its rate, and how many points this device is given.
+fn Studio.class_line(s: Studio) -> str { "1550 nm PHASE · ${RATE_NAMES[s.rate]} PTS/s · BUDGET ${counted(s.first.raster.cells())} A SWEEP" }
+
+fn Studio.region_name(s: Studio, i: u64) -> str { if s.regions[i].missing { "Returns missing" } else { "Changed" } }
+
+/// Returns in every sweep on show.
+fn Studio.total(s: Studio) -> u64 {
+    let n = s.first.returned + (if s.second { s.latest.returned } else { 0u64 }) + s.shots.points.len()
+    for k in s.kept { n += k.returned }
+    n
+}
+
+/// Draw the cloud on the processor, with fewer points while it moves.
+fn Studio.paint_cloud(mut s: Studio) {
+    let v = s.view()
+    let p = match std.mem.take(mut s.painter) {
+        .Some(old) if old.width == v.width && old.height == v.height => move old,
+        _ => bm_site_scan.Painter.new(v.width, v.height),
+    }
+    p.clear()
+    let every = if s.running || s.held is .Some(_) { 5u32 } else { 1u32 }
+    let looks = s.looks()
+    p.cover(v, s.first, looks[0], every)
+    if s.second { p.cover(v, s.latest, looks[1], every) }
+    p.cover_shots(v, s.shots)
+    p.add(v, s.first, looks[0], every)
+    if s.second { p.add(v, s.latest, looks[1], every) }
+    for i in 0u64..s.kept.len() { p.add(v, s.kept[i], looks[2u64 + i], every) }
+    p.add_shots(v, s.shots, s.first.raster.step() * 0.6)
+    let k = s.board.density
+    let shades = s.shades()
+    let light = s.exposure()
+    let wide = s.board.c.width
+    p.develop(light, mut s.board.c.pixels, wide, (s.lay.stage.x * k).to_u64(), (s.lay.stage.y * k).to_u64(), shades)
+    s.painter = .Some(move p)
+}
+
+fn Studio.paint_stage(mut s: Studio, b: bm_folio.Panel) {
+    let k = s.board.colors
+    let small = s.lay.below
+    let x = if small { 16.0 } else { 24.0 }
+    s.board.text(b, x, if small { 18.0 } else { 28.0 }, "SITE 40 / LEVEL −6 / NO LIGHT", 11.0, k.dim)
+    s.board.text(b, x - 1.0, if small { 42.0 } else { 62.0 }, "HALL 3", if small { 28.0 } else { 44.0 }, k.bright, .Display)
+    let serial = s.current().serial
+    let share = s.current().done.to_f64() / s.current().half().to_f64()
+    let line = if s.quick { "SWEEP ${two(serial)} · ${fixed(share * 100.0, 0u32)} % · CATCHING UP" } else if s.running { "SWEEP ${two(serial)} · ${fixed(share * 100.0, 0u32)} %" }
+        else if s.washing.is_some() { "SWEEP ${two(serial)} · COMPARING" } else { "SWEEP ${two(serial)} · COMPLETE" }
+    s.board.text(b, x, if small { 66.0 } else { 94.0 }, line, 12.0, k.text)
+    let changed = s.space.volume().to_f64()
+    if changed > 0.0 {
+        s.board.text(b, x, if small { 82.0 } else { 116.0 }, "${fixed(changed, 1u32)} m³ DISAGREES WITH SWEEP ${two(s.first.serial)}", 12.0, k.hot)
+    } else if s.second && !s.running && s.washing.is_none() {
+        s.board.text(b, x, if small { 82.0 } else { 116.0 }, "NO CHANGE SINCE SWEEP ${two(s.first.serial)}", 12.0, k.text)
+    }
+    if s.tab == AIM { s.paint_aim(b) }
+    else {
+        for i in 0u64..VANTAGES.len() { s.board.button(b, 18.0 + 72.0 * i.to_f64(), b.h - 48.0, 70.0, 32.0, VANTAGES[i], VANTAGE, .Normal, i) }
+    }
+    if s.tab == COMPARE { s.paint_labels(b) }
+    if s.tab == MEASURE { s.paint_marks(b) }
+}
+
+/// Place of a point of the hall on the stage, in CSS pixels.
+fn Studio.on_stage(s: Studio, p: bm_site_scan.Vec3) -> Option<(f64, f64, f64)> {
+    let v = s.view()
+    let k = s.lay.stage.h / v.height.to_f64()
+    let .Some((x, y, z)) = v.project(p) else { return .None }
+    let (a, b) = (x.to_f64() * k, y.to_f64() * k)
+    if a < 0.0 || b < 0.0 || a > s.lay.stage.w || b > s.lay.stage.h { return .None }
+    .Some((a, b, z.to_f64()))
+}
+
+fn Studio.paint_aim(mut s: Studio, b: bm_folio.Panel) {
+    let c = s.board.colors
+    let v = s.view()
+    let k = b.h / v.height.to_f64()
+    let x = s.pointer.x / s.board.density - s.lay.stage.x
+    let y = s.pointer.y / s.board.density - s.lay.stage.y
+    if x < 0.0 || y < 0.0 || x > b.w || y > b.h { return }
+    let r = std.f64.max(8.0, s.spot_width().to_f64() * v.focal.to_f64() * k * 1.5)
+    let ink = if s.aiming { c.hot } else { c.text }
+    let ring: Vec<bm_folio.Point> = []
+    for i in 0u32..=64u32 { let a = std.f64.TAU * i.to_f64() / 64.0; ring.push(b.pt(x + r * a.cos(), y + r * a.sin())) }
+    s.board.c.path(ring, ink, b.scale)
+    for (dx, dy) in CROSS { s.board.c.line(b.pt(x + dx * r, y + dy * r), b.pt(x + dx * (r + 9.0), y + dy * (r + 9.0)), ink, b.scale) }
+    if s.aim_range > 0.0 {
+        let text = "${fixed(s.aim_range.to_f64(), 2u32)} m"
+        let wide = s.board.width(text, 12.0) + 12.0
+        let left = if x + r + 14.0 + wide < b.w { x + r + 14.0 } else { x - r - 14.0 - wide }
+        s.board.c.fill(b.box(left, y - 10.0, wide, 20.0), c.panel)
+        s.tags.push(bm_folio.rect(left, y - 10.0, wide, 20.0))
+        s.board.text(b, left + 6.0, y, text, 12.0, ink)
+    }
+}
+
+/// Most labels on the stage. The panel lists the rest.
+const NOTES: u64 = 4u64
+
+/// A short line from each of the largest changed regions to its label.
+fn Studio.paint_labels(mut s: Studio, b: bm_folio.Panel) {
+    let k = s.board.colors
+    let small = s.lay.below
+    let out = if small { 22.0 } else { 46.0 }
+    let top = if small { 104.0 } else { 18.0 }
+    for i in 0u64..std.num.min(NOTES, s.regions.len()) {
+        let r = s.regions[i]
+        let .Some((x, y, _)) = s.on_stage(r.center) else { continue }
+        // A narrow page has the rest in the list below the stage.
+        let text = if small { two(i.to_u32() + 1u32) }
+            else { "${two(i.to_u32() + 1u32)}  ${s.region_name(i).upper()}  ${fixed(r.volume.to_f64(), 1u32)} m³  ${fixed(r.center.sub(s.station).length().to_f64(), 1u32)} m  SWEEP ${two(s.latest.serial)}" }
+        let wide = s.board.width(text, 11.5) + 12.0
+        let right = x + out + wide < b.w - 8.0
+        let tx = if right { x + out } else { x - out }
+        let left = if right { tx } else { tx - wide }
+        let ty = std.f64.clamp(y - out * 0.75, top, b.h - 70.0)
+        // Down past the labels already there.
+        for _ in 0u64..NOTES {
+            for t in s.tags { if left < t.x + t.w && left + wide > t.x && ty - 9.0 < t.y + t.h + 3.0 && ty + 9.0 > t.y - 3.0 { ty = t.y + t.h + 12.0 } }
+        }
+        s.board.c.disk(b.pt(x, y), 3.0 * b.scale, k.hot)
+        s.board.c.line(b.pt(x, y), b.pt(tx, ty), k.hot, b.scale)
+        s.board.c.fill(b.box(left, ty - 9.0, wide, 18.0), k.hot)
+        s.tags.push(bm_folio.rect(left, ty - 9.0, wide, 18.0))
+        s.board.text(b, left + 6.0, ty, text, 11.5, k.ground)
+    }
+}
+
+fn Studio.paint_marks(mut s: Studio, b: bm_folio.Panel) {
+    let k = s.board.colors
+    let at: Vec<(f64, f64)> = []
+    for m in s.marks.clone() {
+        let .Some((x, y, _)) = s.on_stage(m.at) else { continue }
+        at.push((x, y))
+        for (dx, dy) in CROSS { s.board.c.line(b.pt(x + dx * 4.0, y + dy * 4.0), b.pt(x + dx * 12.0, y + dy * 12.0), k.hot, 1.5 * b.scale) }
+    }
+    let .Some((far, sigma)) = s.span() else { return }
+    if at.len() < 2u64 { return }
+    s.board.c.line(b.pt(at[0].0, at[0].1), b.pt(at[1].0, at[1].1), k.hot, b.scale)
+    let x = (at[0].0 + at[1].0) * 0.5
+    let y = (at[0].1 + at[1].1) * 0.5
+    let text = "${fixed(far, 3u32)} m ± ${fixed(sigma * 1000.0, 1u32)} mm"
+    let wide = s.board.width(text, 12.0) + 14.0
+    s.board.c.fill(b.box(x - wide * 0.5, y - 11.0, wide, 22.0), k.hot)
+    s.tags.push(bm_folio.rect(x - wide * 0.5, y - 11.0, wide, 22.0))
+    s.board.text(b, x, y, text, 12.0, k.ground, .Mono, .Middle)
+}
+
+/// The scanner's own picture, unrolled: a full turn from left to right.
+fn Studio.paint_strip(mut s: Studio, b: bm_folio.Panel) {
+    let k = s.board.colors
+    let small = b.h < 100.0
+    let head = if small { 0.0 } else { 24.0 }
+    let foot = if small { 0.0 } else { 18.0 }
+    s.board.c.fill(b.bounds(), k.panel)
+    let area = b.box(0.0, head, b.w, b.h - head - foot)
+    s.record.paint_roll(mut s.board.c, area)
+    s.board.register(area, STRIP)
+    s.board.rule(b, 0.5)
+    let high = b.h - head - foot
+    if s.running {
+        let half = s.current().half().to_f64()
+        let x = s.current().done.to_f64() / half * 0.5 + s.current().yaw.to_f64() / std.f64.TAU + 1.0
+        for a in [x + 0.5, x] { let at = std.f64.fract(a) * b.w; s.board.c.line(b.pt(at, head), b.pt(at, head + high), k.hot, b.scale) }
+    }
+    // What the stage shows of the turn.
+    let v = s.view()
+    let wide = std.f64.atan(v.width.to_f64() * 0.5 / v.focal.to_f64()) / std.f64.TAU
+    let yaw = std.f64.atan2(v.ahead.x.to_f64(), v.ahead.z.to_f64()) / std.f64.TAU + 0.5
+    for e in [yaw - wide, yaw + wide] {
+        let at = std.f64.fract(e + 1.0) * b.w
+        let way = if e < yaw { 7.0 } else { -7.0 }
+        for y in [head + 2.0, head + high - 2.0] { s.board.c.line(b.pt(at, y), b.pt(at + way, y), k.bright, 1.5 * b.scale) }
+        s.board.c.line(b.pt(at, head + 2.0), b.pt(at, head + 9.0), k.bright, 1.5 * b.scale)
+        s.board.c.line(b.pt(at, head + high - 9.0), b.pt(at, head + high - 2.0), k.bright, 1.5 * b.scale)
+    }
+    if small { return }
+    s.board.text(b, 24.0, 12.5, "THE FULL TURN, AS THE SCANNER RECEIVED IT", 11.0, k.dim)
+    s.board.text(b, b.w - 24.0, 12.5, "BLACK: NOTHING CAME BACK", 11.0, k.dim, .Mono, .End)
+    for i in 0u32..8u32 {
+        let x = b.w * i.to_f64() / 8.0
+        let deg = (i.to_f64() - 4.0) * 45.0
+        s.board.c.line(b.pt(x, b.h - foot), b.pt(x, b.h - foot + 4.0), k.dim, b.scale)
+        s.board.text(b, x + 5.0, b.h - foot * 0.5, "${fixed(deg, 0u32)}°", 10.5, k.dim)
+    }
+}
+
+fn Studio.headline(s: Studio) -> (str, str, str) {
+    match s.tab {
+        1u64 => ("RANGE OF THE SPOT", if s.aim_range > 0.0 { fixed(s.aim_range.to_f64(), 2u32) } else { "—" }, "m"),
+        3u64 => ("DISTANCE", if s.span() is .Some(d) { fixed(d.0, 3u32) } else { "—" }, "m"),
+        2u64 => ("CHANGED", fixed(s.space.volume().to_f64(), 1u32), "m³"),
+        _ => ("RANGE, LEVEL BEAM", fixed(s.record.level.to_f64(), 2u32), "m"),
+    }
+}
+
+fn Studio.paint_panel(mut s: Studio, b: bm_folio.Panel) {
+    let k = s.board.colors
+    s.board.c.fill(b.bounds(), k.panel)
+    s.board.seam(b, 0.5, 0.0, b.h)
+    let x = 22.0
+    let wide = b.w - 44.0
+    let (name, value, unit) = s.headline()
+    let _ = s.board.reading(b, x, 24.0, name, value, unit, 46.0, if s.tab == COMPARE || s.tab == MEASURE { k.hot } else { k.bright })
+    let half = wide * 0.5
+    let changed = s.space.volume().to_f64()
+    let returns = counted(s.current().returned)
+    let _ = s.board.reading(b, x, 100.0, "RETURNS", returns, "", 22.0, k.bright)
+    let _ = s.board.reading(b, x + half, 100.0, "FLOOR SEEN", fixed(s.record.covered() * 100.0, 0u32), "%", 22.0, k.bright)
+    let y = 146.0
+    let sent = std.f64.max(1.0, s.current().sent.to_f64())
+    if !s.lay.tight {
+        s.board.pair(b, x, y + 8.0, wide, "Answered", "${fixed(s.current().returned.to_f64() / sent * 100.0, 1u32)} %")
+        // Compare has the volume as its headline.
+        if s.tab == COMPARE { s.board.pair(b, x, y + 28.0, wide, "Counted in cubes of", "0.25 m") }
+        else { s.board.pair(b, x, y + 28.0, wide, "Changed, in 0.25 m cubes", "${fixed(changed, 1u32)} m³") }
+        y += 46.0
+    }
+    // The plan.
+    let high = (wide * MAP_H.to_f64() / MAP_W.to_f64()).round()
+    let map = b.box(x, y, wide, high)
+    s.record.paint_map(mut s.board.c, map)
+    s.board.c.stroke(map, k.edge, b.scale)
+    s.board.register(map, MAP)
+    s.paint_on_map(b, x, y, wide, high)
+    y += high + 14.0
+    s.board.rule(b, y)
+    y += 14.0
+    match s.tab {
+        1u64 => s.panel_aim(b, x, y, wide),
+        2u64 => s.panel_compare(b, x, y, wide),
+        3u64 => s.panel_measure(b, x, y, wide),
+        _ => s.panel_sweep(b, x, y, wide),
+    }
+}
+
+/// Where a point of the hall falls on the plan: `u` CSS pixels a metre.
+fn on_map(b: bm_folio.Panel, x: f64, y: f64, u: f64, p: bm_site_scan.Vec3) -> bm_folio.Point { b.pt(x + (p.z.to_f64() + 8.0) * u, y + (p.x.to_f64() + 28.0) * u) }
+
+/// The tripods and the eye on the plan.
+fn Studio.paint_on_map(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, w: f64, h: f64) {
+    let k = s.board.colors
+    let clip = b.box(x, y, w, h)
+    let before = s.board.c.scissor()
+    let _ = s.board.c.clip(clip)
+    let u = w / (MAP_W.to_f64() / MAP_K.to_f64())
+    let spots: Vec<bm_site_scan.Vec3> = [s.first.station, s.station]
+    for t in s.kept { spots.push(t.station) }
+    for t in spots { s.board.c.disk(on_map(b, x, y, u, t), 3.2 * b.scale, k.bright) }
+    let v = s.view()
+    let eye = on_map(b, x, y, u, v.eye)
+    for side in [-1.0f32, 1.0] {
+        let edge = v.ahead.times(v.focal).add(v.right.times(side * v.width.to_f32() * 0.5)).unit()
+        s.board.c.line(eye, on_map(b, x, y, u, v.eye.add(edge.times(12.0))), k.cool, b.scale)
+    }
+    for r in s.regions.clone() { let c = on_map(b, x, y, u, r.center); s.board.c.stroke(bm_folio.rect(c.x - 5.0 * b.scale, c.y - 5.0 * b.scale, 10.0 * b.scale, 10.0 * b.scale), k.hot, b.scale) }
+    let _ = s.board.c.clip(before)
+}
+
+const RATE_NAMES: [str; 3] = ["122 k", "244 k", "488 k"]
+
+fn Studio.rates(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, w: f64) {
+    let part = (w - 6.0) / 3.0
+    for i in 0u64..3u64 { s.board.button(b, x + (part + 3.0) * i.to_f64(), y, part, 32.0, RATE_NAMES[i], RATE, if s.rate == i { .Active } else { .Normal }, i) }
+}
+
+fn Studio.run_name(s: Studio) -> str { if s.running { "Finish now" } else { "Sweep again" } }
+
+fn Studio.panel_sweep(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, w: f64) {
+    let k = s.board.colors
+    s.board.text(b, x, y + 8.0, "POINTS A SECOND", 11.0, k.dim)
+    s.rates(b, x, y + 20.0, w)
+    s.board.button(b, x, y + 62.0, w, 36.0, s.run_name(), RUN)
+    s.board.button(b, x, y + 102.0, w, 36.0, "Move the tripod here", MOVE, if s.can_move() { .Normal } else { .Disabled })
+    s.board.check(b, x - 6.0, y + 144.0, w, 30.0, "Keep sweeping", s.again, AGAIN)
+    if y + 214.0 < b.h { s.board.slider(b, x, y + 178.0, w, "Exposure", "${fixed((s.light - 0.5) * 4.6, 1u32)} EV", s.light, LIGHT) }
+    if y + 270.0 < b.h {
+        let next = if s.quick { "FASTER THAN THE SCANNER" } else if s.running { "BEAM RUNNING" } else if s.again { "NEXT SWEEP IN ${fixed(std.f64.max(0.0, s.rest).ceil(), 0u32)} s" } else { "THE HALL IS UNOBSERVED" }
+        s.board.text(b, x, y + 232.0, next, 11.0, k.dim)
+    }
+}
+
+fn Studio.panel_aim(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, w: f64) {
+    let k = s.board.colors
+    s.board.text(b, x, y + 8.0, "BY HAND, FROM THE TRIPOD", 11.0, k.dim)
+    s.board.slider(b, x, y + 20.0, w, "Spot", "${fixed(s.spot_width().to_f64() * 57.295_78 * 2.0, 1u32)}°", s.spot, SPOT)
+    s.board.slider(b, x, y + 54.0, w, "Exposure", "${fixed((s.light - 0.5) * 4.6, 1u32)} EV", s.light, LIGHT)
+    s.board.pair(b, x, y + 106.0, w, "Fired by hand", counted(s.shots.points.len()))
+    s.board.button(b, x, y + 126.0, w, 36.0, "Clear them", WIPE, if s.shots.points.is_empty() { .Disabled } else { .Normal })
+}
+
+fn Studio.panel_compare(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, w: f64) {
+    let k = s.board.colors
+    let names = ["Both", "Sweep ${two(s.first.serial)}", if s.second { "Sweep ${two(s.latest.serial)}" } else { "Later" }, "Changes"]
+    let modes: [Shown; 4] = [.Both, .First, .Latest, .Changes]
+    let part = (w - 3.0) / 2.0
+    for i in 0u64..4u64 {
+        let tone: bm_surface.Tone = if !s.second && i > 1u64 { .Disabled } else if s.shown == modes[i] && !s.blink { .Active } else { .Normal }
+        s.board.button(b, x + (part + 3.0) * (i % 2u64).to_f64(), y + 35.0 * (i / 2u64).to_f64(), part, 32.0, names[i], SHOW, tone, i)
+    }
+    s.board.button(b, x, y + 72.0, part, 32.0, "Blink", BLINK, if !s.second { .Disabled } else if s.blink { .Active } else { .Normal })
+    s.board.button(b, x + part + 3.0, y + 72.0, part, 32.0, "Start from latest", RENEW, if s.second && !s.running { .Normal } else { .Disabled })
+    let at = y + 120.0
+    if s.regions.is_empty() {
+        s.board.text(b, x, at, if !s.second { "ONE SWEEP SO FAR" } else if s.running { "THE BEAM HAS NOT REACHED ONE YET" } else { "THE SWEEPS AGREE" }, 11.0, k.dim)
+        return
+    }
+    for i in 0u64..s.regions.len() {
+        if at + 30.0 * (i + 1u64).to_f64() > b.h - 4.0 { return }
+        let r = s.regions[i]
+        let row = b.box(x - 6.0, at + 30.0 * i.to_f64() - 6.0, w + 12.0, 29.0)
+        if s.board.over(row) { s.board.c.fill(row, k.selected) }
+        s.board.register(row, PLACE, i)
+        let mid = at + 30.0 * i.to_f64() + 8.5
+        s.board.text(b, x, mid, two(i.to_u32() + 1u32), 12.0, k.hot)
+        s.board.text(b, x + 28.0, mid, s.region_name(i), 13.0, k.bright, .Body)
+        s.board.text(b, x + w - 62.0, mid, "${fixed(r.volume.to_f64(), 1u32)} m³", 12.0, k.text, .Mono, .End)
+        s.board.text(b, x + w, mid, "${fixed(r.center.sub(s.station).length().to_f64(), 1u32)} m", 12.0, k.text, .Mono, .End)
+    }
+}
+
+fn Studio.panel_measure(mut s: Studio, b: bm_folio.Panel, x: f64, y: f64, w: f64) {
+    let k = s.board.colors
+    if s.marks.len() < 2u64 {
+        s.board.text(b, x, y + 8.0, if s.marks.is_empty() { "TAP A POINT" } else { "TAP A SECOND POINT" }, 11.0, k.dim)
+        if s.marks.is_empty() { return }
+        let p = s.marks[0].at
+        s.board.pair(b, x, y + 34.0, w, "From the tripod", "${fixed(p.sub(s.station).length().to_f64(), 3u32)} m")
+        s.board.pair(b, x, y + 56.0, w, "Above the floor", "${fixed(p.y.to_f64(), 3u32)} m")
+        if s.marks[0].mirrored { s.board.text(b, x, y + 80.0, MIRROR, 12.0, k.text, .Body) }
+        return
+    }
+    let d = s.marks[1].at.sub(s.marks[0].at)
+    let sigma = if s.span() is .Some(q) { q.1 } else { 0.0 }
+    s.board.pair(b, x, y + 8.0, w, "Across", "${fixed(d.x.to_f64(), 3u32)} m")
+    s.board.pair(b, x, y + 30.0, w, "Up", "${fixed(d.y.to_f64(), 3u32)} m")
+    s.board.pair(b, x, y + 52.0, w, "Along", "${fixed(d.z.to_f64(), 3u32)} m")
+    s.board.pair(b, x, y + 74.0, w, "Standard deviation", "${fixed(sigma * 1000.0, 1u32)} mm")
+    s.board.button(b, x, y + 98.0, w, 36.0, "Clear", WIPE)
+    if s.marks[0].mirrored || s.marks[1].mirrored { s.board.text(b, x, y + 152.0, MIRROR, 12.0, k.text, .Body) }
+}
+
+/// The panel of a narrow page.
+fn Studio.paint_small_panel(mut s: Studio, b: bm_folio.Panel) {
+    let k = s.board.colors
+    s.board.c.fill(b.bounds(), k.panel)
+    s.board.rule(b, 0.5)
+    let x = 16.0
+    let w = b.w - 32.0
+    let (name, value, unit) = s.headline()
+    let _ = s.board.reading(b, x, 18.0, name, value, unit, 30.0, if s.tab >= COMPARE { k.hot } else { k.bright })
+    let _ = s.board.reading(b, x + w * 0.5, 18.0, "RETURNS", counted(s.current().returned), "", 18.0, k.bright)
+    let _ = s.board.reading(b, x + w * 0.8, 18.0, "FLOOR", fixed(s.record.covered() * 100.0, 0u32), "%", 18.0, k.bright)
+    let y = 74.0
+    match s.tab {
+        0u64 => {
+            s.rates(b, x, y, w)
+            let part = (w - 3.0) * 0.5
+            s.board.button(b, x, y + 38.0, part, 40.0, s.run_name(), RUN)
+            s.board.button(b, x + part + 3.0, y + 38.0, part, 40.0, "Move the tripod here", MOVE, if s.can_move() { .Normal } else { .Disabled })
+            s.board.slider(b, x, y + 84.0, w, "Exposure", "${fixed((s.light - 0.5) * 4.6, 1u32)} EV", s.light, LIGHT)
+            s.board.check(b, x - 6.0, y + 112.0, w, 28.0, "Keep sweeping", s.again, AGAIN)
+            s.board.text(b, x, y + 150.0, s.class_line(), 10.5, k.dim)
+        }
+        1u64 => {
+            s.board.slider(b, x, y, w, "Spot", "${fixed(s.spot_width().to_f64() * 57.295_78 * 2.0, 1u32)}°", s.spot, SPOT)
+            s.board.slider(b, x, y + 38.0, w, "Exposure", "${fixed((s.light - 0.5) * 4.6, 1u32)} EV", s.light, LIGHT)
+            s.board.button(b, x, y + 80.0, w, 40.0, "Clear what was fired by hand", WIPE, if s.shots.points.is_empty() { .Disabled } else { .Normal })
+        }
+        2u64 => {
+            let names = ["Both", "First", "Latest", "Changes", "Blink"]
+            let modes: [Shown; 5] = [.Both, .First, .Latest, .Changes, .Both]
+            let part = (w - 12.0) / 5.0
+            for i in 0u64..5u64 {
+                let on = if i == 4u64 { s.blink } else { s.shown == modes[i] && !s.blink }
+                let tone: bm_surface.Tone = if !s.second && i > 1u64 { .Disabled } else if on { .Active } else { .Normal }
+                s.board.button(b, x + (part + 3.0) * i.to_f64(), y, part, 40.0, names[i], if i == 4u64 { BLINK } else { SHOW }, tone, i)
+            }
+            for i in 0u64..std.num.min(3u64, s.regions.len()) {
+                let r = s.regions[i]
+                let mid = y + 60.0 + 32.0 * i.to_f64()
+                s.board.register(b.box(x, mid - 16.0, w, 32.0), PLACE, i)
+                s.board.text(b, x, mid, two(i.to_u32() + 1u32), 12.0, k.hot)
+                s.board.text(b, x + 28.0, mid, s.region_name(i), 13.0, k.bright, .Body)
+                s.board.text(b, x + w - 70.0, mid, "${fixed(r.volume.to_f64(), 1u32)} m³", 12.0, k.text, .Mono, .End)
+                s.board.text(b, x + w, mid, "${fixed(r.center.sub(s.station).length().to_f64(), 1u32)} m", 12.0, k.text, .Mono, .End)
+            }
+        }
+        _ => s.panel_measure(b, x, y, w),
+    }
+}

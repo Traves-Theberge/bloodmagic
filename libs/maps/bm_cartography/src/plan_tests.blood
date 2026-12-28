@@ -1,0 +1,135 @@
+namespace bm_cartography
+
+test "a registered 24 by 40 metre deck and all holes share one WGS 84 plane" {
+    let x=24.0/bm_geo.A_M*bm_map_tiles.RAD_TO_DEG
+    let y=40.0/6335439.32729282*bm_map_tiles.RAD_TO_DEG
+    let deck=Feature {kind:.Area,name:"Deck",points:[ll(0.0,0.0),ll(x,0.0),ll(x,y),ll(0.0,y)]}
+    let m=deck.measure(.None)?
+    assert m.basis==.Tangent
+    assert std.f64.abs((m.area ?? 0.0)-960.0)<0.00001
+    assert std.f64.abs(m.metres-128.0)<0.000001
+    let line=deck.duplicate()
+    line.kind=.Route
+    let t=line.measure(.None)?
+    assert std.f64.abs(t.cumulative[2]-64.0)<0.000001
+    let h:Vec<bm_geo.LonLat>=[]
+    for p in deck.points {h.push(ll(0.25*x+0.5*p.lon,0.25*y+0.5*p.lat))}
+    deck.holes.push(move h)
+    let cut=deck.measure(.None)?
+    assert cut.basis==.Tangent && std.f64.abs((cut.area ?? 0.0)-720.0)<0.00001
+    assert std.f64.abs(cut.metres-192.0)<0.000001
+    let plan=Plan.load([move deck,move line],.None)?
+    assert (try plan.put(ll(x*0.6,y*0.5),0,true,"",.None)) is .Err(_)
+    assert !plan.undoable() && plan.rows[0].metrics.area==cut.area
+    assert plan.select(1)
+    plan.put(ll(0.1,0.0),1,true,"",.None)?
+    assert plan.rows[1].metrics.basis==.Sphere
+    assert plan.undo()
+    assert plan.rows[1].metrics.basis==.Tangent
+}
+
+test "failed edits leave selection, redo and prior geometry intact" {
+    let f=Feature {kind:.Area,name:"Draft",points:[ll(0.0,0.0),ll(1.0,0.0),ll(1.0,1.0)]}
+    let p=Plan.load([move f],.None)?
+    assert (try p.put(ll(0.5,-1.0),3,false,"",.None)) is .Err(.Crossing)
+    assert !p.undoable() && p.rows[0].feature.points.len()==3
+    p.put(ll(0.0,1.0),3,false,"",.None)?
+    assert p.undo() && p.redoable()
+    assert (try p.put(ll(0.5,-1.0),3,false,"",.None)) is .Err(.Crossing)
+    assert p.undo(true)
+    assert p.rows[0].feature.points.len()==4
+    p.add(sound(),.None)?
+    assert p.active==1 && p.rows.len()==3
+    p.remove()?
+    assert p.rows[1].feature.kind==.Route && p.undo()
+    assert p.rows[1].feature.kind==.Area && p.rows[2].feature.kind==.Route
+    assert p.undo() && p.rows.len()==1
+    p.rename("Block 01",.None)?
+    assert !p.redoable() && p.rows[0].feature.name=="Block 01"
+}
+
+test "the distance trace takes the short arc at the date line and rejects ambiguous segments" {
+    let f=Feature {kind:.Route,name:"Crossing",points:[ll(178.0,30.0),ll(-178.0,30.0),ll(-175.0,30.0)]}
+    let m=f.measure(.None)?
+    let .Some(leg)=bm_geo.GreatCircle.between(f.points[0],f.points[1]) else {assert false;return}
+    let .Some(mid)=m.sample(leg.length_m()*0.5/m.metres) else {assert false;return}
+    assert std.f64.abs(std.f64.abs(mid.lon)-180.0)<0.000001
+    let g=Feature {kind:.Route,name:"Long",points:[ll(0.0,0.0),ll(179.9999,0.0)]}
+    let result=g.measure(.None)?
+    assert result.basis==.Sphere && result.metres>20000000.0
+    g.points[1].lon=180.0
+    assert (try g.measure(.None)) is .Err(.Arc)
+    f.kind=.Area
+    assert (try f.measure(.None)) is .Err(.DateLine)
+}
+
+test "Seattle follows the offline graph through both legs with no jumps or missing stops" {
+    provide {std.sys.Host} {
+        let data=std.sys.Fs.read("docs/web_map_studio/data/streets/seattle.pmtiles")?
+        let s=bm_tile_source.Source.open(move data)?
+        let .Some(g)=s.info.walk else {assert false;return}
+        let walk:Option<Walk>=.Some(Walk.build(g)?)
+        let .Some(w)=walk else {assert false;return}
+        assert w.nodes()==84897 && w.links()==106013
+        let f=waterfront(s.info,w)?
+        let p=Plan.load([move f],walk)?
+        let distance=p.rows[0].metrics.metres
+        let m=p.rows[0].metrics
+        assert std.f64.abs(distance-2007.8989982211792)<0.000001
+        assert m.path.len()==183 && m.legs.len()==2 && m.steps.len()==4
+        assert std.f64.abs(m.legs[0]-701.4918830774224)<0.000001
+        assert m.steps[1].name=="Elliott Avenue" && m.steps[2].name=="Western Avenue"
+        assert (try p.put(ll(-122.37,47.60),3,false,"",walk)) is .Err(.Far)
+        assert !p.undoable()
+        let exported=p.geojson("Seattle")
+        let copy=Plan.load(read_geojson(exported,true)?,walk)?
+        assert copy.rows[0].feature.kind==.Walk && copy.rows[0].feature.labels[1]=="Olympic Sculpture Park"
+        assert copy.rows[0].metrics.metres==distance
+        let lines=read_geojson(exported)?
+        assert lines[0].kind==.Route && lines[0].points.len()==183
+        p.erase(1,walk)?
+        assert p.rows[0].metrics.metres<distance
+        assert p.undo() && p.rows[0].metrics.metres==distance
+        assert p.undo(true) && p.rows[0].feature.labels[1]=="Pike Place Market"
+    }
+}
+
+test "graph structure and snap distance are both checked" {
+    let invalid=bm_tile_source.Paths {base:[0,0],xy:[1,2],paths:[[0,0,2]],names:["Test"]}
+    assert (try Walk.build(invalid)) is .Err(.Network)
+    let graph=bm_tile_source.Paths {base:[0,0],xy:[0,0,100,0,100,100,200,100],paths:[[0,0,1],[1,2,3]],names:["Footbridge","Underpass"]}
+    let w=Walk.build(graph)?
+    assert (try w.solve([ll(0.0,0.0),ll(0.0002,0.0001)])) is .Err(.Disconnected)
+    assert (try w.snap(ll(0.0,0.02))) is .Err(.Far)
+}
+
+
+test "multipart WGS 84 holes reopen with the same net area" {
+    let src=r#"{"type":"MultiPolygon","coordinates":[[[[0,0],[1,0],[1,1],[0,1],[0,0]],[[0.1,0.1],[0.8,0.1],[0.8,0.8],[0.1,0.8],[0.1,0.1]]],[[[0,0],[1,0],[1,1],[0,1],[0,0]]]]}"#
+    let p=Plan.load(read_geojson(std.bytes.of_str(src))?,.None)?
+    assert p.rows.len()==2 && p.rows[0].feature.points.len()==4 && p.rows[0].feature.holes.len()==1
+    let a=p.rows[0].metrics.area ?? 0.0
+    let b=p.rows[1].metrics.area ?? 0.0
+    assert p.rows[0].metrics.metres>755000.0 && std.f64.abs(a/b-0.51)<0.001
+    let doc=p.geojson("O'Brien \"Study\"")
+    let q=Plan.load(read_geojson(doc)?,.None)?
+    assert q.rows[0].feature.holes[0].len()==4
+    assert std.f64.abs((q.rows[0].metrics.area ?? 0.0)-a)<0.0001
+    let csv=std.text.from_utf8_slice(p.vertices_csv("=1,\"a\""))?
+    assert csv.contains("\"'=1,\"\"a\"\"\"")
+}
+
+test "GeoJSON rejects overrides, open rings and invalid points before changing the plan" {
+    for s in [
+        r#"{"type":"Point","coordinates":[1,89]}"#,
+        r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1]]]}"#,
+        r#"{"type":"Point","crs":{"type":"bad"},"coordinates":[0,0]}"#,
+        r#"{"type":"Point","coordinates":[1,2]} {}"#,
+        r#"{"type":"MultiLineString","coordinates":[]}"#
+    ] {assert (try read_geojson(std.bytes.of_str(s))) is .Err(_)}
+    let s=r#"{"type":"Feature","properties":{"name":"Marks"},"geometry":{"type":"GeometryCollection","geometries":[{"type":"MultiPoint","coordinates":[[1,2,3],[4,5,6]]},{"type":"LineString","coordinates":[[179,50],[-179,52]]}]}}"#
+    let p=Plan.load(read_geojson(std.bytes.of_str(s))?,.None)?
+    assert p.rows.len()==3 && p.rows[0].feature.name=="Marks"
+    let split=read_geojson(p.geojson("Example"))?
+    assert split.len()==4 && split[2].points[1].lon==180.0 && split[3].points[0].lon== -180.0
+}

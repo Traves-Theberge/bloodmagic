@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dark_survey
+
+// What the panel shows of the sweeps: a plan from above, how much of the floor has been seen, and the
+// scanner's own picture unrolled into a strip. All of it is kept up to date column by column.
+
+const MAP_W: u64 = 432u64
+const MAP_H: u64 = 224u64
+/// Map cells to a metre.
+const MAP_K: f32 = 4.0
+/// The strip covers the full circle and the elevations between which most of the hall lies.
+const ROLL_W: u64 = 1280u64
+const ROLL_H: u64 = 170u64
+const ROLL_LOW: u32 = 153u32
+
+struct Record {
+    map: Vec<u8>
+    map_changed: Vec<bool>
+    floor: Vec<bool>
+    seen: u64
+    roll: Vec<u8>
+    /// 0 for a plain return, 1 for a changed one, 2 where a return went missing.
+    roll_mark: Vec<u8>
+    /// Range of the beam that is nearest to level, in metres.
+    level: f32
+}
+
+/// Open floor of the hall in square metres, without water, stairs and piers.
+const FLOOR_AREA: f64 = 4290.0
+
+fn Record.new() -> Record {
+    Record { map: Vec.filled(MAP_W * MAP_H, 0u8), map_changed: Vec.filled(MAP_W * MAP_H, false), floor: Vec.filled(56u64 * 108u64, false), seen: 0u64,
+        roll: Vec.filled(ROLL_W * ROLL_H, 0u8), roll_mark: Vec.filled(ROLL_W * ROLL_H, 0u8), level: 0.0 }
+}
+
+/// Share of the floor plan with at least one return on the floor, in square metres.
+fn Record.covered(r: Record) -> f64 { std.f64.min(1.0, r.seen.to_f64() / FLOOR_AREA) }
+
+fn Record.forget_changes(mut r: Record) { std.slice.fill(mut r.map_changed, false) }
+
+/// Whether the columns of a sweep divide evenly over the strip.
+priv fn fits(s: bm_site_scan.Sweep) -> bool { s.raster.cols.to_u64() >= ROLL_W && s.raster.cols.to_u64() % ROLL_W == 0u64 }
+
+/// Place of a column on the strip, whose middle looks along the nave.
+priv fn roll_x(s: bm_site_scan.Sweep, col: u32) -> u64 {
+    let cols = s.raster.cols
+    let on = std.f32.rem_euclid((s.yaw / s.raster.step()).round(), cols.to_f32()).to_u32()
+    (((col + on) % cols).to_u64() * ROLL_W / cols.to_u64() + ROLL_W / 2u64) % ROLL_W
+}
+
+/// Take in a column that was just measured. `strip` is whether it belongs in the unrolled picture.
+fn Record.column(mut r: Record, s: bm_site_scan.Sweep, col: u32, strip: bool) {
+    let x = roll_x(s, col)
+    let double = s.raster.cols.to_u64() / ROLL_W
+    // The first of the columns that share a line of the strip starts it afresh.
+    let starts = double <= 1u64 || col.to_u64() % double == 0u64
+    if strip && starts { for y in 0u64..ROLL_H { r.roll[y * ROLL_W + x] = 0u8; r.roll_mark[y * ROLL_W + x] = 0u8 } }
+    let level = s.raster.rows * 2u32 / 5u32
+    let fold = std.num.max(1u32, s.raster.cols / ROLL_W.to_u32())
+    for row in 0u32..s.raster.rows {
+        let c = s.cell(col, row)
+        if row == level && c != 0u32 { r.level = bm_site_scan.range_of(c) }
+        if strip && fits(s) && row >= ROLL_LOW * fold && row < (ROLL_LOW + ROLL_H.to_u32()) * fold {
+            let at = (ROLL_H - 1u64 - ((row - ROLL_LOW * fold) / fold).to_u64()) * ROLL_W + x
+            let light = (std.f32.min(1.0, bm_site_scan.shown_light(bm_site_scan.code_of(c)) * 6.0) * 255.0).to_u32().to_u8()
+            if c != 0u32 && light > r.roll[at] { r.roll[at] = light }
+            if (c & bm_site_scan.CHANGED) != 0u32 { r.roll_mark[at] = 1u8 }
+        }
+        if c == 0u32 || (c & (bm_site_scan.MIRRORED | bm_site_scan.MIXED)) != 0u32 { continue }
+        r.place(s.point(col, row), c)
+    }
+}
+
+fn Record.place(mut r: Record, p: bm_site_scan.Vec3, c: u32) {
+    let u = (p.z + 8.0) * MAP_K
+    let v = (p.x + 28.0) * MAP_K
+    if u < 0.0 || v < 0.0 || u >= MAP_W.to_f32() || v >= MAP_H.to_f32() { return }
+    let at = v.to_u64() * MAP_W + u.to_u64()
+    if p.y < 13.5 && p.y > 0.25 { r.map[at] = r.map[at].saturating_add(14u8) } else if p.y < 13.5 && r.map[at] < 60u8 { r.map[at] += 4u8 }
+    if (c & bm_site_scan.CHANGED) != 0u32 { r.map_changed[at] = true }
+    let base = if p.z > 55.0 { 4.5f32 } else { 0.0 }
+    if (p.y - base).abs() < 0.12 && p.z >= -6.0 && p.z < 98.0 {
+        let f = (p.z + 8.0).to_u64() * 56u64 + (p.x + 28.0).to_u64()
+        if !r.floor[f] { r.floor[f] = true; r.seen += 1u64 }
+    }
+}
+
+/// Note returns that went missing from a column of the first sweep.
+fn Record.missing(mut r: Record, s: bm_site_scan.Sweep, col: u32) {
+    if !fits(s) { return }
+    let fold = s.raster.cols / ROLL_W.to_u32()
+    let x = roll_x(s, col)
+    for y in 0u64..ROLL_H {
+        let row = (ROLL_LOW + (ROLL_H - 1u64 - y).to_u32()) * fold
+        let c = s.cell(col, row)
+        let at = y * ROLL_W + x
+        if (c & bm_site_scan.SILENT) != 0u32 && r.roll[at] == 0u8 { r.roll_mark[at] = 2u8 }
+        if (c & bm_site_scan.CHANGED) != 0u32 { r.place(s.point(col, row), c) }
+    }
+}
+
+priv fn put(mut c: bm_folio.Canvas, x: u64, y: u64, rgb: [f32; 3]) {
+    let at = (y * c.width + x) * 4u64
+    for k in 0u64..3u64 { c.pixels[at + k] = std.f32.min(255.0, rgb[k]).to_u32().to_u8() }
+}
+
+/// Draw the plan into a rectangle in canvas pixels.
+fn Record.paint_map(r: Record, mut c: bm_folio.Canvas, area: bm_folio.Rect) {
+    let (x0, y0, w, h) = (area.x.to_u64(), area.y.to_u64(), area.w.to_u64(), area.h.to_u64())
+    if w == 0u64 || h == 0u64 || x0 + w > c.width || y0 + h > c.height { return }
+    for y in 0u64..h {
+        let v0 = y * MAP_H / h
+        let v1 = std.num.max(v0 + 1u64, (y + 1u64) * MAP_H / h)
+        for x in 0u64..w {
+            let u0 = x * MAP_W / w
+            let u1 = std.num.max(u0 + 1u64, (x + 1u64) * MAP_W / w)
+            let sum = 0u32
+            let changed = false
+            for v in v0..v1 { for u in u0..u1 { sum += r.map[v * MAP_W + u].to_u32(); if r.map_changed[v * MAP_W + u] { changed = true } } }
+            let k = (sum.to_f32() / ((v1 - v0) * (u1 - u0)).to_f32() / 255.0).sqrt()
+            put(mut c, x0 + x, y0 + y, if changed { [240.0f32, 100.0, 52.0] } else { [7.0 + 190.0 * k, 9.0 + 212.0 * k, 11.0 + 224.0 * k] })
+        }
+    }
+}
+
+/// Draw the strip into a rectangle in canvas pixels, keeping its proportions and cutting top and bottom.
+fn Record.paint_roll(r: Record, mut c: bm_folio.Canvas, area: bm_folio.Rect) {
+    let (x0, y0, w, h) = (area.x.to_u64(), area.y.to_u64(), area.w.to_u64(), area.h.to_u64())
+    if w == 0u64 || h == 0u64 || x0 + w > c.width || y0 + h > c.height { return }
+    let step = ROLL_W.to_f32() / w.to_f32()
+    let tall = std.f32.min(step, ROLL_H.to_f32() / h.to_f32())
+    let skip = (ROLL_H.to_f32() - tall * h.to_f32()) * 0.5
+    for y in 0u64..h {
+        let v = std.f32.min(skip + tall * (y.to_f32() + 0.5), ROLL_H.to_f32() - 1.0).to_u64()
+        for x in 0u64..w {
+            let at = v * ROLL_W + std.num.min((step * (x.to_f32() + 0.5)).to_u64(), ROLL_W - 1u64)
+            let k = r.roll[at].to_f32() / 255.0
+            put(mut c, x0 + x, y0 + y, match r.roll_mark[at] {
+                0u8 => [3.0 + 238.0 * k * (0.62 + 0.38 * k), 4.0 + 236.0 * k * (0.78 + 0.22 * k), 5.0 + 226.0 * k * (0.9 + 0.1 * k)],
+                1u8 => [60.0 + 195.0 * k, 26.0 + 92.0 * k, 12.0 + 50.0 * k],
+                _ => if (x + y) % 4u64 == 0u64 { [214.0f32, 88.0, 44.0] } else { [20.0f32, 8.0, 4.0] },
+            })
+        }
+    }
+}

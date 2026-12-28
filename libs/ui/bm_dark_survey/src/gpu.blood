@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dark_survey
+
+// The page's side of the browser's GPU stage: what to build, which columns changed since the last
+// frame, and what to do when there is no GPU.
+
+/// What the stage tells the module, in the loader's numbering.
+@derive(Copy, Eq)
+enum Signal { Unavailable, Ready, Lost, Built, Failed, Shown, Hidden }
+
+@derive(Copy, Eq)
+enum Engine { Waiting, Building, Running, Processor }
+
+@derive(Copy)
+struct Span { slot: u32, from: u32, to: u32 }
+
+/// Writes of cells in one frame. Slot 0 of the stage's bytes is the uniforms, the last is for shots.
+const WRITES: u64 = 12u64
+const HAND: u32 = 14u32
+const HAND_AGAIN: u32 = 15u32
+const RETRIES: u32 = 3u32
+
+struct Gpu {
+    engine: Engine = .Waiting
+    format: str = ""
+    reason: str = ""
+    cloud: Option<bm_site_scan.Cloud> = .None
+    plan: str = ""
+    order: str = ""
+    spans: Vec<Span> = []
+    /// Every slot has to go up again.
+    stale: bool = true
+    sending: Vec<Span> = []
+    hand: Vec<(u64, u64)> = []
+    sending_hand: Vec<(u64, u64)> = []
+    uniforms: Vec<u8> = []
+    shown: bool = true
+    losses: u32 = 0u32
+    saving: bool = false
+    spot: str = ""
+    late: f64 = -1.0
+    ratio: f64 = 1.0
+    ms: f64 = 0.0
+    /// Largest share of the screen's own density that the GPU keeps up with.
+    share: f64 = 1.0
+    slow: u32 = 0u32
+    /// Milliseconds from one frame of the page to the next, smoothed.
+    pace: f64 = 16.7
+}
+
+fn Gpu.new() -> Gpu { Gpu {} }
+
+fn Gpu.refuse(mut g: Gpu, reason: str = "Asked for the processor") {
+    g.engine = .Processor
+    g.reason = reason.clone()
+    g.cloud = .None
+    g.plan = ""
+    g.order = ""
+    g.saving = false
+}
+
+fn Gpu.drawing(g: Gpu) -> Option<(u32, u32)> { if g.cloud is .Some(c) { .Some((c.plan.width, c.plan.height)) } else { .None } }
+
+fn Gpu.all(mut g: Gpu) { g.stale = true; g.spans.clear() }
+
+/// A column has new cells.
+fn Gpu.touch(mut g: Gpu, slot: u32, col: u32) {
+    if g.stale || g.engine == .Processor { return }
+    for i in 0u64..g.spans.len() {
+        let a = g.spans[i]
+        if a.slot != slot { continue }
+        if col >= a.from && col < a.to { return }
+        if col == a.to { g.spans[i].to = col + 1u32; return }
+        if col + 1u32 == a.from { g.spans[i].from = col; return }
+    }
+    if g.spans.len() >= 512u64 { g.all(); return }
+    g.spans.push(Span { slot, from: col, to: col + 1u32 })
+}
+
+fn Gpu.touch_shots(mut g: Gpu, from: u64, to: u64) {
+    if from >= to || g.engine == .Processor { return }
+    if g.hand.len() >= 2u64 { g.hand = [(0u64, bm_site_scan.SHOTS.to_u64())]; return }
+    g.hand.push((from, to))
+}
+
+/// Pixels of the picture for a stage of this size, never more than the GPU keeps up with.
+fn Studio.target(s: Studio) -> (u32, u32) {
+    let k = std.f64.min(s.gpu.ratio, 2.0) * s.gpu.share
+    let cap = (5200000.0 / std.f64.max(1.0, s.lay.stage.w * s.lay.stage.h)).sqrt()
+    let d = std.f64.min(k, cap)
+    (std.f64.max(16.0, (s.lay.stage.w * d).round()).to_u32(), std.f64.max(16.0, (s.lay.stage.h * d).round()).to_u32())
+}
+
+fn Studio.rebuild(mut s: Studio) {
+    if s.gpu.engine == .Processor || s.gpu.format.is_empty() { return }
+    let (w, h) = s.target()
+    let c = bm_site_scan.Cloud.new(w, h, s.gpu.format, s.first.raster, (h.to_f64() / s.lay.stage.h).to_f32())
+    if c.plan.faults().len > 0u64 { s.gpu.refuse("Bad plan, ${c.plan.faults()[0]}"); return }
+    s.gpu.plan = c.plan.json()
+    s.gpu.cloud = .Some(move c)
+    s.gpu.engine = .Building
+    s.gpu.spot = ""
+}
+
+/// News from the stage. For a lost device the answer is whether to open another.
+pub fn Studio.signal(mut s: Studio, kind: u32, text: str) -> bool {
+    match kind {
+        1u32 => { s.gpu.format = text.clone(); s.gpu.all(); s.rebuild() }
+        2u32 => {
+            s.gpu.losses += 1u32
+            s.gpu.format = ""
+            s.gpu.cloud = .None
+            if s.gpu.losses > RETRIES { s.gpu.refuse("The GPU stopped"); s.dirty = true; return false }
+            if s.gpu.engine != .Processor { s.gpu.engine = .Waiting }
+            return true
+        }
+        3u32 => { if s.gpu.engine == .Building && s.gpu.plan.is_empty() { s.gpu.engine = .Running; s.moved = true } }
+        0u32 => s.gpu.refuse("No WebGPU here"),
+        4u32 => s.gpu.refuse("WebGPU error: ${text}"),
+        5u32 => { s.gpu.shown = true }
+        6u32 => { s.gpu.shown = false; s.last = -1.0 }
+        _ => {}
+    }
+    s.dirty = true
+    s.moved = true
+    false
+}
+
+/// Bytes of the plan that waits for the stage. A picture that no longer fits is planned again once the
+/// window has come to rest.
+pub fn Studio.plan_size(mut s: Studio, ratio: f64) -> u32 {
+    if std.f64.is_finite(ratio) && ratio > 0.0 { s.gpu.ratio = ratio }
+    if s.gpu.engine == .Running && s.gpu.drawing() is .Some(size) {
+        let (w, h) = s.target()
+        if w == size.0 && h == size.1 { s.gpu.late = -1.0 }
+        else if s.gpu.late < 0.0 { s.gpu.late = s.last }
+        else if s.last - s.gpu.late > 0.15 { s.gpu.late = -1.0; s.rebuild() }
+    }
+    s.gpu.plan.len.to_u32()
+}
+
+pub fn Studio.take_plan(mut s: Studio) -> str { std.mem.take(mut s.gpu.plan) }
+
+/// How long the GPU took over a frame. The picture gets smaller when the page falls behind 50 frames a
+/// second as well. The answer alone can be late while frames are on time.
+pub fn Studio.timed(mut s: Studio, ms: f64) {
+    s.gpu.ms = if s.gpu.ms == 0.0 { ms } else { s.gpu.ms * 0.9 + ms * 0.1 }
+    if ms > 15.5 && s.gpu.pace > 20.0 { s.gpu.slow += 1u32 } else { s.gpu.slow = s.gpu.slow.saturating_sub(1u32) }
+    if s.gpu.slow > 40u32 && s.gpu.share > 0.45 { s.gpu.share *= 0.8; s.gpu.slow = 0u32; s.gpu.ms = 0.0 }
+}
+
+pub fn Studio.order_size(mut s: Studio) -> u32 {
+    s.gpu.order = s.compose()
+    s.gpu.order.len.to_u32()
+}
+
+pub fn Studio.take_order(mut s: Studio) -> str { std.mem.take(mut s.gpu.order) }
+
+fn Studio.compose(mut s: Studio) -> str {
+    if s.gpu.engine == .Processor && !s.gpu.spot.is_empty() { s.gpu.spot = ""; return bm_gpu_plan.Frame {}.json() }
+    if s.gpu.engine != .Running || !s.gpu.shown { return "" }
+    let box = s.lay.stage
+    let place = bm_gpu_plan.Place { x: box.x, y: box.y, w: box.w, h: box.h }
+    let spot = "${box.x} ${box.y} ${box.w} ${box.h}"
+    if !s.moved && !s.gpu.saving && spot == s.gpu.spot && !s.gpu.stale && s.gpu.spans.is_empty() { return "" }
+    s.gpu.spot = spot
+    s.moved = false
+    let v = s.view()
+    let looks = s.looks()
+    let shades = s.shades()
+    let light = s.exposure()
+    let raster = s.first.raster
+    let used: Vec<u32> = [0u32]
+    if s.second { used.push(1u32) }
+    for i in 0u64..s.kept.len() { used.push(2u32 + i.to_u32()) }
+    let .Some(c) = std.mem.take(mut s.gpu.cloud) else { return "" }
+    let stations: Vec<bm_site_scan.Tripod> = [s.first.tripod(), s.latest.tripod()]
+    for k in s.kept { stations.push(k.tripod()) }
+    s.gpu.uniforms = c.uniform_bytes(v, light, stations, looks, s.shots.points.len(), shades)
+    let f = bm_gpu_plan.Frame { place: .Some(place), writes: [bm_gpu_plan.Write { to: c.uniforms, size: s.gpu.uniforms.len() }] }
+    s.gpu.sending.clear()
+    if s.gpu.stale {
+        for i in used { s.gpu.sending.push(Span { slot: i, from: 0u32, to: raster.cols }) }
+        s.gpu.stale = false
+        s.gpu.spans.clear()
+        if s.shots.points.len() > 0u64 { s.gpu.hand = [(0u64, s.shots.points.len())] }
+    } else {
+        let n = std.num.min(WRITES, s.gpu.spans.len())
+        for i in 0u64..n { s.gpu.sending.push(s.gpu.spans[i]) }
+        let rest: Vec<Span> = []
+        for i in n..s.gpu.spans.len() { rest.push(s.gpu.spans[i]) }
+        s.gpu.spans = move rest
+    }
+    let column = raster.rows.to_u64() * 4u64
+    for i in 0u64..s.gpu.sending.len() {
+        let a = s.gpu.sending[i]
+        f.writes.push(bm_gpu_plan.Write { to: c.cells, offset: a.slot.to_u64() * raster.cells() * 4u64 + a.from.to_u64() * column, slot: 1u32 + i.to_u32(), size: (a.to - a.from).to_u64() * column })
+    }
+    s.gpu.sending_hand = std.mem.take(mut s.gpu.hand)
+    for i in 0u64..s.gpu.sending_hand.len() {
+        let (a, b) = s.gpu.sending_hand[i]
+        let end = std.num.min(b, s.shots.points.len())
+        s.gpu.sending_hand[i] = (std.num.min(a, end), end)
+        if a < end { f.writes.push(bm_gpu_plan.Write { to: c.shots, offset: a * 16u64, slot: HAND + i.to_u32(), size: (end - a) * 16u64 }) }
+    }
+    f.run = c.run(used, s.shots.points.len() > 0u64, s.gpu.saving)
+    if s.gpu.saving {
+        f.read = .Some(c.copy)
+        f.width = c.plan.width
+        f.height = c.plan.height
+        s.gpu.saving = false
+    }
+    s.gpu.cloud = .Some(move c)
+    f.json()
+}
+
+/// Bytes the stage asks for.
+pub fn Studio.stage_bytes(s: Studio, slot: u32, mut out: [u8]) -> u32 {
+    if slot == 0u32 { return if out.len == s.gpu.uniforms.len() { std.slice.copy_bytes(mut out, s.gpu.uniforms).to_u32() } else { 0u32 } }
+    if slot == HAND || slot == HAND_AGAIN {
+        let i = (slot - HAND).to_u64()
+        if i >= s.gpu.sending_hand.len() { return 0u32 }
+        let (a, b) = s.gpu.sending_hand[i]
+        return s.shots.bytes(a, b, mut out).to_u32()
+    }
+    if slot < bm_gpu_plan.FRAME_SLOTS {
+        let i = (slot - 1u32).to_u64()
+        if i >= s.gpu.sending.len() { return 0u32 }
+        let a = s.gpu.sending[i]
+        return (match a.slot {
+            0u32 => s.first.column_bytes(a.from, a.to, mut out)
+            1u32 => s.latest.column_bytes(a.from, a.to, mut out)
+            _ => if a.slot.to_u64() - 2u64 < s.kept.len() { s.kept[a.slot.to_u64() - 2u64].column_bytes(a.from, a.to, mut out) } else { 0u64 }
+        }).to_u32()
+    }
+    if s.gpu.cloud is .Some(c) { c.plan.bytes(slot, mut out).to_u32() } else { 0u32 }
+}
+
+/// Pixels of a saved picture, back from the stage.
+pub fn Studio.stage_pixels(mut s: Studio, w: u32, h: u32, data: [u8]) { s.keep_picture(w.to_u64(), h.to_u64(), data) }

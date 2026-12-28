@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dynamics_master
+
+// Read by bm_audio_meter, which passes EBU Tech 3341 and shares no code with the limiter.
+priv const CEILING: f64 = -1.0
+// Tones that start in one sample may read this much over. It is what EBU Tech 3341 lets a true-peak meter read high.
+priv const OVER: f64 = 0.2
+
+/// True peak in dBTP of `x`, driven to twice its level, after a limiter at -1 dBTP. Silence follows, so its end passes
+/// through too.
+priv fn limited(x: Vec<f64>, rate: f64) -> f64 {
+    let lim = match LookaheadLimiter.new(rate, -1.0, 2.0, 60.0) { .Ok(l) => l, .Err(_) => { return 99.0 } }
+    let a: Vec<f64> = []
+    for v in x { a.push(2.0 * v) }
+    for i in 0u64..lim.latency_samples() + 64u64 { a.push(0.0) }
+    let b: Vec<f64> = []
+    for v in a { b.push(-0.8 * v) }
+    let out = match lim.process_buffer(a, b) { .Ok(o) => o, .Err(_) => { return 99.0 } }
+    let m = bm_audio_meter.TruePeakMeter.new()
+    for v in out.left { let _ = m.process_sample_f64(v) }
+    m.final_true_peak_dbtp()
+}
+
+/// Highest reading over tones of 6 to 20 kHz, eight starting phases each. `fade` samples bring each one in and out.
+priv fn limited_tones(fade: f64, rate: f64) -> f64 {
+    let worst: f64 = -99.0
+    for f in 6u64..=20u64 { for phase in 0u64..8u64 {
+        let x: Vec<f64> = []
+        for i in 0u64..3000u64 {
+            let edge = std.f64.min(1.0, (std.f64.min(i.to_f64(), (2999u64 - i).to_f64()) + 1.0) / fade)
+            x.push(edge * std.f64.sin(std.f64.TAU * (1000.0 * f.to_f64() * i.to_f64() / rate + phase.to_f64() / 8.0)))
+        }
+        worst = std.f64.max(worst, limited(x, rate))
+    } }
+    worst
+}
+
+/// Drum-like bursts of noise, one every eighth of a second.
+priv fn limited_bursts(rate: f64) -> f64 {
+    let seed = 7u64
+    let x: Vec<f64> = []
+    let low: f64 = 0.0
+    let gap = (rate / 8.0).to_u64()
+    for i in 0u64..rate.to_u64() {
+        seed = (seed * 48271u64) % 2147483647u64
+        let v = seed.to_f64() / 1073741823.5 - 1.0
+        low = 0.6 * low + 0.4 * v
+        x.push(low * std.f64.exp(-(i % gap).to_f64() / (0.02 * rate)) * 2.0)
+    }
+    limited(x, rate)
+}
+
+/// A full-scale square wave whose steps land between samples, so its edges fall unevenly.
+priv fn limited_square(rate: f64) -> f64 {
+    let worst: f64 = -99.0
+    for hz in [100.0f64, 997.0f64, 3001.0f64] {
+        let x: Vec<f64> = []
+        for i in 0u64..(rate / 5.0).to_u64() { x.push(if std.f64.fract(hz * i.to_f64() / rate) < 0.5 { 1.0 } else { -1.0 }) }
+        worst = std.f64.max(worst, limited(x, rate))
+    }
+    worst
+}
+
+test "steady tones of 6 to 20 kHz read at or under the ceiling at 44.1 kHz" { assert limited_tones(1000.0, 44100.0) <= CEILING }
+
+test "tones that start in one sample stay within the meter's own tolerance at 44.1 kHz" { assert limited_tones(1.0, 44100.0) <= CEILING + OVER }
+
+test "bursts of noise read at or under the ceiling at 44.1 kHz" { assert limited_bursts(44100.0) <= CEILING }
+
+test "a full-scale square wave reads at or under the ceiling at 44.1 kHz" { assert limited_square(44100.0) <= CEILING }
+
+test "steady tones of 6 to 20 kHz read at or under the ceiling at 48 kHz" { assert limited_tones(1000.0, 48000.0) <= CEILING }
+
+test "tones that start in one sample stay within the meter's own tolerance at 48 kHz" { assert limited_tones(1.0, 48000.0) <= CEILING + OVER }
+
+test "bursts of noise read at or under the ceiling at 48 kHz" { assert limited_bursts(48000.0) <= CEILING }
+
+test "a full-scale square wave reads at or under the ceiling at 48 kHz" { assert limited_square(48000.0) <= CEILING }
+
+test "steady tones of 6 to 20 kHz read at or under the ceiling at 96 kHz" { assert limited_tones(1000.0, 96000.0) <= CEILING }
+
+test "tones that start in one sample stay within the meter's own tolerance at 96 kHz" { assert limited_tones(1.0, 96000.0) <= CEILING + OVER }
+
+test "bursts of noise read at or under the ceiling at 96 kHz" { assert limited_bursts(96000.0) <= CEILING }
+
+test "a full-scale square wave reads at or under the ceiling at 96 kHz" { assert limited_square(96000.0) <= CEILING }
+
+test "audio under the ceiling comes out exactly as it went in, also after a loud passage" {
+    let lim = match LookaheadLimiter.new(48000.0, -1.0, 2.0, 20.0) { .Ok(l) => l, .Err(_) => { assert false; return } }
+    let x: Vec<f64> = []
+    for i in 0u64..60000u64 { x.push(std.f64.sin(0.05 * i.to_f64()) * (if i > 2000u64 && i < 4000u64 { 3.0 } else { 0.4 })) }
+    let out = match lim.process_buffer(x, x) { .Ok(o) => o, .Err(_) => { assert false; return } }
+    let late = lim.latency_samples()
+    for i in late..1800u64 { assert out.left[i] == x[i - late] }
+    assert lim.meter.max_gr_db > 9.0
+    for i in 40000u64..60000u64 { assert out.left[i] == x[i - late] }
+}
+
+test "the gain moves down in small steps, not in one" {
+    let lim = match LookaheadLimiter.new(48000.0, -1.0, 2.0, 60.0) { .Ok(l) => l, .Err(_) => { assert false; return } }
+    let before: f64 = 1.0
+    let largest: f64 = 0.0
+    for i in 0u64..4000u64 {
+        // 6 dB over from one sample to the next, on a level tone
+        let v = (if i < 1000u64 { 0.5 } else { 2.0 }) * std.f64.sin(0.05 * i.to_f64())
+        let _ = lim.process_sample(v, v)
+        let gain = db_to_lin_unchecked(-lim.gain_reduction_db())
+        largest = std.f64.max(largest, before - gain)
+        before = gain
+    }
+    // From 1.0 to 0.45 over 81 samples; a ramp with rounded corners is at most twice as steep in the middle
+    assert before < 0.5
+    assert largest < 2.0 * 0.56 / 81.0
+}
+
+test "resetting the limiter gives the same output again" {
+    let lim = match LookaheadLimiter.new(44100.0, -1.0, 2.0, 60.0) { .Ok(l) => l, .Err(_) => { assert false; return } }
+    let x: Vec<f64> = []
+    for i in 0u64..5000u64 { x.push(1.7 * std.f64.sin(0.21 * i.to_f64())) }
+    let first = match lim.process_buffer(x, x) { .Ok(o) => o.left, .Err(_) => { assert false; return } }
+    lim.reset()
+    let again = match lim.process_buffer(x, x) { .Ok(o) => o.left, .Err(_) => { assert false; return } }
+    assert first == again
+}

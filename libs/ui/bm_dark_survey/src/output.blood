@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dark_survey
+
+// Files for the visitor, and the sound.
+
+/// Digits of a length in millimetres, as metres.
+priv fn metres(mut b: std.bytes.Bytes, v: f32) {
+    let n = (v.to_f64().abs() * 1000.0 + 0.5).floor().to_u64()
+    if v < 0.0 && n > 0u64 { b.push_byte('-') }
+    b.push_u64(n / 1000u64)
+    b.push_byte('.')
+    let r = n % 1000u64
+    b.push_byte((48u64 + r / 100u64).to_u8())
+    b.push_byte((48u64 + r / 10u64 % 10u64).to_u8())
+    b.push_byte((48u64 + r % 10u64).to_u8())
+}
+
+/// Bytes `metres` writes.
+priv fn metres_size(v: f32) -> u64 {
+    let n = (v.to_f64().abs() * 1000.0 + 0.5).floor().to_u64()
+    digits(n / 1000u64) + (if v < 0.0 && n > 0u64 { 5u64 } else { 4u64 })
+}
+
+priv fn digits(n: u64) -> u64 {
+    let k = 1u64
+    let rest = n
+    while rest >= 10u64 { rest /= 10u64; k += 1u64 }
+    k
+}
+
+/// What the thinned file holds.
+const THINNED: str = "Thinned keeps every changed point and one in eight of the rest."
+
+/// Whether a point goes into the thinned file.
+priv fn chosen(col: u32, row: u32, c: u32) -> bool { (c & bm_site_scan.CHANGED) != 0u32 || (col + row * 3u32) % 8u32 == 0u32 }
+
+/// Whether a point is in a file at all: those a newer sweep confirms are left out, so no surface is
+/// written twice.
+priv fn listed(c: u32) -> bool { c != 0u32 && (c & bm_site_scan.RENEWED) == 0u32 }
+
+priv fn rows(mut b: std.bytes.Bytes, s: bm_site_scan.Sweep, whole: bool) {
+    for col in 0u32..s.raster.cols {
+        for row in 0u32..s.raster.rows {
+            let c = s.cell(col, row)
+            if listed(c) && (whole || chosen(col, row, c)) { line(mut b, s.serial, s.point(col, row), c) }
+        }
+    }
+}
+
+priv fn line(mut b: std.bytes.Bytes, source: u32, p: bm_site_scan.Vec3, c: u32) {
+    b.push_u64(source.to_u64())
+    b.push_byte(',')
+    metres(mut b, p.x)
+    b.push_byte(',')
+    metres(mut b, p.z)
+    b.push_byte(',')
+    metres(mut b, p.y)
+    b.push_byte(',')
+    b.push_u64((bm_site_scan.code_of(c) * 257u32).to_u64())
+    b.push_str(if (c & bm_site_scan.CHANGED) != 0u32 { ",1\r\n" } else { ",0\r\n" })
+}
+
+/// Bytes `line` writes: five commas, the mark and the end of the line are eight of them.
+priv fn line_size(source: u32, p: bm_site_scan.Vec3, c: u32) -> u64 {
+    digits(source.to_u64()) + metres_size(p.x) + metres_size(p.y) + metres_size(p.z) + digits((bm_site_scan.code_of(c) * 257u32).to_u64()) + 8u64
+}
+
+const HEAD: str = "source,x,y,z,intensity,changed\r\n"
+
+/// Points on show as CSV, z up, with the column names of `bm_point_cloud`. `source` is the sweep, 0 for
+/// points fired by hand.
+fn Studio.csv(s: Studio, whole: bool, room: u64 = 0u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(room)
+    b.push_str(HEAD)
+    rows(mut b, s.first, whole)
+    if s.second { rows(mut b, s.latest, whole) }
+    for k in s.kept { rows(mut b, k, whole) }
+    for i in 0u64..s.shots.points.len() {
+        let c = s.shots.cells[i]
+        if whole || chosen(i.to_u32(), 0u32, c) { line(mut b, 0u32, s.shots.points[i], c) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Bytes of the thinned file and of the whole one, without writing either.
+fn Studio.csv_sizes(s: Studio) -> (u64, u64) {
+    let (thin, whole) = (HEAD.len(), HEAD.len())
+    for n in 0u64..2u64 + s.kept.len() {
+        if n == 1u64 && !s.second { continue }
+        let w = if n == 0u64 { s.first } else if n == 1u64 { s.latest } else { s.kept[n - 2u64] }
+        for col in 0u32..w.raster.cols {
+            for row in 0u32..w.raster.rows {
+                let c = w.cell(col, row)
+                if !listed(c) { continue }
+                let size = line_size(w.serial, w.point(col, row), c)
+                whole += size
+                if chosen(col, row, c) { thin += size }
+            }
+        }
+    }
+    for i in 0u64..s.shots.points.len() {
+        let c = s.shots.cells[i]
+        let size = line_size(0u32, s.shots.points[i], c)
+        whole += size
+        if chosen(i.to_u32(), 0u32, c) { thin += size }
+    }
+    (thin, whole)
+}
+
+/// Open the export, or close it. Nothing is saved before a size has been shown.
+fn Studio.offer(mut s: Studio) {
+    if s.choice.is_some() { s.choice = .None; return }
+    s.choice = .Some(s.csv_sizes())
+    s.say("Export as CSV. ${s.choice_name(0u64)}, or ${s.choice_name(1u64)}.")
+}
+
+fn megabytes(n: u64) -> str { "${fixed(n.to_f64() / 1000000.0, 1u32)} MB" }
+
+/// A file that can be saved, with its size. It still grows while the beam runs.
+fn Studio.choice_name(s: Studio, index: u64) -> str {
+    let (thin, whole) = s.choice ?? (0u64, 0u64)
+    let about = if s.running { "about " } else { "" }
+    if index == 0u64 { "Thinned, ${about}${megabytes(thin)}" } else { "Every point, ${about}${megabytes(whole)}" }
+}
+
+fn Studio.export(mut s: Studio, whole: bool) {
+    let .Some((thin, all)) = s.choice else { return }
+    let data = s.csv(whole, if whole { all } else { thin })
+    s.choice = .None
+    s.message = "SAVED ${megabytes(data.len())} CSV"
+    s.say("Saved ${megabytes(data.len())} as CSV")
+    s.file = .Some(bm_surface.Download { name: "hall-3-sweep-${two(s.current().serial)}${if whole { "" } else { "-thinned" }}.csv", data: move data })
+}
+
+/// The choice of files, under the button that opened it.
+fn Studio.paint_choice(mut s: Studio, page: bm_folio.Panel) {
+    if s.choice is .None { return }
+    let k = s.board.colors
+    let l = s.lay
+    let w = if l.below { std.f64.min(300.0, l.stage.w - 24.0) } else { l.panel.w - 24.0 }
+    let (x, y, h) = (page.w - w - 12.0, l.bar + 8.0, 172.0f64)
+    let area = page.box(x, y, w, h)
+    s.board.c.fill(area, k.panel)
+    s.board.c.stroke(area, k.edge, page.scale)
+    s.board.register(area, SHEET)
+    // The GPU draws the cloud over the page, so it has to leave this out.
+    if l.below { s.tags.push(bm_folio.rect(x - l.stage.x, y - l.stage.y, w, h)) }
+    s.board.text(page, x + 14.0, y + 20.0, "EXPORT AS CSV", 11.0, k.dim)
+    for i in 0u64..2u64 {
+        let name = s.choice_name(i)
+        s.board.button(page, x + 14.0, y + 36.0 + 42.0 * i.to_f64(), w - 28.0, 38.0, name, SAVE, .Normal, i)
+    }
+    s.board.text(page, x + 14.0, y + 134.0, "Thinned keeps every changed point", 12.0, k.dim, .Body)
+    s.board.text(page, x + 14.0, y + 152.0, "and one in eight of the rest.", 12.0, k.dim, .Body)
+}
+
+fn Studio.picture(mut s: Studio) {
+    if s.gpu.engine == .Running { s.gpu.saving = true; s.moved = true; return }
+    let (w, h) = s.picture_size()
+    let v = s.view()
+    let looks = s.looks()
+    let p = bm_site_scan.Painter.new(w, h)
+    p.cover(v, s.first, looks[0])
+    if s.second { p.cover(v, s.latest, looks[1]) }
+    p.add(v, s.first, looks[0])
+    if s.second { p.add(v, s.latest, looks[1]) }
+    let out = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for i in 0u64..out.len() { if i % 4u64 != 3u64 { out[i] = 0u8 } }
+    p.develop(s.exposure(), mut out, w.to_u64(), 0u64, 0u64)
+    s.keep_picture(w.to_u64(), h.to_u64(), out)
+}
+
+fn Studio.keep_picture(mut s: Studio, w: u64, h: u64, data: [u8]) {
+    let .Some(c) = bm_folio.Canvas.new(w, h) else { return }
+    if c.pixels.len() != data.len { return }
+    let _ = std.slice.copy_bytes(mut c.pixels, data)
+    s.file = .Some(bm_surface.Download { name: "hall-3-sweep-${two(s.current().serial)}.png", data: c.into_png() })
+    s.message = "SAVED ${w} × ${h} PNG"
+    s.say("Picture saved")
+    s.dirty = true
+}
+
+/// The motor of the head, and a low note under it that rises with what has changed.
+struct Hum {
+    turn: f64 = 0.0
+    beat: f64 = 0.0
+    under: f64 = 0.0
+    motor: f64 = 0.0
+    dread: f64 = 0.0
+}
+
+const HZ: f64 = 48000.0
+
+/// Fill two planes of samples. Quiet by design: the loudest it gets is about −24 dB.
+fn Hum.fill(mut h: Hum, mut planes: [f32], running: bool, changed: f64) {
+    let n = planes.len / 2u64
+    let to = if running { 1.0 } else { 0.0 }
+    let low = std.f64.min(1.0, changed / 90.0)
+    for i in 0u64..n {
+        h.motor += (to - h.motor) * 0.00004
+        h.dread += (low - h.dread) * 0.00001
+        h.turn = std.f64.fract(h.turn + 97.0 / HZ)
+        h.beat = std.f64.fract(h.beat + 11.6 / HZ)
+        h.under = std.f64.fract(h.under + 36.7 / HZ)
+        let a = std.f64.TAU * h.turn
+        let whirr = (a.sin() + 0.35 * (a * 3.0).sin() + 0.12 * (a * 8.0).sin()) * (0.75 + 0.25 * (std.f64.TAU * h.beat).sin()) * h.motor * 0.022
+        let u = std.f64.TAU * h.under
+        let deep = (u.sin() + 0.5 * (u * 2.0 + 0.6).sin()) * h.dread * 0.035
+        let wide = (std.f64.TAU * h.beat * 0.5).cos() * 0.15
+        planes[i] = (whirr * (1.0 - wide) + deep).to_f32()
+        planes[n + i] = (whirr * (1.0 + wide) + deep).to_f32()
+    }
+}

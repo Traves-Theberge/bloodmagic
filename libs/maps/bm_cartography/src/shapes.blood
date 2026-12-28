@@ -1,0 +1,184 @@
+namespace bm_cartography
+
+/// Drawing order and appearance are independent of the source layer names.
+/// Geometry stays in source units, including the overlap outside the tile.
+@derive(Copy,Eq,Show)
+pub enum Mark { Land, Work, Forest, Park, Sand, Water, Bank, Pier, Building, River, Border, Ferry, Rail, Foot, Street, Point }
+
+pub const PASSES:u64=16
+
+fn bucket(m:Mark)->u64 {
+    match m {
+        .Land=>0,.Work=>1,.Forest=>2,.Park=>3,.Sand=>4,.Water=>5,.Bank=>6,.Pier=>7,
+        .Building=>8,.River=>9,.Border=>10,.Ferry=>11,.Rail=>12,.Foot=>13,.Street=>14,.Point=>15
+    }
+}
+
+pub struct Layer {
+    pub name:str
+    pub extent:u32
+    pub points:u64=0
+    pub lines:u64=0
+    pub polygons:u64=0
+}
+
+pub fn Layer.count(l:Layer)->u64 {l.points+l.lines+l.polygons}
+
+pub struct Shape {
+    pub name:str
+    pub category:str
+    pub layer:u64
+    pub feature:bm_map_vector.Feature
+    pub mark:Mark
+    pub rank:u64
+    pub tunnel:bool
+    pub lo_x:i32
+    pub lo_y:i32
+    pub hi_x:i32
+    pub hi_y:i32
+}
+
+/// Styles and feature identity are retained for hit testing. Draw lists
+/// contain indices only. Moving the camera never reparses the protobuf.
+pub struct Lines {
+    pub layers:Vec<Layer>=[]
+    pub shapes:Vec<Shape>=[]
+    pub vertices:Vec<bm_map_vector.Vertex>=[]
+    pub order:Vec<Vec<u64>>=[]
+    pub text_bytes:u64=0
+}
+
+fn road_rank(k:str)->u64 {
+    match k {
+        "motorway"=>6,"trunk"=>5,"primary"|"motorway_link"=>4,
+        "secondary"|"trunk_link"=>3,"tertiary"|"primary_link"=>2,
+        "minor"|"residential"|"unclassified"|"secondary_link"|"living_street"=>1,
+        "service"|"track"|"tertiary_link"=>0,_=>1
+    }
+}
+
+fn rank(kind:str,places:bool)->u64 {
+    match kind {
+        "capital"|"country"=>0,"city"=>1,"town"|"sound"|"sea"|"ocean"=>2,
+        "strait"|"island"|"suburb"=>3,"bay"|"village"|"neighbourhood"|"quarter"=>4,
+        "station"|"ferry_terminal"|"peak"|"museum"=>5,"park"|"university"|"hospital"|"aquarium"=>6,
+        _=>if places {6} else {7}
+    }
+}
+
+pub fn marine(kind:str)->bool {
+    match kind {"ocean"|"sea"|"lake"|"river"|"bay"|"sound"|"strait"|"water"=>true,_=>false}
+}
+
+fn tag(layer:str,kind:str,shape:bm_map_vector.Kind,path:bool)->Mark {
+    if shape==.Point {return .Point}
+    if shape==.Polygon {
+        if layer.contains("building") || kind=="building" {return .Building}
+        if kind=="pier" {return .Pier}
+        if layer.contains("water") || layer.contains("ocean") || marine(kind) || kind=="reservoir" {return .Water}
+        if kind=="sand" || kind=="beach" {return .Sand}
+        if layer.contains("park") {return .Park}
+        match kind {
+            "park"|"garden"|"pitch"|"grass"|"cemetery"|"golf_course"|"playground"|"recreation_ground"=>.Park,
+            "forest"|"wood"|"natural"|"scrub"|"wetland"|"nature_reserve"|"meadow"=>.Forest,
+            _=>if layer=="land" || layer=="earth" {.Land} else {.Work}
+        }
+    } else {
+        if layer.contains("water") || kind=="river" || kind=="stream" || kind=="canal" {return .River}
+        if layer.contains("boundary") || layer.contains("admin") {return .Border}
+        if layer.contains("ferry") || kind=="ferry" {return .Ferry}
+        if layer.contains("rail") || kind.contains("rail") || kind=="transit" {return .Rail}
+        if path {return .Foot}
+        match kind {
+            "track"|"cycleway"|"footway"|"steps"|"path"|"pedestrian"|"bridleway"|"sidewalk"=>.Foot,
+            _=>.Street
+        }
+    }
+}
+
+fn text_value(v:bm_map_vector.Value,bytes:[u8],limit:u64)->str {
+    if v is .Text {span} && span.end>=span.start && span.end-span.start<=limit {
+        let .Ok(s)=try span.text(bytes) else {return ""}
+        return move s
+    }
+    ""
+}
+
+fn key_code(key:str)->u8 {
+    match key {
+        "name"=>1,"name:en"|"name_en"|"ref"=>2,
+        "class"=>3,"kind"|"type"|"highway"|"place"|"natural"=>4,
+        "subclass"=>5,"brunnel"=>6,"is_tunnel"|"tunnel"=>7,_=>0
+    }
+}
+
+fn shape(bytes:[u8],tags:[bm_map_vector.Tag],vertices:[bm_map_vector.Vertex],l:bm_map_vector.Layer,
+         codes:[u8],name:str,index:u64,f:bm_map_vector.Feature)->Shape {
+    let category=""
+    let title=""
+    let path=false
+    let tunnel=false
+    for i in f.tags.start..f.tags.end {
+        let t=tags[i]
+        let code=codes[t.key.to_u64()]
+        if code==0 {continue}
+        let v=l.values[t.value.to_u64()]
+        if code==1 || code==2 && title=="" {
+            title=text_value(v,bytes,192)
+        } else if code==3 || code==4 && category=="" {
+            category=text_value(v,bytes,64).lower()
+        } else if code==5 {path=text_value(v,bytes,16)=="footway"}
+        else if code==6 {tunnel=text_value(v,bytes,16)=="tunnel"}
+        else if code==7 {tunnel=v==.Bool {value:true} || text_value(v,bytes,16)=="yes"}
+    }
+    let key=tag(name,category,f.kind,path)
+    let tier=if key==.Point {rank(category,name.contains("place"))} else {road_rank(category)}
+    let x0=2147483647i32
+    let y0=x0
+    let x1= -2147483647i32
+    let y1=x1
+    for j in f.vertices.start..f.vertices.end {
+        let p=vertices[j]
+        if p.x<x0 {x0=p.x}
+        if p.x>x1 {x1=p.x}
+        if p.y<y0 {y0=p.y}
+        if p.y>y1 {y1=p.y}
+    }
+    Shape {name:move title,category:move category,layer:index,feature:f,mark:key,rank:tier,tunnel,lo_x:x0,lo_y:y0,hi_x:x1,hi_y:y1}
+}
+
+pub fn Lines.open(bytes:[u8])->Lines fails {bm_tile_source.Issue} {
+    let .Ok(tile)=try bm_map_vector.decode(bytes) else {fail .Payload}
+    let page=Lines {}
+    for _ in 0u64..PASSES {page.order.push([])}
+    for layer in tile.layers {
+        let .Ok(title)=try layer.name.text(bytes) else {fail .Payload}
+        if title.len>256 || layer.extent==0 {fail .Payload}
+        let name=title.lower()
+        let record=Layer {name:move title,extent:layer.extent}
+        let codes:Vec<u8>=Vec.with_capacity(layer.keys.len())
+        for key in layer.keys {
+            if key.end-key.start>64 {codes.push(0);continue}
+            let .Ok(k)=try key.text(bytes) else {fail .Payload}
+            codes.push(key_code(k))
+        }
+        for f in layer.features {
+            if f.vertices.start==f.vertices.end {continue}
+            let s=shape(bytes,tile.tags,tile.vertices,layer,codes,name,page.layers.len(),f)
+            match f.kind {
+                .Point=>{record.points+=1},.Line=>{record.lines+=1},.Polygon=>{record.polygons+=1}
+            }
+            page.text_bytes+=s.name.len+s.category.len
+            if page.text_bytes>8388608 {fail .Size}
+            page.order[bucket(s.mark)].push(page.shapes.len())
+            page.shapes.push(move s)
+        }
+        page.layers.push(move record)
+    }
+    page.vertices=move tile.vertices
+    move page
+}
+
+pub fn Lines.weight(s:Lines)->u64 {
+    1024+s.layers.len()*96+s.shapes.len()*184+s.vertices.len()*12+s.text_bytes
+}

@@ -1,0 +1,100 @@
+namespace bm_survey_pair
+
+/// One HTTP object across a sequence of reads. Only the exact public
+/// Sentinel TCI address is eligible for the CORS fallback.
+pub struct RangeFile {
+    priv size:u64=0
+    priv url:str
+    priv tag:str=""
+    priv modified:str=""
+    priv pending:Option<bm_geotiff.Span>=.None
+    priv received:u64=0
+    priv sentinel:bool
+    priv head:bool=false
+}
+
+/// Return Ready before decoding any bytes. Head means keep this first
+/// response pending until a successful check_head on the same address.
+@derive(Copy,Eq,Show)
+pub enum Verification {Ready,Head}
+
+pub fn RangeFile.open(url:str) -> RangeFile fails {RangeIssue} {
+    if url.len>4096 || !url.starts_with("https://") || url.len<=8 {fail RangeIssue.Address}
+    let host=true
+    for i in 8u64..url.len {
+        let b=url.byte(i)
+        if b==47 || b==63 {
+            if i==8 {fail RangeIssue.Address}
+            host=false
+        }
+        if b<=32 || b==127 || b==92 || b==35 || (host && b==64) {fail RangeIssue.Address}
+    }
+    RangeFile {url:url.clone(),sentinel:Scene.for_url(url) is .Some(_)}
+}
+
+pub fn RangeFile.length(f:RangeFile) -> u64 {f.size}
+pub fn RangeFile.address(f:RangeFile) -> str {f.url.clone()}
+
+fn RangeHeaders.check_bytes(h:RangeHeaders,count:u64) fails {RangeIssue} {
+    if h.encoding!="" && h.encoding.lower()!="identity" {fail RangeIssue.Encoding}
+    if h.length!="" && decimal(h.length)!=.Some(count) {fail RangeIssue.Length}
+    if h.etag.len>2048 || h.modified.len>128 {fail RangeIssue.Version}
+}
+
+fn exact(request:bm_geotiff.Span,count:u64,total:u64) -> bool {
+    if request.start>=total || count==0 || count>request.length {return false}
+    let available=total-request.start
+    count==if request.length<available {request.length} else {available}
+}
+
+/// The first GET must begin at byte zero and may end early only at EOF.
+/// Later requests must be fully satisfied. A failed check never advances
+/// the length or replaces the pinned version.
+pub fn RangeFile.check(mut f:RangeFile,request:bm_geotiff.Span,h:RangeHeaders,count:u64) -> Verification fails {RangeIssue} {
+    if f.pending is .Some(_) {fail RangeIssue.Order}
+    if h.status!=206 {fail RangeIssue.Status}
+    if request.length==0 || request.length>67108864 || count==0 || count>request.length ||
+        (f.size==0 && request.start!=0) || (f.size!=0 && count!=request.length) {fail RangeIssue.Length}
+    h.check_bytes(count)?
+    if f.size!=0 && ((f.tag!="" && f.tag!=h.etag) || (f.modified!="" && f.modified!=h.modified)) {
+        fail RangeIssue.Version
+    }
+    let total=f.size
+    if h.range=="" {
+        if !f.sentinel {fail RangeIssue.Header}
+        if !h.stable() || h.length=="" {fail RangeIssue.Version}
+        if f.size==0 {
+            f.pending=.Some(request)
+            f.received=count
+            f.modified=h.modified.clone()
+            f.tag=h.etag.clone()
+            return .Head
+        }
+        if !f.head {fail RangeIssue.Head}
+    } else {
+        total=extent(h.range,request.start,count)?
+        if f.size!=0 && f.size!=total {fail RangeIssue.Version}
+    }
+    if !exact(request,count,total) {fail RangeIssue.Length}
+    if f.size==0 {
+        if count<total && h.etag.trim()=="" && h.modified.trim()=="" {fail RangeIssue.Version}
+        f.size=total
+        f.tag=h.etag.clone()
+        f.modified=h.modified.clone()
+    }
+    .Ready
+}
+
+/// Verify the first hidden range against an independent uncached HEAD.
+/// The GET and HEAD must be for the same immutable object.
+pub fn RangeFile.check_head(mut f:RangeFile,h:RangeHeaders) fails {RangeIssue} {
+    let .Some(span)=f.pending else {fail RangeIssue.Order}
+    if h.status!=200 || !h.stable() || h.modified!=f.modified ||
+        (f.tag!="" && h.etag!=f.tag) {fail RangeIssue.Head}
+    let .Some(total)=decimal(h.length) else {fail RangeIssue.Head}
+    h.check_bytes(total)?
+    if !exact(span,f.received,total) {fail RangeIssue.Length}
+    f.size=total
+    f.pending=.None
+    f.head=true
+}

@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dark_survey
+
+// Pointer, touch, wheel and keys.
+
+fn Studio.css(s: Studio, p: bm_folio.Point) -> bm_folio.Point { bm_folio.pt(p.x / s.board.density, p.y / s.board.density) }
+
+fn Studio.pointer(mut s: Studio, e: bm_surface.Pointer) {
+    let p = bm_folio.pt(e.x, e.y)
+    let before = s.pointer
+    match e.phase {
+        1u32 => {
+            s.pointer = p
+            s.focus = .None
+            s.fingers.push((e.id, p))
+            if s.fingers.len() == 2u64 { s.aiming = false; return }
+            if s.fingers.len() > 2u64 { return }
+            s.held = s.board.hit(p)
+            s.travel = 0.0
+            if s.held is .Some(h) {
+                if h.id != EXPORT && h.id != SAVE && h.id != SHEET { s.choice = .None; s.moved = true }
+                if h.id == STAGE { s.aiming = s.tab == AIM && !e.shift } else { s.press(h, p) }
+            }
+            s.dirty = true
+        }
+        0u32 => {
+            s.pointer = p
+            if s.fingers.len() == 2u64 { s.pinch(e.id, p); return }
+            for i in 0u64..s.fingers.len() { if s.fingers[i].0 == e.id { s.fingers[i] = (e.id, p) } }
+            if s.held is .Some(h) {
+                let (dx, dy) = ((p.x - before.x) / s.board.density, (p.y - before.y) / s.board.density)
+                s.travel += dx.abs() + dy.abs()
+                if h.id == STAGE && !s.aiming { s.turn(dx, dy) } else if h.id != STAGE { s.drag(h, p) }
+                if s.aiming { s.dirty = true }
+            } else {
+                let old: Option<bm_surface.Target> = if s.hover is .Some(q) { s.board.hit(q) } else { .None }
+                let new = s.board.hit(p)
+                if old != new || (s.tab == AIM && (new is .Some(t) && t.id == STAGE)) { s.dirty = true }
+            }
+            s.hover = if e.touch { .None } else { .Some(p) }
+        }
+        _ => {
+            if e.phase == 2u32 && s.held is .Some(h) && h.id == STAGE && s.travel < 6.0 && s.tab == MEASURE { s.mark(p) }
+            let rest: Vec<(u32, bm_folio.Point)> = []
+            for f in s.fingers { if f.0 != e.id { rest.push(f) } }
+            s.fingers = move rest
+            if e.phase != 2u32 { s.fingers.clear() }
+            s.held = .None
+            s.aiming = false
+            if e.phase == 4u32 || e.touch { s.hover = .None }
+            s.dirty = true
+        }
+    }
+}
+
+/// Two fingers: apart walks forward, sideways turns.
+fn Studio.pinch(mut s: Studio, id: u32, p: bm_folio.Point) {
+    let a = s.fingers[0].1
+    let b = s.fingers[1].1
+    for i in 0u64..2u64 { if s.fingers[i].0 == id { s.fingers[i] = (id, p) } }
+    let (c, d) = (s.fingers[0].1, s.fingers[1].1)
+    let k = s.board.density
+    s.forward((c.distance(d) - a.distance(b)) / k * 0.06)
+    s.turn((c.x + d.x - a.x - b.x) * 0.5 / k, (c.y + d.y - a.y - b.y) * 0.5 / k)
+}
+
+fn Studio.turn(mut s: Studio, dx: f64, dy: f64) {
+    // From the tripod the view follows the hand. Elsewhere the hall turns under it.
+    s.want.yaw -= (dx * 0.0042).to_f32()
+    s.want.pitch = std.f32.clamp(s.want.pitch + (dy * 0.0036).to_f32(), -1.45, 1.45)
+}
+
+fn Studio.forward(mut s: Studio, metres: f64) {
+    if s.tab == AIM { return }
+    let a = s.want.ahead()
+    s.go(a.times(metres.to_f32()))
+    s.moved = true
+}
+
+fn Studio.mark(mut s: Studio, p: bm_folio.Point) {
+    if s.marks.len() >= 2u64 { s.marks.clear() }
+    match s.pick(p) {
+        .Some(m) => {
+            s.marks.push(m)
+            s.say(if s.span() is .Some(d) { "Distance ${fixed(d.0, 3u32)} metres" } else { "First point set" })
+        }
+        .None => s.say("No point there"),
+    }
+    s.dirty = true
+}
+
+fn Studio.can_move(s: Studio) -> bool {
+    let p = s.spot_for_tripod()
+    !s.running && s.washing.is_none() && p.sub(s.station).length() > 1.5
+}
+
+/// The floor under the eye, or the nearest place on it where a tripod can stand.
+fn Studio.spot_for_tripod(s: Studio) -> bm_site_scan.Vec3 {
+    let e = s.want.eye()
+    let z = std.f32.clamp(e.z, -4.5, 94.0)
+    if z > 55.5 { return bm_site_scan.vec3(std.f32.clamp(e.x, -12.0, 12.0), 4.5 + STATION.y, z) }
+    // Water in the middle, piers beside it. The stairs are no place for a tripod.
+    let along = std.f32.min(z, 44.0)
+    if along < 5.0 { return bm_site_scan.vec3(std.f32.clamp(e.x, -6.0, 6.0), STATION.y, along) }
+    let side = if e.x < 0.0 { -1.0f32 } else { 1.0 }
+    bm_site_scan.vec3(side * std.f32.clamp(e.x.abs(), 13.5, 16.0), STATION.y, along)
+}
+
+/// Begin with a control under the pointer.
+fn Studio.press(mut s: Studio, t: bm_surface.Target, p: bm_folio.Point) {
+    match t.id {
+        7u32 | 8u32 | 17u32 => s.drag(t, p),
+        19u32 => {
+            let u = t.fraction(p) * MAP_W.to_f64() / MAP_K.to_f64() - 8.0
+            let v = bm_folio.clamp((p.y - t.area.y) / t.area.h) * MAP_H.to_f64() / MAP_K.to_f64() - 28.0
+            if s.tab != AIM { s.want = stand(bm_site_scan.vec3(v.to_f32(), 5.0, u.to_f32()), s.want.yaw, -0.05, 16.0) }
+        }
+        _ => s.act(t.id, t.index),
+    }
+    s.moved = true
+    s.dirty = true
+}
+
+fn Studio.drag(mut s: Studio, t: bm_surface.Target, p: bm_folio.Point) {
+    match t.id {
+        7u32 => { s.light = t.fraction(p) }
+        8u32 => { s.spot = t.fraction(p) }
+        17u32 => {
+            let to = ((t.fraction(p) - 0.5) * std.f64.TAU).to_f32()
+            // The short way round.
+            let d = std.f32.rem_euclid(to - s.want.yaw + std.f32.PI, std.f32.TAU) - std.f32.PI
+            s.want.yaw += d
+        }
+        _ => return,
+    }
+    s.moved = true
+    s.dirty = true
+}
+
+fn Studio.act(mut s: Studio, id: u32, index: u64) {
+    s.message = ""
+    if id != EXPORT && id != SAVE && id != SHEET { s.choice = .None }
+    match id {
+        1u32 => s.choose(index),
+        2u32 => s.offer(),
+        3u32 => { s.rate = index; s.say("${RATE_NAMES[index]} points a second") }
+        4u32 => { if s.running { s.finish(); s.gpu.all() } else { s.start() } }
+        5u32 => { s.again = !s.again; s.rest = REST; s.say(if s.again { "Keeps sweeping" } else { "Stops after this sweep" }) }
+        6u32 => {
+            if !s.can_move() { return }
+            s.station = s.spot_for_tripod()
+            s.start()
+        }
+        9u32 => {
+            if s.tab == MEASURE { s.marks.clear() } else { s.shots.clear(); s.aim_range = 0.0 }
+        }
+        10u32 => { s.blink = false; s.shown = match index { 0u64 => .Both, 1u64 => .First, 2u64 => .Latest, _ => .Changes } }
+        11u32 => { s.blink = !s.blink && !s.quiet; if s.quiet { s.shown = if s.shown == .First { .Latest } else { .First } } }
+        12u32 => {
+            if index < s.regions.len() {
+                let to = s.regions[index].center
+                let from = s.station.add(bm_site_scan.vec3(0.0, 2.2, 0.0))
+                let d = to.sub(from)
+                let flat = (d.x * d.x + d.z * d.z).sqrt()
+                let back = std.f32.min(14.0, d.length() * 0.8)
+                s.want = Stand { pivot: to, yaw: std.f32.atan2(d.x, d.z), pitch: std.f32.atan2(d.y, flat), reach: back }
+            }
+        }
+        13u32 => s.start_from_latest(),
+        14u32 => { s.sound = !s.sound; s.say(if s.sound { "Sound on" } else { "Sound off" }) }
+        15u32 => s.picture(),
+        18u32 => { s.want = vantage(index, s.station, s.lay.below); s.say(VANTAGES[index]) }
+        20u32 => s.export(index == 1u64),
+        _ => {}
+    }
+    s.moved = true
+    s.dirty = true
+}
+
+/// Compare what comes next with the later sweep instead of the first.
+fn Studio.start_from_latest(mut s: Studio) {
+    if !s.second || s.running { return }
+    std.mem.swap(mut s.first, mut s.latest)
+    s.first.unmark()
+    s.latest.unmark()
+    s.second = false
+    s.into_first = true
+    s.space.clear()
+    s.regions.clear()
+    s.record.forget_changes()
+    s.shown = .Both
+    s.gpu.all()
+    s.say("Sweep ${s.first.serial} is now the one to compare with")
+}
+
+fn Studio.key(mut s: Studio, e: bm_surface.Key) {
+    let step = if e.shift { 4.0 } else { 1.0 }
+    let on = s.focus
+    if on is .Some(f) && (f.0 == LIGHT || f.0 == SPOT) && (e.name == "ArrowLeft" || e.name == "ArrowRight") {
+        let d = (if e.name == "ArrowLeft" { -0.02 } else { 0.02 }) * step
+        if f.0 == LIGHT { s.light = bm_folio.clamp(s.light + d) } else { s.spot = bm_folio.clamp(s.spot + d) }
+        s.moved = true
+        s.dirty = true
+        return
+    }
+    match e.name {
+        "Enter" | " " | "Space" => {
+            if on is .Some(f) && f.0 != STAGE { s.act(f.0, f.1) } else if e.name != "Enter" { s.act(RUN, 0u64) }
+            return
+        }
+        "ArrowUp" | "w" | "W" => { s.held_ways |= 1u32 }
+        "ArrowDown" | "s" | "S" => { s.held_ways |= 2u32 }
+        "ArrowLeft" | "a" | "A" => { s.held_ways |= 4u32 }
+        "ArrowRight" | "d" | "D" => { s.held_ways |= 8u32 }
+        "q" | "Q" => { s.want.yaw -= 0.12 }
+        "e" | "E" => { s.want.yaw += 0.12 }
+        "+" | "=" => s.forward(2.0 * step),
+        "-" => s.forward(-2.0 * step),
+        "1" => s.choose(0u64),
+        "2" => s.choose(1u64),
+        "3" => s.choose(2u64),
+        "4" => s.choose(3u64),
+        "b" | "B" => { if s.second { s.choose(COMPARE); s.act(BLINK, 0u64) } }
+        "k" | "K" => s.act(AGAIN, 0u64),
+        "m" | "M" => s.act(SOUND, 0u64),
+        "p" | "P" => s.act(PICTURE, 0u64),
+        "x" | "X" => s.act(EXPORT, 0u64),
+        "r" | "R" => s.act(VANTAGE, 0u64),
+        "o" | "O" => { if s.tab == AIM { s.choose(SWEEP) }; s.act(VANTAGE, 2u64) }
+        "Escape" => { s.choice = .None; s.marks.clear(); s.blink = false; s.shown = .Both; s.focus = .None }
+        _ => return,
+    }
+    if s.tab == AIM && s.held_ways != 0u32 {
+        // The tripod stays where it is, so the arrows turn the head.
+        if (s.held_ways & 4u32) != 0u32 { s.want.yaw -= 0.08 }
+        if (s.held_ways & 8u32) != 0u32 { s.want.yaw += 0.08 }
+        if (s.held_ways & 1u32) != 0u32 { s.want.pitch = std.f32.min(1.45, s.want.pitch + 0.06) }
+        if (s.held_ways & 2u32) != 0u32 { s.want.pitch = std.f32.max(-1.0, s.want.pitch - 0.06) }
+        s.held_ways = 0u32
+    }
+    s.moved = true
+    s.dirty = true
+}
+
+fn Studio.key_up(mut s: Studio, name: str) {
+    match name {
+        "ArrowUp" | "w" | "W" => { s.held_ways &= ~1u32 }
+        "ArrowDown" | "s" | "S" => { s.held_ways &= ~2u32 }
+        "ArrowLeft" | "a" | "A" => { s.held_ways &= ~4u32 }
+        "ArrowRight" | "d" | "D" => { s.held_ways &= ~8u32 }
+        "" => { s.held_ways = 0u32 }
+        _ => {}
+    }
+}
+
+/// Move the focus through the controls. False when it leaves them.
+fn Studio.tab_by(mut s: Studio, back: bool) -> bool {
+    let list = s.board.targets().to_vec()
+    let n = list.len()
+    s.dirty = true
+    if n == 0u64 { return false }
+    let at: Option<u64> = .None
+    if s.focus is .Some(f) { for i in 0u64..n { if list[i].id == f.0 && list[i].index == f.1 { at = .Some(i) } } }
+    let next = match at {
+        .None => if back { n - 1u64 } else { 0u64 },
+        .Some(i) => { if (back && i == 0u64) || (!back && i + 1u64 == n) { s.focus = .None; return false }; if back { i - 1u64 } else { i + 1u64 } }
+    }
+    s.focus = .Some((list[next].id, list[next].index))
+    s.say(s.name_of(list[next].id, list[next].index))
+    true
+}
+
+fn Studio.name_of(s: Studio, id: u32, index: u64) -> str {
+    match id {
+        1u32 => "${TABS[index]} tab",
+        2u32 => "Export the points",
+        3u32 => "${RATE_NAMES[index]} points a second",
+        4u32 => s.run_name(),
+        5u32 => if s.again { "Keep sweeping, on" } else { "Keep sweeping, off" },
+        6u32 => "Move the tripod here",
+        7u32 => "Exposure, ${fixed((s.light - 0.5) * 4.6, 1u32)}",
+        8u32 => "Spot, ${fixed(s.spot_width().to_f64() * 114.6, 1u32)} degrees",
+        9u32 => "Clear",
+        10u32 => match index { 0u64 => "Show both sweeps", 1u64 => "Show the first sweep", 2u64 => "Show the latest sweep", _ => "Show only the changes" },
+        11u32 => "Blink between the sweeps",
+        12u32 => if index < s.regions.len() { "${s.region_name(index)}, ${fixed(s.regions[index].volume.to_f64(), 1u32)} cubic metres" } else { "" },
+        13u32 => "Compare with the latest sweep from now on",
+        14u32 => if s.sound { "Sound, on" } else { "Sound, off" },
+        15u32 => "Save a picture",
+        16u32 => "The hall. ${s.hint()}",
+        17u32 => "The full turn",
+        18u32 => "View: ${VANTAGES[index]}",
+        19u32 => "Plan",
+        20u32 => s.choice_name(index),
+        21u32 => "Export as CSV. ${THINNED}",
+        _ => "",
+    }
+}

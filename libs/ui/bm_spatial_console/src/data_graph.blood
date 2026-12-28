@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+pub const MAX_DATA_PORTS: u64 = 128u64
+pub const MAX_DATA_EDGES: u64 = 64u64
+pub const MAX_GRAPH_HOP_DEPTH: u8 = 8u8
+pub const MAX_GRAPH_VALUE_LEN: u64 = 1024u64
+
+priv const DG_SCHEMA: str = "bm.spatial_console.data_graph.v1"
+
+@derive(Copy, Eq, Show)
+pub enum PortDataType {
+    EntityId,
+    BlueprintAsset,
+    SchematicAsset,
+    CameraFeed,
+    LogScope,
+    TelemetryStream,
+    AlertEvent,
+}
+
+pub fn PortDataType.as_str(dt: PortDataType) -> str {
+    match dt {
+        .EntityId => "entity_id",
+        .BlueprintAsset => "blueprint_asset",
+        .SchematicAsset => "schematic_asset",
+        .CameraFeed => "camera_feed",
+        .LogScope => "log_scope",
+        .TelemetryStream => "telemetry_stream",
+        .AlertEvent => "alert_event",
+    }
+}
+
+pub fn PortDataType.from_str(name: str) -> Result<PortDataType, DataGraphError> {
+    if name == "entity_id" { return .Ok(.EntityId) }
+    if name == "blueprint_asset" { return .Ok(.BlueprintAsset) }
+    if name == "schematic_asset" { return .Ok(.SchematicAsset) }
+    if name == "camera_feed" { return .Ok(.CameraFeed) }
+    if name == "log_scope" { return .Ok(.LogScope) }
+    if name == "telemetry_stream" { return .Ok(.TelemetryStream) }
+    if name == "alert_event" { return .Ok(.AlertEvent) }
+    .Err(.TypeMismatch)
+}
+
+priv fn dg_type_tag(dt: PortDataType) -> u8 {
+    match dt {
+        .EntityId => 0u8,
+        .BlueprintAsset => 1u8,
+        .SchematicAsset => 2u8,
+        .CameraFeed => 3u8,
+        .LogScope => 4u8,
+        .TelemetryStream => 5u8,
+        .AlertEvent => 6u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PortDirection {
+    Output,
+    Input,
+}
+
+pub fn PortDirection.as_str(dir: PortDirection) -> str {
+    match dir {
+        .Output => "output",
+        .Input => "input",
+    }
+}
+
+priv fn dg_dir_tag(dir: PortDirection) -> u8 {
+    match dir {
+        .Output => 0u8,
+        .Input => 1u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DataGraphError {
+    TypeMismatch,
+    DirectionMismatch,
+    SelfLoop,
+    DuplicateEdge,
+    CycleDetected,
+    UnknownPort,
+    EdgeLimitExceeded,
+    PortLimitExceeded,
+    ValueTooLong,
+    HopDepthExceeded,
+}
+
+pub fn DataGraphError.code(err: DataGraphError) -> str {
+    match err {
+        .TypeMismatch => "type_mismatch",
+        .DirectionMismatch => "direction_mismatch",
+        .SelfLoop => "self_loop",
+        .DuplicateEdge => "duplicate_edge",
+        .CycleDetected => "cycle_detected",
+        .UnknownPort => "unknown_port",
+        .EdgeLimitExceeded => "edge_limit_exceeded",
+        .PortLimitExceeded => "port_limit_exceeded",
+        .ValueTooLong => "value_too_long",
+        .HopDepthExceeded => "hop_depth_exceeded",
+    }
+}
+
+pub struct PanelPort {
+    pub port_id: u32,
+    pub panel_id: u32,
+    pub name: str,
+    pub direction: PortDirection,
+    pub data_type: PortDataType,
+}
+
+@derive(Copy, Eq)
+pub struct DataEdge {
+    pub edge_id: u32,
+    pub from_port: u32,
+    pub to_port: u32,
+    pub from_panel: u32,
+    pub to_panel: u32,
+    pub data_type: PortDataType,
+}
+
+pub struct PortDelivery {
+    pub edge_id: u32,
+    pub to_panel: u32,
+    pub to_port: u32,
+    pub data_type: PortDataType,
+    pub value: str,
+    pub hop_depth: u8,
+}
+
+@derive(Copy)
+pub struct WireBezier {
+    pub x0: f32,
+    pub y0: f32,
+    pub cx1: f32,
+    pub cy1: f32,
+    pub cx2: f32,
+    pub cy2: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+priv fn dg_finite_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.0f32 }
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn dg_finite_f64_to_f32(v: f64) -> f32 {
+    if !std.f64.is_finite(v) { return 0.0f32 }
+    let r = v.to_f32()
+    dg_finite_f32(r)
+}
+
+pub fn compute_wire_bezier(from_x: f32, from_y: f32, to_x: f32, to_y: f32) -> WireBezier {
+    let x0 = dg_finite_f32(from_x)
+    let y0 = dg_finite_f32(from_y)
+    let x1 = dg_finite_f32(to_x)
+    let y1 = dg_finite_f32(to_y)
+    let dx = x1.to_f64() - x0.to_f64()
+    let dy = y1.to_f64() - y0.to_f64()
+    let adx = std.f64.abs(dx)
+    let ady = std.f64.abs(dy)
+    // Scale-invariant horizontal handles keep tangents horizontal for forward and wrapped layouts.
+    let h = if dx >= 0.0f64 {
+        std.f64.max(adx * 0.5f64, ady * 0.15f64)
+    } else {
+        std.f64.max(adx * 0.6f64, ady * 0.35f64)
+    }
+    let cx1_f64 = x0.to_f64() + h
+    let cx2_f64 = x1.to_f64() - h
+    let cx1 = if std.f64.is_finite(cx1_f64) && std.f32.is_finite(cx1_f64.to_f32()) {
+        cx1_f64.to_f32()
+    } else {
+        x0
+    }
+    let cx2 = if std.f64.is_finite(cx2_f64) && std.f32.is_finite(cx2_f64.to_f32()) {
+        cx2_f64.to_f32()
+    } else {
+        x1
+    }
+    WireBezier {
+        x0: x0,
+        y0: y0,
+        cx1: cx1,
+        cy1: y0,
+        cx2: cx2,
+        cy2: y1,
+        x1: x1,
+        y1: y1,
+    }
+}
+
+pub fn sample_wire_bezier(w: WireBezier, t: f32) -> (f32, f32) {
+    let tf = if std.f32.is_finite(t) {
+        std.f32.clamp(t, 0.0f32, 1.0f32).to_f64()
+    } else {
+        0.0f64
+    }
+    let u = 1.0f64 - tf
+    let b0 = u * u * u
+    let b1 = 3.0f64 * u * u * tf
+    let b2 = 3.0f64 * u * tf * tf
+    let b3 = tf * tf * tf
+    let x0 = dg_finite_f32(w.x0).to_f64()
+    let y0 = dg_finite_f32(w.y0).to_f64()
+    let cx1 = dg_finite_f32(w.cx1).to_f64()
+    let cy1 = dg_finite_f32(w.cy1).to_f64()
+    let cx2 = dg_finite_f32(w.cx2).to_f64()
+    let cy2 = dg_finite_f32(w.cy2).to_f64()
+    let x1 = dg_finite_f32(w.x1).to_f64()
+    let y1 = dg_finite_f32(w.y1).to_f64()
+    let px = b0 * x0 + b1 * cx1 + b2 * cx2 + b3 * x1
+    let py = b0 * y0 + b1 * cy1 + b2 * cy2 + b3 * y1
+    (dg_finite_f64_to_f32(px), dg_finite_f64_to_f32(py))
+}
+
+pub struct PanelDataGraph {
+    next_port_id: u32,
+    next_edge_id: u32,
+    ports: Vec<PanelPort>,
+    edges: Vec<DataEdge>,
+}
+
+priv fn dg_clone_port(p: PanelPort) -> PanelPort {
+    PanelPort {
+        port_id: p.port_id,
+        panel_id: p.panel_id,
+        name: p.name.clone(),
+        direction: p.direction,
+        data_type: p.data_type,
+    }
+}
+
+pub fn PanelDataGraph.new() -> PanelDataGraph {
+    PanelDataGraph {
+        next_port_id: 1u32,
+        next_edge_id: 1u32,
+        ports: [],
+        edges: [],
+    }
+}
+
+pub fn PanelDataGraph.port_count(g: PanelDataGraph) -> u64 {
+    g.ports.len()
+}
+
+pub fn PanelDataGraph.edge_count(g: PanelDataGraph) -> u64 {
+    g.edges.len()
+}
+
+priv fn dg_find_port_index(g: PanelDataGraph, port_id: u32) -> Option<u64> {
+    for i in 0u64..g.ports.len() {
+        if g.ports[i].port_id == port_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dg_contains_u32(xs: Vec<u32>, v: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dg_panel_reachable(g: PanelDataGraph, start_panel: u32, target_panel: u32) -> bool {
+    let stack: Vec<u32> = [start_panel]
+    let visited: Vec<u32> = []
+    while stack.len() > 0u64 {
+        let cur = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => { break }
+        }
+        if cur == target_panel {
+            return true
+        }
+        if dg_contains_u32(visited, cur) {
+            continue
+        }
+        visited.push(cur)
+        for i in 0u64..g.edges.len() {
+            let e = g.edges[i]
+            if e.from_panel == cur && !dg_contains_u32(visited, e.to_panel) {
+                stack.push(e.to_panel)
+            }
+        }
+    }
+    false
+}
+
+pub fn PanelDataGraph.register_port(
+    mut g: PanelDataGraph,
+    panel_id: u32,
+    name: str,
+    direction: PortDirection,
+    data_type: PortDataType,
+) -> Result<u32, DataGraphError> {
+    if name.len() > MAX_GRAPH_VALUE_LEN {
+        return .Err(.ValueTooLong)
+    }
+    if g.ports.len() >= MAX_DATA_PORTS {
+        return .Err(.PortLimitExceeded)
+    }
+    for i in 0u64..g.ports.len() {
+        if g.ports[i].panel_id == panel_id && sc2_str_eq(g.ports[i].name, name) {
+            return .Err(.DuplicateEdge)
+        }
+    }
+    let port_id = g.next_port_id
+    g.next_port_id = g.next_port_id + 1u32
+    let port = PanelPort {
+        port_id: port_id,
+        panel_id: panel_id,
+        name: name.clone(),
+        direction: direction,
+        data_type: data_type,
+    }
+    g.ports.push(move port)
+    .Ok(port_id)
+}
+
+pub fn PanelDataGraph.unregister_panel(mut g: PanelDataGraph, panel_id: u32) -> u64 {
+    let kept_ports: Vec<PanelPort> = []
+    for i in 0u64..g.ports.len() {
+        if g.ports[i].panel_id != panel_id {
+            kept_ports.push(dg_clone_port(g.ports[i]))
+        }
+    }
+    g.ports = kept_ports
+    let kept_edges: Vec<DataEdge> = []
+    let removed_edges = 0u64
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        if e.from_panel == panel_id || e.to_panel == panel_id {
+            removed_edges = removed_edges + 1u64
+        } else {
+            kept_edges.push(e)
+        }
+    }
+    g.edges = kept_edges
+    removed_edges
+}
+
+pub fn PanelDataGraph.connect(
+    mut g: PanelDataGraph,
+    from_port: u32,
+    to_port: u32,
+) -> Result<u32, DataGraphError> {
+    let (src_panel, dst_panel, src_type) = match dg_validate_connect(g, from_port, to_port) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let edge_id = g.next_edge_id
+    g.next_edge_id = g.next_edge_id + 1u32
+    g.edges.push(DataEdge { edge_id: edge_id, from_port: from_port, to_port: to_port, from_panel: src_panel, to_panel: dst_panel, data_type: src_type })
+    .Ok(edge_id)
+}
+
+priv fn dg_validate_connect(g: PanelDataGraph, from_port: u32, to_port: u32) -> Result<(u32, u32, PortDataType), DataGraphError> {
+    let src_idx = match dg_find_port_index(g, from_port) {
+        .Some(i) => i,
+        .None => { return .Err(.UnknownPort) }
+    }
+    let dst_idx = match dg_find_port_index(g, to_port) {
+        .Some(i) => i,
+        .None => { return .Err(.UnknownPort) }
+    }
+    let src_panel = g.ports[src_idx].panel_id
+    let dst_panel = g.ports[dst_idx].panel_id
+    let src_dir = g.ports[src_idx].direction
+    let dst_dir = g.ports[dst_idx].direction
+    let src_type = g.ports[src_idx].data_type
+    let dst_type = g.ports[dst_idx].data_type
+    if from_port == to_port {
+        return .Err(.SelfLoop)
+    }
+    if src_dir != .Output || dst_dir != .Input {
+        return .Err(.DirectionMismatch)
+    }
+    if src_panel == dst_panel {
+        return .Err(.SelfLoop)
+    }
+    if src_type != dst_type {
+        return .Err(.TypeMismatch)
+    }
+    for i in 0u64..g.edges.len() {
+        if g.edges[i].from_port == from_port && g.edges[i].to_port == to_port {
+            return .Err(.DuplicateEdge)
+        }
+    }
+    if g.edges.len() >= MAX_DATA_EDGES {
+        return .Err(.EdgeLimitExceeded)
+    }
+    if dg_panel_reachable(g, dst_panel, src_panel) {
+        return .Err(.CycleDetected)
+    }
+    .Ok((src_panel, dst_panel, src_type))
+}
+
+pub fn PanelDataGraph.disconnect(mut g: PanelDataGraph, edge_id: u32) -> bool {
+    let kept: Vec<DataEdge> = []
+    let removed = false
+    for i in 0u64..g.edges.len() {
+        if g.edges[i].edge_id == edge_id {
+            removed = true
+        } else {
+            kept.push(g.edges[i])
+        }
+    }
+    if removed {
+        g.edges = kept
+    }
+    removed
+}
+
+pub fn PanelDataGraph.ports_for_panel(g: PanelDataGraph, panel_id: u32) -> Vec<PanelPort> {
+    let out: Vec<PanelPort> = []
+    for i in 0u64..g.ports.len() {
+        if g.ports[i].panel_id == panel_id {
+            out.push(dg_clone_port(g.ports[i]))
+        }
+    }
+    out
+}
+
+pub fn PanelDataGraph.edges_for_panel(g: PanelDataGraph, panel_id: u32) -> Vec<DataEdge> {
+    let out: Vec<DataEdge> = []
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        if e.from_panel == panel_id || e.to_panel == panel_id {
+            out.push(e)
+        }
+    }
+    out
+}
+
+priv fn dg_delivery_less(a: PortDelivery, b: PortDelivery) -> bool {
+    if a.to_panel != b.to_panel {
+        return a.to_panel < b.to_panel
+    }
+    if a.to_port != b.to_port {
+        return a.to_port < b.to_port
+    }
+    a.edge_id < b.edge_id
+}
+
+pub fn PanelDataGraph.emit_value(
+    g: PanelDataGraph,
+    from_panel: u32,
+    from_port: u32,
+    value: str,
+) -> Result<Vec<PortDelivery>, DataGraphError> {
+    if value.len() > MAX_GRAPH_VALUE_LEN {
+        return .Err(.ValueTooLong)
+    }
+    let idx = match dg_find_port_index(g, from_port) {
+        .Some(i) => i,
+        .None => { return .Err(.UnknownPort) }
+    }
+    if g.ports[idx].panel_id != from_panel {
+        return .Err(.UnknownPort)
+    }
+    if g.ports[idx].direction != .Output {
+        return .Err(.DirectionMismatch)
+    }
+    let hop = 1u8
+    if hop > MAX_GRAPH_HOP_DEPTH {
+        return .Err(.HopDepthExceeded)
+    }
+    let out: Vec<PortDelivery> = []
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        if e.from_panel == from_panel && e.from_port == from_port {
+            let d = PortDelivery {
+                edge_id: e.edge_id,
+                to_panel: e.to_panel,
+                to_port: e.to_port,
+                data_type: e.data_type,
+                value: value.clone(),
+                hop_depth: hop,
+            }
+            out.push(move d)
+        }
+    }
+    let n = out.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && dg_delivery_less(out[j], out[j - 1u64]) {
+            let prev = PortDelivery {
+                edge_id: out[j - 1u64].edge_id,
+                to_panel: out[j - 1u64].to_panel,
+                to_port: out[j - 1u64].to_port,
+                data_type: out[j - 1u64].data_type,
+                value: out[j - 1u64].value.clone(),
+                hop_depth: out[j - 1u64].hop_depth,
+            }
+            let cur = PortDelivery {
+                edge_id: out[j].edge_id,
+                to_panel: out[j].to_panel,
+                to_port: out[j].to_port,
+                data_type: out[j].data_type,
+                value: out[j].value.clone(),
+                hop_depth: out[j].hop_depth,
+            }
+            out[j - 1u64] = move cur
+            out[j] = move prev
+            j = j - 1u64
+        }
+    }
+    .Ok(out)
+}
+
+pub fn PanelDataGraph.graph_digest_fnv1a64(g: PanelDataGraph) -> u64 {
+    let pre: Vec<u8> = []
+    sc2_push_lp_str(mut pre, DG_SCHEMA)
+    sc2_push_u64_be(mut pre, g.ports.len())
+    for i in 0u64..g.ports.len() {
+        let p = g.ports[i]
+        sc2_push_u32_be(mut pre, p.port_id)
+        sc2_push_u32_be(mut pre, p.panel_id)
+        sc2_push_lp_str(mut pre, p.name)
+        pre.push(dg_dir_tag(p.direction))
+        pre.push(dg_type_tag(p.data_type))
+    }
+    sc2_push_u64_be(mut pre, g.edges.len())
+    for i in 0u64..g.edges.len() {
+        let e = g.edges[i]
+        sc2_push_u32_be(mut pre, e.edge_id)
+        sc2_push_u32_be(mut pre, e.from_port)
+        sc2_push_u32_be(mut pre, e.to_port)
+        sc2_push_u32_be(mut pre, e.from_panel)
+        sc2_push_u32_be(mut pre, e.to_panel)
+        pre.push(dg_type_tag(e.data_type))
+    }
+    sc2_fnv1a64_bytes(pre)
+}
+
+pub fn PanelDataGraph.render_graph_json(g: PanelDataGraph) -> Result<str, DataGraphError> {
+    let digest = g.graph_digest_fnv1a64()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":")
+    sc2_push_json_str_strict(mut out, DG_SCHEMA)
+    out.push_str(",\"ports\":[")
+    for i in 0u64..g.ports.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let p = g.ports[i]
+        out.push_str("{\"port_id\":")
+        push_u64_dec(mut out, p.port_id.to_u64())
+        out.push_str(",\"panel_id\":")
+        push_u64_dec(mut out, p.panel_id.to_u64())
+        out.push_str(",\"name\":")
+        sc2_push_json_str_strict(mut out, p.name)
+        out.push_str(",\"direction\":")
+        sc2_push_json_str_strict(mut out, PortDirection.as_str(p.direction))
+        out.push_str(",\"data_type\":")
+        sc2_push_json_str_strict(mut out, PortDataType.as_str(p.data_type))
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"edges\":[")
+    for i in 0u64..g.edges.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let e = g.edges[i]
+        out.push_str("{\"edge_id\":")
+        push_u64_dec(mut out, e.edge_id.to_u64())
+        out.push_str(",\"from_port\":")
+        push_u64_dec(mut out, e.from_port.to_u64())
+        out.push_str(",\"to_port\":")
+        push_u64_dec(mut out, e.to_port.to_u64())
+        out.push_str(",\"from_panel\":")
+        push_u64_dec(mut out, e.from_panel.to_u64())
+        out.push_str(",\"to_panel\":")
+        push_u64_dec(mut out, e.to_panel.to_u64())
+        out.push_str(",\"data_type\":")
+        sc2_push_json_str_strict(mut out, PortDataType.as_str(e.data_type))
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"digest_fnv1a64\":")
+    sc2_push_json_str_strict(mut out, sc2_u64_hex16(digest))
+    out.push_byte(125u8)
+    match sc2_bytes_to_str(out) {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(.ValueTooLong),
+    }
+}

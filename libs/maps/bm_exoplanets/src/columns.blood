@@ -1,0 +1,124 @@
+namespace bm_exoplanets
+
+// Select by name so users can export just the columns they have.
+// Unrecognised TAP fields and their order do not affect the interpretation.
+struct Columns {keys:Vec<u64>}
+
+fn text(bytes:[u8]) -> str fails {Issue} {
+    if bytes.len>4096 {fail Issue.Size}
+    let .Ok(t)=try std.text.from_utf8_slice(bytes) else {fail Issue.Csv}
+    t.trim().clone()
+}
+
+fn Columns.header(row: csv.OwnedRecord) -> Columns fails {Issue} {
+    let wanted=[
+        "hostname","pl_name","ra","dec","glon","glat","sy_dist",
+        "disc_year","discoverymethod","pl_bmassprov",
+        "st_teff","st_lum","st_mass","pl_orbper","pl_orbsmax","pl_orbeccen","pl_rade","pl_bmasse","pl_eqt",
+        "st_tefflim","st_lumlim","st_masslim","pl_orbperlim","pl_orbsmaxlim","pl_orbeccenlim","pl_radelim","pl_bmasselim","pl_eqtlim",
+        "pl_orbper_reflink","pl_orbsmax_reflink","pl_rade_reflink","pl_bmasse_reflink"
+    ]
+    let missing=row.len()
+    let keys=Vec.filled(wanted.len(),missing)
+    for i in 0u64..missing {
+        let name=text(row.field(i))?
+        for k in 0u64..wanted.len() {
+            if name!=wanted[k] {continue}
+            if keys[k]!=missing {fail Issue.Header}
+            keys[k]=i
+            break
+        }
+    }
+    if keys[0]==missing || keys[1]==missing || keys[6]==missing ||
+       (keys[2]==missing && keys[4]==missing) ||
+       (keys[2]==missing)!=(keys[3]==missing) || (keys[4]==missing)!=(keys[5]==missing) {fail Issue.Header}
+    Columns {keys:move keys}
+}
+
+fn Columns.bytes(c:Columns,r:csv.OwnedRecord,k:u64) -> [u8] from {r} {
+    // OwnedRecord returns an empty slice for an omitted column.
+    r.field(c.keys[k])
+}
+
+fn Columns.word(c:Columns,r:csv.OwnedRecord,k:u64) -> str fails {Issue} {
+    let name=text(c.bytes(r,k))?
+    if name.len>128 || (k<2 && name=="") {fail Issue.Name}
+    for ch in name.chars() {
+        if ch<32u32 || ch==127u32 {fail Issue.Name}
+    }
+    move name
+}
+
+fn numeric(data:[u8]) -> Option<f64> {
+    if data.len==0 || data.len>64 {return .None}
+    let .Ok(x)=try std.num.parse_f64_bytes(data) else {return .None}
+    if !(x>= -1.0e15 && x<=1.0e15) {return .None}
+    .Some(x)
+}
+
+fn Columns.position(c:Columns,r:csv.OwnedRecord) -> Position fails {Issue} {
+    let .Some(d)=numeric(c.bytes(r,6)) else {fail Issue.Coordinate}
+    if c.bytes(r,2).len==0 && c.bytes(r,3).len==0 {
+        let .Some(x)=numeric(c.bytes(r,4)) else {fail Issue.Coordinate}
+        let .Some(y)=numeric(c.bytes(r,5)) else {fail Issue.Coordinate}
+        let .Some(p)=Position.from_frame(.Galactic,x,y,d) else {fail Issue.Coordinate}
+        return p
+    }
+    let .Some(ra)=numeric(c.bytes(r,2)) else {fail Issue.Coordinate}
+    let .Some(dec)=numeric(c.bytes(r,3)) else {fail Issue.Coordinate}
+    if c.bytes(r,4).len==0 && c.bytes(r,5).len==0 {
+        let .Some(p)=Position.from_frame(.Equatorial,ra,dec,d) else {fail Issue.Coordinate}
+        return p
+    }
+    let .Some(l)=numeric(c.bytes(r,4)) else {fail Issue.Coordinate}
+    let .Some(b)=numeric(c.bytes(r,5)) else {fail Issue.Coordinate}
+    if ra<0.0 || ra>=360.0 || dec< -90.0 || dec>90.0 ||
+       l<0.0 || l>=360.0 || b< -90.0 || b>90.0 || d<=0.0 || d>1.0e9 {fail Issue.Coordinate}
+    Position {ra,dec,longitude:l,latitude:b,parsecs:d}
+}
+
+fn reference(col:u64)->u64 {
+    match col {13=>28u64,14=>29u64,16=>30u64,17=>31u64,_=>0u64}
+}
+
+fn Columns.amount(c:Columns,r:csv.OwnedRecord,k:u64) -> Option<Quantity> fails {Issue} {
+    let raw=c.bytes(r,k)
+    let flag=c.bytes(r,k+9)
+    let kind=if flag.len==0 || (flag.len==1 && flag[0]=='0') {Bound.Value}
+        else if flag.len==1 && flag[0]=='1' {Bound.Upper}
+        else if flag.len==2 && flag[0]=='-' && flag[1]=='1' {Bound.Lower}
+        else {fail Issue.Measurement}
+    if raw.len==0 {
+        if kind!=.Value {fail Issue.Measurement}
+        return .None
+    }
+    let .Some(x)=numeric(raw) else {fail Issue.Measurement}
+    let ok=match k {
+        11=>x>= -30.0 && x<=30.0,
+        15=>x>=0.0 && x<=1.0,
+        _=>x>=1.0e-100
+    }
+    if !ok {fail Issue.Measurement}
+    let i=reference(k)
+    let calculated=if i==0 {false} else {
+        let ref=text(c.bytes(r,i))?
+        ref=="calculated" || ref.contains("CALCULATED_VALUE") || ref.contains("Calculated Value")
+    }
+    .Some(Quantity {value:x,bound:kind,calculated})
+}
+
+fn Columns.planet(c:Columns,r:csv.OwnedRecord) -> Planet fails {Issue} {
+    let raw=c.bytes(r,7)
+    let year=0u64
+    if raw.len>0 {
+        let .Some(y)=numeric(raw) else {fail Issue.Measurement}
+        if y<1.0 || y>9999.0 || y.to_u64().to_f64()!=y {fail Issue.Measurement}
+        year=y.to_u64()
+    }
+    let primary=Primary {temperature_k:c.amount(r,10)?,log_luminosity:c.amount(r,11)?,solar_masses:c.amount(r,12)?}
+    Planet {
+        name:c.word(r,1)?,primary,year,method:c.word(r,8)?,mass_basis:c.word(r,9)?,
+        days:c.amount(r,13)?,axis_au:c.amount(r,14)?,eccentricity:c.amount(r,15)?,
+        earth_radii:c.amount(r,16)?,earth_masses:c.amount(r,17)?,equilibrium_k:c.amount(r,18)?
+    }
+}

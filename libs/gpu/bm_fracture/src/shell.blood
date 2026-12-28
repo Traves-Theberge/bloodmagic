@@ -1,0 +1,100 @@
+namespace bm_fracture
+
+/// A broken shell. Every point belongs to the plate of its nearest seed.
+pub struct Shell {
+    pub seeds: Vec<[f64; 3]>
+    /// The first `loose` plates come away. The rest hold.
+    pub loose: u64
+    pub thick: f64
+    /// How far the edges wander from straight lines: long waves, then fine grain.
+    pub bend: f64 = 0.075
+    pub grain: f64 = 0.016
+    /// Nothing breaks behind this depth.
+    pub back: f64 = -1.0e6
+}
+
+/// Where a point lies: its plate, the distance to the nearest edge, and the distance to the
+/// border of the loose part, below zero inside it.
+@derive(Copy)
+pub struct Place { pub plate: u64, pub edge: f64, pub hole: f64 }
+
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// True when there is something to break: seeds that all differ, at least one loose and one that holds.
+pub fn Shell.sound(s: Shell) -> bool {
+    if s.loose == 0u64 || s.loose >= s.seeds.len() || !(s.thick > 0.0) { return false }
+    for i in 1u64..s.seeds.len() { for j in 0u64..i { if apart(s.seeds[i], s.seeds[j]) < 1.0e-6 { return false } } }
+    true
+}
+
+/// The place of a point, with straight edges. The shader version bends them.
+pub fn Shell.at(s: Shell, p: [f64; 3]) -> Place {
+    let first = 1.0e9
+    let second = 1.0e9
+    let loose = 1.0e9
+    let held = 1.0e9
+    let plate = 0u64
+    for i in 0u64..s.seeds.len() {
+        let r = apart(p, s.seeds[i])
+        if r < first { second = first; first = r; plate = i } else if r < second { second = r }
+        if i < s.loose { loose = std.f64.min(loose, r) } else { held = std.f64.min(held, r) }
+    }
+    Place { plate, edge: 0.5 * (second - first), hole: if p[2] < s.back { 1.0 } else { 0.5 * (loose - held) } }
+}
+
+/// Radius of a ball round each loose seed that holds its whole plate, from points spread over the
+/// surface. Room is added for the bent edges and the thickness.
+pub fn Shell.reach(s: Shell, surface: [[f64; 3]]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _ in 0u64..s.loose { out.push(0.0) }
+    for p in surface {
+        let i = s.at(p).plate
+        if i < s.loose && p[2] >= s.back { out[i] = std.f64.max(out[i], apart(p, s.seeds[i])) }
+    }
+    for i in 0u64..s.loose { out[i] = out[i] + 0.71 * (s.bend + s.grain) + s.thick }
+    out
+}
+
+fn short(v: f64) -> f64 { (v * 10000.0).round() / 10000.0 }
+
+/// Shader text. It needs `bm_vnoise3(p)`, smooth noise from 0 to 1.
+/// `plate_at(p)` gives plate, edge and hole. `plate_cut(p, i)` is below zero inside plate `i`,
+/// `plate_shell(d)` turns the distance to a solid into the distance to its skin, `plate_ball` is where
+/// a ray meets a ball, and `plate_turn(axis, angle)` turns a stiff piece.
+pub fn Shell.wgsl(s: Shell, reach: [f64]) -> str {
+    let seeds: Vec<str> = []
+    for p in s.seeds { seeds.push("vec3f(${short(p[0])}, ${short(p[1])}, ${short(p[2])})") }
+    let balls: Vec<str> = []
+    for r in reach { balls.push("${short(r)}") }
+    let o = "const PLATES = ${s.loose}; const PLATE_SEEDS = ${s.seeds.len()}; const PLATE_THICK: f32 = ${s.thick}; const PLATE_BEND: f32 = ${s.bend}; const PLATE_GRAIN: f32 = ${s.grain}; const PLATE_BACK: f32 = ${s.back};\n"
+    o.push("const PLATE_SEED = array<vec3f, ${seeds.len()}>(${std.text.join(seeds, ", ")});\n")
+    o.push("const PLATE_REACH = array<f32, ${balls.len()}>(${std.text.join(balls, ", ")});\n")
+    o.push(SHELL_WGSL)
+    o
+}
+
+const SHELL_WGSL: str = """
+fn plate_bend(p: vec3f) -> vec3f {
+  return p + PLATE_BEND * vec3f(bm_vnoise3(p * 4.2) - 0.5, bm_vnoise3(p * 4.2 + 9.0) - 0.5, 0.0) + PLATE_GRAIN * vec3f(bm_vnoise3(p * 19.0) - 0.5, bm_vnoise3(p * 19.0 + 5.0) - 0.5, 0.0);
+}
+fn plate_at(p: vec3f) -> vec3f {
+  let q = plate_bend(p); var a = 1e9; var b = 1e9; var loose = 1e9; var held = 1e9; var id = 0.0;
+  for (var i = 0; i < PLATE_SEEDS; i++) { let r = length(q - PLATE_SEED[i]); if (r < a) { b = a; a = r; id = f32(i); } else if (r < b) { b = r; } if (i < PLATES) { loose = min(loose, r); } else { held = min(held, r); } }
+  return vec3f(id, (b - a) * 0.5, select((loose - held) * 0.5, 1.0, p.z < PLATE_BACK));
+}
+fn plate_cut(p: vec3f, i: i32) -> f32 {
+  let q = plate_bend(p); var near = 1e9; for (var j = 0; j < PLATE_SEEDS; j++) { if (j != i) { near = min(near, length(q - PLATE_SEED[j])); } }
+  return (length(q - PLATE_SEED[i]) - near) * 0.45;
+}
+fn plate_shell(d: f32) -> f32 { return max(d, -(d + PLATE_THICK)); }
+fn plate_ball(o: vec3f, d: vec3f, c: vec3f, r: f32) -> vec2f {
+  let e = o - c; let b = dot(e, d); let h = b * b - dot(e, e) + r * r; if (h < 0.0) { return vec2f(1.0, -1.0); } let s = sqrt(h); return vec2f(-b - s, -b + s);
+}
+fn plate_turn(n: vec3f, a: f32) -> mat3x3f {
+  let c = cos(a); let s = sin(a); let k = 1.0 - c;
+  return mat3x3f(vec3f(c + n.x * n.x * k, n.y * n.x * k + n.z * s, n.z * n.x * k - n.y * s), vec3f(n.x * n.y * k - n.z * s, c + n.y * n.y * k, n.z * n.y * k + n.x * s), vec3f(n.x * n.z * k + n.y * s, n.y * n.z * k - n.x * s, c + n.z * n.z * k));
+}
+"""

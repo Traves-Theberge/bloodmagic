@@ -1,0 +1,98 @@
+namespace bm_survey_pair
+
+/// Response metadata visible to the caller. Send an empty string for a
+/// header hidden by CORS. The transport must omit credentials and reject
+/// redirects. Do not accept a full response for a byte-range request.
+@derive(std.Json)
+pub struct RangeHeaders {
+    pub status:u32
+    pub range:str=""
+    pub length:str=""
+    pub etag:str=""
+    pub modified:str=""
+    pub cache:str=""
+    pub encoding:str=""
+    pub cors:bool=false
+}
+
+@derive(Copy,Eq,Show)
+pub enum RangeIssue {Address,Status,Header,Length,Version,Encoding,Head,Order}
+
+pub fn RangeIssue.message(e:RangeIssue) -> str {
+    match e {
+        .Address=>"Enter one public HTTPS file address per line, without credentials or fragments.",
+        .Status=>"The archive must support partial reads with HTTP 206. Try a local file.",
+        .Header=>"Allow cross-origin reads and expose Content-Range, or open a local file.",
+        .Length=>"The requested and returned bytes disagree. Reopen the source.",
+        .Version=>"Cannot verify one version across all ranges. Check ETag or Last-Modified.",
+        .Encoding=>"The archive must preserve the original file bytes.",
+        .Head=>"Cannot confirm the size and version of this Sentinel object.",
+        .Order=>"Finish the current header check before requesting another range."
+    }
+}
+
+// File sizes and byte offsets must survive the browser's integer conversion.
+const LAST_BYTE:u64=9007199254740991
+
+fn decimal(t:str) -> Option<u64> {
+    if t.len==0 || t.len>16 {return .None}
+    for i in 0u64..t.len {if !digit(t.byte(i)) {return .None}}
+    let n:Option<u64>=try std.text.parse_u64(t)
+    if n is .Some(v) && v<=LAST_BYTE {return n}
+    .None
+}
+
+// Accept only a satisfied, single range, with its complete length.
+// Arithmetic below uses the already bounded integers.
+fn extent(value:str,start:u64,count:u64) -> u64 fails {RangeIssue} {
+    if value.len>64 || !value.lower().starts_with("bytes ") {fail RangeIssue.Header}
+    for i in 0u64..value.len {if value.byte(i)>=128 {fail RangeIssue.Header}}
+    let pair=value.split("/")
+    if pair.len()!=2 {fail RangeIssue.Header}
+    let spans=pair[0].split("-")
+    if spans.len()!=2 || spans[0].len<=6 {fail RangeIssue.Header}
+    let .Some(a)=decimal(spans[0][6..spans[0].len]) else {fail RangeIssue.Header}
+    let .Some(b)=decimal(spans[1]) else {fail RangeIssue.Header}
+    let .Some(total)=decimal(pair[1]) else {fail RangeIssue.Header}
+    if a!=start || b<a || b>=total || b-a+1!=count {fail RangeIssue.Length}
+    total
+}
+
+fn immutable(raw:str) -> bool {
+    if raw.len>2048 {return false}
+    for directive in raw.split(",") {
+        if directive.trim().lower()=="immutable" {return true}
+    }
+    false
+}
+
+// S3 emits IMF-fixdate. Require a possible calendar day and clock time
+// before using this value as a version identifier for a hidden range.
+fn archive_time(t:str) -> bool {
+    if t.len!=29 || !t.ends_with(" GMT") {return false}
+    for i in 0u64..t.len {if t.byte(i)>=128 {return false}}
+    if t[3..5]!=", " || t.byte(7)!=32 || t.byte(11)!=32 || t.byte(16)!=32 ||
+        t.byte(19)!=58 || t.byte(22)!=58 {return false}
+    let weekday=t[0..3]
+    let valid=false
+    for day in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"] {if weekday==day {valid=true}}
+    if !valid {return false}
+    let .Some(day)=number(t,5,2) else {return false}
+    let .Some(year)=number(t,12,4) else {return false}
+    let .Some(h)=number(t,17,2) else {return false}
+    let .Some(m)=number(t,20,2) else {return false}
+    let .Some(s)=number(t,23,2) else {return false}
+    if day==0 || h>23 || m>59 || s>59 {return false}
+    let names=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    for i in 0u64..12 {
+        if names[i]==t[8..11] {
+            let stamp=bm_map_time.Acquisition {year,month:i.to_u32()+1,day}
+            return stamp.bounds() is .Some(_)
+        }
+    }
+    false
+}
+
+fn RangeHeaders.stable(r:RangeHeaders) -> bool {
+    r.cors && immutable(r.cache) && archive_time(r.modified)
+}

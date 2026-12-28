@@ -1,0 +1,99 @@
+namespace bm_history_view
+
+fn byte_headers(p:Transfer,total:u64) -> bm_survey_pair.RangeHeaders {
+    let start=p.span.start
+    let size=p.span.length
+    let end=start+size-1
+    bm_survey_pair.RangeHeaders {status:206,range:"bytes ${start}-${end}/${total}",etag:"object-1",length:"${size}"}
+}
+
+test "Replaced crops and cancelled previews reject late remote tiles" {
+    let out=import_grid(256).output()?
+    let a=out.heights(Vec.filled(65536,55.0f32),5703)?
+    let b=out.heights(Vec.filled(65536,61.0f32),5703)?
+    let s=Intake.remote(201,"https://example.org/f/20230628.tif?key=2023-12\r\nhttps://example.org/2023-04-17.tif\n")?
+    assert s.count()==2 && s.name(0)=="20230628.tif" && s.name(2)==""
+    for i in 0u64..2 {
+        let .Some(request)=s.next()? else {assert false;return}
+        assert request.index==i && request.span.start==0 && request.span.length==65536
+        let file=if i==0 {b[0..b.len()]} else {a[0..a.len()]}
+        assert s.reply(request.token,file[0..65536],byte_headers(request,file.len()))?
+    }
+    let d=s.draft()?
+    assert d.base==1 && d.dates[0].date=="2023-06-28" && !s.confirmation()
+    assert s.preview(d.base)
+    let .Some(overview)=s.next()? else {assert false;return}
+    s.start(d)?
+    let .Some(old)=s.next()? else {assert false;return}
+    assert overview.token!=old.token && !s.reply(overview.token,[])?
+    s.cancel()
+    assert s.next()? is .None && s.phase()==.Ready
+    s.start(d)?
+    let .Some(first)=s.next()? else {assert false;return}
+    assert first.token!=old.token && !s.reply(old.token,[])?
+    let h=byte_headers(first,a.len())
+    h.etag="object-2"
+    let x=first.span.start
+    assert (try s.reply(first.token,a[x..x+first.span.length],h)) is .Err(.Http(.Version))
+    assert s.phase()==.Ready && s.take() is .None
+    d.x=4
+    d.y=8
+    d.n=32
+    s.start(d)?
+    let count=0u64
+    while s.next()? is .Some(job) {
+        let file=if job.index==1 {a[0..a.len()]} else {b[0..b.len()]}
+        let start=job.span.start
+        assert s.reply(job.token,file[start..start+job.span.length],byte_headers(job,file.len()))?
+        count+=1
+    }
+    let .Some(.Survey(result))=s.take() else {assert false;return}
+    assert count>=2 && result.grid.n==32 && result.frames[0].z[0]==55.0f32 && result.frames[1].z[0]==61.0f32
+    assert result.frames[0].id=="" && result.frames[1].id==""
+}
+
+test "A hidden range waits for an exact HEAD and keeps unverified bytes out of the index" {
+    let scenes=lake_powell()
+    let lines=scenes[0].address.clone()
+    lines.push("\n")
+    lines.push(scenes[1].address)
+    let s=Intake.remote(30,lines)?
+    let .Some(p)=s.next()? else {assert false;return}
+    let h=bm_survey_pair.RangeHeaders {status:206,length:"65536",cors:true,
+        cache:"immutable",modified:"Tue, 18 Apr 2023 04:36:20 GMT"}
+    assert s.reply(p.token,Vec.filled(65536,0u8),h)?
+    assert s.phase()==.Headers && s.received()==0 && s.source(0) is .None
+    let .Some(head)=s.next()? else {assert false;return}
+    assert head.span.length==0 && head.address==p.address && head.token!=p.token
+    h.status=200
+    h.length="233065496"
+    assert (try s.reply(head.token,[],h)) is .Err(.Raster(.Header))
+    assert s.phase()==.Failed && s.take() is .None
+}
+
+test "A local Blueprint import reads chronologically and preserves original indices" {
+    provide {std.sys.Host} {
+        let raw=std.sys.Fs.read("docs/web_project_studio/data/cascade.blueprint.json.gz")?
+        let early=bm_plan_history.cascade_project(raw,6)?
+        let late=bm_plan_history.cascade_project(raw,9)?
+        let files=[LocalFile {name:"station-2025_10_09.blueprint.json",bytes:late.len()},
+                   LocalFile {name:"station-20250724.blueprint.json",bytes:early.len()}]
+        let s=Intake.local(9,files)?
+        assert s.projects() && s.confirmation() && s.phase()==.Ready && !s.preview(0)
+        let d=s.draft()?
+        assert (try s.start(d)) is .Err(.Plans(.Confirm))
+        d.confirmed=true
+        s.start(d)?
+        let .Some(j)=s.next()? else {assert false;return}
+        assert j.index==1 && j.span.length==early.len()
+        assert s.reply(j.token,early)? && s.received()==1
+        let .Some(k)=s.next()? else {assert false;return}
+        assert k.index==0 && !s.reply(j.token,early)? && s.reply(k.token,late)?
+        assert s.next()? is .None
+        let .Some(.Plans(plans))=s.take() else {assert false;return}
+        assert !plans.simulated && plans.frames[0].source==1 && plans.frames[1].source==0
+        assert plans.frames[0].date=="2025-07-24" && plans.frames[1].date=="2025-10-09"
+        let m=Model.new(move plans)?
+        assert m.query()=="?mode=3" && m.history.floors.len()==6
+    }
+}
