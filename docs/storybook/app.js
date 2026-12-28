@@ -103,7 +103,7 @@
     { slug: "web_markdown_studio", title: "Markdown Studio", pkg: "bm_markdown", desc: "Streaming CommonMark/GFM rich-document engine." },
     { slug: "web_nodegraph_studio", title: "NodeGraph Studio", pkg: "bm_nodegraph", desc: "Bezier DAG graph with magnetic port snapping." },
     { slug: "web_ocean_vol", title: "Slow Water", pkg: "bm_water_fft", desc: "Drag the sun from noon to dusk, raise the wind, and hold the shutter open for up to 30 seconds. Then save the photograph." },
-    { slug: "web_optics_glass", title: "Optics Glass", pkg: "bm_optics", desc: "WGSL liquid glass refraction and Fresnel dispersion." },
+    { slug: "web_optics_glass", title: "Lens Bench", pkg: "bm_lens", desc: "Drag the glass of a photographic lens, bend it or close the blades. The rays, the focus and the photograph follow, and one key corrects the lens again." },
     { slug: "web_overlay_studio", title: "Overlay Studio", pkg: "bm_overlay", desc: "Menus, popovers, focus-trapped modals and tooltips." },
     { slug: "web_patch_bay", title: "Patch Bay", pkg: "bm_patchbay", desc: "Modular analog patch-cable routing showcase." },
     { slug: "web_sigint_sdr", title: "SIGINT SDR & RF Bus Studio", pkg: "bm_sdr_iq", desc: "Complex I/Q baseband DDC/CIC/AGC + PSD waterfall, QPSK/16-QAM/CPFSK + Costas CFO lock, Mode-S ADS-B & AIS !AIVDM framing (redacted, framing-only), Fresnel/ITU-R RF link budget, RS/Viterbi FEC, BLE GATT & CAN-FD/DBC." },

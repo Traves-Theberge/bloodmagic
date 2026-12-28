@@ -204,7 +204,7 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
   }
   if (id === "nodegraph_studio") {
     graph();
-  } else if (id === "optics_glass" || id === "signature_showcase") {
+  } else if (id === "signature_showcase") {
     grid();
     const x = 150+48*Math.sin(t*.7);
     const glass = ctx.createLinearGradient(x-10,15,x+122,160);
@@ -219,10 +219,8 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     for (const [i,color] of [fault,ok,accent2].entries()) {
       path([[x,y],[x+112,85+(i-1)*10],[392,85+(i-1)*54]], color, 1.5);
     }
-    if (id === "signature_showcase") {
-      node(5,6,"PRISM",accent2,1);
-      node(293,109,"VIEWPORT",accent,2);
-    }
+    node(5,6,"PRISM",accent2,1);
+    node(293,109,"VIEWPORT",accent,2);
   } else if (id === "timeline_studio") {
     grid();
     ["IOR","ANGLE","RAMP"].forEach((str,i) => {
