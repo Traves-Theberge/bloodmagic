@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MIT
+namespace grading_room
+
+// The WebGPU stage: its plan, the numbers each frame needs, and when the passes may rest.
+
+const HEAD: u64 = 16u64
+const ROWS: u64 = 560u64
+/// Widest picture: on the page, and in a saved file.
+const WIDEST: f64 = 1920.0
+/// Passes gathered for a frame that stands still.
+const ENOUGH: u32 = 96u32
+const DOTS: u32 = 133120u32
+
+@derive(Copy, Eq)
+enum Engine { Waiting, Building, Running, Software }
+
+struct Stage {
+    engine: Engine = .Waiting
+    format: str = ""
+    reason: str = ""
+    losses: u32 = 0u32
+    ratio: f64 = 1.0
+    picture: Option<bm_gpu_plan.Picture> = .None
+    plan: str = ""
+    order: str = ""
+    shown: bool = true
+    /// Passes in the frame that is being gathered, and which frame of the cut that is.
+    gathered: u32 = 0u32
+    film: u64 = 0u64
+    /// The finished frame on the page, one behind while the film runs.
+    held: u64 = 0u64
+    turn: u64 = 0u64
+    wake: u32 = 2u32
+    /// Share of the shown pixels that is traced. It falls when the GPU cannot keep up.
+    share: f64 = 1.0
+    slow: Vec<f64> = []
+    span: f64 = 0.0
+    seen: u64 = 0u64
+    /// The still in use has to go to the GPU.
+    still: bool = false
+    /// What the picture on its way back from the GPU is for.
+    reading: Capture = .None
+    rows: Vec<u8> = []
+    uniforms: Vec<u8> = []
+}
+
+fn Stage.shown_after(mut g: Stage, gap: f64) {
+    if gap <= 0.0 { return }
+    g.span += gap
+    g.seen += 1u64
+}
+
+/// How long the GPU took. Frames have to come late as well, because an idle GPU runs slowly.
+/// True when the stage should be planned again with fewer pixels.
+fn Stage.timed(mut g: Stage, ms: f64) -> bool {
+    if !std.f64.is_finite(ms) { return false }
+    g.slow.push(ms)
+    if g.slow.len() < 20u64 { return false }
+    g.slow.sort_by(|a, b| { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let mid = g.slow[g.slow.len() / 2u64]
+    let gap = if g.seen == 0u64 { 0.0 } else { g.span / g.seen.to_f64() }
+    g.slow.clear()
+    g.span = 0.0
+    g.seen = 0u64
+    if gap < 17.8 || mid < 14.0 || g.share <= 0.4 { return false }
+    g.share = std.f64.max(0.4, g.share * std.f64.clamp((12.0 / mid).sqrt(), 0.6, 0.9))
+    true
+}
+
+fn post() -> bm_gpu_plan.Look {
+    // The print is the picture. Nothing is added after it.
+    bm_gpu_plan.Look { bloom: 0.0f32, threshold: 9.0f32, fringe: 0.0f32, exposure: 1.0f32, grain: 0.0f32, agx: 0.0f32, curve: 0.0f32 }
+}
+
+fn scene(neg: (u32, u32), full: (u32, u32), move loan: Vec<u8>) -> bm_gpu_plan.Scene {
+    let black: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let (nw, nh) = neg
+    let (fw, fh) = full
+    let (qw, qh) = (std.num.max(fw / 4u32, 16u32), std.num.max(fh / 4u32, 8u32))
+    bm_gpu_plan.Scene {
+        label: "grading room", files: [], text: "${COMMON}${bm_grade.WGSL_GRADE}${SHOTS_WGSL}${PIPE}",
+        look: post(), data: [Vec.filled(ROWS * 16u64, 0u8), move loan],
+        stages: [
+            bm_gpu_plan.Stage { name: "neg", width: nw, height: nh, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_shot", reads: [.Data { slot: 1u32, index: 0u64 }, .Before { slot: 2u32, name: "neg" }, .Data { slot: 5u32, index: 1u64 }] },
+            ] },
+            bm_gpu_plan.Stage { name: "held", width: nw, height: nh, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_hold", reads: [.Data { slot: 1u32, index: 0u64 }, .Before { slot: 2u32, name: "neg" }, .Before { slot: 3u32, name: "held" }] },
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_hold_last", reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "neg" }] },
+            ] },
+            bm_gpu_plan.Stage { name: "spark", width: qw, height: qh, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_spark", reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "held" }, .Clamp(4u32)] },
+            ] },
+            bm_gpu_plan.Stage { name: "across", width: qw, height: qh, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_spread_x", reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "spark" }, .Clamp(4u32)] },
+            ] },
+            bm_gpu_plan.Stage { name: "halo", width: qw, height: qh, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_spread_y", reads: [.Layer { slot: 2u32, name: "across" }, .Clamp(4u32)] },
+            ] },
+            bm_gpu_plan.Stage { name: "print", width: fw, height: fh, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_grade", reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "held" }, .Layer { slot: 3u32, name: "halo" }, .Clamp(4u32)] },
+            ] },
+            bm_gpu_plan.Stage { name: "scopes", width: 768u32, height: 256u32, clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_scope", fs: "fs_scope", vertices: 6u32, copies: DOTS, blend: .Add, reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "print" }] },
+                bm_gpu_plan.Draw { vs: "vs_probe", fs: "fs_probe", vertices: 6u32, reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "held" }, .Clamp(4u32)] },
+            ] },
+            bm_gpu_plan.Stage { clear: black, draws: [
+                bm_gpu_plan.Draw { vs: "vs_quad", fs: "fs_page", reads: [.Data { slot: 1u32, index: 0u64 }, .Layer { slot: 2u32, name: "print" }, .Layer { slot: 3u32, name: "scopes" }, .Clamp(4u32), .Data { slot: 5u32, index: 1u64 }] },
+            ] },
+        ],
+    }
+}
+
+fn Studio.places(s: Studio) -> Layout { layout(s.w, s.h, s.shown) }
+
+/// The part of the page the stage covers, in logical pixels.
+fn Studio.sheet(s: Studio) -> bm_folio.Rect {
+    let a = s.places()
+    bm_folio.rect(0.0, a.bar, s.w, (if a.phone { s.h } else { s.h - STATUS }) - a.bar)
+}
+
+/// Pixels of the stage for each logical pixel. A picture being saved is drawn at its full width.
+fn Studio.density(s: Studio) -> f64 {
+    if s.capture == .Picture { return WIDEST / s.places().picture.w }
+    std.f64.clamp(s.stage.ratio, 1.0, 2.0)
+}
+
+pub fn Studio.timed(mut s: Studio, ms: f64) { if s.stage.engine == .Running && s.capture == .None && s.stage.timed(ms) { s.plan(false) } }
+
+/// Sizes of the traced shot and of the print.
+fn Studio.sizes(s: Studio) -> ((u32, u32), (u32, u32)) {
+    let full = std.f64.clamp((s.places().picture.w * s.density() + 0.5).floor(), 96.0, WIDEST)
+    let least = if s.capture == .Picture { full } else { std.f64.clamp((std.f64.min(full, 1440.0) * s.stage.share + 0.5).floor(), 96.0, WIDEST) }
+    ((least.to_u32(), (least / WIDE + 0.5).floor().to_u32()), (full.to_u32(), (full / WIDE + 0.5).floor().to_u32()))
+}
+
+/// Pictures the shader reads as bytes: what somebody opened, then the still.
+fn Studio.loan(s: Studio) -> Vec<u8> {
+    let out: Vec<u8> = if s.own is .Some(o) { o.pixels.clone() } else { Vec.filled(4u64, 0u8) }
+    let still: Vec<u8> = if s.kept < s.stills.len() { s.stills[s.kept].pixels.clone() } else { Vec.filled(STILL_W * STILL_H * 4u64, 0u8) }
+    out.append(mut still)
+    move out
+}
+
+/// First texel of the still in what `loan` returns.
+fn Studio.still_at(s: Studio) -> u64 { if s.own is .Some(o) { o.pixels.len() / 4u64 } else { 1u64 } }
+
+fn Studio.plan(mut s: Studio, hide: bool = true) {
+    s.stage.picture = .None
+    s.stage.order = ""
+    s.stage.gathered = 0u32
+    s.stage.still = false
+    s.stage.wake = 2u32
+    if s.stage.engine == .Software || s.stage.format.is_empty() { return }
+    let b = s.sheet()
+    let q = s.density()
+    let (neg, full) = s.sizes()
+    let p = scene(neg, full, s.loan()).plan((b.w * q + 0.5).floor().to_u32(), (b.h * q + 0.5).floor().to_u32(), s.stage.format, "../components/")
+    p.plan.hide = hide
+    if p.plan.faults().len > 0u64 { s.fall_back(p.plan.faults()[0].clone()); return }
+    s.stage.plan = p.plan.json()
+    s.stage.picture = .Some(move p)
+    s.stage.engine = .Building
+}
+
+fn Studio.fall_back(mut s: Studio, reason: str) {
+    s.stage.engine = .Software
+    s.stage.reason = reason.clone()
+    s.stage.picture = .None
+    s.stage.plan = ""
+    s.playing = false
+    s.repaint()
+}
+
+/// News from the page's stage, in the loader's numbering. For a lost device the answer is whether
+/// to open another.
+pub fn Studio.signal(mut s: Studio, kind: u32, text: str) -> bool {
+    match kind {
+        0u32 => s.fall_back("No WebGPU here"),
+        1u32 => { s.stage.format = text.clone(); s.plan() }
+        2u32 => {
+            s.stage.losses += 1u32
+            s.stage.format = ""
+            s.stage.picture = .None
+            if s.stage.losses > 3u32 { s.fall_back("The GPU stopped"); return false }
+            if s.stage.engine != .Software { s.stage.engine = .Waiting }
+            s.dirty = true
+            return true
+        }
+        3u32 => { if s.stage.engine == .Building && s.stage.plan.is_empty() { s.stage.engine = .Running; s.dirty = true } }
+        4u32 => s.fall_back("The GPU could not draw this"),
+        5u32 => { s.stage.shown = true }
+        6u32 => { s.stage.shown = false }
+        _ => {}
+    }
+    false
+}
+
+pub fn Studio.plan_size(mut s: Studio, ratio: f64) -> u64 {
+    if std.f64.is_finite(ratio) && ratio > 0.0 { s.stage.ratio = ratio }
+    if s.stage.engine == .Running && s.stage.picture is .Some(p) {
+        let b = s.sheet()
+        if p.plan.width != (b.w * s.density() + 0.5).floor().to_u32() || p.plan.height != (b.h * s.density() + 0.5).floor().to_u32() { s.plan(false) }
+    }
+    s.stage.plan.len
+}
+
+pub fn Studio.take_plan(mut s: Studio) -> str { std.mem.take(mut s.stage.plan) }
+
+fn put(mut out: Vec<f32>, at: u64, v: [f64]) { for i in 0u64..v.len { out[at * 4u64 + i] = v[i].to_f32() } }
+
+/// A region in the stage's own pixels.
+fn corners(r: bm_folio.Rect, b: bm_folio.Rect, q: f64) -> [f64; 4] {
+    [(r.x - b.x) * q, (r.y - b.y) * q, (r.x + r.w - b.x) * q, (r.y + r.h - b.y) * q]
+}
+
+/// The grade on the other side of the split.
+fn Studio.other(s: Studio, i: u64) -> bm_grade.Grade {
+    match s.against {
+        .Version(n) if !s.plain => s.clips[i].versions[n],
+        _ => {
+            let g = bm_grade.Grade.new()
+            g.print.on = false
+            g
+        }
+    }
+}
+
+/// Numbers for one pass. `weight` is the share of the new samples, and `mode` says which frame is
+/// shown: 0 the one that is held, 1 the one that has just been finished, 2 the one being gathered.
+fn Studio.rows(s: Studio, weight: f64, mode: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(ROWS * 4u64, 0.0f32)
+    let q = s.density()
+    let b = s.sheet()
+    let a = s.places()
+    let ((nw, nh), _) = s.sizes()
+    put(mut out, 0u64, [nw.to_f64(), nh.to_f64(), s.stage.gathered.to_f64(), weight])
+    let (i, k) = place(s.clips, s.stage.film)
+    let c = s.clips[i]
+    let source = c.start + k
+    let count = if s.playing { 2.0 } else { 1.0 }
+    if c.shot is .Some(n) { put(mut out, 1u64, [n.to_f64(), source.to_f64() / RATE, 0.5 / RATE, count]) }
+    let occupied: [f64; 2] = [1.0, 1.0]
+    let (shown, _) = place(s.clips, s.stage.held)
+    if s.own is .Some(o) {
+        if c.shot.is_none() { put(mut out, 1u64, [-1.0, o.offset(source).to_f64(), 0.0, 1.0]) }
+        put(mut out, 7u64, [o.w.to_f64(), o.h.to_f64(), 1.0, 1.0])
+        let wide = o.w.to_f64() / o.h.to_f64() / WIDE
+        if c.shot.is_none() || s.clips[shown].shot.is_none() { occupied = [std.f64.min(wide, 1.0), std.f64.min(1.0 / wide, 1.0)] }
+    }
+    let clean = s.capture == .Picture || s.capture == .Still
+    let split = s.split && !clean && !s.plain
+    let still = split && s.against == .Still && s.kept < s.stills.len()
+    put(mut out, 2u64, [if split { s.wipe } else if s.plain && !clean { -1.0 } else { 2.0 }, if s.matte && s.tab == 2u64 && !clean && !s.plain { 1.0 } else { 0.0 }, s.stage.held.to_f64(), mode])
+    put(mut out, 3u64, corners(a.picture, b, q))
+    for n in 0u64..3u64 { if a.scopes[n].w > 0.0 { put(mut out, 4u64 + n, corners(a.scopes[n], b, q)) } }
+    put(mut out, 8u64, [STILL_W.to_f64(), STILL_H.to_f64(), if still { 1.0 } else { 0.0 }, s.still_at().to_f64()])
+    let probe = s.capture == .Colour
+    put(mut out, 9u64, [if probe { s.spot[0] } else { -1.0 }, s.spot[1], occupied[0], occupied[1]])
+    let g = s.clips[shown].grade()
+    let one = g.rows(g.tables())
+    let o = s.other(shown)
+    let two = o.rows(o.tables())
+    for n in 0u64..one.len() {
+        out[HEAD * 4u64 + n] = one[n]
+        out[(HEAD + bm_grade.ROWS) * 4u64 + n] = two[n]
+    }
+    move out
+}
+
+pub fn Studio.order_size(mut s: Studio) -> u64 {
+    s.stage.order = s.compose()
+    s.stage.order.len
+}
+
+pub fn Studio.take_order(mut s: Studio) -> str { std.mem.take(mut s.stage.order) }
+
+fn Studio.compose(mut s: Studio) -> str {
+    if s.stage.engine != .Running || !s.stage.shown { return "" }
+    let now = s.frame_now()
+    let first = s.stage.gathered == 0u32
+    let mode = if s.playing && !first { 0.0 } else { 2.0 }
+    if now != s.stage.film {
+        // The frame that was gathered so far is finished. It goes on the page while the next one gathers.
+        if s.playing && !first { mode = 1.0; s.stage.held = s.stage.film }
+        s.stage.film = now
+        s.stage.gathered = 0u32
+    }
+    if mode == 2.0 { s.stage.held = now }
+    let busy = s.stage.gathered < ENOUGH
+    if !busy && s.stage.wake == 0u32 && !s.stage.still && s.capture == .None { return "" }
+    let b = s.sheet()
+    let weight = if busy { 1.0 / (s.stage.gathered + 1u32).to_f64() } else { 0.0 }
+    s.stage.rows = bm_gpu_plan.float_bytes(s.rows(weight, mode))
+    if busy { s.stage.gathered += 1u32 }
+    let .Some(p) = s.stage.picture else { return "" }
+    s.stage.uniforms = post().uniforms(0.0f32, p.plan.width, p.plan.height, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let f = bm_gpu_plan.Frame { place: .Some(bm_gpu_plan.Place { x: b.x, y: b.y, w: b.w, h: b.h }),
+        writes: [bm_gpu_plan.Write { to: p.uniforms, size: s.stage.uniforms.len() }, bm_gpu_plan.Write { to: p.data[0], slot: 1u32, size: s.stage.rows.len() }] }
+    if s.stage.still && s.kept < s.stills.len() {
+        f.writes.push(bm_gpu_plan.Write { to: p.data[1], offset: s.still_at() * 4u64, slot: 2u32, size: STILL_W * STILL_H * 4u64 })
+    }
+    s.stage.still = false
+    if busy { s.stage.turn += 1u64 }
+    // A saved picture gathers all its light first.
+    let read = s.capture != .None && !(s.capture == .Picture && s.stage.gathered < ENOUGH)
+    // A shot that has gathered enough is only graded again.
+    f.run = p.run(s.stage.turn, read, if busy { 0u64 } else { 3u64 })
+    if read {
+        f.read = .Some(p.copy)
+        f.width = p.plan.width
+        f.height = p.plan.height
+        s.stage.reading = s.capture
+        s.capture = .None
+        s.stage.wake = 3u32
+    }
+    s.stage.wake = s.stage.wake.saturating_sub(1u32)
+    f.json()
+}
+
+pub fn Studio.bytes(s: Studio, slot: u32, mut out: [u8]) -> u64 {
+    let from: [u8] = match slot {
+        0u32 => s.stage.uniforms.view_of(),
+        1u32 => s.stage.rows.view_of(),
+        2u32 => if s.kept < s.stills.len() { s.stills[s.kept].pixels.view_of() } else { [] },
+        _ => return if s.stage.picture is .Some(p) { p.plan.bytes(slot, mut out) } else { 0u64 },
+    }
+    if from.len == out.len { std.slice.copy_bytes(mut out, from) } else { 0u64 }
+}

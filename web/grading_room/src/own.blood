@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+namespace grading_room
+
+// A picture or a short GIF that somebody opened. It is read here and never leaves the page.
+
+const FILE_LIMIT: u32 = 41943040u32
+/// The longer side after scaling, and the most memory for the frames of a clip.
+const SIDE: u64 = 1600u64
+const HOLD: u64 = 50331648u64
+
+struct Own {
+    w: u64
+    h: u64
+    /// Frames one after another, four bytes a pixel.
+    pixels: Vec<u8>
+    /// Seconds at which each frame ends. One entry for a still picture.
+    ends: Vec<f64>
+}
+
+/// First pixel of the frame shown at a frame of the film.
+fn Own.offset(o: Own, frame: u64) -> u64 {
+    let t = (frame.to_f64() + 0.5) / RATE
+    let last = o.ends.len() - 1u64
+    for i in 0u64..last { if t < o.ends[i] { return i * o.w * o.h } }
+    last * o.w * o.h
+}
+
+fn to_light(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// The size a picture is kept at.
+fn fitted(w: u64, h: u64, side: u64) -> (u64, u64) {
+    let long = std.num.max(w, h)
+    if long <= side { return (w, h) }
+    (std.num.max(w * side / long, 1u64), std.num.max(h * side / long, 1u64))
+}
+
+/// Scale down by averaging light, over whatever the picture lets through on black.
+fn shrink(pixels: [u8], w: u64, h: u64, tw: u64, th: u64, light: [f64], mut out: Vec<u8>) {
+    for y in 0u64..th {
+        let (y0, y1) = (y * h / th, std.num.max((y + 1u64) * h / th, y * h / th + 1u64))
+        for x in 0u64..tw {
+            let (x0, x1) = (x * w / tw, std.num.max((x + 1u64) * w / tw, x * w / tw + 1u64))
+            let sum: [f64; 3] = [0.0, 0.0, 0.0]
+            for j in y0..y1 { for i in x0..x1 {
+                let at = (j * w + i) * 4u64
+                let a = pixels[at + 3u64].to_f64() / 255.0
+                for k in 0u64..3u64 { sum[k] += a * light[pixels[at + k].to_u64()] }
+            } }
+            let n = ((y1 - y0) * (x1 - x0)).to_f64()
+            for k in 0u64..3u64 { out.push((bm_grade.to_screen(sum[k] / n) * 255.0 + 0.5).to_u8()) }
+            out.push(255u8)
+        }
+    }
+}
+
+fn read_picture(data: [u8]) -> Option<Own> {
+    let caps = image.Caps { max_pixels: 40000000u64 }
+    let light: Vec<f64> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 { light.push(to_light(i.to_u8())) }
+    if data.len > 6u64 && data[0] == 71u8 && data[1] == 73u8 && data[2] == 70u8 {
+        let .Ok(r) = try image.gif_open(data, caps) else { return .None }
+        let pixels: Vec<u8> = []
+        let ends: Vec<f64> = []
+        let (tw, th): (u64, u64) = (0u64, 0u64)
+        let time = 0.0
+        loop {
+            let .Ok(next) = try image.gif_next(data, mut r) else { break }
+            let .Some(f) = next else { break }
+            let im = r.frame()
+            let (w, h) = (im.w.to_u64(), im.h.to_u64())
+            if ends.is_empty() { let to = fitted(w, h, 960u64); tw = to.0; th = to.1 }
+            if pixels.len() + tw * th * 4u64 > HOLD { break }
+            shrink(im.pixels, w, h, tw, th, light, mut pixels)
+            time += std.f64.max(f.delay_ms.to_f64(), 20.0) / 1000.0
+            ends.push(time)
+        }
+        return if ends.is_empty() { .None } else { .Some(Own { w: tw, h: th, pixels: move pixels, ends: move ends }) }
+    }
+    let .Ok(im) = try image.decode(data, caps) else { return .None }
+    let (w, h) = (im.w.to_u64(), im.h.to_u64())
+    let (tw, th) = fitted(w, h, SIDE)
+    let pixels: Vec<u8> = Vec.with_capacity(tw * th * 4u64)
+    shrink(im.pixels, w, h, tw, th, light, mut pixels)
+    .Some(Own { w: tw, h: th, pixels: move pixels, ends: [10.0] })
+}
+
+/// A file from the picker or dropped on the page: a picture, a GIF, or a CDL for this shot.
+pub fn Studio.take_file(mut s: Studio, name: str, data: [u8], failure: u32) -> bool {
+    s.dirty = true
+    if failure == 1u32 { return s.refuse("The file is larger than 40 MB") }
+    if failure != 0u32 || data.is_empty() { return s.refuse("The file could not be read") }
+    let low = name.lower()
+    if low.ends_with(".ccc") || low.ends_with(".cdl") || low.ends_with(".cc") {
+        let .Some(list) = bm_grade.read_ccc(std.text.from_utf8_lossy(data)) else { return s.refuse("No colour decision list in this file") }
+        // A list for a whole cut goes to the shots of the same name. A single one goes to this shot.
+        let used = 0u64
+        for c in mut s.clips { for one in list { if one.id == c.name { c.versions[c.at].take(one.cdl); used += 1u64; break } } }
+        if used == 0u64 { let g = s.grade(); g.take(list[0].cdl); s.regrade(g); used = 1u64 }
+        s.message = "Wheels set for ${used} shot${if used == 1u64 { "" } else { "s" }}"
+        s.spoken = s.message.clone()
+        s.repaint()
+        return true
+    }
+    let .Some(o) = read_picture(data) else { return s.refuse("Open a PNG, JPEG, WebP, GIF or a CDL") }
+    let long = if o.ends.len() > 1u64 { std.num.max((o.ends[o.ends.len() - 1u64] * RATE).to_u64(), LEAST) } else { 240u64 }
+    let first = bm_grade.Grade.new()
+    first.exposure = 0.4
+    let plain = bm_grade.Grade.new()
+    plain.print.on = false
+    let short = if name.len > 14u64 { "Your picture" } else { name }
+    let c = Clip { shot: .None, name: short.clone(), start: 0u64, frames: std.num.min(long, 72u64), most: long, versions: [first, first, plain, plain] }
+    // One picture at a time: a new one takes the place of the last.
+    let last = s.clips.len() - 1u64
+    if s.clips[last].shot.is_none() { let _ = s.clips.pop() }
+    s.clips.push(move c)
+    s.message = "${o.w} × ${o.h}${if o.ends.len() > 1u64 { ", ${o.ends.len()} frames" } else { "" }}. It stays on this device"
+    s.spoken = "Opened ${name}. ${s.message}"
+    s.own = .Some(move o)
+    s.play(false)
+    s.seek(from(s.clips, s.clips.len() - 1u64).to_f64())
+    if s.stage.engine == .Running || s.stage.engine == .Building { s.plan(false) }
+    true
+}
+
+fn Studio.refuse(mut s: Studio, why: str) -> bool {
+    s.message = why.clone()
+    s.spoken = why.clone()
+    false
+}
