@@ -12,11 +12,6 @@ export function arc(wasm,a,b,n=0){
   return {metres:data[0],bearing:data[1]<0?null:data[1],points};
 }
 
-export function pick(wasm,lon,lat,east,north){
-  if(!wasm.atlas_pick(lon,lat,east,north))return null;
-  return Array.from(new Float64Array(wasm.memory.buffer,wasm.survey_output(),2));
-}
-
 // Regional measurements. Positions are always lon,lat. An unclosed area
 // gets a closing segment exactly once. Invalid triangles fail the polygon.
 export function measure(wasm,points,closed=false){
@@ -68,13 +63,6 @@ export function address(lon,lat,z){
 export function tileBounds(z,x,y){
   const s=WORLD/2**z;
   return [...geographic(x*s-HALF,HALF-(y+1)*s),...geographic((x+1)*s-HALF,HALF-y*s)];
-}
-
-export function height(grid,lon,lat){
-  const x=(lon+180)*6-.5,y=clamp((90-lat)*6-.5,0,1079);
-  const j=Math.floor(x),u=x-j,k=Math.floor(y),v=y-k;
-  const sample=row=>grid[row*2160+(j+2160)%2160]*(1-u)+grid[row*2160+(j+1)%2160]*u;
-  return 16*(sample(k)*(1-v)+sample(Math.min(k+1,1079))*v);
 }
 
 export function locationInput(text){
