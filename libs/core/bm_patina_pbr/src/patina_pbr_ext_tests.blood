@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT
+namespace bm_patina_pbr
+
+priv fn ext_str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn ext_is_map_err(res: Result<PbrMapSet, PatinaError>, want: PatinaError) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+priv fn ext_has_raw_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+test "ext 1. All five industrial presets synthesize deterministically and pass full audit" {
+    let presets: [IndustrialMaterialPreset; 5] = [
+        .BrushedGunmetal,
+        .AgedBrass,
+        .CarbonWeave,
+        .MatteCeramic,
+        .OxidizedCopper,
+    ]
+    let cfg = PbrAuditConfig.default()
+    let prev_hash = 0u64
+    for i in 0u64..5u64 {
+        let p = presets[i]
+        assert IndustrialMaterialPreset.label(p) != ""
+        let r = IndustrialPbrRecipe.default(p, 32u32, 32u32, 0xA5A50000u64 + i)
+        let m1 = match synthesize_industrial_pbr(r) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        let m2 = match synthesize_industrial_pbr(r) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        let h1 = PbrMapSet.fnv1a_hash(m1)
+        let h2 = PbrMapSet.fnv1a_hash(m2)
+        assert h1 == h2
+        if i > 0u64 {
+            assert h1 != prev_hash
+        }
+        prev_hash = h1
+
+        let report = match audit_pbr_material_set(m1, cfg) {
+            .Ok(rep) => rep,
+            .Err(_) => { assert false; return },
+        }
+        assert report.width == 32u32 && report.height == 32u32
+        assert report.edge_seamless
+        assert report.normals_valid
+        assert report.physical_bounds_valid
+        assert report.bad_normal_count == 0u64
+        assert report.non_positive_z_count == 0u64
+        assert report.bad_alpha_count == 0u64
+        assert report.non_finite_height_count == 0u64
+        assert report.max_normal_len_error <= cfg.normal_len_tol
+        assert report.roughness_min >= 0.0f32 && report.roughness_max <= 1.0f32
+        assert report.metallic_min >= 0.0f32 && report.metallic_max <= 1.0f32
+        assert report.passed
+    }
+}
+
+test "ext 2. Audit rejects corrupted non-unit normal, negative Z, bad alpha, and NaN height" {
+    let r = IndustrialPbrRecipe.default(.BrushedGunmetal, 16u32, 16u32, 4242u64)
+    let maps = match synthesize_industrial_pbr(r) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let cfg = PbrAuditConfig.default()
+
+    // Non-unit normal with negative Z and corrupted alpha channel.
+    maps.normal_rgba8[0u64] = 0u8
+    maps.normal_rgba8[1u64] = 0u8
+    maps.normal_rgba8[2u64] = 0u8
+    maps.normal_rgba8[3u64] = 128u8
+    let z = 0.0f32
+    maps.height_f32[1u64] = z / z
+
+    let rep = match audit_pbr_material_set(maps, cfg) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep.normals_valid
+    assert !rep.physical_bounds_valid
+    assert !rep.passed
+    assert rep.bad_normal_count >= 1u64
+    assert rep.non_positive_z_count >= 1u64
+    assert rep.bad_alpha_count >= 1u64
+    assert rep.non_finite_height_count == 1u64
+}
+
+test "ext 3. Audit catches non-seamless left-right and top-bottom edges" {
+    let r = IndustrialPbrRecipe.default(.MatteCeramic, 16u32, 16u32, 9001u64)
+    let maps = match synthesize_industrial_pbr(r) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    for y in 0u64..16u64 {
+        let left = y * 16u64 * 4u64
+        let right = (y * 16u64 + 15u64) * 4u64
+        maps.albedo_rgba8[left] = 0u8
+        maps.albedo_rgba8[left + 1u64] = 0u8
+        maps.albedo_rgba8[left + 2u64] = 0u8
+        maps.albedo_rgba8[right] = 255u8
+        maps.albedo_rgba8[right + 1u64] = 255u8
+        maps.albedo_rgba8[right + 2u64] = 255u8
+    }
+    let rep = match audit_pbr_material_set(maps, PbrAuditConfig.default()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep.albedo_seam.seamless
+    assert !rep.edge_seamless
+    assert !rep.passed
+    assert rep.albedo_seam.mean_lr > 0.9f32
+
+    let r_tb = IndustrialPbrRecipe.default(.MatteCeramic, 16u32, 16u32, 9002u64)
+    let maps_tb = match synthesize_industrial_pbr(r_tb) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    for x in 0u64..16u64 {
+        maps_tb.roughness_u8[x] = 0u8
+        maps_tb.roughness_u8[15u64 * 16u64 + x] = 255u8
+    }
+    let rep_tb = match audit_pbr_material_set(maps_tb, PbrAuditConfig.default()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep_tb.roughness_seam.seamless
+    assert !rep_tb.edge_seamless
+    assert !rep_tb.passed
+    assert rep_tb.roughness_seam.mean_tb > 0.9f32
+}
+
+test "ext 4. Dimension and parameter validation rejects non-POT, undersized, oversized, and non-finite inputs" {
+    assert is_valid_industrial_dim(8u32)
+    assert is_valid_industrial_dim(64u32)
+    assert is_valid_industrial_dim(512u32)
+    assert !is_valid_industrial_dim(4u32)
+    assert !is_valid_industrial_dim(12u32)
+    assert !is_valid_industrial_dim(1024u32)
+
+    assert ext_is_map_err(synthesize_industrial_pbr(IndustrialPbrRecipe.default(.AgedBrass, 0u32, 16u32, 1u64)), .ZeroDimension)
+    assert ext_is_map_err(synthesize_industrial_pbr(IndustrialPbrRecipe.default(.AgedBrass, 1024u32, 16u32, 1u64)), .DimensionTooLarge)
+    assert ext_is_map_err(synthesize_industrial_pbr(IndustrialPbrRecipe.default(.AgedBrass, 4u32, 16u32, 1u64)), .InvalidParameter)
+    assert ext_is_map_err(synthesize_industrial_pbr(IndustrialPbrRecipe.default(.AgedBrass, 24u32, 32u32, 1u64)), .InvalidParameter)
+
+    let z = 0.0f32
+    let nan = z / z
+    let inf = 1.0f32 / z
+    let nan_recipe = IndustrialPbrRecipe {
+        preset: .OxidizedCopper,
+        width: 16u32,
+        height: 16u32,
+        seed: 7u64,
+        scale: 4u32,
+        octaves: 4u32,
+        patina_amount: nan,
+        wear_amount: 0.2f32,
+        roughness_floor: 0.1f32,
+        normal_strength: 1.5f32,
+        ao_strength: 1.0f32,
+    }
+    assert ext_is_map_err(synthesize_industrial_pbr(nan_recipe), .NonFiniteInput)
+
+    let r_bad: Vec<f32> = [0.5f32, 1.2f32]
+    let m_ok: Vec<f32> = [0.2f32, 0.8f32]
+    let h_ok: Vec<f32> = [0.1f32, 0.9f32]
+    assert validate_pbr_channels_f32(r_bad.view_of(), m_ok.view_of(), h_ok.view_of()) == .Err(.InvalidParameter)
+
+    let r_inf: Vec<f32> = [inf, 0.3f32]
+    assert validate_pbr_channels_f32(r_inf.view_of(), m_ok.view_of(), h_ok.view_of()) == .Err(.NonFiniteInput)
+
+    let h_short: Vec<f32> = [0.1f32]
+    assert validate_pbr_channels_f32(m_ok.view_of(), m_ok.view_of(), h_short.view_of()) == .Err(.DimensionMismatch)
+}
+
+test "ext 5. Manifest JSON is deterministic, strictly escapes control/DEL chars, and redacts host paths" {
+    let r = IndustrialPbrRecipe.default(.CarbonWeave, 16u32, 16u32, 2026u64)
+    let maps = match synthesize_industrial_pbr(r) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let rep = match audit_pbr_material_set(maps, PbrAuditConfig.default()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let raw_label = "panel\"A\\B\n\t\x01\x7f /Users/alice/secret/mat.png /home/builder/tex.ppm"
+    let j1 = match render_pbr_manifest_json(r, maps, rep, raw_label) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let j2 = match render_pbr_manifest_json(r, maps, rep, raw_label) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert j1 == j2
+    assert !ext_has_raw_control(j1)
+    assert ext_str_contains(j1, "\"schema\":\"bm.patina_pbr.manifest.v1\"")
+    assert ext_str_contains(j1, "\"preset\":\"carbon_weave\"")
+    assert ext_str_contains(j1, "\\\"A\\\\B\\n\\t\\u0001\\u007f")
+    assert ext_str_contains(j1, "<redacted>")
+    assert !ext_str_contains(j1, "/Users/alice")
+    assert !ext_str_contains(j1, "/home/builder")
+    assert ext_str_contains(j1, "\"digest_sha256\":\"")
+    assert ext_str_contains(j1, "\"digest_fnv1a64\":\"")
+    assert ext_str_contains(j1, "\"maps_fnv1a64\":\"")
+
+    let z = 0.0f32
+    let bad_rep = rep
+    bad_rep.max_normal_len_error = z / z
+    assert render_pbr_manifest_json(r, maps, bad_rep, "ok") == .Err(.NonFiniteInput)
+}
