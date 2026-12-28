@@ -1,562 +1,546 @@
 // SPDX-License-Identifier: MIT
-// Study 42 — Ritual Ring Altar (CD-42, Iter cd2).
-// Pure zero-G/B arterial crimson (AgX Punchy), restrained chiaroscuro silver-gray
-// pinpoint dot-matrix halftone monk, crisp needle-thin plumb threads & halos,
-// invented non-linguistic geometric sigils, perspective fractured energy rings,
-// and knife-sharp woodcut cross-hatched altar plinth. r8unorm MRT bloom mask keeps
-// obsidian void, halftone dots, and woodcut ink lines glass-pure.
+// Study 42, Ring Altar. Four heavy rings hang in one another over a stone. One star of seven points,
+// drawn in a single line, is cut in the stone and in the rings. Blood lies in the stone. It is drawn up
+// a thread at a time to the same place on the metal while the rings come round. When they lie in one
+// plane the line is whole. It holds, then all of it falls back as rain. Twenty-six second loop.
+// Layers: "shade" is depth seen from the light, "mirror" the scene upside down for wet places, "air"
+// the light in the dust, before and behind the rings.
 
 struct StageUniforms {
-  u0: vec4<f32>, // time_s, width, height, dpr
-  u1: vec4<f32>, // p0, p1, p2, study_id
-  u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
-  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look
+  u0: vec4<f32>, // seconds, width, height, dpr
+  u1: vec4<f32>, // turn, intensity, closeness, study_id
+  u2: vec4<f32>,
+  u3: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: StageUniforms;
+@group(0) @binding(1) var clamp_: sampler;
+@group(0) @binding(2) var shade_map: texture_2d<f32>;
+@group(0) @binding(3) var mirror_layer: texture_2d<f32>;
+@group(0) @binding(4) var air_layer: texture_2d<f32>;
 
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
+const TAU: f32 = 6.28318530718;
+const LOOP: f32 = 26.0;
+const HOLD: vec2<f32> = vec2<f32>(16.4, 19.9);   // the rings lie in one plane
+const FALL: f32 = 19.5;                          // the blood lets go
+const DRAW: vec2<f32> = vec2<f32>(3.6, 11.4);    // the first and the last thread start
+const RISE: f32 = 2.3;                           // a thread's way up
+const GRAVITY: f32 = 3.4;                        // slower than the real thing
 
-struct FragOut {
-  @location(0) color: vec4<f32>,
-  @location(1) mask: vec4<f32>,
-};
+const HUB: vec3<f32> = vec3<f32>(0.0, 1.36, 0.0);
+const STAR: f32 = 0.955;                         // reach of the star on the metal
+const STONE: f32 = 1.27;                         // how much larger it is on the stone
+const THICK: f32 = 0.046;                        // half a ring's thickness
+const CHORDS: f32 = 7.0;
+const STRINGS: f32 = 14.0;                       // threads to a line of the star
+const CUT: f32 = 0.0145;                         // half a channel's width
+const EYE_Y: f32 = 0.93;
+const FAR: f32 = 3.05;
+const WIDE: f32 = 0.72;
+const LIFT: f32 = 0.115;
+const LAMP: vec3<f32> = vec3<f32>(-0.42, 0.80, 0.43);
+const COLD: vec3<f32> = vec3<f32>(3.3, 3.75, 4.3);
+const WARM: vec3<f32> = vec3<f32>(1.0, 0.47, 0.15);
+const REACH: f32 = 2.1;                          // half the width of the shade map
 
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-  var out: VsOut;
-  let x = f32((vid << 1u) & 2u);
-  let y = f32(vid & 2u);
-  out.uv = vec2<f32>(x, 1.0 - y);
-  out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
-  return out;
+fn now() -> f32 { return u.u0.x - LOOP * floor(u.u0.x / LOOP); }
+fn soft(a: f32, b: f32, x: f32) -> f32 { return smoothstep(a, b, x); }
+fn hash1(n: f32) -> f32 { return fract(sin(n * 127.1 + 3.7) * 43758.5453); }
+fn turn2(p: vec2<f32>, a: f32) -> vec2<f32> { let c = cos(a); let s = sin(a); return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y); }
+
+// Camera ---------------------------------------------------------------------------------
+
+struct Frame { right: vec3<f32>, back: vec3<f32> }
+fn camera() -> Frame { let a = 0.17 + (u.u1.x - 1.0) * 0.6; return Frame(vec3<f32>(cos(a), 0.0, -sin(a)), vec3<f32>(sin(a), 0.0, cos(a))); }
+fn eye_at() -> vec3<f32> { return vec3<f32>(0.0, EYE_Y, 0.0) + camera().back * FAR; }
+fn to_screen(p: vec3<f32>) -> vec4<f32> {
+  let f = camera(); let d = p - eye_at();
+  let w = max(-dot(d, f.back), 0.02);
+  let zoom = u.u1.z / WIDE;
+  let xy = (vec2<f32>(dot(d, f.right), d.y) - vec2<f32>(0.0, LIFT) * w) * zoom;
+  return vec4<f32>(xy.x * u.u0.z / u.u0.y, xy.y, (w - 0.3) * 30.0 / 29.7, w);
+}
+fn ray_at(ndc: vec2<f32>) -> vec3<f32> {
+  let f = camera(); let q = vec2<f32>(ndc.x * u.u0.y / u.u0.z, ndc.y) * WIDE / u.u1.z + vec2<f32>(0.0, LIFT);
+  return normalize(f.right * q.x + vec3<f32>(0.0, q.y, 0.0) - f.back);
 }
 
-fn smin(a: f32, b: f32, k: f32) -> f32 {
-  let h = max(k - abs(a - b), 0.0) / max(k, 1e-6);
-  return min(a, b) - h * h * k * 0.25;
-}
+// The machine ----------------------------------------------------------------------------
 
-fn smax(a: f32, b: f32, k: f32) -> f32 {
-  return -smin(-a, -b, k);
+// Inner and outer edge of a ring, from the outside in.
+fn band(k: i32) -> vec2<f32> { return array<vec2<f32>, 4>(vec2<f32>(0.860, 1.050), vec2<f32>(0.645, 0.830), vec2<f32>(0.430, 0.615), vec2<f32>(0.150, 0.400))[k]; }
+// Each ring turns on two pins in the one around it. Heading of the pins, in turns, and turns in a loop.
+fn pins(k: i32) -> vec2<f32> { return array<vec2<f32>, 4>(vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.21, -1.0), vec2<f32>(0.40, 2.0))[k]; }
+fn train() -> f32 { return bm_rt_trip(now() / LOOP, HOLD / LOOP, 0.35, 0.05); }
+// From a ring's own space, where its face looks along z, to the world.
+fn pose(k: i32) -> mat3x3<f32> {
+  var m = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+  let trip = train();
+  for (var j = 1; j <= k; j++) { let p = pins(j); m = m * bm_rt_tumble(bm_rt_angle(p.y, trip), p.x); }
+  return m;
 }
+fn ring_of(r: f32) -> i32 { return select(select(select(3, 2, r > 0.415), 1, r > 0.63), 0, r > 0.845); }
 
-fn sd_ellipse_approx(p: vec2<f32>, ab: vec2<f32>) -> f32 {
-  let q = p / ab;
-  let k0 = length(q);
-  let k1 = length(q / ab);
-  return select(-min(ab.x, ab.y), k0 * (k0 - 1.0) / max(k1, 1e-6), k0 > 1e-5);
-}
+// The star -------------------------------------------------------------------------------
 
-fn sd_capsule(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
-  let pa = p - a;
-  let ba = b - a;
-  let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
-  return length(pa - ba * h) - r;
-}
-
-fn sd_capsule_taper(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, ra: f32, rb: f32) -> f32 {
-  let pa = p - a;
-  let ba = b - a;
-  let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8), 0.0, 1.0);
-  return length(pa - ba * h) - mix(ra, rb, h);
-}
-
-fn sd_box(p: vec2<f32>, b: vec2<f32>) -> f32 {
-  let d = abs(p) - b;
-  return length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0);
-}
-
-fn line_stroke(d: f32, half_w: f32, aa: f32) -> f32 {
-  return 1.0 - smoothstep(max(half_w - aa, 0.0), half_w + aa, abs(d));
-}
-
-fn fbm3_spatial(p_in: vec3<f32>) -> f32 {
-  var q = p_in;
-  var acc = 0.0;
-  var amp = 0.5;
-  var norm = 0.0;
-  for (var i = 0; i < 4; i = i + 1) {
-    acc = acc + amp * bm_vnoise3(q);
-    norm = norm + amp;
-    q = vec3<f32>(q.x * 1.72 - q.z * 1.06, q.y * 2.01 + 3.17, q.x * 1.06 + q.z * 1.72) + vec3<f32>(1.9, 0.7, 2.3);
-    amp = amp * 0.5;
+fn corner(i: f32) -> vec2<f32> { let a = TAU * (0.25 + i / 7.0); return vec2<f32>(cos(a), sin(a)); }
+fn on_line(c: f32, s: f32) -> vec2<f32> { return mix(corner(c), corner(c + 3.0), s); }
+struct Near { d: f32, s: f32, c: f32, side: f32 }
+// The nearest line: how far, how far along it from 0 to 1, and which.
+fn star(p: vec2<f32>) -> Near {
+  var o = Near(9.0, 0.0, 0.0, 0.0);
+  for (var i = 0; i < 7; i++) {
+    let a = corner(f32(i)); let b = corner(f32(i) + 3.0) - a; let q = p - a;
+    let s = clamp(dot(q, b) / dot(b, b), 0.0, 1.0); let e = q - b * s; let d = length(e);
+    if (d < o.d) { o = Near(d, s, f32(i), sign(b.x * q.y - b.y * q.x)); }
   }
-  return acc / norm;
+  return o;
 }
 
-// Sculpted seated meditating monk silhouette — dignified bald head, clear slender neck,
-// calm sloping monastic robe shoulders, bent draped sleeves, cupped mudra hands on knees,
-// crossed lotus legs resting grounded inside the inner ritual ring.
-struct MonkSample {
-  d: f32,
-  tone: f32,
-  crimson_bounce: f32,
-  forehead_dot: f32,
-};
+// Threads --------------------------------------------------------------------------------
 
-fn monk_height_raw(p: vec2<f32>) -> f32 {
-  let px_m = abs(p.x);
-
-  // Serene bald cranium with subtle ears and tapered calm jawline
-  let hd = p - vec2<f32>(0.0, 0.546);
-  let jaw_t = smoothstep(-0.002, 0.030, hd.y);
-  let head_rx = mix(0.0256, 0.0164, jaw_t);
-  let d_head = sd_ellipse_approx(hd, vec2<f32>(head_rx, 0.030));
-  let d_ears = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.0242, 0.546), vec2<f32>(0.0228, 0.558), 0.0030, 0.0022);
-  let d_cranium = smin(d_head, d_ears, 0.0030);
-
-  // Clear slender neck connecting calmly into collar
-  let d_neck = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.0, 0.568), vec2<f32>(0.0, 0.598), 0.0102, 0.0132);
-
-  // Natural gently rounded horizontal monastic robe shoulders (serene head-to-shoulder drop)
-  let d_collar = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.0, 0.602), vec2<f32>(0.048, 0.616), 0.0155, 0.022);
-  let d_deltoid = sd_ellipse_approx(vec2<f32>(px_m - 0.056, p.y - 0.632), vec2<f32>(0.027, 0.025));
-  let d_chest = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.0, 0.624), vec2<f32>(0.0, 0.728), 0.055, 0.053);
-  let d_waist = sd_ellipse_approx(vec2<f32>(px_m, p.y - 0.735), vec2<f32>(0.057, 0.030));
-  let d_torso = smin(smin(smin(d_collar, d_deltoid, 0.012), d_chest, 0.015), d_waist, 0.016);
-
-  // Soft curved loose monastic sleeves draping out to bent elbows, tapering onto outer knees
-  let d_uarm = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.068, 0.630), vec2<f32>(0.088, 0.686), 0.024, 0.022);
-  let d_elbow = sd_ellipse_approx(vec2<f32>(px_m - 0.088, p.y - 0.688), vec2<f32>(0.021, 0.020));
-  let d_farm = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.088, 0.688), vec2<f32>(0.114, 0.740), 0.0185, 0.0125);
-  let d_hand = sd_ellipse_approx(vec2<f32>(px_m - 0.123, p.y - 0.743), vec2<f32>(0.0175, 0.0105));
-  let d_thumb = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.111, 0.739), vec2<f32>(0.130, 0.734), 0.0038, 0.0024);
-  let d_arm = smin(smin(smin(d_uarm, d_elbow, 0.010), d_farm, 0.010), smin(d_hand, d_thumb, 0.0045), 0.006);
-
-  // Crossed lotus thighs & knees sitting firmly grounded inside the inner ritual ring
-  let d_thigh = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.006, 0.752), vec2<f32>(0.104, 0.788), 0.027, 0.022);
-  let d_knee = sd_ellipse_approx(vec2<f32>(px_m - 0.112, p.y - 0.790), vec2<f32>(0.025, 0.019));
-  let d_shin = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.0, 0.799), vec2<f32>(0.105, 0.808), 0.020, 0.014);
-  let d_lotus = smin(smin(d_thigh, d_knee, 0.013), d_shin, 0.011);
-
-  // Delicate small shadow notch between lower forearm and ribcage (subtle, never harsh robot slit)
-  let d_gap = sd_capsule_taper(vec2<f32>(px_m, p.y), vec2<f32>(0.068, 0.706), vec2<f32>(0.075, 0.742), 0.0048, 0.0072);
-  let d_arm_torso = smax(smin(d_torso, d_arm, 0.010), -d_gap, 0.005);
-
-  var d = smin(smin(d_cranium, d_neck, 0.0038), d_arm_torso, 0.0058);
-  d = smin(d, d_lotus, 0.013);
-  d = smax(d, p.y - 0.819, 0.006);
-  return d;
+struct Thread { s: f32, starts: f32, meets: f32, leaves: f32, done: f32, h: f32, at: vec2<f32> }
+fn thread(c: f32, i: f32) -> Thread {
+  let h = hash1(c * 31.0 + i * 7.3); let s = (i + 0.5) / STRINGS; let at = on_line(c, s);
+  // The outer ring stands still and is served first.
+  let rank = clamp((1.0 - length(at)) * 1.05 * 0.72 + 0.28 * h, 0.0, 1.0);
+  let a = mix(DRAW.x, DRAW.y, rank); let b = a + RISE;
+  let e = max(b + 0.8, mix(11.6, 14.2, hash1(h * 91.0)));
+  return Thread(s, a, b, e, e + 1.9, h, at);
+}
+// How much of a channel is full beside a place on a line: spreads from where a thread meets it.
+fn filled(c: f32, s: f32) -> f32 {
+  let t = now(); let i = clamp(floor(s * STRINGS), 0.0, STRINGS - 1.0); let far = abs(s * STRINGS - i - 0.5) * 2.0;
+  let k = thread(c, i);
+  let up = soft(0.0, 0.10, soft(k.meets, k.meets + 1.6, t) * 1.1 - far * 0.98);
+  return up * (1.0 - soft(0.0, 0.22, t - FALL - 0.45 * hash1(k.h * 17.0) - 0.05 * far));
+}
+// What is left in the stone: it sinks as threads are drawn, and comes back from the line of the rain.
+fn lying(p: vec2<f32>, c: f32, s: f32) -> f32 {
+  let t = now(); let i = clamp(floor(s * STRINGS), 0.0, STRINGS - 1.0); let k = thread(c, i);
+  let drawn = 0.30 * soft(DRAW.x, 13.0, t) + 0.70 * soft(k.starts + 1.0, k.leaves + 0.9, t);
+  let back = soft(0.0, 0.5, (t - FALL - 0.95) * 0.95 - abs(p.y));
+  return max(1.0 - drawn, back * soft(FALL, FALL + 1.0, t));
 }
 
-fn eval_monk(p: vec2<f32>, breath: f32) -> MonkSample {
-  var out: MonkSample;
-  out.d = monk_height_raw(p);
-  out.tone = 0.0;
-  out.crimson_bounce = 0.0;
-  out.forehead_dot = 0.0;
+fn stone_at(p: vec2<f32>) -> vec3<f32> { return vec3<f32>(p.x * STAR * STONE, 0.004, p.y * STAR * STONE); }
+fn metal_at(p: vec2<f32>) -> vec3<f32> { let q = p * STAR; return HUB + pose(ring_of(length(q))) * vec3<f32>(q, THICK * 0.9); }
 
-  if (out.d > 0.012) {
-    return out;
+// Light ----------------------------------------------------------------------------------
+
+fn lamp() -> vec3<f32> { return normalize(LAMP); }
+fn to_lamp(p: vec3<f32>) -> vec3<f32> {
+  let l = lamp(); let x = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), l)); let q = p - vec3<f32>(0.0, 1.0, 0.0);
+  return vec3<f32>(dot(q, x), dot(q, cross(l, x)), dot(q, l)) / REACH;
+}
+fn lamp_uv(q: vec3<f32>) -> vec2<f32> { return vec2<f32>(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y); }
+// Share of the lamp seen from a place. The edge of a shadow is as wide as the way to what casts it.
+fn lit(p: vec3<f32>, n: vec3<f32>, px: vec2<f32>) -> f32 {
+  let q = to_lamp(p + n * 0.012); let uv = lamp_uv(q);
+  let a = TAU * fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+  var way = 0.0; var many = 0.0;
+  for (var i = 0; i < 5; i++) { let e = a + f32(i) * 2.4; let z = textureSampleLevel(shade_map, clamp_, uv + vec2<f32>(cos(e), sin(e)) * 0.004 * sqrt(f32(i) + 0.5), 0.0).x; if (z > q.z + 0.012) { way += z - q.z; many += 1.0; } }
+  if (many < 0.5) { return 1.0; }
+  let r = clamp(way / many * 0.030, 0.0009, 0.012); var s = 0.0;
+  for (var i = 0; i < 9; i++) { let e = a + f32(i) * 2.399963; let z = textureSampleLevel(shade_map, clamp_, uv + vec2<f32>(cos(e), sin(e)) * r * sqrt((f32(i) + 0.5) / 9.0), 0.0).x; s += 1.0 - smoothstep(0.006, 0.016, z - q.z); }
+  return s / 9.0;
+}
+
+const CANDLES: i32 = 6;
+// Where a candle stands, and its height.
+fn candle(i: i32) -> vec4<f32> {
+  return array<vec4<f32>, 6>(vec4<f32>(-1.22, 0.0, -0.62, 0.20), vec4<f32>(-1.06, 0.0, -0.86, 0.11), vec4<f32>(-1.36, 0.0, -0.36, 0.075),
+    vec4<f32>(1.16, 0.0, -0.84, 0.15), vec4<f32>(1.34, 0.0, -0.52, 0.085), vec4<f32>(0.86, 0.0, 0.72, 0.060))[i];
+}
+fn burn(i: i32) -> f32 { let t = now() * TAU / LOOP; let k = f32(i) * 1.7; return 0.86 + 0.09 * sin(t * 41.0 + k) + 0.07 * sin(t * 67.0 + k * 2.3); }
+fn flame_at(i: i32) -> vec3<f32> { let c = candle(i); return vec3<f32>(c.x, c.w + 0.055, c.z); }
+
+// What a mirror sees in a direction: the high window, the vault, the candles low down.
+fn chapel(d: vec3<f32>, rough: f32) -> vec3<f32> {
+  let m = dot(d, lamp()); let w = 0.030 + rough * 0.55;
+  var c = COLD * 1.5 * soft(1.0 - w, 1.0 - w * 0.35, m) / (1.0 + 14.0 * rough);
+  c += vec3<f32>(0.050, 0.060, 0.074) * (0.35 + 0.65 * soft(-0.2, 0.9, d.y)) + COLD * 0.020 * pow(max(m, 0.0), 3.0);
+  let low = exp(-pow((d.y + 0.05) / (0.16 + rough * 0.4), 2.0));
+  return c + WARM * 0.14 * low * (soft(0.35, 0.95, abs(d.x)));
+}
+fn ggx(nh: f32, r: f32) -> f32 { let a = r * r; let k = nh * nh * (a * a - 1.0) + 1.0; return a * a / (3.14159 * k * k); }
+fn fresnel(f0: vec3<f32>, x: f32) -> vec3<f32> { return f0 + (1.0 - f0) * pow(clamp(1.0 - x, 0.0, 1.0), 5.0); }
+fn glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, r: f32) -> vec3<f32> {
+  let h = normalize(v + l); let nl = max(dot(n, l), 0.0); let nv = max(dot(n, v), 0.05);
+  let k = r * r * 0.5; let g = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
+  return fresnel(f0, dot(v, h)) * min(ggx(max(dot(n, h), 0.0), r) * g * 0.25, 30.0) * nl;
+}
+// A surface under the lamp, the candles and the dark: colour, mirror colour, roughness, closed-in share.
+fn surface(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, base: vec3<f32>, f0: vec3<f32>, r: f32, open: f32, sun: f32) -> vec3<f32> {
+  let l = lamp();
+  var c = (base * max(dot(n, l), 0.0) * 0.318 + glint(n, v, l, f0, r)) * COLD * sun;
+  for (var i = 0; i < CANDLES; i++) {
+    let e = flame_at(i) - p; let q = dot(e, e); let w = e / sqrt(q);
+    c += (base * (0.25 + 0.75 * max(dot(n, w), 0.0)) * 0.318 + glint(n, v, w, f0, max(r, 0.22))) * WARM * 0.62 * burn(i) / (q + 0.03) * open;
   }
-
-  let px_m = abs(p.x);
-  let eps = 0.0014;
-  let depth_sdf = clamp(-out.d / 0.038, 0.0, 1.0);
-  let gx = monk_height_raw(p + vec2<f32>(eps, 0.0)) - monk_height_raw(p - vec2<f32>(eps, 0.0));
-  let gy = monk_height_raw(p + vec2<f32>(0.0, eps)) - monk_height_raw(p - vec2<f32>(0.0, eps));
-  let grad_len = max(length(vec2<f32>(gx, gy)), 1e-6);
-  let n_xy = vec2<f32>(gx, gy) / grad_len;
-  let nz = sqrt(max(1.0 - min(dot(n_xy, n_xy) * (1.0 - depth_sdf * 0.48), 0.96), 0.04));
-  let n = bm_safe_norm(vec3<f32>(n_xy.x * (0.95 - depth_sdf * 0.35), n_xy.y * (0.95 - depth_sdf * 0.35), nz));
-
-  let l_top = bm_safe_norm(vec3<f32>(0.06, -0.90, 0.43));
-  let rim = pow(clamp(1.0 - n.z, 0.0, 1.0), 2.35);
-  let top_lit = clamp(dot(n, l_top) * 0.5 + 0.5, 0.0, 1.0);
-
-  // Haunting restrained chiaroscuro: deep obsidian robe interior with silver-gray sculptural highlights
-  var lum = 0.0;
-
-  // Bald cranium dome (soft forehead light, deep enigmatic face cavity, subtle ear rim)
-  let hd = p - vec2<f32>(0.0, 0.546);
-  let head_mask = 1.0 - smoothstep(-0.002, 0.005, sd_ellipse_approx(hd, vec2<f32>(0.0268, 0.031)));
-  let crown_lit = smoothstep(0.556, 0.517, p.y) * smoothstep(0.024, 0.003, px_m) * (0.85 + 0.15 * breath);
-  let temple_rim = smoothstep(0.012, 0.025, px_m) * smoothstep(0.574, 0.530, p.y) * 0.36;
-  let ear_hi = exp(-pow((px_m - 0.0240) / 0.004, 2.0) - pow((p.y - 0.550) / 0.007, 2.0)) * 0.22;
-  let eye_socket = exp(-dot(vec2<f32>((px_m - 0.0082) * 1.4, (p.y - 0.546) * 2.2), vec2<f32>((px_m - 0.0082) * 1.4, (p.y - 0.546) * 2.2)) / 0.00010);
-  let jaw_shadow = smoothstep(0.546, 0.568, p.y) * smoothstep(0.019, 0.002, px_m);
-  let nose_hi = exp(-pow(p.x / 0.0022, 2.0) - pow((p.y - 0.550) / 0.006, 2.0)) * 0.15;
-  let head_lum = (crown_lit * 0.48 + temple_rim * 0.42 + ear_hi + nose_hi) * (1.0 - 0.85 * eye_socket) * (1.0 - 0.82 * jaw_shadow);
-  lum = mix(lum, head_lum, head_mask);
-
-  // Subtle neck edge light
-  let neck_edge = smoothstep(0.007, 0.012, px_m) * smoothstep(0.568, 0.578, p.y) * smoothstep(0.598, 0.588, p.y) * 0.12;
-
-  // Rounded horizontal shoulder sheen + contoured sleeve edges + deep obsidian torso hollow
-  let shoulder_top = exp(-pow((p.y - (0.606 + px_m * 0.18)) / 0.018, 2.0)) * smoothstep(0.014, 0.032, px_m) * smoothstep(0.105, 0.068, px_m);
-  let outer_arm_lit = smoothstep(0.064, 0.095, px_m) * smoothstep(0.755, 0.615, p.y) * (0.09 + 0.30 * rim);
-  let sleeve_crevice = exp(-pow((px_m - (0.060 + (p.y - 0.635) * 0.22)) / 0.0085, 2.0)) * smoothstep(0.625, 0.665, p.y) * smoothstep(0.745, 0.690, p.y);
-  let torso_hollow = smoothstep(0.056, 0.014, px_m) * smoothstep(0.612, 0.652, p.y) * smoothstep(0.768, 0.718, p.y);
-
-  // Curved diagonal kesa robe fold sweeping organically across torso
-  let diag_curve = p.x - (p.y - 0.658) * 0.64 - 0.006 * sin((p.y - 0.60) * 18.0);
-  let diag_seam = exp(-pow(diag_curve / 0.0062, 2.0)) * smoothstep(0.596, 0.618, p.y) * smoothstep(0.738, 0.708, p.y) * 0.28;
-  let diag_fold_opp = exp(-pow(sd_capsule(p, vec2<f32>(0.042, 0.606), vec2<f32>(-0.010, 0.666), 0.002) / 0.0060, 2.0)) * 0.20;
-  let left_shoulder_drape = smoothstep(-0.012, -0.058, p.x) * smoothstep(0.604, 0.635, p.y) * smoothstep(0.720, 0.662, p.y) * 0.14;
-
-  // Soft curved cloth ripple drapery along loose sleeves
-  let sleeve_fold = 0.5 + 0.5 * sin((p.y * 175.0 - px_m * 64.0) + bm_vnoise(p * 34.0) * 1.6);
-  let sleeve_hi = smoothstep(0.056, 0.092, px_m) * smoothstep(0.620, 0.725, p.y) * sleeve_fold * 0.085;
-
-  // Crossed lotus knees, subtle curved shin lap & cupped mudra hands
-  let knee_mound = exp(-pow((px_m - 0.104) / 0.032, 2.0) - pow((p.y - 0.786) / 0.016, 2.0)) * 0.22;
-  let lap_ridge = exp(-pow((p.y - (0.785 - px_m * 0.09)) / 0.007, 2.0)) * smoothstep(0.112, 0.020, px_m) * 0.14;
-  let hand_hi = exp(-pow((px_m - 0.122) / 0.017, 2.0) - pow((p.y - 0.742) / 0.009, 2.0)) * 0.26;
-  let elbow_lit = exp(-pow((px_m - 0.096) / 0.015, 2.0) - pow((p.y - 0.698) / 0.020, 2.0)) * 0.16;
-  let shin_arc = exp(-pow(abs(p.y - (0.808 - px_m * 0.05)) / 0.006, 2.0)) * smoothstep(0.100, 0.018, px_m) * 0.11;
-
-  let body_lum = (shoulder_top * 0.36 + outer_arm_lit * 0.55 + diag_seam + diag_fold_opp + left_shoulder_drape + sleeve_hi + top_lit * 0.04) * (1.0 - 0.72 * sleeve_crevice) * (1.0 - 0.80 * torso_hollow)
-    + neck_edge + knee_mound + lap_ridge + hand_hi + elbow_lit + shin_arc;
-
-  lum = max(lum, body_lum * (1.0 - head_mask * 0.92));
-  lum = lum + rim * 0.12 * smoothstep(0.006, 0.0, abs(out.d));
-  lum = lum * (0.95 + 0.08 * breath * smoothstep(0.75, 0.52, p.y));
-
-  let floor_prox = smoothstep(0.708, 0.816, p.y) * smoothstep(0.028, 0.128, px_m);
-  let hand_bounce = smoothstep(0.722, 0.756, p.y) * smoothstep(0.092, 0.130, px_m) * 0.52;
-  out.crimson_bounce = clamp((floor_prox * 0.30 + hand_bounce) * (0.85 + 0.15 * breath), 0.0, 0.60);
-
-  let bindi_d = length(p - vec2<f32>(0.0, 0.5335));
-  out.forehead_dot = 1.0 - smoothstep(0.0012, 0.0025, bindi_d);
-
-  out.tone = clamp(pow(max(lum, 0.0), 1.18), 0.0, 1.0);
-  return out;
+  c += base * vec3<f32>(0.040, 0.048, 0.060) * (0.6 + 0.4 * n.y) * open;
+  return c + chapel(reflect(-v, n), r) * fresnel(f0, max(dot(n, v), 0.0)) * open * mix(1.0, sun, 0.35);
+}
+// Blood is dark. Only a thin edge lets the red through, and all the light in it is a reflection.
+fn blood(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, thin: f32, open: f32, sun: f32) -> vec3<f32> {
+  let body = mix(vec3<f32>(0.115, 0.0022, 0.0030), vec3<f32>(0.62, 0.016, 0.012), thin);
+  let l = lamp();
+  let through = body * (0.35 + 0.65 * max(dot(n, l) * 0.6 + 0.4, 0.0)) * COLD * 0.30 * (0.25 + 0.75 * sun);
+  return through + surface(p, n, v, body * 0.35, vec3<f32>(0.045), 0.13, open, sun);
 }
 
-// Abstract invented geometric ritual sigils (strictly non-linguistic SDF geometry).
-fn eval_sigil(p: vec2<f32>, idx: i32, sz: f32, aa: f32) -> f32 {
-  let q = p / sz;
-  let w = 0.056;
-  let aw = max(aa / sz, 0.028);
-  var d = 10.0;
+// Rings ----------------------------------------------------------------------------------
 
-  if (idx == 0) {
-    let a = vec2<f32>(-0.52, -0.32);
-    let b = vec2<f32>( 0.52, -0.32);
-    let c = vec2<f32>( 0.00,  0.56);
-    d = min(d, sd_capsule(q, a, b, 0.0));
-    d = min(d, sd_capsule(q, b, c, 0.0));
-    d = min(d, sd_capsule(q, c, a, 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>(0.0, -0.66), vec2<f32>(0.0, 0.68), 0.0));
-    let pip = length(q - vec2<f32>(0.0, -0.82)) - 0.085;
-    return max(line_stroke(d, w, aw), 1.0 - smoothstep(-aw, aw, pip));
-  } else if (idx == 1) {
-    let n = vec2<f32>(0.0, -0.62);
-    let e = vec2<f32>(0.50, 0.0);
-    let s = vec2<f32>(0.0,  0.62);
-    let ww = vec2<f32>(-0.50, 0.0);
-    d = min(d, sd_capsule(q, n, e, 0.0));
-    d = min(d, sd_capsule(q, e, s, 0.0));
-    d = min(d, sd_capsule(q, s, ww, 0.0));
-    d = min(d, sd_capsule(q, ww, n, 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>(-0.74, 0.0), vec2<f32>(0.74, 0.0), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>(-0.68, -0.38), vec2<f32>(-0.68, 0.38), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>( 0.68, -0.38), vec2<f32>( 0.68, 0.38), 0.0));
-    return line_stroke(d, w, aw);
-  } else if (idx == 2) {
-    let arc = abs(length(q - vec2<f32>(0.0, 0.08)) - 0.52);
-    if (q.y < 0.08) { d = min(d, arc); }
-    d = min(d, sd_capsule(q, vec2<f32>(-0.32, -0.05), vec2<f32>(-0.32, 0.62), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>( 0.32, -0.05), vec2<f32>( 0.32, 0.62), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>(-0.52, 0.24), vec2<f32>( 0.52, 0.24), 0.0));
-    let pip = abs(q.x) + abs(q.y - 0.50) - 0.13;
-    return max(line_stroke(d, w, aw), 1.0 - smoothstep(-aw, aw, pip));
-  } else if (idx == 3) {
-    d = min(d, abs(length(q) - 0.42));
-    d = min(d, sd_capsule(q, vec2<f32>(-0.52, 0.34), vec2<f32>(0.0, -0.64), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>( 0.52, 0.34), vec2<f32>(0.0, -0.64), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>(0.0, -0.74), vec2<f32>(0.0, 0.74), 0.0));
-    return line_stroke(d, w, aw);
-  } else if (idx == 4) {
-    if (q.y < 0.05) {
-      d = min(d, abs(length(q - vec2<f32>(0.0, 0.05)) - 0.48));
+struct Solid {
+  @builtin(position) at: vec4<f32>,
+  @location(0) world: vec3<f32>,
+  @location(1) own: vec3<f32>,
+  @location(2) n: vec3<f32>,
+  @location(3) @interpolate(flat) id: i32,
+}
+const AROUND: u32 = 220u;
+// Eight edges round the section of a ring: faces, sides and the bevels between them.
+fn ring_vertex(vid: u32, k: i32) -> Solid {
+  let cell = vid / 6u; let side = i32(cell % 8u); let step_ = cell / 8u; let v = vid % 6u;
+  let far = select(0u, 1u, v == 1u || v == 2u || v == 4u); let next = select(0, 1, v == 2u || v == 4u || v == 5u);
+  let b = band(k); let mid = (b.x + b.y) * 0.5; let h = (b.y - b.x) * 0.5; let e = 0.011;
+  let q = (side + next) % 8;
+  let corners = array<vec2<f32>, 8>(vec2<f32>(-h + e, THICK), vec2<f32>(h - e, THICK), vec2<f32>(h, THICK - e), vec2<f32>(h, -THICK + e),
+    vec2<f32>(h - e, -THICK), vec2<f32>(-h + e, -THICK), vec2<f32>(-h, -THICK + e), vec2<f32>(-h, THICK - e));
+  let ways = array<vec2<f32>, 8>(vec2<f32>(0.0, 1.0), vec2<f32>(0.7071, 0.7071), vec2<f32>(1.0, 0.0), vec2<f32>(0.7071, -0.7071),
+    vec2<f32>(0.0, -1.0), vec2<f32>(-0.7071, -0.7071), vec2<f32>(-1.0, 0.0), vec2<f32>(-0.7071, 0.7071));
+  let a = TAU * f32(step_ + far) / f32(AROUND); let out = vec3<f32>(cos(a), sin(a), 0.0);
+  let c = corners[q]; let w = ways[side]; let m = pose(k);
+  var o: Solid;
+  o.own = out * (mid + c.x) + vec3<f32>(0.0, 0.0, c.y);
+  o.n = m * (out * w.x + vec3<f32>(0.0, 0.0, w.y)); o.world = HUB + m * o.own; o.id = k; o.at = to_screen(o.world);
+  return o;
+}
+@vertex fn vs_ring(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return ring_vertex(v, i32(i)); }
+fn flipped(s: Solid) -> Solid { var o = s; o.at = to_screen(s.world * vec3<f32>(1.0, -1.0, 1.0)); return o; }
+@vertex fn vs_ring_down(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return flipped(ring_vertex(v, i32(i))); }
+struct Dark { @builtin(position) at: vec4<f32>, @location(0) z: f32 }
+fn darkened(p: vec3<f32>) -> Dark { let q = to_lamp(p); return Dark(vec4<f32>(q.xy, 0.5 - 0.45 * q.z, 1.0), q.z); }
+@vertex fn vs_ring_shade(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dark { return darkened(ring_vertex(v, i32(i)).world); }
+@fragment fn fs_shade(in: Dark) -> @location(0) vec4<f32> { return vec4<f32>(in.z, 0.0, 0.0, 1.0); }
+
+// Height of the worked face, in metres: x with the channel, y how much is engraved line.
+fn worked(p: vec2<f32>, k: i32, fine: f32) -> vec2<f32> {
+  let b = band(k); let r = length(p); let wide = b.y - b.x; let a = atan2(p.y, p.x);
+  let edge = min(r - b.x, b.y - r);
+  var h = 0.0055 * (1.0 - soft(0.016, 0.021, edge));
+  let line = star(p / STAR); let d = line.d * STAR;
+  // A raised lip on both sides of the channel, then the cut itself.
+  h += 0.0040 * (1.0 - soft(CUT + 0.007, CUT + 0.011, d));
+  let clear = soft(CUT + 0.012, CUT + 0.018, d);
+  var cut = 0.0;
+  // A band of signs, and a scale along both edges.
+  let count = array<f32, 4>(84.0, 60.0, 44.0, 24.0)[k];
+  let mid = select(b.x + wide * 0.5, b.x + wide * 0.62, k == 3);
+  let q = bm_rt_place(vec3<f32>(p, 0.0), mid, count, 0.0); let size = TAU * mid / count;
+  let hh = vec3<f32>(hash1(q.w + f32(k) * 71.0), hash1(q.w * 1.7 + 9.0 + f32(k)), hash1(q.w * 2.3 + 19.0));
+  let sign_ = bm_rt_sign(vec2<f32>(q.x, q.y * 0.86) / size, hh, fract(hh.yzx * 7.31)) * size;
+  cut = max(cut, bm_rt_cut(sign_, 0.0011, fine));
+  let lane = abs(q.y) - size * 0.62;
+  cut = max(cut, bm_rt_cut(abs(lane), 0.0009, fine));
+  let marks = count * 3.0; let m = abs(fract(a / TAU * marks) - 0.5) * TAU / marks * r;
+  let tall = select(0.010, 0.017, fract((floor(a / TAU * marks) + 0.5) / 6.0) < 0.17);
+  cut = max(cut, bm_rt_cut(m, 0.0009, fine) * (1.0 - soft(tall, tall + 0.002, edge - 0.024)) * step(0.024, edge));
+  h -= 0.0020 * cut * clear;
+  h -= 0.0160 * (1.0 - soft(CUT - 0.004, CUT, d));
+  return vec2<f32>(h, cut * clear);
+}
+fn grime(p: vec3<f32>) -> f32 { return bm_vnoise3(p * 7.0) * 0.5 + bm_vnoise3(p * 19.0) * 0.3 + bm_vnoise3(p * 53.0) * 0.2; }
+
+fn ring_colour(in: Solid, eye: vec3<f32>) -> vec3<f32> {
+  let v = normalize(eye - in.world); var n = normalize(in.n); let k = in.id; let m = pose(k);
+  let r = length(in.own.xy); let b = band(k);
+  let face = soft(0.9, 0.99, abs(dot(normalize(transpose(m) * n), vec3<f32>(0.0, 0.0, 1.0))));
+  let px = length(eye - in.world) * 2.0 * WIDE / (u.u0.z * u.u1.z);
+  let sun = lit(in.world, n, in.at.xy);
+  let g = grime(in.own + f32(k) * 3.1);
+  // Iron, with a tarnished silver face on every other ring and silver at the worn edges.
+  let edge = min(r - b.x, b.y - r);
+  var silver = select(0.12, 0.80, k == 1 || k == 3);
+  var open = 1.0; var red = vec3<f32>(0.0); var wet = 0.0; var cut = 0.0;
+  if (face > 0.5) {
+    let e = max(px * 0.7, 0.0008); let fine = max(px * 1.1, 0.0010); let p = in.own.xy;
+    let h0 = worked(p, k, fine); let hx = worked(p + vec2<f32>(e, 0.0), k, fine).x; let hy = worked(p + vec2<f32>(0.0, e), k, fine).x;
+    let rough_ = (bm_vnoise3(in.own * 90.0) - 0.5) * 0.10;
+    let s = sign(in.own.z); let slope = vec3<f32>(-(hx - h0.x) / e + rough_, -(hy - h0.x) / e + rough_ * 0.6, 0.0);
+    n = normalize(n + m * slope * 0.9 * vec3<f32>(1.0, 1.0, s)); cut = h0.y;
+    let line = star(p / STAR); let d = line.d * STAR;
+    let full = filled(line.c, line.s);
+    let deep = 1.0 - soft(CUT - 0.003, CUT + 0.001, d);
+    open = 1.0 - 0.75 * deep - 0.55 * cut - 0.30 * soft(0.030, 0.018, edge) * soft(0.012, 0.020, edge);
+    // The blood stands a little proud of its channel.
+    let w = CUT * (0.55 + 0.62 * full); wet = full * (1.0 - soft(w - max(px, 0.0008), w + max(px, 0.0008), d));
+    if (wet > 0.0) {
+      let c0 = corner(line.c); let along = normalize(corner(line.c + 3.0) - c0); let across = vec2<f32>(-along.y, along.x) * line.side;
+      let x = clamp(d / w, 0.0, 1.0); let wave = 0.10 * sin(line.s * 60.0 - now() * TAU * 2.0 * 26.0 / LOOP * 0.5 + line.c);
+      let bn = normalize(m * vec3<f32>(across * x * 0.85 + along * wave * (1.0 - x), s * sqrt(max(1.0 - 0.72 * x * x, 0.05))));
+      red = blood(in.world, bn, v, 0.10 + 0.55 * x * x * x, 1.0, sun);
     }
-    d = min(d, sd_capsule(q, vec2<f32>(-0.58, 0.05), vec2<f32>(0.58, 0.05), 0.0));
-    d = min(d, sd_capsule(q, vec2<f32>(-0.44, 0.38), vec2<f32>(0.44, 0.38), 0.0));
-    let p0 = length(q - vec2<f32>(-0.26, 0.60)) - 0.068;
-    let p1 = length(q - vec2<f32>( 0.00, 0.60)) - 0.068;
-    let p2 = length(q - vec2<f32>( 0.26, 0.60)) - 0.068;
-    let pips = min(min(p0, p1), p2);
-    return max(line_stroke(d, w, aw), 1.0 - smoothstep(-aw, aw, pips));
-  }
-  let outer_sq = abs(sd_box(q, vec2<f32>(0.54, 0.64)));
-  let inner_ci = abs(length(q - vec2<f32>(0.04, 0.06)) - 0.32);
-  d = min(outer_sq, inner_ci);
-  d = min(d, sd_capsule(q, vec2<f32>(-0.54, -0.18), vec2<f32>(0.54, -0.32), 0.0));
-  d = min(d, sd_capsule(q, vec2<f32>(-0.30, -0.64), vec2<f32>(-0.30, 0.64), 0.0));
-  d = min(d, sd_capsule(q, vec2<f32>(0.32, 0.64), vec2<f32>(0.64, 0.64), 0.0));
-  return line_stroke(d, w, aw);
+    // Where it ran before, the metal keeps a stain.
+    silver *= 1.0 - 0.6 * soft(0.030, 0.012, d);
+  } else { open = 0.85; }
+  silver = clamp(silver + 0.5 * soft(0.010, 0.0, edge) - 0.55 * soft(0.45, 0.72, g), 0.04, 1.0);
+  let soot = soft(0.30, 0.70, g + 0.12 * (1.0 - in.world.y * 0.4));
+  let f0 = mix(vec3<f32>(0.17, 0.165, 0.160), vec3<f32>(0.66, 0.65, 0.61), silver) * (1.0 - 0.55 * soot) * (1.0 - 0.6 * cut);
+  let rough = mix(0.46, 0.30, silver) + 0.22 * soot + 0.10 * cut;
+  let c = surface(in.world, n, v, vec3<f32>(0.030, 0.028, 0.027) * (1.0 - 0.5 * soot), f0, rough, max(open, 0.08), sun);
+  return mix(c, red, wet);
+}
+fn haze(c: vec3<f32>, p: vec3<f32>) -> vec3<f32> { let d = max(length(p - eye_at()) - 2.6, 0.0); return mix(vec3<f32>(0.012, 0.0155, 0.020), c, exp(-d * 0.16)); }
+fn down(e: vec3<f32>) -> vec3<f32> { return e * vec3<f32>(1.0, -1.0, 1.0); }
+@fragment fn fs_ring(in: Solid) -> @location(0) vec4<f32> { return vec4<f32>(haze(ring_colour(in, eye_at()), in.world) * u.u1.y, 1.0); }
+@fragment fn fs_ring_down(in: Solid) -> @location(0) vec4<f32> { return vec4<f32>(ring_colour(in, down(eye_at())), 1.0); }
+
+// Pins, chains and candles: things turned on a lathe, or bent round ----------------------------
+
+fn quad(v: u32) -> vec2<f32> { let k = v % 6u; return vec2<f32>(select(0.0, 1.0, k == 1u || k == 2u || k == 4u), select(0.0, 1.0, k == 2u || k == 4u || k == 5u)); }
+// A pin between two rings, with a collar on each. Six of them.
+fn pin_vertex(v: u32, i: u32) -> Solid {
+  let cell = v / 6u; let c = quad(v); let k = i32(i / 2u) + 1; let s = 1.0 - 2.0 * f32(i % 2u);
+  let q = vec2<f32>((f32(cell % 16u) + c.x) / 16.0 * TAU, f32(cell / 16u) + c.y);
+  let along = array<f32, 10>(-0.062, -0.062, -0.022, -0.022, -0.012, 0.012, 0.022, 0.022, 0.062, 0.062); let wide = array<f32, 10>(0.0, 0.030, 0.034, 0.020, 0.018, 0.018, 0.020, 0.034, 0.030, 0.0);
+  let j = u32(q.y); let x = along[j]; let r = wide[j] * 1.55;
+  let head = pins(k).x * TAU; let axis = vec3<f32>(cos(head) * s, sin(head) * s, 0.0); let up = vec3<f32>(-axis.y, axis.x, 0.0);
+  let mid = (band(k - 1).x + band(k).y) * 0.5; let m = pose(k - 1); let way = up * cos(q.x) + vec3<f32>(0.0, 0.0, sin(q.x));
+  let j0 = max(j, 1u) - 1u; let j1 = min(j + 1u, 9u); let tilt = -(wide[j1] - wide[j0]) * 1.55 / max(along[j1] - along[j0], 0.004);
+  var o: Solid; o.own = vec3<f32>(x, r, q.x); o.world = HUB + m * (axis * (mid + x) + way * r); o.n = m * normalize(way + axis * clamp(tilt, -2.0, 2.0)); o.id = 0; o.at = to_screen(o.world);
+  return o;
+}
+@vertex fn vs_pin(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return pin_vertex(v, i); }
+@vertex fn vs_pin_down(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return flipped(pin_vertex(v, i)); }
+@vertex fn vs_pin_shade(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dark { return darkened(pin_vertex(v, i).world); }
+
+const LINK: f32 = 0.088;
+// Two chains. Links lie crosswise in turn, and the first holds the outer ring.
+fn link_vertex(v: u32, i: u32) -> Solid {
+  let cell = v / 6u; let c = quad(v); let a = (f32(cell % 20u) + c.x) / 20.0 * TAU; let b = (f32(cell / 20u) + c.y) / 7.0 * TAU;
+  let s = 1.0 - 2.0 * f32(i % 2u); let j = f32(i / 2u); let foot = vec3<f32>(s * 0.44, sqrt(1.0 - 0.44 * 0.44) * 1.0 + 0.01, 0.0);
+  let long = 0.024 * clamp(sin(a) * 3.0, -1.0, 1.0);
+  let mid = vec3<f32>(cos(a) * 0.024, sin(a) * 0.026 + long, 0.0); let out = normalize(vec3<f32>(cos(a), sin(a), 0.0));
+  var q = mid + (out * cos(b) + vec3<f32>(0.0, 0.0, sin(b))) * 0.0095; var n = out * cos(b) + vec3<f32>(0.0, 0.0, sin(b));
+  let turn_ = select(0.12, 1.5708 + 0.10, i32(j) % 2 == 0) + 0.2 * (hash1(j + s) - 0.5);
+  let r = turn2(q.xz, turn_); let rn = turn2(n.xz, turn_); q = vec3<f32>(r.x, q.y, r.y); n = vec3<f32>(rn.x, n.y, rn.y);
+  var o: Solid; o.own = q + vec3<f32>(j, s, 0.0); o.world = HUB + foot + q + vec3<f32>(s * j * 0.006, j * LINK * 0.93, 0.0); o.n = n; o.id = 1; o.at = to_screen(o.world);
+  return o;
+}
+@vertex fn vs_link(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return link_vertex(v, i); }
+@vertex fn vs_link_shade(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dark { return darkened(link_vertex(v, i).world); }
+fn iron_colour(in: Solid, eye: vec3<f32>) -> vec3<f32> {
+  let v = normalize(eye - in.world); let g = grime(in.own * 3.0 + in.world * 0.2 * f32(in.id));
+  let n = normalize(normalize(in.n) + (vec3<f32>(bm_vnoise3(in.own * 160.0), bm_vnoise3(in.own * 160.0 + 9.0), g) - 0.5) * 0.22);
+  return surface(in.world, n, v, vec3<f32>(0.026, 0.023, 0.021), mix(vec3<f32>(0.30, 0.29, 0.275), vec3<f32>(0.10, 0.085, 0.075), soft(0.35, 0.65, g)), 0.40 + 0.2 * g, 0.9, lit(in.world, normalize(in.n), in.at.xy));
+}
+@fragment fn fs_iron(in: Solid) -> @location(0) vec4<f32> { return vec4<f32>(haze(iron_colour(in, eye_at()), in.world) * u.u1.y, 1.0); }
+@fragment fn fs_iron_down(in: Solid) -> @location(0) vec4<f32> { return vec4<f32>(iron_colour(in, down(eye_at())), 1.0); }
+
+// A burnt-down candle: a sunk top with a raised rim, runs of wax, and a skirt where they set.
+fn wax_vertex(v: u32, i: u32) -> Solid {
+  let cell = v / 6u; let c = quad(v); let a = (f32(cell % 40u) + c.x) / 40.0 * TAU; let y = (f32(cell / 40u) + c.y) / 20.0; let k = candle(i32(i)); let seed = f32(i) * 11.0;
+  let run = bm_vnoise(vec2<f32>(cos(a) * 2.2 + seed, sin(a) * 2.2)) ; let fine = bm_vnoise(vec2<f32>(cos(a) * 5.0 + seed, sin(a) * 5.0 + 7.0));
+  let side = clamp((y - 0.0) / 0.72, 0.0, 1.0); let top = clamp((y - 0.72) / 0.28, 0.0, 1.0);
+  let base = 0.052 + 0.012 * hash1(seed); let rim = k.w * (0.84 + 0.22 * run);
+  let skirt = exp(-side * (4.0 + k.w * 22.0)) * (0.012 + 0.052 * soft(0.35, 0.8, fine));
+  let drip = 0.010 * soft(0.45, 0.75, fine) * soft(0.0, 0.3, side);
+  var r = base + skirt + drip; var h = rim * side;
+  if (top > 0.0) { r = (base + drip) * (1.0 - top); h = rim + 0.006 * sin(top * 3.1) - 0.024 * soft(0.12, 0.45, top); }
+  var o: Solid; o.own = vec3<f32>(side, top, a); o.world = vec3<f32>(k.x + cos(a) * r, h, k.z + sin(a) * r);
+  o.n = vec3<f32>(cos(a), 0.0, sin(a)); o.id = i32(i); o.at = to_screen(o.world);
+  return o;
+}
+@vertex fn vs_wax(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return wax_vertex(v, i); }
+@vertex fn vs_wax_down(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Solid { return flipped(wax_vertex(v, i)); }
+@vertex fn vs_wax_shade(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dark { return darkened(wax_vertex(v, i).world); }
+fn wax_colour(in: Solid, eye: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+  let v = normalize(eye - in.world); let k = candle(in.id); let f = flame_at(in.id) - in.world;
+  let base = vec3<f32>(0.60, 0.53, 0.42) * (0.75 + 0.35 * grime(in.world * 2.0)) * (0.45 + 0.55 * soft(0.0, 0.03, in.world.y));
+  // Light of its own flame comes through the last of the wax.
+  let glow = vec3<f32>(1.0, 0.36, 0.10) * 0.62 * burn(in.id) * exp(-max(k.w - in.world.y, 0.0) * 26.0);
+  return surface(in.world, n, v, base, vec3<f32>(0.035), 0.42, 0.8, lit(in.world, n, in.at.xy)) + glow * (0.35 + 0.65 * soft(0.0, 0.05, 0.10 - length(f.xz) * 0.6));
+}
+fn wax_n(in: Solid) -> vec3<f32> { return normalize(cross(dpdy(in.world), dpdx(in.world))); }
+@fragment fn fs_wax(in: Solid) -> @location(0) vec4<f32> { let n = wax_n(in); let v = eye_at() - in.world; return vec4<f32>(haze(wax_colour(in, eye_at(), n * sign(dot(n, v))), in.world) * u.u1.y, 1.0); }
+@fragment fn fs_wax_down(in: Solid) -> @location(0) vec4<f32> { let e = down(eye_at()); let n = wax_n(in); return vec4<f32>(wax_colour(in, e, n * sign(dot(n, e - in.world))), 1.0); }
+
+struct Flat { @builtin(position) at: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) world: vec3<f32>, @location(2) a: vec3<f32>, @location(3) b: vec3<f32> }
+fn flame_vertex(v: u32, i: u32) -> Flat {
+  let c = quad(v) * 2.0 - 1.0; let k = flame_at(i32(i)); let p = k + camera().right * c.x * 0.11 + vec3<f32>(0.0, c.y * 0.14, 0.0);
+  return Flat(to_screen(p), c, p, vec3<f32>(f32(i), burn(i32(i)), 0.0), k);
+}
+@vertex fn vs_flame(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Flat { return flame_vertex(v, i); }
+@vertex fn vs_flame_down(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Flat { var o = flame_vertex(v, i); o.at = to_screen(o.world * vec3<f32>(1.0, -1.0, 1.0)); return o; }
+@fragment fn fs_flame(in: Flat) -> @location(0) vec4<f32> {
+  let t = now() * TAU / LOOP; let y = in.uv.y * 0.14 + 0.045; let h = 0.082 * in.a.y; let k = clamp(y / h, 0.0, 1.0);
+  let x = in.uv.x * 0.11 + 0.006 * k * k * sin(t * 37.0 + in.a.x * 2.0);
+  let w = 0.0125 * sqrt(k) * (1.0 - k) * 2.2 + 0.0008; let body = soft(w, w * 0.25, abs(x)) * step(0.0, y) * step(y, h);
+  let core = body * mix(0.35, 1.0, soft(0.06, 0.35, k));
+  let wide = exp(-dot(in.uv, in.uv) * 5.0) * (1.0 - soft(0.7, 1.0, length(in.uv)));
+  return vec4<f32>((vec3<f32>(5.2, 2.7, 0.85) * core + vec3<f32>(0.12, 0.045, 0.010) * wide) * in.a.y * u.u1.y, 0.0);
 }
 
-// Sparse pinpoint dust flecks drifting in seamless 4.8s harmonic loop.
-fn eval_dust_layer(p: vec2<f32>, cell_sz: f32, loop_ang: f32, seed_off: vec2<f32>, px: f32, density: f32) -> f32 {
-  let g = p / cell_sz + seed_off;
-  let cell = floor(g);
-  let rnd = bm_hash22(cell);
-  if (bm_hash21(cell + vec2<f32>(19.3, 7.1)) < density) { return 0.0; }
-  let drift = vec2<f32>(
-    0.14 * sin(loop_ang + rnd.x * BM_TAU),
-    0.18 * cos(loop_ang + rnd.y * BM_TAU)
-  );
-  let pos = 0.24 + 0.52 * rnd + drift;
-  let d = length((fract(g) - pos) * cell_sz);
-  let rad = (0.42 + 0.72 * bm_hash21(cell + vec2<f32>(4.7, 29.1))) * px;
-  let twinkle = 0.55 + 0.45 * sin(loop_ang * 2.0 + rnd.x * 13.7);
-  return (1.0 - smoothstep(rad * 0.25, rad * 1.25, d)) * twinkle;
+// Blood in the air ------------------------------------------------------------------------
+
+// Strips that face the camera, shaded as if they were round. a is the way along, b carries thickness.
+const STEPS: u32 = 72u;
+fn string_vertex(v: u32, i: u32, eye: vec3<f32>) -> Flat {
+  let t = now(); let k = thread(floor(f32(i) / STRINGS), f32(i % u32(STRINGS)));
+  var o: Flat; o.at = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+  let head = soft(0.0, 1.0, (t - k.starts) / RISE); let tail = pow(clamp((t - k.leaves) / (k.done - k.leaves), 0.0, 1.0), 1.6);
+  if (t < k.starts || tail >= 0.999) { return o; }
+  let c = quad(v); let j = f32(v / 6u) + c.y; let s = mix(tail, head, j / f32(STEPS));
+  let foot = stone_at(k.at); let goal = metal_at(k.at); let high = goal.y - foot.y;
+  // It leaves the stone straight up and bends to its place.
+  let b = foot + vec3<f32>(0.0, high * 0.42, 0.0); let d = mix(foot, goal, 0.72) + vec3<f32>(0.0, high * 0.10, 0.0);
+  let q = 1.0 - s; let p = foot * q * q * q + b * 3.0 * q * q * s + d * 3.0 * q * s * s + goal * s * s * s;
+  let way = normalize((b - foot) * q * q + (d - b) * 2.0 * q * s + (goal - d) * s * s + vec3<f32>(0.0, 1e-4, 0.0));
+  let sway = vec3<f32>(sin(s * 9.0 + t * TAU * 5.0 / LOOP + k.h * 40.0), 0.0, cos(s * 7.0 + t * TAU * 4.0 / LOOP + k.h * 20.0)) * 0.006 * s * (1.0 - s) * 4.0;
+  let long = s * length(goal - foot);
+  // Beads run up it. The head is a drop, and a cone of blood stands at the foot.
+  let run = fract(long / 0.21 - t * 13.0 / LOOP * 2.0 + k.h * 5.0) - 0.5; let bead = exp(-run * run * 130.0);
+  let slim = 0.0030 + 0.0022 * k.h; let met = soft(k.meets - 0.15, k.meets + 0.1, t);
+  let up = (head - s) * length(goal - foot); let drop = exp(-pow((up - 0.014) / 0.013, 2.0)) * (1.0 - met);
+  let low = (s - tail) * length(goal - foot);
+  let r = (slim * (1.0 + 1.25 * bead) + 0.0085 * drop + 0.016 * exp(-low / 0.018) * (1.0 - soft(0.0, 0.15, tail)) + 0.006 * exp(-(1.0 - s) * 40.0) * met) * soft(-0.001, 0.010, up + 0.012 * met) * soft(0.0, 0.03 * soft(0.0, 0.02, tail) + 1e-4, low + 1e-4);
+  let out = normalize(cross(way, eye - p)); let x = c.x * 2.0 - 1.0;
+  let least = min(length(eye - p), 6.0) * 2.0 * WIDE / (u.u0.z * u.u1.z) * 0.55;
+  o.world = p + sway + out * x * max(r, least); o.uv = vec2<f32>(x, min(r / least, 1.0)); o.a = out; o.b = normalize(cross(out, way)); o.at = to_screen(o.world);
+  return o;
+}
+const DROPS: f32 = 1500.0;
+// Falling drops, then for each three small ones thrown up where it lands.
+fn drop_vertex(v: u32, i: u32, eye: vec3<f32>) -> Flat {
+  let t = now(); var o: Flat; o.at = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+  let small = i32(i % 4u); let id = f32(i / 4u); let h = vec4<f32>(hash1(id), hash1(id + 0.37), hash1(id * 1.3 + 5.0), hash1(id * 0.7 + 11.0));
+  let c = floor(h.x * 6.999); let s = h.y; let k = thread(c, clamp(floor(s * STRINGS), 0.0, STRINGS - 1.0));
+  let from = HUB + vec3<f32>(on_line(c, s) * STAR, THICK); let start = FALL + 0.45 * hash1(k.h * 17.0) + 0.10 * h.z + 0.25 * h.w * h.w;
+  let age = t - start; let lands = sqrt(2.0 * from.y / GRAVITY);
+  let slip = vec3<f32>((h.z - 0.5) * 0.05, 0.0, 0.05 + 0.20 * h.w * h.w);
+  var p: vec3<f32>; var speed: vec3<f32>; var r = 0.0045 + 0.0085 * h.z * h.z;
+  if (small == 0) {
+    if (age < 0.0 || age > lands) { return o; }
+    p = from + slip * age - vec3<f32>(0.0, 0.5 * GRAVITY * age * age, 0.0); speed = slip - vec3<f32>(0.0, GRAVITY * age, 0.0);
+  } else {
+    let e = age - lands; let g = vec3<f32>(hash1(id * 3.1 + f32(small)), hash1(id * 5.3 + f32(small)), hash1(id * 7.7 + f32(small))); let up = 0.35 + 0.55 * g.y;
+    let kick = vec3<f32>(cos(g.x * TAU) * 0.28 * g.z, up, sin(g.x * TAU) * 0.28 * g.z);
+    if (e < 0.0 || e > 2.0 * up / GRAVITY) { return o; }
+    p = from * vec3<f32>(1.0, 0.0, 1.0) + slip * lands + kick * e - vec3<f32>(0.0, 0.5 * GRAVITY * e * e, 0.0); speed = kick - vec3<f32>(0.0, GRAVITY * e, 0.0); r *= 0.42;
+  }
+  let way = normalize(speed); let q = quad(v) * 2.0 - 1.0; let out = normalize(cross(way, eye - p)); let long = r * (1.0 + 1.7 * length(speed));
+  o.world = p + out * q.x * r + way * q.y * long; o.uv = q; o.a = out; o.b = normalize(cross(out, way)); o.at = to_screen(o.world);
+  return o;
+}
+@vertex fn vs_string(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Flat { return string_vertex(v, i, eye_at()); }
+@vertex fn vs_string_down(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Flat { var o = string_vertex(v, i, down(eye_at())); if (o.at.z < 1.9) { o.at = to_screen(down(o.world)); } return o; }
+@vertex fn vs_string_shade(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Dark { let o = string_vertex(v, i, lamp() * 40.0); if (o.at.z > 1.9 && o.at.w == 1.0) { return Dark(o.at, 0.0); } return darkened(o.world); }
+@vertex fn vs_drop(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Flat { return drop_vertex(v, i, eye_at()); }
+@vertex fn vs_drop_down(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Flat { var o = drop_vertex(v, i, down(eye_at())); if (o.at.w != 1.0 || o.at.z < 1.9) { o.at = to_screen(down(o.world)); } return o; }
+fn round_colour(in: Flat, x: f32, eye: vec3<f32>, soft_: f32) -> vec3<f32> {
+  let n = normalize(in.a * x + in.b * sqrt(max(1.0 - x * x, 0.0)) * sign(dot(in.b, eye - in.world)));
+  return blood(in.world, n, normalize(eye - in.world), 0.16 + 0.55 * pow(abs(x), 3.0) + 0.2 * soft_, 1.0, lit(in.world, n, in.at.xy));
+}
+@fragment fn fs_string(in: Flat) -> @location(0) vec4<f32> { return vec4<f32>(haze(round_colour(in, in.uv.x, eye_at(), 0.0), in.world) * u.u1.y, 1.0) * in.uv.y; }
+@fragment fn fs_string_down(in: Flat) -> @location(0) vec4<f32> { return vec4<f32>(round_colour(in, in.uv.x, down(eye_at()), 0.0), 1.0) * in.uv.y; }
+@fragment fn fs_drop(in: Flat) -> @location(0) vec4<f32> { if (dot(in.uv, in.uv) > 1.0) { discard; } return vec4<f32>(haze(round_colour(in, in.uv.x / sqrt(max(1.0 - in.uv.y * in.uv.y, 0.02)), eye_at(), 0.3), in.world) * u.u1.y, 1.0); }
+
+// The stone --------------------------------------------------------------------------------
+
+const SLAB: f32 = 1.62;
+struct Ground { @builtin(position) at: vec4<f32>, @location(0) world: vec3<f32> }
+@vertex fn vs_stone(@builtin(vertex_index) v: u32) -> Ground {
+  // A round top, and its side down into the dark.
+  let cell = v / 6u; let c = quad(v); let a = (f32(cell % 128u) + c.x) / 128.0 * TAU; let j = f32(cell / 128u) + c.y;
+  let r = SLAB * min(j, 1.0); let p = vec3<f32>(cos(a) * r, -0.5 * max(j - 1.0, 0.0), sin(a) * r);
+  return Ground(to_screen(p), p);
+}
+fn stone_height(p: vec2<f32>) -> f32 {
+  let line = star(p / (STAR * STONE)); let d = line.d * STAR * STONE; let r = length(p); let w = 0.034;
+  var h = 0.010 * (bm_vnoise(p * 9.0) - 0.5) + 0.005 * (bm_vnoise(p * 31.0) - 0.5) + 0.0022 * (bm_vnoise(p * 120.0) - 0.5);
+  h -= 0.040 * (1.0 - soft(0.0, w, d));
+  let rings = min(abs(r - STAR * STONE - 0.055), min(abs(r - STAR * STONE - 0.085), abs(r - 1.56)));
+  h -= 0.010 * (1.0 - soft(0.003, 0.009, rings)) * step(0.0, 1.0);
+  let q = bm_rt_place(vec3<f32>(p, 0.0), 1.425, 56.0, 0.0); let hh = vec3<f32>(hash1(q.w + 3.0), hash1(q.w * 1.9 + 4.0), hash1(q.w * 2.7 + 8.0));
+  h -= 0.009 * bm_rt_cut(bm_rt_sign(vec2<f32>(q.x, q.y) / 0.13, hh, fract(hh.zxy * 9.17)) * 0.13, 0.004, 0.005);
+  return h;
+}
+@fragment fn fs_stone(in: Ground) -> @location(0) vec4<f32> {
+  let p = in.world.xz; let eye = eye_at(); let v = normalize(eye - in.world); let t = now(); let r = length(p);
+  let line = star(p / (STAR * STONE)); let d = line.d * STAR * STONE;
+  let e = 0.0035; let h0 = stone_height(p); let g = vec2<f32>(stone_height(p + vec2<f32>(e, 0.0)) - h0, stone_height(p + vec2<f32>(0.0, e)) - h0) / e;
+  let px = length(eye - in.world) * 2.0 * WIDE / (u.u0.z * u.u1.z); let calm = 1.0 / (1.0 + px * 60.0);
+  var n = normalize(vec3<f32>(-g.x * calm, 1.0, -g.y * calm));
+  let sun = lit(in.world, vec3<f32>(0.0, 1.0, 0.0), in.at.xy); let uv = in.at.xy / u.u0.yz;
+  if (in.world.y < -0.001) { return vec4<f32>(haze(surface(in.world, normalize(vec3<f32>(in.world.x, 0.0, in.world.z)), v, vec3<f32>(0.05), vec3<f32>(0.03), 0.7, 0.5, sun), in.world) * u.u1.y, 1.0); }
+  let old = grime(vec3<f32>(p * 0.9, 0.0)); let speck = bm_vnoise(p * 210.0);
+  var base = mix(vec3<f32>(0.115, 0.112, 0.108), vec3<f32>(0.050, 0.048, 0.047), soft(0.35, 0.68, old)) * (0.75 + 0.5 * speck);
+  // Years of it have soaked in beside the cuts.
+  let stain = soft(0.17, 0.02, d + 0.10 * (bm_vnoise(p * 13.0) - 0.5)); base = mix(base, vec3<f32>(0.040, 0.012, 0.010), stain * 0.85);
+  let shut = 1.0 - 0.8 * (1.0 - soft(0.0, 0.034, d));
+  var stand = 1.0; for (var i = 0; i < CANDLES; i++) { stand *= 1.0 - 0.75 * exp(-max(length(p - candle(i).xz) - 0.05, 0.0) * 22.0); }
+  // Rain leaves a pool under the rings that finds its way to the cuts.
+  let pool_ = soft(FALL + 0.75, FALL + 1.7, t) * (1.0 - soft(FALL + 2.2, FALL + 4.6, t));
+  let edge = 0.30 * pool_ * (1.0 - 0.55 * abs(p.x) / (STAR + 0.1)) - abs(p.y - 0.09) - 0.10 * (bm_vnoise(p * 11.0) - 0.42) - 0.05 * bm_vnoise(p * 34.0);
+  let level = lying(p / (STAR * STONE), line.c, line.s); let w = 0.0305 * sqrt(max(level, 0.0));
+  let ridge = soft(-px, px, w - d) * step(0.02, level); let wet = max(ridge, soft(-px, px * 2.0, edge) * step(0.01, pool_));
+  let damp = clamp(stain * 0.5 + 0.35 * soft(0.55, 0.35, old) + soft(-0.12, 0.0, edge) * pool_, 0.0, 1.0);
+  let away = max(length(eye - in.world), 0.5);
+  if (wet > 0.0) {
+    // Rings on the surface where drops fell, and a slow shiver while threads pull.
+    var ripple = vec2<f32>(0.0);
+    let q = p * 26.0; let cell = floor(q); let own = vec3<f32>(bm_hash22(cell), bm_hash21(cell + 9.0)); let c = fract(q) - 0.5 - (own.xy - 0.5) * 0.4; let far = length(c) + 1e-3;
+    let since = t - FALL - 1.0 - own.z * 0.8; if (since > 0.0 && since < 1.2) { ripple = c / far * sin(far * 38.0 - since * 30.0) * exp(-far * 5.0 - since * 3.5) * 0.35 * soft(0.45, 0.0, abs(p.y)); }
+    let pull = soft(DRAW.x, 6.0, t) * (1.0 - soft(13.0, 15.5, t));
+    ripple += pull * 0.05 * vec2<f32>(sin(p.x * 150.0 + p.y * 40.0 + t * TAU * 60.0 / LOOP), sin(p.y * 140.0 - t * TAU * 47.0 / LOOP));
+    let bank = select(vec2<f32>(0.0), normalize(g + 1e-5) * soft(0.6, 1.0, d / max(w, 1e-4)) * 0.45, ridge > 0.5);
+    let bn = normalize(vec3<f32>(bank.x + ripple.x, 1.0, bank.y + ripple.y));
+    let seen = textureSampleLevel(mirror_layer, clamp_, uv + vec2<f32>(bn.x, -bn.z) * 0.10 / away, 0.0);
+    let f = 0.045 + 0.955 * pow(1.0 - max(dot(bn, v), 0.0), 5.0);
+    let own_ = blood(in.world, bn, v, 0.05 + 0.5 * soft(0.75, 1.0, d / max(w, 1e-4)) * ridge, 1.0 - 0.7 * seen.a, sun);
+    base = own_ + seen.rgb * min(f * 2.2, 0.8);
+  }
+  var c = base;
+  if (wet < 1.0) {
+    let rough = mix(0.74, 0.34, damp);
+    var dry = surface(in.world, n, v, select(base, mix(vec3<f32>(0.115, 0.112, 0.108), vec3<f32>(0.040, 0.012, 0.010), 0.8), wet > 0.0), vec3<f32>(0.04), rough, shut * stand, sun);
+    let seen = textureSampleLevel(mirror_layer, clamp_, uv + n.xz * vec2<f32>(0.06, -0.06) / away, 0.0);
+    dry += seen.rgb * damp * (0.03 + 0.5 * pow(1.0 - max(v.y, 0.0), 5.0)) * 0.55;
+    c = mix(dry, c, wet);
+  }
+  return vec4<f32>(haze(c, in.world) * u.u1.y, 1.0);
 }
 
-@fragment
-fn fs_main(in: VsOut) -> FragOut {
-  let res = max(u.u0.yz, vec2<f32>(1.0));
-  let aspect = res.x / res.y;
-  let px = 1.0 / res.y;
-  let uv = in.uv;
-  let t = u.u0.x * max(u.u1.x, 0.0);
+// The chapel -------------------------------------------------------------------------------
 
-  // Seamless 4.8s loop (60 frames * 0.08s = 4.8s)
-  let loop_ang = t * (BM_TAU / 4.8);
-  let breath = 0.5 + 0.5 * sin(loop_ang);
+struct VsOut { @builtin(position) at: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs_quad(@builtin(vertex_index) v: u32) -> VsOut { let p = vec2<f32>(f32((v << 1u) & 2u), f32(v & 2u)); return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), p * 2.0 - 1.0); }
 
-  let CX = 0.478;
-  let p = vec2<f32>((uv.x - CX) * aspect, uv.y);
-
-  // Pure obsidian black void
-  var rgb = vec3<f32>(0.0);
-  var bloom_m = 0.0;
-
-  // 1. Subtle pinpoint arterial-crimson dust specks
-  let dust_zone = smoothstep(0.90, 0.68, uv.y);
-  let dust1 = eval_dust_layer(p, 0.072, loop_ang, vec2<f32>(1.3, 4.1), px, 0.70);
-  let dust2 = eval_dust_layer(p, 0.038, -loop_ang, vec2<f32>(9.2, 2.7), px, 0.87);
-  let dust = (dust1 * 0.78 + dust2 * 0.48) * dust_zone;
-  rgb = rgb + bm_crimson_agx(dust * 0.76);
-  bloom_m = max(bloom_m, dust * 0.14);
-
-  // 2. Monk SDF evaluation early for behind-figure occlusion
-  let monk = eval_monk(p, breath);
-  let monk_aa = max(px * 0.85, 0.0004);
-  let monk_occ = 1.0 - smoothstep(-monk_aa, monk_aa, monk.d);
-
-  // 3. Razor-thin weathered upper halo arc
-  let c_top = vec2<f32>(0.0, 0.000);
-  let r_top = 0.1072;
-  let d_top_v = p - c_top;
-  let d_top = length(d_top_v) - r_top;
-  let top_erode = bm_ridge3_s1(d_top_v, 0.45 + 0.16 * sin(loop_ang));
-  let top_gap = smoothstep(0.30, 0.56, top_erode);
-  let top_line = line_stroke(d_top, 0.36 * px, 0.62 * px) * (0.28 + 0.72 * top_gap);
-  let top_halo = top_line * (0.76 + 0.14 * breath);
-  rgb = rgb + bm_crimson_agx(top_halo);
-  bloom_m = max(bloom_m, top_halo * 0.24);
-
-  // 4. Razor-thin weathered mid halo ring behind monk's head
-  let c_mid = vec2<f32>(0.0, 0.489);
-  let r_mid = 0.0990;
-  let d_mid_v = p - c_mid;
-  let d_mid = length(d_mid_v) - r_mid;
-  let c_rot = cos(loop_ang);
-  let s_rot = sin(loop_ang);
-  let mid_dir = vec2<f32>(d_mid_v.x * c_rot - d_mid_v.y * s_rot, d_mid_v.x * s_rot + d_mid_v.y * c_rot);
-  let mid_erode = bm_ridge3_s1(mid_dir, 1.35 + 0.14 * c_rot);
-  let mid_gap = smoothstep(0.28, 0.54, mid_erode);
-  let mid_line = line_stroke(d_mid, 0.36 * px, 0.62 * px) * (0.26 + 0.74 * mid_gap);
-  let mid_halo = mid_line * (1.0 - monk_occ) * (0.78 + 0.16 * breath);
-  rgb = rgb + bm_crimson_agx(mid_halo);
-  bloom_m = max(bloom_m, mid_halo * 0.26);
-
-  // 5. Perspective concentric glowing arterial-crimson ritual floor rings (crisp black trenches between rings!)
-  let ring_cy = 0.799;
-  let dy = uv.y - ring_cy;
-  let persp = 1.0 / max(1.0 + dy * 1.72, 0.34);
-  let q_floor = vec2<f32>(p.x * persp, dy * persp * 3.82);
-  let rr = length(q_floor);
-  let q_dir = q_floor / max(rr, 1e-5);
-  let floor_band = smoothstep(0.718, 0.736, uv.y) * smoothstep(0.892, 0.868, uv.y);
-
-  // Counter-rotating S^1 angular crackle masks (zero pie-slice seam artifacts)
-  let dir_cw = vec2<f32>(q_dir.x * c_rot - q_dir.y * s_rot, q_dir.x * s_rot + q_dir.y * c_rot);
-  let dir_ccw = vec2<f32>(q_dir.x * c_rot + q_dir.y * s_rot, -q_dir.x * s_rot + q_dir.y * c_rot);
-  let f_noise_a = bm_ridge3_s1(dir_cw, 2.2 + rr * 9.0);
-  let f_noise_b = bm_ridge3_s1(dir_ccw, 5.1 + rr * 13.0);
-  let spatial_crack = fbm3_spatial(vec3<f32>(q_floor * 32.0, 0.4 + 0.28 * s_rot));
-
-  let thick_p = mix(0.66, 1.28, smoothstep(-0.075, 0.075, dy));
-
-  // Knife-sharp outer ellipse ring
-  let r_outer = exp(-pow(abs(rr - 0.268) / (0.0012 * thick_p), 1.85)) * (0.68 + 0.32 * f_noise_a);
-  let r_outer_edge = line_stroke(rr - 0.268, 0.0008 * thick_p, 0.75 * px * persp * 2.4) * (0.72 + 0.28 * f_noise_b);
-
-  // Crisp drypoint fractured lightning filaments sweeping the dark outer trough
-  let crack_zone = smoothstep(0.194, 0.210, rr) * smoothstep(0.268, 0.248, rr);
-  let arc_wave1 = abs(sin(rr * 96.0 + spatial_crack * 5.2 + f_noise_a * 2.8));
-  let arc_wave2 = abs(sin(rr * 138.0 - spatial_crack * 4.4 + f_noise_b * 3.1));
-  let cracks = (pow(clamp(1.0 - arc_wave1, 0.0, 1.0), 11.0) * smoothstep(0.40, 0.74, f_noise_b)
-              + pow(clamp(1.0 - arc_wave2, 0.0, 1.0), 13.0) * smoothstep(0.46, 0.78, f_noise_a) * 0.75) * crack_zone * 1.35;
-
-  // Hero sweeping glowing crimson ring with carved organic breaks
-  let r_hero_gap = smoothstep(0.24, 0.50, f_noise_a + 0.24 * spatial_crack);
-  let r_hero = exp(-pow(abs(rr - 0.214) / (0.0028 * thick_p), 1.75)) * (0.38 + 0.85 * r_hero_gap);
-  let r_hero_core = exp(-pow(abs(rr - 0.214) / (0.0012 * thick_p), 2.0)) * (0.50 + 0.70 * r_hero_gap);
-  let r_hero_inner = exp(-pow(abs(rr - 0.203) / (0.0009 * thick_p), 2.0)) * (0.45 * smoothstep(0.45, 0.72, f_noise_b));
-
-  // Crisp concentric inner razor rings surrounding the crossed knees (black trenches preserved!)
-  let r_mid1 = exp(-pow(abs(rr - 0.167) / (0.0012 * thick_p), 1.9)) * (0.55 + 0.45 * f_noise_b);
-  let r_mid2 = exp(-pow(abs(rr - 0.153) / (0.0010 * thick_p), 1.9)) * (0.45 + 0.55 * f_noise_a);
-  let r_in1 = exp(-pow(abs(rr - 0.132) / (0.0012 * thick_p), 1.9)) * (0.60 + 0.40 * f_noise_b);
-  let r_in2 = exp(-pow(abs(rr - 0.119) / (0.0009 * thick_p), 1.95)) * (0.42 + 0.58 * f_noise_a);
-
-  let r_glow_bed = exp(-pow(abs(rr - 0.214) / 0.022, 1.8)) * (0.036 + 0.020 * breath);
-
-  // Back arcs pass behind monk; front arcs sweep across bottom hem
-  let front_wrap = smoothstep(-0.006, 0.020, dy);
-  let ring_occ = mix(1.0 - monk_occ * 0.97, 1.0, front_wrap * smoothstep(0.808, 0.820, uv.y));
-  let floor_energy = (r_outer * 1.35 + r_outer_edge * 0.85 + r_hero * 1.55 + r_hero_core * 1.25 + r_hero_inner + r_mid1 * 1.15 + r_mid2 * 0.88 + r_in1 * 1.10 + r_in2 * 0.75 + cracks + r_glow_bed) * floor_band * ring_occ;
-  let floor_pulse = 0.94 + 0.12 * breath;
-  rgb = rgb + bm_crimson_agx(floor_energy * floor_pulse);
-  bloom_m = max(bloom_m, clamp(floor_energy * 0.36, 0.0, 0.82));
-
-  // 6. Knife-sharp distressed woodcut & cross-hatched crimson altar plinth (bottom band y ≈ 0.856..1.0)
-  let altar_mask_y = smoothstep(0.854, 0.866, uv.y);
-  if (altar_mask_y > 0.001) {
-    let n_coarse = fbm3_spatial(vec3<f32>(uv.x * 26.0, uv.y * 52.0, 1.2));
-    let n_fine = fbm3_spatial(vec3<f32>(uv.x * 96.0, uv.y * 145.0, 3.7));
-    let n_scratch = fbm3_spatial(vec3<f32>(uv.x * 195.0, uv.y * 16.0, 2.1));
-
-    // Inner bright scarlet sanctuary rectangle x ∈ [0.278, 0.668]
-    let inner_x = smoothstep(0.274, 0.281, uv.x) * smoothstep(0.672, 0.665, uv.x);
-    let inner_y = smoothstep(0.899, 0.906, uv.y);
-    let rect_mask = inner_x * inner_y;
-
-    // Luminous scarlet panel finely ruled with crisp engraved horizontal printmaking lines
-    let h_scrim = bm_aa_box_periodic(uv.y * 268.0, px * 268.0 * 1.0, 0.72);
-    // Sharp vertical carved flutes emerging dramatically along bottom edge
-    let v_flute_zone = smoothstep(0.954, 0.968, uv.y);
-    let v_flutes = bm_aa_box_periodic(p.x * 320.0, px * 320.0 * 1.0, 0.62);
-    let rect_tex = mix(0.28 + 0.72 * h_scrim, 0.18 + 0.82 * v_flutes, v_flute_zone * 0.88);
-    let edge_wear = smoothstep(0.12, 0.36, n_fine * 0.58 + n_coarse * 0.42);
-    let center_boost = exp(-pow((uv.x - 0.472) / 0.16, 2.0)) * 0.32;
-    let inner_glow = (1.12 + center_boost + 0.36 * smoothstep(0.992, 0.910, uv.y) + 0.10 * breath) * rect_tex * (0.64 + 0.36 * edge_wear);
-
-    // Restrained dark distressed horizon lintel bar (thin broken scarlet streaks, NOT thick red slab!)
-    let ledge_band = smoothstep(0.862, 0.868, uv.y) * smoothstep(0.904, 0.897, uv.y);
-    let ledge_x = smoothstep(0.14, 0.25, uv.x) * smoothstep(0.86, 0.75, uv.x);
-    let ledge_tear = smoothstep(0.56, 0.72, fbm3_spatial(vec3<f32>(uv.x * 40.0, uv.y * 130.0, 4.4)));
-    let ledge_h = bm_aa_box_periodic(uv.y * 215.0, px * 215.0 * 1.0, 0.38);
-    let ledge_center_bar = smoothstep(0.0025, 0.0005, abs(uv.y - 0.899)) * inner_x * 0.75;
-    let ledge_val = ledge_band * ledge_x * ledge_tear * (0.18 + 0.82 * ledge_h) * 0.88 + ledge_center_bar * (0.55 + 0.45 * n_coarse);
-
-    // Pitch-black woodcut flanking pillars slashed with sharp vertical scarlet fissures
-    let l_pillar = smoothstep(0.194, 0.204, uv.x) * smoothstep(0.278, 0.270, uv.x) * smoothstep(0.892, 0.904, uv.y);
-    let r_pillar = smoothstep(0.670, 0.678, uv.x) * smoothstep(0.768, 0.756, uv.x) * smoothstep(0.892, 0.904, uv.y);
-    let v_cuts = smoothstep(0.52, 0.66, n_scratch) * bm_aa_box_periodic(p.x * 290.0, px * 290.0 * 1.0, 0.36);
-    let seam_l = smoothstep(0.009, 0.001, abs(uv.x - 0.220)) * smoothstep(0.30, 0.54, n_coarse) * smoothstep(0.922, 0.960, uv.y);
-    let seam_r = smoothstep(0.009, 0.001, abs(uv.x - 0.746)) * smoothstep(0.34, 0.56, n_coarse) * smoothstep(0.916, 0.958, uv.y);
-    let jamb_l = smoothstep(0.004, 0.001, abs(uv.x - 0.274)) * smoothstep(0.42, 0.60, n_fine);
-    let jamb_r = smoothstep(0.004, 0.001, abs(uv.x - 0.670)) * smoothstep(0.42, 0.60, n_fine);
-    let pillar_val = (l_pillar + r_pillar) * v_cuts * 0.68 + (seam_l + seam_r + jamb_l + jamb_r) * smoothstep(0.896, 0.910, uv.y) * 1.02;
-
-    // Fine outer woven cross-hatch scrim fading smoothly to obsidian corners
-    let outer_x = 1.0 - smoothstep(0.184, 0.208, uv.x) * smoothstep(0.778, 0.752, uv.x);
-    let hatch_x = bm_aa_box_periodic(uv.x * 240.0, px * 240.0 * 1.05, 0.20);
-    let hatch_y = bm_aa_box_periodic(uv.y * 220.0, px * 220.0 * 1.05, 0.20);
-    let outer_fade = smoothstep(0.02, 0.18, uv.x) * smoothstep(0.98, 0.82, uv.x) * smoothstep(0.870, 0.914, uv.y);
-    let outer_hatch = outer_x * outer_fade * max(hatch_x, hatch_y) * smoothstep(0.38, 0.72, n_coarse) * 0.24;
-
-    // Crisp floating obsidian ink flecks across the glowing scarlet face
-    let fleck_g = vec2<f32>(uv.x * 40.0, (uv.y - 0.90) * 44.0 + 0.06 * sin(loop_ang));
-    let fleck_c = floor(fleck_g);
-    let fleck_r = bm_hash22(fleck_c + vec2<f32>(7.3, 13.9));
-    let fleck_on = step(0.80, bm_hash21(fleck_c + vec2<f32>(2.1, 5.7)));
-    let fleck_d = length((fract(fleck_g) - (0.25 + 0.5 * fleck_r)) * vec2<f32>(0.85, 1.6));
-    let fleck_cut = fleck_on * (1.0 - smoothstep(0.055, 0.115, fleck_d));
-
-    let top_bar_cut = 1.0 - smoothstep(0.0010, 0.0024, abs(uv.y - 0.904)) * inner_x * 0.90;
-
-    let altar_raw = (rect_mask * inner_glow * (1.0 - fleck_cut * 0.96) * top_bar_cut) + ledge_val + pillar_val + outer_hatch;
-    let altar_lum = altar_raw * altar_mask_y;
-    rgb = rgb * (1.0 - altar_mask_y * 0.86) + bm_crimson_agx(altar_lum * 1.38);
-    bloom_m = max(bloom_m, clamp(altar_lum * 0.25, 0.0, 0.48));
+// Lamp light in the dust along the ray: x before the plane of the rings, y behind it.
+@fragment fn fs_air(in: VsOut) -> @location(0) vec4<f32> {
+  let eye = eye_at(); let d = ray_at(in.uv); let f = camera(); let mid = -FAR / dot(d, f.back);
+  let jitter = fract(52.9829189 * fract(dot(in.at.xy, vec2<f32>(0.06711056, 0.00583715)))); var o = vec2<f32>(0.0);
+  for (var i = 0; i < 28; i++) {
+    let s = (f32(i) + jitter) / 28.0; let far = mix(mid - 1.7, mid + 2.6, s); let p = eye + d * far; if (p.y < 0.0) { break; }
+    let q = to_lamp(p); let off = length(q.xy * REACH - vec2<f32>(0.0, 0.0));
+    let beam = soft(1.75, 0.35, off); var see = 1.0;
+    if (abs(q.x) < 0.99 && abs(q.y) < 0.99) { see = 1.0 - soft(0.0, 0.02, textureSampleLevel(shade_map, clamp_, lamp_uv(q), 0.0).x - q.z); }
+    let dust = 0.55 + 0.9 * bm_vnoise3(p * 1.6 + vec3<f32>(0.0, sin(now() * TAU / LOOP) * 0.3, cos(now() * TAU / LOOP) * 0.3));
+    let g = beam * see * dust * 4.3 / 28.0; if (far < mid) { o.x += g; } else { o.y += g; }
   }
-
-  // 7. Seated meditating monk — restrained crisp pinpoint silver-gray dot-matrix halftone (ZERO bloom!)
-  if (monk_occ > 0.001) {
-    let pitch = 0.00270;
-    let cell_uv = fract(p / pitch) - vec2<f32>(0.5);
-    let dist_dot = length(cell_uv);
-    let aa_dot = max(px / pitch * 0.60, 0.04);
-    let dot_r = sqrt(clamp(monk.tone, 0.0, 1.0)) * 0.34;
-    let dot_mask = select(0.0, 1.0 - smoothstep(max(dot_r - aa_dot, 0.0), dot_r + aa_dot, dist_dot), monk.tone > 0.02);
-    let silver = vec3<f32>(0.46, 0.47, 0.49) * (0.18 + 0.82 * monk.tone);
-    let bounce_red = bm_crimson_agx(0.50 * monk.tone + 0.06);
-    let dot_col = mix(silver, bounce_red, monk.crimson_bounce);
-    var monk_col = dot_col * dot_mask;
-
-    if (monk.forehead_dot > 0.001) {
-      let bindi_pulse = 1.25 + 0.45 * breath;
-      monk_col = mix(monk_col, bm_crimson_agx(bindi_pulse), monk.forehead_dot);
-      bloom_m = max(bloom_m, monk.forehead_dot * 0.62);
-    }
-    rgb = mix(rgb, monk_col, monk_occ);
-  }
-
-  // 8. Needle-thin vertical arterial-crimson plumb threads
-  var thread_acc = 0.0;
-  let thread_xs = array<f32, 6>(0.324, 0.382, 0.444, 0.504, 0.547, 0.586);
-  let thread_ws = array<f32, 6>(0.26,  0.38,  0.22,  0.34,  0.38,  0.24);
-  let thread_as = array<f32, 6>(0.38,  0.86,  0.18,  0.74,  0.82,  0.22);
-  let thread_end = array<f32, 6>(0.84, 0.89, 0.78, 0.88, 0.89, 0.84);
-  for (var i = 0; i < 6; i = i + 1) {
-    let tx = (thread_xs[i] - CX) * aspect;
-    let d_t = abs(p.x - tx);
-    let seg_fade = smoothstep(thread_end[i] + 0.03, thread_end[i] - 0.05, uv.y);
-    let pulse_y = fract((t / 4.8) + f32(i) * 0.19);
-    let pulse = 0.82 + 0.46 * exp(-pow((fract(uv.y - pulse_y + 0.5) - 0.5) * 9.0, 2.0));
-    let w_px = thread_ws[i] * px;
-    let dry_wear = 0.76 + 0.24 * bm_vnoise(vec2<f32>(f32(i) * 11.7, uv.y * 46.0));
-    let line_v = (1.0 - smoothstep(w_px * 0.25, w_px + 0.55 * px, d_t)) * thread_as[i] * seg_fade * pulse * dry_wear;
-    thread_acc = max(thread_acc, line_v);
-  }
-  let flank_l = (1.0 - smoothstep(0.18 * px, 0.68 * px, abs(p.x - (0.203 - CX) * aspect)))
-    * smoothstep(0.575, 0.618, uv.y) * smoothstep(0.875, 0.835, uv.y) * 0.66;
-  let flank_r = (1.0 - smoothstep(0.18 * px, 0.68 * px, abs(p.x - (0.753 - CX) * aspect)))
-    * smoothstep(0.555, 0.605, uv.y) * smoothstep(0.875, 0.835, uv.y) * 0.56;
-  thread_acc = max(thread_acc, max(flank_l, flank_r));
-  let thread_mod = mix(1.0, 0.42, monk_occ * smoothstep(0.50, 0.55, uv.y) * smoothstep(0.82, 0.72, uv.y));
-  let thread_out = thread_acc * thread_mod;
-  rgb = rgb + bm_crimson_agx(thread_out * 0.88);
-  bloom_m = max(bloom_m, thread_out * 0.22);
-
-  // 9. Crisp etched vertical column of 5 abstract geometric sigils + 1 left floating seal
-  let sigil_ys = array<f32, 5>(0.082, 0.175, 0.258, 0.342, 0.452);
-  let sigil_cx = (0.474 - CX) * aspect;
-  var sigil_acc = 0.0;
-  for (var j = 0; j < 5; j = j + 1) {
-    let sp = p - vec2<f32>(sigil_cx, sigil_ys[j]);
-    if (abs(sp.x) < 0.014 && abs(sp.y) < 0.016) {
-      let s_wave = 0.78 + 0.48 * pow(0.5 + 0.5 * sin(loop_ang - f32(j) * 0.85), 3.0);
-      let s_val = eval_sigil(sp, j, 0.0084, px * 0.68) * s_wave;
-      sigil_acc = max(sigil_acc, s_val);
-    }
-  }
-  let seal_p = p - vec2<f32>((0.246 - CX) * aspect, 0.375);
-  if (abs(seal_p.x) < 0.016 && abs(seal_p.y) < 0.018) {
-    let seal_wave = 0.80 + 0.32 * breath;
-    let seal_val = eval_sigil(seal_p, 5, 0.0096, px * 0.68) * seal_wave;
-    sigil_acc = max(sigil_acc, seal_val * 0.85);
-  }
-  if (sigil_acc > 0.001) {
-    let sig_erode = 0.62 + 0.38 * bm_vnoise(p * 220.0);
-    let sig_lum = sigil_acc * sig_erode * 0.86;
-    rgb = rgb + bm_crimson_agx(sig_lum);
-    bloom_m = max(bloom_m, sig_lum * 0.22);
-  }
-
-  var out: FragOut;
-  out.color = vec4<f32>(max(rgb, vec3<f32>(0.0)), 1.0);
-  out.mask = vec4<f32>(clamp(bloom_m, 0.0, 1.0), 0.0, 0.0, 1.0);
-  return out;
+  return vec4<f32>(o, 0.0, 1.0);
 }
+@fragment fn fs_chapel(in: VsOut) -> @location(0) vec4<f32> {
+  let d = ray_at(in.uv); let eye = eye_at(); let s = (-5.2 - eye.z) / min(d.z, -0.05); let p = eye + d * s;
+  // An apse: a tall pointed recess between two piers, seen in what light the dust gives back.
+  let x = abs(p.x); let wide = 1.75; let spring = 3.0; let arch = select(x - wide, length(vec2<f32>(x + wide * 0.9, max(p.y - spring, 0.0))) - wide * 1.9, p.y > spring);
+  let inside = soft(0.03, -0.03, arch); let rib = soft(0.10, 0.02, abs(arch - 0.10)) + 0.6 * soft(0.07, 0.01, abs(arch - 0.34));
+  let row = floor(p.y / 0.42); let bx = abs(fract(p.x / 0.86 + 0.5 * (row - 2.0 * floor(row * 0.5))) - 0.5) * 0.86; let by = abs(fract(p.y / 0.42) - 0.5) * 0.42;
+  let joint = max(soft(0.410, 0.425, bx), soft(0.192, 0.206, by)); let rough = bm_vnoise(p.xy * 3.0) * 0.6 + bm_vnoise(p.xy * 11.0) * 0.4;
+  var c = vec3<f32>(0.020, 0.0245, 0.031) * (0.55 + 0.9 * rough) * (1.0 - 0.45 * joint) * mix(1.0, 0.62, inside) + vec3<f32>(0.012, 0.015, 0.019) * rib;
+  c *= 0.35 + 0.65 * soft(-0.5, 3.6, p.y) ; c += WARM * 0.010 * exp(-pow(p.y / 1.1, 2.0));
+  let fog = textureSampleLevel(air_layer, clamp_, in.at.xy / u.u0.yz, 0.0).y;
+  return vec4<f32>((c + vec3<f32>(0.030, 0.036, 0.044) * fog) * u.u1.y, 1.0);
+}
+@fragment fn fs_dust(in: VsOut) -> @location(0) vec4<f32> { return vec4<f32>(vec3<f32>(0.0130, 0.0158, 0.0195) * textureSampleLevel(air_layer, clamp_, in.at.xy / u.u0.yz, 0.0).x * u.u1.y, 0.0); }
