@@ -4279,4 +4279,319 @@ fragment float4 panel_status_banner_fs(
     }
     return panel_finish_color(col, params);
 }
+
+struct UiLedStrip {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float pulse_phase;
+    float gap_ratio;
+    uint led_count;
+    uint lit_count;
+    uint lit_mask;
+    uint lit_rgba;
+    uint unlit_rgba;
+    uint warn_rgba;
+    uint crit_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+struct UiAxisScale {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float zero_pos;
+    float cursor_pos;
+    float major_ratio;
+    float minor_ratio;
+    uint major_count;
+    uint minor_subdivs;
+    uint rule_rgba;
+    uint zero_rgba;
+    uint cursor_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+static_assert(sizeof(UiLedStrip) == 64, "UiLedStrip size mismatch");
+static_assert(sizeof(UiAxisScale) == 64, "UiAxisScale size mismatch");
+
+constant uint LED_STRIP_FLAG_VERTICAL = 1u;
+constant uint LED_STRIP_FLAG_USE_MASK = 2u;
+constant uint LED_STRIP_FLAG_WARN_CRIT_TAIL = 4u;
+constant uint LED_STRIP_FLAG_PULSE = 8u;
+constant uint LED_STRIP_FLAG_BORDER = 16u;
+constant uint LED_STRIP_FLAG_CLIP = 32u;
+
+constant uint AXIS_SCALE_FLAG_VERTICAL = 1u;
+constant uint AXIS_SCALE_FLAG_SUBGRID = 2u;
+constant uint AXIS_SCALE_FLAG_ZERO_LINE = 4u;
+constant uint AXIS_SCALE_FLAG_CURSOR = 8u;
+constant uint AXIS_SCALE_FLAG_FLIP = 16u;
+constant uint AXIS_SCALE_FLAG_BRUSHED_RULE = 32u;
+constant uint AXIS_SCALE_FLAG_CLIP = 64u;
+
+vertex PanelBoxOut panel_led_strip_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiLedStrip* strips [[buffer(27)]]
+) {
+    UiLedStrip s = strips[i];
+    float2 pad = float2(2.0f, 2.0f);
+    float2 lo = float2(s.rect_x, s.rect_y) - pad;
+    float2 sz = float2(s.rect_w, s.rect_h) + 2.0f * pad;
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_led_strip_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiLedStrip* strips [[buffer(27)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiLedStrip s = strips[in.idx];
+    if ((s.flags & LED_STRIP_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, s.clip_x, s.clip_y)) {
+        discard_fragment();
+    }
+    if (s.rect_w <= 0.0f || s.rect_h <= 0.0f || s.led_count == 0u || s.led_count > 32u) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float2 local = in.pt - float2(s.rect_x, s.rect_y);
+    float2 half_rect = float2(s.rect_w, s.rect_h) * 0.5f;
+    float rad = min(min(half_rect.x, half_rect.y), 3.0f);
+    float d_rect = panel_rounded_box_sdf(local - half_rect, half_rect, rad);
+    float rect_cov = clamp((0.5f * aa - d_rect) / aa, 0.0f, 1.0f);
+    if (rect_cov <= 0.001f) {
+        discard_fragment();
+    }
+
+    float4 col = float4(0.06f * 0.92f, 0.07f * 0.92f, 0.09f * 0.92f, 0.92f);
+    bool vertical = (s.flags & LED_STRIP_FLAG_VERTICAL) != 0u;
+    float axis_len = vertical ? s.rect_h : s.rect_w;
+    float cross_len = vertical ? s.rect_w : s.rect_h;
+    float along = vertical ? (s.rect_h - local.y) : local.x;
+    float cross = vertical ? local.x : local.y;
+
+    float pad_along = min(max(axis_len * 0.03f, 1.0f), 3.0f);
+    float pad_cross = min(max(cross_len * 0.14f, 1.0f), 3.0f);
+    float inner_len = max(axis_len - 2.0f * pad_along, 1.0f);
+    float inner_cross = max(cross_len - 2.0f * pad_cross, 1.0f);
+    float u_along = along - pad_along;
+    if (u_along >= -aa && u_along <= inner_len + aa) {
+        float cell_len = inner_len / float(s.led_count);
+        float f_idx = clamp(floor(u_along / max(cell_len, 1e-4f)), 0.0f, float(s.led_count - 1u));
+        uint idx = uint(f_idx);
+        float cell_along = u_along - (f_idx + 0.5f) * cell_len;
+        float cell_cross = cross - cross_len * 0.5f;
+        float gap = clamp(s.gap_ratio, 0.0f, 0.75f);
+        float2 led_half = float2(max(0.5f * cell_len * (1.0f - gap), 0.5f), max(0.5f * inner_cross, 0.5f));
+        float led_rad = min(min(led_half.x, led_half.y), 2.0f);
+        float d_led = panel_rounded_box_sdf(float2(cell_along, cell_cross), led_half, led_rad);
+        float led_cov = clamp((0.5f * aa - d_led) / aa, 0.0f, 1.0f);
+
+        bool lit = (s.flags & LED_STRIP_FLAG_USE_MASK) != 0u
+            ? (((s.lit_mask >> idx) & 1u) != 0u)
+            : (idx < s.lit_count);
+        float4 tint = s.lit_rgba != 0u ? panel_unpack_rgba8(s.lit_rgba) : float4(0.14f, 0.88f, 0.56f, 1.0f);
+        if ((s.flags & LED_STRIP_FLAG_WARN_CRIT_TAIL) != 0u) {
+            float frac = float(idx + 1u) / float(s.led_count);
+            if (frac > 0.75f) {
+                tint = s.crit_rgba != 0u ? panel_unpack_rgba8(s.crit_rgba) : float4(0.96f, 0.20f, 0.22f, 1.0f);
+            } else if (frac > 0.5f) {
+                tint = s.warn_rgba != 0u ? panel_unpack_rgba8(s.warn_rgba) : float4(0.98f, 0.72f, 0.14f, 1.0f);
+            }
+        }
+        float pulse = 1.0f;
+        if (lit && (s.flags & LED_STRIP_FLAG_PULSE) != 0u) {
+            pulse = 0.78f + 0.22f * sin(s.pulse_phase * 6.2831853f);
+        }
+        if (lit && d_led > 0.0f && d_led < 1.8f) {
+            float glow = (1.0f - d_led / 1.8f) * 0.22f * pulse * tint.w;
+            float4 gsrc = float4(tint.xyz * glow, glow);
+            col = gsrc + col * (1.0f - gsrc.w);
+        }
+        if (led_cov > 0.0f) {
+            float4 off_col = s.unlit_rgba != 0u ? panel_unpack_rgba8(s.unlit_rgba) : float4(0.12f, 0.14f, 0.18f, 0.92f);
+            float4 lc = lit ? float4(tint.xyz * pulse, tint.w) : off_col;
+            float top_hi = clamp((-cell_cross / max(led_half.y, 1e-4f)) * 0.5f + 0.5f, 0.0f, 1.0f);
+            float rim_sh = clamp(1.0f - max(-d_led, 0.0f) / max(min(led_half.x, led_half.y), 0.75f), 0.0f, 1.0f);
+            float shade = lit
+                ? (0.90f + 0.16f * (1.0f - rim_sh) + 0.08f * top_hi)
+                : (0.88f + 0.14f * top_hi);
+            float3 rgb = clamp(lc.xyz * shade, 0.0f, 1.0f);
+            float4 lsrc = float4(rgb * lc.w, lc.w) * led_cov;
+            col = lsrc + col * (1.0f - lsrc.w);
+        }
+    }
+
+    if ((s.flags & LED_STRIP_FLAG_BORDER) != 0u) {
+        col = panel_apply_brushed_bevel(col, d_rect, local, s.rect_h, sc, aa, 0u);
+    }
+
+    col *= rect_cov;
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
+
+vertex PanelBoxOut panel_axis_scale_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiAxisScale* axes [[buffer(28)]]
+) {
+    UiAxisScale a = axes[i];
+    float2 pad = float2(2.0f, 2.0f);
+    float2 lo = float2(a.rect_x, a.rect_y) - pad;
+    float2 sz = float2(a.rect_w, a.rect_h) + 2.0f * pad;
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_axis_scale_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiAxisScale* axes [[buffer(28)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiAxisScale a = axes[in.idx];
+    if ((a.flags & AXIS_SCALE_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, a.clip_x, a.clip_y)) {
+        discard_fragment();
+    }
+    if (a.rect_w <= 0.0f || a.rect_h <= 0.0f || a.major_count == 0u || a.major_count > 64u || a.minor_subdivs > 16u) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float2 local = in.pt - float2(a.rect_x, a.rect_y);
+    bool vertical = (a.flags & AXIS_SCALE_FLAG_VERTICAL) != 0u;
+    bool flip = (a.flags & AXIS_SCALE_FLAG_FLIP) != 0u;
+    float axis_len = vertical ? a.rect_h : a.rect_w;
+    float cross_len = vertical ? a.rect_w : a.rect_h;
+    float along = vertical ? (a.rect_h - local.y) : local.x;
+    float cross_raw = vertical ? local.x : local.y;
+    float cross = flip ? (cross_len - cross_raw) : cross_raw;
+
+    float in_axis = clamp((along + 0.5f * aa) / aa, 0.0f, 1.0f)
+        * clamp((axis_len - along + 0.5f * aa) / aa, 0.0f, 1.0f);
+    float in_cross = clamp((cross + 0.5f * aa) / aa, 0.0f, 1.0f)
+        * clamp((cross_len - cross + 0.5f * aa) / aa, 0.0f, 1.0f);
+    if (in_cross <= 0.001f) {
+        discard_fragment();
+    }
+
+    float4 rule_col = a.rule_rgba != 0u ? panel_unpack_rgba8(a.rule_rgba) : float4(0.62f, 0.69f, 0.78f, 0.90f);
+    float4 minor_col = float4(rule_col.xyz * 0.86f, rule_col.w * 0.58f);
+    float4 zero_col = a.zero_rgba != 0u ? panel_unpack_rgba8(a.zero_rgba) : float4(0.98f, 0.80f, 0.24f, 0.96f);
+    float4 cur_col = a.cursor_rgba != 0u ? panel_unpack_rgba8(a.cursor_rgba) : float4(0.18f, 0.86f, 0.98f, 0.98f);
+    float4 col = float4(0.0f);
+
+    float major_step = axis_len / float(a.major_count);
+    float idx_m = clamp(round(along / max(major_step, 1e-4f)), 0.0f, float(a.major_count));
+    float d_major = abs(along - idx_m * major_step);
+
+    if ((a.flags & AXIS_SCALE_FLAG_SUBGRID) != 0u) {
+        float sg_hw = max(0.45f / sc, 0.45f);
+        float sg_d = d_major;
+        if (a.minor_subdivs > 1u) {
+            uint total_steps = a.major_count * a.minor_subdivs;
+            float minor_step = axis_len / float(total_steps);
+            float idx_n = clamp(round(along / max(minor_step, 1e-4f)), 0.0f, float(total_steps));
+            sg_d = abs(along - idx_n * minor_step);
+        }
+        float sg_cov = clamp((sg_hw + 0.5f * aa - sg_d) / aa, 0.0f, 1.0f) * in_cross;
+        if (sg_cov > 0.0f) {
+            float sg_a = rule_col.w * 0.28f * sg_cov;
+            float4 ssrc = float4(minor_col.xyz * sg_a, sg_a);
+            col = ssrc + col * (1.0f - ssrc.w);
+        }
+    }
+
+    if (a.minor_subdivs > 1u && a.minor_ratio > 0.0f) {
+        uint total_steps = a.major_count * a.minor_subdivs;
+        float minor_step = axis_len / float(total_steps);
+        float idx_n = clamp(round(along / max(minor_step, 1e-4f)), 0.0f, float(total_steps));
+        float d_minor = abs(along - idx_n * minor_step);
+        float mn_hw = max(0.45f / sc, 0.45f);
+        float mn_len = clamp(a.minor_ratio, 0.0f, 1.0f) * cross_len;
+        float mn_cov = clamp((mn_hw + 0.5f * aa - d_minor) / aa, 0.0f, 1.0f)
+            * clamp((mn_len - cross) / aa + 0.5f, 0.0f, 1.0f)
+            * in_cross;
+        if (mn_cov > 0.0f) {
+            float4 msrc = float4(minor_col.xyz * minor_col.w, minor_col.w) * mn_cov;
+            col = msrc + col * (1.0f - msrc.w);
+        }
+    }
+
+    float mj_hw = max(0.65f / sc, 0.65f);
+    float mj_len = clamp(a.major_ratio, 0.0f, 1.0f) * cross_len;
+    float mj_cov = clamp((mj_hw + 0.5f * aa - d_major) / aa, 0.0f, 1.0f)
+        * clamp((mj_len - cross) / aa + 0.5f, 0.0f, 1.0f)
+        * in_cross;
+    if (mj_cov > 0.0f) {
+        float4 tsrc = float4(rule_col.xyz * rule_col.w, rule_col.w) * mj_cov;
+        col = tsrc + col * (1.0f - tsrc.w);
+    }
+
+    if ((a.flags & AXIS_SCALE_FLAG_BRUSHED_RULE) != 0u) {
+        float rule_hw = max(0.60f / sc, 0.60f);
+        float rule_cov = clamp((rule_hw + 0.5f * aa - abs(cross - rule_hw)) / aa, 0.0f, 1.0f) * in_axis;
+        if (rule_cov > 0.0f) {
+            float brushed = 0.90f + 0.10f * sin(along * 0.45f + (vertical ? 1.3f : 0.0f));
+            float3 rrgb = clamp(rule_col.xyz * brushed, 0.0f, 1.0f);
+            float4 rsrc = float4(rrgb * rule_col.w, rule_col.w) * rule_cov;
+            col = rsrc + col * (1.0f - rsrc.w);
+        }
+    }
+
+    if ((a.flags & AXIS_SCALE_FLAG_ZERO_LINE) != 0u) {
+        float zero_along = clamp(a.zero_pos, 0.0f, 1.0f) * axis_len;
+        float z_hw = max(0.85f / sc, 0.85f);
+        float z_cov = clamp((z_hw + 0.5f * aa - abs(along - zero_along)) / aa, 0.0f, 1.0f) * in_cross;
+        if (z_cov > 0.0f) {
+            float4 zsrc = float4(zero_col.xyz * zero_col.w, zero_col.w) * z_cov;
+            col = zsrc + col * (1.0f - zsrc.w);
+        }
+    }
+
+    if ((a.flags & AXIS_SCALE_FLAG_CURSOR) != 0u) {
+        float cur_along = clamp(a.cursor_pos, 0.0f, 1.0f) * axis_len;
+        float d_cur = abs(along - cur_along);
+        float c_hw = max(0.85f / sc, 0.85f);
+        float c_cov = clamp((c_hw + 0.5f * aa - d_cur) / aa, 0.0f, 1.0f) * in_cross;
+        float pip_h = clamp(cross_len * 0.32f, 2.5f, 6.0f);
+        float pip_hw = clamp(cross_len * 0.24f, 2.0f, 4.5f) * max(1.0f - cross / max(pip_h, 1e-4f), 0.0f);
+        float pip_cov = clamp((pip_hw + 0.5f * aa - d_cur) / aa, 0.0f, 1.0f)
+            * clamp((pip_h - cross) / aa + 0.5f, 0.0f, 1.0f)
+            * in_cross;
+        float cur_cov = max(c_cov, pip_cov);
+        if (cur_cov > 0.0f) {
+            float4 csrc = float4(cur_col.xyz * cur_col.w, cur_col.w) * cur_cov;
+            col = csrc + col * (1.0f - csrc.w);
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
 """
