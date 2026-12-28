@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MIT
+namespace bm_oath_proofs
+
+priv fn must_claim(stage: str, schema: str, seed: str, passed: bool) -> ReceiptStageClaim {
+    let digest = digest_str_sha256_hex(seed)
+    match ReceiptStageClaim.new(stage, schema, digest, passed) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            ReceiptStageClaim {
+                stage_name: stage.clone(),
+                schema_tag: schema.clone(),
+                artifact_digest: GENESIS_CHAIN_DIGEST,
+                passed,
+            }
+        },
+    }
+}
+
+priv fn flip_first_hex_char(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b0 = s.byte(0u64)
+    let flipped = if b0 == 0x30u8 { 0x31u8 } else { 0x30u8 }
+    out.push_byte(flipped)
+    for i in 1u64..s.len() {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hl = haystack.len()
+    let nl = needle.len()
+    if nl == 0u64 || hl < nl {
+        return false
+    }
+    let limit = hl - nl + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nl {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sample_claims(count: u64) -> Vec<ReceiptStageClaim> {
+    let names: Vec<str> = ["check", "test", "lint", "docs", "audit"]
+    let out: Vec<ReceiptStageClaim> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(must_claim(names[i], "bm.stage.receipt.v1", names[i], i != 3u64))
+    }
+    move out
+}
+
+test "ext 1. build_witness_bundle and verify_witness_bundle for even and odd stage counts" {
+    let b1 = match build_witness_bundle("run-001", sample_claims(1u64)) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    assert b1.schema_version == WITNESS_SCHEMA_VERSION
+    assert b1.hash_algorithm == WITNESS_HASH_ALGORITHM
+    assert b1.stage_count == 1u64
+    assert verify_witness_bundle(b1)
+
+    let b4 = match build_witness_bundle("run-004", sample_claims(4u64)) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    assert b4.stage_count == 4u64
+    assert b4.leaf_digests.len() == 4u64
+    assert b4.chain_digests.len() == 4u64
+    assert verify_witness_bundle(b4)
+
+    let b5 = match build_witness_bundle("run-005", sample_claims(5u64)) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    assert b5.stage_count == 5u64
+    assert verify_witness_bundle(b5)
+    assert b4.merkle_root != b5.merkle_root
+
+    // Odd-leaf promotion must not equal duplicating the trailing leaf.
+    let c3 = sample_claims(3u64)
+    let b3 = match build_witness_bundle("run-003", c3) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    let dup_leaves: Vec<str> = [
+        b3.leaf_digests[0u64].clone(),
+        b3.leaf_digests[1u64].clone(),
+        b3.leaf_digests[2u64].clone(),
+        b3.leaf_digests[2u64].clone(),
+    ]
+    let p_dup = MerkleInclusionProof {
+        leaf_index: 2u64,
+        leaf_count: 4u64,
+        steps: [
+            MerkleProofStep { side: .Right, sibling_digest: b3.leaf_digests[2u64].clone() },
+        ],
+    }
+    assert !verify_merkle_inclusion(dup_leaves[2u64], p_dup, b3.merkle_root)
+}
+
+test "ext 2. Merkle inclusion proofs verify across odd and even counts and reject truncation/forgery" {
+    let b4 = match build_witness_bundle("merkle-even", sample_claims(4u64)) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    for i in 0u64..4u64 {
+        let p = match build_merkle_inclusion(b4, i) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; return },
+        }
+        assert p.steps.len() == 2u64
+        assert verify_merkle_inclusion(b4.leaf_digests[i], p, b4.merkle_root)
+    }
+
+    let b5 = match build_witness_bundle("merkle-odd", sample_claims(5u64)) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    for i in 0u64..5u64 {
+        let p = match build_merkle_inclusion(b5, i) {
+            .Ok(v) => move v,
+            .Err(_) => { assert false; return },
+        }
+        if i == 4u64 {
+            assert p.steps.len() == 1u64
+        } else {
+            assert p.steps.len() == 3u64
+        }
+        assert verify_merkle_inclusion(b5.leaf_digests[i], p, b5.merkle_root)
+    }
+
+    let p0 = match build_merkle_inclusion(b4, 0u64) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    // Truncated proof.
+    let truncated = MerkleInclusionProof {
+        leaf_index: p0.leaf_index,
+        leaf_count: p0.leaf_count,
+        steps: [MerkleProofStep { side: p0.steps[0u64].side, sibling_digest: p0.steps[0u64].sibling_digest.clone() }],
+    }
+    assert !verify_merkle_inclusion(b4.leaf_digests[0u64], truncated, b4.merkle_root)
+    // Wrong root.
+    assert !verify_merkle_inclusion(b4.leaf_digests[0u64], p0, flip_first_hex_char(b4.merkle_root))
+    // Flipped leaf bit.
+    assert !verify_merkle_inclusion(flip_first_hex_char(b4.leaf_digests[0u64]), p0, b4.merkle_root)
+    // Flipped sibling bit.
+    let bad_sib = MerkleInclusionProof {
+        leaf_index: p0.leaf_index,
+        leaf_count: p0.leaf_count,
+        steps: [
+            MerkleProofStep { side: p0.steps[0u64].side, sibling_digest: flip_first_hex_char(p0.steps[0u64].sibling_digest) },
+            MerkleProofStep { side: p0.steps[1u64].side, sibling_digest: p0.steps[1u64].sibling_digest.clone() },
+        ],
+    }
+    assert !verify_merkle_inclusion(b4.leaf_digests[0u64], bad_sib, b4.merkle_root)
+    // Flipped side bit.
+    let bad_side = MerkleInclusionProof {
+        leaf_index: p0.leaf_index,
+        leaf_count: p0.leaf_count,
+        steps: [
+            MerkleProofStep { side: .Left, sibling_digest: p0.steps[0u64].sibling_digest.clone() },
+            MerkleProofStep { side: p0.steps[1u64].side, sibling_digest: p0.steps[1u64].sibling_digest.clone() },
+        ],
+    }
+    assert !verify_merkle_inclusion(b4.leaf_digests[0u64], bad_side, b4.merkle_root)
+    // Non-hex leaf digest.
+    assert !verify_merkle_inclusion("not-a-hex-digest", p0, b4.merkle_root)
+}
+
+test "ext 3. tamper rejection for reorder, flipped bits, duplicates, host paths, non-hex, and control/DEL bytes" {
+    let base = match build_witness_bundle("tamper-01", sample_claims(3u64)) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    // Reordered claims.
+    let reordered = ReceiptWitnessBundle {
+        schema_version: base.schema_version.clone(),
+        hash_algorithm: base.hash_algorithm.clone(),
+        bundle_id: base.bundle_id.clone(),
+        stage_count: base.stage_count,
+        claims: [
+            ReceiptStageClaim {
+                stage_name: base.claims[1u64].stage_name.clone(),
+                schema_tag: base.claims[1u64].schema_tag.clone(),
+                artifact_digest: base.claims[1u64].artifact_digest.clone(),
+                passed: base.claims[1u64].passed,
+            },
+            ReceiptStageClaim {
+                stage_name: base.claims[0u64].stage_name.clone(),
+                schema_tag: base.claims[0u64].schema_tag.clone(),
+                artifact_digest: base.claims[0u64].artifact_digest.clone(),
+                passed: base.claims[0u64].passed,
+            },
+            ReceiptStageClaim {
+                stage_name: base.claims[2u64].stage_name.clone(),
+                schema_tag: base.claims[2u64].schema_tag.clone(),
+                artifact_digest: base.claims[2u64].artifact_digest.clone(),
+                passed: base.claims[2u64].passed,
+            },
+        ],
+        leaf_digests: [base.leaf_digests[0u64].clone(), base.leaf_digests[1u64].clone(), base.leaf_digests[2u64].clone()],
+        chain_digests: [base.chain_digests[0u64].clone(), base.chain_digests[1u64].clone(), base.chain_digests[2u64].clone()],
+        head_chain_digest: base.head_chain_digest.clone(),
+        merkle_root: base.merkle_root.clone(),
+        bundle_digest: base.bundle_digest.clone(),
+    }
+    assert !verify_witness_bundle(reordered)
+
+    // Tampered root & tampered bundle digest.
+    let bad_root = ReceiptWitnessBundle {
+        schema_version: base.schema_version.clone(),
+        hash_algorithm: base.hash_algorithm.clone(),
+        bundle_id: base.bundle_id.clone(),
+        stage_count: base.stage_count,
+        claims: sample_claims(3u64),
+        leaf_digests: [base.leaf_digests[0u64].clone(), base.leaf_digests[1u64].clone(), base.leaf_digests[2u64].clone()],
+        chain_digests: [base.chain_digests[0u64].clone(), base.chain_digests[1u64].clone(), base.chain_digests[2u64].clone()],
+        head_chain_digest: base.head_chain_digest.clone(),
+        merkle_root: flip_first_hex_char(base.merkle_root),
+        bundle_digest: base.bundle_digest.clone(),
+    }
+    assert match check_witness_bundle(bad_root) {
+        .Err(err) => WitnessError.label(err) == "digest_mismatch",
+        .Ok(()) => false,
+    }
+
+    // Duplicate stage name.
+    let dup_err = build_witness_bundle("dup-01", [
+        must_claim("check", "bm.stage.v1", "a", true),
+        must_claim("check", "bm.stage.v1", "b", true),
+    ])
+    assert match dup_err {
+        .Err(err) => WitnessError.label(err) == "duplicate_stage",
+        .Ok(_) => false,
+    }
+
+    // Host paths in labels.
+    let valid_hex = digest_str_sha256_hex("ok")
+    assert match ReceiptStageClaim.new("/home/alice/work", "bm.stage.v1", valid_hex, true) {
+        .Err(err) => WitnessError.label(err) == "host_path_forbidden",
+        .Ok(_) => false,
+    }
+    assert match ReceiptStageClaim.new("C:\\temp\\out", "bm.stage.v1", valid_hex, true) {
+        .Err(err) => WitnessError.label(err) == "host_path_forbidden",
+        .Ok(_) => false,
+    }
+    assert match build_witness_bundle("~/bundle-home", sample_claims(1u64)) {
+        .Err(err) => WitnessError.label(err) == "host_path_forbidden",
+        .Ok(_) => false,
+    }
+    assert match ReceiptStageClaim.new("stage", "file:artifact", valid_hex, true) {
+        .Err(err) => WitnessError.label(err) == "host_path_forbidden",
+        .Ok(_) => false,
+    }
+
+    // Non-hex and uppercase hex digests rejected.
+    let upper_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    assert match ReceiptStageClaim.new("check", "bm.stage.v1", upper_hex, true) {
+        .Err(err) => WitnessError.label(err) == "invalid_digest_hex",
+        .Ok(_) => false,
+    }
+    assert match ReceiptStageClaim.new("check", "bm.stage.v1", "zzzz", true) {
+        .Err(err) => WitnessError.label(err) == "invalid_digest_hex",
+        .Ok(_) => false,
+    }
+
+    // Control and DEL bytes rejected.
+    assert match ReceiptStageClaim.new("bad\nstage", "bm.stage.v1", valid_hex, true) {
+        .Err(err) => WitnessError.label(err) == "invalid_label",
+        .Ok(_) => false,
+    }
+    assert match ReceiptStageClaim.new("bad\u{7f}stage", "bm.stage.v1", valid_hex, true) {
+        .Err(err) => WitnessError.label(err) == "invalid_label",
+        .Ok(_) => false,
+    }
+    let empty: Vec<ReceiptStageClaim> = []
+    assert match build_witness_bundle("empty-01", empty) {
+        .Err(err) => WitnessError.label(err) == "empty_claims",
+        .Ok(_) => false,
+    }
+}
+
+test "ext 4. render_witness_bundle_json is deterministic, strictly escaped, and redacts host paths" {
+    let b = match build_witness_bundle("json-01", sample_claims(2u64)) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let j1 = render_witness_bundle_json(b)
+    let j2 = render_witness_bundle_json(b)
+    assert j1 == j2
+    assert str_contains(j1, "\"schema_version\":\"bm.oath.receipt_witness.v1\"")
+    assert str_contains(j1, "\"hash_algorithm\":\"sha256\"")
+    assert str_contains(j1, "\"verified\":true")
+
+    let esc = escape_json_strict("a\"b\\c\nd\re\tf\u{07}\u{7f}")
+    assert esc == "\"a\\\"b\\\\c\\nd\\re\\tf\\u0007\\u007f\""
+
+    let tampered = ReceiptWitnessBundle {
+        schema_version: b.schema_version.clone(),
+        hash_algorithm: b.hash_algorithm.clone(),
+        bundle_id: "bad\"id\n\t\u{07}\u{7f}",
+        stage_count: 1u64,
+        claims: [
+            ReceiptStageClaim {
+                stage_name: "/home/alice/secret",
+                schema_tag: "C:\\temp\\tag",
+                artifact_digest: GENESIS_CHAIN_DIGEST,
+                passed: true,
+            },
+        ],
+        leaf_digests: [GENESIS_CHAIN_DIGEST],
+        chain_digests: [GENESIS_CHAIN_DIGEST],
+        head_chain_digest: GENESIS_CHAIN_DIGEST,
+        merkle_root: GENESIS_CHAIN_DIGEST,
+        bundle_digest: GENESIS_CHAIN_DIGEST,
+    }
+    let jt = render_witness_bundle_json(tampered)
+    assert str_contains(jt, "\"verified\":false")
+    assert str_contains(jt, "\"bundle_id\":\"bad\\\"id\\n\\t\\u0007\\u007f\"")
+    assert !str_contains(jt, "/home/alice")
+    assert !str_contains(jt, "C:\\\\temp")
+    assert str_contains(jt, "\"stage_name\":\"<redacted>\"")
+    assert str_contains(jt, "\"schema_tag\":\"<redacted>\"")
+}

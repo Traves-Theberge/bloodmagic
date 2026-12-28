@@ -1,0 +1,868 @@
+// SPDX-License-Identifier: MIT
+namespace bm_oath_proofs
+
+/// Canonical schema version for proof-carrying receipt witness bundles.
+pub const WITNESS_SCHEMA_VERSION: str = "bm.oath.receipt_witness.v1"
+
+/// Digest algorithm identifier committed inside every witness bundle.
+pub const WITNESS_HASH_ALGORITHM: str = "sha256"
+
+/// Maximum number of ordered stage claims accepted in one witness bundle.
+pub const MAX_WITNESS_STAGES: u64 = 1024u64
+
+/// Maximum UTF-8 byte length accepted for `bundle_id`, `stage_name`, and `schema_tag`.
+pub const MAX_WITNESS_LABEL_BYTES: u64 = 128u64
+
+/// Exact lowercase hex character length of a SHA-256 digest.
+pub const SHA256_HEX_LEN: u64 = 64u64
+
+/// All-zero SHA-256 genesis anchor chained before stage index `0`.
+pub const GENESIS_CHAIN_DIGEST: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+priv const CLAIM_DOMAIN: str = "bm.oath.receipt.claim.v1"
+priv const CHAIN_DOMAIN: str = "bm.oath.receipt.chain.v1"
+priv const LEAF_DOMAIN: str = "bm.oath.merkle.leaf.v1"
+priv const NODE_DOMAIN: str = "bm.oath.merkle.node.v1"
+priv const BUNDLE_DOMAIN: str = "bm.oath.receipt.bundle.v1"
+priv const REDACTED_LABEL: str = "<redacted>"
+
+/// Fail-closed validation or verification error for receipt witness bundles.
+pub enum WitnessError {
+    EmptyClaims,
+    TooManyStages { count: u64, max_stages: u64 },
+    InvalidLabel { field: str, reason: str },
+    HostPathForbidden { field: str },
+    InvalidDigestHex { field: str },
+    DuplicateStage { stage_name: str, first_index: u64, duplicate_index: u64 },
+    SchemaMismatch { field: str },
+    CountMismatch { expected: u64, actual: u64 },
+    DigestMismatch { field: str, index: u64 },
+    StageIndexOutOfBounds { index: u64, len: u64 },
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn WitnessError.label(err: WitnessError) -> str {
+    match err {
+        .EmptyClaims => "empty_claims",
+        .TooManyStages { .. } => "too_many_stages",
+        .InvalidLabel { .. } => "invalid_label",
+        .HostPathForbidden { .. } => "host_path_forbidden",
+        .InvalidDigestHex { .. } => "invalid_digest_hex",
+        .DuplicateStage { .. } => "duplicate_stage",
+        .SchemaMismatch { .. } => "schema_mismatch",
+        .CountMismatch { .. } => "count_mismatch",
+        .DigestMismatch { .. } => "digest_mismatch",
+        .StageIndexOutOfBounds { .. } => "stage_index_out_of_bounds",
+    }
+}
+
+/// Sibling placement relative to the running hash during binary Merkle ascent.
+@derive(Copy, Eq, Show)
+pub enum MerkleSide {
+    Left,
+    Right,
+}
+
+/// One step in a domain-separated binary Merkle inclusion proof.
+pub struct MerkleProofStep {
+    pub side: MerkleSide,
+    pub sibling_digest: str,
+}
+
+/// Inclusion proof binding a leaf digest to a tree of `leaf_count` ordered leaves.
+pub struct MerkleInclusionProof {
+    pub leaf_index: u64,
+    pub leaf_count: u64,
+    pub steps: Vec<MerkleProofStep>,
+}
+
+/// Validated claim for one ordered verification stage (no host paths, lowercase SHA-256 hex).
+pub struct ReceiptStageClaim {
+    pub stage_name: str,
+    pub schema_tag: str,
+    pub artifact_digest: str,
+    pub passed: bool,
+}
+
+/// Ordered hash-chained receipt witness and domain-separated binary Merkle commitment.
+pub struct ReceiptWitnessBundle {
+    pub schema_version: str,
+    pub hash_algorithm: str,
+    pub bundle_id: str,
+    pub stage_count: u64,
+    pub claims: Vec<ReceiptStageClaim>,
+    pub leaf_digests: Vec<str>,
+    pub chain_digests: Vec<str>,
+    pub head_chain_digest: str,
+    pub merkle_root: str,
+    pub bundle_digest: str,
+}
+
+/// Computes the lowercase 64-character SHA-256 hex digest of UTF-8 string `s`.
+pub fn digest_str_sha256_hex(s: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        raw.push(s.byte(i))
+    }
+    std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(raw)))
+}
+
+priv fn sha256_raw(bytes: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.sha256(bytes))
+}
+
+priv fn clone_vec_u8(xs: Vec<u8>) -> Vec<u8> {
+    let n = xs.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(xs[i])
+    }
+    move out
+}
+
+priv fn clone_claim(c: ReceiptStageClaim) -> ReceiptStageClaim {
+    ReceiptStageClaim {
+        stage_name: c.stage_name.clone(),
+        schema_tag: c.schema_tag.clone(),
+        artifact_digest: c.artifact_digest.clone(),
+        passed: c.passed,
+    }
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn push_raw_str(mut buf: Vec<u8>, s: str) {
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn push_len_str(mut buf: Vec<u8>, s: str) {
+    push_u64_be(mut buf, s.len())
+    push_raw_str(mut buf, s)
+}
+
+priv fn push_vec_u8(mut buf: Vec<u8>, xs: Vec<u8>) {
+    for i in 0u64..xs.len() {
+        buf.push(xs[i])
+    }
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff = 0u8
+    for i in 0u64..n {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn lower_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some(b - 0x30u8)
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some(b - 0x61u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 0x20u8 } else { b }
+}
+
+priv fn contains_ascii_ci(s: str, needle_lower: str) -> bool {
+    let sl = s.len()
+    let nl = needle_lower.len()
+    if nl == 0u64 || sl < nl {
+        return false
+    }
+    let limit = sl - nl + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..nl {
+            if to_ascii_lower(s.byte(i + j)) != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `s` is strictly 64 lowercase hexadecimal ASCII characters.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != SHA256_HEX_LEN {
+        return false
+    }
+    for i in 0u64..SHA256_HEX_LEN {
+        match lower_hex_nibble(s.byte(i)) {
+            .Some(_) => {},
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn decode_sha256_hex(s: str) -> Option<Vec<u8>> {
+    if s.len() != SHA256_HEX_LEN {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        let hi = match lower_hex_nibble(s.byte(i * 2u64)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let lo = match lower_hex_nibble(s.byte(i * 2u64 + 1u64)) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push((hi << 4u8) | lo)
+    }
+    .Some(move out)
+}
+
+priv fn contains_host_path(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    if s.byte(0u64) == 0x7eu8 {
+        return true
+    }
+    if n >= 2u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 0x3au8 {
+        return true
+    }
+    if contains_ascii_ci(s, "file:") {
+        return true
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 0x2fu8 || b == 0x5cu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_label(s: str, field: str) -> Result<(), WitnessError> {
+    let n = s.len()
+    if n == 0u64 {
+        return .Err(.InvalidLabel { field: field.clone(), reason: "empty" })
+    }
+    if n > MAX_WITNESS_LABEL_BYTES {
+        return .Err(.InvalidLabel { field: field.clone(), reason: "too_long" })
+    }
+    if s.byte(0u64) == 0x20u8 || s.byte(n - 1u64) == 0x20u8 {
+        return .Err(.InvalidLabel { field: field.clone(), reason: "edge_space" })
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return .Err(.InvalidLabel { field: field.clone(), reason: "control_or_del" })
+        }
+    }
+    if contains_host_path(s) {
+        return .Err(.HostPathForbidden { field: field.clone() })
+    }
+    .Ok(())
+}
+
+/// Validates and constructs a `ReceiptStageClaim`, failing closed on paths, control/DEL bytes, or bad hex.
+pub fn ReceiptStageClaim.new(
+    stage_name: str,
+    schema_tag: str,
+    artifact_digest: str,
+    passed: bool,
+) -> Result<ReceiptStageClaim, WitnessError> {
+    match validate_label(stage_name, "stage_name") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match validate_label(schema_tag, "schema_tag") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    if !is_valid_sha256_hex(artifact_digest) {
+        return .Err(.InvalidDigestHex { field: "artifact_digest" })
+    }
+    .Ok(ReceiptStageClaim {
+        stage_name: stage_name.clone(),
+        schema_tag: schema_tag.clone(),
+        artifact_digest: artifact_digest.clone(),
+        passed,
+    })
+}
+
+priv fn validate_claim(c: ReceiptStageClaim) -> Result<(), WitnessError> {
+    match validate_label(c.stage_name, "stage_name") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match validate_label(c.schema_tag, "schema_tag") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    if !is_valid_sha256_hex(c.artifact_digest) {
+        return .Err(.InvalidDigestHex { field: "artifact_digest" })
+    }
+    .Ok(())
+}
+
+/// Computes the canonical claim-leaf SHA-256 hex digest bound to `stage_index` and `claim`.
+pub fn compute_leaf_digest(stage_index: u64, claim: ReceiptStageClaim) -> Result<str, WitnessError> {
+    match validate_claim(claim) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let digest_bytes = match decode_sha256_hex(claim.artifact_digest) {
+        .Some(b) => move b,
+        .None => return .Err(.InvalidDigestHex { field: "artifact_digest" }),
+    }
+    let buf: Vec<u8> = []
+    push_raw_str(mut buf, CLAIM_DOMAIN)
+    buf.push(0u8)
+    push_u64_be(mut buf, stage_index)
+    push_len_str(mut buf, claim.stage_name)
+    push_len_str(mut buf, claim.schema_tag)
+    push_vec_u8(mut buf, digest_bytes)
+    buf.push(if claim.passed { 1u8 } else { 0u8 })
+    .Ok(std.enc.hex_str(sha256_raw(buf)))
+}
+
+priv fn compute_chain_step_digest(
+    prev_chain_hex: str,
+    stage_index: u64,
+    leaf_digest_hex: str,
+) -> Result<str, WitnessError> {
+    let prev_bytes = match decode_sha256_hex(prev_chain_hex) {
+        .Some(b) => move b,
+        .None => return .Err(.InvalidDigestHex { field: "chain_digest" }),
+    }
+    let leaf_bytes = match decode_sha256_hex(leaf_digest_hex) {
+        .Some(b) => move b,
+        .None => return .Err(.InvalidDigestHex { field: "leaf_digest" }),
+    }
+    let buf: Vec<u8> = []
+    push_raw_str(mut buf, CHAIN_DOMAIN)
+    buf.push(0u8)
+    push_u64_be(mut buf, stage_index)
+    push_vec_u8(mut buf, prev_bytes)
+    push_vec_u8(mut buf, leaf_bytes)
+    .Ok(std.enc.hex_str(sha256_raw(buf)))
+}
+
+priv fn merkle_leaf_bytes(leaf_digest_raw: Vec<u8>) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push(0u8)
+    push_raw_str(mut buf, LEAF_DOMAIN)
+    buf.push(0u8)
+    push_vec_u8(mut buf, leaf_digest_raw)
+    sha256_raw(buf)
+}
+
+priv fn merkle_node_bytes(left: Vec<u8>, right: Vec<u8>) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push(1u8)
+    push_raw_str(mut buf, NODE_DOMAIN)
+    buf.push(0u8)
+    push_vec_u8(mut buf, left)
+    push_vec_u8(mut buf, right)
+    sha256_raw(buf)
+}
+
+priv fn compute_merkle_root_and_proof(
+    leaf_digests: Vec<str>,
+    target_index: u64,
+    want_proof: bool,
+) -> Result<(str, Vec<MerkleProofStep>), WitnessError> {
+    let n = leaf_digests.len()
+    if n == 0u64 {
+        return .Err(.EmptyClaims)
+    }
+    if n > MAX_WITNESS_STAGES {
+        return .Err(.TooManyStages { count: n, max_stages: MAX_WITNESS_STAGES })
+    }
+    if want_proof && target_index >= n {
+        return .Err(.StageIndexOutOfBounds { index: target_index, len: n })
+    }
+    let level: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let raw = match decode_sha256_hex(leaf_digests[i]) {
+            .Some(b) => move b,
+            .None => return .Err(.InvalidDigestHex { field: "leaf_digest" }),
+        }
+        level.push(merkle_leaf_bytes(raw))
+    }
+    let steps: Vec<MerkleProofStep> = []
+    let cur_idx = target_index
+    while level.len() > 1u64 {
+        let w = level.len()
+        let next: Vec<Vec<u8>> = Vec.with_capacity((w + 1u64) / 2u64)
+        let i = 0u64
+        while i < w {
+            if i + 1u64 < w {
+                if want_proof {
+                    if i == cur_idx {
+                        steps.push(MerkleProofStep {
+                            side: .Right,
+                            sibling_digest: std.enc.hex_str(level[i + 1u64]),
+                        })
+                    } else if i + 1u64 == cur_idx {
+                        steps.push(MerkleProofStep {
+                            side: .Left,
+                            sibling_digest: std.enc.hex_str(level[i]),
+                        })
+                    }
+                }
+                next.push(merkle_node_bytes(clone_vec_u8(level[i]), clone_vec_u8(level[i + 1u64])))
+                i += 2u64
+            } else {
+                // Lone trailing odd node is promoted unchanged to avoid duplicate-leaf ambiguity.
+                next.push(clone_vec_u8(level[i]))
+                i += 1u64
+            }
+        }
+        cur_idx = cur_idx / 2u64
+        level = move next
+    }
+    .Ok((std.enc.hex_str(level[0u64]), move steps))
+}
+
+priv fn compute_bundle_digest(
+    schema_version: str,
+    hash_algorithm: str,
+    bundle_id: str,
+    stage_count: u64,
+    head_chain_digest: str,
+    merkle_root: str,
+) -> Result<str, WitnessError> {
+    let head_bytes = match decode_sha256_hex(head_chain_digest) {
+        .Some(b) => move b,
+        .None => return .Err(.InvalidDigestHex { field: "head_chain_digest" }),
+    }
+    let root_bytes = match decode_sha256_hex(merkle_root) {
+        .Some(b) => move b,
+        .None => return .Err(.InvalidDigestHex { field: "merkle_root" }),
+    }
+    let buf: Vec<u8> = []
+    push_raw_str(mut buf, BUNDLE_DOMAIN)
+    buf.push(0u8)
+    push_len_str(mut buf, schema_version)
+    push_len_str(mut buf, hash_algorithm)
+    push_len_str(mut buf, bundle_id)
+    push_u64_be(mut buf, stage_count)
+    push_vec_u8(mut buf, head_bytes)
+    push_vec_u8(mut buf, root_bytes)
+    .Ok(std.enc.hex_str(sha256_raw(buf)))
+}
+
+priv fn check_unique_stages(claims: Vec<ReceiptStageClaim>) -> Result<(), WitnessError> {
+    let n = claims.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            if claims[i].stage_name == claims[j].stage_name {
+                return .Err(.DuplicateStage {
+                    stage_name: claims[j].stage_name.clone(),
+                    first_index: i,
+                    duplicate_index: j,
+                })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Builds a sealed, ordered hash-chained and Merkle-committed `ReceiptWitnessBundle`.
+pub fn build_witness_bundle(
+    bundle_id: str,
+    claims: Vec<ReceiptStageClaim>,
+) -> Result<ReceiptWitnessBundle, WitnessError> {
+    match validate_label(bundle_id, "bundle_id") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let n = claims.len()
+    if n == 0u64 {
+        return .Err(.EmptyClaims)
+    }
+    if n > MAX_WITNESS_STAGES {
+        return .Err(.TooManyStages { count: n, max_stages: MAX_WITNESS_STAGES })
+    }
+    let out_claims: Vec<ReceiptStageClaim> = Vec.with_capacity(n)
+    let leaf_digests: Vec<str> = Vec.with_capacity(n)
+    let chain_digests: Vec<str> = Vec.with_capacity(n)
+    let prev_chain = GENESIS_CHAIN_DIGEST
+    for i in 0u64..n {
+        let c = clone_claim(claims[i])
+        let leaf = match compute_leaf_digest(i, clone_claim(c)) {
+            .Ok(h) => h,
+            .Err(err) => return .Err(err),
+        }
+        let chain = match compute_chain_step_digest(prev_chain, i, leaf) {
+            .Ok(h) => h,
+            .Err(err) => return .Err(err),
+        }
+        prev_chain = chain.clone()
+        out_claims.push(move c)
+        leaf_digests.push(leaf)
+        chain_digests.push(chain)
+    }
+    match check_unique_stages(out_claims) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let root_pair = match compute_merkle_root_and_proof(leaf_digests, 0u64, false) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err(err),
+    }
+    let merkle_root = root_pair.0
+    let bundle_digest = match compute_bundle_digest(
+        WITNESS_SCHEMA_VERSION,
+        WITNESS_HASH_ALGORITHM,
+        bundle_id,
+        n,
+        prev_chain,
+        merkle_root,
+    ) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
+    }
+    .Ok(ReceiptWitnessBundle {
+        schema_version: WITNESS_SCHEMA_VERSION,
+        hash_algorithm: WITNESS_HASH_ALGORITHM,
+        bundle_id: bundle_id.clone(),
+        stage_count: n,
+        claims: move out_claims,
+        leaf_digests: move leaf_digests,
+        chain_digests: move chain_digests,
+        head_chain_digest: prev_chain,
+        merkle_root,
+        bundle_digest,
+    })
+}
+
+/// Validates every invariant of `bundle` and returns the first typed `WitnessError` on tampering.
+pub fn check_witness_bundle(bundle: ReceiptWitnessBundle) -> Result<(), WitnessError> {
+    if !ct_eq_str(bundle.schema_version, WITNESS_SCHEMA_VERSION) {
+        return .Err(.SchemaMismatch { field: "schema_version" })
+    }
+    if !ct_eq_str(bundle.hash_algorithm, WITNESS_HASH_ALGORITHM) {
+        return .Err(.SchemaMismatch { field: "hash_algorithm" })
+    }
+    match validate_label(bundle.bundle_id, "bundle_id") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let n = bundle.claims.len()
+    if n == 0u64 {
+        return .Err(.EmptyClaims)
+    }
+    if n > MAX_WITNESS_STAGES {
+        return .Err(.TooManyStages { count: n, max_stages: MAX_WITNESS_STAGES })
+    }
+    if bundle.stage_count != n {
+        return .Err(.CountMismatch { expected: n, actual: bundle.stage_count })
+    }
+    if bundle.leaf_digests.len() != n {
+        return .Err(.CountMismatch { expected: n, actual: bundle.leaf_digests.len() })
+    }
+    if bundle.chain_digests.len() != n {
+        return .Err(.CountMismatch { expected: n, actual: bundle.chain_digests.len() })
+    }
+    match check_unique_stages(bundle.claims) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let prev_chain = GENESIS_CHAIN_DIGEST
+    for i in 0u64..n {
+        let expected_leaf = match compute_leaf_digest(i, clone_claim(bundle.claims[i])) {
+            .Ok(h) => h,
+            .Err(err) => return .Err(err),
+        }
+        if !is_valid_sha256_hex(bundle.leaf_digests[i]) {
+            return .Err(.InvalidDigestHex { field: "leaf_digest" })
+        }
+        if !ct_eq_str(bundle.leaf_digests[i], expected_leaf) {
+            return .Err(.DigestMismatch { field: "leaf_digest", index: i })
+        }
+        let expected_chain = match compute_chain_step_digest(prev_chain, i, expected_leaf) {
+            .Ok(h) => h,
+            .Err(err) => return .Err(err),
+        }
+        if !is_valid_sha256_hex(bundle.chain_digests[i]) {
+            return .Err(.InvalidDigestHex { field: "chain_digest" })
+        }
+        if !ct_eq_str(bundle.chain_digests[i], expected_chain) {
+            return .Err(.DigestMismatch { field: "chain_digest", index: i })
+        }
+        prev_chain = expected_chain
+    }
+    if !is_valid_sha256_hex(bundle.head_chain_digest) {
+        return .Err(.InvalidDigestHex { field: "head_chain_digest" })
+    }
+    if !ct_eq_str(bundle.head_chain_digest, prev_chain) {
+        return .Err(.DigestMismatch { field: "head_chain_digest", index: n - 1u64 })
+    }
+    let root_pair = match compute_merkle_root_and_proof(bundle.leaf_digests, 0u64, false) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err(err),
+    }
+    if !is_valid_sha256_hex(bundle.merkle_root) {
+        return .Err(.InvalidDigestHex { field: "merkle_root" })
+    }
+    if !ct_eq_str(bundle.merkle_root, root_pair.0) {
+        return .Err(.DigestMismatch { field: "merkle_root", index: 0u64 })
+    }
+    let expected_bundle = match compute_bundle_digest(
+        bundle.schema_version,
+        bundle.hash_algorithm,
+        bundle.bundle_id,
+        bundle.stage_count,
+        bundle.head_chain_digest,
+        bundle.merkle_root,
+    ) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err),
+    }
+    if !is_valid_sha256_hex(bundle.bundle_digest) {
+        return .Err(.InvalidDigestHex { field: "bundle_digest" })
+    }
+    if !ct_eq_str(bundle.bundle_digest, expected_bundle) {
+        return .Err(.DigestMismatch { field: "bundle_digest", index: 0u64 })
+    }
+    .Ok(())
+}
+
+/// Fail-closed boolean verifier over a `ReceiptWitnessBundle`.
+pub fn verify_witness_bundle(bundle: ReceiptWitnessBundle) -> bool {
+    match check_witness_bundle(bundle) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Builds a Merkle inclusion proof for `stage_index` after verifying `bundle` fail-closed.
+pub fn build_merkle_inclusion(
+    bundle: ReceiptWitnessBundle,
+    stage_index: u64,
+) -> Result<MerkleInclusionProof, WitnessError> {
+    match check_witness_bundle(bundle) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let n = bundle.leaf_digests.len()
+    if stage_index >= n {
+        return .Err(.StageIndexOutOfBounds { index: stage_index, len: n })
+    }
+    let pair = match compute_merkle_root_and_proof(bundle.leaf_digests, stage_index, true) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err(err),
+    }
+    .Ok(MerkleInclusionProof {
+        leaf_index: stage_index,
+        leaf_count: n,
+        steps: move pair.1,
+    })
+}
+
+/// Independently verifies a domain-separated binary Merkle inclusion proof, rejecting truncation or forgery.
+pub fn verify_merkle_inclusion(
+    leaf_digest: str,
+    proof: MerkleInclusionProof,
+    expected_root: str,
+) -> bool {
+    let leaf_raw = match decode_sha256_hex(leaf_digest) {
+        .Some(b) => move b,
+        .None => return false,
+    }
+    if !is_valid_sha256_hex(expected_root) {
+        return false
+    }
+    if proof.leaf_count == 0u64 || proof.leaf_count > MAX_WITNESS_STAGES {
+        return false
+    }
+    if proof.leaf_index >= proof.leaf_count {
+        return false
+    }
+    let cur = merkle_leaf_bytes(leaf_raw)
+    let idx = proof.leaf_index
+    let width = proof.leaf_count
+    let cursor = 0u64
+    let step_count = proof.steps.len()
+    while width > 1u64 {
+        if idx % 2u64 == 0u64 {
+            if idx + 1u64 < width {
+                if cursor >= step_count {
+                    return false
+                }
+                let step = proof.steps[cursor]
+                if step.side != .Right {
+                    return false
+                }
+                let sib = match decode_sha256_hex(step.sibling_digest) {
+                    .Some(b) => move b,
+                    .None => return false,
+                }
+                cur = merkle_node_bytes(cur, sib)
+                cursor += 1u64
+            }
+        } else {
+            if cursor >= step_count {
+                return false
+            }
+            let step = proof.steps[cursor]
+            if step.side != .Left {
+                return false
+            }
+            let sib = match decode_sha256_hex(step.sibling_digest) {
+                .Some(b) => move b,
+                .None => return false,
+            }
+            cur = merkle_node_bytes(sib, cur)
+            cursor += 1u64
+        }
+        idx = idx / 2u64
+        width = (width + 1u64) / 2u64
+    }
+    if cursor != step_count {
+        return false
+    }
+    ct_eq_str(std.enc.hex_str(cur), expected_root)
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let n = v & 0x0fu8
+    if n < 10u8 { 0x30u8 + n } else { 0x61u8 + (n - 10u8) }
+}
+
+priv fn push_escaped_json_bytes(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0au8 {
+            out.push_str("\\n")
+        } else if b == 0x0du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x22u8)
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+/// Strictly escapes `s` as a JSON string literal, encoding control and DEL bytes as `\u00xx`.
+pub fn escape_json_strict(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_escaped_json_bytes(mut out, s)
+    bytes_to_str_lossy(out)
+}
+
+priv fn push_safe_json_label(mut out: std.bytes.Bytes, s: str) {
+    if contains_host_path(s) {
+        push_escaped_json_bytes(mut out, REDACTED_LABEL)
+    } else {
+        push_escaped_json_bytes(mut out, s)
+    }
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+/// Emits a deterministic, strictly escaped JSON receipt for `bundle` with host paths redacted.
+pub fn render_witness_bundle_json(bundle: ReceiptWitnessBundle) -> str {
+    let verified = verify_witness_bundle(bundle)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    push_safe_json_label(mut out, bundle.schema_version)
+    out.push_str(",\"hash_algorithm\":")
+    push_safe_json_label(mut out, bundle.hash_algorithm)
+    out.push_str(",\"bundle_id\":")
+    push_safe_json_label(mut out, bundle.bundle_id)
+    out.push_str(",\"stage_count\":")
+    out.push_u64(bundle.stage_count)
+    out.push_str(",\"verified\":")
+    push_json_bool(mut out, verified)
+    out.push_str(",\"head_chain_digest\":")
+    push_safe_json_label(mut out, bundle.head_chain_digest)
+    out.push_str(",\"merkle_root\":")
+    push_safe_json_label(mut out, bundle.merkle_root)
+    out.push_str(",\"bundle_digest\":")
+    push_safe_json_label(mut out, bundle.bundle_digest)
+    out.push_str(",\"claims\":[")
+    let n = bundle.claims.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let c = bundle.claims[i]
+        out.push_str("{\"index\":")
+        out.push_u64(i)
+        out.push_str(",\"stage_name\":")
+        push_safe_json_label(mut out, c.stage_name)
+        out.push_str(",\"schema_tag\":")
+        push_safe_json_label(mut out, c.schema_tag)
+        out.push_str(",\"artifact_digest\":")
+        push_safe_json_label(mut out, c.artifact_digest)
+        out.push_str(",\"passed\":")
+        push_json_bool(mut out, c.passed)
+        out.push_str(",\"leaf_digest\":")
+        if i < bundle.leaf_digests.len() {
+            push_safe_json_label(mut out, bundle.leaf_digests[i])
+        } else {
+            push_escaped_json_bytes(mut out, "")
+        }
+        out.push_str(",\"chain_digest\":")
+        if i < bundle.chain_digests.len() {
+            push_safe_json_label(mut out, bundle.chain_digests[i])
+        } else {
+            push_escaped_json_bytes(mut out, "")
+        }
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    bytes_to_str_lossy(out)
+}
