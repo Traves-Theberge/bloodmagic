@@ -203,6 +203,8 @@ The same script accepts `https://voidfab.github.io/bloodmagic/`. It checks symbo
 
 Start a new surface with `bloodmagic new scope --wasm`. The view, state, input mapping and drawing live in Blood. Keep operating system services in the desktop host and use the shared [browser loader](../shared/blood_surface.js) on Pages. The loader hands pixels and platform events to the module. It can also forward a local file chosen by the user. The view validates the bytes before updating any state.
 
+A page with one view implements the `bm_surface.Surface` trait and forwards each export to `bm_surface.Host`, which owns the handles, checks buffer sizes and ignores calls to a closed page. Five methods are required: `load`, `resize`, `pointer`, `key` and `frame`. The rest have empty defaults. Export only the events the page handles, because the loader checks which names exist.
+
 For a complete example, compare [Signal inspector](../components/starter.html) and [Route pair](../route-pair.html). They use the same compiled module. The fourth input file in the route page is the public parcel schedule. The first three files on both pages contain the fonts. See `bm_surface.Board` for clipping, target registration and density, `bm_instruments.Workbench` for frame scheduling and `instruments_wasm` for the exported functions.
 
 After editing the controls or their public assets, rebuild the module and then both downloads from the repository root.

@@ -298,7 +298,7 @@
 | --- | --- | --- |
 | [`bm_studio`](libs/ui/bm_studio/) | Experimental | Shared panels, headers, tabs and readouts |
 | [`bm_chrome`](libs/ui/bm_chrome/) | Experimental | Window chrome, tab strips and status bars |
-| [`bm_surface`](libs/ui/bm_surface/) | Core | Industrial controls and hit testing for portable surfaces |
+| [`bm_surface`](libs/ui/bm_surface/) | Core | Industrial controls, hit testing and the browser interface for portable surfaces |
 | [`bm_forms`](libs/ui/bm_forms/) | Experimental | Text inputs, scrubbers, comboboxes and color picker |
 | [`bm_overlay`](libs/ui/bm_overlay/) | Experimental | Menus, popovers, dialogs, drawers and tooltips |
 | [`bm_toast_sheet`](libs/ui/bm_toast_sheet/) | Experimental | Stacked toasts and snapping sheets |

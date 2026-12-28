@@ -1,0 +1,218 @@
+namespace bm_surface
+
+// The browser side of a page. docs/shared/blood_surface.js calls a module's exports.
+// A page implements `Surface` and writes one export per event it handles:
+//
+//     impl bm_surface.Surface for Studio { .. }
+//
+//     @export("key")
+//     pub fn key(id: u64, text: [u8], committed: bool, shift: bool) {
+//         bm_surface.Host.key<Studio>(id, text, committed, shift)
+//     }
+//
+// The loader looks at which names exist, so export only what the page implements.
+// State lives behind a typed handle. A stale or mismatched handle does nothing.
+
+// Every event is a struct whose fields have defaults, so a new field breaks no page.
+
+/// A pointer event in canvas pixels.
+@derive(Copy)
+pub struct Pointer {
+    /// 0 move, 1 down, 2 up, 3 cancel, 4 leave.
+    phase: u32 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    shift: bool = false,
+    /// Tells fingers apart while they are down.
+    id: u32 = 0,
+    touch: bool = false,
+}
+
+/// A wheel or pinch event. `mode` is 0 for pixels, 1 for lines and 2 for pages.
+@derive(Copy)
+pub struct Wheel {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    mode: u32 = 0,
+    control: bool = false,
+}
+
+/// A key press, or text that an input method has finished.
+pub struct Key {
+    name: str = "",
+    committed: bool = false,
+    shift: bool = false,
+}
+
+/// The time of a frame.
+@derive(Copy)
+pub struct Tick {
+    /// Seconds since the page opened.
+    seconds: f64 = 0.0,
+    /// The visitor asked for less motion.
+    reduced: bool = false,
+    /// The audio clock in seconds, or -1 while no sound plays.
+    audio: f64 = -1.0,
+    /// Milliseconds since 1970.
+    utc: f64 = 0.0,
+}
+
+/// A finished file for the visitor to keep.
+pub struct Download { name: str, data: Vec<u8> }
+
+/// A page drawn by Blood. Methods with a body are optional. New ones will have a body too.
+pub trait Surface {
+    /// Read the page's files in the order of `data-files`. `query` is the search and hash of the address.
+    fn load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str) -> Option<Self>
+    fn resize(mut s: Self, w: u64, h: u64, density: f64) -> bool
+    fn pointer(mut s: Self, e: Pointer)
+    fn key(mut s: Self, e: Key)
+    /// Draw RGBA8 pixels into `out`. Returns false if nothing changed or the size is wrong.
+    fn frame(mut s: Self, t: Tick, mut out: [u8]) -> bool
+
+    fn wheel(mut s: Self, e: Wheel) { }
+    /// A key came up. Pages that only act on a press can ignore it.
+    fn key_up(mut s: Self, name: str) { }
+    /// Move the keyboard focus. Returns false to let it leave the canvas.
+    fn tab(mut s: Self, back: bool) -> bool { false }
+    /// The address changed while the page was open.
+    fn route(mut s: Self, query: str) { }
+    /// Which link with `data-mode` is current.
+    fn mode(s: Self) -> u32 { 0u32 }
+    /// The text a screen reader announces.
+    fn caption(mut s: Self) -> str { "" }
+    /// An address to open in a new tab, once.
+    fn link(mut s: Self) -> str { "" }
+    /// The page went into the background.
+    fn hidden(mut s: Self) { }
+
+    /// The size of a file that is ready, or 0.
+    fn download_size(s: Self) -> u64 { 0u64 }
+    fn download(mut s: Self) -> Option<Download> { .None }
+
+    /// 0 while silent, or a number that changes when the sound starts again.
+    fn audio(s: Self) -> i32 { 0i32 }
+    /// The browser refused to play.
+    fn audio_fail(mut s: Self) { }
+    /// Fill the left half of `planes`, then the right, with 48 kHz samples due `delay` seconds after the frame.
+    fn mix(mut s: Self, delay: f64, mut planes: [f32]) -> bool { false }
+}
+
+/// Copy finished pixels to the browser if the sizes agree.
+pub fn copy_frame(pixels: [u8], mut out: [u8]) -> bool {
+    if pixels.len != out.len { return false }
+    let _ = std.slice.copy_bytes(mut out, pixels)
+    true
+}
+
+fn copy_text(text: str, mut out: [u8]) -> u32 {
+    if text.len() > out.len { return 0u32 }
+    std.slice.copy_bytes(mut out, std.bytes.of_str(text)).to_u32()
+}
+
+struct Files { items: Vec<Vec<u8>> }
+
+/// The body of each export. Names follow the loader.
+pub struct Host {}
+
+pub fn Host.files() -> u64 { std.hot.box_new(Files { items: [] }) }
+
+pub fn Host.append(id: u64, data: [u8]) -> bool {
+    std.hot.try_with_box_mut<Files, ()>(id) { f => f.items.push(data.to_vec()) }.is_some()
+}
+
+/// Returns the page's handle, or 0 if its files or size cannot be used.
+pub fn Host.start<T: Surface + std.Storable>(files: u64, w: u32, h: u32, density: f64, query: [u8]) -> u64 {
+    let .Some(f) = std.hot.try_box_into_inner<Files>(files) else { return 0u64 }
+    if !(density > 0.0) { return 0u64 }
+    let .Some(page) = Surface.load<T>(f.items, w.to_u64(), h.to_u64(), density, std.text.from_utf8_lossy(query)) else { return 0u64 }
+    std.hot.box_new<T>(move page)
+}
+
+pub fn Host.stop<T: Surface + std.Storable>(id: u64) -> bool { std.hot.try_box_drop<T>(id) }
+
+pub fn Host.resize<T: Surface + std.Storable>(id: u64, w: u32, h: u32, density: f64) -> bool {
+    std.hot.try_with_box_mut<T, bool>(id) { s => Surface.resize<T>(mut s, w.to_u64(), h.to_u64(), density) } ?? false
+}
+
+pub fn Host.pointer<T: Surface + std.Storable>(id: u64, phase: u32, x: f64, y: f64, shift: bool, pointer: u32, touch: bool) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.pointer<T>(mut s, Pointer { phase, x, y, shift, id: pointer, touch }) }
+}
+
+pub fn Host.wheel<T: Surface + std.Storable>(id: u64, x: f64, y: f64, dx: f64, dy: f64, mode: u32, control: bool) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.wheel<T>(mut s, Wheel { x, y, dx, dy, mode, control }) }
+}
+
+pub fn Host.key<T: Surface + std.Storable>(id: u64, text: [u8], committed: bool, shift: bool) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s =>
+        Surface.key<T>(mut s, Key { name: std.text.from_utf8_lossy(text), committed, shift })
+    }
+}
+
+pub fn Host.key_up<T: Surface + std.Storable>(id: u64, text: [u8]) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.key_up<T>(mut s, std.text.from_utf8_lossy(text)) }
+}
+
+pub fn Host.tab<T: Surface + std.Storable>(id: u64, back: bool) -> bool {
+    std.hot.try_with_box_mut<T, bool>(id) { s => Surface.tab<T>(mut s, back) } ?? false
+}
+
+pub fn Host.route<T: Surface + std.Storable>(id: u64, text: [u8]) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.route<T>(mut s, std.text.from_utf8_lossy(text)) }
+}
+
+pub fn Host.mode<T: Surface + std.Storable>(id: u64) -> u32 {
+    std.hot.try_with_box<T, u32>(id) { s => Surface.mode<T>(s) } ?? 0u32
+}
+
+pub fn Host.hidden<T: Surface + std.Storable>(id: u64) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.hidden<T>(mut s) }
+}
+
+pub fn Host.frame<T: Surface + std.Storable>(id: u64, seconds: f64, reduced: bool, mut pixels: [u8], audio: f64, utc: f64) -> bool {
+    let .Some(page) = std.hot.try_box_take<T>(id) else { return false }
+    let changed = Surface.frame<T>(mut page, Tick { seconds, reduced, audio, utc }, mut pixels)
+    std.hot.box_put(id, move page)
+    changed
+}
+
+pub fn Host.announce<T: Surface + std.Storable>(id: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box_mut<T, str>(id) { s => Surface.caption<T>(mut s) } ?? ""
+    copy_text(text, mut out)
+}
+
+pub fn Host.navigate<T: Surface + std.Storable>(id: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box_mut<T, str>(id) { s => Surface.link<T>(mut s) } ?? ""
+    copy_text(text, mut out)
+}
+
+pub fn Host.size<T: Surface + std.Storable>(id: u64) -> u32 {
+    std.hot.try_with_box<T, u32>(id) { s => Surface.download_size<T>(s).to_u32() } ?? 0u32
+}
+
+/// Hand over the waiting file. Returns the length of its name. The page keeps
+/// the file if `data` has the wrong size.
+pub fn Host.take<T: Surface + std.Storable>(id: u64, mut name: [u8], mut data: [u8]) -> u32 {
+    if data.len == 0 || Host.size<T>(id).to_u64() != data.len { return 0u32 }
+    let file = std.hot.try_with_box_mut<T, Option<Download>>(id) { s => Surface.download<T>(mut s) } ?? .None
+    let .Some(f) = file else { return 0u32 }
+    if !copy_frame(f.data, mut data) { return 0u32 }
+    copy_text(f.name, mut name)
+}
+
+pub fn Host.audio<T: Surface + std.Storable>(id: u64) -> i32 {
+    std.hot.try_with_box<T, i32>(id) { s => Surface.audio<T>(s) } ?? 0i32
+}
+
+pub fn Host.audio_fail<T: Surface + std.Storable>(id: u64) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.audio_fail<T>(mut s) }
+}
+
+pub fn Host.mix<T: Surface + std.Storable>(id: u64, delay: f64, mut planes: [f32]) -> bool {
+    let .Some(page) = std.hot.try_box_take<T>(id) else { return false }
+    let ok = Surface.mix<T>(mut page, delay, mut planes)
+    std.hot.box_put(id, move page)
+    ok
+}

@@ -124,7 +124,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_signals`](libs/core/bm_signals/) | Glitch-free reactive signals with batching and undo |
 | [`bm_anim`](libs/core/bm_anim/) | Interruptible springs, FLIP transitions and scroll momentum |
 | [`bm_nmea_gnss`](libs/core/bm_nmea_gnss/) | NMEA and UBX positioning messages |
-| [`bm_surface`](libs/ui/bm_surface/) | Industrial controls and hit testing for portable surfaces |
+| [`bm_surface`](libs/ui/bm_surface/) | Industrial controls, hit testing and the browser interface for portable surfaces |
 | [`bm_light_controls`](libs/ui/bm_light_controls/) | Light dials, direct manipulation and signal strips |
 | [`bm_dock`](libs/ui/bm_dock/) | Split-tree docking and tab strips |
 | [`bm_charts`](libs/ui/bm_charts/) | Streaming lines, candles, bars and heatmaps |
