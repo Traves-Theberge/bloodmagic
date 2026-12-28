@@ -3294,4 +3294,374 @@ fragment float4 panel_meter_scale_fs(
     }
     return panel_finish_color(col, params);
 }
+
+struct UiTimelineTrack {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float playhead;
+    float buffered_start;
+    float buffered_end;
+    uint major_ticks;
+    uint event_mask;
+    uint track_rgba;
+    uint buffered_rgba;
+    uint playhead_rgba;
+    uint event_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+struct UiCrosshairReticle {
+    float center_x;
+    float center_y;
+    float outer_radius;
+    float inner_gap;
+    float stroke_width;
+    float rotation_rad;
+    float lock_phase;
+    uint ring_count;
+    uint state;
+    uint tint_rgba;
+    uint bracket_rgba;
+    uint accent_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    uint pad0;
+};
+
+static_assert(sizeof(UiTimelineTrack) == 64, "UiTimelineTrack size mismatch");
+static_assert(sizeof(UiCrosshairReticle) == 64, "UiCrosshairReticle size mismatch");
+
+constant uint TIMELINE_FLAG_BUFFERED = 1u;
+constant uint TIMELINE_FLAG_TICKS = 2u;
+constant uint TIMELINE_FLAG_EVENTS = 4u;
+constant uint TIMELINE_FLAG_PLAYHEAD = 8u;
+constant uint TIMELINE_FLAG_CLIP = 16u;
+
+constant uint RETICLE_STATE_IDLE = 0u;
+constant uint RETICLE_STATE_TRACK = 1u;
+constant uint RETICLE_STATE_LOCK = 2u;
+constant uint RETICLE_STATE_FAULT = 3u;
+
+constant uint RETICLE_FLAG_RINGS = 1u;
+constant uint RETICLE_FLAG_HAIRS = 2u;
+constant uint RETICLE_FLAG_BRACKETS = 4u;
+constant uint RETICLE_FLAG_CENTER_DOT = 8u;
+constant uint RETICLE_FLAG_PULSE = 16u;
+constant uint RETICLE_FLAG_CLIP = 32u;
+
+static inline float4 panel_reticle_state_tint(uint state) {
+    if (state == RETICLE_STATE_TRACK) {
+        return float4(0.98f, 0.74f, 0.14f, 1.0f);
+    }
+    if (state == RETICLE_STATE_LOCK) {
+        return float4(0.14f, 0.92f, 0.54f, 1.0f);
+    }
+    if (state == RETICLE_STATE_FAULT) {
+        return float4(0.98f, 0.22f, 0.22f, 1.0f);
+    }
+    return float4(0.48f, 0.68f, 0.92f, 1.0f);
+}
+
+vertex PanelBoxOut panel_timeline_track_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiTimelineTrack* timelines [[buffer(21)]]
+) {
+    UiTimelineTrack t = timelines[i];
+    float2 pad = float2(6.0f, 2.0f);
+    float2 lo = float2(t.rect_x, t.rect_y) - pad;
+    float2 sz = float2(t.rect_w, t.rect_h) + 2.0f * pad;
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_timeline_track_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiTimelineTrack* timelines [[buffer(21)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiTimelineTrack t = timelines[in.idx];
+    if ((t.flags & TIMELINE_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, t.clip_x, t.clip_y)) {
+        discard_fragment();
+    }
+    if (t.rect_w <= 0.0f || t.rect_h <= 0.0f) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float lx = in.pt.x - t.rect_x;
+    float ly = in.pt.y - t.rect_y;
+    float u = clamp(lx / max(t.rect_w, 1e-4f), 0.0f, 1.0f);
+
+    float along_cov = clamp(lx / aa + 0.5f, 0.0f, 1.0f) * clamp((t.rect_w - lx) / aa + 0.5f, 0.0f, 1.0f);
+    float vert_cov = clamp(ly / aa + 0.5f, 0.0f, 1.0f) * clamp((t.rect_h - ly) / aa + 0.5f, 0.0f, 1.0f);
+
+    float4 track_col = t.track_rgba != 0u ? panel_unpack_rgba8(t.track_rgba) : float4(0.10f, 0.13f, 0.17f, 0.90f);
+    float4 buf_col = t.buffered_rgba != 0u ? panel_unpack_rgba8(t.buffered_rgba) : float4(0.18f, 0.72f, 0.88f, 0.94f);
+    float4 ph_col = t.playhead_rgba != 0u ? panel_unpack_rgba8(t.playhead_rgba) : float4(0.98f, 0.99f, 1.0f, 1.0f);
+    float4 ev_col = t.event_rgba != 0u ? panel_unpack_rgba8(t.event_rgba) : float4(0.98f, 0.58f, 0.14f, 1.0f);
+
+    float cap_r = clamp(t.rect_h * 0.16f, 2.2f, 5.0f);
+    float cap_cy = cap_r + 0.5f;
+    float rail_lo = min(cap_cy + cap_r * 0.6f, t.rect_h * 0.42f);
+    float rail_hi = min(max(t.rect_h * 0.70f, rail_lo + 4.0f), t.rect_h - 3.0f);
+    float rail_cov = clamp((ly - rail_lo) / aa + 0.5f, 0.0f, 1.0f)
+        * clamp((rail_hi - ly) / aa + 0.5f, 0.0f, 1.0f)
+        * along_cov * vert_cov;
+
+    float4 col = float4(0.0f);
+    if (rail_cov > 0.0f) {
+        float bevel = mix(0.84f, 1.04f, clamp((ly - rail_lo) / max(rail_hi - rail_lo, 1.0f), 0.0f, 1.0f));
+        float4 rcol = track_col;
+        rcol.xyz = clamp(rcol.xyz * bevel, 0.0f, rcol.w);
+        float4 rsrc = rcol * rail_cov;
+        col = rsrc + col * (1.0f - rsrc.w);
+
+        if ((t.flags & TIMELINE_FLAG_BUFFERED) != 0u) {
+            float b0 = clamp(t.buffered_start, 0.0f, 1.0f);
+            float b1 = clamp(t.buffered_end, b0, 1.0f);
+            if (b1 > b0) {
+                float x0 = b0 * t.rect_w;
+                float x1 = b1 * t.rect_w;
+                float b_cov = clamp((lx - x0) / aa + 0.5f, 0.0f, 1.0f)
+                    * clamp((x1 - lx) / aa + 0.5f, 0.0f, 1.0f)
+                    * rail_cov;
+                if (b_cov > 0.0f) {
+                    float hi_edge = clamp((2.0f - abs(ly - (rail_lo + 1.0f))) * 0.5f, 0.0f, 1.0f);
+                    float4 bcol = buf_col;
+                    bcol.xyz = clamp(bcol.xyz * (0.94f + 0.14f * hi_edge), 0.0f, bcol.w);
+                    float4 bsrc = bcol * b_cov;
+                    col = bsrc + col * (1.0f - bsrc.w);
+                }
+            }
+        }
+    }
+
+    if ((t.flags & TIMELINE_FLAG_TICKS) != 0u && t.major_ticks > 0u) {
+        float tk_lo = min(rail_hi + 1.0f, t.rect_h - 1.0f);
+        float tk_hi = t.rect_h - 0.5f;
+        float tk_span = max(tk_hi - tk_lo, 1.0f);
+        float tick_alpha = 0.0f;
+
+        float maj_step = 1.0f / float(t.major_ticks);
+        float maj_idx = floor(u / maj_step + 0.5f);
+        float maj_pos = clamp(maj_idx * maj_step, 0.0f, 1.0f) * t.rect_w;
+        float maj_hw = max(0.75f / sc, 0.75f);
+        float maj_a = clamp((maj_hw + 0.5f * aa - abs(lx - maj_pos)) / aa, 0.0f, 1.0f);
+        float maj_y = clamp((ly - tk_lo) / aa + 0.5f, 0.0f, 1.0f) * clamp((tk_hi - ly) / aa + 0.5f, 0.0f, 1.0f);
+        tick_alpha = max(tick_alpha, maj_a * maj_y * 0.92f);
+
+        float min_step = 0.5f * maj_step;
+        float min_idx = floor(u / min_step + 0.5f);
+        float min_pos = clamp(min_idx * min_step, 0.0f, 1.0f) * t.rect_w;
+        float min_hw = max(0.45f / sc, 0.45f);
+        float min_a = clamp((min_hw + 0.5f * aa - abs(lx - min_pos)) / aa, 0.0f, 1.0f);
+        float min_hi = tk_lo + tk_span * 0.58f;
+        float min_y = clamp((ly - tk_lo) / aa + 0.5f, 0.0f, 1.0f) * clamp((min_hi - ly) / aa + 0.5f, 0.0f, 1.0f);
+        tick_alpha = max(tick_alpha, min_a * min_y * 0.52f);
+
+        if (tick_alpha > 0.0f) {
+            float4 tsrc = float4(0.72f, 0.78f, 0.86f, 1.0f) * (tick_alpha * along_cov * vert_cov);
+            col = tsrc + col * (1.0f - tsrc.w);
+        }
+    }
+
+    if ((t.flags & TIMELINE_FLAG_EVENTS) != 0u && t.event_mask != 0u) {
+        float ev_lo = max(rail_lo - 1.5f, 0.5f);
+        float ev_hi = min(rail_hi + 0.5f, t.rect_h - 0.5f);
+        float ev_y = clamp((ly - ev_lo) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp((ev_hi - ly) / aa + 0.5f, 0.0f, 1.0f)
+            * along_cov * vert_cov;
+        if (ev_y > 0.0f) {
+            int k0 = clamp(int(floor(u * 32.0f)), 0, 31);
+            int k_lo = max(k0 - 1, 0);
+            int k_hi = min(k0 + 1, 31);
+            float ev_hw = max(0.85f / sc, 0.85f);
+            float ev_a = 0.0f;
+            for (int k = k_lo; k <= k_hi; ++k) {
+                if (((t.event_mask >> uint(k)) & 1u) != 0u) {
+                    float ex = ((float(k) + 0.5f) / 32.0f) * t.rect_w;
+                    float a = clamp((ev_hw + 0.5f * aa - abs(lx - ex)) / aa, 0.0f, 1.0f);
+                    ev_a = max(ev_a, a);
+                }
+            }
+            if (ev_a > 0.0f) {
+                float4 esrc = ev_col * (ev_a * ev_y);
+                col = esrc + col * (1.0f - esrc.w);
+            }
+        }
+    }
+
+    if ((t.flags & TIMELINE_FLAG_PLAYHEAD) != 0u) {
+        float ph_x = clamp(t.playhead, 0.0f, 1.0f) * t.rect_w;
+        float ph_hw = max(0.95f / sc, 0.95f);
+        float needle_cov = clamp((ph_hw + 0.5f * aa - abs(lx - ph_x)) / aa, 0.0f, 1.0f)
+            * clamp((ly - cap_cy) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp((t.rect_h - 0.5f - ly) / aa + 0.5f, 0.0f, 1.0f);
+        float d_diam = abs(lx - ph_x) + abs(ly - cap_cy) - cap_r;
+        float cap_cov = clamp((0.5f * aa - d_diam) / aa, 0.0f, 1.0f);
+        float ph_cov = max(needle_cov, cap_cov);
+        if (ph_cov > 0.0f) {
+            float4 psrc = ph_col * ph_cov;
+            col = psrc + col * (1.0f - psrc.w);
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
+
+vertex PanelBoxOut panel_crosshair_reticle_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiCrosshairReticle* reticles [[buffer(22)]]
+) {
+    UiCrosshairReticle r = reticles[i];
+    float pad = r.outer_radius * 1.45f + r.stroke_width + 2.0f;
+    float2 lo = float2(r.center_x - pad, r.center_y - pad);
+    float2 sz = float2(2.0f * pad, 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_crosshair_reticle_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiCrosshairReticle* reticles [[buffer(22)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiCrosshairReticle r = reticles[in.idx];
+    if ((r.flags & RETICLE_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, r.clip_x, r.clip_y)) {
+        discard_fragment();
+    }
+    if (r.outer_radius <= 0.0f || r.inner_gap < 0.0f || r.inner_gap >= r.outer_radius || r.stroke_width <= 0.0f) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float hw = max(0.5f * r.stroke_width, 0.5f / sc);
+    float2 p = in.pt - float2(r.center_x, r.center_y);
+    float dist = length(p);
+    float cr = cos(r.rotation_rad);
+    float sr = sin(r.rotation_rad);
+    float2 rp = float2(cr * p.x + sr * p.y, -sr * p.x + cr * p.y);
+    float phase = r.lock_phase - floor(r.lock_phase);
+
+    float4 state_tint = panel_reticle_state_tint(r.state);
+    float4 base_col = r.tint_rgba != 0u ? panel_unpack_rgba8(r.tint_rgba) : state_tint;
+    float4 br_col = r.bracket_rgba != 0u ? panel_unpack_rgba8(r.bracket_rgba) : state_tint;
+    float4 ac_col = r.accent_rgba != 0u ? panel_unpack_rgba8(r.accent_rgba) : state_tint;
+
+    float4 col = float4(0.0f);
+
+    if ((r.flags & RETICLE_FLAG_PULSE) != 0u) {
+        float pulse_r = r.outer_radius * 0.85f;
+        float pulse_a = 0.25f;
+        if (r.state == RETICLE_STATE_LOCK) {
+            pulse_r = r.outer_radius * (0.72f + 0.24f * (1.0f - phase));
+            pulse_a = 0.88f - 0.45f * phase;
+        } else if (r.state == RETICLE_STATE_TRACK) {
+            pulse_r = mix(max(r.inner_gap, 1.0f), r.outer_radius, phase);
+            pulse_a = (1.0f - 0.55f * phase) * 0.78f;
+        } else if (r.state == RETICLE_STATE_FAULT) {
+            pulse_r = r.outer_radius * (0.68f + 0.22f * phase);
+            pulse_a = 0.45f + 0.45f * abs(sin(phase * 6.2831853f));
+        } else {
+            pulse_r = r.outer_radius * (0.84f + 0.10f * sin(phase * 6.2831853f));
+            pulse_a = 0.30f;
+        }
+        float p_hw = max(hw * 0.85f, 0.55f / sc);
+        float p_cov = clamp((p_hw + 0.5f * aa - abs(dist - pulse_r)) / aa, 0.0f, 1.0f);
+        if (p_cov > 0.0f) {
+            float4 psrc = ac_col * (p_cov * pulse_a);
+            col = psrc + col * (1.0f - psrc.w);
+        }
+    }
+
+    if ((r.flags & RETICLE_FLAG_RINGS) != 0u && r.ring_count > 0u) {
+        float ring_a = 0.0f;
+        float ang = atan2(rp.y, rp.x);
+        for (uint k = 1u; k <= r.ring_count; ++k) {
+            float rk = r.outer_radius * (float(k) / float(r.ring_count));
+            bool is_outer = (k == r.ring_count);
+            float r_hw = is_outer ? hw : max(hw * 0.72f, 0.45f / sc);
+            float rc = clamp((r_hw + 0.5f * aa - abs(dist - rk)) / aa, 0.0f, 1.0f);
+            if (is_outer && r.state == RETICLE_STATE_FAULT) {
+                float dash = sin(ang * 8.0f) > -0.25f ? 1.0f : 0.15f;
+                rc *= dash;
+            }
+            ring_a = max(ring_a, rc * (is_outer ? 0.90f : 0.48f));
+        }
+        if (ring_a > 0.0f) {
+            float4 rsrc = base_col * ring_a;
+            col = rsrc + col * (1.0f - rsrc.w);
+        }
+    }
+
+    if ((r.flags & RETICLE_FLAG_HAIRS) != 0u) {
+        float2 ap = abs(rp);
+        float d_ax = min(ap.x, ap.y);
+        float along = max(ap.x, ap.y);
+        float h_lo = r.inner_gap;
+        float h_hi = r.outer_radius * 1.08f;
+        float h_cov = clamp((hw + 0.5f * aa - d_ax) / aa, 0.0f, 1.0f)
+            * clamp((along - h_lo) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp((h_hi - along) / aa + 0.5f, 0.0f, 1.0f);
+        if (h_cov > 0.0f) {
+            float4 hsrc = base_col * (h_cov * 0.96f);
+            col = hsrc + col * (1.0f - hsrc.w);
+        }
+    }
+
+    if ((r.flags & RETICLE_FLAG_BRACKETS) != 0u) {
+        float2 ap = abs(rp);
+        float b_rad = r.state == RETICLE_STATE_LOCK
+            ? r.outer_radius * (0.86f + 0.05f * sin(phase * 6.2831853f))
+            : r.outer_radius * 0.96f;
+        float arm = b_rad * 0.34f;
+        float leg_v = clamp((hw + 0.5f * aa - abs(ap.x - b_rad)) / aa, 0.0f, 1.0f)
+            * clamp((ap.y - (b_rad - arm)) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp(((b_rad + hw) - ap.y) / aa + 0.5f, 0.0f, 1.0f);
+        float leg_h = clamp((hw + 0.5f * aa - abs(ap.y - b_rad)) / aa, 0.0f, 1.0f)
+            * clamp((ap.x - (b_rad - arm)) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp(((b_rad + hw) - ap.x) / aa + 0.5f, 0.0f, 1.0f);
+        float br_cov = max(leg_v, leg_h);
+        if (br_cov > 0.0f) {
+            float4 bsrc = br_col * (br_cov * 0.98f);
+            col = bsrc + col * (1.0f - bsrc.w);
+        }
+    }
+
+    if ((r.flags & RETICLE_FLAG_CENTER_DOT) != 0u) {
+        float dot_r = max(r.stroke_width * 0.9f, 1.35f / sc);
+        float d_cov = clamp((0.5f * aa + dot_r - dist) / aa, 0.0f, 1.0f);
+        if (d_cov > 0.0f) {
+            float4 dsrc = ac_col * d_cov;
+            col = dsrc + col * (1.0f - dsrc.w);
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
 """
