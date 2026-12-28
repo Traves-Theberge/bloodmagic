@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 namespace night_receiver
 
-const USAGE: str = "Usage: night_receiver --still FILE [--size WxH] [--tab listen|measure|record] [--khz 6215.0] [--span KHZ] [--mode am|usb|lsb|cw|fm] [--for SECONDS]\n  Save the page as a PNG, drawn on the processor. Run at the repository root.\nUsage: night_receiver --out NAME [--from SECONDS] [--for SECONDS] [--khz 6215.0] [--mode am|usb|lsb|cw|fm] [--wide HERTZ]\n  Write NAME.f32 with 48 kHz sound and NAME.lines with waterfall bytes, 16384 a line.\nOr: --out NAME --say \"12345 67890\"\n  Write NAME.f32 with the made voice reading digits, at 12 kHz.\nOr: --calls COUNT\n  List when and where the first transmissions of groups come, and what they read."
+const USAGE: str = "Usage: night_receiver --still FILE [--size WxH] [--tab listen|measure|record] [--khz 6215.0] [--span KHZ] [--mode am|usb|lsb|cw|fm] [--for SECONDS]\n  Save the page as a PNG, drawn on the processor. Run at the repository root.\nUsage: night_receiver --out NAME [--from SECONDS] [--for SECONDS] [--khz 6215.0] [--mode am|usb|lsb|cw|fm] [--wide HERTZ] [--tour KHZ:MODE,KHZ:MODE]\n  Write NAME.f32 with 48 kHz sound and NAME.lines with waterfall bytes, 16384 a line.\nOr: --out NAME --say \"12345 67890\"\n  Write NAME.f32 with the made voice reading digits, at 12 kHz.\nOr: --calls COUNT\n  List when and where the first transmissions of groups come, and what they read."
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let (out, khz, mode, still, tab, span, say) = ("", 6215.0f64, bm_short_wave.Mode.Am, "", "listen", "", "")
@@ -9,6 +9,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     let (from, long) = (0.0f64, 10.0f64)
     let args = std.os.args()
     let wide = 0.0f64
+    let tour = ""
     let i = 0u64
     while i + 1u64 < args.len() {
         let v = args[i + 1u64].clone()
@@ -32,7 +33,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             "--for" => { long = std.num.parse_f64(v) ?? long }
             "--wide" => { wide = std.num.parse_f64(v) ?? wide }
             "--khz" => { khz = std.num.parse_f64(v) ?? khz }
-            "--mode" => { mode = match v { "usb" => .Upper, "lsb" => .Lower, "cw" => .Morse, "fm" => .Fm, _ => .Am } }
+            "--mode" => { mode = mode_of(v) }
+            "--tour" => { tour = move v }
             _ => { std.sys.Stdio.eprintln(USAGE); return 2u8 }
         }
         i += 2u64
@@ -63,11 +65,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     let line = Vec.filled(16384u64, 0u8)
     let start = std.sys.Clock.now()
     let (made, got) = (0u64, 0u64)
-    for b in 0u32..(long / bm_short_wave.SPAN).to_u32() {
+    // One receiver that goes from place to place, as "6215:am,6206.8:cw", with as long at each.
+    let stops: Vec<str> = if tour.is_empty() { [] } else { tour.split(",") }
+    let stop = 0u64
+    let seed = 1u64
+    if !stops.is_empty() { go(mut r, stops[0]) }
+    for b in 0u32..(long * std.num.max(1u64, stops.len()).to_f64() / bm_short_wave.SPAN).to_u32() {
+        if stop + 1u64 < stops.len() && b.to_f64() * bm_short_wave.SPAN >= long * (stop + 1u64).to_f64() { stop += 1u64; go(mut r, stops[stop]) }
         let (low, high) = r.edges()
         band.listen(.Some((low, high, r.dial)))
         let t0 = std.sys.Clock.now()
         let _ = band.fill(from + b.to_f64() * bm_short_wave.SPAN, mut re, mut im)
+        // "noise" as a place is a channel with nothing in it. It comes two blocks early, so that the receiver
+        // has nothing left of the last place when it gets there.
+        let soon = std.num.min(stops.len().saturating_sub(1u64), ((b.to_f64() + 2.0) * bm_short_wave.SPAN / long).to_u64())
+        if stops.len() > 0u64 && stops[soon].starts_with("noise") { for i in 0u64..re.len() { re[i] = hiss(mut seed); im[i] = hiss(mut seed) } }
         let t1 = std.sys.Clock.now()
         for v in r.hear(re, im) { sound.push_u32_le(v.to_bits()) }
         if l.push(re, im, mut line) { lines.push_bytes(line) }
@@ -78,6 +90,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     std.sys.Fs.write("${out}.f32", std.bytes.Bytes.into_vec(move sound))?
     std.sys.Fs.write("${out}.lines", std.bytes.Bytes.into_vec(move lines))?
     0u8
+}
+
+/// Noise of even strength, near normal.
+fn hiss(mut seed: u64) -> f64 {
+    let sum = 0.0f64
+    for _ in 0u32..6u32 { seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64; sum += seed.to_f64() / 2147483648.0 - 0.5 }
+    sum * 0.001_1
+}
+
+fn mode_of(name: str) -> bm_short_wave.Mode { match name { "usb" => .Upper, "lsb" => .Lower, "cw" => .Morse, "fm" => .Fm, _ => .Am } }
+
+/// Set a receiver to a place like "6206.8:cw" or "6206.8:cw:200", the last its width in Hz.
+fn go(mut r: bm_short_wave.Receiver, stop: str) {
+    let part = stop.split(":")
+    let khz: Option<f64> = try std.num.parse_f64(part[0])
+    r.set_mode(mode_of(if part.len() > 1u64 { part[1] } else { "am" }))
+    let wide: Option<f64> = if part.len() > 2u64 { try std.num.parse_f64(part[2]) } else { .None }
+    if khz is .Some(k) { r.tune(k * 1000.0 - bm_short_wave.MIDDLE) }
+    if wide is .Some(w) { r.set_wide(w) }
 }
 
 fn page(file: str, w: u64, h: u64, query: str, seconds: f64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

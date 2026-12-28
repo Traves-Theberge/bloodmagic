@@ -68,12 +68,27 @@ pub struct Receiver {
     /// State of the filter that removes what is below speech.
     low1: f64 = 0.0
     low2: f64 = 0.0
+    /// Mean square of the sound as loud as it seems: held, over a second and a half, over a tenth of a
+    /// second, and what the weighting remembers.
+    loud: f64 = 0.0
+    mean: f64 = 0.0
+    brief: f64 = 0.0
+    dull: f64 = 0.0
+    /// Seconds for which a lost carrier keeps the loudness on a short lead, while the gain climbs to the noise.
+    lost: f64 = 0.0
+    /// Blocks from which the levels are still to be learnt: one after a jump to another place or mode, and
+    /// two at the start, where the first is half empty.
+    fresh: u32 = 2u32
     limiter: bm_audio_dsp_pro.LookaheadLimiter
     sound: Vec<f32>
     /// Where between two samples the next one played lies, when the rates do not divide.
     between: f64 = 0.0
     before: [f64; 3]
 }
+
+/// Mean square that everything is brought to before the volume, and the most a quiet signal is raised.
+const EVEN: f64 = 0.0037
+const RAISED: f64 = 2.0
 
 /// Bins of the narrow transform for a rate, so that at least 24 kHz come out.
 priv fn narrow_size(rate: f64, wide: u64) -> u64 {
@@ -100,8 +115,16 @@ pub fn Receiver.inner(r: Receiver) -> f64 { r.rate * r.narrow.hop().to_f64() / r
 /// Edges of the filter in Hz from the middle of the band.
 pub fn Receiver.edges(r: Receiver) -> (f64, f64) { let (a, b) = r.mode.edges(r.wide); (r.dial + a, r.dial + b) }
 
-pub fn Receiver.tune(mut r: Receiver, dial: f64) { r.dial = std.f64.clamp(dial, -0.5 * r.rate, 0.5 * r.rate) }
-pub fn Receiver.set_mode(mut r: Receiver, m: Mode) { r.mode = m; r.wide = m.width() }
+pub fn Receiver.tune(mut r: Receiver, dial: f64) {
+    let to = std.f64.clamp(dial, -0.5 * r.rate, 0.5 * r.rate)
+    if std.f64.abs(to - r.dial) > 0.5 * r.wide { r.fresh = std.num.max(r.fresh, 1u32) }
+    r.dial = to
+}
+pub fn Receiver.set_mode(mut r: Receiver, m: Mode) {
+    if m != r.mode { r.fresh = std.num.max(r.fresh, 1u32) }
+    r.mode = m
+    r.wide = m.width()
+}
 pub fn Receiver.set_wide(mut r: Receiver, wide: f64) { let (a, b) = r.mode.limits(); r.wide = std.f64.clamp(wide, a, b) }
 
 /// Set the filter for the dial. Bins are coarser than the dial, so the filter takes up the difference.
@@ -135,6 +158,11 @@ pub fn Receiver.hear(mut r: Receiver, re: [f64], im: [f64]) -> [f32] {
     let settle = 1.0 - std.f64.exp(-30.0 / inner)
     let attack = 1.0 - std.f64.exp(-1.0 / (0.003 * inner))
     let decay = 1.0 - std.f64.exp(-1.0 / ((if r.mode == .Am { 1.2 } else { 0.7 }) * inner))
+    let dull = 1.0 - std.f64.exp(-std.f64.TAU * 1500.0 / inner)
+    if r.fresh > 0u32 { r.settle(inner, shift, settle, attack, decay, dull) }
+    let rise = 1.0 - std.f64.exp(-1.0 / (0.1 * inner))
+    let slow = 1.0 - std.f64.exp(-1.0 / (0.5 * inner))
+    let fall = 1.0 - std.f64.exp(-1.0 / (1.5 * inner))
     for i in 0u64..r.re.len() {
         let x = r.re[i] * c - r.im[i] * s
         let y = r.re[i] * s + r.im[i] * c
@@ -143,30 +171,85 @@ pub fn Receiver.hear(mut r: Receiver, re: [f64], im: [f64]) -> [f32] {
         s = n
         let p = x * x + y * y
         sum += p
-        let out = 0.0f64
-        // The control holds the loudest it met for a while: the carrier in AM, the peaks elsewhere.
         let size = p.sqrt()
         r.step += size
         r.steps += 1u32
         if r.steps == 128u32 { r.strength.push(r.step / 128.0); r.step = 0.0; r.steps = 0u32 }
-        r.hold += (size - r.hold) * (if size > r.hold { attack } else { decay })
-        r.gain = std.f64.min(1.0 / std.f64.max(r.hold, 0.000_001), 30000.0)
-        match r.mode {
-            .Am => { r.carrier += (size - r.carrier) * settle; out = r.above_rumble((size - r.carrier) * r.gain * 0.55, inner) }
-            .Fm => {
-                out = std.f64.atan2(y * r.was.0 - x * r.was.1, x * r.was.0 + y * r.was.1) * inner / std.f64.TAU / 5000.0
-                r.was = (x, y)
-                out = r.above_rumble(out, inner)
-            }
-            // A steady tone sounds louder than speech with the same peaks.
-            .Morse => { out = x * r.gain * 0.17 }
-            _ => { out = x * r.gain * 0.42 }
-        }
-        r.play(out * r.volume, inner)
+        let out = r.detect(x, y, size, inner, settle, attack, decay)
+        let up = r.even(out, dull, rise, fall, slow) * r.volume
+        if r.fresh > 0u32 { up *= i.to_f64() / r.re.len().to_f64() }
+        r.play(up, inner)
     }
+    r.fresh = r.fresh.saturating_sub(1u32)
+    r.lost = if r.mode == .Am && r.carrier < 0.2 * r.hold { 4.0 } else { std.f64.max(0.0, r.lost - r.re.len().to_f64() / inner) }
     r.power = sum / r.re.len().to_f64()
     r.limiter.process_block(mut r.sound)
     r.sound.view_of()
+}
+
+/// One sample through the gain control and the detector of the mode. The control holds the loudest it met
+/// for a while: the carrier in AM, the peaks elsewhere.
+@inline(always)
+priv fn Receiver.detect(mut r: Receiver, x: f64, y: f64, size: f64, inner: f64, settle: f64, attack: f64, decay: f64) -> f64 {
+    r.hold += (size - r.hold) * (if size > r.hold { attack } else { decay })
+    r.gain = std.f64.min(1.0 / std.f64.max(r.hold, 0.000_001), 30000.0)
+    match r.mode {
+        .Am => { r.carrier += (size - r.carrier) * settle; r.above_rumble((size - r.carrier) * r.gain * 0.55, inner) }
+        .Fm => {
+            let v = std.f64.atan2(y * r.was.0 - x * r.was.1, x * r.was.0 + y * r.was.1) * inner / std.f64.TAU / 5000.0
+            r.was = (x, y)
+            r.above_rumble(v, inner)
+        }
+        // A steady tone sounds louder than speech with the same peaks.
+        .Morse => x * r.gain * 0.17,
+        _ => x * r.gain * 0.42,
+    }
+}
+
+/// Learn the levels of a new place from its first block before that is played, so that neither a burst nor
+/// a long quiet follows a jump.
+priv fn Receiver.settle(mut r: Receiver, inner: f64, shift: f64, settle: f64, attack: f64, decay: f64, dull: f64) {
+    let (sum, top) = (0.0f64, 0.0f64)
+    for i in 0u64..r.re.len() { let v = (r.re[i] * r.re[i] + r.im[i] * r.im[i]).sqrt(); sum += v; top = std.f64.max(top, v) }
+    r.carrier = sum / r.re.len().to_f64()
+    r.hold = if r.mode == .Am { r.carrier } else { top }
+    r.low1 = 0.0
+    r.low2 = 0.0
+    // Once for the gain control and once for the level it leads to.
+    let total = 0.0f64
+    for pass in 0u32..2u32 {
+        for i in 0u64..r.re.len() {
+            let (s, c) = std.f64.sin_cos(std.f64.TAU * std.f64.fract(shift * i.to_f64() / inner))
+            let (x, y) = (r.re[i] * c - r.im[i] * s, r.re[i] * s + r.im[i] * c)
+            let v = std.f64.clamp(r.detect(x, y, (x * x + y * y).sqrt(), inner, settle, attack, decay), -1.5, 1.5)
+            r.dull += (v - r.dull) * dull
+            let w = v + 0.58 * (v - r.dull)
+            if pass == 1u32 { total += w * w }
+        }
+    }
+    r.lost = 0.0
+    r.brief = total / r.re.len().to_f64()
+    r.loud = std.f64.max(r.brief, EVEN)
+    r.mean = r.loud
+}
+
+/// Bring every mode and channel to one loudness. The gain above follows the radio signal, and what a
+/// detector makes of the same strength differs by 15 dB: least from a carrier with speech, most from noise
+/// or several carriers at once. Treble counts for more, as it does to the ear.
+@inline(always)
+priv fn Receiver.even(mut r: Receiver, v: f64, dull: f64, rise: f64, fall: f64, slow: f64) -> f64 {
+    // A carrier that comes up all at once is no reason to stay quiet for long.
+    let v = std.f64.clamp(v, -1.5, 1.5)
+    r.dull += (v - r.dull) * dull
+    let w = v + 0.58 * (v - r.dull)
+    r.brief += (w * w - r.brief) * rise
+    r.loud += (r.brief - r.loud) * (if r.brief > r.loud { rise } else { fall })
+    r.mean += (r.brief - r.mean) * (if r.brief > r.mean { slow } else { fall })
+    // The held value is the mean for what never changes, noise and whistles, and lies above it for speech and
+    // music. So those come out a little louder than an empty channel. A sudden rise does not wait.
+    let even = r.mean / std.f64.max(r.loud, 0.000_000_001)
+    let level = std.f64.max(r.mean * even * even, r.brief * (if r.lost > 0.0 { 0.95 } else { 0.55 }))
+    v * std.f64.min(RAISED, (EVEN / std.f64.max(level, 0.000_000_001)).sqrt())
 }
 
 /// Take away what lies below speech: fading and drift, which the detectors turn into rumble. Two poles at
