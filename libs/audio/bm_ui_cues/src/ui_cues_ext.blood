@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: MIT
+namespace bm_ui_cues
+
+/// Minimum tempo in BPM matching the broadcast storyboard timeline.
+pub const MIN_BPM: f64 = 20.0f64
+/// Maximum tempo in BPM matching the broadcast storyboard timeline.
+pub const MAX_BPM: f64 = 300.0f64
+/// Maximum subdivision count per beat.
+pub const MAX_BEAT_SUBDIV: u32 = 16u32
+/// Maximum beats per bar accepted by beat-track rendering.
+pub const MAX_BEATS_PER_BAR: u32 = 32u32
+/// Maximum beat-track or cue-mix duration in milliseconds (`60 s`).
+pub const MAX_BEAT_TRACK_DURATION_MS: u32 = 60_000u32
+/// Maximum synthesized beat or subdivision steps per beat track.
+pub const MAX_BEAT_STEPS: u64 = 8192u64
+/// Maximum cue events allowed in a single `mix_cue_events_wav` call.
+pub const MAX_CUE_EVENTS: u64 = 256u64
+/// Hard post-limiter peak ceiling for broadcast stems and beat tracks.
+pub const BROADCAST_PEAK_CEILING: f32 = 0.95f32
+
+priv const BC_LIMITER_KNEE: f32 = 0.80f32
+priv const BC_LIMITER_HEADROOM: f32 = 0.15f32
+priv const MAX_BROADCAST_FRAMES: u64 = 5_760_000u64
+priv const FNV1A64_OFFSET: u64 = 14_695_981_039_346_656_037u64
+priv const FNV1A64_PRIME: u64 = 1_099_511_628_211u64
+
+/// Procedural broadcast audio cues aligned to storyboard chapters, lower-thirds, alerts, and cuts.
+@derive(Copy, Eq, Show)
+pub enum BroadcastCueKind {
+    CountdownPip { downbeat: bool },
+    LowerThirdWhoosh,
+    AlertChime,
+    TransitionTick,
+}
+
+/// Fail-closed error variants returned by broadcast cue synthesis, beat-track rendering, and mixing.
+@derive(Copy, Eq, Show)
+pub enum BroadcastCueError {
+    InvalidSampleRate,
+    InvalidGain,
+    InvalidBrightness,
+    InvalidPan,
+    InvalidBpm,
+    InvalidSubdiv,
+    InvalidBeatsPerBar,
+    InvalidDuration,
+    InvalidChannels,
+    InvalidOffset,
+    TooManyEvents,
+    TooManySteps,
+    DataTooLarge,
+    InvalidAudio,
+}
+
+/// Configuration for deterministic BPM-aligned beat-track synthesis.
+@derive(Copy)
+pub struct BeatTrackSpec {
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bpm: f64,
+    pub duration_ms: u32,
+    pub beats_per_bar: u32,
+    pub subdiv: u32,
+    pub gain: f32,
+    pub brightness: f32,
+}
+
+/// A single timed broadcast cue event for `mix_cue_events_wav`.
+@derive(Copy)
+pub struct BroadcastCueEvent {
+    pub offset_ms: u32,
+    pub kind: BroadcastCueKind,
+    pub gain: f32,
+}
+
+/// Mixed broadcast RIFF/WAVE output paired with peak/RMS loudness metrics and an FNV-1a digest.
+pub struct MixedCueWav {
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub frames: u64,
+    pub peak_abs: f32,
+    pub rms_db: f32,
+    pub digest_fnv1a64: u64,
+    pub wav_bytes: Vec<u8>,
+}
+
+/// Returns a canonical snake_case label for `kind`.
+pub fn BroadcastCueKind.name(kind: BroadcastCueKind) -> str {
+    match kind {
+        .CountdownPip { downbeat } => if downbeat { "countdown_pip_downbeat" } else { "countdown_pip" },
+        .LowerThirdWhoosh => "lower_third_whoosh",
+        .AlertChime => "alert_chime",
+        .TransitionTick => "transition_tick",
+    }
+}
+
+/// Returns the nominal duration in milliseconds for `kind`.
+pub fn BroadcastCueKind.duration_ms(kind: BroadcastCueKind) -> u32 {
+    match kind {
+        .CountdownPip { downbeat } => if downbeat { 95u32 } else { 70u32 },
+        .LowerThirdWhoosh => 340u32,
+        .AlertChime => 260u32,
+        .TransitionTick => 24u32,
+    }
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn BroadcastCueError.as_str(err: BroadcastCueError) -> str {
+    match err {
+        .InvalidSampleRate => "invalid_sample_rate",
+        .InvalidGain => "invalid_gain",
+        .InvalidBrightness => "invalid_brightness",
+        .InvalidPan => "invalid_pan",
+        .InvalidBpm => "invalid_bpm",
+        .InvalidSubdiv => "invalid_subdiv",
+        .InvalidBeatsPerBar => "invalid_beats_per_bar",
+        .InvalidDuration => "invalid_duration",
+        .InvalidChannels => "invalid_channels",
+        .InvalidOffset => "invalid_offset",
+        .TooManyEvents => "too_many_events",
+        .TooManySteps => "too_many_steps",
+        .DataTooLarge => "data_too_large",
+        .InvalidAudio => "invalid_audio",
+    }
+}
+
+/// Constructs a default 4/4 mono-or-stereo beat-track spec (`48 kHz`, stereo, `subdiv = 1`).
+pub fn BeatTrackSpec.default_at(bpm: f64, duration_ms: u32) -> BeatTrackSpec {
+    BeatTrackSpec {
+        sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+        channels: 2u16,
+        bpm: bpm,
+        duration_ms: duration_ms,
+        beats_per_bar: 4u32,
+        subdiv: 1u32,
+        gain: DEFAULT_GAIN,
+        brightness: DEFAULT_BRIGHTNESS,
+    }
+}
+
+/// Constructs a `BroadcastCueEvent` at `offset_ms` with gain in `[0.0, 1.0]`.
+pub fn BroadcastCueEvent.new(offset_ms: u32, kind: BroadcastCueKind, gain: f32) -> BroadcastCueEvent {
+    BroadcastCueEvent {
+        offset_ms: offset_ms,
+        kind: kind,
+        gain: gain,
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a digest over `bytes`.
+pub fn fnv1a_64_bytes(bytes: Vec<u8>) -> u64 {
+    let h = FNV1A64_OFFSET
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(FNV1A64_PRIME)
+    }
+    h
+}
+
+priv fn map_cue_error(err: CueError) -> BroadcastCueError {
+    match err {
+        .InvalidSampleRate => .InvalidSampleRate,
+        .InvalidGain => .InvalidGain,
+        .InvalidBrightness => .InvalidBrightness,
+        .InvalidPan => .InvalidPan,
+        .InvalidAudio => .InvalidAudio,
+        .InvalidChannels => .InvalidChannels,
+        .DataTooLarge => .DataTooLarge,
+    }
+}
+
+priv fn broadcast_soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    let ax = std.f32.abs(x)
+    if ax <= BC_LIMITER_KNEE {
+        return x
+    }
+    let excess = ax - BC_LIMITER_KNEE
+    let shaped = BC_LIMITER_KNEE + BC_LIMITER_HEADROOM * (excess / (BC_LIMITER_HEADROOM + excess))
+    let limited = if x < 0.0f32 { -shaped } else { shaped }
+    clamp_f32(limited, -BROADCAST_PEAK_CEILING, BROADCAST_PEAK_CEILING)
+}
+
+priv fn validate_broadcast_cue_spec(spec: CueSpec) -> Result<u64, BroadcastCueError> {
+    match validate_spec(spec) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(map_cue_error(e)),
+    }
+}
+
+priv fn validate_track_window(sample_rate_hz: u32, channels: u16, duration_ms: u32) -> Result<u64, BroadcastCueError> {
+    if sample_rate_hz < MIN_SAMPLE_RATE_HZ || sample_rate_hz > MAX_SAMPLE_RATE_HZ {
+        return .Err(.InvalidSampleRate)
+    }
+    if channels != 1u16 && channels != 2u16 {
+        return .Err(.InvalidChannels)
+    }
+    if duration_ms == 0u32 || duration_ms > MAX_BEAT_TRACK_DURATION_MS {
+        return .Err(.InvalidDuration)
+    }
+    let frames_f = std.f64.round(duration_ms.to_f64() * 0.001f64 * sample_rate_hz.to_f64())
+    if !std.f64.is_finite(frames_f) || frames_f < 1.0f64 {
+        return .Err(.InvalidDuration)
+    }
+    let frames = frames_f.to_u64()
+    if frames > MAX_BROADCAST_FRAMES {
+        return .Err(.DataTooLarge)
+    }
+    let data_bytes = frames * channels.to_u64() * 2u64
+    if data_bytes > MAX_WAV_DATA_BYTES {
+        return .Err(.DataTooLarge)
+    }
+    .Ok(frames)
+}
+
+priv fn validate_beat_track_spec(spec: BeatTrackSpec) -> Result<u64, BroadcastCueError> {
+    let frames = validate_track_window(spec.sample_rate_hz, spec.channels, spec.duration_ms)?
+    if !std.f64.is_finite(spec.bpm) || spec.bpm < MIN_BPM || spec.bpm > MAX_BPM {
+        return .Err(.InvalidBpm)
+    }
+    if spec.beats_per_bar == 0u32 || spec.beats_per_bar > MAX_BEATS_PER_BAR {
+        return .Err(.InvalidBeatsPerBar)
+    }
+    if spec.subdiv == 0u32 || spec.subdiv > MAX_BEAT_SUBDIV {
+        return .Err(.InvalidSubdiv)
+    }
+    if !std.f32.is_finite(spec.gain) || spec.gain < 0.0f32 || spec.gain > 1.0f32 {
+        return .Err(.InvalidGain)
+    }
+    if !std.f32.is_finite(spec.brightness) || spec.brightness < 0.0f32 || spec.brightness > 1.0f32 {
+        return .Err(.InvalidBrightness)
+    }
+    .Ok(frames)
+}
+
+priv fn zero_vec_f32(len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(len)
+    for _ in 0u64..len {
+        out.push(0.0f32)
+    }
+    out
+}
+
+priv fn normalize_mono(mut mono: Vec<f32>, target_peak: f32) {
+    let peak = 0.0f32
+    for i in 0u64..mono.len() {
+        let a = std.f32.abs(mono[i])
+        if std.f32.is_finite(a) && a > peak {
+            peak = a
+        }
+    }
+    if peak <= 1.0e-5f32 {
+        return
+    }
+    let scale = target_peak / peak
+    for i in 0u64..mono.len() {
+        let v = mono[i] * scale
+        mono[i] = if std.f32.is_finite(v) { v } else { 0.0f32 }
+    }
+}
+
+priv fn apply_tail_fade(mut mono: Vec<f32>, sr: f32) {
+    let frames = mono.len()
+    if frames < 2u64 {
+        return
+    }
+    let raw = std.f32.floor(sr * 0.004f32).to_u64()
+    let max_fade = frames / 4u64
+    let fade = if raw < 2u64 {
+        2u64
+    } else if raw > max_fade {
+        max_fade
+    } else {
+        raw
+    }
+    if fade <= 1u64 {
+        mono[frames - 1u64] = 0.0f32
+        return
+    }
+    let denom = fade.to_f32()
+    let start = frames - fade
+    for j in 0u64..fade {
+        let idx = start + j
+        let rem = (frames - 1u64 - idx).to_f32()
+        let w = 0.5f32 * (1.0f32 - std.f32.cos(PI_F32 * (rem / denom)))
+        mono[idx] = mono[idx] * w
+    }
+}
+
+priv fn render_countdown_pip_raw(downbeat: bool, sr: f32, brightness: f32) -> Vec<f32> {
+    let dur_ms = if downbeat { 95.0f64 } else { 70.0f64 }
+    let raw_frames = std.f64.round(dur_ms * 0.001f64 * sr.to_f64()).to_u64()
+    let frames = if raw_frames < 16u64 { 16u64 } else { raw_frames }
+    let mono = zero_vec_f32(frames)
+    let f1 = if downbeat { 1318.51f32 } else { 659.25f32 }
+    let f2 = f1 * 2.0f32
+    let p2_amp = (if downbeat { 0.18f32 } else { 0.12f32 }) * (0.4f32 + 0.8f32 * brightness)
+    let g1 = nyquist_gain(f1, sr)
+    let g2 = nyquist_gain(f2, sr)
+    let atk_s = 0.0025f32
+    let dec_s = if downbeat { 0.034f32 } else { 0.024f32 }
+    let inv_sr = 1.0f32 / sr
+    let ph1 = 0.0f32
+    let ph2 = 0.0f32
+    for i in 0u64..frames {
+        let dt = i.to_f32() * inv_sr
+        let atk = if dt < atk_s { 0.5f32 * (1.0f32 - std.f32.cos(PI_F32 * (dt / atk_s))) } else { 1.0f32 }
+        let d_t = if dt > atk_s { dt - atk_s } else { 0.0f32 }
+        let env1 = atk * std.f32.exp(-d_t / dec_s)
+        let env2 = atk * std.f32.exp(-d_t / (dec_s * 0.65f32))
+        ph1 = ph1 + TAU_F32 * f1 * inv_sr
+        if ph1 >= TAU_F32 { ph1 = ph1 - TAU_F32 }
+        ph2 = ph2 + TAU_F32 * f2 * inv_sr
+        if ph2 >= TAU_F32 { ph2 = ph2 - TAU_F32 }
+        mono[i] = std.f32.sin(ph1) * g1 * env1 + std.f32.sin(ph2) * p2_amp * g2 * env2
+    }
+    apply_boundary_fades(mut mono, sr)
+    normalize_mono(mut mono, if downbeat { 0.88f32 } else { 0.68f32 })
+    mono
+}
+
+priv fn render_lower_third_whoosh_raw(sr: f32, brightness: f32) -> Vec<f32> {
+    let raw_frames = std.f64.round(0.340f64 * sr.to_f64()).to_u64()
+    let frames = if raw_frames < 32u64 { 32u64 } else { raw_frames }
+    let mono = zero_vec_f32(frames)
+    let inv_sr = 1.0f32 / sr
+    let denom = if frames > 1u64 { (frames - 1u64).to_f32() } else { 1.0f32 }
+    let rng = 0x71b3_c401u32
+    let lp_state = 0.0f32
+    let hp_state = 0.0f32
+    let prev_lp = 0.0f32
+    let sub_start = std.f64.round(0.036f64 * sr.to_f64()).to_u64()
+    let sub_ph = 0.0f32
+
+    for i in 0u64..frames {
+        let u = i.to_f32() / denom
+        let bell = std.f32.exp(-((u - 0.36f32) * (u - 0.36f32)) / 0.085f32)
+        let center_hz = 280.0f32 + 1950.0f32 * bell * (0.65f32 + 0.55f32 * brightness)
+        let lp_hz = clamp_f32(center_hz * 1.45f32, 220.0f32, sr * 0.44f32)
+        let hp_hz = clamp_f32(center_hz * 0.42f32, 80.0f32, lp_hz * 0.85f32)
+        let lp_alpha = clamp_f32(TAU_F32 * lp_hz / (TAU_F32 * lp_hz + sr), 0.01f32, 0.95f32)
+        let hp_alpha = clamp_f32(sr / (TAU_F32 * hp_hz + sr), 0.05f32, 0.995f32)
+
+        rng = xorshift32_next(rng)
+        let white = ((rng >> 8u32).to_f32() * (1.0f32 / 8388608.0f32)) - 1.0f32
+        lp_state = lp_state + lp_alpha * (white - lp_state)
+        hp_state = hp_alpha * (hp_state + lp_state - prev_lp)
+        prev_lp = lp_state
+
+        let rise = if u < 0.14f32 { 0.5f32 * (1.0f32 - std.f32.cos(PI_F32 * (u / 0.14f32))) } else { 1.0f32 }
+        let sig = hp_state * (0.65f32 + 0.45f32 * brightness) * bell * rise
+
+        if i >= sub_start {
+            let dt = (i - sub_start).to_f32() * inv_sr
+            let atk = if dt < 0.007f32 { 0.5f32 * (1.0f32 - std.f32.cos(PI_F32 * (dt / 0.007f32))) } else { 1.0f32 }
+            let d_t = if dt > 0.007f32 { dt - 0.007f32 } else { 0.0f32 }
+            let s_env = atk * std.f32.exp(-d_t / 0.088f32)
+            let sf = 48.0f32 + 64.0f32 * std.f32.exp(-dt / 0.028f32)
+            sub_ph = sub_ph + TAU_F32 * sf * inv_sr
+            if sub_ph >= TAU_F32 { sub_ph = sub_ph - TAU_F32 }
+            sig = sig + std.f32.sin(sub_ph) * 0.58f32 * nyquist_gain(sf, sr) * s_env
+        }
+        mono[i] = sig
+    }
+    apply_boundary_fades(mut mono, sr)
+    normalize_mono(mut mono, 0.85f32)
+    mono
+}
+
+priv fn render_alert_chime_raw(sr: f32, brightness: f32) -> Vec<f32> {
+    let raw_frames = std.f64.round(0.260f64 * sr.to_f64()).to_u64()
+    let frames = if raw_frames < 32u64 { 32u64 } else { raw_frames }
+    let mono = zero_vec_f32(frames)
+    let layers: Vec<CueLayer> = Vec.with_capacity<CueLayer>(2u64)
+    layers.push(layer_preset(
+        0.0f32, 4.0f32, 52.0f32, 0.78f32,
+        587.33f32, 587.33f32, 20.0f32,
+        1.4983f32, 0.42f32, 0.78f32,
+        2.0f32, 0.16f32, 0.55f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.02f32, 4.0f32, 5200.0f32, 1600.0f32,
+    ))
+    layers.push(layer_preset(
+        112.0f32, 4.0f32, 68.0f32, 0.86f32,
+        783.99f32, 783.99f32, 20.0f32,
+        1.4983f32, 0.45f32, 0.80f32,
+        2.0f32, 0.18f32, 0.58f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.02f32, 4.0f32, 5800.0f32, 1900.0f32,
+    ))
+    render_layer_into(mut mono, layers[0u64], sr, brightness, 0x71b3_c402u32)
+    render_layer_into(mut mono, layers[1u64], sr, brightness, 0x71b3_c403u32)
+    apply_boundary_fades(mut mono, sr)
+    normalize_mono(mut mono, 0.84f32)
+    mono
+}
+
+priv fn render_transition_tick_raw(sr: f32, brightness: f32) -> Vec<f32> {
+    let raw_frames = std.f64.round(0.024f64 * sr.to_f64()).to_u64()
+    let frames = if raw_frames < 16u64 { 16u64 } else { raw_frames }
+    let mono = zero_vec_f32(frames)
+    let l1 = layer_preset(
+        0.0f32, 0.35f32, 3.6f32, 0.82f32,
+        3100.0f32, 1450.0f32, 1.4f32,
+        2.0f32, 0.18f32, 0.52f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.26f32, 2.0f32, 6800.0f32, 2000.0f32,
+    )
+    let l2 = layer_preset(
+        0.6f32, 0.45f32, 5.0f32, 0.30f32,
+        780.0f32, 620.0f32, 3.5f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 1.0f32, 2000.0f32, 500.0f32,
+    )
+    render_layer_into(mut mono, l1, sr, brightness, 0x71b3_c404u32)
+    render_layer_into(mut mono, l2, sr, brightness, 0x71b3_c405u32)
+    apply_boundary_fades(mut mono, sr)
+    normalize_mono(mut mono, 0.78f32)
+    mono
+}
+
+priv fn render_broadcast_mono_raw(kind: BroadcastCueKind, sr: f32, brightness: f32) -> Vec<f32> {
+    match kind {
+        .CountdownPip { downbeat } => render_countdown_pip_raw(downbeat, sr, brightness),
+        .LowerThirdWhoosh => render_lower_third_whoosh_raw(sr, brightness),
+        .AlertChime => render_alert_chime_raw(sr, brightness),
+        .TransitionTick => render_transition_tick_raw(sr, brightness),
+    }
+}
+
+priv fn finish_mono_to_pcm(
+    mono: Vec<f32>,
+    channels: u16,
+    frames: u64,
+) -> (Vec<f32>, f32, f32) {
+    let ch = channels.to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * ch)
+    let peak_abs = 0.0f32
+    let sum_sq = 0.0f64
+    for i in 0u64..frames {
+        let s = broadcast_soft_limit(mono[i])
+        let a = std.f32.abs(s)
+        if a > peak_abs { peak_abs = a }
+        if channels == 2u16 {
+            out.push(s)
+            out.push(s)
+            sum_sq = sum_sq + 2.0f64 * (s.to_f64() * s.to_f64())
+        } else {
+            out.push(s)
+            sum_sq = sum_sq + (s.to_f64() * s.to_f64())
+        }
+    }
+    let denom = (frames * ch).to_f64()
+    let rms = std.f32.sqrt((sum_sq / denom).to_f32())
+    let rms_db = if rms <= 1.0e-6f32 {
+        MIN_RMS_DB
+    } else {
+        clamp_f32(std.f32.ln(rms) * DB_SCALE_AMP, MIN_RMS_DB, 0.0f32)
+    }
+    (out, peak_abs, rms_db)
+}
+
+priv fn mix_stem_into(mut dst: Vec<f32>, src: Vec<f32>, start_frame: u64, gain: f32) {
+    let dst_len = dst.len()
+    if start_frame >= dst_len || gain == 0.0f32 {
+        return
+    }
+    let avail = dst_len - start_frame
+    let copy_len = if src.len() < avail { src.len() } else { avail }
+    for i in 0u64..copy_len {
+        let s = src[i]
+        if std.f32.is_finite(s) {
+            dst[start_frame + i] = dst[start_frame + i] + s * gain
+        }
+    }
+}
+
+priv fn render_beat_track_mono(spec: BeatTrackSpec, frames: u64) -> Result<Vec<f32>, BroadcastCueError> {
+    let sr = spec.sample_rate_hz.to_f32()
+    let mono = zero_vec_f32(frames)
+    let step_frames_f = (60.0f64 / (spec.bpm * spec.subdiv.to_f64())) * spec.sample_rate_hz.to_f64()
+    if !std.f64.is_finite(step_frames_f) || step_frames_f < 1.0f64 {
+        return .Err(.InvalidBpm)
+    }
+    let est_steps = std.f64.ceil(frames.to_f64() / step_frames_f)
+    if !std.f64.is_finite(est_steps) || est_steps > MAX_BEAT_STEPS.to_f64() {
+        return .Err(.TooManySteps)
+    }
+
+    let downbeat_stem = render_countdown_pip_raw(true, sr, spec.brightness)
+    let beat_stem = render_countdown_pip_raw(false, sr, spec.brightness)
+    let subdiv_stem = render_transition_tick_raw(sr, spec.brightness)
+    let bar_steps = spec.beats_per_bar.to_u64() * spec.subdiv.to_u64()
+    let beat_steps = spec.subdiv.to_u64()
+
+    let step = 0u64
+    while step < MAX_BEAT_STEPS {
+        let start_f = std.f64.round(step.to_f64() * step_frames_f)
+        if !std.f64.is_finite(start_f) || start_f < 0.0f64 {
+            return .Err(.InvalidBpm)
+        }
+        let start_frame = start_f.to_u64()
+        if start_frame >= frames {
+            break
+        }
+        if step % bar_steps == 0u64 {
+            mix_stem_into(mut mono, downbeat_stem, start_frame, 1.0f32)
+        } else if step % beat_steps == 0u64 {
+            mix_stem_into(mut mono, beat_stem, start_frame, 0.62f32)
+        } else {
+            mix_stem_into(mut mono, subdiv_stem, start_frame, 0.30f32)
+        }
+        step = step + 1u64
+    }
+
+    for i in 0u64..frames {
+        mono[i] = mono[i] * spec.gain
+    }
+    apply_tail_fade(mut mono, sr)
+    .Ok(mono)
+}
+
+/// Synthesizes a broadcast cue stem into a mono PCM f32 buffer capped at `<= 0.95` peak.
+pub fn synthesize_broadcast_cue_mono(kind: BroadcastCueKind, spec: CueSpec) -> Result<Vec<f32>, BroadcastCueError> {
+    let _ = validate_broadcast_cue_spec(spec)?
+    let mono = render_broadcast_mono_raw(kind, spec.sample_rate_hz.to_f32(), spec.brightness)
+    for i in 0u64..mono.len() {
+        mono[i] = broadcast_soft_limit(mono[i] * spec.gain)
+    }
+    .Ok(mono)
+}
+
+/// Synthesizes a broadcast cue stem into a stereo interleaved `CueAudio` buffer capped at `<= 0.95` peak.
+pub fn synthesize_broadcast_cue(kind: BroadcastCueKind, spec: CueSpec) -> Result<CueAudio, BroadcastCueError> {
+    let _ = validate_broadcast_cue_spec(spec)?
+    let mono = render_broadcast_mono_raw(kind, spec.sample_rate_hz.to_f32(), spec.brightness)
+    let frames = mono.len()
+    let samples: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+
+    let angle = (spec.stereo_pan + 1.0f32) * (PI_F32 * 0.25f32)
+    let pan_l = if spec.stereo_pan >= 1.0f32 { 0.0f32 } else if spec.stereo_pan <= -1.0f32 { 1.0f32 } else { std.f32.cos(angle) }
+    let pan_r = if spec.stereo_pan <= -1.0f32 { 0.0f32 } else if spec.stereo_pan >= 1.0f32 { 1.0f32 } else { std.f32.sin(angle) }
+
+    let peak_abs = 0.0f32
+    let sum_sq = 0.0f64
+    for i in 0u64..frames {
+        let m = mono[i] * spec.gain
+        let l = broadcast_soft_limit(m * pan_l)
+        let r = broadcast_soft_limit(m * pan_r)
+        samples.push(l)
+        samples.push(r)
+        let al = std.f32.abs(l)
+        let ar = std.f32.abs(r)
+        if al > peak_abs { peak_abs = al }
+        if ar > peak_abs { peak_abs = ar }
+        sum_sq = sum_sq + (l.to_f64() * l.to_f64()) + (r.to_f64() * r.to_f64())
+    }
+
+    let rms = std.f32.sqrt((sum_sq / (frames * 2u64).to_f64()).to_f32())
+    let rms_db = if rms <= 1.0e-6f32 {
+        MIN_RMS_DB
+    } else {
+        clamp_f32(std.f32.ln(rms) * DB_SCALE_AMP, MIN_RMS_DB, 0.0f32)
+    }
+
+    .Ok(CueAudio {
+        kind: .ProgressStep,
+        sample_rate_hz: spec.sample_rate_hz,
+        channels: 2u16,
+        frames: frames,
+        samples: move samples,
+        peak_abs: peak_abs,
+        rms_db: rms_db,
+    })
+}
+
+/// Renders a deterministic mono or stereo interleaved PCM f32 beat track aligned to `spec.bpm`.
+pub fn render_beat_track_pcm(spec: BeatTrackSpec) -> Result<Vec<f32>, BroadcastCueError> {
+    let frames = validate_beat_track_spec(spec)?
+    let mono = render_beat_track_mono(spec, frames)?
+    let (pcm, _, _) = finish_mono_to_pcm(mono, spec.channels, frames)
+    .Ok(pcm)
+}
+
+/// Renders a deterministic RIFF/WAVE PCM16 beat track aligned to `spec.bpm`.
+pub fn render_beat_track_wav(spec: BeatTrackSpec) -> Result<Vec<u8>, BroadcastCueError> {
+    let frames = validate_beat_track_spec(spec)?
+    let mono = render_beat_track_mono(spec, frames)?
+    let (pcm, peak_abs, rms_db) = finish_mono_to_pcm(mono, spec.channels, frames)
+    let audio = CueAudio {
+        kind: .ProgressStep,
+        sample_rate_hz: spec.sample_rate_hz,
+        channels: spec.channels,
+        frames: frames,
+        samples: move pcm,
+        peak_abs: peak_abs,
+        rms_db: rms_db,
+    }
+    match encode_wav_pcm16(audio) {
+        .Ok(wav) => .Ok(wav),
+        .Err(e) => .Err(map_cue_error(e)),
+    }
+}
+
+/// Mixes up to `MAX_CUE_EVENTS` timed broadcast cues onto a silent or beat-track bed and encodes WAV + FNV-1a digest.
+pub fn mix_cue_events_wav(
+    sample_rate_hz: u32,
+    channels: u16,
+    duration_ms: u32,
+    bed: Option<BeatTrackSpec>,
+    events: Vec<BroadcastCueEvent>,
+) -> Result<MixedCueWav, BroadcastCueError> {
+    let frames = validate_track_window(sample_rate_hz, channels, duration_ms)?
+    if events.len() > MAX_CUE_EVENTS {
+        return .Err(.TooManyEvents)
+    }
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.offset_ms >= duration_ms {
+            return .Err(.InvalidOffset)
+        }
+        if !std.f32.is_finite(ev.gain) || ev.gain < 0.0f32 || ev.gain > 1.0f32 {
+            return .Err(.InvalidGain)
+        }
+    }
+
+    let mono = match bed {
+        .None => zero_vec_f32(frames),
+        .Some(b) => {
+            let _ = validate_beat_track_spec(b)?
+            if b.sample_rate_hz != sample_rate_hz {
+                return .Err(.InvalidSampleRate)
+            }
+            if b.channels != channels {
+                return .Err(.InvalidChannels)
+            }
+            if b.duration_ms != duration_ms {
+                return .Err(.InvalidDuration)
+            }
+            render_beat_track_mono(b, frames)?
+        },
+    }
+
+    let sr = sample_rate_hz.to_f32()
+    let has_downbeat = false
+    let has_beat = false
+    let has_whoosh = false
+    let has_chime = false
+    let has_tick = false
+    let s_downbeat: Vec<f32> = []
+    let s_beat: Vec<f32> = []
+    let s_whoosh: Vec<f32> = []
+    let s_chime: Vec<f32> = []
+    let s_tick: Vec<f32> = []
+
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        let start_frame = std.f64.round(ev.offset_ms.to_f64() * 0.001f64 * sample_rate_hz.to_f64()).to_u64()
+        match ev.kind {
+            .CountdownPip { downbeat } => {
+                if downbeat {
+                    if !has_downbeat {
+                        s_downbeat = render_countdown_pip_raw(true, sr, DEFAULT_BRIGHTNESS)
+                        has_downbeat = true
+                    }
+                    mix_stem_into(mut mono, s_downbeat, start_frame, ev.gain)
+                } else {
+                    if !has_beat {
+                        s_beat = render_countdown_pip_raw(false, sr, DEFAULT_BRIGHTNESS)
+                        has_beat = true
+                    }
+                    mix_stem_into(mut mono, s_beat, start_frame, ev.gain)
+                }
+            },
+            .LowerThirdWhoosh => {
+                if !has_whoosh {
+                    s_whoosh = render_lower_third_whoosh_raw(sr, DEFAULT_BRIGHTNESS)
+                    has_whoosh = true
+                }
+                mix_stem_into(mut mono, s_whoosh, start_frame, ev.gain)
+            },
+            .AlertChime => {
+                if !has_chime {
+                    s_chime = render_alert_chime_raw(sr, DEFAULT_BRIGHTNESS)
+                    has_chime = true
+                }
+                mix_stem_into(mut mono, s_chime, start_frame, ev.gain)
+            },
+            .TransitionTick => {
+                if !has_tick {
+                    s_tick = render_transition_tick_raw(sr, DEFAULT_BRIGHTNESS)
+                    has_tick = true
+                }
+                mix_stem_into(mut mono, s_tick, start_frame, ev.gain)
+            },
+        }
+    }
+
+    if frames > 0u64 && std.f32.abs(mono[frames - 1u64]) > 1.0e-4f32 {
+        apply_tail_fade(mut mono, sr)
+    }
+
+    let (pcm, peak_abs, rms_db) = finish_mono_to_pcm(mono, channels, frames)
+    let audio = CueAudio {
+        kind: .ProgressStep,
+        sample_rate_hz: sample_rate_hz,
+        channels: channels,
+        frames: frames,
+        samples: move pcm,
+        peak_abs: peak_abs,
+        rms_db: rms_db,
+    }
+    let wav = match encode_wav_pcm16(audio) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(map_cue_error(e)) },
+    }
+    let digest = fnv1a_64_bytes(wav)
+    .Ok(MixedCueWav {
+        sample_rate_hz: sample_rate_hz,
+        channels: channels,
+        frames: frames,
+        peak_abs: peak_abs,
+        rms_db: rms_db,
+        digest_fnv1a64: digest,
+        wav_bytes: move wav,
+    })
+}

@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+namespace bm_ui_cues
+
+priv fn ext_read_u16_le(buf: Vec<u8>, off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn ext_read_u32_le(buf: Vec<u8>, off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ext_slice_energy(buf: Vec<f32>, start: u64, end: u64) -> f64 {
+    let e = 0.0f64
+    let hi = if end < buf.len() { end } else { buf.len() }
+    for i in start..hi {
+        let s = buf[i].to_f64()
+        e = e + s * s
+    }
+    e
+}
+
+priv fn ext_zcr(buf: Vec<f32>) -> f32 {
+    let n = buf.len()
+    if n < 2u64 {
+        return 0.0f32
+    }
+    let crossings = 0u64
+    for i in 1u64..n {
+        let p = buf[i - 1u64]
+        let x = buf[i]
+        if (p < 0.0f32 && x >= 0.0f32) || (p >= 0.0f32 && x < 0.0f32) {
+            crossings = crossings + 1u64
+        }
+    }
+    crossings.to_f32() / n.to_f32()
+}
+
+test "broadcast cues synthesize cleanly with headroom <= 0.951 and downbeat pitch contrast" {
+    let spec = CueSpec.new(48000u32, 1.0f32, 0.5f32, 0.0f32)
+    let kinds: [BroadcastCueKind; 5] = [
+        .CountdownPip { downbeat: true },
+        .CountdownPip { downbeat: false },
+        .LowerThirdWhoosh,
+        .AlertChime,
+        .TransitionTick,
+    ]
+    for k in 0u64..5u64 {
+        let audio = match synthesize_broadcast_cue(kinds[k], spec) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert audio.channels == 2u16
+        assert audio.frames >= 16u64
+        assert audio.samples.len() == audio.frames * 2u64
+        assert std.f32.is_finite(audio.peak_abs)
+        assert audio.peak_abs > 0.05f32 && audio.peak_abs <= 0.951f32
+        assert std.f32.is_finite(audio.rms_db)
+        for i in 0u64..audio.samples.len() {
+            assert std.f32.is_finite(audio.samples[i])
+            assert std.f32.abs(audio.samples[i]) <= 0.951f32
+        }
+    }
+
+    let down = match synthesize_broadcast_cue_mono(.CountdownPip { downbeat: true }, spec) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let beat = match synthesize_broadcast_cue_mono(.CountdownPip { downbeat: false }, spec) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    assert ext_zcr(down) > ext_zcr(beat) * 1.5f32
+    assert ext_slice_energy(down, 0u64, down.len()) > ext_slice_energy(beat, 0u64, beat.len()) * 1.5f64
+}
+
+test "beat track RIFF/WAV header, determinism, downbeat accent energy, and soft limiter headroom" {
+    let spec = BeatTrackSpec {
+        sample_rate_hz: 16000u32,
+        channels: 1u16,
+        bpm: 120.0f64,
+        duration_ms: 2000u32,
+        beats_per_bar: 4u32,
+        subdiv: 2u32,
+        gain: 1.0f32,
+        brightness: 0.5f32,
+    }
+    let pcm = match render_beat_track_pcm(spec) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert pcm.len() == 32000u64
+    let peak = 0.0f32
+    for i in 0u64..pcm.len() {
+        assert std.f32.is_finite(pcm[i])
+        let a = std.f32.abs(pcm[i])
+        assert a <= 0.951f32
+        if a > peak { peak = a }
+    }
+    assert peak > 0.3f32
+
+    // Beat 1 downbeat (0..1600) has strictly higher energy than beat 2 (8000..9600) and subdiv (4000..5600).
+    let e_down = ext_slice_energy(pcm, 0u64, 1600u64)
+    let e_beat = ext_slice_energy(pcm, 8000u64, 9600u64)
+    let e_sub = ext_slice_energy(pcm, 4000u64, 5600u64)
+    assert e_down > e_beat * 1.8f64
+    assert e_beat > e_sub * 2.0f64
+
+    let w1 = match render_beat_track_wav(spec) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let w2 = match render_beat_track_wav(spec) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let expected_data = 32000u32 * 2u32
+    assert w1.len() == WAV_HEADER_BYTES + expected_data.to_u64()
+    assert w1[0u64] == 0x52u8 && w1[1u64] == 0x49u8 && w1[2u64] == 0x46u8 && w1[3u64] == 0x46u8
+    assert ext_read_u32_le(w1, 4u64) == 36u32 + expected_data
+    assert w1[8u64] == 0x57u8 && w1[9u64] == 0x41u8 && w1[10u64] == 0x56u8 && w1[11u64] == 0x45u8
+    assert ext_read_u16_le(w1, 20u64) == 1u16
+    assert ext_read_u16_le(w1, 22u64) == 1u16
+    assert ext_read_u32_le(w1, 24u64) == 16000u32
+    assert ext_read_u16_le(w1, 34u64) == 16u16
+    assert ext_read_u32_le(w1, 40u64) == expected_data
+    assert fnv1a_64_bytes(w1) == fnv1a_64_bytes(w2)
+    assert w1.len() == w2.len()
+    for i in 0u64..w1.len() {
+        assert w1[i] == w2[i]
+    }
+}
+
+test "mix_cue_events_wav clipping guard, beat bed, determinism digest, and stereo WAV header" {
+    let bed = BeatTrackSpec {
+        sample_rate_hz: 16000u32,
+        channels: 2u16,
+        bpm: 120.0f64,
+        duration_ms: 1000u32,
+        beats_per_bar: 4u32,
+        subdiv: 1u32,
+        gain: 1.0f32,
+        brightness: 0.5f32,
+    }
+    let events: Vec<BroadcastCueEvent> = [
+        BroadcastCueEvent.new(0u32, .CountdownPip { downbeat: true }, 1.0f32),
+        BroadcastCueEvent.new(0u32, .LowerThirdWhoosh, 1.0f32),
+        BroadcastCueEvent.new(0u32, .AlertChime, 1.0f32),
+        BroadcastCueEvent.new(0u32, .TransitionTick, 1.0f32),
+        BroadcastCueEvent.new(500u32, .CountdownPip { downbeat: false }, 0.9f32),
+    ]
+    let m1 = match mix_cue_events_wav(16000u32, 2u16, 1000u32, .Some(bed), events) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    let m2 = match mix_cue_events_wav(16000u32, 2u16, 1000u32, .Some(bed), events) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    assert m1.frames == 16000u64
+    assert m1.peak_abs <= 0.951f32 && m1.peak_abs > 0.80f32
+    assert std.f32.is_finite(m1.rms_db)
+    assert m1.digest_fnv1a64 == m2.digest_fnv1a64
+    assert m1.digest_fnv1a64 == fnv1a_64_bytes(m1.wav_bytes)
+    assert m1.wav_bytes.len() == WAV_HEADER_BYTES + 16000u64 * 4u64
+    assert ext_read_u16_le(m1.wav_bytes, 22u64) == 2u16
+    assert ext_read_u32_le(m1.wav_bytes, 24u64) == 16000u32
+
+    let silent = match mix_cue_events_wav(8000u32, 1u16, 200u32, .None, []) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    assert silent.peak_abs == 0.0f32
+    assert silent.rms_db == MIN_RMS_DB
+    assert silent.digest_fnv1a64 != m1.digest_fnv1a64
+}
+
+test "adversarial validation rejects NaN/Inf/out-of-range BPM, duration, sample rate, subdiv, offsets, and event overflow" {
+    let nan64 = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let inf64 = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let nan32 = std.f32.from_bits(0x7fc0_0000u32)
+
+    let base = BeatTrackSpec.default_at(120.0f64, 1000u32)
+
+    assert match render_beat_track_pcm(BeatTrackSpec { bpm: nan64, ..base }) {
+        .Err(.InvalidBpm) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { bpm: inf64, ..base }) {
+        .Err(.InvalidBpm) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { bpm: 19.9f64, ..base }) {
+        .Err(.InvalidBpm) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { bpm: 300.1f64, ..base }) {
+        .Err(.InvalidBpm) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { duration_ms: 0u32, ..base }) {
+        .Err(.InvalidDuration) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { duration_ms: 60_001u32, ..base }) {
+        .Err(.InvalidDuration) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { sample_rate_hz: 7999u32, ..base }) {
+        .Err(.InvalidSampleRate) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { sample_rate_hz: 96001u32, ..base }) {
+        .Err(.InvalidSampleRate) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { subdiv: 0u32, ..base }) {
+        .Err(.InvalidSubdiv) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { subdiv: 17u32, ..base }) {
+        .Err(.InvalidSubdiv) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { beats_per_bar: 0u32, ..base }) {
+        .Err(.InvalidBeatsPerBar) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { channels: 3u16, ..base }) {
+        .Err(.InvalidChannels) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { gain: nan32, ..base }) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+    assert match render_beat_track_pcm(BeatTrackSpec { brightness: 1.5f32, ..base }) {
+        .Err(.InvalidBrightness) => true,
+        _ => false,
+    }
+
+    assert match mix_cue_events_wav(
+        16000u32,
+        1u16,
+        500u32,
+        .None,
+        [BroadcastCueEvent.new(500u32, .TransitionTick, 0.5f32)],
+    ) {
+        .Err(.InvalidOffset) => true,
+        _ => false,
+    }
+    assert match mix_cue_events_wav(
+        16000u32,
+        1u16,
+        500u32,
+        .None,
+        [BroadcastCueEvent.new(10u32, .AlertChime, nan32)],
+    ) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+    assert match mix_cue_events_wav(
+        16000u32,
+        1u16,
+        500u32,
+        .None,
+        [BroadcastCueEvent.new(10u32, .AlertChime, 1.2f32)],
+    ) {
+        .Err(.InvalidGain) => true,
+        _ => false,
+    }
+
+    let mismatch_bed = BeatTrackSpec {
+        sample_rate_hz: 16000u32,
+        channels: 1u16,
+        bpm: 120.0f64,
+        duration_ms: 400u32,
+        beats_per_bar: 4u32,
+        subdiv: 1u32,
+        gain: 0.5f32,
+        brightness: 0.5f32,
+    }
+    assert match mix_cue_events_wav(16000u32, 1u16, 500u32, .Some(mismatch_bed), []) {
+        .Err(.InvalidDuration) => true,
+        _ => false,
+    }
+
+    let too_many: Vec<BroadcastCueEvent> = Vec.with_capacity<BroadcastCueEvent>(MAX_CUE_EVENTS + 1u64)
+    for _ in 0u64..(MAX_CUE_EVENTS + 1u64) {
+        too_many.push(BroadcastCueEvent.new(0u32, .TransitionTick, 0.1f32))
+    }
+    assert match mix_cue_events_wav(8000u32, 1u16, 500u32, .None, too_many) {
+        .Err(.TooManyEvents) => true,
+        _ => false,
+    }
+}
