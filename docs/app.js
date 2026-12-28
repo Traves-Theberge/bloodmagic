@@ -842,15 +842,16 @@ set_mode(0); step_studio(0.016);`
     id: "history_studio",
     cmdId: 77,
     name: "Survey History",
-    primitive: "bm_map_time + bm_map_topo",
-    wasmSize: "7.4 KB",
-    wasmBytes: "7,606 B",
+    primitive: "bm_history_studio + bm_history_view",
+    wasmSize: "1.97 MiB",
+    wasmBytes: "2,063,117 B",
+    preview: "./covers/history_studio.webp",
     summary: "Dated surveys · Change detection",
     metrics: [["DEMs", "27"], ["Scenes", "7"]],
     wgslLines: "Elevation · Imagery · Plans",
     href: "./web_history_studio/",
     tagline: "Measure how the St. Helens dome grew, compare a season of satellite scenes or follow a device through construction. Open dated GeoTIFFs or Blueprint projects.",
-    guarantees: "0 WASM imports · 4K plates · GeoTIFF",
+    guarantees: "Native and WASM · Guided tours · 4K plates · GeoTIFF",
     code: `let before = bm_map_time.Acquisition {
     year: 2000u32, month: 9u32, day: 0u32
 }

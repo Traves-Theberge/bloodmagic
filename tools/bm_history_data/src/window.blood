@@ -1,0 +1,58 @@
+namespace bm_history_data
+
+fn range_bytes(mut file:bm_survey_pair.RangeFile,span:bm_geotiff.Span) -> Vec<u8>
+    needs {std.sys.Process} fails {Rejected,std.sys.IoError} {
+    let interval="${span.start}-${span.start+span.length-1}"
+    let bytes=download(file.address(),span.length,interval)?
+    let .Some((h,n))=bm_survey_pair.RangeHeaders.from_curl(bytes) else {fail Rejected {why:"Missing download trailer."}}
+    if !((try file.check(span,h,n)) is .Ok(.Ready)) {
+        fail Rejected {why:"Unverified range ${interval} for ${file.address()}."}
+    }
+    bytes[0..n].to_vec()
+}
+
+fn index(mut file:bm_survey_pair.RangeFile,mut raw:Vec<u8>) -> bm_geotiff.Raster
+    needs {std.sys.Process} fails {Rejected,std.sys.IoError} {
+    for size in [65536u64,262144,1048576,4194304] {
+        let span=bm_geotiff.Span {start:raw.len(),length:size-raw.len()}
+        let part=range_bytes(mut file,span)?
+        for byte in part {raw.push(byte)}
+        let result=try bm_geotiff.raster(raw,file.length())
+        if result is .Ok(source) {return source.clone()}
+        if result is .Err(issue) && issue!=.Bounds && issue!=.Directory {break}
+        if raw.len()>=file.length() {break}
+    }
+    fail Rejected {why:"Cannot index the source GeoTIFF for ${file.address()}."}
+}
+
+fn window(address:str,factor:u64) -> Vec<f64> needs {std.sys.Process} fails {Rejected,std.sys.IoError} {
+    let .Ok(file)=try bm_survey_pair.RangeFile.open(address) else {fail Rejected {why:"Expected a public Sentinel asset."}}
+    let bytes:Vec<u8>=[]
+    let raster=index(mut file,mut bytes)?
+    let unit=(10*factor).to_f64()
+    let t=raster.reference.transform
+    if !raster.elevation() || raster.reference.epsg!=32610 ||
+        t.origin.x!=499980.0 || t.origin.y!=5200020.0 || t.column.x!=unit || t.row.y!= -unit ||
+        t.column.y!=0.0 || t.row.x!=0.0 {
+        fail Rejected {why:"Unexpected grid in ${address}."}
+    }
+    // West and north are the centres of the first 10 m sample. Use the
+    // same outer extent for all four bands, including the 20 m classes.
+    let w=bm_geotiff.Window {x:5888/factor,y:8000/factor,width:768/factor,height:768/factor}
+    let .Ok(r)=try raster.reader(bytes,w) else {fail Rejected {why:"Cannot select the window in ${address}."}}
+    while r.next() is .Some(_) {
+        let .Some(run)=r.contiguous(16777216) else {fail Rejected {why:"Unexpected Sentinel block size."}}
+        let part=range_bytes(mut file,run)?
+        let offset=0u64
+        while offset<part.len() {
+            let .Some(span)=r.next() else {fail Rejected {why:"Unexpected trailing bytes."}}
+            let end=offset+span.length
+            if end>part.len() || (try r.accept(span.start,part[offset..end])) is .Err(_) {
+                fail Rejected {why:"Cannot decode block at ${span.start} in ${address}."}
+            }
+            offset=end
+        }
+    }
+    let .Ok(p)=try r.finish() else {fail Rejected {why:"Incomplete Sentinel window."}}
+    move p.heights
+}

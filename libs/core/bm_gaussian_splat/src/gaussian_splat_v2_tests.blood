@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MIT
+namespace bm_gaussian_splat
+
+priv fn gv2t_approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn gv2t_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn gv2t_must_str(bs: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push_byte(bs[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn gv2t_expect_err(res: Result<SplatV2Report, GaussianSplatV2Error>, expected: GaussianSplatV2Error) {
+    assert match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn gv2t_splat(pos: Vec3, scale: Vec3, rot: Quat, opacity: f64) -> Gaussian3D {
+    let rgb = Vec3.new(0.4f64, 0.5f64, 0.6f64)
+    Gaussian3D {
+        pos: pos,
+        scale: scale,
+        rot: rot,
+        opacity: opacity,
+        color_rgb: rgb,
+        sh_dc: sh_dc_from_rgb(rgb),
+        sh_1x: Vec3.zero(),
+        sh_1y: Vec3.zero(),
+        sh_1z: Vec3.zero(),
+    }
+}
+
+priv fn gv2t_clean_scene() -> SplatScene {
+    let scene = SplatScene.new()
+    scene.splats.push(gv2t_splat(Vec3.new(-0.5f64, -0.5f64, -0.5f64), Vec3.new(0.2f64, 0.1f64, 0.15f64), Quat.identity(), 0.7f64))
+    scene.splats.push(gv2t_splat(Vec3.new(0.5f64, -0.5f64, 0.5f64), Vec3.new(0.15f64, 0.2f64, 0.1f64), Quat.identity(), 0.5f64))
+    scene.splats.push(gv2t_splat(Vec3.new(-0.5f64, 0.5f64, 0.5f64), Vec3.new(0.1f64, 0.1f64, 0.3f64), Quat.identity(), 0.8f64))
+    scene.splats.push(gv2t_splat(Vec3.new(0.5f64, 0.5f64, -0.5f64), Vec3.new(0.25f64, 0.25f64, 0.125f64), Quat.identity(), 0.6f64))
+    move scene
+}
+
+test "splat v2 1: clean scene passes budget, covariance, opacity, and spatial audits" {
+    let lim = SplatV2Limits.default()
+    let rep = match audit_splat_scene_v2("clean-room-v2", gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert rep.passed
+    assert rep.budget.budget_ok
+    assert rep.budget.splat_count == 4u64
+    assert rep.budget.estimated_scene_bytes == 4u64 * GPU_BYTES_PER_SPLAT_F32
+    assert !rep.budget.scene_bytes_overflow
+    assert !rep.budget.tile_bytes_overflow
+    assert rep.budget.tile_count == 80u64 * 45u64
+    assert rep.budget.estimated_tile_bytes == 3600u64 * 16u64 + 16u64 * 16u64
+    assert rep.covariance.covariance_ok
+    assert rep.covariance.non_finite_splat_count == 0u64
+    assert rep.covariance.non_unit_quat_count == 0u64
+    assert rep.covariance.high_anisotropy_count == 0u64
+    assert rep.covariance.degenerate_scale_count == 0u64
+    assert gv2t_approx(rep.covariance.max_anisotropy_seen, 3.0f64, 1.0e-12f64)
+    assert rep.opacity.opacity_ok
+    assert rep.opacity.valid_count == 4u64
+    assert rep.opacity.mid_count == 4u64
+    assert rep.opacity.near_zero_count == 0u64
+    assert rep.opacity.saturated_count == 0u64
+    assert gv2t_approx(rep.opacity.mean_opacity, 0.65f64, 1.0e-12f64)
+    assert rep.spatial.spatial_ok
+    assert rep.spatial.has_bounds
+    assert gv2t_approx(rep.spatial.max_extent_axis, 1.0f64, 1.0e-12f64)
+    assert rep.spatial.outlier_count == 0u64
+    assert gv2_is_valid_sha256_hex(rep.digest_sha256)
+}
+
+test "splat v2 2: flags NaN, Inf, non-unit quat, anisotropy, degenerate scale, opacity skew, and outliers" {
+    let scene = SplatScene.new()
+    let z = 0.0f64
+    let nan = z / z
+    let inf = 1.0f64 / z
+
+    let s_nan_sh = gv2t_splat(Vec3.zero(), Vec3.splat(0.1f64), Quat.identity(), 0.005f64)
+    s_nan_sh.sh_dc.x = nan
+    scene.splats.push(s_nan_sh)
+
+    scene.splats.push(gv2t_splat(Vec3.new(inf, 0.0f64, 0.0f64), Vec3.new(5.0f64, 0.01f64, 0.01f64), Quat.new(2.0f64, 0.0f64, 0.0f64, 0.0f64), 0.995f64))
+    scene.splats.push(gv2t_splat(Vec3.new(1.0f64, 0.0f64, 0.0f64), Vec3.new(0.1f64, 0.0f64, 0.1f64), Quat.new(0.0f64, 0.0f64, 0.0f64, 0.0f64), 0.004f64))
+    scene.splats.push(gv2t_splat(Vec3.new(0.0f64, 1.0f64, 0.0f64), Vec3.splat(0.1f64), Quat.identity(), 0.999f64))
+    scene.splats.push(gv2t_splat(Vec3.new(0.0f64, 0.0f64, 1.0f64), Vec3.splat(0.1f64), Quat.identity(), nan))
+    scene.splats.push(gv2t_splat(Vec3.new(50.0f64, 0.0f64, 0.0f64), Vec3.splat(0.1f64), Quat.identity(), 0.5f64))
+
+    let lim = SplatV2Limits.default()
+    lim.max_near_zero_bps = 2000u64
+    lim.max_saturated_bps = 2000u64
+    lim.max_outlier_bps = 100u64
+    lim.max_bbox_extent = 10.0f64
+
+    let rep = match audit_splat_scene_v2("defect-scene", scene, lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep.passed
+    assert !rep.covariance.covariance_ok
+    assert rep.covariance.non_finite_pos_count == 1u64
+    assert rep.covariance.non_finite_sh_count == 1u64
+    assert rep.covariance.non_finite_opacity_count == 1u64
+    assert rep.covariance.non_finite_splat_count == 3u64
+    assert rep.covariance.zero_quat_count == 1u64
+    assert rep.covariance.non_unit_quat_count == 2u64
+    assert rep.covariance.degenerate_scale_count == 1u64
+    assert rep.covariance.high_anisotropy_count == 1u64
+    assert gv2t_approx(rep.covariance.max_anisotropy_seen, 500.0f64, 1.0e-9f64)
+    assert !rep.opacity.opacity_ok
+    assert rep.opacity.near_zero_count == 2u64
+    assert rep.opacity.saturated_count == 2u64
+    assert rep.opacity.near_zero_flagged
+    assert rep.opacity.saturated_flagged
+    assert !rep.spatial.spatial_ok
+    assert rep.spatial.extent_exceeded
+    assert rep.spatial.outlier_count == 1u64
+    assert rep.spatial.outlier_flagged
+
+    let json = match render_splat_v2_receipt_json(rep) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert gv2t_contains(json, "\"passed\":false")
+}
+
+test "splat v2 3: flags count, byte, and screen-tile memory budget overruns" {
+    let lim = SplatV2Limits.default()
+    lim.max_splat_count = 3u64
+    lim.max_scene_bytes = 2u64 * GPU_BYTES_PER_SPLAT_F32
+    lim.max_tile_memory_bytes = 1024u64
+
+    let rep = match audit_splat_scene_v2("over-budget", gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep.passed
+    assert !rep.budget.budget_ok
+    assert !rep.budget.count_budget_ok
+    assert !rep.budget.scene_budget_ok
+    assert !rep.budget.tile_budget_ok
+    assert rep.covariance.covariance_ok
+    assert rep.opacity.opacity_ok
+    assert rep.spatial.spatial_ok
+}
+
+test "splat v2 4: rejects invalid limits, empty input, host paths, control bytes, bad digest, and schema mismatch" {
+    let lim = SplatV2Limits.default()
+    gv2t_expect_err(audit_splat_scene_v2("empty", SplatScene.new(), lim), .EmptyInput)
+    gv2t_expect_err(audit_splat_scene_v2("", gv2t_clean_scene(), lim), .InvalidLabel)
+    gv2t_expect_err(audit_splat_scene_v2("/Users/alice/cap.ply", gv2t_clean_scene(), lim), .HostPathForbidden)
+    gv2t_expect_err(audit_splat_scene_v2("file:///etc/passwd", gv2t_clean_scene(), lim), .HostPathForbidden)
+    gv2t_expect_err(audit_splat_scene_v2("C:\\Temp\\scene.ply", gv2t_clean_scene(), lim), .HostPathForbidden)
+    gv2t_expect_err(audit_splat_scene_v2(gv2t_must_str([97u8, 0x00u8, 98u8]), gv2t_clean_scene(), lim), .ControlByte)
+    gv2t_expect_err(audit_splat_scene_v2(gv2t_must_str([97u8, 0x7fu8, 98u8]), gv2t_clean_scene(), lim), .ControlByte)
+    gv2t_expect_err(audit_splat_scene_v2(gv2t_must_str([97u8, 0xc2u8, 0x85u8, 98u8]), gv2t_clean_scene(), lim), .ControlByte)
+
+    let bad_aniso = SplatV2Limits.default()
+    bad_aniso.max_anisotropy = 0.5f64
+    gv2t_expect_err(audit_splat_scene_v2("ok", gv2t_clean_scene(), bad_aniso), .InvalidLimits)
+
+    let bad_op = SplatV2Limits.default()
+    bad_op.near_zero_opacity = 0.8f64
+    bad_op.saturated_opacity = 0.2f64
+    gv2t_expect_err(audit_splat_scene_v2("ok", gv2t_clean_scene(), bad_op), .InvalidLimits)
+
+    let bad_nan = SplatV2Limits.default()
+    let z = 0.0f64
+    bad_nan.outlier_sigma = z / z
+    gv2t_expect_err(audit_splat_scene_v2("ok", gv2t_clean_scene(), bad_nan), .NonFiniteInput)
+
+    let bad_bps = SplatV2Limits.default()
+    bad_bps.max_outlier_bps = 10001u64
+    gv2t_expect_err(audit_splat_scene_v2("ok", gv2t_clean_scene(), bad_bps), .InvalidLimits)
+
+    let bad_dig = match audit_splat_scene_v2("ok", gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    bad_dig.digest_sha256 = "not-a-sha256"
+    assert match render_splat_v2_receipt_json(bad_dig) { .Err(.InvalidDigest) => true, _ => false }
+
+    let bad_schema = match audit_splat_scene_v2("ok", gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    bad_schema.schema = "bm.gaussian_splat.audit.v1"
+    assert match render_splat_v2_receipt_json(bad_schema) { .Err(.SchemaMismatch) => true, _ => false }
+
+    let bad_host = match audit_splat_scene_v2("ok", gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    bad_host.label = "/home/builder/scene.ply"
+    assert match render_splat_v2_receipt_json(bad_host) { .Err(.HostPathForbidden) => true, _ => false }
+
+    let bad_ctrl = match audit_splat_scene_v2("ok", gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    bad_ctrl.label = gv2t_must_str([97u8, 0x0au8, 98u8])
+    assert match render_splat_v2_receipt_json(bad_ctrl) { .Err(.ControlByte) => true, _ => false }
+}
+
+test "splat v2 5: strict JSON escaping incl C0/DEL/C1/U+2028/U+2029 and 2x byte-exact determinism" {
+    let esc_buf = std.bytes.Bytes.new()
+    gv2_push_json_str_strict(
+        mut esc_buf,
+        gv2t_must_str([
+            0x22u8, 0x5cu8, 0x08u8, 0x0cu8, 0x0au8, 0x0du8, 0x09u8,
+            0x01u8, 0x7fu8, 0xc2u8, 0x85u8, 0xe2u8, 0x80u8, 0xa8u8, 0xe2u8, 0x80u8, 0xa9u8,
+        ]),
+    )
+    let esc_str = match gv2_bytes_to_str(esc_buf) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert gv2_str_eq(esc_str, "\"\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u007f\\u0085\\u2028\\u2029\"")
+
+    let lim = SplatV2Limits.default()
+    let lbl = gv2t_must_str([115u8, 0x22u8, 0x5cu8, 0xe2u8, 0x80u8, 0xa8u8, 0xe2u8, 0x80u8, 0xa9u8, 118u8])
+    let r1 = match audit_splat_scene_v2(lbl, gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let r2 = match audit_splat_scene_v2(lbl, gv2t_clean_scene(), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert gv2_str_eq(r1.digest_sha256, r2.digest_sha256)
+    assert r1.digest_fnv1a64 == r2.digest_fnv1a64
+    let j1 = match render_splat_v2_receipt_json(r1) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let j2 = match render_splat_v2_receipt_json(r2) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert gv2_str_eq(j1, j2)
+    assert gv2t_contains(j1, "\"schema\":\"bm.gaussian_splat.audit.v2\"")
+    assert gv2t_contains(j1, "\"label\":\"s\\\"\\\\\\u2028\\u2029v\"")
+    assert gv2t_contains(j1, "\"digest_sha256\":\"")
+    assert gv2t_contains(j1, "\"digest_fnv1a64\":\"")
+    assert gv2t_contains(j1, "\"passed\":true")
+}
