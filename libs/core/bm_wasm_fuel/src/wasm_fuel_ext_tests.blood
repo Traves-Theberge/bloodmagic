@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wasm_fuel
+
+priv fn ext_must_vm(wasm_bytes: std.bytes.Bytes, cfg: FuelConfig) -> WasmVm {
+    match WasmVm.from_bytes(wasm_bytes, cfg) {
+        .Ok(vm) => vm,
+        .Err(_) => {
+            assert false
+            let empty = WasmModuleBuilder.new().build_bytes()
+            match WasmVm.from_bytes(empty, FuelConfig.default_config()) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    let types: Vec<FuncType> = []
+                    let imports: Vec<ImportFuncDef> = []
+                    let funcs: Vec<FuncCode> = []
+                    let globals: Vec<GlobalDef> = []
+                    let exports: Vec<ExportDef> = []
+                    let data: Vec<DataDef> = []
+                    let mem: Vec<u8> = []
+                    let gvals: Vec<WasmVal> = []
+                    WasmVm {
+                        module: ParsedModule {
+                            types: move types,
+                            imports: move imports,
+                            funcs: move funcs,
+                            memory: .None,
+                            globals: move globals,
+                            exports: move exports,
+                            data: move data,
+                        },
+                        config: cfg,
+                        host: HostSandbox.new(),
+                        memory: move mem,
+                        memory_pages: 0u32,
+                        memory_max_pages: 0u32,
+                        has_memory: false,
+                        globals: move gvals,
+                        fuel_remaining: 0u64,
+                        fuel_consumed: 0u64,
+                        instructions_executed: 0u64,
+                        max_call_depth_reached: 0u64,
+                        max_stack_depth_reached: 0u64,
+                        last_trap: .None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ext_bytes_eq(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ext_replace_byte(src: std.bytes.Bytes, idx: u64, val: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        if i == idx { out.push_byte(val) } else { out.push_byte(src.byte(i)) }
+    }
+    move out
+}
+
+priv fn ext_resign_checksum(src: std.bytes.Bytes) -> std.bytes.Bytes {
+    let payload_end = src.len() - SNAPSHOT_TRAILER_BYTES
+    let csum = fnv_bytes_range(src, 0u64, payload_end)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..payload_end {
+        out.push_byte(src.byte(i))
+    }
+    push_u64_le(mut out, csum)
+    move out
+}
+
+priv fn ext_slice(src: std.bytes.Bytes, new_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(new_len)
+    for i in 0u64..new_len {
+        out.push_byte(src.byte(i))
+    }
+    move out
+}
+
+priv fn ext_build_rich_module() -> std.bytes.Bytes {
+    let mb = WasmModuleBuilder.new()
+    let t_i_i = mb.add_type([.I32], [.I32])
+    let t_i_f = mb.add_type([.I32], [.F64])
+    mb.set_memory(1u32, .Some(2u32))
+    let g_acc = mb.add_global(.I32, true, .I32(7i32))
+    let _g_fixed = mb.add_global(.I64, false, .I64(99i64))
+
+    let c_helper = CodeBuilder.new()
+    c_helper.emit_local_get(0u32)
+    c_helper.emit_i32_const(3i32)
+    c_helper.emit_op(OP_I32_MUL)
+    let f_helper = mb.add_function(t_i_i, [], c_helper)
+
+    let c_step = CodeBuilder.new()
+    c_step.emit_local_get(0u32)
+    c_step.emit_call(f_helper)
+    c_step.emit_global_get(g_acc)
+    c_step.emit_op(OP_I32_ADD)
+    c_step.emit_local_tee(1u32)
+    c_step.emit_global_set(g_acc)
+    c_step.emit_i32_const(0i32)
+    c_step.emit_local_get(1u32)
+    c_step.emit_mem_op(OP_I32_STORE, 2u32, 0u32)
+    c_step.emit_i32_const(0i32)
+    c_step.emit_mem_op(OP_I32_LOAD, 2u32, 0u32)
+    let f_step = mb.add_function(t_i_i, [.I32], c_step)
+
+    let c_grow = CodeBuilder.new()
+    c_grow.emit_local_get(0u32)
+    c_grow.emit_memory_grow()
+    let f_grow = mb.add_function(t_i_i, [], c_grow)
+
+    let c_float = CodeBuilder.new()
+    c_float.emit_local_get(0u32)
+    c_float.emit_op(OP_F64_CONVERT_I32_S)
+    c_float.emit_f64_const(1.5f64)
+    c_float.emit_op(OP_F64_ADD)
+    let f_float = mb.add_function(t_i_f, [], c_float)
+
+    let c_spin = CodeBuilder.new()
+    c_spin.emit_loop(.Empty)
+    c_spin.emit_local_get(0u32)
+    c_spin.emit_i32_const(1i32)
+    c_spin.emit_op(OP_I32_ADD)
+    c_spin.emit_local_set(0u32)
+    c_spin.emit_br(0u32)
+    c_spin.emit_end()
+    c_spin.emit_local_get(0u32)
+    let f_spin = mb.add_function(t_i_i, [], c_spin)
+
+    mb.add_export_func("step", f_step)
+    mb.add_export_func("grow", f_grow)
+    mb.add_export_func("to_float", f_float)
+    mb.add_export_func("spin", f_spin)
+    mb.build_bytes()
+}
+
+priv fn ext_expect_snap_err(res: Result<VmSnapshot, SnapshotError>, expected: SnapshotError) {
+    assert match res {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+priv fn ext_expect_restore_err(res: Result<(), SnapshotError>, expected: SnapshotError) {
+    assert match res {
+        .Ok(_) => false,
+        .Err(e) => e == expected,
+    }
+}
+
+test "ext 1: profiled run conserves fuel histogram and matches baseline" {
+    let wasm = ext_build_rich_module()
+    let cfg = FuelConfig.default_config()
+    let vm_base = ext_must_vm(wasm, cfg)
+    let vm_prof1 = ext_must_vm(wasm, cfg)
+    let vm_prof2 = ext_must_vm(wasm, cfg)
+
+    let rep_base = invoke_export(mut vm_base, "step", [.I32(4i32)], 200u64)
+    let p1 = invoke_export_profiled(mut vm_prof1, "step", [.I32(4i32)], 200u64, DEFAULT_TRACE_CAPACITY)
+    let p2 = invoke_export_profiled(mut vm_prof2, "step", [.I32(4i32)], 200u64, DEFAULT_TRACE_CAPACITY)
+
+    assert rep_base.ok && p1.report.ok && p2.report.ok
+    assert WasmVal.bit_equals(rep_base.results[0u64], p1.report.results[0u64])
+    assert WasmVal.bit_equals(p1.report.results[0u64], .I32(19i32))
+    assert p1.report.fuel_consumed == rep_base.fuel_consumed
+    assert p1.report.fuel_remaining == rep_base.fuel_remaining
+    assert p1.report.instructions_executed == rep_base.instructions_executed
+    assert FuelProfile.histogram_matches_fuel(p1.profile, p1.report.fuel_consumed)
+    assert FuelProfile.total_category_count(p1.profile) == p1.report.instructions_executed
+    assert FuelProfile.category_cost(p1.profile, .Call) == cfg.call_cost
+    assert FuelProfile.category_cost(p1.profile, .Memory) == 2u64 * cfg.memory_op_cost
+    assert FuelProfile.category_cost(p1.profile, .IntAlu) >= 2u64
+    assert p1.profile.dropped_entries == 0u64
+    assert p1.profile.trace_digest == p2.profile.trace_digest
+    assert str_eq(FuelProfile.digest_hex(p1.profile), FuelProfile.digest_hex(p2.profile))
+
+    let pf = invoke_export_profiled(mut vm_prof1, "to_float", [.I32(2i32)], 100u64, 32u64)
+    assert pf.report.ok
+    assert FuelProfile.histogram_matches_fuel(pf.profile, pf.report.fuel_consumed)
+    assert FuelProfile.category_count(pf.profile, .Convert) == 1u64
+    assert FuelProfile.category_count(pf.profile, .FloatAlu) == 1u64
+    assert FuelProfile.category_count(pf.profile, .Const) == 1u64
+}
+
+test "ext 2: bounded trace ring caps memory on adversarial loops and traps" {
+    let wasm = ext_build_rich_module()
+    let cfg = FuelConfig.default_config()
+    let vm = ext_must_vm(wasm, cfg)
+    let p = invoke_export_profiled(mut vm, "spin", [.I32(0i32)], 300u64, 8u64)
+
+    assert !p.report.ok
+    assert match p.report.trap { .Some(t) => t.kind == .OutOfFuel, .None => false }
+    assert p.report.fuel_consumed == 300u64
+    assert p.report.fuel_remaining == 0u64
+    assert FuelProfile.histogram_matches_fuel(p.profile, p.report.fuel_consumed)
+    assert FuelProfile.total_category_count(p.profile) == p.report.instructions_executed
+    assert FuelProfile.retained_len(p.profile) == 8u64
+    assert p.profile.dropped_entries > 0u64
+
+    let entries = FuelProfile.entries_in_order(p.profile)
+    assert entries.len() == 8u64
+    for i in 1u64..entries.len() {
+        assert entries[i].step == entries[i - 1u64].step + 1u64
+    }
+    assert entries[7u64].step + 1u64 == p.profile.total_steps
+
+    let vm_grow = ext_must_vm(wasm, cfg)
+    let pg = invoke_export_profiled(mut vm_grow, "grow", [.I32(1i32)], 10u64, 8u64)
+    assert !pg.report.ok
+    assert match pg.report.trap { .Some(t) => t.kind == .OutOfFuel, .None => false }
+    assert pg.report.fuel_consumed == 10u64
+    assert FuelProfile.histogram_matches_fuel(pg.profile, pg.report.fuel_consumed)
+
+    let capped = FuelProfile.new(999999u64)
+    assert capped.trace_capacity == MAX_TRACE_CAPACITY
+    let zero_vm = ext_must_vm(wasm, cfg)
+    let pz = invoke_export_profiled(mut zero_vm, "spin", [.I32(0i32)], 25u64, 0u64)
+    assert FuelProfile.retained_len(pz.profile) == 0u64
+    assert pz.profile.dropped_entries == pz.profile.total_steps
+    assert FuelProfile.histogram_matches_fuel(pz.profile, pz.report.fuel_consumed)
+}
+
+test "ext 3: fail-closed trap receipt JSON escaping, path redaction, and digest" {
+    let wasm = ext_build_rich_module()
+    let cfg = FuelConfig.default_config()
+    let vm_ok = ext_must_vm(wasm, cfg)
+    let ok_prof = invoke_export_profiled(mut vm_ok, "step", [.I32(1i32)], 200u64, 16u64)
+    assert match render_fuel_trap_receipt_json(ok_prof) {
+        .Ok(_) => false,
+        .Err(e) => e == .NotTrapped,
+    }
+
+    let vm1 = ext_must_vm(wasm, cfg)
+    let vm2 = ext_must_vm(wasm, cfg)
+    let t1 = invoke_export_profiled(mut vm1, "spin", [.I32(0i32)], 50u64, 16u64)
+    let t2 = invoke_export_profiled(mut vm2, "spin", [.I32(0i32)], 50u64, 16u64)
+    let j1 = match render_fuel_trap_receipt_json(t1) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    let j2 = match render_fuel_trap_receipt_json(t2) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    assert str_eq(j1, j2)
+    assert j1.contains("\"schema\":\"bm_wasm_fuel.trap_receipt.v1\"")
+    assert j1.contains("\"ok\":false")
+    assert j1.contains("\"trap_code\":\"out_of_fuel\"")
+    assert j1.contains("\"fuel_used\":50")
+    assert j1.contains("\"fuel_budget\":50")
+    assert j1.contains("\"categories\":{")
+    assert j1.contains("\"digest\":\"")
+
+    let vm_esc = ext_must_vm(wasm, cfg)
+    let tricky_name = "bad\"quote\\slash\n\t\r"
+    let t_esc = invoke_export_profiled(mut vm_esc, tricky_name, [], 50u64, 8u64)
+    let j_esc = match render_fuel_trap_receipt_json(t_esc) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    assert j_esc.contains("\"export\":\"bad\\\"quote\\\\slash\\n\\t\\r\"")
+    assert j_esc.contains("\"trap_code\":\"export_not_found\"")
+
+    let vm_path = ext_must_vm(wasm, cfg)
+    let t_path = invoke_export_profiled(mut vm_path, "/tmp/secret_box/mod.wasm", [], 50u64, 8u64)
+    t_path.report.trap = .Some(TrapInfo.new(.Unreachable, 0u32, 3u64, "boom at /home/alice/work/x.wasm and C:\\Users\\bob\\f.wasm"))
+    let j_path = match render_fuel_trap_receipt_json(t_path) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    assert !j_path.contains("/tmp/")
+    assert !j_path.contains("/home/")
+    assert !j_path.contains("C:\\\\")
+    assert j_path.contains("<redacted_path>")
+
+    let vm_bad = ext_must_vm(wasm, cfg)
+    let t_bad = invoke_export_profiled(mut vm_bad, "spin", [.I32(0i32)], 50u64, 8u64)
+    t_bad.profile.category_costs[0u64] = t_bad.profile.category_costs[0u64] + 1u64
+    assert match render_fuel_trap_receipt_json(t_bad) {
+        .Ok(_) => false,
+        .Err(e) => e == .InconsistentHistogram,
+    }
+}
+
+test "ext 4: snapshot and restore byte-exact continuation determinism" {
+    let wasm = ext_build_rich_module()
+    let cfg = FuelConfig.default_config()
+    let vm_a = ext_must_vm(wasm, cfg)
+
+    vm_a.fuel_remaining = 500u64
+    let r1 = invoke_export_continuing(mut vm_a, "step", [.I32(5i32)])
+    assert r1.ok
+    assert WasmVal.bit_equals(r1.results[0u64], .I32(22i32))
+    let mid_fuel = vm_a.fuel_remaining
+    let mid_consumed = vm_a.fuel_consumed
+    let mid_steps = vm_a.instructions_executed
+
+    let snap = match capture_vm_snapshot(vm_a) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    assert snap.version == SNAPSHOT_VERSION
+    assert snap.has_memory
+    assert snap.memory_pages == 1u32
+    assert snap.global_count == 2u32
+    assert snap.fuel_remaining == mid_fuel
+    assert snap.fuel_consumed == mid_consumed
+    assert snap.instructions_executed == mid_steps
+
+    let r2_a = invoke_export_continuing(mut vm_a, "step", [.I32(9i32)])
+    assert r2_a.ok
+    assert WasmVal.bit_equals(r2_a.results[0u64], .I32(49i32))
+
+    let vm_b = ext_must_vm(wasm, cfg)
+    let dirty: std.bytes.Bytes = std.bytes.Bytes.new()
+    dirty.push_str("DIRTY")
+    assert WasmVm.write_memory_bytes(mut vm_b, 0u64, dirty)
+    vm_b.globals[0u64] = .I32(7777i32)
+    vm_b.fuel_remaining = 1u64
+
+    let raw = VmSnapshot.to_bytes(snap)
+    assert match restore_vm_snapshot_bytes(mut vm_b, raw, MAX_SNAPSHOT_BYTES) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+    assert vm_b.fuel_remaining == mid_fuel
+    assert vm_b.fuel_consumed == mid_consumed
+    assert vm_b.instructions_executed == mid_steps
+
+    let r2_b = invoke_export_continuing(mut vm_b, "step", [.I32(9i32)])
+    assert r2_b.ok
+    assert str_eq(render_exec_report_json(r2_a), render_exec_report_json(r2_b))
+    assert vm_a.fuel_remaining == vm_b.fuel_remaining
+    assert vm_a.fuel_consumed == vm_b.fuel_consumed
+    assert vm_a.instructions_executed == vm_b.instructions_executed
+    assert WasmVal.bit_equals(vm_a.globals[0u64], vm_b.globals[0u64])
+
+    let mem_a = match WasmVm.read_memory_bytes(vm_a, 0u64, WASM_PAGE_SIZE) { .Some(b) => b, .None => { assert false; return } }
+    let mem_b = match WasmVm.read_memory_bytes(vm_b, 0u64, WASM_PAGE_SIZE) { .Some(b) => b, .None => { assert false; return } }
+    assert ext_bytes_eq(mem_a, mem_b)
+}
+
+test "ext 5: snapshot rejects tampered, truncated, oversized, and mismatched inputs fail-closed" {
+    let wasm = ext_build_rich_module()
+    let cfg = FuelConfig.default_config()
+    let vm = ext_must_vm(wasm, cfg)
+    let _r = invoke_export(mut vm, "step", [.I32(2i32)], 200u64)
+
+    let snap = match capture_vm_snapshot(vm) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    let raw = VmSnapshot.to_bytes(snap)
+
+    ext_expect_snap_err(capture_vm_snapshot_bounded(vm, 64u64), .TooLarge)
+    ext_expect_snap_err(decode_vm_snapshot(raw, raw.len() - 1u64), .TooLarge)
+    ext_expect_snap_err(decode_vm_snapshot(ext_slice(raw, 40u64), MAX_SNAPSHOT_BYTES), .TooShort)
+    ext_expect_snap_err(decode_vm_snapshot(ext_slice(raw, raw.len() - 1u64), MAX_SNAPSHOT_BYTES), .LengthMismatch)
+
+    let trailing = clone_bytes(raw)
+    trailing.push_byte(0u8)
+    ext_expect_snap_err(decode_vm_snapshot(trailing, MAX_SNAPSHOT_BYTES), .LengthMismatch)
+
+    let bad_magic = ext_resign_checksum(ext_replace_byte(raw, 0u64, 0x00u8))
+    ext_expect_snap_err(decode_vm_snapshot(bad_magic, MAX_SNAPSHOT_BYTES), .BadMagic)
+
+    let bad_ver = ext_resign_checksum(ext_replace_byte(raw, 4u64, 2u8))
+    ext_expect_snap_err(decode_vm_snapshot(bad_ver, MAX_SNAPSHOT_BYTES), .UnsupportedVersion)
+
+    let bad_csum = ext_replace_byte(raw, 90u64, raw.byte(90u64) ^ 0x55u8)
+    ext_expect_snap_err(decode_vm_snapshot(bad_csum, MAX_SNAPSHOT_BYTES), .BadChecksum)
+
+    let bad_flags = ext_resign_checksum(ext_replace_byte(raw, 40u64, 0x03u8))
+    ext_expect_snap_err(decode_vm_snapshot(bad_flags, MAX_SNAPSHOT_BYTES), .BadFlags)
+
+    let bad_pad = ext_resign_checksum(ext_replace_byte(raw, SNAPSHOT_HEADER_BYTES + 5u64, 1u8))
+    ext_expect_snap_err(decode_vm_snapshot(bad_pad, MAX_SNAPSHOT_BYTES), .InvalidGlobalPadding)
+
+    let bad_gtype = ext_resign_checksum(ext_replace_byte(raw, SNAPSHOT_HEADER_BYTES, 0x55u8))
+    ext_expect_snap_err(decode_vm_snapshot(bad_gtype, MAX_SNAPSHOT_BYTES), .InvalidGlobalType)
+
+    let target = ext_must_vm(wasm, cfg)
+    target.globals[0u64] = .I32(1234i32)
+    target.fuel_remaining = 77u64
+    let bad_immut = ext_resign_checksum(ext_replace_byte(raw, SNAPSHOT_HEADER_BYTES + 10u64, 100u8))
+    ext_expect_restore_err(restore_vm_snapshot_bytes(mut target, bad_immut, MAX_SNAPSHOT_BYTES), .ImmutableGlobalMismatch)
+    assert WasmVal.bit_equals(target.globals[0u64], .I32(1234i32))
+    assert target.fuel_remaining == 77u64
+
+    let mb_other = WasmModuleBuilder.new()
+    let t_v = mb_other.add_type([], [.I32])
+    let c_v = CodeBuilder.new()
+    c_v.emit_i32_const(1i32)
+    mb_other.add_export_func("one", mb_other.add_function(t_v, [], c_v))
+    let other_vm = ext_must_vm(mb_other.build_bytes(), cfg)
+    ext_expect_restore_err(restore_vm_snapshot_bytes(mut other_vm, raw, MAX_SNAPSHOT_BYTES), .ModuleMismatch)
+
+    let mb_nomax = WasmModuleBuilder.new()
+    mb_nomax.set_memory(1u32, .None)
+    let wasm_nomax = mb_nomax.build_bytes()
+    let vm_wide = ext_must_vm(wasm_nomax, cfg)
+    let snap_wide = match capture_vm_snapshot(vm_wide) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return }
+    }
+    let cfg_small = FuelConfig.default_config()
+    cfg_small.max_pages = 1u32
+    let small_vm = ext_must_vm(wasm_nomax, cfg_small)
+    ext_expect_restore_err(restore_vm_snapshot_bytes(mut small_vm, VmSnapshot.to_bytes(snap_wide), MAX_SNAPSHOT_BYTES), .MemoryLimitExceeded)
+
+    let forged_max = ext_resign_checksum(ext_replace_byte(raw, 48u64, 9u8))
+    ext_expect_restore_err(restore_vm_snapshot_bytes(mut target, forged_max, MAX_SNAPSHOT_BYTES), .MemoryLimitExceeded)
+}
