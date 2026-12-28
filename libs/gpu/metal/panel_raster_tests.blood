@@ -5297,3 +5297,109 @@ test "bm_panel_raster UiBezierWire renders AA cubic curve, glow halo, pulse dot,
         ()
     }
 }
+
+priv fn pr_min_cubic_dist_sq(w: bm_panel_raster.UiBezierWire, px: f32, py: f32) -> f32 {
+    let best = 1.0e12f32
+    let p0x = w.p0x
+    let p0y = w.p0y
+    let p1x = w.p1x
+    let p1y = w.p1y
+    let p2x = w.p2x
+    let p2y = w.p2y
+    let p3x = w.p3x
+    let p3y = w.p3y
+    for i in 0u64..129u64 {
+        let t = i.to_f32() / 128.0f32
+        let u = 1.0f32 - t
+        let b0 = u * u * u
+        let b1 = 3.0f32 * u * u * t
+        let b2 = 3.0f32 * u * t * t
+        let b3 = t * t * t
+        let cx = b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x
+        let cy = b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y
+        let dx = px - cx
+        let dy = py - cy
+        let d2 = dx * dx + dy * dy
+        if d2 < best {
+            best = d2
+        }
+    }
+    best
+}
+
+test "bm_panel_raster UiBezierWire clamps fwidth AA spikes on tight 3px elbow and hairpin" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let vs = lib.new_function("panel_bezier_wire_vs")?
+        defer vs.close()
+        let fs = lib.new_function("panel_bezier_wire_fs")?
+        defer fs.close()
+        let pipe = dev.new_render_pipeline(vs, fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer pipe.close()
+        let target = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target.close()
+
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(31u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let fpacked = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, fpacked.frame_bytes)?
+        defer frame_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        let k = 0.55228475f32
+        let r = 3.0f32
+        let w_elbow = bm_panel_raster.UiBezierWire.with_round_cap(
+            bm_panel_raster.UiBezierWire.new(28.0f32, 32.0f32, 28.0f32 + r * k, 32.0f32, 31.0f32, 35.0f32 - r * k, 31.0f32, 35.0f32, 3.0f32, 0.0f32, 0xFFCC9020u32, 0u32),
+        )
+        let w_hairpin = bm_panel_raster.UiBezierWire.with_round_cap(
+            bm_panel_raster.UiBezierWire.new(12.0f32, 34.0f32, 52.0f32, 34.0f32, 52.0f32, 31.0f32, 12.0f32, 31.0f32, 3.0f32, 0.0f32, 0xFFCC9020u32, 0u32),
+        )
+        let w_cusp = bm_panel_raster.UiBezierWire.with_round_cap(
+            bm_panel_raster.UiBezierWire.new(12.0f32, 32.0f32, 32.0f32, 32.0f32, 32.0f32, 32.0f32, 32.0f32, 12.0f32, 3.0f32, 0.0f32, 0xFFCC9020u32, 0u32),
+        )
+        let wires: [bm_panel_raster.UiBezierWire; 3] = [w_elbow, w_hairpin, w_cusp]
+        let px: [u8; 16384] = [0; 16384]
+        for wi in 0u64..3u64 {
+            let w = wires[wi]
+            let packed = match bm_panel_raster.pack_bezier_wires([w.clone()], 64u32, 64u32) {
+                .Ok(v) => v,
+                .Err(_) => fail Error { message: "pack_bezier_wires failed" },
+            }
+            let buf = pr_copy_bytes_to_buf(dev, packed)?
+            defer buf.close()
+            pr_render_bezier_wire_pass(q, target, pipe, frame_buf, buf, params_buf, 1u64, 0u64, 0u64, 64u64, 64u64)?
+            target.read(mut px)?
+            let lit = 0u64
+            let spikes = 0u64
+            // Clamped AA <= 2.0 at scale 1.0 bounds lit alpha to half_w (1.5) + 1.0 (plus sample margin).
+            let max_d2 = 3.0f32 * 3.0f32
+            for y in 0u64..64u64 {
+                for x in 0u64..64u64 {
+                    let off = (y * 64u64 + x) * 4u64
+                    if px[off + 3u64] > 0u8 {
+                        lit = lit + 1u64
+                        let d2 = pr_min_cubic_dist_sq(w, x.to_f32() + 0.5f32, y.to_f32() + 0.5f32)
+                        if d2 > max_d2 {
+                            spikes = spikes + 1u64
+                        }
+                    }
+                }
+            }
+            assert lit > 0u64
+            assert spikes == 0u64
+        }
+        ()
+    }
+}
