@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: MIT
+namespace bm_patina_pbr
+
+priv fn pv2t_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn pv2t_must_str(bs: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push_byte(bs[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn pv2t_expect_err(res: Result<PbrPackV2Report, PatinaPbrV2Error>, expected: PatinaPbrV2Error) {
+    assert match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn pv2t_clean_pack(label: str) -> PbrPackV2Input {
+    let r = IndustrialPbrRecipe.default(.BrushedGunmetal, 16u32, 16u32, 777u64)
+    let maps = match synthesize_industrial_pbr(r) {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            let empty: Vec<u8> = []
+            let empty_f: Vec<f32> = []
+            return PbrPackV2Input {
+                label: "",
+                material_class: .Auto,
+                width: 0u32,
+                height: 0u32,
+                albedo_width: 0u32,
+                albedo_height: 0u32,
+                albedo_channels: 0u32,
+                albedo_rgba8: pv2_clone_u8_vec(empty.view_of()),
+                roughness_width: 0u32,
+                roughness_height: 0u32,
+                roughness_channels: 0u32,
+                roughness_u8: pv2_clone_u8_vec(empty.view_of()),
+                roughness_f32: move empty_f,
+                metalness_width: 0u32,
+                metalness_height: 0u32,
+                metalness_channels: 0u32,
+                metalness_u8: pv2_clone_u8_vec(empty.view_of()),
+                metalness_f32: [],
+                normal_width: 0u32,
+                normal_height: 0u32,
+                normal_channels: 0u32,
+                normal_rgba8: pv2_clone_u8_vec(empty.view_of()),
+                ao_width: 0u32,
+                ao_height: 0u32,
+                ao_channels: 0u32,
+                ao_u8: move empty,
+            }
+        }
+    }
+    PbrPackV2Input.from_map_set(label, .Auto, maps)
+}
+
+test "pbr v2 1: clean synthesized pack passes full consistency, range, normal, and seam audit" {
+    let presets: [IndustrialMaterialPreset; 5] = [
+        .BrushedGunmetal,
+        .AgedBrass,
+        .CarbonWeave,
+        .MatteCeramic,
+        .OxidizedCopper,
+    ]
+    let lim = PbrV2Limits.default()
+    for i in 0u64..5u64 {
+        let r = IndustrialPbrRecipe.default(presets[i], 32u32, 32u32, 0x2640u64 + i)
+        let maps = match synthesize_industrial_pbr(r) {
+            .Ok(m) => m,
+            .Err(_) => { assert false; return },
+        }
+        let inp = PbrPackV2Input.from_map_set(IndustrialMaterialPreset.label(presets[i]), .Auto, maps)
+        let rep = match audit_pbr_pack_v2(inp, lim) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; return },
+        }
+        assert rep.width == 32u32 && rep.height == 32u32 && rep.pixel_count == 1024u64
+        assert rep.is_power_of_two
+        assert rep.dimensions_consistent
+        assert rep.channels_consistent
+        assert rep.roughness_stats.range_valid
+        assert !rep.roughness_stats.saturation_bias_flagged
+        assert rep.metalness_stats.range_valid
+        assert !rep.metalness_stats.saturation_bias_flagged
+        assert rep.consistency.dielectric_conductor_consistent
+        assert rep.normal_audit.normals_valid
+        assert rep.normal_audit.unit_length_valid
+        assert rep.normal_audit.hemisphere_z_up_valid
+        assert rep.normal_audit.albedo_bad_alpha_count == 0u64
+        assert rep.normal_audit.normal_bad_alpha_count == 0u64
+        assert rep.albedo_seam.seamless
+        assert rep.roughness_seam.seamless
+        assert rep.metalness_seam.seamless
+        assert rep.normal_seam.seamless
+        assert rep.ao_seam.horiz_l1_mean <= lim.max_ao_seam_l1
+        assert rep.ao_seam.vert_l1_mean <= lim.max_ao_seam_l1
+        assert rep.ao_seam.horiz_max_delta <= lim.max_seam_delta
+        assert rep.ao_seam.vert_max_delta <= lim.max_seam_delta
+        assert rep.ao_seam.horiz_passed
+        assert rep.ao_seam.vert_passed
+        assert rep.ao_seam.seamless
+        assert rep.all_maps_seamless
+        assert rep.passed
+        assert pv2_is_valid_sha256_hex(rep.digest_sha256)
+    }
+}
+
+test "pbr v2 2: detects tile-seam, normal, roughness-range, saturation-bias, and conductor defects" {
+    let lim = PbrV2Limits.default()
+
+    let seam_inp = pv2t_clean_pack("seam-defect")
+    for y in 0u64..16u64 {
+        let left = y * 16u64 * 4u64
+        let right = (y * 16u64 + 15u64) * 4u64
+        seam_inp.albedo_rgba8[left] = 0u8
+        seam_inp.albedo_rgba8[left + 1u64] = 0u8
+        seam_inp.albedo_rgba8[left + 2u64] = 0u8
+        seam_inp.albedo_rgba8[right] = 255u8
+        seam_inp.albedo_rgba8[right + 1u64] = 255u8
+        seam_inp.albedo_rgba8[right + 2u64] = 255u8
+    }
+    let seam_rep = match audit_pbr_pack_v2(seam_inp, lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !seam_rep.albedo_seam.horiz_passed
+    assert !seam_rep.albedo_seam.seamless
+    assert !seam_rep.all_maps_seamless
+    assert !seam_rep.passed
+    assert seam_rep.albedo_seam.horiz_l1_mean > 0.9f32
+
+    let norm_inp = pv2t_clean_pack("norm-defect")
+    norm_inp.normal_rgba8[0u64] = 0u8
+    norm_inp.normal_rgba8[1u64] = 0u8
+    norm_inp.normal_rgba8[2u64] = 0u8
+    norm_inp.normal_rgba8[3u64] = 128u8
+    norm_inp.albedo_rgba8[3u64] = 200u8
+    let norm_rep = match audit_pbr_pack_v2(norm_inp, lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !norm_rep.normal_audit.unit_length_valid
+    assert !norm_rep.normal_audit.hemisphere_z_up_valid
+    assert !norm_rep.normal_audit.normals_valid
+    assert norm_rep.normal_audit.bad_len_count >= 1u64
+    assert norm_rep.normal_audit.non_positive_z_count >= 1u64
+    assert norm_rep.normal_audit.albedo_bad_alpha_count == 1u64
+    assert norm_rep.normal_audit.normal_bad_alpha_count == 1u64
+    assert !norm_rep.passed
+
+    let rough_inp = pv2t_clean_pack("rough-defect")
+    let r_f32: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    for i in 0u64..256u64 {
+        r_f32.push(0.01f32)
+    }
+    r_f32[0u64] = 1.25f32
+    rough_inp.roughness_f32 = move r_f32
+    let rough_rep = match audit_pbr_pack_v2(rough_inp, lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert !rough_rep.roughness_stats.range_valid
+    assert rough_rep.roughness_stats.out_of_unit_count == 1u64
+    assert rough_rep.roughness_stats.out_of_band_count == 256u64
+    assert rough_rep.roughness_stats.saturation_bias_flagged
+    assert !rough_rep.passed
+
+    let cond_inp = pv2t_clean_pack("dark-conductor")
+    cond_inp.material_class = .Conductor
+    for i in 0u64..256u64 {
+        let off = i * 4u64
+        cond_inp.albedo_rgba8[off] = 8u8
+        cond_inp.albedo_rgba8[off + 1u64] = 8u8
+        cond_inp.albedo_rgba8[off + 2u64] = 8u8
+        cond_inp.metalness_u8[i] = 245u8
+    }
+    let cond_rep = match audit_pbr_pack_v2(cond_inp, lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert cond_rep.consistency.dark_conductor_count == 256u64
+    assert !cond_rep.consistency.dielectric_conductor_consistent
+    assert !cond_rep.passed
+}
+
+test "pbr v2 3: rejects mismatched dimensions, non-POT, channel mismatch, non-finite inputs, and invalid limits" {
+    let lim = PbrV2Limits.default()
+
+    let mis_dim = pv2t_clean_pack("mis-dim")
+    mis_dim.roughness_width = 8u32
+    pv2t_expect_err(audit_pbr_pack_v2(mis_dim, lim), .DimensionMismatch)
+
+    let mis_len = pv2t_clean_pack("mis-len")
+    let _ = mis_len.ao_u8.pop()?
+    pv2t_expect_err(audit_pbr_pack_v2(mis_len, lim), .DimensionMismatch)
+
+    let bad_ch = pv2t_clean_pack("bad-ch")
+    bad_ch.normal_channels = 3u32
+    pv2t_expect_err(audit_pbr_pack_v2(bad_ch, lim), .ChannelMismatch)
+
+    let zero_dim = pv2t_clean_pack("zero-dim")
+    zero_dim.width = 0u32
+    pv2t_expect_err(audit_pbr_pack_v2(zero_dim, lim), .ZeroDimension)
+
+    let bad_lim = PbrV2Limits.default()
+    bad_lim.min_dim = 64u32
+    bad_lim.max_dim = 32u32
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack("bad-lim"), bad_lim), .InvalidLimits)
+
+    let bad_lim_sat = PbrV2Limits.default()
+    bad_lim_sat.max_roughness_sat_bps = 10001u64
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack("bad-sat"), bad_lim_sat), .InvalidLimits)
+
+    let z = 0.0f32
+    let nan_inp = pv2t_clean_pack("nan-rough")
+    let r_nan: Vec<f32> = Vec.with_capacity<f32>(256u64)
+    for _i in 0u64..256u64 {
+        r_nan.push(0.5f32)
+    }
+    r_nan[3u64] = z / z
+    nan_inp.roughness_f32 = move r_nan
+    pv2t_expect_err(audit_pbr_pack_v2(nan_inp, lim), .NonFiniteInput)
+
+    let npot_r = PbrRecipe.default(.AgedBronzePatina, 12u32, 12u32, 55u64)
+    let npot_maps = match synthesize_pbr(npot_r) {
+        .Ok(m) => m,
+        .Err(_) => { assert false; return },
+    }
+    pv2t_expect_err(audit_pbr_pack_v2(PbrPackV2Input.from_map_set("npot", .Auto, npot_maps), lim), .NonPowerOfTwo)
+}
+
+test "pbr v2 4: rejects host paths, C0/DEL/C1 control bytes, bad digests, and schema mismatch" {
+    let lim = PbrV2Limits.default()
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack("/Users/alice/pack.png"), lim), .HostPathForbidden)
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack("file:///etc/passwd"), lim), .HostPathForbidden)
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack("C:\\Windows\\System32"), lim), .HostPathForbidden)
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack(pv2t_must_str([97u8, 0x00u8, 98u8])), lim), .ControlByte)
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack(pv2t_must_str([97u8, 0x7fu8, 98u8])), lim), .ControlByte)
+    pv2t_expect_err(audit_pbr_pack_v2(pv2t_clean_pack(pv2t_must_str([97u8, 0xc2u8, 0x85u8, 98u8])), lim), .ControlByte)
+
+    let rep_digest = match audit_pbr_pack_v2(pv2t_clean_pack("ok"), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    rep_digest.digest_sha256 = "bad-digest"
+    assert match render_pbr_v2_receipt_json(rep_digest) {
+        .Err(.InvalidDigest) => true,
+        _ => false,
+    }
+
+    let rep_schema = match audit_pbr_pack_v2(pv2t_clean_pack("ok"), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    rep_schema.schema = "bm.patina_pbr.audit.v1"
+    assert match render_pbr_v2_receipt_json(rep_schema) {
+        .Err(.SchemaMismatch) => true,
+        _ => false,
+    }
+
+    let rep_host = match audit_pbr_pack_v2(pv2t_clean_pack("ok"), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    rep_host.label = "/home/builder/tex.ppm"
+    assert match render_pbr_v2_receipt_json(rep_host) {
+        .Err(.HostPathForbidden) => true,
+        _ => false,
+    }
+
+    let rep_ctrl = match audit_pbr_pack_v2(pv2t_clean_pack("ok"), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    rep_ctrl.label = pv2t_must_str([97u8, 0x0au8, 98u8])
+    assert match render_pbr_v2_receipt_json(rep_ctrl) {
+        .Err(.ControlByte) => true,
+        _ => false,
+    }
+}
+
+test "pbr v2 5: strict JSON escaping incl C0/DEL/C1 and 2x byte-exact receipt determinism" {
+    let esc_buf = std.bytes.Bytes.new()
+    pv2_push_json_str_strict(
+        mut esc_buf,
+        pv2t_must_str([0x22u8, 0x5cu8, 0x08u8, 0x0cu8, 0x0au8, 0x0du8, 0x09u8, 0x01u8, 0x7fu8, 0xc2u8, 0x85u8, 0xe2u8, 0x80u8, 0xa8u8]),
+    )
+    let esc_str = match pv2_bytes_to_str(esc_buf) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert pv2_str_eq(esc_str, "\"\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u007f\\u0085\\u2028\"")
+
+    let lim = PbrV2Limits.default()
+    let rep_a = match audit_pbr_pack_v2(pv2t_clean_pack("pack-\"q\"\\v2"), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    let rep_b = match audit_pbr_pack_v2(pv2t_clean_pack("pack-\"q\"\\v2"), lim) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert pv2_str_eq(rep_a.digest_sha256, rep_b.digest_sha256)
+    assert rep_a.digest_fnv1a64 == rep_b.digest_fnv1a64
+    assert rep_a.pack_fnv1a64 == rep_b.pack_fnv1a64
+    let json_a = match render_pbr_v2_receipt_json(rep_a) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let json_b = match render_pbr_v2_receipt_json(rep_b) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert pv2_str_eq(json_a, json_b)
+    assert pv2t_contains(json_a, "\"schema\":\"bm.patina_pbr.audit.v2\"")
+    assert pv2t_contains(json_a, "\"label\":\"pack-\\\"q\\\"\\\\v2\"")
+    assert pv2t_contains(json_a, "\"digest_sha256\":\"")
+    assert pv2t_contains(json_a, "\"digest_fnv1a64\":\"")
+    assert pv2t_contains(json_a, "\"pack_fnv1a64\":\"")
+    assert pv2t_contains(json_a, "\"passed\":true")
+}
