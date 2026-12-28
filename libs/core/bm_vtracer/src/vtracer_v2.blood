@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: MIT
+namespace bm_vtracer
+
+/// Schema identifier embedded in `render_vector_audit_json` receipts.
+pub const VECTOR_AUDIT_SCHEMA_VERSION: str = "bm_vtracer.audit.v2"
+/// Hard upper bound on closed segments permitted in a single audited layer.
+pub const MAX_LAYER_SEGMENTS: u64 = 65536u64
+/// Hard upper bound on closed segments permitted across all audited layers.
+pub const MAX_TOTAL_SEGMENTS: u64 = 131072u64
+/// Hard upper bound on estimated output bytes permitted for a single audited layer (4 MiB).
+pub const MAX_LAYER_EST_BYTES: u64 = 4194304u64
+
+priv const V2_AUDIT_DOMAIN: str = "bm_vtracer.audit.v2"
+priv const V2_MAX_U64: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const V2_BOUNDS_EPS: f64 = 1.0e-9f64
+priv const V2_JSON_PRECISION: u64 = 6u64
+
+/// Export target governing layer-name syntax, duplicate folding, and coordinate conventions.
+@derive(Copy, Eq, Show)
+pub enum VectorFormat {
+    Svg,
+    Dxf,
+}
+
+/// Returns the lowercase format identifier for `fmt`.
+pub fn VectorFormat.label(fmt: VectorFormat) -> str {
+    match fmt {
+        .Svg => "svg",
+        .Dxf => "dxf",
+    }
+}
+
+/// Format-agnostic layer input accepted by the v2 budget and bounds auditors.
+pub struct VectorAuditLayer {
+    pub name: str,
+    pub label: str,
+    pub z_index: i64,
+    pub contours: Vec<Contour>,
+}
+
+/// Constructs a `VectorAuditLayer` from raw fields.
+pub fn VectorAuditLayer.new(
+    name: str,
+    label: str,
+    z_index: i64,
+    contours: Vec<Contour>,
+) -> VectorAuditLayer {
+    VectorAuditLayer {
+        name: name.clone(),
+        label: label.clone(),
+        z_index: z_index,
+        contours: ext_clone_contours(contours),
+    }
+}
+
+/// Constructs a `VectorAuditLayer` from an `SvgLayerSpec`.
+pub fn VectorAuditLayer.from_svg(spec: SvgLayerSpec) -> VectorAuditLayer {
+    VectorAuditLayer {
+        name: spec.id.clone(),
+        label: spec.label.clone(),
+        z_index: spec.z_index,
+        contours: ext_clone_contours(spec.contours),
+    }
+}
+
+/// Constructs a `VectorAuditLayer` from a `DxfLayerSpec`.
+pub fn VectorAuditLayer.from_dxf(spec: DxfLayerSpec) -> VectorAuditLayer {
+    VectorAuditLayer {
+        name: spec.name.clone(),
+        label: "",
+        z_index: spec.z_index,
+        contours: ext_clone_contours(spec.contours),
+    }
+}
+
+/// Per-layer and scene-wide ceilings enforced by `audit_vector_layer_budgets`.
+pub struct VectorBudgetLimits {
+    pub max_layers: u64,
+    pub max_contours_per_layer: u64,
+    pub max_total_contours: u64,
+    pub max_vertices_per_contour: u64,
+    pub max_vertices_per_layer: u64,
+    pub max_total_vertices: u64,
+    pub max_segments_per_layer: u64,
+    pub max_total_segments: u64,
+    pub max_bytes_per_layer: u64,
+    pub max_total_bytes: u64,
+    pub min_contour_area: f64,
+    pub precision: u64,
+}
+
+/// Returns conservative default ceilings aligned with `bm_vtracer` hard limits.
+pub fn VectorBudgetLimits.default() -> VectorBudgetLimits {
+    VectorBudgetLimits {
+        max_layers: MAX_LAYERS,
+        max_contours_per_layer: MAX_CONTOURS,
+        max_total_contours: MAX_CONTOURS,
+        max_vertices_per_contour: MAX_CONTOUR_VERTICES,
+        max_vertices_per_layer: MAX_CONTOUR_VERTICES,
+        max_total_vertices: MAX_TOTAL_VERTICES,
+        max_segments_per_layer: MAX_LAYER_SEGMENTS,
+        max_total_segments: MAX_TOTAL_SEGMENTS,
+        max_bytes_per_layer: MAX_LAYER_EST_BYTES,
+        max_total_bytes: MAX_EXPORT_BYTES,
+        min_contour_area: 0.0f64,
+        precision: 4u64,
+    }
+}
+
+/// Per-layer counts, estimated serialized size, and signed area from `audit_vector_layer_budgets`.
+pub struct VectorLayerBudgetMetrics {
+    pub name: str,
+    pub label: str,
+    pub z_index: i64,
+    pub contour_count: u64,
+    pub vertex_count: u64,
+    pub segment_count: u64,
+    pub est_bytes: u64,
+    pub signed_area: f64,
+    pub abs_area: f64,
+}
+
+/// Aggregated result returned by `audit_vector_layer_budgets`.
+pub struct VectorBudgetAudit {
+    pub format: VectorFormat,
+    pub layer_count: u64,
+    pub total_contours: u64,
+    pub total_vertices: u64,
+    pub total_segments: u64,
+    pub total_est_bytes: u64,
+    pub net_signed_area: f64,
+    pub total_abs_area: f64,
+    pub layers: Vec<VectorLayerBudgetMetrics>,
+}
+
+/// Per-layer finite bounding box and canvas edge margin from `audit_vector_bounds`.
+pub struct VectorLayerBounds {
+    pub name: str,
+    pub label: str,
+    pub z_index: i64,
+    pub contour_count: u64,
+    pub vertex_count: u64,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub span_x: f64,
+    pub span_y: f64,
+    pub min_margin: f64,
+}
+
+/// Scene-level canonical extents and ordering audit returned by `audit_vector_bounds`.
+pub struct VectorBoundsAudit {
+    pub format: VectorFormat,
+    pub y_axis: DxfYAxis,
+    pub canvas_width: u64,
+    pub canvas_height: u64,
+    pub required_margin: f64,
+    pub input_order_canonical: bool,
+    pub layer_count: u64,
+    pub contour_count: u64,
+    pub vertex_count: u64,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub span_x: f64,
+    pub span_y: f64,
+    pub min_margin: f64,
+    pub layers: Vec<VectorLayerBounds>,
+}
+
+priv fn v2_checked_add(a: u64, b: u64) -> Result<u64, VtracerError> {
+    if b > V2_MAX_U64 - a {
+        return .Err(.CapacityExceeded)
+    }
+    .Ok(a + b)
+}
+
+priv fn v2_checked_mul(a: u64, b: u64) -> Result<u64, VtracerError> {
+    if a == 0u64 || b == 0u64 {
+        return .Ok(0u64)
+    }
+    if a > V2_MAX_U64 / b {
+        return .Err(.CapacityExceeded)
+    }
+    .Ok(a * b)
+}
+
+priv fn v2_validate_label(s: str) -> Result<(), VtracerError> {
+    ext_validate_svg_text_attr(s)?;
+    if ext_contains_ci(s, "<script") {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+priv fn v2_canonical_layer_name(format: VectorFormat, name: str) -> Result<str, VtracerError> {
+    match format {
+        .Svg => {
+            ext_validate_svg_id(name)?;
+            .Ok(name.clone())
+        },
+        .Dxf => ext_sanitize_dxf_layer_name(name),
+    }
+}
+
+priv fn v2_validate_limits(limits: VectorBudgetLimits) -> Result<(), VtracerError> {
+    if !std.f64.is_finite(limits.min_contour_area) {
+        return .Err(.NonFiniteValue)
+    }
+    if limits.min_contour_area < 0.0f64 || limits.precision > MAX_FLOAT_PRECISION {
+        return .Err(.InvalidParameter)
+    }
+    if limits.max_layers == 0u64 || limits.max_layers > MAX_LAYERS
+        || limits.max_contours_per_layer == 0u64 || limits.max_contours_per_layer > MAX_CONTOURS
+        || limits.max_total_contours == 0u64 || limits.max_total_contours > MAX_CONTOURS
+        || limits.max_vertices_per_contour < 3u64 || limits.max_vertices_per_contour > MAX_CONTOUR_VERTICES
+        || limits.max_vertices_per_layer < 3u64 || limits.max_vertices_per_layer > MAX_CONTOUR_VERTICES
+        || limits.max_total_vertices < 3u64 || limits.max_total_vertices > MAX_TOTAL_VERTICES
+        || limits.max_segments_per_layer < 3u64 || limits.max_segments_per_layer > MAX_LAYER_SEGMENTS
+        || limits.max_total_segments < 3u64 || limits.max_total_segments > MAX_TOTAL_SEGMENTS
+        || limits.max_bytes_per_layer == 0u64 || limits.max_bytes_per_layer > MAX_LAYER_EST_BYTES
+        || limits.max_total_bytes == 0u64 || limits.max_total_bytes > MAX_EXPORT_BYTES
+    {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+priv fn v2_estimate_layer_bytes(
+    format: VectorFormat,
+    name_len: u64,
+    label_len: u64,
+    contour_count: u64,
+    vertex_count: u64,
+    precision: u64,
+) -> Result<u64, VtracerError> {
+    match format {
+        .Svg => {
+            let base = v2_checked_add(64u64, v2_checked_add(name_len, label_len)?)?
+            let c_bytes = v2_checked_mul(contour_count, 16u64)?
+            let per_vert = v2_checked_add(15u64, v2_checked_mul(precision, 2u64)?)?
+            let v_bytes = v2_checked_mul(vertex_count, per_vert)?
+            v2_checked_add(base, v2_checked_add(c_bytes, v_bytes)?)
+        },
+        .Dxf => {
+            let base = v2_checked_add(48u64, name_len)?
+            let per_contour = v2_checked_add(44u64, name_len)?
+            let c_bytes = v2_checked_mul(contour_count, per_contour)?
+            let per_vert = v2_checked_add(16u64, v2_checked_mul(precision, 2u64)?)?
+            let v_bytes = v2_checked_mul(vertex_count, per_vert)?
+            v2_checked_add(base, v2_checked_add(c_bytes, v_bytes)?)
+        },
+    }
+}
+
+priv fn v2_sort_layer_order(z_indices: Vec<i64>, names: Vec<str>) -> Vec<u64> {
+    let n = z_indices.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let key_z = z_indices[key_idx]
+        let key_name = names[key_idx]
+        let pos = i
+        while pos > 0u64 {
+            let prev_idx = order[pos - 1u64]
+            let prev_z = z_indices[prev_idx]
+            let swap = if prev_z != key_z {
+                prev_z > key_z
+            } else {
+                ext_str_cmp(names[prev_idx], key_name) > 0i64
+            }
+            if !swap {
+                break
+            }
+            order[pos] = prev_idx
+            pos -= 1u64
+        }
+        order[pos] = key_idx
+    }
+    order
+}
+
+priv fn v2_is_strictly_sorted(z_indices: Vec<i64>, names: Vec<str>) -> bool {
+    for i in 1u64..z_indices.len() {
+        let pz = z_indices[i - 1u64]
+        let cz = z_indices[i]
+        if pz > cz || (pz == cz && ext_str_cmp(names[i - 1u64], names[i]) >= 0i64) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_validate_unique_names(names: Vec<str>) -> Result<(), VtracerError> {
+    for i in 0u64..names.len() {
+        for prev in 0u64..i {
+            if names[prev] == names[i] {
+                return .Err(.InvalidParameter)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Audits per-layer and total contour, vertex, segment, and byte budgets, geometry integrity,
+/// duplicate names, and label safety, returning deterministically ordered metrics.
+pub fn audit_vector_layer_budgets(
+    format: VectorFormat,
+    layers: Vec<VectorAuditLayer>,
+    limits: VectorBudgetLimits,
+) -> Result<VectorBudgetAudit, VtracerError> {
+    v2_validate_limits(limits)?
+    let layer_n = layers.len()
+    if layer_n > limits.max_layers {
+        return .Err(.CapacityExceeded)
+    }
+
+    let names: Vec<str> = Vec.with_capacity<str>(layer_n)
+    let z_indices: Vec<i64> = Vec.with_capacity<i64>(layer_n)
+    let raw_metrics: Vec<VectorLayerBudgetMetrics> = Vec.with_capacity<VectorLayerBudgetMetrics>(layer_n)
+
+    let total_contours = 0u64
+    let total_vertices = 0u64
+    let total_segments = 0u64
+    let total_est_bytes = 0u64
+    let net_signed_area = 0.0f64
+    let total_abs_area = 0.0f64
+
+    for i in 0u64..layer_n {
+        let layer = layers[i]
+        let canon_name = v2_canonical_layer_name(format, layer.name)?
+        v2_validate_label(layer.label)?
+        names.push(canon_name.clone())
+        z_indices.push(layer.z_index)
+
+        let c_len = layer.contours.len()
+        if c_len > limits.max_contours_per_layer {
+            return .Err(.CapacityExceeded)
+        }
+        if c_len > limits.max_total_contours - total_contours {
+            return .Err(.CapacityExceeded)
+        }
+        total_contours += c_len
+
+        let l_verts = 0u64
+        let l_segs = 0u64
+        let l_signed = 0.0f64
+        let l_abs = 0.0f64
+        for ci in 0u64..c_len {
+            let pts = layer.contours[ci].points
+            let vlen = pts.len()
+            if vlen > limits.max_vertices_per_contour {
+                return .Err(.CapacityExceeded)
+            }
+            let (sa, _bbox) = ext_validate_contour_ring(pts, limits.min_contour_area)?
+            if vlen > limits.max_vertices_per_layer - l_verts {
+                return .Err(.CapacityExceeded)
+            }
+            if vlen > limits.max_segments_per_layer - l_segs {
+                return .Err(.CapacityExceeded)
+            }
+            l_verts += vlen
+            l_segs += vlen
+            l_signed += sa
+            l_abs += std.f64.abs(sa)
+            if !std.f64.is_finite(l_signed) || !std.f64.is_finite(l_abs) {
+                return .Err(.NonFiniteValue)
+            }
+        }
+        if l_verts > limits.max_total_vertices - total_vertices {
+            return .Err(.CapacityExceeded)
+        }
+        if l_segs > limits.max_total_segments - total_segments {
+            return .Err(.CapacityExceeded)
+        }
+        let l_bytes = v2_estimate_layer_bytes(
+            format,
+            canon_name.len(),
+            layer.label.len(),
+            c_len,
+            l_verts,
+            limits.precision,
+        )?
+        if l_bytes > limits.max_bytes_per_layer {
+            return .Err(.CapacityExceeded)
+        }
+        if l_bytes > limits.max_total_bytes - total_est_bytes {
+            return .Err(.CapacityExceeded)
+        }
+
+        total_vertices += l_verts
+        total_segments += l_segs
+        total_est_bytes += l_bytes
+        net_signed_area += l_signed
+        total_abs_area += l_abs
+        if !std.f64.is_finite(net_signed_area) || !std.f64.is_finite(total_abs_area) {
+            return .Err(.NonFiniteValue)
+        }
+        raw_metrics.push(VectorLayerBudgetMetrics {
+            name: canon_name,
+            label: layer.label.clone(),
+            z_index: layer.z_index,
+            contour_count: c_len,
+            vertex_count: l_verts,
+            segment_count: l_segs,
+            est_bytes: l_bytes,
+            signed_area: l_signed,
+            abs_area: l_abs,
+        })
+    }
+
+    v2_validate_unique_names(names)?
+    let order = v2_sort_layer_order(z_indices, names)
+    let ordered: Vec<VectorLayerBudgetMetrics> = Vec.with_capacity<VectorLayerBudgetMetrics>(layer_n)
+    for oi in 0u64..order.len() {
+        let m = raw_metrics[order[oi]]
+        ordered.push(VectorLayerBudgetMetrics {
+            name: m.name.clone(),
+            label: m.label.clone(),
+            z_index: m.z_index,
+            contour_count: m.contour_count,
+            vertex_count: m.vertex_count,
+            segment_count: m.segment_count,
+            est_bytes: m.est_bytes,
+            signed_area: m.signed_area,
+            abs_area: m.abs_area,
+        })
+    }
+
+    .Ok(VectorBudgetAudit {
+        format: format,
+        layer_count: layer_n,
+        total_contours: total_contours,
+        total_vertices: total_vertices,
+        total_segments: total_segments,
+        total_est_bytes: total_est_bytes,
+        net_signed_area: net_signed_area,
+        total_abs_area: total_abs_area,
+        layers: move ordered,
+    })
+}
+
+priv fn v2_min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn v2_max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn v2_transform_y(format: VectorFormat, y_axis: DxfYAxis, height_f: f64, y: f64) -> f64 {
+    match format {
+        .Svg => y,
+        .Dxf => match y_axis {
+            .CadYUp => height_f - y,
+            .ImageYDown => y,
+        },
+    }
+}
+
+priv fn v2_validate_canvas_margin(width: u64, height: u64, margin: f64) -> Result<(), VtracerError> {
+    let _ = checked_dims(width, height)?
+    if !std.f64.is_finite(margin) {
+        return .Err(.NonFiniteValue)
+    }
+    if margin < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let twice = margin * 2.0f64
+    if !std.f64.is_finite(twice) || twice >= width.to_f64() || twice >= height.to_f64() {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+/// Computes canonical finite DXF/SVG bounding boxes and edge margins, rejecting out-of-canvas
+/// clipping, zero-span degenerate layers, duplicates, and unsorted input when `require_sorted_input` is set.
+pub fn audit_vector_bounds(
+    format: VectorFormat,
+    width: u64,
+    height: u64,
+    margin: f64,
+    y_axis: DxfYAxis,
+    layers: Vec<VectorAuditLayer>,
+    require_sorted_input: bool,
+) -> Result<VectorBoundsAudit, VtracerError> {
+    v2_validate_canvas_margin(width, height, margin)?
+    let layer_n = layers.len()
+    if layer_n == 0u64 {
+        return .Err(.InvalidParameter)
+    }
+    if layer_n > MAX_LAYERS {
+        return .Err(.CapacityExceeded)
+    }
+
+    let w_f = width.to_f64()
+    let h_f = height.to_f64()
+    let names: Vec<str> = Vec.with_capacity<str>(layer_n)
+    let z_indices: Vec<i64> = Vec.with_capacity<i64>(layer_n)
+    let raw_bounds: Vec<VectorLayerBounds> = Vec.with_capacity<VectorLayerBounds>(layer_n)
+
+    let total_contours = 0u64
+    let total_vertices = 0u64
+    let s_min_x = 0.0f64
+    let s_min_y = 0.0f64
+    let s_max_x = 0.0f64
+    let s_max_y = 0.0f64
+    let s_init = false
+
+    for i in 0u64..layer_n {
+        let layer = layers[i]
+        let canon_name = v2_canonical_layer_name(format, layer.name)?
+        v2_validate_label(layer.label)?
+        names.push(canon_name.clone())
+        z_indices.push(layer.z_index)
+
+        let c_len = layer.contours.len()
+        if c_len == 0u64 {
+            return .Err(.InvalidParameter)
+        }
+        if c_len > MAX_CONTOURS - total_contours {
+            return .Err(.CapacityExceeded)
+        }
+        total_contours += c_len
+
+        let l_verts = 0u64
+        let l_min_x = 0.0f64
+        let l_min_y = 0.0f64
+        let l_max_x = 0.0f64
+        let l_max_y = 0.0f64
+        let l_init = false
+
+        for ci in 0u64..c_len {
+            let pts = layer.contours[ci].points
+            let vlen = pts.len()
+            if vlen < 3u64 {
+                return .Err(.InvalidParameter)
+            }
+            if vlen > MAX_CONTOUR_VERTICES || vlen > MAX_TOTAL_VERTICES - total_vertices {
+                return .Err(.CapacityExceeded)
+            }
+            validate_points_finite(pts)?;
+            total_vertices += vlen
+            l_verts += vlen
+
+            for vi in 0u64..vlen {
+                let tx = pts[vi].x
+                let ty = v2_transform_y(format, y_axis, h_f, pts[vi].y)
+                if !std.f64.is_finite(tx) || !std.f64.is_finite(ty) {
+                    return .Err(.NonFiniteValue)
+                }
+                if !l_init {
+                    l_min_x = tx
+                    l_max_x = tx
+                    l_min_y = ty
+                    l_max_y = ty
+                    l_init = true
+                } else {
+                    l_min_x = v2_min_f64(l_min_x, tx)
+                    l_max_x = v2_max_f64(l_max_x, tx)
+                    l_min_y = v2_min_f64(l_min_y, ty)
+                    l_max_y = v2_max_f64(l_max_y, ty)
+                }
+            }
+        }
+
+        let span_x = l_max_x - l_min_x
+        let span_y = l_max_y - l_min_y
+        if !std.f64.is_finite(span_x) || !std.f64.is_finite(span_y) {
+            return .Err(.NonFiniteValue)
+        }
+        if span_x <= V2_BOUNDS_EPS || span_y <= V2_BOUNDS_EPS {
+            return .Err(.InvalidParameter)
+        }
+        if l_min_x < margin - V2_BOUNDS_EPS
+            || l_max_x > (w_f - margin) + V2_BOUNDS_EPS
+            || l_min_y < margin - V2_BOUNDS_EPS
+            || l_max_y > (h_f - margin) + V2_BOUNDS_EPS
+        {
+            return .Err(.InvalidParameter)
+        }
+        let l_margin = v2_min_f64(
+            v2_min_f64(l_min_x, w_f - l_max_x),
+            v2_min_f64(l_min_y, h_f - l_max_y),
+        )
+        if !std.f64.is_finite(l_margin) {
+            return .Err(.NonFiniteValue)
+        }
+
+        if !s_init {
+            s_min_x = l_min_x
+            s_max_x = l_max_x
+            s_min_y = l_min_y
+            s_max_y = l_max_y
+            s_init = true
+        } else {
+            s_min_x = v2_min_f64(s_min_x, l_min_x)
+            s_max_x = v2_max_f64(s_max_x, l_max_x)
+            s_min_y = v2_min_f64(s_min_y, l_min_y)
+            s_max_y = v2_max_f64(s_max_y, l_max_y)
+        }
+
+        raw_bounds.push(VectorLayerBounds {
+            name: canon_name,
+            label: layer.label.clone(),
+            z_index: layer.z_index,
+            contour_count: c_len,
+            vertex_count: l_verts,
+            min_x: l_min_x,
+            min_y: l_min_y,
+            max_x: l_max_x,
+            max_y: l_max_y,
+            span_x: span_x,
+            span_y: span_y,
+            min_margin: l_margin,
+        })
+    }
+
+    v2_validate_unique_names(names)?
+    let input_sorted = v2_is_strictly_sorted(z_indices, names)
+    if require_sorted_input && !input_sorted {
+        return .Err(.InvalidParameter)
+    }
+
+    let order = v2_sort_layer_order(z_indices, names)
+    let ordered: Vec<VectorLayerBounds> = Vec.with_capacity<VectorLayerBounds>(layer_n)
+    for oi in 0u64..order.len() {
+        let b = raw_bounds[order[oi]]
+        ordered.push(VectorLayerBounds {
+            name: b.name.clone(),
+            label: b.label.clone(),
+            z_index: b.z_index,
+            contour_count: b.contour_count,
+            vertex_count: b.vertex_count,
+            min_x: b.min_x,
+            min_y: b.min_y,
+            max_x: b.max_x,
+            max_y: b.max_y,
+            span_x: b.span_x,
+            span_y: b.span_y,
+            min_margin: b.min_margin,
+        })
+    }
+
+    let s_span_x = s_max_x - s_min_x
+    let s_span_y = s_max_y - s_min_y
+    let s_margin = v2_min_f64(
+        v2_min_f64(s_min_x, w_f - s_max_x),
+        v2_min_f64(s_min_y, h_f - s_max_y),
+    )
+    if !std.f64.is_finite(s_span_x) || !std.f64.is_finite(s_span_y) || !std.f64.is_finite(s_margin) {
+        return .Err(.NonFiniteValue)
+    }
+
+    .Ok(VectorBoundsAudit {
+        format: format,
+        y_axis: y_axis,
+        canvas_width: width,
+        canvas_height: height,
+        required_margin: margin,
+        input_order_canonical: input_sorted,
+        layer_count: layer_n,
+        contour_count: total_contours,
+        vertex_count: total_vertices,
+        min_x: s_min_x,
+        min_y: s_min_y,
+        max_x: s_max_x,
+        max_y: s_max_y,
+        span_x: s_span_x,
+        span_y: s_span_y,
+        min_margin: s_margin,
+        layers: move ordered,
+    })
+}
+
+priv fn v2_fnv_u8(h: u64, b: u8) -> u64 {
+    ext_u64_wrap_mul(h ^ b.to_u64(), EXT_FNV1A64_PRIME)
+}
+
+priv fn v2_fnv_u64_le(h: u64, val: u64) -> u64 {
+    let acc = h
+    for shift in 0u64..8u64 {
+        acc = v2_fnv_u8(acc, ((val >> (shift * 8u64)) & 0xffu64).to_u8())
+    }
+    acc
+}
+
+priv fn v2_fnv_i64_le(h: u64, val: i64) -> u64 {
+    let min_v = -9223372036854775807i64 - 1i64
+    let bits = if val >= 0i64 {
+        val.to_u64()
+    } else if val == min_v {
+        EXT_I64_MIN_MAG
+    } else {
+        (0u64 - (0i64 - val).to_u64())
+    }
+    v2_fnv_u64_le(h, bits)
+}
+
+priv fn v2_fnv_str_lp(h: u64, s: str) -> u64 {
+    let acc = v2_fnv_u64_le(h, s.len())
+    for i in 0u64..s.len() {
+        acc = v2_fnv_u8(acc, s.byte(i))
+    }
+    acc
+}
+
+priv fn v2_fnv_f64_canon(h: u64, val: f64) -> Result<u64, VtracerError> {
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    push_fixed_f64(mut buf, val, V2_JSON_PRECISION)?;
+    let s = bytes_to_str(buf)?;
+    .Ok(v2_fnv_str_lp(h, s))
+}
+
+priv fn v2_y_axis_label(y_axis: DxfYAxis) -> str {
+    match y_axis {
+        .CadYUp => "cad_y_up",
+        .ImageYDown => "image_y_down",
+    }
+}
+
+priv fn v2_validate_audits_for_json(
+    budget: VectorBudgetAudit,
+    bounds: VectorBoundsAudit,
+) -> Result<(), VtracerError> {
+    if budget.format != bounds.format {
+        return .Err(.InvalidParameter)
+    }
+    if budget.layer_count != budget.layers.len() || bounds.layer_count != bounds.layers.len() {
+        return .Err(.InvalidParameter)
+    }
+    if budget.layer_count > MAX_LAYERS || bounds.layer_count == 0u64 || bounds.layer_count > MAX_LAYERS {
+        return .Err(.CapacityExceeded)
+    }
+    if budget.total_contours > MAX_CONTOURS || budget.total_vertices > MAX_TOTAL_VERTICES
+        || budget.total_segments > MAX_TOTAL_SEGMENTS || budget.total_est_bytes > MAX_EXPORT_BYTES
+        || bounds.contour_count > MAX_CONTOURS || bounds.vertex_count > MAX_TOTAL_VERTICES
+    {
+        return .Err(.CapacityExceeded)
+    }
+    v2_validate_canvas_margin(bounds.canvas_width, bounds.canvas_height, bounds.required_margin)?;
+    if !std.f64.is_finite(budget.net_signed_area) || !std.f64.is_finite(budget.total_abs_area)
+        || !std.f64.is_finite(bounds.min_x) || !std.f64.is_finite(bounds.min_y)
+        || !std.f64.is_finite(bounds.max_x) || !std.f64.is_finite(bounds.max_y)
+        || !std.f64.is_finite(bounds.span_x) || !std.f64.is_finite(bounds.span_y)
+        || !std.f64.is_finite(bounds.min_margin)
+    {
+        return .Err(.NonFiniteValue)
+    }
+    if bounds.min_x > bounds.max_x || bounds.min_y > bounds.max_y {
+        return .Err(.InvalidParameter)
+    }
+    for i in 0u64..budget.layers.len() {
+        let m = budget.layers[i]
+        let _ = v2_canonical_layer_name(budget.format, m.name)?;
+        v2_validate_label(m.label)?;
+        if !std.f64.is_finite(m.signed_area) || !std.f64.is_finite(m.abs_area) {
+            return .Err(.NonFiniteValue)
+        }
+    }
+    for i in 0u64..bounds.layers.len() {
+        let b = bounds.layers[i]
+        let _ = v2_canonical_layer_name(bounds.format, b.name)?;
+        v2_validate_label(b.label)?;
+        if !std.f64.is_finite(b.min_x) || !std.f64.is_finite(b.min_y)
+            || !std.f64.is_finite(b.max_x) || !std.f64.is_finite(b.max_y)
+            || !std.f64.is_finite(b.span_x) || !std.f64.is_finite(b.span_y)
+            || !std.f64.is_finite(b.min_margin)
+        {
+            return .Err(.NonFiniteValue)
+        }
+        if b.min_x > b.max_x || b.min_y > b.max_y {
+            return .Err(.InvalidParameter)
+        }
+    }
+    .Ok(())
+}
+
+/// Emits a deterministic, escaped JSON receipt with an FNV-1a-64 digest, rejecting control bytes
+/// and host-path strings across the receipt label and audited layer metadata.
+pub fn render_vector_audit_json(
+    label: str,
+    budget: VectorBudgetAudit,
+    bounds: VectorBoundsAudit,
+) -> Result<str, VtracerError> {
+    v2_validate_label(label)?;
+    v2_validate_audits_for_json(budget, bounds)?;
+
+    let fmt_label = VectorFormat.label(budget.format)
+    let axis_label = v2_y_axis_label(bounds.y_axis)
+
+    let h = EXT_FNV1A64_OFFSET
+    h = v2_fnv_str_lp(h, V2_AUDIT_DOMAIN)
+    h = v2_fnv_str_lp(h, label)
+    h = v2_fnv_str_lp(h, fmt_label)
+    h = v2_fnv_u64_le(h, budget.layer_count)
+    h = v2_fnv_u64_le(h, budget.total_contours)
+    h = v2_fnv_u64_le(h, budget.total_vertices)
+    h = v2_fnv_u64_le(h, budget.total_segments)
+    h = v2_fnv_u64_le(h, budget.total_est_bytes)
+    h = v2_fnv_f64_canon(h, budget.net_signed_area)?;
+    h = v2_fnv_f64_canon(h, budget.total_abs_area)?;
+    for i in 0u64..budget.layers.len() {
+        let m = budget.layers[i]
+        h = v2_fnv_str_lp(h, m.name)
+        h = v2_fnv_str_lp(h, m.label)
+        h = v2_fnv_i64_le(h, m.z_index)
+        h = v2_fnv_u64_le(h, m.contour_count)
+        h = v2_fnv_u64_le(h, m.vertex_count)
+        h = v2_fnv_u64_le(h, m.segment_count)
+        h = v2_fnv_u64_le(h, m.est_bytes)
+        h = v2_fnv_f64_canon(h, m.signed_area)?;
+        h = v2_fnv_f64_canon(h, m.abs_area)?;
+    }
+    h = v2_fnv_str_lp(h, axis_label)
+    h = v2_fnv_u64_le(h, bounds.canvas_width)
+    h = v2_fnv_u64_le(h, bounds.canvas_height)
+    h = v2_fnv_f64_canon(h, bounds.required_margin)?;
+    h = v2_fnv_u8(h, if bounds.input_order_canonical { 1u8 } else { 0u8 })
+    h = v2_fnv_u64_le(h, bounds.layer_count)
+    h = v2_fnv_u64_le(h, bounds.contour_count)
+    h = v2_fnv_u64_le(h, bounds.vertex_count)
+    h = v2_fnv_f64_canon(h, bounds.min_x)?;
+    h = v2_fnv_f64_canon(h, bounds.min_y)?;
+    h = v2_fnv_f64_canon(h, bounds.max_x)?;
+    h = v2_fnv_f64_canon(h, bounds.max_y)?;
+    h = v2_fnv_f64_canon(h, bounds.span_x)?;
+    h = v2_fnv_f64_canon(h, bounds.span_y)?;
+    h = v2_fnv_f64_canon(h, bounds.min_margin)?;
+    for i in 0u64..bounds.layers.len() {
+        let b = bounds.layers[i]
+        h = v2_fnv_str_lp(h, b.name)
+        h = v2_fnv_str_lp(h, b.label)
+        h = v2_fnv_i64_le(h, b.z_index)
+        h = v2_fnv_u64_le(h, b.contour_count)
+        h = v2_fnv_u64_le(h, b.vertex_count)
+        h = v2_fnv_f64_canon(h, b.min_x)?;
+        h = v2_fnv_f64_canon(h, b.min_y)?;
+        h = v2_fnv_f64_canon(h, b.max_x)?;
+        h = v2_fnv_f64_canon(h, b.max_y)?;
+        h = v2_fnv_f64_canon(h, b.span_x)?;
+        h = v2_fnv_f64_canon(h, b.span_y)?;
+        h = v2_fnv_f64_canon(h, b.min_margin)?;
+    }
+    let digest_hex = ext_u64_hex(h)?;
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":")
+    out.push_str(std.json.encode(VECTOR_AUDIT_SCHEMA_VERSION))
+    out.push_str(",\"label\":")
+    out.push_str(std.json.encode(label))
+    out.push_str(",\"format\":")
+    out.push_str(std.json.encode(fmt_label))
+    out.push_str(",\"budget\":{\"layer_count\":")
+    out.push_u64(budget.layer_count)
+    out.push_str(",\"total_contours\":")
+    out.push_u64(budget.total_contours)
+    out.push_str(",\"total_vertices\":")
+    out.push_u64(budget.total_vertices)
+    out.push_str(",\"total_segments\":")
+    out.push_u64(budget.total_segments)
+    out.push_str(",\"total_est_bytes\":")
+    out.push_u64(budget.total_est_bytes)
+    out.push_str(",\"net_signed_area\":")
+    push_fixed_f64(mut out, budget.net_signed_area, V2_JSON_PRECISION)?;
+    out.push_str(",\"total_abs_area\":")
+    push_fixed_f64(mut out, budget.total_abs_area, V2_JSON_PRECISION)?;
+    out.push_str(",\"layers\":[")
+    for i in 0u64..budget.layers.len() {
+        if i > 0u64 { out.push_str(",") }
+        let m = budget.layers[i]
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode(m.name))
+        out.push_str(",\"label\":")
+        out.push_str(std.json.encode(m.label))
+        out.push_str(",\"z_index\":")
+        ext_push_i64(mut out, m.z_index)
+        out.push_str(",\"contour_count\":")
+        out.push_u64(m.contour_count)
+        out.push_str(",\"vertex_count\":")
+        out.push_u64(m.vertex_count)
+        out.push_str(",\"segment_count\":")
+        out.push_u64(m.segment_count)
+        out.push_str(",\"est_bytes\":")
+        out.push_u64(m.est_bytes)
+        out.push_str(",\"signed_area\":")
+        push_fixed_f64(mut out, m.signed_area, V2_JSON_PRECISION)?;
+        out.push_str(",\"abs_area\":")
+        push_fixed_f64(mut out, m.abs_area, V2_JSON_PRECISION)?;
+        out.push_str("}")
+        if out.len() > MAX_EXPORT_BYTES {
+            return .Err(.CapacityExceeded)
+        }
+    }
+    out.push_str("]},\"bounds\":{\"y_axis\":")
+    out.push_str(std.json.encode(axis_label))
+    out.push_str(",\"canvas_width\":")
+    out.push_u64(bounds.canvas_width)
+    out.push_str(",\"canvas_height\":")
+    out.push_u64(bounds.canvas_height)
+    out.push_str(",\"required_margin\":")
+    push_fixed_f64(mut out, bounds.required_margin, V2_JSON_PRECISION)?;
+    out.push_str(",\"input_order_canonical\":")
+    out.push_str(if bounds.input_order_canonical { "true" } else { "false" })
+    out.push_str(",\"layer_count\":")
+    out.push_u64(bounds.layer_count)
+    out.push_str(",\"contour_count\":")
+    out.push_u64(bounds.contour_count)
+    out.push_str(",\"vertex_count\":")
+    out.push_u64(bounds.vertex_count)
+    out.push_str(",\"min_x\":")
+    push_fixed_f64(mut out, bounds.min_x, V2_JSON_PRECISION)?;
+    out.push_str(",\"min_y\":")
+    push_fixed_f64(mut out, bounds.min_y, V2_JSON_PRECISION)?;
+    out.push_str(",\"max_x\":")
+    push_fixed_f64(mut out, bounds.max_x, V2_JSON_PRECISION)?;
+    out.push_str(",\"max_y\":")
+    push_fixed_f64(mut out, bounds.max_y, V2_JSON_PRECISION)?;
+    out.push_str(",\"span_x\":")
+    push_fixed_f64(mut out, bounds.span_x, V2_JSON_PRECISION)?;
+    out.push_str(",\"span_y\":")
+    push_fixed_f64(mut out, bounds.span_y, V2_JSON_PRECISION)?;
+    out.push_str(",\"min_margin\":")
+    push_fixed_f64(mut out, bounds.min_margin, V2_JSON_PRECISION)?;
+    out.push_str(",\"layers\":[")
+    for i in 0u64..bounds.layers.len() {
+        if i > 0u64 { out.push_str(",") }
+        let b = bounds.layers[i]
+        out.push_str("{\"name\":")
+        out.push_str(std.json.encode(b.name))
+        out.push_str(",\"label\":")
+        out.push_str(std.json.encode(b.label))
+        out.push_str(",\"z_index\":")
+        ext_push_i64(mut out, b.z_index)
+        out.push_str(",\"contour_count\":")
+        out.push_u64(b.contour_count)
+        out.push_str(",\"vertex_count\":")
+        out.push_u64(b.vertex_count)
+        out.push_str(",\"min_x\":")
+        push_fixed_f64(mut out, b.min_x, V2_JSON_PRECISION)?;
+        out.push_str(",\"min_y\":")
+        push_fixed_f64(mut out, b.min_y, V2_JSON_PRECISION)?;
+        out.push_str(",\"max_x\":")
+        push_fixed_f64(mut out, b.max_x, V2_JSON_PRECISION)?;
+        out.push_str(",\"max_y\":")
+        push_fixed_f64(mut out, b.max_y, V2_JSON_PRECISION)?;
+        out.push_str(",\"span_x\":")
+        push_fixed_f64(mut out, b.span_x, V2_JSON_PRECISION)?;
+        out.push_str(",\"span_y\":")
+        push_fixed_f64(mut out, b.span_y, V2_JSON_PRECISION)?;
+        out.push_str(",\"min_margin\":")
+        push_fixed_f64(mut out, b.min_margin, V2_JSON_PRECISION)?;
+        out.push_str("}")
+        if out.len() > MAX_EXPORT_BYTES {
+            return .Err(.CapacityExceeded)
+        }
+    }
+    out.push_str("]},\"digest_fnv1a\":")
+    out.push_str(std.json.encode(digest_hex))
+    out.push_str("}")
+    if out.len() > MAX_EXPORT_BYTES {
+        return .Err(.CapacityExceeded)
+    }
+    bytes_to_str(out)
+}
