@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Study 37: the rock. Neither the canyon, the camera nor the eye moves, so the rock is marched once,
-// four rays to a pixel and in bands so that no one pass is long, and the study only lights it. Every value is multiplied by the cover.
+// four rays to a pixel, and the study only lights it. cs_flat makes a rough picture of it for the
+// first frame and cs_bake replaces that in bands, one to a frame. Every value is multiplied by the cover.
 
 @group(0) @binding(0) var tile: sampler;
 @group(0) @binding(1) var noise: texture_3d<f32>;
@@ -33,6 +34,57 @@ fn rock_colour(p: vec3<f32>, n: vec3<f32>, y: f32, foot: f32) -> vec3<f32> {
   return mix(c, vec3<f32>(0.76, 0.66, 0.47) * (0.75 + 0.5 * stain.r), max(smoothstep(0.55, 0.90, n.y) * 0.85, middle_));
 }
 
+// The ray through a point of the picture, in pixels.
+fn ray(at: vec2<f32>) -> vec3<f32> {
+  let size = vec2<f32>(textureDimensions(out_day));
+  return normalize(vec3<f32>((at.x * 2.0 - size.x) / size.y * VIEW, (1.0 - 2.0 * at.y / size.y) * VIEW + LIFT, 1.0));
+}
+
+// Distance to the rock along a ray, or -1.
+fn march(rd: vec3<f32>) -> f32 {
+  let px = VIEW * 2.0 / f32(textureDimensions(out_day).y);
+  var t = 3.0;
+  for (var i = 0; i < 170; i++) {
+    let p = CAM + rd * t;
+    let s = canyon(p, px * t);
+    if (s < px * t * 0.35) { return t; }
+    t += s;
+    if (p.z > 56.0 || p.y > 21.0) { break; }
+  }
+  return -1.0;
+}
+
+struct Corner { day_: vec4<f32>, stone_: vec4<f32>, shape: vec4<f32> }
+var<workgroup> corners: array<Corner, 4>;
+
+// One ray to each corner of a tile of 8 by 8 pixels, without shadows, and a smooth blend between them.
+@compute @workgroup_size(8, 8)
+fn cs_flat(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) at: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>, @builtin(local_invocation_index) n: u32) {
+  if (n < 4u) {
+    let rd = ray(vec2<f32>(at.xy + vec2<u32>(n & 1u, n >> 1u)) * 8.0);
+    let hit = march(rd);
+    var c = Corner(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    if (hit > 0.0) {
+      let p = CAM + rd * hit;
+      let foot = VIEW * 16.0 / f32(textureDimensions(out_day).y) * hit;
+      let m = normal_at(p, foot, foot);
+      let y = bed_height(p);
+      let flat_ = rock_colour(p, m, y, foot);
+      let lit = 0.35 * max(dot(m, normalize(EYE - p)), 0.0);
+      c = Corner(vec4<f32>(flat_ * (SUN * SUNLIGHT * lit + SHADE * (0.24 + 0.15 * m.y)), 1.0), vec4<f32>(flat_, hit), vec4<f32>(m.y, y, 0.8, lit));
+    }
+    corners[n] = c;
+  }
+  workgroupBarrier();
+  let size = textureDimensions(out_day);
+  if (id.x >= size.x || id.y >= size.y) { return; }
+  let f = (vec2<f32>(local.xy) + 0.5) / 8.0;
+  textureStore(out_day, id.xy, mix(mix(corners[0].day_, corners[1].day_, f.x), mix(corners[2].day_, corners[3].day_, f.x), f.y));
+  textureStore(out_stone, id.xy, mix(mix(corners[0].stone_, corners[1].stone_, f.x), mix(corners[2].stone_, corners[3].stone_, f.x), f.y));
+  textureStore(out_shape, id.xy, mix(mix(corners[0].shape, corners[1].shape, f.x), mix(corners[2].shape, corners[3].shape, f.x), f.y));
+}
+
 @compute @workgroup_size(8, 8)
 fn cs_bake(@builtin(global_invocation_id) local: vec3<u32>) {
   let id = vec3<u32>(local.x, local.y + band.x, 0u);
@@ -46,17 +98,8 @@ fn cs_bake(@builtin(global_invocation_id) local: vec3<u32>) {
   for (var k = 0; k < 4; k++) {
     let o = vec2<f32>(f32(k) * 0.25 + 0.125, f32((k * 2 + k / 2) % 4) * 0.25 + 0.125);
     let at = vec2<f32>(id.xy) + o;
-    let d = vec3<f32>((at.x * 2.0 - f32(size.x)) / high * VIEW, (1.0 - 2.0 * at.y / high) * VIEW + LIFT, 1.0);
-    let rd = normalize(d);
-    var t = 3.0;
-    var hit = -1.0;
-    for (var i = 0; i < 170; i++) {
-      let p = CAM + rd * t;
-      let s = canyon(p, px * t);
-      if (s < px * t * 0.35) { hit = t; break; }
-      t += s;
-      if (p.z > 56.0 || p.y > 21.0) { break; }
-    }
+    let rd = ray(at);
+    let hit = march(rd);
     if (hit < 0.0) { continue; }
     let p = CAM + rd * hit;
     let foot = px * hit;
