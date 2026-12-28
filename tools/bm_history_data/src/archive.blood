@@ -1,0 +1,54 @@
+namespace bm_history_data
+
+@derive(std.Json)
+priv struct Directory {archive:bm_survey_pair.Members}
+
+fn encode_members(raw:[u8],stride:u64) -> (bm_survey_pair.Members,Vec<u8>) fails {Rejected} {
+    if stride==0 || raw.len%stride!=0 || raw.len/stride>32 {fail Rejected {why:"Invalid survey stride."}}
+    let m=bm_survey_pair.Members {offsets:[0u64]}
+    let bytes:Vec<u8>=[]
+    for i in 0u64..raw.len/stride {
+        let chunk=std.compress.gzip.compress_level(raw[stride*i..stride*(i+1)],9u8)
+        bytes.push_bytes(chunk)
+        m.offsets.push(bytes.len())
+        m.checksums.push(std.hash.crc32(chunk))
+    }
+    if !m.valid(raw.len/stride) {fail Rejected {why:"Invalid survey directory."}}
+    (move m,move bytes)
+}
+
+// The measured bytes must agree one date at a time. Equally valid
+// DEFLATE streams may differ between compilers, so keep any correct
+// published encoding together with its own byte boundaries.
+fn same_samples(m:bm_survey_pair.Members,bytes:[u8],raw:[u8],stride:u64) -> bool {
+    if stride==0 || raw.len%stride!=0 || !m.valid(raw.len/stride) || !m.matches(0,raw.len/stride,bytes) {return false}
+    for i in 0u64..raw.len/stride {
+        let part=bytes[m.offsets[i]..m.offsets[i+1]]
+        let .Ok(copy)=try std.compress.gzip.decompress(part,stride) else {return false}
+        if copy.len()!=stride || digest(copy)!=digest(raw[stride*i..stride*(i+1)]) {return false}
+    }
+    true
+}
+
+fn Build.archive(b:Build,stem:str,raw:[u8],stride:u64,expected:str) -> bm_survey_pair.Members needs {std.sys.Fs,std.sys.Stdio} fails {Rejected,std.sys.IoError} {
+    let hash=digest(raw)
+    if hash!=expected {fail Rejected {why:"Unexpected measurements in ${stem}.bin. Check the source cache. Got ${hash}."}}
+    let dest="${b.destination}/${stem}.bin"
+    let index="${b.destination}/${stem}.json"
+    if std.sys.Fs.exists(dest)? && std.sys.Fs.exists(index)? {
+        let table=std.sys.Fs.read(index)?
+        if table.len()<=65536 && (try std.json.decode_bytes<Directory>(table)) is .Ok(d) {
+            let bytes=std.sys.Fs.read(dest)?
+            if same_samples(d.archive,bytes,raw,stride) {
+                std.sys.Stdio.eprintln("${stem}.bin matches all ${raw.len} uncompressed bytes.")
+                return move d.archive
+            }
+        }
+    }
+    if b.check {fail Rejected {why:"Rebuild ${stem}.bin and ${stem}.json. The members or sample bytes differ."}}
+    let (m,zipped)=encode_members(raw,stride)?
+    if !same_samples(m,zipped,raw,stride) {fail Rejected {why:"Cannot verify ${stem}.bin."}}
+    std.sys.Fs.write_atomic(dest,zipped)?
+    std.sys.Stdio.eprintln("Wrote ${stem}.bin (${zipped.len()} bytes, ${raw.len/stride} dates).")
+    move m
+}

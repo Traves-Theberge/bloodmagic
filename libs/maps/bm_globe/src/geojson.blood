@@ -1,0 +1,104 @@
+namespace bm_globe
+
+fn pair(p: bm_geo.LonLat) -> Vec<f64> { [p.lon,p.lat] }
+
+// Use the great circle's plane at y=0, x<0. At a pole or where a
+// station already lies on the seam, retain the sampled position.
+fn crossing(a: bm_geo.LonLat, b: bm_geo.LonLat, cut: f64) -> f64 {
+    if a.lon == cut {return a.lat}
+    if b.lon == -cut {return b.lat}
+    let u = Direction.at(a)
+    let v = Direction.at(b)
+    let nx = u.y*v.z - u.z*v.y
+    let nz = u.x*v.y - u.y*v.x
+    let signed = if nz<0.0 {-nx} else {nx}
+    std.f64.atan2(signed,std.f64.abs(nz))/RAD
+}
+
+fn append_distinct(mut line: Vec<Vec<f64>>, p: bm_geo.LonLat) {
+    let n = line.len()
+    if n==0 || line[n-1][0]!=p.lon || line[n-1][1]!=p.lat {line.push(pair(p))}
+}
+
+// RFC 7946 readers connect adjacent coordinates in lon/lat space. A
+// transpacific route needs two edge vertices and two separate strings.
+fn parts(t: Track) -> Vec<Vec<Vec<f64>>> {
+    if t.arc.angle_deg==0.0 {return []}
+    let rows: Vec<Vec<Vec<f64>>> = []
+    let line: Vec<Vec<f64>> = []
+    let prev = t.arc.start
+    for s in t.stations() {
+        let p = s.point
+        // The same meridian can be expressed as either +180 or -180.
+        // Follow its current edge until the route actually leaves it.
+        if std.f64.abs(std.f64.abs(p.lon)-180.0)<1.0e-12 {
+            p.lon=if prev.lon<0.0 {-180.0} else {180.0}
+        }
+        if std.f64.abs(p.lon-prev.lon)>180.0 {
+            let cut = if prev.lon>0.0 {180.0} else {-180.0}
+            let lat = crossing(prev,p,cut)
+            append_distinct(mut line,bm_geo.LonLat {lon:cut,lat})
+            if line.len()>1 {rows.push(move line)}
+            line = [[-cut,lat]]
+        }
+        append_distinct(mut line,p)
+        prev=p
+    }
+    if line.len()>1 {rows.push(move line)}
+    move rows
+}
+
+/// Export a single GeoJSON geometry, split at the date line if needed.
+pub fn Track.geometry(t: Track) -> str {
+    let lines = parts(t)
+    let out = r#"{"type":"#
+    if lines.len()==0 {
+        out.push(r#""Point","coordinates":"#)
+        out.push(std.json.encode(pair(t.arc.start)))
+    } else if lines.len()==1 {
+        out.push(r#""LineString","coordinates":"#)
+        out.push(std.json.encode(lines[0]))
+    } else {
+        out.push(r#""MultiLineString","coordinates":"#)
+        out.push(std.json.encode(lines))
+    }
+    out.push("}")
+    move out
+}
+
+fn point_feature(site: Site, grid: Elevation, role: str) -> Option<str> {
+    let .Some(height) = grid.sample(site.point) else {return .None}
+    let out = r#"{"type":"Feature","geometry":{"type":"Point","coordinates":"#
+    out.push(std.json.encode(pair(site.point)))
+    out.push(r#"},"properties":{"role":"#)
+    out.push(std.json.encode(role))
+    out.push(r#","name":"#)
+    out.push(std.json.encode(site.name))
+    out.push(r#","egm2008_approx_m":"#)
+    std.text.push_i64(mut out,std.f64.round_ties_even(height).to_i64())
+    out.push("}}")
+    .Some(move out)
+}
+
+/// Save the inspected site and endpoints with EGM2008 estimates. When
+/// endpoints are exactly antipodal, only the three point features exist.
+pub fn geojson(point: Site, start: Site, end: Site, grid: Elevation) -> Option<str> {
+    let .Some(a) = point_feature(point,grid,"selection") else {return .None}
+    let .Some(b) = point_feature(start,grid,"start") else {return .None}
+    let .Some(c) = point_feature(end,grid,"end") else {return .None}
+    let out = r#"{"type":"FeatureCollection","features":["#
+    out.push(a);out.push(",");out.push(b);out.push(",");out.push(c)
+    if Track.between(start.point,end.point) is .Some(t) {
+        if t.arc.initial_deg is .Some(bearing) {
+            out.push(r#",{"type":"Feature","geometry":"#)
+            out.push(t.geometry())
+            out.push(r#","properties":{"model":"Great circle","length_m":"#)
+            out.push(std.json.encode(t.arc.length_m()))
+            out.push(r#","initial_bearing_deg":"#)
+            out.push(std.json.encode(bearing))
+            out.push("}}")
+        }
+    }
+    out.push("]}")
+    .Some(move out)
+}
