@@ -1,0 +1,493 @@
+namespace type_ball
+
+// The terminal: a grid of character cells. Light is measured at six places of every
+// cell, two across and three down, and a character with a similar spread of ink takes
+// its place.
+
+/// How a cell chooses its character.
+@derive(Copy, Eq)
+pub enum Match {
+    /// The nearest of 95 characters by where its ink lies.
+    Shape
+    /// By how much ink it has, all in one colour.
+    Shade
+    /// The typed text in order. Only the colour follows the light.
+    Typed
+}
+
+/// Printable ASCII, from the space.
+pub const GLYPHS: u64 = 95u64
+/// Steps of brightness, once in white and once in orange.
+priv const LEVELS: u64 = 32u64
+priv const GRADES: u64 = 8u64
+priv const TABLE: u64 = 262144u64
+priv const NONE: u32 = 4294967295u32
+
+/// Characters drawn at one cell size.
+pub struct Sorts {
+    /// Output pixels.
+    pub w: u64
+    pub h: u64
+    masks: Vec<u8>
+    /// Ink in the six parts of a cell, 1 for the fullest part of any character.
+    pub ink: Vec<f32>
+    mean: Vec<f32>
+    /// The ink at every grade of a six part query, 255 while it is unknown.
+    table: Vec<u8>
+    set: bm_glyphfit_core.CompiledCharset
+    /// Characters from the least to the most ink.
+    ramp: Vec<u8>
+    /// Finished cells, by character and level, and where each one starts.
+    tiles: Vec<u8>
+    start: Vec<u32>
+}
+
+pub fn Sorts.new(font: [u8], w: u64) -> Option<Sorts> {
+    let h = 2u64 * w
+    // Advance is 0.6 of the size in this face.
+    let px = w.to_f32() / 0.6f32
+    let .Ok(raster) = try bm_font.TextRasterizer.from_bytes(font) else { return .None }
+    let .Ok(pack) = try bm_font.AtlasPacker.new(1024u32, 1024u32, 1u32) else { return .None }
+    let codes: Vec<u32> = []
+    for c in 32u32..127u32 { codes.push(c) }
+    let .Ok(atlas) = try pack.pack_codepoints(mut raster, px, codes) else { return .None }
+    let masks: Vec<u8> = Vec.filled(GLYPHS * w * h, 0u8)
+    let base = (h.to_f32() * 0.755f32 + 0.5f32).to_i32()
+    for g in 0u64..GLYPHS {
+        let a = atlas.glyphs[g]
+        for y in 0u32..a.height { for x in 0u32..a.width {
+            let i = a.bearing_x + x.to_i32()
+            let j = base - a.bearing_y + y.to_i32()
+            if i < 0i32 || j < 0i32 || i >= w.to_i32() || j >= h.to_i32() { continue }
+            masks[(g * h + j.to_u64()) * w + i.to_u64()] = atlas.pixels[((a.y + y) * atlas.width + a.x + x).to_u64()]
+        } }
+    }
+    let shapes: Vec<bm_glyphfit_core.ShapeVector> = []
+    let most = 0.01f32
+    for g in 0u64..GLYPHS {
+        let one: Vec<f32> = []
+        for v in masks[g * w * h..(g + 1u64) * w * h] { one.push(v.to_f32() / 255.0f32) }
+        let s = bm_glyphfit_core.sample_shape_vector(one, w, h, 0u64, 0u64, 1u64, 1u64)
+        for v in [s.v0, s.v1, s.v2, s.v3, s.v4, s.v5] { most = std.f32.max(most, v) }
+        shapes.push(s)
+    }
+    let ink: Vec<f32> = []
+    let mean: Vec<f32> = []
+    let entries: Vec<bm_glyphfit_core.CharsetEntry> = []
+    for g in 0u64..GLYPHS {
+        let s = shapes[g]
+        let k = 1.0f32 / most
+        for v in [s.v0, s.v1, s.v2, s.v3, s.v4, s.v5] { ink.push(v * k) }
+        mean.push(s.mean() * k)
+        entries.push(bm_glyphfit_core.CharsetEntry.new(32u32 + g.to_u32(), bm_glyphfit_core.ShapeVector.new(s.v0 * k, s.v1 * k, s.v2 * k, s.v3 * k, s.v4 * k, s.v5 * k)))
+    }
+    let .Ok(set) = bm_glyphfit_core.CompiledCharset.compile(entries) else { return .None }
+    let ramp: Vec<u8> = []
+    for g in 0u64..GLYPHS {
+        let at = ramp.len()
+        ramp.push(g.to_u8())
+        while at > 0u64 && mean[ramp[at - 1u64].to_u64()] > mean[g] {
+            ramp[at] = ramp[at - 1u64]
+            at -= 1u64
+        }
+        ramp[at] = g.to_u8()
+    }
+    .Some(Sorts { w, h, masks: move masks, ink: move ink, mean: move mean, table: Vec.filled(TABLE, 255u8), set: move set, ramp: move ramp, tiles: [], start: Vec.filled(GLYPHS * 2u64 * LEVELS, NONE) })
+}
+
+/// The character whose ink lies most like `want`, six amounts from 0 to 1.
+pub fn Sorts.like(mut s: Sorts, want: [f32]) -> u8 {
+    let key = 0u64
+    let top = GRADES.to_f32() - 1.0f32
+    for v in want { key = key * GRADES + (std.f32.clamp(v, 0.0f32, 1.0f32) * top + 0.5f32).to_u64() }
+    let known = s.table[key]
+    if known != 255u8 { return known }
+    let part: [f32; 6] = [0.0f32; 6]
+    let rest = key
+    for i in 0u64..6u64 {
+        part[5u64 - i] = (rest % GRADES).to_f32() / top
+        rest = rest / GRADES
+    }
+    let found = s.set.find_best_char_dist(bm_glyphfit_core.ShapeVector.new(part[0], part[1], part[2], part[3], part[4], part[5]))
+    s.table[key] = found.idx.to_u8()
+    found.idx.to_u8()
+}
+
+/// The character with this much ink, 0 to 1.
+pub fn Sorts.weighing(s: Sorts, mean: f32) -> u8 {
+    let low = 0u64
+    let high = s.ramp.len() - 1u64
+    while low < high {
+        let mid = (low + high) / 2u64
+        if s.mean[s.ramp[mid].to_u64()] < mean { low = mid + 1u64 } else { high = mid }
+    }
+    if low > 0u64 && mean - s.mean[s.ramp[low - 1u64].to_u64()] < s.mean[s.ramp[low].to_u64()] - mean { low -= 1u64 }
+    s.ramp[low]
+}
+
+/// Brightness of a level from 0 to 1, as it is seen.
+priv fn tone(level: u64) -> f32 { 0.04f32 + 0.96f32 * level.to_f32() / (LEVELS - 1u64).to_f32() }
+
+priv fn level_of(v: f32) -> u64 { (std.f32.clamp((v - 0.04f32) / 0.96f32, 0.0f32, 1.0f32) * (LEVELS - 1u64).to_f32() + 0.5f32).to_u64() }
+
+/// Colour of a level: grey blue in the dark and warm white in the light, or orange.
+pub fn colour(level: u64) -> (u32, u32, u32) {
+    let t = tone(level % LEVELS)
+    if level >= LEVELS { return ((255.0f32 * t).to_u32(), (113.0f32 * t).to_u32(), (61.0f32 * t).to_u32()) }
+    ((243.0f32 * t * (0.86f32 + 0.14f32 * t)).to_u32(), (242.0f32 * t * (0.94f32 + 0.06f32 * t)).to_u32(), (235.0f32 * t).to_u32())
+}
+
+/// Where the finished cell for a character and level starts in `tiles`.
+priv fn Sorts.tile(mut s: Sorts, glyph: u64, level: u64) -> u64 {
+    let at = glyph * 2u64 * LEVELS + level
+    if s.start[at] != NONE { return s.start[at].to_u64() }
+    let from = s.tiles.len()
+    s.start[at] = from.to_u32()
+    let (r, g, b) = colour(level)
+    // The darkest levels stop at the ground.
+    r = std.num.max(r, GROUND >> 16u32)
+    g = std.num.max(g, GROUND >> 8u32 & 255u32)
+    b = std.num.max(b, GROUND & 255u32)
+    for a in s.masks[glyph * s.w * s.h..(glyph + 1u64) * s.w * s.h] {
+        let k = a.to_u32()
+        s.tiles.push(((GROUND >> 16u32) + (r - (GROUND >> 16u32)) * k / 255u32).to_u8())
+        s.tiles.push(((GROUND >> 8u32 & 255u32) + (g - (GROUND >> 8u32 & 255u32)) * k / 255u32).to_u8())
+        s.tiles.push(((GROUND & 255u32) + (b - (GROUND & 255u32)) * k / 255u32).to_u8())
+        s.tiles.push(255u8)
+    }
+    from
+}
+
+pub const GROUND: u32 = 0x060809u32
+
+/// Cells from x0 to x1 and y0 to y1.
+@derive(Copy, Eq)
+pub struct Span { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+pub fn Span.with(a: Span, b: Span) -> Span {
+    if a.x1 <= a.x0 || a.y1 <= a.y0 { return b }
+    if b.x1 <= b.x0 || b.y1 <= b.y0 { return a }
+    Span { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+pub struct Screen {
+    pub cols: u64
+    pub rows: u64
+    pub sorts: Sorts
+    /// Output pixels to the left of and above the first cell.
+    pub left: u64
+    pub top: u64
+    /// Middle of the picture and size of one unit of the image plane, in pixels.
+    pub cx: f64
+    pub cy: f64
+    pub focal: f64
+    /// The same three for the ball at home and for a strike, and the way between them.
+    pub home: (f64, f64, f64)
+    pub strike: (f64, f64, f64)
+    pub reach: f64
+    /// Six sums of light for every cell, and the share of rays on the struck letter.
+    light: Vec<f32>
+    mark: Vec<f32>
+    /// Thirds of a picture added up so far.
+    pub taken: u32
+    /// The light is that of a sketch.
+    rough: bool
+    /// Character and level that each cell shows, and what it should show.
+    pub glyph: Vec<u8>
+    pub level: Vec<u8>
+    shown: Vec<u16>
+    /// Cells that a label covers. The picture fades out towards them.
+    pub hole: Span
+    /// The ball at home does not reach the label.
+    pub apart: bool
+    /// Cells the ball touched in the last picture and in this one.
+    was: Span
+    pub now: Span
+}
+
+/// A grid over a stage of w by h pixels.
+pub fn Screen.new(font: [u8], w: u64, h: u64, cell: u64) -> Option<Screen> {
+    let .Some(sorts) = Sorts.new(font, cell) else { return .None }
+    let cols = w / sorts.w
+    let rows = h / sorts.h
+    if cols == 0u64 || rows == 0u64 { return .None }
+    let n = cols * rows
+    let none = Span { x0: 0u64, y0: 0u64, x1: 0u64, y1: 0u64 }
+    .Some(Screen {
+        cols, rows, left: (w - cols * sorts.w) / 2u64, top: (h - rows * sorts.h) / 2u64, sorts: move sorts,
+        cx: 0.5 * w.to_f64(), cy: 0.5 * h.to_f64(), focal: 1000.0, home: (0.0, 0.0, 1000.0), strike: (0.0, 0.0, 1000.0), reach: 0.0,
+        light: Vec.filled(6u64 * n, 0.0f32), mark: Vec.filled(n, 0.0f32), taken: 0u32, rough: false,
+        glyph: Vec.filled(n, 0u8), level: Vec.filled(n, 0u8), shown: Vec.filled(n, 65535u16), hole: none, apart: false, was: none, now: none,
+    })
+}
+
+/// Frame the ball for a point of the way from home, 0, to the paper, 1.
+pub fn Screen.approach(mut s: Screen, reach: f64) {
+    s.reach = reach
+    s.cx = s.home.0 + (s.strike.0 - s.home.0) * reach
+    s.cy = s.home.1 + (s.strike.1 - s.home.1) * reach
+    s.focal = s.home.2 + (s.strike.2 - s.home.2) * reach
+}
+
+/// Draw every cell again at the next stamp.
+pub fn Screen.forget(mut s: Screen) { for i in 0u64..s.shown.len() { s.shown[i] = 65535u16 } }
+
+/// Cells of a row that the ball can touch when it is `far` away.
+priv fn Screen.width(s: Screen, far: f64, y: u64) -> (u64, u64) {
+    let outer = (R + RELIEF).to_f64() + 0.1
+    let r = s.focal * outer / std.f64.sqrt(std.f64.max(far * far - outer * outer, 1.0))
+    let h = s.sorts.h.to_f64()
+    let mid = s.top.to_f64() + (y.to_f64() + 0.5) * h
+    let dy = std.f64.max(std.f64.abs(mid - s.cy) - 0.5 * h, 0.0)
+    if dy >= r { return (0u64, 0u64) }
+    let half = std.f64.sqrt(r * r - dy * dy)
+    let w = s.sorts.w.to_f64()
+    let from = std.f64.max((s.cx - half - s.left.to_f64()) / w, 0.0).to_u64()
+    let to = std.f64.clamp((s.cx + half - s.left.to_f64()) / w + 1.0, 0.0, s.cols.to_f64()).to_u64()
+    if to > from { (from, to) } else { (0u64, 0u64) }
+}
+
+/// Places inside a sixth of a cell for successive pictures, so that they add up.
+priv const SHIFTS: [(f32, f32); 8] = [(0.5f32, 0.5f32), (0.25f32, 0.75f32), (0.75f32, 0.25f32), (0.125f32, 0.375f32), (0.625f32, 0.875f32), (0.375f32, 0.125f32), (0.875f32, 0.625f32), (0.06f32, 0.94f32)]
+/// Thirds of a picture that are added up while the ball is still. A third is two of the
+/// six parts of every cell.
+pub const THIRDS: u32 = 24u32
+priv const PARTS: [[u64; 2]; 3] = [[3u64, 0u64], [2u64, 1u64], [4u64, 5u64]]
+
+/// Two rays through every cell. The first third replaces what was there.
+pub fn Screen.expose(mut s: Screen, b: Ball, p: Pose, live: u64) { s.gather(b, p, live, false) }
+
+/// Two rays through every cell, in place of all light so far. This is for a moving ball.
+pub fn Screen.sketch(mut s: Screen, b: Ball, p: Pose, live: u64) {
+    s.taken = 0u32
+    s.gather(b, p, live, true)
+}
+
+priv fn Screen.gather(mut s: Screen, b: Ball, p: Pose, live: u64, rough: bool) {
+    s.rough = rough
+    let view = View.new(p, live, s.reach)
+    let first = s.taken == 0u32
+    let parts = PARTS[(s.taken % 3u32).to_u64()]
+    let (jx, jy) = SHIFTS[(s.taken / 3u32 % 8u32).to_u64()]
+    let k = (1.0 / s.focal).to_f32()
+    let (w, h) = (s.sorts.w.to_f32() * 0.5f32, s.sorts.h.to_f32() / 3.0f32)
+    let x0 = (s.left.to_f64() - s.cx).to_f32()
+    let y0 = (s.top.to_f64() - s.cy).to_f32()
+    if first {
+        s.was = s.now
+        s.now = Span { x0: 0u64, y0: 0u64, x1: 0u64, y1: 0u64 }
+        std.slice.fill(mut s.light[..], 0.0f32)
+        std.slice.fill(mut s.mark[..], 0.0f32)
+    }
+    // Millimetres on the ball from one ray of a cell to the other, with some to spare. When
+    // both must fall on the same bare ball or on top of the same letter, one ray does.
+    let across = 1.4f32 * k * std.f32.sqrt(w * w + h * h) * (p.far - R.to_f64() * 0.8).to_f32()
+    let wide = 2.0f32 * across * w / std.f32.sqrt(w * w + h * h)
+    for y in 0u64..s.rows {
+        let (from, to) = s.width(p.far, y)
+        if to <= from { continue }
+        if first { s.now = s.now.with(Span { x0: from, y0: y, x1: to, y1: y + 1u64 }) }
+        let base = y * s.cols
+        // The last ray of a sketch, and how many more cells it stands for.
+        let held = Seen { light: 0.0f32, mark: 0.0f32, room: 0.0f32 }
+        let spare = 0u32
+        for x in from..to {
+            if y >= s.hole.y0 && y < s.hole.y1 && x >= s.hole.x0 && x < s.hole.x1 { continue }
+            let at = base + x
+            let mark = 0.0f32
+            if rough {
+                // A quarter of the way in from the upper left and from the lower right.
+                let u = x0 + 2.0f32 * x.to_f32() * w
+                let v = y0 + 3.0f32 * y.to_f32() * h
+                let one = if spare > 0u32 { held } else { b.trace(view, (u + 0.5f32 * w) * k, -(v + 0.75f32 * h) * k) }
+                if spare > 0u32 { spare -= 1u32 } else if one.room > across {
+                    held = one
+                    spare = std.f32.min((one.room - across) / wide, 3.0f32).to_u32()
+                }
+                let two = if one.room > across { one } else { b.trace(view, (u + 1.5f32 * w) * k, -(v + 2.25f32 * h) * k) }
+                s.light[6u64 * at] = one.light
+                s.light[6u64 * at + 5u64] = two.light
+                s.mark[at] = 0.5f32 * (std.f32.max(one.mark, 0.0f32) + std.f32.max(two.mark, 0.0f32))
+                continue
+            }
+            for part in parts {
+                let u = (x0 + ((2u64 * x + part % 2u64).to_f32() + jx) * w) * k
+                let v = -(y0 + ((3u64 * y + part / 2u64).to_f32() + jy) * h) * k
+                let seen = b.trace(view, u, v)
+                let twice = part == parts[0] && seen.room > across
+                if seen.mark > 0.0f32 { mark += if twice { 1.0f32 } else { 0.5f32 } }
+                s.light[6u64 * at + part] += seen.light
+                if twice {
+                    s.light[6u64 * at + parts[1]] += seen.light
+                    break
+                }
+            }
+            s.mark[at] += mark
+        }
+    }
+    if !rough { s.taken += 1u32 }
+}
+
+/// The six amounts of light of a cell, as they are seen.
+priv fn Screen.look(s: Screen, x: u64, y: u64) -> [f32; 6] {
+    let v: [f32; 6] = [0.0f32; 6]
+    let at = 6u64 * (y * s.cols + x)
+    if s.rough {
+        // Between the rays of this cell and of the cells beside it.
+        let (a, b) = (seen(s.light[at]), seen(s.light[at + 5u64]))
+        let after = 0.5f32 * (a + (if x + 1u64 < s.cols { seen(s.light[at + 6u64]) } else { a }))
+        let before = 0.5f32 * (b + (if x > 0u64 { seen(s.light[at - 1u64]) } else { b }))
+        return [a, after, 0.5f32 * (a + before), 0.5f32 * (b + after), before, b]
+    }
+    for g in 0u64..3u64 {
+        let n = std.num.max((s.taken + 2u32 - g.to_u32()) / 3u32, 1u32).to_f32()
+        for i in PARTS[g] { v[i] = seen(s.light[at + i] / n) }
+    }
+    v
+}
+
+/// Light as it is seen, 0 to 1.
+priv fn seen(v: f32) -> f32 {
+    // A shoulder that keeps the highlights apart, then a root for the eye.
+    let q = v / (v + 0.55f32) * 1.45f32
+    std.f32.sqrt(q) * (0.35f32 + 0.65f32 * std.f32.min(q, 1.0f32))
+}
+
+/// 0 at the label and 1 away from it.
+priv fn Screen.fade(s: Screen, x: u64, y: u64) -> f32 {
+    if s.hole.x1 == 0u64 || s.hole.y1 == 0u64 { return 1.0f32 }
+    // Ellipses around the corner of the stage. The first runs through the label's corner.
+    let dx = (x.to_f32() + 0.5f32) / s.hole.x1.to_f32()
+    let dy = (y.to_f32() + 0.5f32) / s.hole.y1.to_f32()
+    let q = 0.5f32 * (dx * dx + dy * dy)
+    if q >= FADE * FADE { return 1.0f32 }
+    let t = std.f32.max((std.f32.sqrt(q) - 1.0f32) / (FADE - 1.0f32), 0.0f32)
+    // At home the ball stays clear of a label on a wide stage.
+    let near = if s.apart { std.f32.min(s.reach.to_f32() * 8.0f32, 1.0f32) } else { 1.0f32 }
+    1.0f32 - near * (1.0f32 - t * t * (3.0f32 - 2.0f32 * t))
+}
+/// Where the picture is back at full strength, in sizes of the first ellipse.
+priv const FADE: f32 = 1.6f32
+
+/// Whether there is light in every part of a cell.
+pub fn Screen.whole(s: Screen) -> bool { s.rough || s.taken >= 3u32 }
+
+/// The characters for the light so far.
+pub fn Screen.choose(mut s: Screen, by: Match, text: [u8]) {
+    let k = 1.0f32 / std.num.max(s.taken, 1u32).to_f32()
+    let box = s.was.with(s.now)
+    for y in box.y0..box.y1 { for x in box.x0..box.x1 {
+        let at = y * s.cols + x
+        if x < s.now.x0 || x >= s.now.x1 || y < s.now.y0 || y >= s.now.y1 {
+            s.glyph[at] = 0u8
+            continue
+        }
+        let v = s.look(x, y)
+        let top = 0.0f32
+        let sum = 0.0f32
+        for i in 0u64..6u64 {
+            top = std.f32.max(top, v[i])
+            sum += v[i]
+        }
+        if top < 0.07f32 {
+            s.glyph[at] = 0u8
+            continue
+        }
+        let (g, tint) = match by {
+            .Shape => {
+                // Bright cells get bright ink, and the character carries the rest.
+                let ink = std.f32.min(0.17f32 + 0.88f32 * top, 1.0f32)
+                let want: [f32; 6] = [0.0f32; 6]
+                for i in 0u64..6u64 {
+                    let q = v[i] / ink
+                    want[i] = q * (0.45f32 + 0.55f32 * v[i] / top)
+                }
+                (s.sorts.like(want), ink)
+            }
+            .Shade => (s.sorts.weighing(sum / 6.0f32 * 0.72f32), 0.86f32)
+            .Typed => (if text.len > 0u64 { text[at % text.len] - 32u8 } else { 3u8 }, std.f32.min(sum / 6.0f32 * 1.25f32, 1.0f32))
+        }
+        let dim = tint * s.fade(x, y)
+        if dim < 0.05f32 {
+            s.glyph[at] = 0u8
+            continue
+        }
+        s.glyph[at] = g
+        s.level[at] = (level_of(dim) + (if s.mark[at] * k > 0.4f32 { LEVELS } else { 0u64 })).to_u8()
+    } }
+}
+
+/// Copy the cells that changed to a stage at x, y in rows of `stride` pixels.
+pub fn Screen.stamp(mut s: Screen, mut out: [u8], stride: u64, x: u64, y: u64) -> u64 {
+    let (w, h) = (s.sorts.w, s.sorts.h)
+    let count = 0u64
+    for r in 0u64..s.rows { for c in 0u64..s.cols {
+        let at = r * s.cols + c
+        let glyph = s.glyph[at].to_u64()
+        let want = if glyph == 0u64 { 0u16 } else { (glyph * 2u64 * LEVELS + s.level[at].to_u64()).to_u16() }
+        if s.shown[at] == want { continue }
+        if r >= s.hole.y0 && r < s.hole.y1 && c >= s.hole.x0 && c < s.hole.x1 { continue }
+        s.shown[at] = want
+        count += 1u64
+        let from = s.sorts.tile(glyph, if glyph == 0u64 { 0u64 } else { s.level[at].to_u64() })
+        for j in 0u64..h {
+            let to = ((y + s.top + r * h + j) * stride + x + s.left + c * w) * 4u64
+            let _ = std.slice.copy_bytes(mut out[to..to + 4u64 * w], s.sorts.tiles[from + 4u64 * w * j..from + 4u64 * w * (j + 1u64)])
+        }
+    } }
+    count
+}
+
+/// How far the picture is from the light it stands for, 0 to 1: the root mean square
+/// over the six parts of every cell the ball covers, both as they are seen.
+pub fn Screen.miss(mut s: Screen, by: Match, text: [u8]) -> f64 {
+    let (keep_g, keep_l) = (s.glyph.clone(), s.level.clone())
+    s.choose(by, text)
+    // The best single gain is allowed, since no character fills its cell.
+    let (aa, ab, bb, n): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for y in s.now.y0..s.now.y1 { for x in s.now.x0..s.now.x1 {
+        let at = y * s.cols + x
+        if s.fade(x, y) < 1.0f32 { continue }
+        let v = s.look(x, y)
+        let t = tone(s.level[at].to_u64() % LEVELS)
+        for i in 0u64..6u64 {
+            let a = v[i].to_f64()
+            let b = if s.glyph[at] == 0u8 { 0.0 } else { (t * s.sorts.ink[6u64 * s.glyph[at].to_u64() + i]).to_f64() }
+            if a < 0.07 && b == 0.0 { continue }
+            aa += a * a
+            ab += a * b
+            bb += b * b
+            n += 1.0
+        }
+    } }
+    s.glyph = move keep_g
+    s.level = move keep_l
+    if n == 0.0 || bb == 0.0 { return 0.0 }
+    let g = ab / bb
+    std.f64.sqrt(std.f64.max(aa - 2.0 * g * ab + g * g * bb, 0.0) / n)
+}
+
+/// The picture as text for a terminal, with 24 bit colours. `cat` shows it.
+pub fn Screen.ansi(s: Screen) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let last = 65535u64
+    for y in s.now.y0..s.now.y1 {
+        let end = s.now.x0
+        for x in s.now.x0..s.now.x1 { if s.glyph[y * s.cols + x] != 0u8 { end = x + 1u64 } }
+        for x in s.now.x0..end {
+            let at = y * s.cols + x
+            let level = s.level[at].to_u64()
+            if s.glyph[at] != 0u8 && level != last {
+                let (r, g, b) = colour(level)
+                out.push(27u8)
+                for c in std.bytes.of_str("[38;2;${r};${g};${b}m") { out.push(c) }
+                last = level
+            }
+            out.push(32u8 + s.glyph[at])
+        }
+        out.push(10u8)
+    }
+    out.push(27u8)
+    for c in std.bytes.of_str("[0m") { out.push(c) }
+    out
+}

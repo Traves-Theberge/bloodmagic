@@ -1,0 +1,373 @@
+namespace web_terrain_audio
+
+// The shared colours of `bm_surface.graphite`, as constants for the drawing.
+const GROUND: u32 = 0x060809
+const SOFT: u32 = 0x92A6B2
+const LEAF: u32 = 0xF2F2EB
+const RED: u32 = 0xFF843D
+const ICE: u32 = 0x98CBDD
+const METAL: u32 = 0x1A2025
+const EDGE: u32 = 0x2B353A
+
+const TAB: u32 = 20
+const PLAY: u32 = 48
+const EXPORT: u32 = 50
+const SIZE: u32 = 10
+const STRETCH: u32 = 11
+const TURN: u32 = 12
+const RIDGE: u32 = 13
+const DRIFT: u32 = 14
+const HOLD: u32 = 16
+const OCTAVE: u32 = 17
+const KEYS: u32 = 1
+const MAP: u32 = 2
+
+/// Points drawn round a ring.
+const DRAWN: u64 = 512u64
+/// Size of the globe's heights once unpacked.
+const GLOBE: u64 = 4665600u64
+/// How many times slower than the sound its points run round the loop.
+const SLOWER: f64 = 250.0
+const STRUCK: f64 = 0.55
+const SHORTEST: f64 = 0.08
+
+@derive(Copy, Eq)
+enum Hand { Idle, Pressing, Sliding { id: u32 }, Playing { note: u64 }, Moving, Turning { yaw: f64 } }
+
+/// Everything the page shows. The browser and the tests drive the same value.
+pub struct Studio {
+    board: bm_surface.Board
+    survey: Vec<u8>
+    globe: Vec<u8>
+    pub land: Land
+    pub choir: Choir
+    density: f64
+    pub place: u64
+    /// Where the loop was put. Drift carries it away from there and back.
+    pub loop_at: Loop
+    pub ridge: f64
+    pub drift: f64
+    drift_clock: f64
+    drift_set: bool
+    /// One lap of heights, for each ear, and the middle one for the drawing.
+    west: Vec<f32>
+    east: Vec<f32>
+    lap: Vec<f32>
+    lap_low: f64
+    lap_high: f64
+    /// The loop the tables were last filled from.
+    heard: Option<(Loop,f64)>
+    yaw: f64
+    depth: bm_relief.Depth
+    walls: Vec<bm_relief.Mark>
+    layer: bm_folio.Layer
+    /// What the cached relief was drawn for: place, view, size.
+    drawn: Option<(u64,f64,u64,u64,bool)>
+    pub down_notes: Vec<bool>
+    pub latched: Vec<bool>
+    struck_at: Vec<f64>
+    pub hold: bool
+    pub shift: i64
+    pub sound: bool
+    stream: u64
+    closing: Option<f64>
+    pub played: bool
+    audio: f64
+    clock: f64
+    begun: bool
+    still: bool
+    hand: Hand
+    primary: Option<u32>
+    fingers: Vec<(u32,u64)>
+    down: bm_folio.Point
+    moved: bool
+    touch: bool
+    focus: Option<u64>
+    hover: Option<bm_folio.Point>
+    file: Option<Vec<u8>>
+    name: str
+    speak: bool
+    /// Height of every note's ring above the lap, in widths of the block.
+    shelves: Vec<f64>
+    /// How far the tower of rings is lifted clear of the ground behind it, how
+    /// much it is tightened, and how far both move in this frame.
+    lifted: f64
+    fold: f64
+    share: f64
+    /// Seconds of the sound as it is shown, `SLOWER` times slower than heard.
+    turned: f64
+    /// The place on the lap under the pointer, which holds the points there.
+    held_at: Option<f64>
+    /// True while a copy of the instrument plays on the audio thread, and what
+    /// it has not been told yet besides the notes in the queue.
+    pub remote: bool
+    west_new: bool
+    east_new: bool
+    hushed: bool
+    /// The host reports key releases, so a typed note lasts as long as its key.
+    releases: bool
+    /// The left ear has the newest lap and the right one is still to get it.
+    west_done: bool
+}
+
+fn start_of(place: u64) -> Loop {
+    let p = places()[place]
+    Loop { x: p.x, y: p.y, radius: p.radius, narrow: 0.72, turn: 0.35 }
+}
+
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len!=5u64 { return .None }
+    let .Some(page) = bm_folio.Canvas.new(w,h) else { return .None }
+    let fonts = try { bm_folio.Type.load(files[0],files[1],files[2])? } catch { _ => { return .None } }
+    let globe = if files[4].len()==GLOBE { files[4].clone() } else { try { std.compress.gzip.decompress(files[4],GLOBE)? } catch { _ => { return .None } } }
+    let .Some(land) = Land.cut(0u64,files[3],globe) else { return .None }
+    let walls = land.walls()
+    let s = Studio {
+        board: bm_surface.Board.new(move page,move fonts,density)
+        survey: files[3].clone(), globe, land, walls, choir: Choir.new()
+        density: std.f64.max(0.25,density), place: 0u64, loop_at: start_of(0u64)
+        ridge: 0.45, drift: 0.25, drift_clock: 0.0, drift_set: false
+        west: Vec.filled(bm_synth_dsp.TABLE,0.0f32), east: Vec.filled(bm_synth_dsp.TABLE,0.0f32), lap: Vec.filled(DRAWN,0.0f32)
+        lap_low: 0.0, lap_high: 0.0, heard: .None
+        yaw: -0.52, depth: bm_relief.Depth.new(), layer: bm_folio.Layer.empty(), drawn: .None
+        down_notes: Vec.filled(128u64,false), latched: Vec.filled(128u64,false), struck_at: Vec.filled(128u64,0.0f64)
+        hold: false, shift: 0i64, sound: false, stream: 0u64, closing: .None, played: false
+        audio: 0.0, clock: 0.0, begun: false, still: false
+        hand: .Idle, primary: .None, fingers: [], down: bm_folio.pt(0.0,0.0), moved: false, touch: false
+        focus: .None, hover: .None, file: .None, name: "terrain-audio.wav", speak: false
+        shelves: Vec.filled(128u64,0.0f64), lifted: 0.0, fold: 1.0, share: 1.0, turned: 0.0, held_at: .None
+        remote: false, west_new: false, east_new: false, hushed: false, releases: false, west_done: false
+    }
+    s.listen()
+    .Some(move s)
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w,h,density) { return false }
+    s.density = std.f64.max(0.25,density)
+    s.drawn = .None
+    s.depth = bm_relief.Depth.new()
+    true
+}
+
+pub fn Studio.pixels(s: Studio) -> [u8] { s.board.c.pixels.view_of() }
+fn Studio.size(s: Studio) -> (f64,f64) { (s.board.c.width.to_f64()/s.density,s.board.c.height.to_f64()/s.density) }
+fn Studio.narrow(s: Studio) -> bool { s.size().0<720.0 }
+fn Studio.low(s: Studio) -> bool { !s.narrow() && s.size().1<560.0 }
+
+/// The loop as it is read now, with its drift.
+pub fn Studio.ring(s: Studio) -> Loop {
+    let o = s.loop_at
+    let far = 0.11*s.drift*s.drift+0.015*s.drift
+    let t = s.drift_clock
+    // Two slow swings that do not line up, so the path takes long to repeat.
+    let q = Loop { x: o.x+far*std.f64.sin(t*0.171), y: o.y+far*std.f64.sin(t*0.127+0.0)
+        radius: o.radius*(1.0+0.12*s.drift*std.f64.sin(t*0.093)), narrow: o.narrow, turn: o.turn }
+    q.kept(s.land.width)
+}
+
+/// Read the lap and hand it to the tables, unless they already have it or are
+/// still fading in the one before.
+fn Studio.listen(mut s: Studio) {
+    let o = s.ring()
+    if s.heard is .Some((old,ridge)) {
+        if old.x==o.x && old.y==o.y && old.radius==o.radius && old.narrow==o.narrow && old.turn==o.turn && ridge==s.ridge { return }
+    }
+    let (low,high) = s.land.lap(o,mut s.lap[..])
+    s.lap_low = low
+    s.lap_high = high
+    // One ear in a frame while it plays, so neither thread has both to do.
+    let quiet = !s.sound || s.choir.blocks==0u64 && s.choir.tape.filled==0u64
+    if quiet { s.choir.west.settle(); s.choir.east.settle() }
+    if !s.choir.west.busy() && (quiet || !s.west_done) {
+        let _ = s.land.lap(o,mut s.west[..],0.985)
+        s.west_done = s.choir.west.shape(s.west,s.ridge)
+        s.west_new = s.remote
+        if !quiet { return }
+    }
+    if !s.choir.east.busy() {
+        let _ = s.land.lap(o,mut s.east[..],1.015)
+        let _ = s.choir.east.shape(s.east,s.ridge)
+        s.east_new = s.remote
+        s.heard = .Some((o,s.ridge))
+        s.west_done = false
+    }
+    if quiet { s.choir.west.settle(); s.choir.east.settle() }
+}
+
+pub fn Studio.open(mut s: Studio, place: u64) {
+    if place>=4u64 || place==s.place { return }
+    let .Some(land) = Land.cut(place,s.survey,s.globe) else { return }
+    s.land = land
+    s.walls = s.land.walls()
+    s.place = place
+    s.loop_at = start_of(place)
+    s.drift_clock = 0.0
+    s.drawn = .None
+    s.speak = true
+}
+
+/// Lowest note on the tiles.
+pub fn Studio.base(s: Studio) -> u64 { (36i64+12i64*s.shift).to_u64() }
+
+fn Studio.pan_of(s: Studio, note: u64) -> f32 { (bm_folio.clamp((note.to_f64()-s.base().to_f64())/24.0)*1.0-0.5).to_f32() }
+
+pub fn Studio.note_on(mut s: Studio, note: u64, velocity: f64 = 0.8) {
+    if note>=128u64 || s.down_notes[note] { return }
+    s.down_notes[note] = true
+    // A note that stays is let go by playing it again, when the key comes up.
+    let stays = s.latched[note]
+    s.latched[note] = s.hold && !stays
+    if stays { return }
+    s.begin_sound()
+    s.struck_at[note] = s.audio
+    let _ = s.choir.queue.push(bm_synth_dsp.PlayEvent.note_on(s.audio,note.to_f32(),velocity.to_f32(),s.pan_of(note)))
+    s.played = true
+    s.speak = true
+}
+
+pub fn Studio.note_off(mut s: Studio, note: u64) {
+    if note>=128u64 || !s.down_notes[note] { return }
+    s.down_notes[note] = false
+    if s.latched[note] { return }
+    let at = std.f64.max(s.audio,s.struck_at[note]+SHORTEST)
+    let _ = s.choir.queue.push(bm_synth_dsp.PlayEvent.note_off(at,note.to_f32()))
+}
+
+/// A key on the typing keyboard, which reports no release: the note is given a
+/// length, or stays until it is pressed again when hold is on.
+pub fn Studio.strike(mut s: Studio, note: u64) {
+    if note>=128u64 { return }
+    s.note_on(note)
+    let latched = s.latched[note]
+    s.down_notes[note] = false
+    if !latched { let _ = s.choir.queue.push(bm_synth_dsp.PlayEvent.note_off(s.audio+STRUCK,note.to_f32())) }
+}
+
+pub fn Studio.all_off(mut s: Studio) {
+    for i in 0u64..128u64 { s.down_notes[i] = false; s.latched[i] = false }
+    s.choir.hush()
+    s.hushed = true
+    s.hand = .Idle
+    s.fingers = []
+}
+
+fn Studio.set_hold(mut s: Studio, on: bool) {
+    s.hold = on
+    s.speak = true
+    for i in 0u64..128u64 {
+        if on { if s.down_notes[i] { s.latched[i] = true } }
+        else if s.latched[i] {
+            s.latched[i] = false
+            if !s.down_notes[i] { let _ = s.choir.queue.push(bm_synth_dsp.PlayEvent.note_off(s.audio,i.to_f32())) }
+        }
+    }
+}
+
+/// Whether any note stays without a key or a finger on it.
+fn Studio.staying(s: Studio) -> bool {
+    for on in s.latched { if on { return true } }
+    s.hold
+}
+
+fn Studio.begin_sound(mut s: Studio) {
+    s.closing = .None
+    if s.sound { return }
+    s.sound = true
+    s.stream += 1u64
+    s.speak = true
+}
+
+/// Play starts with a chord that stays, so moving the loop is heard at once.
+fn Studio.start_sound(mut s: Studio) {
+    s.begin_sound()
+    for step in [0u64,7u64,12u64,16u64] {
+        let note = s.base()+step
+        if s.latched[note] { continue }
+        s.note_on(note,0.8)
+        s.latched[note] = true
+        s.note_off(note)
+    }
+}
+
+fn Studio.stop_sound(mut s: Studio) {
+    if !s.sound || s.closing.is_some() { return }
+    s.all_off()
+    s.closing = .Some(s.clock)
+    s.speak = true
+}
+
+pub fn Studio.toggle_sound(mut s: Studio) {
+    if s.sound && s.closing.is_none() { s.stop_sound() } else { s.start_sound() }
+}
+
+/// 0 while the page is silent, or a number that changes when it starts again.
+pub fn Studio.stream_id(s: Studio) -> u64 { if s.sound { s.stream } else { 0u64 } }
+
+pub fn Studio.silence(mut s: Studio) {
+    s.all_off()
+    for i in 0u64..VOICES { s.choir.voices[i].live = false }
+    s.sound = false
+    s.closing = .None
+}
+
+pub fn Studio.mix(mut s: Studio, delay: f64, mut planes: [f32]) {
+    if std.f64.is_finite(delay) { s.choir.ahead = std.f64.max(0.0,delay) }
+    s.choir.mix(s.audio+s.choir.ahead,mut planes)
+}
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool, audio: f64) -> bool {
+    if !std.f64.is_finite(seconds) { return false }
+    if std.f64.is_finite(audio) && audio>0.0 { s.audio = audio }
+    let dt = if s.begun { std.f64.clamp(seconds-s.clock,0.0,0.1) } else { 0.0 }
+    s.clock = seconds
+    s.begun = true
+    s.still = reduced
+    // Where less motion is asked for, the loop drifts only once it is told to.
+    let carried = match s.hand { .Moving => true, _ => false }
+    if s.sound && !carried && (!reduced || s.drift_set) { s.drift_clock += dt }
+    if s.sound && !reduced { s.turned += dt/SLOWER }
+    if s.closing is .Some(at) { if seconds-at>2.2 { s.silence() } }
+    s.listen()
+    s.share = if reduced { 1.0 } else { 1.0-std.f64.exp(-dt/0.12) }
+    s.arrange(s.share)
+    s.draw()
+    true
+}
+
+/// Give every sounding note its own height, lowest first and evenly apart.
+/// `share` is how far the rings move there in this frame.
+fn Studio.arrange(mut s: Studio, share: f64) {
+    let count = 0u64
+    for v in s.choir.voices { if v.live { count += 1u64 } }
+    let gap = std.f64.min(0.070,0.26/std.f64.max(1.0,count.to_f64()))
+    for note in 0u64..128u64 {
+        let live = false
+        let below = 0u64
+        for v in s.choir.voices {
+            if !v.live { continue }
+            if v.note==note { live = true } else if v.note<note { below += 1u64 }
+        }
+        if !live { s.shelves[note] = 0.0; continue }
+        let want = 0.062+gap*below.to_f64()
+        s.shelves[note] = if s.shelves[note]==0.0 { want } else { bm_folio.ramp(s.shelves[note],want,share) }
+    }
+}
+
+/// Where the point of a note is on the lap, 0 to 1.
+fn Studio.point_of(s: Studio, note: u64) -> f64 {
+    if s.held_at is .Some(t) { return t }
+    let laps = s.turned*hertz(note)
+    laps-std.f64.floor(laps)
+}
+
+pub fn Studio.export(mut s: Studio) {
+    if s.choir.tape.filled==0u64 {
+        s.file = .Some(s.board.c.png())
+        s.name = "terrain-audio.png"
+    } else {
+        s.file = .Some(s.choir.tape.wav(48000u32))
+        s.name = "terrain-audio.wav"
+    }
+    s.speak = true
+}

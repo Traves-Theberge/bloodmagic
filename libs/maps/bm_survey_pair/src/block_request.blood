@@ -1,0 +1,87 @@
+namespace bm_survey_pair
+
+@derive(Copy,Eq,Show)
+pub enum ReadIssue {Raster(bm_geotiff.Issue),Survey(Issue),Budget}
+
+pub fn ReadIssue.message(e:ReadIssue) -> str {
+    match e {
+        .Raster(problem)=>problem.message(),
+        .Survey(problem)=>problem.message(),
+        .Budget=>"Choose a smaller square or a tiled source to stay within the byte budget."
+    }
+}
+
+fn WindowRead.begin(mut r:WindowRead,file:IndexedFile,job:Request) fails {ReadIssue} {
+    let outcome=try file.header.reader(file.prefix,job.window)
+    if outcome is .Err(problem) {fail ReadIssue.Raster(problem)}
+    let .Ok(reader)=move outcome else {fail ReadIssue.Survey(.Sequence)}
+    let n=reader.bytes()
+    if n>67108864 || n>r.budget-r.transfer {fail ReadIssue.Budget}
+    r.transfer+=n
+    r.reader=.Some(move reader)
+}
+
+fn WindowRead.advance(mut r:WindowRead,files:[IndexedFile],generation:u64) -> Option<BlockRequest> fails {ReadIssue} {
+    while r.plan.next() is .Some(job) {
+        let file=files[job.index]
+        if r.reader is .None {r.begin(file,job)?}
+        let .Some(t)=std.mem.replace(mut r.reader,.None) else {fail ReadIssue.Survey(.Sequence)}
+        while t.next() is .Some(span) {
+            let end=span.start+span.length
+            if end>file.prefix.len() {
+                let block=t.received()
+                r.reader=.Some(move t)
+                return .Some(BlockRequest {index:job.index,span,window:generation,block})
+            }
+            if (try t.accept(span.start,file.prefix[span.start..end])) is .Err(problem) {
+                fail ReadIssue.Raster(problem)
+            }
+        }
+        let result=try t.finish()
+        if result is .Err(problem) {fail ReadIssue.Raster(problem)}
+        let .Ok(pixels)=move result else {fail ReadIssue.Survey(.Sequence)}
+        if (try r.plan.accept(job.index,pixels)) is .Err(e) {fail ReadIssue.Survey(e)}
+    }
+    .None
+}
+
+/// Resolve any blocks already held in directory prefixes. Return the next
+/// missing range, or None when finish() can validate the shared coverage.
+/// A decoding or registration failure drops this crop, keeping the headers.
+pub fn RasterSet.next(mut s:RasterSet) -> Option<BlockRequest> fails {ReadIssue} {
+    let .Some(r)=std.mem.replace(mut s.read,.None) else {fail ReadIssue.Survey(.Sequence)}
+    let job=r.advance(s.files,s.generation)?
+    s.read=.Some(move r)
+    job
+}
+
+fn WindowRead.accept(mut r:WindowRead,job:BlockRequest,data:[u8]) fails {ReadIssue} {
+    let .Some(w)=r.plan.next() else {fail ReadIssue.Survey(.Sequence)}
+    if w.index!=job.index {fail ReadIssue.Survey(.Sequence)}
+    let .Some(t)=std.mem.replace(mut r.reader,.None) else {fail ReadIssue.Survey(.Sequence)}
+    if t.received()!=job.block || t.next()!=.Some(job.span) {
+        r.reader=.Some(move t)
+        fail ReadIssue.Survey(.Sequence)
+    }
+    let result=try t.accept(job.span.start,data)
+    r.reader=.Some(move t)
+    if result is .Err(problem) {fail ReadIssue.Raster(problem)}
+}
+
+/// Accept precisely the pending range. Reject stale and out-of-order
+/// replies without moving the cursor. A failed block may be retried.
+pub fn RasterSet.accept(mut s:RasterSet,job:BlockRequest,data:[u8]) fails {ReadIssue} {
+    if job.window!=s.generation {fail ReadIssue.Survey(.Sequence)}
+    let .Some(r)=std.mem.replace(mut s.read,.None) else {fail ReadIssue.Survey(.Sequence)}
+    let result=try r.accept(job,data)
+    s.read=.Some(move r)
+    if result is .Err(e) {fail e}
+}
+
+/// Return a complete, checked series. The index remains available to read
+/// another window. An early call never publishes a partial comparison.
+pub fn RasterSet.finish(mut s:RasterSet) -> Series fails {Issue} {
+    if s.received()!=s.count() {fail Issue.Sequence}
+    let .Some(r)=std.mem.replace(mut s.read,.None) else {fail Issue.Sequence}
+    r.plan.finish()?
+}

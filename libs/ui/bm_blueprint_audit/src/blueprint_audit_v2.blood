@@ -1,0 +1,1625 @@
+// SPDX-License-Identifier: MIT
+namespace bm_blueprint_audit
+
+/// Schema version tag emitted by `render_cross_audit_json`.
+pub const CROSS_AUDIT_SCHEMA_VERSION: str = "bm.blueprint_audit.cross.v2"
+/// Minimum check count in a composite cross-audit summary (`bm_code_video` v10 parity).
+pub const MIN_CROSS_AUDIT_CHECKS: u64 = 1u64
+/// Maximum check count in a composite cross-audit summary (`bm_code_video` v10 parity).
+pub const MAX_CROSS_AUDIT_CHECKS: u64 = 8u64
+/// Per-check score contribution for `PASS` (`bm_code_video` v10 parity).
+pub const CROSS_AUDIT_PASS_POINTS: u64 = 100u64
+/// Per-check score contribution for `WARN` (`bm_code_video` v10 parity).
+pub const CROSS_AUDIT_WARN_POINTS: u64 = 65u64
+/// Per-check score contribution for `FAIL` (`bm_code_video` v10 parity).
+pub const CROSS_AUDIT_FAIL_POINTS: u64 = 0u64
+/// Maximum findings retained in a single `CrossAuditReport`.
+pub const MAX_CROSS_AUDIT_FINDINGS: u64 = 512u64
+
+priv const CA_MAX_FORMAT_MAG: f64 = 1.0e11f64
+priv const CA_MAX_CLEARANCE: f64 = 1.0e5f64
+priv const CA_EPS: f64 = 1.0e-9f64
+priv const CA_BS: u8 = 8u8
+priv const CA_TAB: u8 = 9u8
+priv const CA_LF: u8 = 10u8
+priv const CA_FF: u8 = 12u8
+priv const CA_CR: u8 = 13u8
+priv const CA_SPACE: u8 = 32u8
+priv const CA_QUOT: u8 = 34u8
+priv const CA_AMP: u8 = 38u8
+priv const CA_APOS: u8 = 39u8
+priv const CA_COMMA: u8 = 44u8
+priv const CA_MINUS: u8 = 45u8
+priv const CA_DOT: u8 = 46u8
+priv const CA_SLASH: u8 = 47u8
+priv const CA_ZERO: u8 = 48u8
+priv const CA_NINE: u8 = 57u8
+priv const CA_COLON: u8 = 58u8
+priv const CA_LT: u8 = 60u8
+priv const CA_GT: u8 = 62u8
+priv const CA_UPPER_A: u8 = 65u8
+priv const CA_UPPER_Z: u8 = 90u8
+priv const CA_BSLASH: u8 = 92u8
+priv const CA_UNDER: u8 = 95u8
+priv const CA_LOWER_A: u8 = 97u8
+priv const CA_LOWER_Z: u8 = 122u8
+priv const CA_TILDE: u8 = 126u8
+priv const CA_DEL: u8 = 127u8
+
+/// Fail-closed error returned by rack fiber-link cross-audit and JSON receipt routines.
+@derive(Copy, Eq, Show)
+pub enum CrossAuditError {
+    NonFiniteNumber,
+    InvalidDimension,
+    InvalidShare,
+    InvalidViewport,
+    InvalidId,
+    InvalidText,
+    ControlByteRejected,
+    HostPathRejected,
+    DuplicateId,
+    DuplicateLink,
+    DanglingEndpoint,
+    SelfLoop,
+    TooManyItems,
+    InvalidBandwidth,
+    InvalidUtf8,
+}
+
+/// Returns the stable snake_case code for `err`.
+pub fn CrossAuditError.code(err: CrossAuditError) -> str {
+    match err {
+        .NonFiniteNumber => "non_finite_number",
+        .InvalidDimension => "invalid_dimension",
+        .InvalidShare => "invalid_share",
+        .InvalidViewport => "invalid_viewport",
+        .InvalidId => "invalid_id",
+        .InvalidText => "invalid_text",
+        .ControlByteRejected => "control_byte_rejected",
+        .HostPathRejected => "host_path_rejected",
+        .DuplicateId => "duplicate_id",
+        .DuplicateLink => "duplicate_link",
+        .DanglingEndpoint => "dangling_endpoint",
+        .SelfLoop => "self_loop",
+        .TooManyItems => "too_many_items",
+        .InvalidBandwidth => "invalid_bandwidth",
+        .InvalidUtf8 => "invalid_utf8",
+    }
+}
+
+/// Composite audit verdict matching `bm_code_video` v10 `RackAuditSummary`.
+@derive(Copy, Eq, Show)
+pub enum CrossAuditVerdict {
+    Pass,
+    Warn,
+    Fail,
+}
+
+/// Returns the canonical uppercase label (`PASS`, `WARN`, `FAIL`).
+pub fn CrossAuditVerdict.name(verdict: CrossAuditVerdict) -> str {
+    match verdict {
+        .Pass => "PASS",
+        .Warn => "WARN",
+        .Fail => "FAIL",
+    }
+}
+
+/// Configurable thresholds for fiber-link, congestion, thermal-proximity, and headroom cross-audits.
+@derive(Show)
+pub struct CrossAuditPolicy {
+    pub max_os2_gbps: u64,
+    pub max_om4_gbps: u64,
+    pub max_dac_gbps: u64,
+    pub max_cat6a_gbps: u64,
+    pub min_headroom_ratio: f64,
+    pub max_degraded_links: u64,
+    pub max_down_links: u64,
+    pub max_links_per_port: u64,
+    pub max_panel_port_util_ratio: f64,
+    pub thermal_fiber_proximity_u: u64,
+}
+
+/// Returns the default rack fiber-link cross-audit policy.
+pub fn CrossAuditPolicy.default() -> CrossAuditPolicy {
+    CrossAuditPolicy {
+        max_os2_gbps: 800u64,
+        max_om4_gbps: 400u64,
+        max_dac_gbps: 400u64,
+        max_cat6a_gbps: 10u64,
+        min_headroom_ratio: 0.20f64,
+        max_degraded_links: 0u64,
+        max_down_links: 0u64,
+        max_links_per_port: 1u64,
+        max_panel_port_util_ratio: 0.85f64,
+        thermal_fiber_proximity_u: 1u64,
+    }
+}
+
+/// Validates every threshold and bound in `policy`.
+pub fn CrossAuditPolicy.validate(policy: CrossAuditPolicy) -> Result<(), CrossAuditError> {
+    if !std.f64.is_finite(policy.min_headroom_ratio)
+        || !std.f64.is_finite(policy.max_panel_port_util_ratio)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    let max_bw = bm_iso_blueprint.MAX_BANDWIDTH_GBPS
+    if policy.max_os2_gbps == 0u64 || policy.max_os2_gbps > max_bw
+        || policy.max_om4_gbps == 0u64 || policy.max_om4_gbps > max_bw
+        || policy.max_dac_gbps == 0u64 || policy.max_dac_gbps > max_bw
+        || policy.max_cat6a_gbps == 0u64 || policy.max_cat6a_gbps > max_bw
+    {
+        return .Err(.InvalidBandwidth)
+    }
+    if policy.min_headroom_ratio < 0.0f64 || policy.min_headroom_ratio > 0.95f64
+        || policy.max_panel_port_util_ratio <= 0.0f64 || policy.max_panel_port_util_ratio > 1.0f64
+    {
+        return .Err(.InvalidShare)
+    }
+    if policy.max_degraded_links > bm_iso_blueprint.MAX_FIBER_LINKS
+        || policy.max_down_links > bm_iso_blueprint.MAX_FIBER_LINKS
+        || policy.max_links_per_port == 0u64
+        || policy.max_links_per_port > bm_iso_blueprint.MAX_FIBER_LINKS
+        || policy.thermal_fiber_proximity_u > MAX_RACK_AUDIT_HEIGHT_U
+    {
+        return .Err(.InvalidDimension)
+    }
+    .Ok(())
+}
+
+/// Classification of a finding emitted by `audit_rack_cross`.
+@derive(Copy, Eq, Show)
+pub enum CrossFindingKind {
+    RackHeightExceeded,
+    SlotOutOfBounds,
+    SlotOverlap,
+    FrontClearanceLow,
+    RearClearanceLow,
+    MissingCoolingLouver,
+    CoolingLouverBlocked,
+    LouverSpacingLow,
+    ThermalRatioLow,
+    HeatDensityExceeded,
+    CameraDomeOccluded,
+    PanelSlotOutOfBounds,
+    FiberLinkDown,
+    FiberLinkDegraded,
+    BandwidthOverCapacity,
+    BandwidthHeadroomLow,
+    PortCongested,
+    PanelCongested,
+    FiberThermalProximity,
+    HitboxDepthFailed,
+}
+
+/// Returns the stable snake_case code for `kind`.
+pub fn CrossFindingKind.code(kind: CrossFindingKind) -> str {
+    match kind {
+        .RackHeightExceeded => "rack_height_exceeded",
+        .SlotOutOfBounds => "slot_out_of_bounds",
+        .SlotOverlap => "slot_overlap",
+        .FrontClearanceLow => "front_clearance_low",
+        .RearClearanceLow => "rear_clearance_low",
+        .MissingCoolingLouver => "missing_cooling_louver",
+        .CoolingLouverBlocked => "cooling_louver_blocked",
+        .LouverSpacingLow => "louver_spacing_low",
+        .ThermalRatioLow => "thermal_ratio_low",
+        .HeatDensityExceeded => "heat_density_exceeded",
+        .CameraDomeOccluded => "camera_dome_occluded",
+        .PanelSlotOutOfBounds => "panel_slot_out_of_bounds",
+        .FiberLinkDown => "fiber_link_down",
+        .FiberLinkDegraded => "fiber_link_degraded",
+        .BandwidthOverCapacity => "bandwidth_over_capacity",
+        .BandwidthHeadroomLow => "bandwidth_headroom_low",
+        .PortCongested => "port_congested",
+        .PanelCongested => "panel_congested",
+        .FiberThermalProximity => "fiber_thermal_proximity",
+        .HitboxDepthFailed => "hitbox_depth_failed",
+    }
+}
+
+/// Single diagnostic produced by `audit_rack_cross`.
+pub struct CrossAuditFinding {
+    pub kind: CrossFindingKind,
+    pub severity: FindingSeverity,
+    pub module_id: str,
+    pub other_id: str,
+    pub slot_u: u64,
+    pub metric: f64,
+    pub detail: str,
+}
+
+/// Per-medium bandwidth and operational link summary for `OS2`, `OM4`, `DAC`, or `CopperCat6A`.
+pub struct FiberMediumSummary {
+    pub kind: bm_iso_blueprint.FiberKind,
+    pub link_count: u64,
+    pub up_count: u64,
+    pub degraded_count: u64,
+    pub down_count: u64,
+    pub standby_count: u64,
+    pub used_gbps: u64,
+    pub capacity_gbps: u64,
+    pub headroom_ratio: f64,
+}
+
+/// One scored row in the composite cross-audit summary (`bm_code_video` v10 parity).
+pub struct CrossAuditCheck {
+    pub label: str,
+    pub reading: str,
+    pub ratio: f64,
+    pub verdict: CrossAuditVerdict,
+    pub threshold: str,
+}
+
+/// Composite `(score, verdict)` pair computed with `bm_code_video` v10 `RackAuditSummary` semantics.
+@derive(Copy, Eq, Show)
+pub struct CrossAuditScore {
+    pub score: u64,
+    pub verdict: CrossAuditVerdict,
+    pub pass_count: u64,
+    pub warn_count: u64,
+    pub fail_count: u64,
+}
+
+/// Structured cross-audit result combining rack clearance/thermal/FOV, fiber links, and hitbox depth audit.
+pub struct CrossAuditReport {
+    pub rack_id: str,
+    pub overlay_id: str,
+    pub passed: bool,
+    pub verdict: CrossAuditVerdict,
+    pub score: u64,
+    pub finding_count: u64,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub total_u: u64,
+    pub used_u: u64,
+    pub free_u: u64,
+    pub louver_u: u64,
+    pub thermal_ratio: f64,
+    pub front_clearance: f64,
+    pub rear_clearance: f64,
+    pub panel_count: u64,
+    pub link_count: u64,
+    pub up_link_count: u64,
+    pub degraded_link_count: u64,
+    pub down_link_count: u64,
+    pub standby_link_count: u64,
+    pub congested_port_count: u64,
+    pub congested_panel_count: u64,
+    pub thermal_proximity_count: u64,
+    pub min_link_headroom_ratio: f64,
+    pub aggregate_headroom_ratio: f64,
+    pub max_panel_utilization: f64,
+    pub medium_summaries: Vec<FiberMediumSummary>,
+    pub checks: Vec<CrossAuditCheck>,
+    pub findings: Vec<CrossAuditFinding>,
+    pub hitbox_audit: bm_iso_blueprint.HitboxDepthAudit,
+    pub digest_fnv1a64: u64,
+}
+
+priv fn ca_bytes_to_str(b: std.bytes.Bytes) -> Result<str, CrossAuditError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn ca_ascii_lower(b: u8) -> u8 {
+    if b >= CA_UPPER_A && b <= CA_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn ca_is_alpha(b: u8) -> bool {
+    (b >= CA_LOWER_A && b <= CA_LOWER_Z) || (b >= CA_UPPER_A && b <= CA_UPPER_Z)
+}
+
+priv fn ca_is_alnum(b: u8) -> bool {
+    ca_is_alpha(b) || (b >= CA_ZERO && b <= CA_NINE)
+}
+
+priv fn ca_contains_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..nn {
+            if ca_ascii_lower(haystack.byte(i + j)) != ca_ascii_lower(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ca_contains_host_path(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    if s.byte(0u64) == CA_TILDE && (n == 1u64 || s.byte(1u64) == CA_SLASH || s.byte(1u64) == CA_BSLASH) {
+        return true
+    }
+    if s.byte(0u64) == CA_SLASH && n > 1u64 && s.byte(1u64) != CA_SPACE {
+        return true
+    }
+    if ca_contains_ci(s, "file://")
+        || ca_contains_ci(s, "../")
+        || ca_contains_ci(s, "..\\")
+        || ca_contains_ci(s, "\\\\")
+        || ca_contains_ci(s, "/users/")
+        || ca_contains_ci(s, "/home/")
+        || ca_contains_ci(s, "/private/")
+        || ca_contains_ci(s, "/tmp/")
+        || ca_contains_ci(s, "/var/")
+        || ca_contains_ci(s, "/etc/")
+        || ca_contains_ci(s, "/usr/")
+        || ca_contains_ci(s, "/opt/")
+        || ca_contains_ci(s, "/root/")
+        || ca_contains_ci(s, "/volumes/")
+        || ca_contains_ci(s, "/system/")
+        || ca_contains_ci(s, "/library/")
+        || ca_contains_ci(s, "/proc/")
+        || ca_contains_ci(s, "/dev/")
+        || ca_contains_ci(s, "/sys/")
+    {
+        return true
+    }
+    if n >= 3u64 {
+        for i in 0u64..(n - 2u64) {
+            let b0 = s.byte(i)
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let boundary = if i == 0u64 { true } else { !ca_is_alnum(s.byte(i - 1u64)) }
+            if boundary && ca_is_alpha(b0) && b1 == CA_COLON && (b2 == CA_BSLASH || b2 == CA_SLASH) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ca_validate_id(id: str) -> Result<(), CrossAuditError> {
+    let n = id.len()
+    if n == 0u64 || n > MAX_ID_LEN {
+        return .Err(.InvalidId)
+    }
+    for i in 0u64..n {
+        let b = id.byte(i)
+        if b < CA_SPACE || b == CA_DEL {
+            return .Err(.ControlByteRejected)
+        }
+        let ok = ca_is_alnum(b) || b == CA_MINUS || b == CA_UNDER || b == CA_DOT
+        if !ok {
+            return .Err(.InvalidId)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ca_validate_text(s: str) -> Result<(), CrossAuditError> {
+    if s.len() > MAX_TEXT_LEN {
+        return .Err(.InvalidText)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < CA_SPACE || b == CA_DEL {
+            return .Err(.ControlByteRejected)
+        }
+    }
+    if ca_contains_host_path(s) {
+        return .Err(.HostPathRejected)
+    }
+    .Ok(())
+}
+
+priv fn ca_map_audit_err(err: AuditError) -> CrossAuditError {
+    match err {
+        .NonFiniteNumber => .NonFiniteNumber,
+        .InvalidDimension => .InvalidDimension,
+        .InvalidTolerance => .InvalidDimension,
+        .InvalidViewport => .InvalidViewport,
+        .EmptyInput => .InvalidDimension,
+        .DegenerateGeometry => .InvalidDimension,
+        .TooManyItems => .TooManyItems,
+        .InvalidId => .InvalidId,
+        .DuplicateId => .DuplicateId,
+        .InvalidText => .InvalidText,
+        .InvalidShare => .InvalidShare,
+        .InvalidUtf8 => .InvalidUtf8,
+        .SheetOverflow { overflow: _ } => .TooManyItems,
+    }
+}
+
+priv fn ca_map_overlay_err(err: bm_iso_blueprint.PatchOverlayError) -> CrossAuditError {
+    match err {
+        .NonFiniteNumber => .NonFiniteNumber,
+        .InvalidViewport => .InvalidViewport,
+        .InvalidDimension => .InvalidDimension,
+        .InvalidId => .InvalidId,
+        .InvalidText => .InvalidText,
+        .ControlByteRejected => .ControlByteRejected,
+        .HostPathRejected => .HostPathRejected,
+        .DuplicateId => .DuplicateId,
+        .DuplicateLink => .DuplicateLink,
+        .DanglingEndpoint => .DanglingEndpoint,
+        .SelfLoop => .SelfLoop,
+        .TooManyItems => .TooManyItems,
+        .InvalidBandwidth => .InvalidBandwidth,
+        .InvalidUtf8 => .InvalidUtf8,
+    }
+}
+
+priv fn ca_map_rack_finding(kind: RackFindingKind) -> CrossFindingKind {
+    match kind {
+        .RackHeightExceeded => .RackHeightExceeded,
+        .SlotOutOfBounds => .SlotOutOfBounds,
+        .SlotOverlap => .SlotOverlap,
+        .FrontClearanceLow => .FrontClearanceLow,
+        .RearClearanceLow => .RearClearanceLow,
+        .MissingCoolingLouver => .MissingCoolingLouver,
+        .CoolingLouverBlocked => .CoolingLouverBlocked,
+        .LouverSpacingLow => .LouverSpacingLow,
+        .ThermalRatioLow => .ThermalRatioLow,
+        .HeatDensityExceeded => .HeatDensityExceeded,
+        .CameraDomeOccluded => .CameraDomeOccluded,
+    }
+}
+
+priv fn ca_same_endpoint(a: bm_iso_blueprint.PortEndpoint, b: bm_iso_blueprint.PortEndpoint) -> bool {
+    a.panel_id == b.panel_id && a.port_id == b.port_id
+}
+
+priv fn ca_same_undirected_pair(a: bm_iso_blueprint.FiberLinkSpec, b: bm_iso_blueprint.FiberLinkSpec) -> bool {
+    (ca_same_endpoint(a.src, b.src) && ca_same_endpoint(a.dst, b.dst))
+        || (ca_same_endpoint(a.src, b.dst) && ca_same_endpoint(a.dst, b.src))
+}
+
+priv fn ca_find_panel_port(
+    panels: Vec<bm_iso_blueprint.PatchPanelSpec>,
+    ep: bm_iso_blueprint.PortEndpoint,
+) -> Result<(u64, u64), CrossAuditError> {
+    for pi in 0u64..panels.len() {
+        let p = panels[pi]
+        if p.id == ep.panel_id {
+            for qi in 0u64..p.port_ids.len() {
+                if p.port_ids[qi] == ep.port_id {
+                    return .Ok((pi, qi))
+                }
+            }
+            return .Err(.DanglingEndpoint)
+        }
+    }
+    .Err(.DanglingEndpoint)
+}
+
+priv fn ca_validate_rack_strings(spec: bm_iso_blueprint.SecurityRackSpec) -> Result<(), CrossAuditError> {
+    ca_validate_id(spec.rack_id)?
+    ca_validate_text(spec.title)?
+    for i in 0u64..spec.modules.len() {
+        ca_validate_id(spec.modules[i].id)?
+        ca_validate_text(spec.modules[i].label)?
+    }
+    .Ok(())
+}
+
+priv fn ca_validate_overlay(spec: bm_iso_blueprint.PatchOverlaySpec) -> Result<(), CrossAuditError> {
+    ca_validate_id(spec.overlay_id)?
+    ca_validate_text(spec.title)?
+    if !std.f64.is_finite(spec.view_width) || !std.f64.is_finite(spec.view_height) {
+        return .Err(.NonFiniteNumber)
+    }
+    if spec.view_width < bm_iso_blueprint.MIN_RACK_VIEWPORT
+        || spec.view_width > bm_iso_blueprint.MAX_RACK_VIEWPORT
+        || spec.view_height < bm_iso_blueprint.MIN_RACK_VIEWPORT
+        || spec.view_height > bm_iso_blueprint.MAX_RACK_VIEWPORT
+    {
+        return .Err(.InvalidViewport)
+    }
+    if spec.panels.len() > bm_iso_blueprint.MAX_PATCH_PANELS
+        || spec.links.len() > bm_iso_blueprint.MAX_FIBER_LINKS
+    {
+        return .Err(.TooManyItems)
+    }
+    for i in 0u64..spec.panels.len() {
+        let p = spec.panels[i]
+        ca_validate_id(p.id)?
+        ca_validate_text(p.label)?
+        if p.slot_u < bm_iso_blueprint.MIN_RACK_U || p.slot_u > bm_iso_blueprint.MAX_RACK_U {
+            return .Err(.InvalidDimension)
+        }
+        if p.port_ids.len() > bm_iso_blueprint.MAX_PANEL_PORTS {
+            return .Err(.TooManyItems)
+        }
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y)
+            || !std.f64.is_finite(p.width) || !std.f64.is_finite(p.height)
+        {
+            return .Err(.NonFiniteNumber)
+        }
+        if p.width <= 0.0f64 || p.height <= 0.0f64 {
+            return .Err(.InvalidDimension)
+        }
+        for qi in 0u64..p.port_ids.len() {
+            let pid = p.port_ids[qi]
+            ca_validate_id(pid)?
+            for qj in 0u64..qi {
+                if p.port_ids[qj] == pid {
+                    return .Err(.DuplicateId)
+                }
+            }
+        }
+        for j in 0u64..i {
+            if spec.panels[j].id == p.id {
+                return .Err(.DuplicateId)
+            }
+        }
+    }
+    for i in 0u64..spec.links.len() {
+        let l = spec.links[i]
+        ca_validate_id(l.id)?
+        ca_validate_text(l.label)?
+        ca_validate_id(l.src.panel_id)?
+        ca_validate_id(l.src.port_id)?
+        ca_validate_id(l.dst.panel_id)?
+        ca_validate_id(l.dst.port_id)?
+        if l.bandwidth_gbps == 0u64 || l.bandwidth_gbps > bm_iso_blueprint.MAX_BANDWIDTH_GBPS {
+            return .Err(.InvalidBandwidth)
+        }
+        if ca_same_endpoint(l.src, l.dst) {
+            return .Err(.SelfLoop)
+        }
+        let _s = ca_find_panel_port(spec.panels, l.src)?
+        let _d = ca_find_panel_port(spec.panels, l.dst)?
+        for j in 0u64..i {
+            let prev = spec.links[j]
+            if prev.id == l.id {
+                return .Err(.DuplicateId)
+            }
+            if ca_same_undirected_pair(prev, l) {
+                return .Err(.DuplicateLink)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ca_str_lt(a: str, b: str) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn ca_sorted_panel_indices(panels: Vec<bm_iso_blueprint.PatchPanelSpec>) -> Vec<u64> {
+    let n = panels.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let key_p = panels[key_idx]
+        let pos = i
+        while pos > 0u64 {
+            let prev = panels[order[pos - 1u64]]
+            let swap = if key_p.slot_u != prev.slot_u {
+                key_p.slot_u < prev.slot_u
+            } else {
+                ca_str_lt(key_p.id, prev.id)
+            }
+            if !swap {
+                break
+            }
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = key_idx
+    }
+    order
+}
+
+priv fn ca_sorted_link_indices(links: Vec<bm_iso_blueprint.FiberLinkSpec>) -> Vec<u64> {
+    let n = links.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let pos = i
+        while pos > 0u64 && ca_str_lt(links[key_idx].id, links[order[pos - 1u64]].id) {
+            order[pos] = order[pos - 1u64]
+            pos -= 1u64
+        }
+        order[pos] = key_idx
+    }
+    order
+}
+
+priv fn ca_medium_index(kind: bm_iso_blueprint.FiberKind) -> u64 {
+    match kind {
+        .OS2 => 0u64,
+        .OM4 => 1u64,
+        .DAC => 2u64,
+        .CopperCat6A => 3u64,
+    }
+}
+
+priv fn ca_medium_cap_gbps(kind: bm_iso_blueprint.FiberKind, policy: CrossAuditPolicy) -> u64 {
+    match kind {
+        .OS2 => policy.max_os2_gbps,
+        .OM4 => policy.max_om4_gbps,
+        .DAC => policy.max_dac_gbps,
+        .CopperCat6A => policy.max_cat6a_gbps,
+    }
+}
+
+priv fn ca_gap_u(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> u64 {
+    let a_end = a_start + a_len
+    let b_end = b_start + b_len
+    if a_end <= b_start {
+        b_start - a_end
+    } else if b_end <= a_start {
+        a_start - b_end
+    } else {
+        0u64
+    }
+}
+
+priv fn ca_clamp01(v: f64) -> f64 {
+    std.f64.max(0.0f64, std.f64.min(1.0f64, v))
+}
+
+priv fn ca_push_finding(
+    mut findings: Vec<CrossAuditFinding>,
+    kind: CrossFindingKind,
+    severity: FindingSeverity,
+    module_id: str,
+    other_id: str,
+    slot_u: u64,
+    metric: f64,
+    detail: str,
+) {
+    if findings.len() < MAX_CROSS_AUDIT_FINDINGS {
+        findings.push(CrossAuditFinding {
+            kind: kind,
+            severity: severity,
+            module_id: module_id.clone(),
+            other_id: other_id.clone(),
+            slot_u: slot_u,
+            metric: metric,
+            detail: detail.clone(),
+        })
+    }
+}
+
+priv fn ca_pow10(exp: u64) -> u64 {
+    let acc = 1u64
+    for _i in 0u64..exp {
+        acc *= 10u64
+    }
+    acc
+}
+
+priv fn ca_push_fixed(mut out: std.bytes.Bytes, val: f64, precision: u64) -> Result<(), CrossAuditError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteNumber)
+    }
+    let ax = std.f64.abs(val)
+    if ax > CA_MAX_FORMAT_MAG {
+        return .Err(.NonFiniteNumber)
+    }
+    let scale = ca_pow10(precision)
+    let scaled = std.f64.round(ax * scale.to_f64()).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(CA_ZERO)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(CA_MINUS)
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    out.push_u64(whole)
+    if precision == 0u64 || frac == 0u64 {
+        return .Ok(())
+    }
+    let tmp = frac
+    let last_nonzero = for idx in 0u64..precision {
+        if (tmp % 10u64) != 0u64 {
+            break precision - idx
+        }
+        tmp /= 10u64
+    } else {
+        0u64
+    }
+    out.push_byte(CA_DOT)
+    let rem = frac
+    let div = scale / 10u64
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(CA_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn ca_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((b >> 4u8) & 15u8).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+}
+
+priv fn ca_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(CA_QUOT)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == CA_QUOT {
+            out.push_str("\\\"")
+        } else if b == CA_BSLASH {
+            out.push_str("\\\\")
+        } else if b == CA_BS {
+            out.push_str("\\b")
+        } else if b == CA_TAB {
+            out.push_str("\\t")
+        } else if b == CA_LF {
+            out.push_str("\\n")
+        } else if b == CA_FF {
+            out.push_str("\\f")
+        } else if b == CA_CR {
+            out.push_str("\\r")
+        } else if b == CA_LT {
+            out.push_str("\\u003c")
+        } else if b == CA_GT {
+            out.push_str("\\u003e")
+        } else if b == CA_AMP {
+            out.push_str("\\u0026")
+        } else if b == CA_APOS {
+            out.push_str("\\u0027")
+        } else if b < CA_SPACE || b == CA_DEL {
+            out.push_str("\\u00")
+            ca_push_hex_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(CA_QUOT)
+}
+
+priv fn ca_u64_to_str(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    match ca_bytes_to_str(b) {
+        .Ok(s) => s,
+        .Err(_) => "0",
+    }
+}
+
+priv fn ca_pct_str(ratio: f64) -> Result<str, CrossAuditError> {
+    let b = std.bytes.Bytes.new()
+    ca_push_fixed(mut b, ratio * 100.0f64, 1u64)?
+    b.push_str("%")
+    ca_bytes_to_str(b)
+}
+
+priv fn ca_f64_str(val: f64, precision: u64) -> Result<str, CrossAuditError> {
+    let b = std.bytes.Bytes.new()
+    ca_push_fixed(mut b, val, precision)?
+    ca_bytes_to_str(b)
+}
+
+priv fn ca_ratio_pair_str(a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(a)
+    out.push_byte(CA_SLASH)
+    out.push_u64(b)
+    match ca_bytes_to_str(out) {
+        .Ok(s) => s,
+        .Err(_) => "0/0",
+    }
+}
+
+priv fn ca_merge_verdict(cur: CrossAuditVerdict, sev: FindingSeverity) -> CrossAuditVerdict {
+    match sev {
+        .Error => .Fail,
+        .Warning => if cur == .Fail { .Fail } else { .Warn },
+        .Info => cur,
+    }
+}
+
+/// Computes the deterministic composite score (`0..100`) and verdict matching `bm_code_video` v10 `RackAuditSummary`.
+pub fn compute_cross_audit_score(checks: Vec<CrossAuditCheck>) -> Result<CrossAuditScore, CrossAuditError> {
+    let nc = checks.len()
+    if nc < MIN_CROSS_AUDIT_CHECKS || nc > MAX_CROSS_AUDIT_CHECKS {
+        return .Err(.InvalidDimension)
+    }
+    let pass_count = 0u64
+    let warn_count = 0u64
+    let fail_count = 0u64
+    let score_sum = 0.0f64
+    for i in 0u64..nc {
+        match checks[i].verdict {
+            .Fail => {
+                fail_count += 1u64
+                score_sum += CROSS_AUDIT_FAIL_POINTS.to_f64()
+            },
+            .Warn => {
+                warn_count += 1u64
+                score_sum += CROSS_AUDIT_WARN_POINTS.to_f64()
+            },
+            .Pass => {
+                pass_count += 1u64
+                score_sum += CROSS_AUDIT_PASS_POINTS.to_f64()
+            },
+        }
+    }
+    let raw = std.f64.round(score_sum / nc.to_f64())
+    let clamped = std.f64.max(0.0f64, std.f64.min(100.0f64, raw)).to_u64()
+    let verdict = if fail_count > 0u64 {
+        CrossAuditVerdict.Fail
+    } else if warn_count > 0u64 {
+        CrossAuditVerdict.Warn
+    } else {
+        CrossAuditVerdict.Pass
+    }
+    .Ok(CrossAuditScore {
+        score: clamped,
+        verdict: verdict,
+        pass_count: pass_count,
+        warn_count: warn_count,
+        fail_count: fail_count,
+    })
+}
+
+priv fn ca_build_body_json(report: CrossAuditReport) -> Result<str, CrossAuditError> {
+    ca_validate_id(report.rack_id)?
+    ca_validate_id(report.overlay_id)?
+    if report.score > 100u64 {
+        return .Err(.InvalidDimension)
+    }
+    if report.checks.len() > MAX_CROSS_AUDIT_CHECKS {
+        return .Err(.TooManyItems)
+    }
+    if !std.f64.is_finite(report.thermal_ratio)
+        || !std.f64.is_finite(report.front_clearance)
+        || !std.f64.is_finite(report.rear_clearance)
+        || !std.f64.is_finite(report.min_link_headroom_ratio)
+        || !std.f64.is_finite(report.aggregate_headroom_ratio)
+        || !std.f64.is_finite(report.max_panel_utilization)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"schema\":")
+    ca_push_json_str(mut out, CROSS_AUDIT_SCHEMA_VERSION)
+    out.push_str(",\"rack_id\":")
+    ca_push_json_str(mut out, report.rack_id)
+    out.push_str(",\"overlay_id\":")
+    ca_push_json_str(mut out, report.overlay_id)
+    out.push_str(",\"passed\":")
+    out.push_str(if report.passed { "true" } else { "false" })
+    out.push_str(",\"verdict\":")
+    ca_push_json_str(mut out, CrossAuditVerdict.name(report.verdict))
+    out.push_str(",\"score\":")
+    out.push_u64(report.score)
+    out.push_str(",\"finding_count\":")
+    out.push_u64(report.findings.len())
+    out.push_str(",\"error_count\":")
+    out.push_u64(report.error_count)
+    out.push_str(",\"warning_count\":")
+    out.push_u64(report.warning_count)
+    out.push_str(",\"total_u\":")
+    out.push_u64(report.total_u)
+    out.push_str(",\"used_u\":")
+    out.push_u64(report.used_u)
+    out.push_str(",\"free_u\":")
+    out.push_u64(report.free_u)
+    out.push_str(",\"louver_u\":")
+    out.push_u64(report.louver_u)
+    out.push_str(",\"thermal_ratio\":")
+    ca_push_fixed(mut out, report.thermal_ratio, 4u64)?
+    out.push_str(",\"front_clearance\":")
+    ca_push_fixed(mut out, report.front_clearance, 2u64)?
+    out.push_str(",\"rear_clearance\":")
+    ca_push_fixed(mut out, report.rear_clearance, 2u64)?
+    out.push_str(",\"panel_count\":")
+    out.push_u64(report.panel_count)
+    out.push_str(",\"link_count\":")
+    out.push_u64(report.link_count)
+    out.push_str(",\"up_link_count\":")
+    out.push_u64(report.up_link_count)
+    out.push_str(",\"degraded_link_count\":")
+    out.push_u64(report.degraded_link_count)
+    out.push_str(",\"down_link_count\":")
+    out.push_u64(report.down_link_count)
+    out.push_str(",\"standby_link_count\":")
+    out.push_u64(report.standby_link_count)
+    out.push_str(",\"congested_port_count\":")
+    out.push_u64(report.congested_port_count)
+    out.push_str(",\"congested_panel_count\":")
+    out.push_u64(report.congested_panel_count)
+    out.push_str(",\"thermal_proximity_count\":")
+    out.push_u64(report.thermal_proximity_count)
+    out.push_str(",\"min_link_headroom_ratio\":")
+    ca_push_fixed(mut out, report.min_link_headroom_ratio, 4u64)?
+    out.push_str(",\"aggregate_headroom_ratio\":")
+    ca_push_fixed(mut out, report.aggregate_headroom_ratio, 4u64)?
+    out.push_str(",\"max_panel_utilization\":")
+    ca_push_fixed(mut out, report.max_panel_utilization, 4u64)?
+
+    out.push_str(",\"fiber_media\":[")
+    for mi in 0u64..report.medium_summaries.len() {
+        let ms = report.medium_summaries[mi]
+        if !std.f64.is_finite(ms.headroom_ratio) {
+            return .Err(.NonFiniteNumber)
+        }
+        if mi > 0u64 {
+            out.push_byte(CA_COMMA)
+        }
+        out.push_str("{\"kind\":")
+        ca_push_json_str(mut out, bm_iso_blueprint.FiberKind.name(ms.kind))
+        out.push_str(",\"link_count\":")
+        out.push_u64(ms.link_count)
+        out.push_str(",\"up_count\":")
+        out.push_u64(ms.up_count)
+        out.push_str(",\"degraded_count\":")
+        out.push_u64(ms.degraded_count)
+        out.push_str(",\"down_count\":")
+        out.push_u64(ms.down_count)
+        out.push_str(",\"standby_count\":")
+        out.push_u64(ms.standby_count)
+        out.push_str(",\"used_gbps\":")
+        out.push_u64(ms.used_gbps)
+        out.push_str(",\"capacity_gbps\":")
+        out.push_u64(ms.capacity_gbps)
+        out.push_str(",\"headroom_ratio\":")
+        ca_push_fixed(mut out, ms.headroom_ratio, 4u64)?
+        out.push_str("}")
+    }
+    out.push_str("],\"checks\":[")
+    for ci in 0u64..report.checks.len() {
+        let ch = report.checks[ci]
+        ca_validate_text(ch.label)?
+        ca_validate_text(ch.reading)?
+        ca_validate_text(ch.threshold)?
+        if !std.f64.is_finite(ch.ratio) {
+            return .Err(.NonFiniteNumber)
+        }
+        if ci > 0u64 {
+            out.push_byte(CA_COMMA)
+        }
+        out.push_str("{\"label\":")
+        ca_push_json_str(mut out, ch.label)
+        out.push_str(",\"reading\":")
+        ca_push_json_str(mut out, ch.reading)
+        out.push_str(",\"ratio\":")
+        ca_push_fixed(mut out, ch.ratio, 4u64)?
+        out.push_str(",\"verdict\":")
+        ca_push_json_str(mut out, CrossAuditVerdict.name(ch.verdict))
+        out.push_str(",\"threshold\":")
+        ca_push_json_str(mut out, ch.threshold)
+        out.push_str("}")
+    }
+    out.push_str("],\"hitbox_audit\":{\"ok\":")
+    out.push_str(if report.hitbox_audit.ok { "true" } else { "false" })
+    out.push_str(",\"digest_fnv1a64\":")
+    ca_push_json_str(mut out, bm_iso_blueprint.hex_u64(report.hitbox_audit.digest_fnv1a64))
+    out.push_str(",\"hitbox_count\":")
+    out.push_u64(report.hitbox_audit.hitbox_count)
+    out.push_str(",\"overlap_pair_count\":")
+    out.push_u64(report.hitbox_audit.overlap_pair_count)
+    out.push_str(",\"degenerate_count\":")
+    out.push_u64(report.hitbox_audit.degenerate_count)
+    out.push_str(",\"duplicate_id_count\":")
+    out.push_u64(report.hitbox_audit.duplicate_id_count)
+    out.push_str(",\"depth_violation_count\":")
+    out.push_u64(report.hitbox_audit.depth_violation_count)
+    out.push_str(",\"occluded_count\":")
+    out.push_u64(report.hitbox_audit.occluded_count)
+    out.push_str(",\"findings\":[")
+    for hi in 0u64..report.hitbox_audit.findings.len() {
+        let hf = report.hitbox_audit.findings[hi]
+        ca_validate_text(hf.code)?
+        ca_validate_text(hf.hitbox_id)?
+        ca_validate_text(hf.peer_id)?
+        ca_validate_text(hf.detail)?
+        if hi > 0u64 {
+            out.push_byte(CA_COMMA)
+        }
+        out.push_str("{\"code\":")
+        ca_push_json_str(mut out, hf.code)
+        out.push_str(",\"hitbox_id\":")
+        ca_push_json_str(mut out, hf.hitbox_id)
+        out.push_str(",\"peer_id\":")
+        ca_push_json_str(mut out, hf.peer_id)
+        out.push_str(",\"detail\":")
+        ca_push_json_str(mut out, hf.detail)
+        out.push_str("}")
+    }
+    out.push_str("]},\"findings\":[")
+    for fi in 0u64..report.findings.len() {
+        let f = report.findings[fi]
+        ca_validate_text(f.module_id)?
+        ca_validate_text(f.other_id)?
+        ca_validate_text(f.detail)?
+        if !std.f64.is_finite(f.metric) {
+            return .Err(.NonFiniteNumber)
+        }
+        if fi > 0u64 {
+            out.push_byte(CA_COMMA)
+        }
+        out.push_str("{\"kind\":")
+        ca_push_json_str(mut out, CrossFindingKind.code(f.kind))
+        out.push_str(",\"severity\":")
+        ca_push_json_str(mut out, FindingSeverity.name(f.severity))
+        out.push_str(",\"module_id\":")
+        ca_push_json_str(mut out, f.module_id)
+        out.push_str(",\"other_id\":")
+        ca_push_json_str(mut out, f.other_id)
+        out.push_str(",\"slot_u\":")
+        out.push_u64(f.slot_u)
+        out.push_str(",\"metric\":")
+        ca_push_fixed(mut out, f.metric, 4u64)?
+        out.push_str(",\"detail\":")
+        ca_push_json_str(mut out, f.detail)
+        out.push_str("}")
+    }
+    out.push_str("]")
+    ca_bytes_to_str(out)
+}
+
+/// Runs a combined security-rack, fiber-link overlay, and hitbox-depth cross-audit with `bm_code_video` v10 scoring.
+pub fn audit_rack_cross(
+    spec: bm_iso_blueprint.SecurityRackSpec,
+    front_clearance: f64,
+    rear_clearance: f64,
+    rack_policy: RackAuditPolicy,
+    overlay: bm_iso_blueprint.PatchOverlaySpec,
+    hitboxes: Vec<bm_iso_blueprint.IsoHitbox>,
+    cross_policy: CrossAuditPolicy,
+) -> Result<CrossAuditReport, CrossAuditError> {
+    CrossAuditPolicy.validate(cross_policy)?
+    ca_validate_rack_strings(spec)?
+    ca_validate_overlay(overlay)?
+    if !std.f64.is_finite(front_clearance) || !std.f64.is_finite(rear_clearance) {
+        return .Err(.NonFiniteNumber)
+    }
+    if front_clearance < 0.0f64 || front_clearance > CA_MAX_CLEARANCE
+        || rear_clearance < 0.0f64 || rear_clearance > CA_MAX_CLEARANCE
+    {
+        return .Err(.InvalidDimension)
+    }
+
+    let rack_report = match audit_security_rack(spec, front_clearance, rear_clearance, rack_policy) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ca_map_audit_err(e)),
+    }
+    let hitbox_audit = match bm_iso_blueprint.audit_rack_hitbox_depth(hitboxes) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(ca_map_overlay_err(e)),
+    }
+
+    let findings = Vec.new<CrossAuditFinding>()
+    let v_clearance = CrossAuditVerdict.Pass
+    let v_slots_fov = CrossAuditVerdict.Pass
+    let v_thermal = CrossAuditVerdict.Pass
+    let v_fiber = CrossAuditVerdict.Pass
+    let v_bandwidth = CrossAuditVerdict.Pass
+    let v_congestion = CrossAuditVerdict.Pass
+    let v_fiber_therm = CrossAuditVerdict.Pass
+    let v_hitbox = CrossAuditVerdict.Pass
+
+    for i in 0u64..rack_report.findings.len() {
+        let rf = rack_report.findings[i]
+        let ck = ca_map_rack_finding(rf.kind)
+        ca_push_finding(mut findings, ck, rf.severity, rf.module_id, rf.other_id, rf.slot_u, rf.metric, rf.detail)
+        match rf.kind {
+            .RackHeightExceeded => { v_clearance = ca_merge_verdict(v_clearance, rf.severity) },
+            .FrontClearanceLow => { v_clearance = ca_merge_verdict(v_clearance, rf.severity) },
+            .RearClearanceLow => { v_clearance = ca_merge_verdict(v_clearance, rf.severity) },
+            .SlotOutOfBounds => { v_slots_fov = ca_merge_verdict(v_slots_fov, rf.severity) },
+            .SlotOverlap => { v_slots_fov = ca_merge_verdict(v_slots_fov, rf.severity) },
+            .CameraDomeOccluded => { v_slots_fov = ca_merge_verdict(v_slots_fov, rf.severity) },
+            .MissingCoolingLouver => { v_thermal = ca_merge_verdict(v_thermal, rf.severity) },
+            .CoolingLouverBlocked => { v_thermal = ca_merge_verdict(v_thermal, rf.severity) },
+            .LouverSpacingLow => { v_thermal = ca_merge_verdict(v_thermal, rf.severity) },
+            .ThermalRatioLow => { v_thermal = ca_merge_verdict(v_thermal, rf.severity) },
+            .HeatDensityExceeded => { v_thermal = ca_merge_verdict(v_thermal, rf.severity) },
+        }
+    }
+
+    // Track unblocked cooling louvers for thermal-vs-fiber proximity checks.
+    let louver_ok = Vec.with_capacity<bool>(spec.total_u)
+    for _u in 0u64..spec.total_u {
+        louver_ok.push(false)
+    }
+    let front_blocked = front_clearance < rack_policy.min_front_clearance
+    if !front_blocked {
+        for i in 0u64..spec.modules.len() {
+            let m = spec.modules[i]
+            if m.kind != .CoolingLouver {
+                continue
+            }
+            let overlapped = for j in 0u64..spec.modules.len() {
+                if i != j {
+                    let o = spec.modules[j]
+                    if m.slot_u < o.slot_u + o.height_u && o.slot_u < m.slot_u + m.height_u {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !overlapped {
+                let u0 = m.slot_u - 1u64
+                let u1 = if u0 + m.height_u < spec.total_u { u0 + m.height_u } else { spec.total_u }
+                for u in u0..u1 {
+                    louver_ok[u] = true
+                }
+            }
+        }
+    }
+
+    let n_panels = overlay.panels.len()
+    let port_degrees = Vec.with_capacity<Vec<u64>>(n_panels)
+    let panel_has_optical = Vec.with_capacity<bool>(n_panels)
+    let panel_link_count = Vec.with_capacity<u64>(n_panels)
+    for pi in 0u64..n_panels {
+        let p = overlay.panels[pi]
+        let deg = Vec.with_capacity<u64>(p.port_ids.len())
+        for _qi in 0u64..p.port_ids.len() {
+            deg.push(0u64)
+        }
+        port_degrees.push(move deg)
+        panel_has_optical.push(false)
+        panel_link_count.push(0u64)
+    }
+
+    let m_kinds: [bm_iso_blueprint.FiberKind; 4] = [.OS2, .OM4, .DAC, .CopperCat6A]
+    let m_links: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let m_up: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let m_deg: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let m_down: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let m_stby: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let m_used: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+
+    let total_used_gbps = 0u64
+    let total_cap_gbps = 0u64
+    let min_headroom = 1.0f64
+    let degraded_total = 0u64
+    let down_total = 0u64
+    let up_total = 0u64
+    let standby_total = 0u64
+    let link_order = ca_sorted_link_indices(overlay.links)
+
+    for li in 0u64..link_order.len() {
+        let link = overlay.links[link_order[li]]
+        let mi = ca_medium_index(link.kind)
+        let cap = ca_medium_cap_gbps(link.kind, cross_policy)
+        m_links[mi] += 1u64
+        m_used[mi] += link.bandwidth_gbps
+        total_used_gbps += link.bandwidth_gbps
+        total_cap_gbps += cap
+
+        let src_loc = ca_find_panel_port(overlay.panels, link.src)?
+        let dst_loc = ca_find_panel_port(overlay.panels, link.dst)?
+        port_degrees[src_loc.0][src_loc.1] += 1u64
+        port_degrees[dst_loc.0][dst_loc.1] += 1u64
+        panel_link_count[src_loc.0] += 1u64
+        panel_link_count[dst_loc.0] += 1u64
+        if link.kind == .OS2 || link.kind == .OM4 {
+            panel_has_optical[src_loc.0] = true
+            panel_has_optical[dst_loc.0] = true
+        }
+
+        match link.status {
+            .Up => {
+                m_up[mi] += 1u64
+                up_total += 1u64
+            },
+            .Degraded => {
+                m_deg[mi] += 1u64
+                degraded_total += 1u64
+            },
+            .Down => {
+                m_down[mi] += 1u64
+                down_total += 1u64
+            },
+            .Standby => {
+                m_stby[mi] += 1u64
+                standby_total += 1u64
+            },
+        }
+
+        let headroom = (cap.to_f64() - link.bandwidth_gbps.to_f64()) / cap.to_f64()
+        if headroom < min_headroom {
+            min_headroom = headroom
+        }
+        if link.bandwidth_gbps > cap {
+            ca_push_finding(
+                mut findings,
+                .BandwidthOverCapacity,
+                .Error,
+                link.id,
+                bm_iso_blueprint.FiberKind.name(link.kind),
+                overlay.panels[src_loc.0].slot_u,
+                headroom,
+                "fiber link bandwidth exceeds rated medium capacity",
+            )
+            v_bandwidth = ca_merge_verdict(v_bandwidth, .Error)
+        } else if headroom + CA_EPS < cross_policy.min_headroom_ratio {
+            ca_push_finding(
+                mut findings,
+                .BandwidthHeadroomLow,
+                .Warning,
+                link.id,
+                bm_iso_blueprint.FiberKind.name(link.kind),
+                overlay.panels[src_loc.0].slot_u,
+                headroom,
+                "fiber link bandwidth headroom below policy minimum",
+            )
+            v_bandwidth = ca_merge_verdict(v_bandwidth, .Warning)
+        }
+    }
+
+    if down_total > cross_policy.max_down_links {
+        for li in 0u64..link_order.len() {
+            let link = overlay.links[link_order[li]]
+            if link.status == .Down {
+                ca_push_finding(
+                    mut findings,
+                    .FiberLinkDown,
+                    .Error,
+                    link.id,
+                    link.src.panel_id,
+                    0u64,
+                    link.bandwidth_gbps.to_f64(),
+                    "fiber link operational status is down",
+                )
+            }
+        }
+        v_fiber = ca_merge_verdict(v_fiber, .Error)
+    }
+    if degraded_total > cross_policy.max_degraded_links {
+        for li in 0u64..link_order.len() {
+            let link = overlay.links[link_order[li]]
+            if link.status == .Degraded {
+                ca_push_finding(
+                    mut findings,
+                    .FiberLinkDegraded,
+                    .Warning,
+                    link.id,
+                    link.src.panel_id,
+                    0u64,
+                    link.bandwidth_gbps.to_f64(),
+                    "fiber link operational status is degraded",
+                )
+            }
+        }
+        v_fiber = ca_merge_verdict(v_fiber, .Warning)
+    }
+
+    let congested_port_count = 0u64
+    let congested_panel_count = 0u64
+    let thermal_proximity_count = 0u64
+    let max_panel_util = 0.0f64
+    let panel_order = ca_sorted_panel_indices(overlay.panels)
+
+    for oi in 0u64..panel_order.len() {
+        let pi = panel_order[oi]
+        let panel = overlay.panels[pi]
+        if panel.slot_u > spec.total_u {
+            ca_push_finding(
+                mut findings,
+                .PanelSlotOutOfBounds,
+                .Error,
+                panel.id,
+                spec.rack_id,
+                panel.slot_u,
+                spec.total_u.to_f64(),
+                "patch panel slot_u exceeds rack total_u",
+            )
+            v_slots_fov = ca_merge_verdict(v_slots_fov, .Error)
+        }
+
+        let active_ports = 0u64
+        for qi in 0u64..panel.port_ids.len() {
+            let deg = port_degrees[pi][qi]
+            if deg > 0u64 {
+                active_ports += 1u64
+            }
+            if deg > cross_policy.max_links_per_port {
+                congested_port_count += 1u64
+                ca_push_finding(
+                    mut findings,
+                    .PortCongested,
+                    .Error,
+                    panel.id,
+                    panel.port_ids[qi],
+                    panel.slot_u,
+                    deg.to_f64(),
+                    "patch panel port exceeds max_links_per_port",
+                )
+                v_congestion = ca_merge_verdict(v_congestion, .Error)
+            }
+        }
+        let util = if panel.port_ids.len() == 0u64 {
+            0.0f64
+        } else {
+            active_ports.to_f64() / panel.port_ids.len().to_f64()
+        }
+        if util > max_panel_util {
+            max_panel_util = util
+        }
+        if util > cross_policy.max_panel_port_util_ratio + CA_EPS {
+            congested_panel_count += 1u64
+            ca_push_finding(
+                mut findings,
+                .PanelCongested,
+                .Warning,
+                panel.id,
+                "",
+                panel.slot_u,
+                util,
+                "patch panel port utilization exceeds policy maximum",
+            )
+            v_congestion = ca_merge_verdict(v_congestion, .Warning)
+        }
+
+        // Thermal-vs-fiber proximity: warn when an active panel sits near CameraDome/LedBank without nearby louver.
+        if panel_link_count[pi] > 0u64 {
+            let near_louver = for u in 0u64..spec.total_u {
+                if louver_ok[u] && ca_gap_u(panel.slot_u, 1u64, u + 1u64, 1u64) <= cross_policy.thermal_fiber_proximity_u {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !near_louver {
+                for mi in 0u64..spec.modules.len() {
+                    let mod_item = spec.modules[mi]
+                    let high_heat = mod_item.kind == .CameraDome || mod_item.kind == .LedBank
+                    if !high_heat {
+                        continue
+                    }
+                    let gap = ca_gap_u(panel.slot_u, 1u64, mod_item.slot_u, mod_item.height_u)
+                    if gap <= cross_policy.thermal_fiber_proximity_u {
+                        thermal_proximity_count += 1u64
+                        let detail = if panel_has_optical[pi] {
+                            "optical fiber panel adjacent to heat-load module without nearby louver"
+                        } else {
+                            "patch panel adjacent to heat-load module without nearby louver"
+                        }
+                        ca_push_finding(
+                            mut findings,
+                            .FiberThermalProximity,
+                            .Warning,
+                            panel.id,
+                            mod_item.id,
+                            panel.slot_u,
+                            gap.to_f64(),
+                            detail,
+                        )
+                        v_fiber_therm = ca_merge_verdict(v_fiber_therm, .Warning)
+                    }
+                }
+            }
+        }
+    }
+
+    if !hitbox_audit.ok {
+        if hitbox_audit.findings.len() == 0u64 {
+            ca_push_finding(
+                mut findings,
+                .HitboxDepthFailed,
+                .Error,
+                spec.rack_id,
+                "",
+                0u64,
+                0.0f64,
+                "hitbox depth audit failed",
+            )
+        } else {
+            for hi in 0u64..hitbox_audit.findings.len() {
+                let hf = hitbox_audit.findings[hi]
+                ca_push_finding(
+                    mut findings,
+                    .HitboxDepthFailed,
+                    .Error,
+                    hf.hitbox_id,
+                    hf.peer_id,
+                    0u64,
+                    1.0f64,
+                    hf.detail,
+                )
+            }
+        }
+        v_hitbox = ca_merge_verdict(v_hitbox, .Error)
+    }
+
+    let medium_summaries = Vec.with_capacity<FiberMediumSummary>(4u64)
+    for ki in 0u64..4u64 {
+        let cap_total = m_links[ki] * ca_medium_cap_gbps(m_kinds[ki], cross_policy)
+        let hr = if cap_total == 0u64 {
+            1.0f64
+        } else {
+            (cap_total.to_f64() - m_used[ki].to_f64()) / cap_total.to_f64()
+        }
+        medium_summaries.push(FiberMediumSummary {
+            kind: m_kinds[ki],
+            link_count: m_links[ki],
+            up_count: m_up[ki],
+            degraded_count: m_deg[ki],
+            down_count: m_down[ki],
+            standby_count: m_stby[ki],
+            used_gbps: m_used[ki],
+            capacity_gbps: cap_total,
+            headroom_ratio: hr,
+        })
+    }
+
+    let agg_headroom = if total_cap_gbps == 0u64 {
+        1.0f64
+    } else {
+        (total_cap_gbps.to_f64() - total_used_gbps.to_f64()) / total_cap_gbps.to_f64()
+    }
+    let eff_min_headroom = if overlay.links.len() == 0u64 { 1.0f64 } else { min_headroom }
+
+    let checks = Vec.with_capacity<CrossAuditCheck>(MAX_CROSS_AUDIT_CHECKS)
+    let clr_ratio = if rack_policy.min_front_clearance <= 0.0f64 {
+        1.0f64
+    } else {
+        ca_clamp01(front_clearance / rack_policy.min_front_clearance)
+    }
+    checks.push(CrossAuditCheck {
+        label: "Clearance & Height",
+        reading: ca_f64_str(front_clearance, 1u64)?,
+        ratio: clr_ratio,
+        verdict: v_clearance,
+        threshold: ca_f64_str(rack_policy.min_front_clearance, 1u64)?,
+    })
+    let slot_ratio = if spec.total_u == 0u64 {
+        0.0f64
+    } else {
+        ca_clamp01(rack_report.used_u.to_f64() / spec.total_u.to_f64())
+    }
+    checks.push(CrossAuditCheck {
+        label: "Slots & FOV",
+        reading: ca_ratio_pair_str(rack_report.used_u, spec.total_u),
+        ratio: slot_ratio,
+        verdict: v_slots_fov,
+        threshold: "0 overlap",
+    })
+    checks.push(CrossAuditCheck {
+        label: "Rack Thermal",
+        reading: ca_pct_str(rack_report.thermal_ratio)?,
+        ratio: ca_clamp01(rack_report.thermal_ratio),
+        verdict: v_thermal,
+        threshold: ca_pct_str(rack_policy.min_thermal_ratio)?,
+    })
+    let fiber_ok_ratio = if overlay.links.len() == 0u64 {
+        1.0f64
+    } else {
+        ca_clamp01((up_total + standby_total).to_f64() / overlay.links.len().to_f64())
+    }
+    checks.push(CrossAuditCheck {
+        label: "Fiber Health",
+        reading: ca_ratio_pair_str(up_total + standby_total, overlay.links.len()),
+        ratio: fiber_ok_ratio,
+        verdict: v_fiber,
+        threshold: "0 down",
+    })
+    checks.push(CrossAuditCheck {
+        label: "Bandwidth Headroom",
+        reading: ca_pct_str(eff_min_headroom)?,
+        ratio: ca_clamp01(eff_min_headroom),
+        verdict: v_bandwidth,
+        threshold: ca_pct_str(cross_policy.min_headroom_ratio)?,
+    })
+    checks.push(CrossAuditCheck {
+        label: "Port Congestion",
+        reading: ca_pct_str(max_panel_util)?,
+        ratio: ca_clamp01(1.0f64 - max_panel_util),
+        verdict: v_congestion,
+        threshold: ca_pct_str(cross_policy.max_panel_port_util_ratio)?,
+    })
+    let prox_ratio = if overlay.panels.len() == 0u64 {
+        1.0f64
+    } else {
+        ca_clamp01(1.0f64 - (thermal_proximity_count.to_f64() / overlay.panels.len().to_f64()))
+    }
+    checks.push(CrossAuditCheck {
+        label: "Thermal-Fiber Prox",
+        reading: ca_u64_to_str(thermal_proximity_count),
+        ratio: prox_ratio,
+        verdict: v_fiber_therm,
+        threshold: "0 warn",
+    })
+    let hb_ratio = if hitbox_audit.ok { 1.0f64 } else { 0.0f64 }
+    checks.push(CrossAuditCheck {
+        label: "Hitbox Depth",
+        reading: if hitbox_audit.ok { "OK" } else { "FAIL" },
+        ratio: hb_ratio,
+        verdict: v_hitbox,
+        threshold: "0 fault",
+    })
+
+    let error_count = 0u64
+    let warning_count = 0u64
+    for i in 0u64..findings.len() {
+        match findings[i].severity {
+            .Error => { error_count += 1u64 },
+            .Warning => { warning_count += 1u64 },
+            .Info => {},
+        }
+    }
+    let scored = compute_cross_audit_score(checks)?
+    let passed = error_count == 0u64 && scored.verdict != .Fail
+    let finding_count = findings.len()
+
+    let report = CrossAuditReport {
+        rack_id: spec.rack_id.clone(),
+        overlay_id: overlay.overlay_id.clone(),
+        passed: passed,
+        verdict: scored.verdict,
+        score: scored.score,
+        finding_count: finding_count,
+        error_count: error_count,
+        warning_count: warning_count,
+        total_u: rack_report.total_u,
+        used_u: rack_report.used_u,
+        free_u: rack_report.free_u,
+        louver_u: rack_report.louver_u,
+        thermal_ratio: rack_report.thermal_ratio,
+        front_clearance: front_clearance,
+        rear_clearance: rear_clearance,
+        panel_count: overlay.panels.len(),
+        link_count: overlay.links.len(),
+        up_link_count: up_total,
+        degraded_link_count: degraded_total,
+        down_link_count: down_total,
+        standby_link_count: standby_total,
+        congested_port_count: congested_port_count,
+        congested_panel_count: congested_panel_count,
+        thermal_proximity_count: thermal_proximity_count,
+        min_link_headroom_ratio: eff_min_headroom,
+        aggregate_headroom_ratio: agg_headroom,
+        max_panel_utilization: max_panel_util,
+        medium_summaries: move medium_summaries,
+        checks: move checks,
+        findings: move findings,
+        hitbox_audit: move hitbox_audit,
+        digest_fnv1a64: 0u64,
+    }
+    let body = ca_build_body_json(report)?
+    report.digest_fnv1a64 = bm_iso_blueprint.fnv1a_64_str(body)
+    .Ok(report)
+}
+
+/// Serializes a `CrossAuditReport` into strictly escaped deterministic JSON with an FNV-1a-64 digest, rejecting control bytes and host paths.
+pub fn render_cross_audit_json(report: CrossAuditReport) -> Result<str, CrossAuditError> {
+    let body = ca_build_body_json(report)?
+    let digest = bm_iso_blueprint.fnv1a_64_str(body)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"digest_fnv1a64\":")
+    ca_push_json_str(mut out, bm_iso_blueprint.hex_u64(digest))
+    out.push_byte(CA_COMMA)
+    out.push_str(body)
+    out.push_str("}")
+    ca_bytes_to_str(out)
+}

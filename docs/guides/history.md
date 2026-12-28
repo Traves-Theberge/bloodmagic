@@ -104,6 +104,30 @@ The two dates share 213,413 elevation samples and 849,964 m² of measured triang
 
 For `snow.json` and `snow.bin`, call `sentinel`. Call `series.mask(.Strict)` to exclude topographic shadow and unclassified pixels. Calling `series.mask(.Standard)` restores them. The third argument to `series.difference(a, b, true)` selects the snow and ice band. A value of +1 marks gain, −1 marks loss and 0 marks unchanged class membership. Missing observations remain gaps.
 
+### Use your own aligned arrays
+
+Use `Series.registered` when an instrument or a reader has already put every observation on the same square UTM grid. The caller supplies one projection, one horizontal grid and a common vertical reference. For different grids, follow [Register a GeoTIFF window](#register-a-geotiff-window).
+
+The first sample is at the given west and north coordinates. Columns run east, rows run south. `grid.step` describes the common grid and each observation's `spacing` records its source resolution. Enter heights in metres and use NaN for a missing value. This example raises all four corners by 1 m.
+
+```blood
+fn aligned() -> bm_survey_pair.Series fails {bm_survey_pair.Issue} {
+    let grid=bm_survey_pair.Grid {n:2,step:4.0,west:500000.0,north:4500000.0,epsg:32610}
+    let frames:Vec<bm_survey_pair.Observation>=[]
+    for j in 0u64..2 {
+        let .Some(stamp)=bm_survey_pair.Stamp.read(["2026-01","2026-02"][j])
+            else {fail bm_survey_pair.Issue.Date}
+        let z=Vec.filled(4,100.0f32+j.to_f32())
+        frames.push(bm_survey_pair.Observation {stamp:move stamp,spacing:4.0,z:move z})
+    }
+    bm_survey_pair.Series.registered(move grid,move frames,.Surface)?
+}
+```
+
+Give observations in chronological order. Month-only dates are valid when their possible days do not overlap. For imagery use `.Image` and four bytes per centre in `pixels`, with alpha 255 for a valid observation. You can also supply one Sentinel-2 scene classification code per centre on every date. In that case the class mask determines validity. Set unmeasured codes to zero. The constructor computes the sample counts and marks the series as local.
+
+To compare a sequence without allocating a new difference grid each time, use `series.compare_into(a, b, threshold, mut comparison)?` after the first `compare`. Read the output only after a successful call.
+
 ### Register a GeoTIFF window
 
 Use [`bm_geotiff`](../api/bm_geotiff.html) to inspect each source. The reader supports tiled and stripped elevations, interleaved RGB and RGBA, internal masks, compatible overviews and JPEG colour tiles. It accepts a complete file or a directory prefix with the file's exact byte length. Keep the prefix and total length associated with the same file throughout the read.
@@ -137,6 +161,166 @@ To recognise a public Sentinel-2 colour scene, pass its full URL to `Scene.for_u
 
 For remote data, call `raster(prefix, length)`, then `reader(prefix, job.window)`. Each `Reader.next()` gives a byte offset and length. Read exactly that span, verify the response against the same object version and pass its start and bytes to `Reader.accept`. `Reader.finish` yields the same pixels as a local read. Bound each request to the advertised span. One window can use at most 8,388,608 pixels, 65,536 blocks, 64 MiB per block and 256 MiB of block work.
 
+### Reuse a set of directory prefixes
+
+[RasterSet](../api/bm_survey_pair.html) keeps the directories across crops and opens one full-resolution source window at a time. Use this path for a local file picker, a range-capable object store or a native host with its own cache. The caller keeps the file handles. Load the first 64 KiB of each file, or the full file if smaller. If a directory needs more bytes, extend the prefix up to 4 MiB. Pass the exact file size to `add`. Keep the labels and input handles in the same order.
+
+```blood
+fn index_pair(move first:Vec<u8>,length_a:u64,move second:Vec<u8>,length_b:u64)
+        -> bm_survey_pair.RasterSet fails {bm_geotiff.Issue} {
+    let index=bm_survey_pair.RasterSet.new()
+    let _=index.add(move first,length_a)?
+    let _=index.add(move second,length_b)?
+    move index
+}
+
+fn start_crop(mut index:bm_survey_pair.RasterSet,x:u64,y:u64,side:u64)
+        fails {bm_survey_pair.Issue} {
+    let labels=[bm_survey_pair.Label {date:"2024-02"},bm_survey_pair.Label {date:"2024-09-16"}]
+    index.start(labels,0,x,y,side)?
+}
+```
+
+- `source(i)` gives the size, coordinate system and reference eligibility. `preview(i)` offers a small overview for positioning if one fits. All measured samples come from level zero.
+- Call `index.next()` after starting the crop and again after accepting each block. It processes any data already in memory. For a returned request, read `request.span.length` bytes from `request.span.start` in the original file at `request.index`. Keep the request alongside the bytes and call `index.accept(request,bytes)`. Verify the length and object version at the transport boundary.
+- When `next()` returns `None`, call `index.finish()` to get the checked series. Every date needs common coverage with the reference survey. The default budget allows 64 MiB of sample blocks per date and 192 MiB for the series.
+- A valid replacement crop or `cancel()` invalidates pending requests. Cancel outstanding transfers in the host as well. A short block can be retried on the same request. A failed result cannot replace the visible series.
+
+`bm_history_view.lake_powell()` returns the three scene IDs, dates and addresses in the [Lake Powell example](#try-an-external-archive). Let the user review the sources before reading them. Supply their IDs as `Label.scene` and set the series title to `Lake Powell`. For the documented window, **Play tour** compares the three dates and marks a bank along row 495. Other windows retain the general survey tour.
+
+### Register dated plans
+
+[`bm_plan_history`](../api/bm_plan_history.html) accepts plain or gzipped [Blueprint Studio exports](blueprints.md#export-and-reopen). Use a common project origin and axes, calibrate every sheet and check the floor names across files. The last argument to `plan` records this confirmation. The library cannot infer it from two unrelated drawings.
+
+```blood
+fn placement_changes(a:[u8], b:[u8]) -> bm_plan_history.Counts fails {bm_plan_history.Issue} {
+    // Both files already use the same project origin, axes and level names.
+    let r=bm_plan_history.Registration.plan(["2025-07-24","2025-10-09"],true)?
+    r.accept(0,a)?
+    r.accept(1,b)?
+    let history=r.finish()?
+    let comparison=history.compare(0,1)?
+    comparison.counts
+}
+```
+
+For files supplied out of order, `r.next()` returns the original source index needed next. Pass that index and the corresponding bytes to `accept`. The result of `finish` uses chronological indices. A month covers all of its days. Two overlapping date ranges are ambiguous and fail before decoding. For each file, the larger of compressed and expanded length counts toward the 96 MiB total for the series. The index admits up to 32 floors, 1,600,000 source segments and 450,000 distinct lines.
+
+Use `history.track("CAM-202")` to find an instrument. Pass its index to `history.select(comparison, index, true)` for the earlier location or omit the last argument for the later one. Each selection identifies the floor and an optional index into `history.placements`. A [placement](../api/bm_blueprint.html) can build its own 3D wireframe using `wireframe()`. A door retains its opening percentage and a camera retains its pan and tilt. Coordinates stay in registered metres when the viewer separates the storeys.
+
+`bm_plan_history.cascade(bytes)` reads the [bundled Cascade 17 project](../web_project_studio/data/cascade.blueprint.json.gz) into an illustrative ten-stage timeline. For a working example of the function above, supply `cascade_project(bytes, 6)` and `cascade_project(bytes, 9)`. There are 54 unchanged placements and 202 additions. The two project files retain editor data, including view presets. Only share a full project when you intend to share that information.
+
+## Build an interactive comparison in Blood
+
+[Station](../api/bm_history_view.html) places the registered drawing, floor list, equipment inspector, date controls and tour inside a [Board](../api/bm_surface.html). Create the view once, then pass it elapsed seconds and the user's motion preference each frame. The following example takes the compressed Cascade 17 bytes.
+
+```blood
+fn station(raw:[u8]) -> bm_history_view.Station fails {bm_plan_history.Issue} {
+    let h=bm_plan_history.cascade(raw)?
+    let view=bm_history_view.Station.new(move h,100)?
+    let _=view.model.dates(7,9)
+    let _=view.model.find("CAM-202")
+    view.model.style.view=.Change
+    view.model.separation=0.32
+    move view
+}
+
+fn show(mut view:bm_history_view.Station,mut board:bm_surface.Board,
+        now:f64,reduced:bool) {
+    let _=view.tick(now,reduced)
+    let area=board.bounds()
+    board.begin()
+    view.draw(mut board,area)
+}
+```
+
+For your own series, pass the result of `Registration.finish()` to `Station.new`. Reserve eight consecutive board target IDs, starting at 100 in this example. Draw into the same rectangle you show on screen. Pass pointer events in canvas pixels to `view.pointer(board, event)`, and route wheel events to `view.wheel(event)`. Pass keys and focus changes to `view.key(name, shift)` and `view.tab(board, back)`. The return value tells the host whether the component handled the event. Read `view.announcement()` after navigation. Call `view.cancel()` on resize or loss of focus.
+
+- **Play tour** or **T** starts the walkthrough. Space pauses it, Left and Right change steps and Escape restores the prior comparison. Direct manipulation keeps the current tour view.
+- Select the tag above the equipment drawing or press **G** to search by tag, type or zone. Left and Right move between result pages. Enter opens an exact tag or the first result on the page. Press Escape to cancel. If the host supplies mobile text input, enable it when `view.searching()` is true and forward commits to `view.append_search(text)`.
+- **Play** advances date B. The date buttons choose A and B. Drag on the timeline to set B, or hold Shift to set A. Brackets step B.
+- **Wipe**, **Change** and **Model** use the same camera. **Plan** isolates one storey. **F** reframes it. Drag the enlarged equipment view to rotate it independently.
+- For a smaller integration use `Model.camera`, `Model.draw` and `Model.pick`. [WireDetail](../api/bm_blueprint_view.html) draws a single placement at a fitted or fixed scale. The `Interval` and `Track` controls also work with numeric observations. Give missing values as `.None` to leave a gap.
+
+### Embed the survey workbench
+
+[Study](../api/bm_history_view.html) combines a map, a west–east section, measurements and a timeline. It accepts calibrated terrain or imagery from the [survey pair library](../api/bm_survey_pair.html). The board owns the canvas and fonts. The widget owns the observations and reuses its comparison buffers.
+
+```blood
+fn study(move series:bm_survey_pair.Series) -> bm_history_view.Study fails {bm_survey_pair.Issue} {
+    let widget=bm_history_view.Study.new(move series,200)?
+    widget.model.view=.Change
+    move widget
+}
+
+fn draw_study(mut widget:bm_history_view.Study,mut board:bm_surface.Board,
+              now:f64,reduced:bool) {
+    let _=widget.tick(now,reduced)
+    let area=board.bounds()
+    board.begin()
+    widget.draw(mut board,area)
+}
+```
+
+Route board events as for `Station` above. This example uses targets 200 through 207. For two widgets on one board, call `begin()` once and pass each widget its own rectangle. Use `widget.model` to read the same pair and probe that the controls display. Call `widget.model.dates(a,b)` to change the pair without resetting the camera.
+
+- **Play tour** or **T** starts the walkthrough. The dome visits the 26 surveys after the baseline. The Sentinel tour compares strict and standard coverage. A local series uses its own pair and probe. Space pauses, Left and Right step, and Escape restores the prior view. Use `widget.end_tour(false)` to keep the current view.
+- Outside a tour, **1**, **2** and **3** select Wipe, Change or B alone. **P** switches between orbit and plan on terrain, or toggles snow labels on classified imagery. **C** toggles contours, **R** toggles the section line and **Q** switches the scene mask. **I** opens measurements on small screens.
+- Drag across the row profile or use the arrow keys on the map to move the probe. Shift increases the step to ten samples. Tab to a threshold or divider to adjust it with arrows. Brackets move B through time. Hold Shift to move A. Date playback requires three or more observations.
+
+### Restore a shared view
+
+The workbenches also accept links from the hosted examples. Parse the query with `bm_history_view.Address.parse(text)`. Its `example` field selects the dome, Sentinel, Cascade or the local import panel. Load that dataset first, then call `widget.model.restore_link(address)` before drawing. Use `widget.model.query()` to copy the resulting selection. For example, [this camera link](../web_history_studio/?mode=2&a=2025-07-24&b=2025-10-09&tag=CAM-202&separate=1) retains the tag across two construction stages.
+
+A shared link stores the comparison, sample or placement, view and applicable display controls. Orbit and magnification stay with the local viewer. An imported survey or plan always yields `?mode=3`. It keeps its files, locations, labels, dates and external addresses private.
+
+### Export the active comparison
+
+Call the widget's `plate` method with the same board used for drawing. It paints a separate 16:9 canvas at full detail. The interactive canvas, hover, controls and tour stay in place. A plate shows the selected dates, probe or placement, section and credit, with the timeline along the foot of the page.
+
+```blood
+fn print_comparison(widget:bm_history_view.Study,mut board:bm_surface.Board) -> Option<Vec<u8>> {
+    let page=widget.plate(mut board)?
+    .Some(page.into_pdf_at(240))
+}
+```
+
+The default 3840 × 2160 canvas makes a borderless 16 × 9 inch page at 240 pixels per inch. For a PNG, use `page.into_png(240)`. A custom width must be divisible by 16 and between 960 and 3840 inclusive. A plan comparison uses `station.plate(mut board)`. To collect several plates, push each canvas into a [Book](../api/bm_folio.html) with `book.push(move page)`. Call `book.finish_at(240)` to preserve each page’s dimensions or `book.finish()` to centre each image on portrait A3.
+
+| Data | Raster `widget.model` | Plan `station.model` |
+| --- | --- | --- |
+| Measurement report | `report()` | `report()` |
+| Whole series | `history_csv()` at the probe | `history_csv()` for each revision |
+| Selected pair | `section_csv()` along the probe row | `placements_csv()` by device tag |
+
+The report returns a version 1 JSON string. Each table returns UTF-8 bytes with a header and CRLF rows. Missing readings stay null in JSON and blank in CSV. A placement uses calibrated coordinates in metres and heading in radians even when the drawing is rotated or floors are separated for inspection. Local paths and request URLs stay out of the report. A title or credit you supply is visible to the recipient.
+
+### Draw a measured surface or photograph
+
+[Survey](../api/bm_history_view.html) accepts the same series from `dome`, `sentinel`, `Series.registered` or `Registration.finish`. Use [Depth](../api/bm_relief.html) once per canvas and reuse it across frames. The following draws the last observation against the first, with an area for the rest of the application outside the view.
+
+```blood
+fn field(move series:bm_survey_pair.Series) -> bm_history_view.Survey fails {bm_survey_pair.Issue} {
+    let view=bm_history_view.Survey.new(move series)?
+    let last=view.interval().length-1
+    let _=view.dates(0,last)
+    view.view=.Change
+    move view
+}
+
+fn render(view:bm_history_view.Survey,mut canvas:bm_folio.Canvas,
+          mut depth:bm_relief.Depth,dragging:bool) -> bool {
+    let area=bm_folio.rect(16.0,32.0,800.0,540.0)
+    let .Some(f)=view.camera(area) else {return false}
+    view.draw(mut canvas,mut depth,f,1.0,dragging)
+}
+```
+
+- Pass the frame and the pointer in canvas pixels to `view.pick`. Use `view.read()` for the probe and `view.track()` for the timeline. The camera fits the union of all dates, so neither the position nor the scale jumps when coverage changes.
+- `view.view` accepts `.Wipe`, `.Change` or `.Single`. The wipe tests the date visible at the cursor. In plan view a gap can be selected to inspect the other dates. In 3D a ray passes through missing triangles and ignores sidewalls.
+- For heights, call `view.band(metres)` to change the coloured areas. Elevation, volume and contour spacing stay in survey units even when `view.scale.gain` compresses a very steep field. Use `dragging=false` for a settled frame or export.
+- For photographs, the trace is display luma. The change value is RGB distance. On a classified series, set `view.snow=true` to compare snow and ice. `view.quality(.Strict)` omits terrain shadow and unclassified pixels. Call `view.quality(.Standard)` to restore them.
+
 ## Rebuild and verify
 
 Run the following from the repository root. The source cache should live outside the checkout. The first two commands fetch the [USGS elevation archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges. They require Node 24, curl and unzip. The browser checks use the [temporary Playwright installation](industrial-components.md).
@@ -145,7 +329,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_blueprint_view bm_relief --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```

@@ -11,6 +11,21 @@ namespace bm_surface
 //     }
 //
 // The loader looks at which names exist, so export only what the page implements.
+// A page for several fingers exports `contact` too, with the body of `pointer`.
+//
+// A page that keeps its own pixels can lend them to the browser and save a copy.
+// It implements `draw` and `pixels` instead of `frame`, and exports `present`:
+//
+//     extern service Screen { fn show(pixels: [u8]) = "blood_present_rgba" }
+//
+//     @export("present")
+//     pub fn present(id: u64, seconds: f64, reduced: bool, audio: f64, utc: f64) -> bool {
+//         bm_surface.Host.present<Studio>(id, seconds, reduced, audio, utc) { px =>
+//             provide { Screen } { Screen.show(px) }
+//         }
+//     }
+//
+// That import only links for the browser, so keep the export in a package of its own.
 // State lives behind a typed handle. A stale or mismatched handle does nothing.
 
 // Every event is a struct whose fields have defaults, so a new field breaks no page.
@@ -69,8 +84,16 @@ pub trait Surface {
     fn resize(mut s: Self, w: u64, h: u64, density: f64) -> bool
     fn pointer(mut s: Self, e: Pointer)
     fn key(mut s: Self, e: Key)
+
     /// Draw RGBA8 pixels into `out`. Returns false if nothing changed or the size is wrong.
-    fn frame(mut s: Self, t: Tick, mut out: [u8]) -> bool
+    /// Write this, or `draw` and `pixels`.
+    fn frame(mut s: Self, t: Tick, mut out: [u8]) -> bool {
+        Surface.pixels<Self>(s).len == out.len && Surface.draw<Self>(mut s, t) && copy_frame(Surface.pixels<Self>(s), mut out)
+    }
+    /// Draw into the page's own RGBA8 pixels. Returns false if nothing changed.
+    fn draw(mut s: Self, t: Tick) -> bool { false }
+    /// The page's own pixels.
+    fn pixels(s: Self) -> [u8] { [] }
 
     fn wheel(mut s: Self, e: Wheel) { }
     /// A key came up. An empty `name` means every key is up. Pages that only act on a press can ignore it.
@@ -98,6 +121,13 @@ pub trait Surface {
     fn audio_fail(mut s: Self) { }
     /// Fill the left half of `planes`, then the right, with 48 kHz samples due `delay` seconds after the frame.
     fn mix(mut s: Self, delay: f64, mut planes: [f32]) -> bool { false }
+
+    /// Write the next message for the audio thread. Returns its length, or 0 for nothing.
+    fn audio_events(mut s: Self, mut out: [u8]) -> u32 { 0u32 }
+    /// The audio thread's report, and the seconds until its sound is heard.
+    fn audio_played(mut s: Self, latency: f64, data: [u8]) { }
+    /// The audio thread could not start (0), is ready (1) or stopped (2). `text` says why.
+    fn audio_event(mut s: Self, kind: u32, text: str) { }
 }
 
 /// Copy finished pixels to the browser if the sizes agree.
@@ -178,6 +208,17 @@ pub fn Host.frame<T: Surface + std.Storable>(id: u64, seconds: f64, reduced: boo
     changed
 }
 
+/// Draw, and pass the page's own pixels to `show` if they changed. `show` must not keep them.
+/// Inlined, because only then may `show` call the browser.
+@inline
+pub fn Host.present<T: Surface + std.Storable>(id: u64, seconds: f64, reduced: bool, audio: f64, utc: f64, show: [u8] -> ()) -> bool {
+    let .Some(page) = std.hot.try_box_take<T>(id) else { return false }
+    let changed = Surface.draw<T>(mut page, Tick { seconds, reduced, audio, utc })
+    if changed { show(Surface.pixels<T>(page)) }
+    std.hot.box_put(id, move page)
+    changed
+}
+
 pub fn Host.announce<T: Surface + std.Storable>(id: u64, mut out: [u8]) -> u32 {
     let text = std.hot.try_with_box_mut<T, str>(id) { s => Surface.caption<T>(mut s) } ?? ""
     copy_text(text, mut out)
@@ -215,4 +256,19 @@ pub fn Host.mix<T: Surface + std.Storable>(id: u64, delay: f64, mut planes: [f32
     let ok = Surface.mix<T>(mut page, delay, mut planes)
     std.hot.box_put(id, move page)
     ok
+}
+
+pub fn Host.audio_events<T: Surface + std.Storable>(id: u64, mut out: [u8]) -> u32 {
+    let .Some(page) = std.hot.try_box_take<T>(id) else { return 0u32 }
+    let n = Surface.audio_events<T>(mut page, mut out)
+    std.hot.box_put(id, move page)
+    n
+}
+
+pub fn Host.audio_played<T: Surface + std.Storable>(id: u64, latency: f64, data: [u8]) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.audio_played<T>(mut s, latency, data) }
+}
+
+pub fn Host.audio_event<T: Surface + std.Storable>(id: u64, kind: u32, text: [u8]) {
+    let _ = std.hot.try_with_box_mut<T, ()>(id) { s => Surface.audio_event<T>(mut s, kind, std.text.from_utf8_lossy(text)) }
 }

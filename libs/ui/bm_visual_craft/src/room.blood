@@ -16,9 +16,11 @@ const STEP: u32 = 9u32
 const PICTURE: u32 = 10u32
 
 const GROUPS: [str; 4] = ["Forms", "Elements", "Figures", "Signs"]
+/// The first study id of each group. The last group takes all that follow.
+const STARTS: [u32; 4] = [0u32, 15u32, 30u32, 45u32]
 
-/// A still opens here, where every study has something to show.
-const OPENING: f64 = 2.0
+/// The page's file slot with the stored picture. It is fetched only when it has to be shown.
+const STILL: u32 = 3u32
 /// Frames drawn after a change while paused, so that layers which read themselves settle.
 const SETTLE: u32 = 6u32
 /// Times a lost device is asked for again before the processor takes over.
@@ -63,11 +65,11 @@ pub struct Room {
     priv format: str = ""
     priv reason: str = ""
     priv losses: u32 = 0u32
-    priv picture: Option<Built> = .None
+    priv work: Option<Work> = .None
+    /// The study that work belongs to.
+    priv built: u64 = 0u64
     priv plan: str = ""
     priv order: str = ""
-    priv uniforms: Vec<u8> = []
-    priv frame: u64 = 0u64
     priv settle: u32 = 0u32
     /// Where the stage was last told to be.
     priv spot: str = ""
@@ -77,6 +79,9 @@ pub struct Room {
     priv soft_size: [u32; 2] = [0u32, 0u32]
     priv soft_from: f64 = -1.0
     priv soft_wait: f64 = 0.0
+    /// The stored picture, and whether the page has answered.
+    priv still: Option<bm_drape.Print> = .None
+    priv still_asked: bool = false
     // Input
     priv dirty: bool = true
     priv list: bool = false
@@ -88,17 +93,16 @@ pub struct Room {
     priv message: str = ""
 }
 
-struct Built { of: bm_gpu_plan.Picture, look: bm_gpu_plan.Look, width: u32, height: u32 }
-
-/// Fonts are the heading, body and mono files, in that order.
+/// Fonts are the heading, body and mono files, in that order. A slot after them is for `supply`.
 pub fn Room.load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str = "") -> Room fails { bm_folio.AssetError } {
-    if files.len != 3u64 { fail bm_folio.AssetError { asset: "files", reason: "Expected three fonts." } }
+    if files.len < 3u64 { fail bm_folio.AssetError { asset: "files", reason: "Expected three fonts." } }
     let .Some(c) = bm_folio.Canvas.new(w, h) else { fail bm_folio.AssetError { asset: "canvas", reason: "Cannot draw ${w} by ${h} pixels." } }
     let fonts = bm_folio.Type.from_files(files[0], files[1], files[2])?
     let entries = catalogue()
     let dials: Vec<[f64; 3]> = []
     for e in entries { dials.push(first(e)) }
-    let r = Room { board: bm_surface.Board.new(move c, move fonts, density), entries: move entries, dials: move dials, pace: Pace.new(59u64), from: bm_folio.pt(0.0, 0.0) }
+    let count = entries.len()
+    let r = Room { board: bm_surface.Board.new(move c, move fonts, density), entries: move entries, dials: move dials, pace: Pace.new(count), from: bm_folio.pt(0.0, 0.0) }
     r.route(query)
     move r
 }
@@ -146,7 +150,7 @@ pub fn Room.route(mut r: Room, query: str) {
             _ => {}
         }
     }
-    if r.engine != .Software && r.picture.is_some() && before == (r.at, r.pixels()) { r.change() } else { r.rebuild() }
+    if r.engine != .Software && r.work.is_some() && before == (r.at, r.pixels()) { r.change() } else { r.rebuild() }
 }
 
 fn Room.set(mut r: Room, dial: u64, value: Option<f64>) {
@@ -198,7 +202,7 @@ fn Room.target(r: Room) -> (u32, u32) {
     let full = box.h * k
     let share = e.size.0.to_f64() / e.size.1.to_f64()
     let high = if r.large { std.f64.max(full, e.large.1.to_f64()) }
-        else if !r.playing { full }
+        else if !r.playing || e.fixed { full }
         else { std.f64.min(full, (r.pace.pixels(r.at, e.size) / share).sqrt()) }
     let tall = std.f64.max(64.0, std.f64.min(2048.0, high))
     ((tall * share + 0.5).floor().to_u32(), (tall + 0.5).floor().to_u32())
@@ -207,27 +211,26 @@ fn Room.target(r: Room) -> (u32, u32) {
 /// Describe the current study to the stage, at the current size.
 fn Room.rebuild(mut r: Room, hide: bool = true) {
     r.change()
-    r.picture = .None
+    let before = std.mem.take(mut r.work)
+    let same = r.built == r.at
+    r.built = r.at
     r.order = ""
     if r.engine == .Software || r.format.is_empty() { return }
-    let .Some(scene) = study_scene(r.entries[r.at].id) else { return }
     let (w, h) = r.target()
-    let of = scene.plan(w, h, r.format, "../components/")
-    of.plan.hide = hide
+    let .Some(work) = Work.open(r.entries[r.at].id, w, h, r.format, hide) else { return }
     r.pace.restart()
-    if of.plan.faults().len > 0u64 { r.fall_back("Bad plan, ${of.plan.faults()[0]}"); return }
-    r.plan = of.plan.json()
-    r.picture = .Some(Built { of: move of, look: scene.look, width: w, height: h })
+    if work.fault() is .Some(text) { r.fall_back("Bad plan, ${text}"); return }
+    r.plan = work.plan_json()
+    r.work = .Some(if same && before is .Some(old) { Work.resume(move work, old) } else { move work })
     r.engine = .Building
     r.spot = ""
-    r.frame = 0u64
 }
 
 pub fn Room.select(mut r: Room, at: u64) {
     if at >= r.entries.len() || at == r.at { return }
     r.at = at
     r.list = false
-    r.seconds = if r.quiet { OPENING } else { 0.0 }
+    r.seconds = if r.quiet { r.entries[r.at].opening } else { 0.0 }
     if r.quiet { r.playing = false }
     r.message = ""
     r.rebuild()
@@ -236,7 +239,7 @@ pub fn Room.select(mut r: Room, at: u64) {
 
 fn Room.say(mut r: Room) {
     let e = r.entries[r.at]
-    r.spoken = "Study ${e.number}, ${e.name}. ${e.caption} ${if r.playing { "Playing" } else { "Paused" }}."
+    r.spoken = "Study ${e.number}, ${e.name}. ${e.caption} ${if r.holds_still() { "A still picture" } else if r.playing { "Playing" } else { "Paused" }}."
 }
 
 fn Room.toggle(mut r: Room) {
@@ -247,7 +250,7 @@ fn Room.toggle(mut r: Room) {
 
 fn Room.reset(mut r: Room) {
     r.dials[r.at] = first(r.entries[r.at])
-    r.seconds = if r.quiet { OPENING } else { 0.0 }
+    r.seconds = if r.quiet { r.entries[r.at].opening } else { 0.0 }
     r.change()
     r.spoken = "Dials reset"
 }
@@ -301,7 +304,7 @@ pub fn Room.signal(mut r: Room, s: Signal, text: str) -> bool {
         .Lost => {
             r.losses += 1u32
             r.format = ""
-            r.picture = .None
+            r.work = .None
             if r.losses > RETRIES { r.fall_back("The GPU stopped"); return false }
             if r.engine != .Software { r.engine = .Waiting }
             r.dirty = true
@@ -316,7 +319,7 @@ pub fn Room.signal(mut r: Room, s: Signal, text: str) -> bool {
 fn Room.fall_back(mut r: Room, reason: str) {
     r.engine = .Software
     r.reason = reason.clone()
-    r.picture = .None
+    r.work = .None
     r.plan = ""
     r.order = ""
     r.saving = false
@@ -327,9 +330,9 @@ fn Room.fall_back(mut r: Room, reason: str) {
 /// no longer fits its place or its time is planned again here, once the window has come to rest.
 pub fn Room.plan_size(mut r: Room, ratio: f64) -> u64 {
     if std.f64.is_finite(ratio) && ratio > 0.0 { r.ratio = ratio }
-    if r.engine == .Running && r.picture is .Some(p) && !r.saving {
+    if r.engine == .Running && r.work is .Some(work) && !r.saving {
         let (w, h) = r.target()
-        let off = (h.to_f64() / p.height.to_f64() - 1.0).abs()
+        let off = (h.to_f64() / work.size().1.to_f64() - 1.0).abs()
         if off < 0.04 { r.late = -1.0 }
         else if r.late < 0.0 { r.late = r.last }
         else if r.last - r.late > 0.2 { r.late = -1.0; r.rebuild(false) }
@@ -339,16 +342,18 @@ pub fn Room.plan_size(mut r: Room, ratio: f64) -> u64 {
 
 /// How long the GPU took over a frame, in milliseconds.
 pub fn Room.timed(mut r: Room, ms: f64) {
-    if r.engine != .Running || !r.playing || r.large || r.size.is_some() { return }
-    if r.picture is .Some(p) { r.pace.note(r.at, ms, p.width.to_f64() * p.height.to_f64()) }
+    if r.engine != .Running || !r.playing || r.large || r.size.is_some() || r.entries[r.at].fixed { return }
+    if r.work is .Some(work) {
+        let (w, h) = work.size()
+        r.pace.note(r.at, ms, w.to_f64() * h.to_f64())
+    }
 }
 
 pub fn Room.take_plan(mut r: Room) -> str { std.mem.take(mut r.plan) }
 
-/// Bytes of a buffer: slot 0 is the frame's uniforms, the rest belong to the plan.
+/// Bytes of a buffer, for the frame or the plan.
 pub fn Room.bytes(r: Room, slot: u32, mut out: [u8]) -> u64 {
-    if slot == 0u32 { return if out.len == r.uniforms.len() { std.slice.copy_bytes(mut out, r.uniforms) } else { 0u64 } }
-    if r.picture is .Some(p) { p.of.plan.bytes(slot, mut out) } else { 0u64 }
+    if r.work is .Some(w) { w.bytes(slot, mut out) } else { 0u64 }
 }
 
 /// The next frame for the stage. Empty while nothing moves.
@@ -368,26 +373,19 @@ fn Room.compose(mut r: Room) -> str {
     if r.engine != .Running || !r.shown { return "" }
     let area: Option<bm_gpu_plan.Place> = if r.list { .None } else { .Some(r.place()) }
     let spot = bm_gpu_plan.Frame { place: area }.json()
-    let moving = r.playing || r.settle > 0u32
+    let late = if r.work is .Some(w) { w.behind(r.seconds) } else { false }
+    let moving = r.playing || r.settle > 0u32 || late
     if !moving && spot == r.spot { return "" }
-    r.spot = spot
-    let .Some(p) = r.picture else { return "" }
-    let f = bm_gpu_plan.Frame { place: area }
-    if moving {
-        let d = r.dials[r.at]
-        r.uniforms = p.look.uniforms(r.seconds.to_f32(), p.width, p.height, std.f64.min(2.0, r.board.density).to_f32(),
-            d[0].to_f32(), d[1].to_f32(), d[2].to_f32(), r.entries[r.at].id.to_f32())
-        f.writes.push(bm_gpu_plan.Write { to: p.of.uniforms, size: r.uniforms.len() })
-        f.run = p.of.run(r.frame, r.saving)
-        if r.saving {
-            f.read = .Some(p.of.copy)
-            f.width = p.width
-            f.height = p.height
-            r.saving = false
-        }
-        r.frame += 1u64
-        if r.settle > 0u32 { r.settle -= 1u32 }
-    }
+    r.spot = spot.clone()
+    if !moving { return spot }
+    let .Some(work) = std.mem.take(mut r.work) else { return "" }
+    let (next, f) = Work.frame(move work, View { seconds: r.seconds, playing: r.playing, turned: r.settle > 0u32, saving: r.saving,
+        density: r.board.density, dials: r.dials[r.at] })
+    r.work = .Some(move next)
+    f.place = area
+    // A study that is still catching up delivers the saved picture later.
+    if f.read.is_some() { r.saving = false }
+    if r.settle > 0u32 { r.settle -= 1u32 }
     f.json()
 }
 
@@ -397,7 +395,7 @@ pub fn Room.step(mut r: Room, now: f64, reduced: bool) -> bool {
         r.quiet = reduced
         if reduced && r.playing {
             r.playing = false
-            if r.seconds < OPENING { r.seconds = OPENING }
+            r.seconds = std.f64.max(r.seconds, r.entries[r.at].opening)
             r.change()
         }
     }
@@ -423,6 +421,7 @@ fn Room.soften(mut r: Room, now: f64, gap: f64) -> bool {
         if !r.playing || now - r.soft_from < r.soft_wait { return false }
     }
     let e = r.entries[r.at]
+    if e.still { return r.soften_still(now) }
     let .Some(kind) = study_kind(e.id) else { return false }
     let (w, h) = r.pixels()
     let shrink = std.f64.min(1.0, (150000.0 / (w.to_f64() * h.to_f64())).sqrt())
@@ -433,6 +432,38 @@ fn Room.soften(mut r: Room, now: f64, gap: f64) -> bool {
     r.soft_from = now
     r.soft_wait = -1.0
     true
+}
+
+/// Draw the stored picture once. The size is whole pixels to a dot.
+fn Room.soften_still(mut r: Room, now: f64) -> bool {
+    if r.soft_from >= 0.0 { return false }
+    r.soft_size = [0u32, 0u32]
+    let .Some(p) = r.still else { return false }
+    let k = r.pixels().0.to_u64() / p.dots_x
+    r.soft = p.draw(std.num.max(k, 1u64))
+    r.soft_size = [(p.dots_x * std.num.max(k, 1u64)).to_u32(), (p.dots_y * std.num.max(k, 1u64)).to_u32()]
+    r.soft_from = now
+    // Words belong on top of it.
+    r.dirty = true
+    true
+}
+
+/// True while the study on show is a stored picture.
+fn Room.holds_still(r: Room) -> bool { r.engine == .Software && r.entries[r.at].still }
+
+/// Files the page should fetch now, one bit for each slot.
+pub fn Room.want_files(r: Room) -> u32 { if r.holds_still() && !r.still_asked { 1u32 << STILL } else { 0u32 } }
+
+/// A fetched file. It is empty if the page could not get it.
+pub fn Room.supply(mut r: Room, slot: u32, data: [u8]) -> bool {
+    if slot != STILL { return false }
+    r.still_asked = true
+    let s = bm_drape.Setup {}
+    let radii = try { std.compress.gzip.decompress(data, 1048576u64)? } catch { _ => [] }
+    let ok = radii.len() == s.dots_x * s.dots_y
+    if ok { r.still = .Some(bm_drape.Print { dots_x: s.dots_x, dots_y: s.dots_y, radii: move radii }) }
+    r.change()
+    ok
 }
 
 pub fn Room.resize(mut r: Room, w: u64, h: u64, density: f64) -> bool {
@@ -448,7 +479,11 @@ pub fn Room.announcement(r: Room) -> str { r.spoken.clone() }
 /// The group of the current study, 0 to 3.
 pub fn Room.group(r: Room) -> u64 { group_of(r.entries[r.at].id) }
 
-fn group_of(id: u32) -> u64 { std.num.min(3u32, id / 15u32).to_u64() }
+fn group_of(id: u32) -> u64 {
+    let g = 0u64
+    for i in 0u64..4u64 { if id >= STARTS[i] { g = i } }
+    g
+}
 
 /// Rows of a group: the first and the one after the last.
 fn Room.rows(r: Room, group: u64) -> (u64, u64) {
@@ -461,4 +496,14 @@ fn Room.rows(r: Room, group: u64) -> (u64, u64) {
         }
     }
     (from, to)
+}
+
+/// Rows of the longest group.
+fn Room.longest(r: Room) -> u64 {
+    let most = 1u64
+    for g in 0u64..GROUPS.len() {
+        let (from, to) = r.rows(g)
+        if to > from { most = std.num.max(most, to - from) }
+    }
+    most
 }

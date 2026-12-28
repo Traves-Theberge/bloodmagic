@@ -98,7 +98,7 @@ function resolveStudyWgsl(studyId) {
   const pad = String(studyId + 1).padStart(2, "0");
   const found = fs.readdirSync(VC_DIR).find((f) => f.startsWith(`study_${pad}_`) && f.endsWith(".wgsl"));
   if (found) return path.join(VC_DIR, found);
-  throw new Error(`Could not resolve WGSL file for study_id=${studyId}`);
+  return null; // The study brings its own plan; its shaders are text in Blood and have their own tests.
 }
 
 function findChrome(override) {
@@ -330,9 +330,9 @@ async function main() {
   fs.mkdirSync(outDir, { recursive: true });
 
   const wgslPath = resolveStudyWgsl(opts.study);
-  const slug = path.basename(wgslPath, ".wgsl");
-  const lintRes = runBloodTool(["--lint-wgsl", wgslPath]);
-  if (lintRes.status !== 0) {
+  const slug = wgslPath ? path.basename(wgslPath, ".wgsl") : `study_${String(opts.study + 1).padStart(2, "0")}`;
+  const lintRes = wgslPath && runBloodTool(["--lint-wgsl", wgslPath]);
+  if (lintRes && lintRes.status !== 0) {
     if (lintRes.stderr) process.stderr.write(lintRes.stderr);
     throw new Error(`WGSL reserved-word lint failed (exit ${lintRes.status ?? 1})`);
   }

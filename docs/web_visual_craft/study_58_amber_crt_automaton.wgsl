@@ -14,6 +14,8 @@ struct StageUniforms {
 @group(0) @binding(3) var md_map0: texture_2d<f32>; // height, ao, curv, rough
 @group(0) @binding(4) var md_map1: texture_2d<f32>; // nx, ny, aniso, grain
 
+@group(0) @binding(5) var soft: texture_2d<f32>; // the small pass: distance, occlusion, two shadows
+
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -202,7 +204,8 @@ fn sd_cyl_z(p: vec3<f32>, h: f32, r: f32) -> f32 {
   return min(max(d.x, d.y), 0.0) + length(max(d, vec2<f32>(0.0)));
 }
 
-// Nearest surface found so far. Parts that cannot be nearer are skipped, which leaves the picture the same.
+// Nearest surface found so far. Parts that cannot be nearer are skipped, which leaves the picture
+// the same. It starts from what the caller knows: a distance grows no faster than the point moves.
 var<private> nearest: f32 = 1e5;
 
 fn beyond(p: vec3<f32>, low: vec3<f32>, high: vec3<f32>) -> bool {
@@ -230,7 +233,7 @@ fn sd_hose(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, sag: vec3<f32>, r: f32, fre
 fn map_head(p: vec3<f32>, po: Pose) -> Hit {
   let q = world_to_head(p, po);
   let bb = sd_box(q - vec3<f32>(0.06, 0.08, -0.04), vec3<f32>(0.50, 0.54, 0.44));
-  if (bb > 0.25) { return Hit(bb + 0.08, MAT_CASING); }
+  if (bb > min(0.25, nearest)) { return Hit(bb + 0.08, MAT_CASING); }
 
   let taper = 1.0 + clamp((-q.z - 0.06) * 0.28, 0.0, 0.16);
   let qt = vec3<f32>(q.x * taper, q.y * taper, q.z);
@@ -336,7 +339,7 @@ fn kb_key_press(gx: f32, gz: f32, t: f32) -> f32 {
 fn map_keyboard_and_hands(p: vec3<f32>, po: Pose) -> Hit {
   let q = world_to_kb(p, po);
   let bb = sd_box(q - vec3<f32>(0.0, 0.03, 0.0), vec3<f32>(0.62, 0.24, 0.34));
-  if (bb > 0.24) { return Hit(bb + 0.08, MAT_CASING); }
+  if (bb > min(0.24, nearest)) { return Hit(bb + 0.08, MAT_CASING); }
 
   // Grounded wedge industrial mechanical keyboard deck with beveled metal frame & rubber feet!
   let body = sd_rbox(q, vec3<f32>(0.312, 0.034, 0.138), 0.008);
@@ -430,6 +433,7 @@ fn map_body_and_cables(p: vec3<f32>, po: Pose) -> Hit {
   let l_sh = vec3<f32>(-0.26, 0.02, -0.06);
   let r_sh = vec3<f32>(0.28, 0.04, -0.06);
 
+  if (!beyond(p, vec3<f32>(-0.46, -0.60, -0.36), vec3<f32>(0.48, 0.26, 0.13))) {
   // Armored chest housing + beveled sternum plate + angled matte-gunmetal rib flanks & shoulder bevels.
   let chest = sd_rbox(p - vec3<f32>(0.01, -0.26, -0.15), vec3<f32>(0.21, 0.29, 0.16), 0.022);
   let chest_p = sd_rbox(p - vec3<f32>(0.01, -0.34, 0.03), vec3<f32>(0.165, 0.13, 0.022), 0.008);
@@ -474,29 +478,36 @@ fn map_body_and_cables(p: vec3<f32>, po: Pose) -> Hit {
     res = hmin(res, Hit(length(bp) - 0.008, MAT_BRASS));
   }
 
+  nearest = min(nearest, res.d);
+  }
+
   // Jointed HARD-SURFACE MATTE-GUNMETAL MECHANICAL SERVO ARMS (dual struts + hydraulic pistons + brass hinge drums!).
   // Left arm: shoulder drum -> dual upper struts -> elbow drum -> tapered forearm chassis -> piston -> wrist gimbal.
-  let l_sh_d = sd_cyl_z(p - l_sh, 0.048, 0.058);
-  let l_el_d = sd_cyl_z(p - l_elbow, 0.046, 0.048);
-  let l_u1 = sd_orbox(p, l_sh + vec3<f32>(0.0, 0.025, 0.02), l_elbow + vec3<f32>(0.0, 0.02, 0.015), 0.024, 0.024, 0.005);
-  let l_u2 = sd_cap(p, l_sh + vec3<f32>(0.01, -0.025, -0.02), l_elbow + vec3<f32>(0.01, -0.02, -0.015), 0.018);
-  let l_f1 = sd_orbox(p, l_elbow, lw, 0.032, 0.026, 0.006);
-  let l_fp = sd_cap(p, l_elbow + vec3<f32>(0.015, 0.042, 0.015), lw + vec3<f32>(0.01, 0.030, 0.01), 0.010);
-  // Right arm: symmetric hard-surface servo frame clearing keyboard cleanly!
-  let r_sh_d = sd_cyl_z(p - r_sh, 0.048, 0.060);
-  let r_el_d = sd_cyl_z(p - r_elbow, 0.046, 0.050);
-  let r_u1 = sd_orbox(p, r_sh + vec3<f32>(0.0, 0.025, 0.02), r_elbow + vec3<f32>(0.0, 0.02, 0.015), 0.026, 0.024, 0.005);
-  let r_u2 = sd_cap(p, r_sh + vec3<f32>(-0.01, -0.025, -0.02), r_elbow + vec3<f32>(-0.01, -0.02, -0.015), 0.018);
-  let r_f1 = sd_orbox(p, r_elbow, rw, 0.032, 0.026, 0.006);
-  let r_fp = sd_cap(p, r_elbow + vec3<f32>(-0.015, 0.042, 0.015), rw + vec3<f32>(-0.01, 0.030, 0.01), 0.010);
-  res = hmin(res, Hit(min(min(l_sh_d, l_el_d), min(r_sh_d, r_el_d)), MAT_GUNMETAL));
-  res = hmin(res, Hit(min(min(l_u1, l_f1), min(r_u1, r_f1)), MAT_GUNMETAL));
-  res = hmin(res, Hit(min(min(l_u2, r_u2), min(l_fp, r_fp)), MAT_BRASS));
-
-  // Inner forearm armor casing shields.
-  let l_shield = sd_orbox(p, mix(l_elbow, lw, 0.16), mix(l_elbow, lw, 0.72), 0.038, 0.014, 0.004);
-  let r_shield = sd_orbox(p, mix(r_elbow, rw, 0.16), mix(r_elbow, rw, 0.72), 0.038, 0.014, 0.004);
-  res = hmin(res, Hit(min(l_shield, r_shield), MAT_CASING));
+  let pad = vec3<f32>(0.075);
+  if (!beyond(p, min(min(l_sh, l_elbow), lw) - pad, max(max(l_sh, l_elbow), lw) + pad)) {
+    let drums = min(sd_cyl_z(p - l_sh, 0.048, 0.058), sd_cyl_z(p - l_elbow, 0.046, 0.048));
+    let strut = sd_orbox(p, l_sh + vec3<f32>(0.0, 0.025, 0.02), l_elbow + vec3<f32>(0.0, 0.02, 0.015), 0.024, 0.024, 0.005);
+    let rod = sd_cap(p, l_sh + vec3<f32>(0.01, -0.025, -0.02), l_elbow + vec3<f32>(0.01, -0.02, -0.015), 0.018);
+    let fore = sd_orbox(p, l_elbow, lw, 0.032, 0.026, 0.006);
+    let piston = sd_cap(p, l_elbow + vec3<f32>(0.015, 0.042, 0.015), lw + vec3<f32>(0.01, 0.030, 0.01), 0.010);
+    let shield = sd_orbox(p, mix(l_elbow, lw, 0.16), mix(l_elbow, lw, 0.72), 0.038, 0.014, 0.004);
+    res = hmin(res, Hit(min(drums, min(strut, fore)), MAT_GUNMETAL));
+    res = hmin(res, Hit(min(rod, piston), MAT_BRASS));
+    res = hmin(res, Hit(shield, MAT_CASING));
+    nearest = min(nearest, res.d);
+  }
+  if (!beyond(p, min(min(r_sh, r_elbow), rw) - pad, max(max(r_sh, r_elbow), rw) + pad)) {
+    let drums = min(sd_cyl_z(p - r_sh, 0.048, 0.060), sd_cyl_z(p - r_elbow, 0.046, 0.050));
+    let strut = sd_orbox(p, r_sh + vec3<f32>(0.0, 0.025, 0.02), r_elbow + vec3<f32>(0.0, 0.02, 0.015), 0.026, 0.024, 0.005);
+    let rod = sd_cap(p, r_sh + vec3<f32>(-0.01, -0.025, -0.02), r_elbow + vec3<f32>(-0.01, -0.02, -0.015), 0.018);
+    let fore = sd_orbox(p, r_elbow, rw, 0.032, 0.026, 0.006);
+    let piston = sd_cap(p, r_elbow + vec3<f32>(-0.015, 0.042, 0.015), rw + vec3<f32>(-0.01, 0.030, 0.01), 0.010);
+    let shield = sd_orbox(p, mix(r_elbow, rw, 0.16), mix(r_elbow, rw, 0.72), 0.038, 0.014, 0.004);
+    res = hmin(res, Hit(min(drums, min(strut, fore)), MAT_GUNMETAL));
+    res = hmin(res, Hit(min(rod, piston), MAT_BRASS));
+    res = hmin(res, Hit(shield, MAT_CASING));
+    nearest = min(nearest, res.d);
+  }
 
   // Mechanical neck servo spine & twin piston rods under chin.
   let spine = sd_cap(p, vec3<f32>(0.01, 0.25, -0.01), vec3<f32>(0.01, -0.02, -0.01), 0.044);
@@ -552,10 +563,10 @@ fn map_env(p: vec3<f32>, po: Pose) -> Hit {
   return res;
 }
 
-fn map_scene(p: vec3<f32>, po: Pose) -> Hit {
+fn map_within(p: vec3<f32>, po: Pose, limit: f32) -> Hit {
   // The room is cheapest, so it sets the first bound.
   let room = map_env(p, po);
-  nearest = room.d;
+  nearest = min(limit, room.d);
   let head = map_head(p, po);
   nearest = min(nearest, head.d);
   let keys = map_keyboard_and_hands(p, po);
@@ -566,10 +577,10 @@ fn map_scene(p: vec3<f32>, po: Pose) -> Hit {
 fn calc_normal(p: vec3<f32>, po: Pose) -> vec3<f32> {
   let e = vec2<f32>(0.0011, -0.0011);
   return bm_safe_norm(
-    e.xyy * map_scene(p + e.xyy, po).d +
-    e.yyx * map_scene(p + e.yyx, po).d +
-    e.yxy * map_scene(p + e.yxy, po).d +
-    e.xxx * map_scene(p + e.xxx, po).d
+    e.xyy * map_within(p + e.xyy, po, 0.012).d +
+    e.yyx * map_within(p + e.yyx, po, 0.012).d +
+    e.yxy * map_within(p + e.yxy, po, 0.012).d +
+    e.xxx * map_within(p + e.xxx, po, 0.012).d
   );
 }
 
@@ -578,7 +589,7 @@ fn calc_ao(p: vec3<f32>, n: vec3<f32>, po: Pose) -> f32 {
   var sca = 1.0;
   for (var i = 1; i <= 4; i = i + 1) {
     let h = 0.020 + 0.044 * f32(i);
-    let d = map_scene(p + h * n, po).d;
+    let d = map_within(p + h * n, po, h * 1.1 + 0.01).d;
     occ = occ + (h - d) * sca;
     sca = sca * 0.62;
   }
@@ -588,10 +599,13 @@ fn calc_ao(p: vec3<f32>, n: vec3<f32>, po: Pose) -> f32 {
 fn calc_shadow(ro: vec3<f32>, rd: vec3<f32>, tmax: f32, po: Pose) -> f32 {
   var res = 1.0;
   var t = 0.028;
+  var limit = 0.06;
   for (var i = 0; i < 16; i = i + 1) {
-    let h = map_scene(ro + rd * t, po).d;
+    let h = map_within(ro + rd * t, po, limit).d;
     res = min(res, 9.0 * h / t);
-    t = t + clamp(h, 0.022, 0.16);
+    let hop = clamp(h, 0.022, 0.16);
+    t = t + hop;
+    limit = (max(h, 0.0) + hop) * 1.1 + 0.09;
     if (res < 0.04 || t > tmax) { break; }
   }
   return clamp(res, 0.08, 1.0);
@@ -785,35 +799,118 @@ fn shade_sub_screen(p: vec3<f32>, t: f32) -> vec3<f32> {
   return (base + vec3<f32>(0.95, 0.16, 0.05) * h_glyph * (0.82 + 0.18 * sin(t * 2.8))) * scan * vig;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let res = max(u.u0.yz, vec2<f32>(1.0));
-  let aspect = res.x / res.y;
-  let sp = vec2<f32>((in.uv.x - 0.5) * aspect, 0.5 - in.uv.y);
-  let po = make_pose(u.u0.x * max(u.u1.x, 0.0));
-  set_turns(po);
-  let intensity = clamp(u.u1.y, 0.2, 2.5);
+struct Eye { ro: vec3<f32>, fwd: vec3<f32>, right: vec3<f32>, up: vec3<f32> };
 
+fn eye_at(po: Pose) -> Eye {
   let ro = vec3<f32>(-0.16 + 0.026 * po.sway, 0.14 + 0.012 * po.breath, 2.42);
   let ta = vec3<f32>(0.0, 0.02, -0.04);
   let fwd = bm_safe_norm(ta - ro);
   let right = bm_safe_norm(cross(fwd, vec3<f32>(0.0, 1.0, 0.0)));
   let up = cross(right, fwd);
-  let rd = bm_safe_norm(fwd * 1.48 + right * sp.x + up * sp.y);
+  return Eye(ro, fwd, right, up);
+}
 
-  var t_hit = 0.2;
-  var hit = Hit(1e5, 0.0);
-  var found = false;
+fn ray_at(eye: Eye, uv: vec2<f32>) -> vec3<f32> {
+  let aspect = max(u.u0.y, 1.0) / max(u.u0.z, 1.0);
+  let sp = vec2<f32>((uv.x - 0.5) * aspect, 0.5 - uv.y);
+  return bm_safe_norm(eye.fwd * 1.48 + eye.right * sp.x + eye.up * sp.y);
+}
+
+struct Found { t: f32, hit: Hit, yes: bool };
+
+fn march(ro: vec3<f32>, rd: vec3<f32>, from_t: f32, first: f32, po: Pose) -> Found {
+  var f = Found(from_t, Hit(1e5, 0.0), false);
+  var limit = first;
   for (var i = 0; i < 88; i = i + 1) {
-    let p = ro + rd * t_hit;
-    hit = map_scene(p, po);
-    if (hit.d < 0.0013) {
-      found = true;
-      break;
-    }
-    t_hit = t_hit + hit.d * 0.96;
-    if (t_hit > 6.5) { break; }
+    f.hit = map_within(ro + rd * f.t, po, limit);
+    if (f.hit.d < 0.0013) { f.yes = true; break; }
+    f.t = f.t + f.hit.d * 0.96;
+    limit = f.hit.d * 2.2 + 0.09;
+    if (f.t > 6.5) { break; }
   }
+  return f;
+}
+
+fn screen_shadow(p: vec3<f32>, n: vec3<f32>, po: Pose) -> f32 {
+  let to = head_pt_to_world(vec3<f32>(0.0, 0.0, 0.23), po) - p;
+  let d = length(to);
+  return calc_shadow(p + n * 0.01, to / max(d, 1e-4), min(d, 1.6), po);
+}
+
+fn key_shadow(p: vec3<f32>, n: vec3<f32>, po: Pose) -> f32 {
+  return calc_shadow(p + n * 0.008, bm_safe_norm(env_u.key_dir_radius.xyz), 2.2, po);
+}
+
+fn on_desk(mat: f32) -> bool { return mat == MAT_DESK || mat == MAT_KEYCAP; }
+
+// A third of the size: how far the surface is, and the light that changes slowly across it.
+@fragment
+fn fs_soft(in: VsOut) -> @location(0) vec4<f32> {
+  let po = make_pose(u.u0.x * max(u.u1.x, 0.0));
+  set_turns(po);
+  let eye = eye_at(po);
+  let rd = ray_at(eye, in.uv);
+  let f = march(eye.ro, rd, 0.2, 1e5, po);
+  if (!f.yes) { return vec4<f32>(100.0, 1.0, 1.0, 1.0); }
+  let p = eye.ro + rd * f.t;
+  let n = calc_normal(p, po);
+  var key = 0.08;
+  if (dot(n, env_u.key_dir_radius.xyz) > -0.25 * length(env_u.key_dir_radius.xyz)) { key = key_shadow(p, n, po); }
+  var scr = 1.0;
+  if (on_desk(f.hit.m)) { scr = screen_shadow(p, n, po); }
+  return vec4<f32>(f.t, calc_ao(p, n, po), key, scr);
+}
+
+// The nearest of the small pass's distances round a pixel: a safe place to start from.
+fn start_at(uv: vec2<f32>) -> f32 {
+  let size = vec2<i32>(textureDimensions(soft));
+  let c = vec2<i32>(floor(uv * vec2<f32>(size)));
+  var t = 100.0;
+  for (var y = -1; y <= 1; y = y + 1) {
+    for (var x = -1; x <= 1; x = x + 1) {
+      t = min(t, textureLoad(soft, clamp(c + vec2<i32>(x, y), vec2<i32>(0), size - 1), 0).x);
+    }
+  }
+  return clamp(t - 0.05, 0.2, 6.4);
+}
+
+// Occlusion and shadows from the four samples of the small pass that lie on the same surface; w is how
+// much of them did. Where none did, the caller works them out.
+fn soft_at(uv: vec2<f32>, p: vec3<f32>, n: vec3<f32>, eye: Eye) -> vec4<f32> {
+  let size = vec2<f32>(textureDimensions(soft));
+  let at = uv * size - 0.5;
+  let base = floor(at);
+  let f = at - base;
+  var sum = vec3<f32>(0.0);
+  var all = 0.0;
+  for (var k = 0; k < 4; k = k + 1) {
+    let o = vec2<f32>(f32(k & 1), f32(k >> 1u));
+    let c = clamp(base + o, vec2<f32>(0.0), size - 1.0);
+    let s = textureLoad(soft, vec2<i32>(c), 0);
+    let q = eye.ro + ray_at(eye, (c + 0.5) / size) * s.x;
+    let b = mix(1.0 - f, f, o);
+    let w = b.x * b.y * smoothstep(0.012, 0.005, abs(dot(n, q - p)));
+    sum += s.yzw * w;
+    all += w;
+  }
+  return vec4<f32>(sum / max(all, 1e-4), all);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let res = max(u.u0.yz, vec2<f32>(1.0));
+  let po = make_pose(u.u0.x * max(u.u1.x, 0.0));
+  set_turns(po);
+  let intensity = clamp(u.u1.y, 0.2, 2.5);
+
+  let eye = eye_at(po);
+  let ro = eye.ro;
+  let rd = ray_at(eye, in.uv);
+  let from_t = start_at(in.uv);
+  let f = march(ro, rd, from_t, 1e5, po);
+  let t_hit = f.t;
+  let hit = f.hit;
+  let found = f.yes;
 
   var col = vec3<f32>(0.004, 0.003, 0.003);
   var bloom_a = 0.0;
@@ -822,7 +919,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = ro + rd * t_hit;
     let n_geo = calc_normal(p, po);
     let mat = hit.m;
-    let ao = calc_ao(p, n_geo, po);
+    var light = soft_at(in.uv, p, n_geo, eye);
+    let shared_light = light.w > 0.12;
+    if (!shared_light) { light.x = calc_ao(p, n_geo, po); }
+    let ao = light.x;
 
     if (mat == MAT_CRT_GLASS) {
       let crt = eval_crt_glass(world_to_head(p, po), rd, po);
@@ -968,12 +1068,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       let cone = smoothstep(0.05, 0.74, dot(-l_scr, scr_fwd));
       let att_scr = cone / (0.24 + d_scr * d_scr * 2.1);
       let ndl_scr = max(dot(n, l_scr), 0.0);
-      let sh_scr = select(1.0, calc_shadow(p + n_geo * 0.01, l_scr, min(d_scr, 1.6), po), mat == MAT_DESK || mat == MAT_KEYCAP);
+      var sh_scr = 1.0;
+      if (on_desk(mat)) { if (shared_light) { sh_scr = light.z; } else { sh_scr = screen_shadow(p, n_geo, po); } }
       let crt_bounce = vec3<f32>(1.45, 0.78, 0.20) * (ndl_scr * att_scr * 1.18 * sh_scr * po.flicker);
 
       let l_key = bm_safe_norm(env_u.key_dir_radius.xyz);
       let ndl_key = max(dot(n, l_key), 0.0);
-      let sh_key = select(1.0, calc_shadow(p + n_geo * 0.008, l_key, 2.2, po), ndl_key > 0.02);
+      var sh_key = 1.0;
+      if (ndl_key > 0.02) { if (shared_light) { sh_key = light.y; } else { sh_key = key_shadow(p, n_geo, po); } }
       let key_col = env_u.key_col_intensity.xyz * (env_u.key_col_intensity.w * 0.14);
       let h_key = bm_safe_norm(l_key + v);
       let f0 = mix(vec3<f32>(0.04), base_col, metal);

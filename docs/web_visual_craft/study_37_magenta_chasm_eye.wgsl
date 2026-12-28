@@ -1,700 +1,389 @@
 // SPDX-License-Identifier: MIT
-// Study 37 — Magenta Chasm Eye (CD-37)
-// Brooding chiaroscuro HDR chasm: dark starry indigo sky, billowing ultraviolet-plum
-// thunderheads with electric lightning breakouts, continuous sculpted obsidian-sinew
-// star-web vault, blazing crimson-magenta eclipse eye ring, serrated gothic horizon
-// spikes inside a tight blood-ruby chasm furnace, and wet fractured basalt shelf.
+// Study 37, Chasm Eye. Pilgrims cross a canyon of layered rock toward an eye set deep in the far
+// cliff. The beds of the cliff bend round it as lids, and an eclipse stands far behind them. When the
+// lids shut, an edge of dark comes down the canyon toward us, and slits open along the joints of the
+// walls. Noise comes from cloud-volume.wgsl, the rock from layered-rock.wgsl and the shadow march
+// from shadow-march.wgsl. study_37_bake.wgsl draws the rock once, before the first frame. Twenty-eight second loop.
 
 struct StageUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
-  u1: vec4<f32>, // p0, p1, p2, study_id
-  u2: vec4<f32>, // bloom_strength, bloom_threshold, ca_strength, exposure
-  u3: vec4<f32>, // grain_strength, crt_mask, agx_enabled, agx_look
-};
-
-struct WebPatch {
-  p00: vec4<f32>, // x, y, depth, tear_seed
-  p10: vec4<f32>, // x, y, sag_x, sag_y
-  p01: vec4<f32>, // x, y, pull_a, pull_b
-  p11: vec4<f32>, // x, y, opacity, tint_mode
-};
-
-struct TendonSeg {
-  ab: vec4<f32>,   // ax, ay, bx, by
-  info: vec4<f32>, // r0, r1, depth, kind (0=hero, 1=branch, 2=silk, 3=root, 4=inner_arch)
-  misc: vec4<f32>, // seed, t0, t1, glow_bias
-};
-
-struct SparkData {
-  pos_sz: vec4<f32>, // x, y, phase, size
-  col_kd: vec4<f32>, // r, g, b, kind (0=star, 1=ruby_ember, 2=magenta_mote, 3=ember_streak, 4=floor_spark)
+  u1: vec4<f32>, // speed, intensity, detail, study_id
+  u2: vec4<f32>,
+  u3: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: StageUniforms;
-@group(0) @binding(1) var u_samp: sampler;
-@group(0) @binding(2) var fog_tex: texture_2d<f32>;
-@group(0) @binding(3) var<storage, read> patches: array<WebPatch>;
-@group(0) @binding(4) var<storage, read> tendons: array<TendonSeg>;
-@group(0) @binding(5) var<storage, read> sparks: array<SparkData>;
+@group(0) @binding(1) var noise: texture_3d<f32>;
+@group(0) @binding(2) var tile: sampler;
+@group(0) @binding(3) var clamp_: sampler;
+@group(0) @binding(4) var rock_day: texture_2d<f32>;
+@group(0) @binding(5) var rock_stone: texture_2d<f32>;
+@group(0) @binding(6) var rock_shape: texture_2d<f32>;
 
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-struct MrtOut {
-  @location(0) color: vec4<f32>,
-  @location(1) mask: vec4<f32>,
-};
-
-const EYE_POS: vec2<f32> = vec2<f32>(0.004, 0.124);
-const EYE_R: f32 = 0.0298;
-const LIGHT_STORM0: vec2<f32> = vec2<f32>(0.148, 0.395);
-const LIGHT_STORM1: vec2<f32> = vec2<f32>(0.258, 0.255);
-const LIGHT_CHASM: vec2<f32> = vec2<f32>(0.002, -0.375);
-
-fn aspect_of() -> f32 {
-  let res = max(u.u0.yz, vec2<f32>(1.0));
-  return res.x / res.y;
-}
-
-fn to_ndc(p: vec2<f32>) -> vec2<f32> {
-  let asp = aspect_of();
-  return vec2<f32>(p.x / (0.5 * asp), p.y * 2.0);
-}
-
-fn uv_to_p(uv_in: vec2<f32>) -> vec2<f32> {
-  let asp = aspect_of();
-  return vec2<f32>((uv_in.x - 0.5) * asp, 0.5 - uv_in.y);
-}
-
-fn time_val() -> f32 {
-  return u.u0.x * max(u.u1.x, 0.0);
-}
-
-fn sway_offset(p: vec2<f32>, depth: f32, t: f32) -> vec2<f32> {
-  let d_eye = p - EYE_POS;
-  let r_eye = length(d_eye);
-  let breath = sin(t * 0.90) * 0.0016 * smoothstep(0.03, 0.34, r_eye);
-  let drift = vec2<f32>(
-    sin(t * 0.40 + depth * 2.7 + p.y * 3.1) * 0.0012,
-    cos(t * 0.34 + depth * 1.9 + p.x * 2.8) * 0.0009
-  ) * (1.0 - depth * 0.55);
-  return drift + d_eye * (-breath / max(r_eye, 0.08));
-}
-
-fn chasm_fbm3(q_in: vec3<f32>) -> f32 {
-  var q = q_in;
-  var acc = 0.0;
-  var amp = 0.52;
-  var norm = 0.0;
-  for (var i = 0; i < 4; i = i + 1) {
-    acc = acc + amp * bm_vnoise3(q);
-    norm = norm + amp;
-    q = vec3<f32>(
-      q.x * 1.62 - q.z * 1.24 + 3.1,
-      q.y * 2.01 + 1.9,
-      q.x * 1.24 + q.z * 1.62 + 2.3
-    );
-    amp = amp * 0.50;
-  }
-  return acc / norm;
-}
-
-fn chasm_ridge2(p_in: vec2<f32>, seed: f32) -> f32 {
-  var p = p_in;
-  var acc = 0.0;
-  var amp = 0.55;
-  var norm = 0.0;
-  let rot = mat2x2<f32>(vec2<f32>(0.82, 0.57), vec2<f32>(-0.57, 0.82));
-  for (var i = 0; i < 4; i = i + 1) {
-    let n = bm_vnoise(p + vec2<f32>(seed, seed * 1.37));
-    let r = 1.0 - abs(n * 2.0 - 1.0);
-    acc = acc + amp * r * r;
-    norm = norm + amp;
-    p = rot * p * 2.15 + vec2<f32>(4.7, -2.9);
-    amp = amp * 0.48;
-  }
-  return acc / norm;
-}
-
-fn ridge_cloud(p: vec2<f32>, z: f32) -> f32 {
-  let n0 = chasm_fbm3(vec3<f32>(p * 4.2, z * 0.14));
-  let warp = vec2<f32>(
-    chasm_fbm3(vec3<f32>(p * 3.1 + vec2<f32>(n0 * 0.96, 1.4), z * 0.12)),
-    chasm_fbm3(vec3<f32>(p * 3.1 + vec2<f32>(4.2, n0 * 0.96), z * 0.12))
-  );
-  let q = p * 6.2 + (warp - vec2<f32>(0.5)) * 2.45;
-  let b0 = chasm_fbm3(vec3<f32>(q, z * 0.18));
-  let b1 = 1.0 - abs(chasm_fbm3(vec3<f32>(q * 2.15 + vec2<f32>(7.1, -2.3), z * 0.22)) * 2.0 - 1.0);
-  return clamp(b0 * 0.60 + b1 * b1 * 0.54 - 0.16, 0.0, 1.0);
-}
-
-fn ridge_1d(x: f32, freq: f32, seed: f32, sharp: f32) -> f32 {
-  var h = 0.0;
-  var amp = 0.56;
-  var norm = 0.0;
-  var f = freq;
-  for (var i = 0; i < 5; i = i + 1) {
-    let n = bm_vnoise(vec2<f32>(x * f + seed * 3.1 + f32(i) * 5.7, seed * 1.9 + f32(i) * 2.3));
-    let r = bm_pow_safe(1.0 - abs(n * 2.0 - 1.0), sharp);
-    h = h + amp * r;
-    norm = norm + amp;
-    f = f * 2.12;
-    amp = amp * 0.50;
-  }
-  return h / norm;
-}
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
 @vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-  var out: VsOut;
-  let x = f32((vid << 1u) & 2u);
-  let y = f32(vid & 2u);
-  out.uv = vec2<f32>(x, 1.0 - y);
-  out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
-  return out;
+fn vs_quad(@builtin(vertex_index) vid: u32) -> VsOut {
+  let xy = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+  return VsOut(vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0), xy);
 }
 
-// Pass 1: Half-res ping-pong volumetric storm clouds & ruby chasm mist.
-@fragment
-fn fs_fog(in: VsOut) -> @location(0) vec4<f32> {
-  let t = time_val();
-  let p = uv_to_p(in.uv);
-  let d_eye = p - EYE_POS;
-  let r_eye = max(length(d_eye), 0.04);
+const LOOP_S: f32 = 28.0;
+const SHUT: vec2<f32> = vec2<f32>(0.330, 0.430);     // the lids close between these phases
+const OPEN: vec2<f32> = vec2<f32>(0.610, 0.740);     // and open between these
+const DARK: f32 = 0.412;                             // the dark leaves the cliff
+const DAWN: f32 = 0.632;                             // the light leaves the cliff
+const TRAVEL: f32 = 0.120;                           // either takes this long to reach us
+const GAP: f32 = 0.80;                               // distance between pilgrims
+// Two who have stopped beside the path, and the height of each.
+const STOPPED = array<vec3<f32>, 2>(vec3<f32>(-0.34, 10.6, 0.19), vec3<f32>(0.36, 14.3, 0.18));
 
-  let curl = bm_curl2(p * 3.4 + vec2<f32>(t * 0.05, -t * 0.035));
-  let inflow = -d_eye / r_eye * (0.0012 * exp(-r_eye * 3.6));
-  let adv_uv = clamp(in.uv - curl * 0.0016 - vec2<f32>(0.0006, -0.0004) + vec2<f32>(-inflow.x, inflow.y), vec2<f32>(0.002), vec2<f32>(0.998));
-  let prev = textureSampleLevel(fog_tex, u_samp, adv_uv, 0.0);
+var<private> phase: f32;
 
-  let drift_p = p + vec2<f32>(-t * 0.018, -t * 0.006) + curl * 0.028;
-  let c_raw = ridge_cloud(drift_p, t * 0.36);
-  let left_clear = smoothstep(-0.04, -0.34, p.x) * smoothstep(0.18, 0.48, p.y);
-  let density = clamp(c_raw * (1.0 - 0.88 * left_clear), 0.0, 1.0);
+// Time -----------------------------------------------------------------------------------
 
-  let pulse0 = 0.88 + 0.14 * sin(t * 1.15) + 0.08 * sin(t * 2.93 + 1.2);
-  let pulse1 = 0.86 + 0.16 * cos(t * 0.84 + 0.7);
-  let l0 = exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 52.0) * pulse0;
-  let l1 = exp(-dot(p - LIGHT_STORM1, p - LIGHT_STORM1) * 44.0) * pulse1;
-  let light_e = clamp(l0 + l1 * 0.90, 0.0, 1.4);
+// How far the lids are open, 0 to 1.
+fn lids() -> f32 { return 1.0 - smoothstep(SHUT.x, SHUT.y, phase) * (1.0 - smoothstep(OPEN.x, OPEN.y, phase)); }
 
-  let mist_p = p * vec2<f32>(5.2, 7.8) + vec2<f32>(t * 0.026, -t * 0.095);
-  let mist_n = chasm_fbm3(vec3<f32>(mist_p, t * 0.24));
-  let chasm_band = exp(-bm_sq((p.y + 0.375) * 7.6)) * exp(-bm_sq(p.x * 4.4));
-  let chasm_mist = clamp(chasm_band * (0.45 + 0.95 * mist_n), 0.0, 1.3);
+// When an edge that left the cliff at the given phase passes a distance down the canyon.
+fn passes(leaves: f32, z: f32) -> f32 { return leaves + TRAVEL * (1.0 - sqrt(clamp((z + 3.0) / 104.0, 0.0, 1.0))); }
 
-  let veil_n = bm_fbm4(p * 6.8 + vec2<f32>(-t * 0.032, t * 0.024));
-  let curr = vec4<f32>(density, light_e, chasm_mist, veil_n);
-  return mix(curr, prev, 0.36);
+fn edge_at(leaves: f32) -> f32 {
+  let x = clamp((phase - leaves) / TRAVEL, 0.0, 1.0);
+  return 104.0 * (1.0 - x) * (1.0 - x) - 3.0;
 }
 
-// Pass 2: Deep chiaroscuro sky, billowing thunderheads with crisp lightning rims,
-// swirling plum-magenta portal cavern, tight blood-ruby chasm furnace, and razor eclipse ring.
-@fragment
-fn fs_main(in: VsOut) -> MrtOut {
-  let t = time_val();
-  let p = uv_to_p(in.uv);
-  let px = 1.0 / max(u.u0.y, 1.0);
-  let fog = textureSampleLevel(fog_tex, u_samp, in.uv, 0.0);
-
-  let d_eye = p - EYE_POS;
-  let r_eye = length(d_eye);
-  let dir_eye = d_eye * inverseSqrt(max(dot(d_eye, d_eye), 1e-10));
-  let ang = atan2(d_eye.y, d_eye.x);
-
-  // Obsidian-indigo starry night sky.
-  var col = mix(vec3<f32>(0.0009, 0.0011, 0.0024), vec3<f32>(0.0016, 0.0013, 0.0032), smoothstep(-0.22, 0.45, -p.y));
-  var bloom_m = 0.0;
-
-  // High-contrast turbulent charcoal storm thunderheads carved by violet-lavender lightning edges.
-  let c_warp = vec2<f32>(
-    chasm_fbm3(vec3<f32>(p * 3.8 + vec2<f32>(t * 0.012, 0.8), t * 0.06)),
-    chasm_fbm3(vec3<f32>(p * 3.8 + vec2<f32>(5.4, -t * 0.010), t * 0.06))
-  );
-  let c_hi = ridge_cloud(p + (c_warp - 0.5) * 0.105 + vec2<f32>(-t * 0.012, -t * 0.004), t * 0.20 + 1.3);
-  let c_detail = chasm_fbm3(vec3<f32>(p * 16.5 + (c_warp - 0.5) * 1.8 - vec2<f32>(t * 0.020, t * 0.008), t * 0.14));
-  let cloud_d = clamp(mix(fog.r, c_hi, 0.64) * 0.96 + (c_detail - 0.48) * 0.42, 0.0, 1.0);
-
-  // Dramatic dark upper-left clear starry sky pocket.
-  let star_sky = smoothstep(-0.02, -0.26, p.x) * smoothstep(0.19, 0.48, p.y);
-  let storm_mask = smoothstep(-0.28, 0.10, p.y) * (1.0 - 0.86 * star_sky);
-
-  // Directional self-shadowing across billowing cloud lobes from the two lightning rifts.
-  let d_l0 = LIGHT_STORM0 - p;
-  let d_l1 = LIGHT_STORM1 - p;
-  let dir0 = d_l0 * inverseSqrt(max(dot(d_l0, d_l0), 1e-6));
-  let dir1 = d_l1 * inverseSqrt(max(dot(d_l1, d_l1), 1e-6));
-  let sh0 = ridge_cloud(p + dir0 * 0.028 + vec2<f32>(-t * 0.012, -t * 0.004), t * 0.20 + 1.3);
-  let sh1 = ridge_cloud(p + dir1 * 0.025 + vec2<f32>(-t * 0.012, -t * 0.004), t * 0.20 + 1.3);
-  let lit0 = clamp((c_hi - sh0) * 3.6 + 0.10, 0.0, 1.0);
-  let lit1 = clamp((c_hi - sh1) * 3.2 + 0.10, 0.0, 1.0);
-
-  let soot_belly = vec3<f32>(0.0018, 0.0014, 0.0036);
-  let slate_mid = vec3<f32>(0.0085, 0.0062, 0.0155);
-  let plum_mid = vec3<f32>(0.044, 0.015, 0.062);
-  let lilac_edge = vec3<f32>(0.28, 0.14, 0.48);
-  let orchid_edge = vec3<f32>(0.36, 0.11, 0.39);
-
-  // Sculpt moody dark charcoal-violet thunderheads carved by crisp branching storm ridges (no blow-out!).
-  let rift0 = exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 105.0);
-  let rift1 = exp(-dot(p - LIGHT_STORM1, p - LIGHT_STORM1) * 86.0);
-  let left_band = exp(-bm_sq((p.y - 0.19) * 10.5)) * smoothstep(0.02, -0.26, p.x);
-  let dark_crown = exp(-dot(p - vec2<f32>(0.01, 0.46), p - vec2<f32>(0.01, 0.46)) * 22.0);
-  let dark_corner_r = exp(-dot(p - vec2<f32>(0.28, 0.43), p - vec2<f32>(0.28, 0.43)) * 18.0);
-  let billow_rim = smoothstep(0.32, 0.46, cloud_d) * (1.0 - smoothstep(0.49, 0.66, cloud_d));
-  let ridge_vein = bm_pow_safe(1.0 - abs(cloud_d * 2.0 - 0.96), 4.2);
-
-  var cloud_col = mix(soot_belly, slate_mid, smoothstep(0.28, 0.72, cloud_d));
-  let plum_zone = clamp(fog.g * 0.64 + left_band * 0.85 + exp(-bm_sq(r_eye * 4.2)) * 0.28 + exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 20.0) * 0.70, 0.0, 1.25);
-  cloud_col = mix(cloud_col, plum_mid, clamp(plum_zone * smoothstep(0.24, 0.74, cloud_d), 0.0, 0.86));
-
-  let thunder0 = rift0 * (0.18 + 1.45 * lit0) + exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 17.0) * (billow_rim * 1.15 + ridge_vein * 0.72);
-  let thunder1 = rift1 * (0.16 + 1.32 * lit1) + exp(-dot(p - LIGHT_STORM1, p - LIGHT_STORM1) * 16.0) * (billow_rim * 0.98 + ridge_vein * 0.58);
-  let left_rim = left_band * (billow_rim * 0.85 + smoothstep(0.36, 0.74, c_hi) * 0.14);
-
-  cloud_col = cloud_col + lilac_edge * thunder0 * 0.72;
-  cloud_col = cloud_col + orchid_edge * (thunder1 * 0.70 + left_rim * 0.52);
-  // Keep deep moody storm valleys along upper crown & upper-right corner.
-  cloud_col = cloud_col * (1.0 - 0.68 * dark_crown) * (1.0 - 0.62 * dark_corner_r);
-  // Carve dark billowing cloud silhouettes across the rift so lighting reads as cracks between dark clouds.
-  cloud_col = mix(cloud_col, soot_belly * 1.2, smoothstep(0.54, 0.82, cloud_d) * 0.42);
-
-  // Restrained electric-violet cloud-break glow (no blown-out white blob!).
-  let core_p0 = 0.92 + 0.10 * sin(t * 1.15) + 0.07 * sin(t * 3.17);
-  let core_p1 = 0.90 + 0.12 * cos(t * 0.84 + 0.7);
-  let crevice0 = smoothstep(0.68, 0.22, cloud_d);
-  let lcore0 = exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 290.0) * (0.20 + 0.95 * crevice0) * core_p0;
-  let lcore1 = exp(-dot(p - LIGHT_STORM1, p - LIGHT_STORM1) * 240.0) * (0.18 + 0.88 * crevice0) * core_p1;
-  cloud_col = cloud_col + vec3<f32>(0.62, 0.36, 0.92) * lcore0;
-  cloud_col = cloud_col + vec3<f32>(0.54, 0.24, 0.72) * lcore1;
-
-  // Fine branching electric-lavender lightning filament inside the upper-right storm break.
-  let b_warp = (chasm_fbm3(vec3<f32>(p * 26.0, t * 1.8)) - 0.5) * 0.026;
-  let bolt_d0 = abs((p.x - LIGHT_STORM0.x) * 0.88 + (p.y - LIGHT_STORM0.y) * 0.48 + b_warp);
-  let bolt_d1 = abs((p.x - LIGHT_STORM0.x - 0.018) * 0.34 - (p.y - LIGHT_STORM0.y - 0.012) * 0.94 + b_warp * 1.15);
-  let bolt_env = exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 115.0) * (0.35 + 0.65 * pow(max(sin(t * 2.4 + 0.4), 0.0), 3.0));
-  let bolt_glow = (exp(-bolt_d0 * 360.0) + 0.65 * exp(-bolt_d1 * 380.0)) * bolt_env;
-  cloud_col = cloud_col + vec3<f32>(1.15, 0.62, 1.85) * bolt_glow;
-
-  let cloud_cov = clamp(storm_mask * smoothstep(0.16, 0.78, cloud_d + thunder0 * 0.16 + thunder1 * 0.15), 0.0, 0.98);
-  col = mix(col, cloud_col, cloud_cov);
-  bloom_m = max(bloom_m, clamp((lcore0 + lcore1) * 0.24 + bolt_glow * 0.42, 0.0, 0.50));
-
-  // Cool dark smoky violet-charcoal chasm haze behind distant spires.
-  let haze_y = smoothstep(0.08, -0.28, p.y);
-  col = mix(col, vec3<f32>(0.014, 0.007, 0.022), haze_y * (0.38 + 0.34 * fog.a));
-
-  // Deep brooding cave-like swirling obsidian-wine socket around the circular eclipse eye!
-  // Zero flat pink square — eye nests deep inside a dark concave pinched chasm funnel!
-  let vortex_env = exp(-bm_sq(r_eye * 5.6)) * smoothstep(0.012, 0.036, r_eye);
-  let swirl_ang = ang + 1.95 * log(max(r_eye, 0.02)) + t * 0.14;
-  let tunnel_uv = vec2<f32>(swirl_ang * 2.2, log(max(r_eye, 0.014)) * 3.6 - t * 0.16);
-  let swirl_f = chasm_fbm3(vec3<f32>(tunnel_uv * 2.4, t * 0.12));
-  let swirl_rib = 1.0 - abs(chasm_fbm3(vec3<f32>(vec2<f32>(swirl_ang * 4.4, r_eye * 36.0 - t * 0.32), t * 0.20)) * 2.0 - 1.0);
-  let vein_ang = bm_ridge3_s1(dir_eye, log(max(r_eye, 0.02)) * 2.2 + t * 0.15);
-  // Dark shadowed wine-obsidian inner cavity directly surrounding the bright ring.
-  let cav_depth = smoothstep(0.030, 0.072, r_eye) * smoothstep(0.18, 0.075, r_eye);
-  let cav_base = mix(vec3<f32>(0.0038, 0.0005, 0.0052), vec3<f32>(0.022, 0.0022, 0.020), swirl_f * 0.72 * (0.45 + 0.55 * cav_depth));
-  let cav_rib = vec3<f32>(0.34, 0.008, 0.15) * (bm_pow_safe(swirl_rib, 2.8) * 0.68 + bm_pow_safe(vein_ang, 4.4) * 0.48);
-  let inner_halo = exp(-bm_sq((r_eye - EYE_R) * 32.0)) * smoothstep(0.012, EYE_R, r_eye);
-  let cav_col = cav_base + cav_rib * exp(-r_eye * 9.5) + vec3<f32>(0.64, 0.006, 0.20) * inner_halo * 0.30;
-  col = mix(col, cav_col, clamp(vortex_env * 0.96, 0.0, 0.98));
-
-  // Subtle crepuscular crimson-plum rays fanning out of the cavern throat.
-  let ray_mod = bm_ridge3_s1(dir_eye, t * 0.12);
-  let ray_fine = bm_ridge3_s1(bm_cmul(dir_eye, vec2<f32>(0.94, 0.34)), -t * 0.09 + 4.1);
-  let rays = bm_pow_safe(ray_mod * 0.62 + ray_fine * 0.38, 4.2) * exp(-max(r_eye - EYE_R, 0.0) * 9.2) * smoothstep(EYE_R * 0.95, EYE_R * 1.4, r_eye);
-  col = col + vec3<f32>(0.26, 0.005, 0.10) * rays * 0.28;
-
-  // Seamless dark obsidian-plum pinched hyperbolic star-socket collar (organic cave depth, NO square!).
-  let diag_lobes = 0.5 + 0.5 * cos(ang * 4.0 - 0.785 + (swirl_f - 0.5) * 0.42);
-  let star_pinch = 0.048 + 0.046 * bm_pow_safe(diag_lobes, 1.9) + (chasm_fbm3(vec3<f32>(p * 17.0, 2.1)) - 0.5) * 0.018;
-  let socket_shroud = smoothstep(star_pinch - 0.016, star_pinch + 0.014, r_eye) * smoothstep(star_pinch + 0.095, star_pinch + 0.022, r_eye);
-  let shroud_tear = smoothstep(0.24, 0.62, chasm_ridge2(vec2<f32>(ang * 3.6, r_eye * 20.0), 5.2));
-  let shroud_cov = socket_shroud * shroud_tear * 0.92;
-  let shroud_col = mix(vec3<f32>(0.0012, 0.0008, 0.0022), vec3<f32>(0.016, 0.004, 0.018), smoothstep(0.05, 0.15, r_eye) * 0.60)
-                 + vec3<f32>(0.15, 0.006, 0.072) * exp(-bm_sq((r_eye - star_pinch) * 46.0)) * 0.45;
-  col = mix(col, shroud_col, shroud_cov);
-  bloom_m = mix(bloom_m, 0.0, shroud_cov * 0.90);
-
-  // Distant serrated gothic chasm spire ranges flanking left and right.
-  let spire_l = -0.25 + ridge_1d(p.x - 0.15, 12.0, 2.3, 2.4) * 0.26 * smoothstep(-0.08, -0.34, p.x);
-  let spire_r = -0.26 + ridge_1d(p.x + 0.30, 12.6, 7.1, 2.5) * 0.24 * smoothstep(0.08, 0.34, p.x);
-  let far_h = max(spire_l, spire_r) + (bm_vnoise(p * vec2<f32>(34.0, 18.0)) - 0.5) * 0.011;
-  let far_mask = smoothstep(far_h + px * 1.2, far_h - px * 1.2, p.y);
-  let far_rock = mix(vec3<f32>(0.0022, 0.0016, 0.0038), vec3<f32>(0.010, 0.006, 0.016), smoothstep(far_h - 0.055, far_h, p.y));
-  col = mix(col, far_rock, far_mask * 0.94);
-  bloom_m = mix(bloom_m, 0.0, far_mask * 0.85);
-
-  // Tight fiery BLOOD-RUBY abyssal chasm pit sitting low behind the bottom spikes (ZERO salmon wash!).
-  let h_dist = vec2<f32>(p.x * 1.35, (p.y + 0.375) * 3.45);
-  let ruby_pool = exp(-dot(h_dist, h_dist) * 10.5);
-  let ruby_wide = exp(-bm_sq((p.y + 0.345) * 8.2)) * exp(-bm_sq(p.x * 3.6));
-  let heat_n = chasm_fbm3(vec3<f32>(p.x * 11.5 + sin(t * 0.35 + p.y * 9.0) * 0.20, p.y * 14.0 - t * 0.44, t * 0.26));
-  let streak_n = bm_fbm4(vec2<f32>(p.x * 30.0, p.y * 7.2 - t * 0.52));
-  let ruby_e = (ruby_pool * (0.76 + 0.62 * heat_n) + ruby_wide * (0.18 + 0.36 * fog.b) + ruby_pool * bm_pow_safe(streak_n, 3.2) * 1.15);
-  let hot_core = exp(-dot(vec2<f32>(p.x * 2.5, (p.y + 0.382) * 7.2), vec2<f32>(p.x * 2.5, (p.y + 0.382) * 7.2)) * 8.8);
-  col = col + bm_crimson_agx(ruby_e * 0.80 + hot_core * 1.65);
-  // Dark wine-plum upper wisps transitioning ruby fire into shadowy chasm darkness.
-  col = col + vec3<f32>(0.082, 0.0, 0.028) * ruby_wide * smoothstep(-0.36, -0.20, p.y) * (0.45 + 0.55 * heat_n);
-  bloom_m = max(bloom_m, clamp(ruby_pool * 0.44 + hot_core * 0.82, 0.0, 0.78));
-
-  // Hero Blazing Eclipse Eye Ring (saturated molten crimson-magenta solar corona + pitch-black pupil).
-  let pulse_eye = 0.94 + 0.07 * sin(t * 1.9) + 0.04 * sin(t * 4.3 + 0.8);
-  let flare_a = bm_ridge3_s1(dir_eye, t * 0.40);
-  let flare_b = bm_ridge3_s1(bm_cmul(dir_eye, vec2<f32>(cos(t * 0.18), sin(t * 0.18))), -t * 0.29 + 2.7);
-  let corona_jag = flare_a * 0.62 + flare_b * 0.38;
-  let ring_r = EYE_R + (corona_jag - 0.5) * 0.0040 + 0.0008 * sin(t * 1.3 + ang * 3.0);
-  let d_ring = r_eye - ring_r;
-
-  let pupil_aa = smoothstep(ring_r - 0.0014, ring_r - 0.0062 - px * 0.5, r_eye);
-  col = mix(col, vec3<f32>(0.0003, 0.0001, 0.0004), pupil_aa);
-  bloom_m = mix(bloom_m, 0.0, pupil_aa);
-
-  let inner_lick = exp(-bm_sq((d_ring + 0.0020) * 290.0)) * (0.45 + 0.55 * flare_b);
-  let out_d = max(d_ring, 0.0);
-  let flame_lick = exp(-out_d * mix(130.0, 54.0, corona_jag)) * smoothstep(-0.0036, 0.0010, d_ring);
-  let ring_mid = exp(-bm_sq(d_ring * 270.0));
-  let ring_hot = exp(-bm_sq(d_ring * 540.0)) * (0.78 + 0.44 * flare_a);
-
-  let ring_rgb = (
-    vec3<f32>(2.40, 0.002, 0.32) * (flame_lick * 1.0 + inner_lick * 0.85) +
-    vec3<f32>(5.40, 0.04, 0.86) * ring_mid * 1.12 +
-    vec3<f32>(6.40, 0.72, 1.42) * ring_hot * 0.92
-  ) * pulse_eye;
-  col = col + ring_rgb;
-  let eye_mask = clamp((ring_mid * 0.96 + ring_hot * 1.0 + flame_lick * 0.65 + inner_lick * 0.38) * (1.0 - pupil_aa * 0.95), 0.0, 1.0);
-  bloom_m = max(bloom_m, eye_mask);
-
-  var fo: MrtOut;
-  fo.color = vec4<f32>(col, 1.0);
-  fo.mask = vec4<f32>(clamp(bloom_m, 0.0, 1.0), 0.0, 0.0, 1.0);
-  return fo;
+// Daylight at a distance down the canyon, with an edge of the given width.
+fn day(z: f32, wide: f32) -> f32 {
+  let dark = edge_at(DARK);
+  let dawn = edge_at(DAWN);
+  return max(1.0 - smoothstep(dark - wide, dark + wide, z), smoothstep(dawn - wide, dawn + wide, z));
 }
 
-// Pass 3a: Concave frayed dark obsidian-sinew wing webbing (all-4-edge organic fade, ZERO straight edges!).
-struct PatchVsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) local_uv: vec2<f32>,
-  @location(1) world_p: vec2<f32>,
-  @location(2) info: vec4<f32>, // depth, seed, opacity, tint_mode
-};
+// Along the canyon as the edge sees it: it comes in at a slant.
+fn along(p: vec3<f32>) -> f32 { return p.z + 0.40 * p.x + 0.35 * p.y; }
 
-@vertex
-fn vs_patch(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> PatchVsOut {
-  let wp = patches[iid];
-  let grid_n = 8u;
-  let cell = vid / 6u;
-  let corner = vid % 6u;
-  let cx = cell % grid_n;
-  let cy = cell / grid_n;
-  var ox = 0u;
-  var oy = 0u;
-  if (corner == 1u || corner == 3u || corner == 4u) { ox = 1u; }
-  if (corner == 2u || corner == 4u || corner == 5u) { oy = 1u; }
-  let s = f32(cx + ox) / f32(grid_n);
-  let v = f32(cy + oy) / f32(grid_n);
+// Pilgrims -------------------------------------------------------------------------------
 
-  let b0 = mix(wp.p00.xy, wp.p10.xy, s);
-  let b1 = mix(wp.p01.xy, wp.p11.xy, s);
-  var pos_p = mix(b0, b1, v);
-
-  let edge_s = sin(s * BM_PI);
-  let edge_v = sin(v * BM_PI);
-  let sag = wp.p10.zw;
-  let pull_a = wp.p01.z;
-  let pull_b = wp.p01.w;
-  let to_e = EYE_POS - pos_p;
-  let to_e_dir = to_e * inverseSqrt(max(dot(to_e, to_e), 1e-8));
-  pos_p = pos_p + sag * (edge_s * edge_v) + to_e_dir * (edge_s * (1.0 - v) * pull_a + edge_s * v * pull_b);
-
-  let t = time_val();
-  pos_p = pos_p + sway_offset(pos_p, wp.p00.z, t);
-
-  var out: PatchVsOut;
-  out.pos = vec4<f32>(to_ndc(pos_p), 0.0, 1.0);
-  out.local_uv = vec2<f32>(s, v);
-  out.world_p = pos_p;
-  out.info = vec4<f32>(wp.p00.z, wp.p00.w, wp.p11.z, wp.p11.w);
-  return out;
+fn blend(a: f32, b: f32, k: f32) -> f32 {
+  let h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
 }
 
-@fragment
-fn fs_patch(in: PatchVsOut) -> MrtOut {
-  let luv = in.local_uv;
-  let p = in.world_p;
-  let depth = in.info.x;
-  let seed = in.info.y;
-  let base_op = in.info.z;
-  let tint_mode = in.info.w;
-
-  // Tight stretched obsidian sinew shreds with dramatic ragged sky holes.
-  let fibril_a = chasm_ridge2(vec2<f32>(luv.x * 2.6 + seed * 1.9, luv.y * 24.0 - seed * 0.7), seed * 2.3);
-  let fibril_b = chasm_ridge2(vec2<f32>(luv.x * 6.2 + seed, luv.y * 46.0), seed * 4.1);
-  let slash_n = bm_fbm4(vec2<f32>(luv.x * 4.8 + seed * 3.1, luv.y * 14.0 - seed * 1.7));
-
-  // Smooth organic edge taper on ALL FOUR boundaries so NO hard quad border ever shows!
-  let fade_x = smoothstep(0.0, 0.14, luv.x) * smoothstep(1.0, 0.86, luv.x);
-  let fade_y = smoothstep(0.0, 0.12, luv.y) * smoothstep(1.0, 0.88, luv.y);
-  let border = 1.0 - smoothstep(0.0, 0.28, min(luv.y, 1.0 - luv.y));
-  let solid_core = smoothstep(0.42, 0.68, slash_n * 0.62 + fibril_a * 0.44 + border * 0.48);
-  let strand_alpha = clamp((solid_core * 0.88 + fibril_b * border * 0.32) * fade_x * fade_y * base_op, 0.0, 0.96);
-  if (strand_alpha < 0.01) { discard; }
-
-  let d_eye = EYE_POS - p;
-  let r_eye = max(length(d_eye), 0.04);
-  let eye_back = exp(-r_eye * 5.8);
-  let storm_lit = exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 10.5) * 0.85 + exp(-dot(p - LIGHT_STORM1, p - LIGHT_STORM1) * 11.5) * 0.72;
-  let ruby_bounce = exp(-bm_sq((p.y + 0.37) * 6.2)) * exp(-bm_sq(p.x * 3.4));
-
-  let rib_h = fibril_a * 0.65 + fibril_b * 0.35;
-  let obs_col = mix(vec3<f32>(0.0014, 0.0011, 0.0026), vec3<f32>(0.0075, 0.0055, 0.012), rib_h * 0.72);
-  let magenta_sss = vec3<f32>(0.18, 0.006, 0.088) * eye_back * (0.18 + 0.75 * (1.0 - border)) * fibril_a * mix(0.45, 1.25, tint_mode);
-  let violet_sheen = vec3<f32>(0.12, 0.082, 0.22) * storm_lit * bm_pow_safe(fibril_b, 2.4) * (0.55 + 0.45 * (1.0 - depth));
-  let ruby_under = bm_crimson_agx(ruby_bounce * (0.12 + 0.36 * fibril_a));
-
-  let col = obs_col + magenta_sss + violet_sheen + ruby_under;
-  let glow_m = clamp((eye_back * tint_mode * 0.05 + ruby_bounce * 0.04) * fibril_b, 0.0, 0.12);
-
-  var fo: MrtOut;
-  fo.color = vec4<f32>(col * strand_alpha, strand_alpha);
-  fo.mask = vec4<f32>(glow_m * strand_alpha, 0.0, 0.0, strand_alpha);
-  return fo;
+// A hooded figure one unit tall that faces along z. x is the distance and y the distance to the
+// lantern on the staff. look tips the head back.
+fn figure(p: vec3<f32>, look: f32, sway: f32) -> vec2<f32> {
+  let y = clamp(p.y, 0.0, 1.0);
+  let q = p - vec3<f32>(sway * y, 0.0, (0.13 - 0.20 * look) * y * y);
+  let hem = 0.26 - 0.17 * pow(y, 0.7) + 0.012 * sin(atan2(q.x, q.z) * 7.0) * (1.0 - y);
+  let cloak = max((length(q.xz * vec2<f32>(0.92, 1.0)) - hem) * 0.85, max(q.y - 0.80, -q.y));
+  let h = q - vec3<f32>(0.0, 0.86, 0.03 - 0.05 * look);
+  let hood = (length(vec3<f32>(h.x, h.y - 0.35 * h.z * (look * 2.0 - 1.0), h.z * 0.78)) - 0.105) * 0.8;
+  let s = p - vec3<f32>(0.23, 0.0, 0.17);
+  let staff = max(length(s.xz) - 0.014, abs(s.y - 0.56) - 0.56);
+  // An arm out to the staff.
+  let a = q - vec3<f32>(0.05, 0.62, 0.06);
+  let to = vec3<f32>(0.18, 0.0, 0.10);
+  let arm = length(a - to * clamp(dot(a, to) / dot(to, to), 0.0, 1.0)) - 0.035;
+  let lamp = length(s - vec3<f32>(0.0, 1.13, 0.0)) - 0.045;
+  return vec2<f32>(min(min(blend(blend(cloak, hood, 0.10), arm, 0.05), staff), lamp), lamp);
 }
 
-// Pass 3b: Seamless continuous sculpted obsidian tendon ribbons (ZERO bamboo joint seams!).
-struct TendonVsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) local: vec2<f32>,
-  @location(1) world_p: vec2<f32>,
-  @location(2) info: vec4<f32>,     // r_curr, depth, kind, seed
-  @location(3) dir_glow: vec4<f32>, // tx, ty, t_param, glow_bias
-};
-
-@vertex
-fn vs_tendon(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> TendonVsOut {
-  let seg = tendons[iid];
-  let t = time_val();
-  let a = seg.ab.xy + sway_offset(seg.ab.xy, seg.info.z, t);
-  let b = seg.ab.zw + sway_offset(seg.ab.zw, seg.info.z, t);
-  let ab = b - a;
-  let seg_len = max(length(ab), 1e-5);
-  let tang = ab * (1.0 / seg_len);
-  let perp = vec2<f32>(-tang.y, tang.x);
-
-  let r0 = seg.info.x;
-  let r1 = seg.info.y;
-  let px = 1.0 / max(u.u0.y, 1.0);
-  // Slight overlap only (0.4px) to prevent hairline cracks on bends without double-dark joints!
-  let sx = select(0.0, 1.0, vid == 1u || vid == 3u || vid == 4u);
-  let sy = select(-1.0, 1.0, vid == 2u || vid == 4u || vid == 5u);
-
-  let r_curr = mix(r0, r1, sx);
-  let r_pad = r_curr + px * 1.4;
-  let along = mix(-px * 0.15, seg_len + px * 0.15, sx);
-  let p_local = a + tang * along + perp * (sy * r_pad);
-
-  var out: TendonVsOut;
-  out.pos = vec4<f32>(to_ndc(p_local), 0.0, 1.0);
-  out.local = vec2<f32>(sx, sy * (r_pad / max(r_curr, px * 0.45)));
-  out.world_p = p_local;
-  out.info = vec4<f32>(r_curr, seg.info.z, seg.info.w, seg.misc.x);
-  out.dir_glow = vec4<f32>(tang.x, tang.y, mix(seg.misc.y, seg.misc.z, sx), seg.misc.w);
-  return out;
-}
-
-@fragment
-fn fs_tendon(in: TendonVsOut) -> MrtOut {
-  let px = 1.0 / max(u.u0.y, 1.0);
-  let p = in.world_p;
-  let r_curr = max(in.info.x, px * 0.35);
-  let depth = in.info.y;
-  let kind = in.info.z;
-  let seed = in.info.w;
-  let tang = vec2<f32>(in.dir_glow.x, in.dir_glow.y);
-  let norm2 = vec2<f32>(-tang.y, tang.x);
-  let t_param = in.dir_glow.z;
-  let glow_bias = in.dir_glow.w;
-
-  // Side-edge only analytical AA (no end-caps -> completely seamless continuous curved blades!).
-  let d_px = (abs(in.local.y) - 1.0) * r_curr;
-  let aa = max(px * 0.85, r_curr * 0.12);
-  let cov = 1.0 - smoothstep(-aa, aa, d_px);
-  if (cov < 0.01) { discard; }
-
-  let thin_fade = clamp(r_curr / max(px * 0.65, 1e-4), 0.25, 1.0);
-  let alpha = cov * thin_fade;
-
-  let cy = clamp(in.local.y, -1.0, 1.0);
-  let cz = sqrt(max(1.0 - cy * cy, 0.01));
-  // Smooth continuous longitudinal sinew grain in world-space + continuous t_param!
-  let fib = sin(cy * 11.0 + t_param * 22.0 + seed * 19.0) * 0.5 + 0.5;
-  let micro = bm_vnoise(p * 42.0 + vec2<f32>(seed * 3.1, seed * 7.3));
-  let bump = (fib - 0.5) * 0.38 + (micro - 0.5) * 0.22;
-  let n3 = bm_safe_norm(vec3<f32>(norm2 * (cy + bump * 0.34), cz));
-
-  let l_storm = bm_safe_norm(vec3<f32>(LIGHT_STORM0 - p, 0.30));
-  let l_storm2 = bm_safe_norm(vec3<f32>(LIGHT_STORM1 - p, 0.22));
-  let l_eye = bm_safe_norm(vec3<f32>(EYE_POS - p, 0.12));
-  let l_chasm = bm_safe_norm(vec3<f32>(LIGHT_CHASM - p, 0.16));
-
-  let eye_d = length(EYE_POS - p);
-  let eye_att = exp(-eye_d * 5.6);
-  let storm_att = 0.18 + 0.85 * exp(-dot(p - LIGHT_STORM0, p - LIGHT_STORM0) * 7.5) + 0.72 * exp(-dot(p - LIGHT_STORM1, p - LIGHT_STORM1) * 8.5);
-  let ruby_att = exp(-bm_sq((p.y + 0.375) * 6.4)) * exp(-bm_sq(p.x * 3.4));
-
-  let fresnel = bm_pow_safe(1.0 - cz, 3.6);
-  let diff_storm = max(dot(n3, l_storm), 0.0) * 0.65 + max(dot(n3, l_storm2), 0.0) * 0.45;
-  let spec_storm = bm_pow_safe(max(dot(n3, bm_safe_norm(l_storm + vec3<f32>(0.0, 0.0, 1.0))), 0.0), 46.0);
-  let rim_eye = fresnel * max(dot(n3, l_eye) + 0.28, 0.0);
-  let diff_ruby = max(dot(n3, l_chasm), 0.0) * 0.65 + fresnel * 0.35;
-
-  let base_ink = mix(vec3<f32>(0.0014, 0.0011, 0.0024), vec3<f32>(0.0068, 0.0050, 0.011), fib * 0.48 + micro * 0.28);
-  let storm_col = vec3<f32>(0.24, 0.18, 0.44) * (diff_storm * 0.12 + spec_storm * 0.82) * storm_att;
-  let eye_col = vec3<f32>(0.50, 0.020, 0.24) * rim_eye * eye_att * (0.60 + glow_bias * 0.72);
-  let ruby_col = bm_crimson_agx(diff_ruby * ruby_att * (0.36 + 0.28 * select(0.0, 1.0, kind > 2.5 && kind < 3.5)));
-
-  // Smooth continuous organic wet sheen (no periodic rivet/bead dots!).
-  let sheen_n = bm_pow_safe(bm_vnoise(p * 30.0 + vec2<f32>(seed * 3.7, seed * 8.1)), 5.0);
-  let glint = sheen_n * eye_att * smoothstep(0.05, 0.22, eye_d) * (1.0 - depth * 0.65) * glow_bias;
-  let col_lit = base_ink + storm_col + eye_col + ruby_col + vec3<f32>(1.4, 0.06, 0.64) * glint * 0.34;
-
-  let mask_out = clamp(glint * 0.42 + ruby_att * 0.04, 0.0, 0.42);
-  var fo: MrtOut;
-  fo.color = vec4<f32>(col_lit * alpha, alpha);
-  fo.mask = vec4<f32>(mask_out * alpha, 0.0, 0.0, alpha);
-  return fo;
-}
-
-// Pass 4: Organic serrated horizon spikes inside the ruby furnace & razor fractured basalt shelf
-// (crisp ember specks & thin magma fissures — ZERO blurry red ovals!).
-@fragment
-fn fs_foreground(in: VsOut) -> MrtOut {
-  let t = time_val();
-  let p = uv_to_p(in.uv);
-  let px = 1.0 / max(u.u0.y, 1.0);
-
-  // Needle-sharp gothic spires silhouetted sharply inside the fiery crimson chasm pit!
-  let center_dip = exp(-bm_sq(p.x * 5.6));
-  let peak_env = (0.115 + 0.185 * smoothstep(0.05, 0.34, abs(p.x))) * (1.0 - 0.36 * center_dip);
-  let peak_r = ridge_1d(p.x + 0.04, 17.5, 4.7, 3.0);
-  let peak_fine = ridge_1d(p.x - 0.12, 38.0, 11.3, 2.4) * 0.36;
-  let peak_h = -0.435 + (peak_r * 0.84 + peak_fine * 0.42) * peak_env;
-
-  // Flanking dark obsidian cliff ramparts + flat wet fractured basalt foreground ledge.
-  let ramp_l = -0.45 + smoothstep(0.00, -0.35, p.x) * 0.22 + (bm_fbm4(vec2<f32>(p.x * 16.0, 2.4)) - 0.5) * 0.048;
-  let ramp_r = -0.455 + smoothstep(0.02, 0.35, p.x) * 0.21 + (bm_fbm4(vec2<f32>(p.x * 15.0, 6.9)) - 0.5) * 0.044;
-  let shelf_h = -0.422 + (bm_fbm4(vec2<f32>(p.x * 13.0, 9.1)) - 0.5) * 0.024;
-  let fg_h = max(shelf_h, max(ramp_l, ramp_r));
-
-  let m_peak = smoothstep(peak_h + px * 1.1, peak_h - px * 1.1, p.y);
-  let m_fg = smoothstep(fg_h + px * 1.1, fg_h - px * 1.1, p.y);
-  let cov = max(m_peak, m_fg);
-  if (cov < 0.005) { discard; }
-
-  let rock_n = bm_fbm4(p * vec2<f32>(22.0, 56.0));
-  let strata = sin(p.y * 175.0 + rock_n * 8.2 + p.x * 24.0) * 0.5 + 0.5;
-  let chip = chasm_ridge2(p * vec2<f32>(18.0, 38.0), 3.7);
-
-  let ruby_zone = exp(-bm_sq(p.x * 4.4)) * smoothstep(0.20, 0.04, abs(p.x));
-  // Fully occlude peak_crest behind solid foreground cliffs so ZERO red squiggle bleeds onto dark hills!
-  let peak_crest = exp(-max(peak_h - p.y, 0.0) * 165.0) * m_peak * (1.0 - m_fg);
-  let fg_crest = exp(-max(fg_h - p.y, 0.0) * 135.0) * m_fg;
-
-  var col = mix(vec3<f32>(0.0010, 0.0009, 0.0019), vec3<f32>(0.0082, 0.0068, 0.013), rock_n * 0.55 + chip * 0.30 * strata);
-  col = col + bm_crimson_agx(peak_crest * ruby_zone * 0.92 * (0.48 + 0.52 * rock_n));
-
-  // Wet cool slate sheen across flat stratified foreground basalt shelf ledges.
-  let terrace = smoothstep(-0.422, -0.495, p.y) * smoothstep(0.42, 0.86, strata) * m_fg;
-  col = col + vec3<f32>(0.036, 0.042, 0.064) * terrace * 0.58 + vec3<f32>(0.022, 0.020, 0.038) * fg_crest * (1.0 - ruby_zone * 0.6) * 0.70;
-
-  // Razor-thin molten ruby magma crack lines inside fractured basalt crevices (no blurry ovals!).
-  let crack_f = bm_pow_safe(chasm_ridge2(p * vec2<f32>(14.0, 48.0), 8.3), 7.0);
-  let crack_env = smoothstep(-0.44, -0.495, p.y) * smoothstep(0.28, 0.04, abs(p.x + 0.06)) * m_fg;
-  let pulse = 0.85 + 0.18 * sin(t * 2.1 + p.x * 19.0);
-  let magma_vein = crack_f * crack_env * 2.1 * pulse;
-  col = col + bm_crimson_agx(magma_vein);
-
-  let glow_m = clamp(magma_vein * 0.52 + peak_crest * ruby_zone * 0.16, 0.0, 0.72);
-  var fo: MrtOut;
-  fo.color = vec4<f32>(col * cov, cov);
-  fo.mask = vec4<f32>(glow_m * cov, 0.0, 0.0, cov);
-  return fo;
-}
-
-// Pass 5: Crisp sky stars, rising fiery ruby chasm embers, vertical streaks, magenta motes & tiny floor sparks.
-struct SparkVsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) quad: vec2<f32>,
-  @location(1) col: vec3<f32>,
-  @location(2) info: vec4<f32>, // kind, twinkle, size_px, fade
-};
-
-@vertex
-fn vs_spark(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> SparkVsOut {
-  let sp = sparks[iid];
-  let t = time_val();
-  let kind = sp.col_kd.w;
-  let phase = sp.pos_sz.z;
-  let sz = sp.pos_sz.w;
-  var p = sp.pos_sz.xy;
-  var fade = 1.0;
-  var twinkle = 1.0;
-
-  if (kind < 0.5) {
-    twinkle = 0.72 + 0.28 * sin(t * (1.8 + fract(phase * 3.1) * 2.4) + phase * BM_TAU);
-  } else if (kind < 1.5) {
-    let life = fract(phase + t * 0.12);
-    p.y = mix(-0.44, -0.18, life);
-    p.x = p.x + sin(t * 1.3 + phase * 17.0 + life * 5.0) * 0.016;
-    fade = smoothstep(0.0, 0.12, life) * smoothstep(1.0, 0.20, life);
-    twinkle = 0.82 + 0.28 * sin(t * 5.0 + phase * 23.0);
-  } else if (kind < 2.5) {
-    p = p + vec2<f32>(sin(t * 0.62 + phase * 13.0) * 0.010, cos(t * 0.50 + phase * 11.0) * 0.008);
-    twinkle = 0.65 + 0.35 * sin(t * 2.8 + phase * 19.0);
-  } else if (kind < 3.5) {
-    let life = fract(phase + t * 0.22);
-    p.y = mix(-0.41, -0.22, life);
-    p.x = p.x + sin(t * 1.1 + phase * 11.0) * 0.010;
-    fade = smoothstep(0.0, 0.18, life) * smoothstep(1.0, 0.28, life);
-  } else {
-    // Crisp glowing pinpoint magma embers nestled in the dark foreground basalt floor.
-    twinkle = 0.72 + 0.30 * sin(t * 3.2 + phase * 17.0);
+// The nearest pilgrim: distance to the figure and to its lantern.
+fn pilgrims(p: vec3<f32>) -> vec2<f32> {
+  let walk = 3.0 * phase;
+  let first = floor(p.z / GAP - walk);
+  var d = vec2<f32>(1e3);
+  for (var i = 0; i < 2; i++) {
+    let id = first + f32(i);
+    let own = i32(id - 3.0 * floor(id / 3.0));
+    let h = bm_cv_hash33(vec3<i32>(own, 7, 3));
+    let z = (id + walk) * GAP + (h.x - 0.5) * 0.22;
+    let x = path_x(z) + (h.y - 0.5) * 0.14;
+    let tall = 0.170 + 0.030 * h.z;
+    let step_ = 0.035 * sin(BM_CV_TAU * (phase * 27.0 + h.x));
+    let e = figure((p - vec3<f32>(x, floor_low(x, z) - 0.02, z)) / tall, 0.0, step_) * tall;
+    d = min(d, e);
   }
+  for (var i = 0; i < 2; i++) {
+    let c = STOPPED[i];
+    let sx = path_x(c.y) + c.x;
+    if (abs(p.z - c.y) < 0.4) {
+      let e = figure((p - vec3<f32>(sx, floor_low(sx, c.y) - 0.02, c.y)) / c.z, 1.0, 0.0) * c.z;
+      d = vec2<f32>(min(d.x, e.x), min(d.y, e.y));
+    }
+  }
+  return d;
+}
 
-  let sx = select(-1.0, 1.0, vid == 1u || vid == 3u || vid == 4u);
-  let sy = select(-1.0, 1.0, vid == 2u || vid == 4u || vid == 5u);
-  let q = vec2<f32>(sx, sy);
+// Light on the ground past the pilgrims, 0 to 1.
+fn past(p: vec3<f32>) -> f32 {
+  let l = normalize(EYE - p);
+  var s = bm_sh_start(0.015);
+  for (var i = 0; i < 18 && bm_sh_go(s, 0.9); i++) { s = bm_sh_step(s, pilgrims(p + l * s.x).x, 55.0, 0.02, 0.15); }
+  return bm_sh_light(s);
+}
 
-  let aspect_q = select(vec2<f32>(1.0, 1.0), vec2<f32>(0.32, 2.95), kind > 2.5 && kind < 3.5);
-  let wp = p + q * sz * aspect_q;
+// The pilgrims themselves: colour and cover.
+fn walkers(rd: vec3<f32>, far: f32, px: f32) -> vec4<f32> {
+  if (rd.y > -0.004) { return vec4<f32>(0.0); }
+  // They stand between the floor and one unit above it.
+  var t = max((0.95 - CAM.y) / rd.y, 3.0);
+  let end = min(far + 0.05, 58.0);
+  var best = 1e3;
+  var at = t;
+  for (var i = 0; i < 56 && t < end; i++) {
+    let p = CAM + rd * t;
+    let side = abs(p.x - path_x(p.z)) - 0.62;
+    if (side > 0.25) { t += side * 0.40; continue; }
+    let d = pilgrims(p).x;
+    if (d / t < best) { best = d / t; at = t; }
+    if (d < px * t * 0.25) { best = -1.0; break; }
+    t += min(d, 0.22) * 0.9;
+  }
+  let cover = clamp(0.5 - best / px, 0.0, 1.0);
+  if (cover <= 0.0) { return vec4<f32>(0.0); }
+  let p = CAM + rd * at;
+  let foot = px * at;
+  let e = max(foot, 0.004);
+  let k = vec2<f32>(1.0, -1.0);
+  let n = normalize(k.xyy * pilgrims(p + k.xyy * e).x + k.yyx * pilgrims(p + k.yyx * e).x
+    + k.yxy * pilgrims(p + k.yxy * e).x + k.xxx * pilgrims(p + k.xxx * e).x);
+  let l = normalize(EYE - p);
+  let light = day(along(p), 0.22 + 0.015 * p.z);
+  let r = max(pilgrims(p).y, 0.0);
+  let c = vec3<f32>(0.085, 0.066, 0.052);
+  // Low light from ahead catches the edges of the cloaks.
+  let rim = pow(1.0 - max(dot(n, -rd), 0.0), 2.0);
+  var col = c * mix(NIGHT, SUN * SUNLIGHT * 0.8 * max(dot(n, l), 0.0) + SHADE * 0.30 + SUN * rim * 0.9, light);
+  let warm = vec3<f32>(1.0, 0.60, 0.20);
+  col += c * warm * (1.0 - 0.9 * light) * 0.10 / (0.010 + r * r * 4.0);
+  col += warm * smoothstep(foot, -foot * 0.5, r - 0.002) * mix(6.0, 1.4, light);
+  let h = haze_at(rd, at);
+  return vec4<f32>(col * h.a + h.rgb, cover);
+}
 
-  var out: SparkVsOut;
-  out.pos = vec4<f32>(to_ndc(wp), 0.0, 1.0);
-  out.quad = q;
-  out.col = sp.col_kd.rgb;
-  out.info = vec4<f32>(kind, twinkle, sz * u.u0.y, fade);
-  return out;
+// The far cliff --------------------------------------------------------------------------
+// A plane with relief, and an opening of real depth. q is measured from the eye.
+
+// The lower and upper edges of the opening. Shut, they meet along one line.
+fn edges(x: f32, open: f32) -> vec2<f32> {
+  let v = clamp(x / LID.x, -1.0, 1.0);
+  let a = 1.0 - v * v;
+  let rough = tap(vec3<f32>(x * 0.055, 0.8, 0.2), 0.0);
+  let meet = -2.1 * a * a + (rough.r - 0.42) * 0.7 * a;
+  let up = LID.y * pow(a, 1.35) * (1.0 - 0.16 * v) + (rough.g - 0.42) * 1.6 * a;
+  let low = -LID.z * a * a + (rough.r - 0.42) * 1.0 * a;
+  return vec2<f32>(mix(meet, min(low, meet), open), mix(meet, max(up, meet), open));
+}
+
+fn bend(q: vec2<f32>, open: f32) -> vec3<f32> {
+  let e = edges(q.x, open);
+  let b = bm_lr_bend(q.y - (e.x + e.y) * 0.5, (e.x - e.y) * 0.5, (e.y - e.x) * 0.5, 4.5);
+  return vec3<f32>(b, select(-1.0, 1.0, q.y > (e.x + e.y) * 0.5));
+}
+
+// A rounded roll of stone between two distances from the opening.
+fn roll(d: f32, a: f32, b: f32) -> f32 {
+  let x = clamp((2.0 * d - a - b) / (b - a), -1.0, 1.0);
+  return sqrt(1.0 - x * x);
+}
+
+// The thickness of each lid. The upper one is longer when it is down.
+fn lid_size(side: f32, open: f32) -> f32 { return select(0.62, 1.0 + 0.75 * (1.0 - open), side > 0.0); }
+
+// The lids alone: two folds each, and a hollow round them.
+fn lid_shape(b: vec3<f32>, x: f32, open: f32) -> f32 {
+  let k = lid_size(b.z, open);
+  let hollow = -2.2 * exp(-pow((b.y - 6.0 * max(k, 1.0)) / 2.6, 2.0));
+  return ((roll(b.y, -0.3, 2.3 * k) * 1.9 + roll(b.y, 2.3 * k, 4.3 * k) * 1.1) * k + hollow) * smoothstep(1.30, 0.55, abs(x) / LID.x);
+}
+
+// How far the cliff stands toward us.
+fn relief(q: vec2<f32>, open: f32) -> f32 {
+  let b = bend(q, open);
+  let n = tap(vec3<f32>(q * vec2<f32>(0.030, 0.014), 0.23), 0.0);
+  let bed = bm_lr_beds((b.x + (n.a - 0.5) * 1.4) * 0.62, 31, 0.14).x * 0.75 + bm_lr_beds(b.x * 2.3, 47, 0.2).x * 0.14;
+  return bed + n.g * 1.5 + lid_shape(b, q.x, open);
+}
+
+// Daylight on the far cliff and in the sky. Both edges spread from the eye before they set out.
+fn far_day(d: vec2<f32>) -> f32 {
+  let q = (d * EYE.z + CAM.xy - EYE.xy) * vec2<f32>(0.55, 1.0);
+  return day(84.0 - 1.1 * min(length(q), 22.0), 14.0);
+}
+
+fn sky(d: vec2<f32>) -> vec3<f32> {
+  let n = tap(vec3<f32>(d * vec2<f32>(0.35, 0.9), 0.5), 1.0);
+  let c = mix(HAZE * 0.95, vec3<f32>(0.88, 0.86, 0.80), smoothstep(0.1, 0.55, d.y)) * (0.84 + 0.32 * n.a);
+  return mix(NIGHT * 1.5, c, far_day(d));
+}
+
+// Colour, and how clear the air is in front of it.
+fn far_cliff(d: vec2<f32>, px: f32) -> vec4<f32> {
+  let open = lids();
+  let light = far_day(d);
+  let turn = vec2<f32>(0.990, 0.139);
+  let r = d * EYE.z + CAM.xy - EYE.xy;
+  let q = vec2<f32>(r.x * turn.x + r.y * turn.y, r.y * turn.x - r.x * turn.y);
+  let e = px * EYE.z;
+  let b = bend(q, open);
+  if (b.y < -0.05) {
+    // Through the thickness of the cliff. We look up, so the underside of the upper lid shows.
+    let slope = vec2<f32>(d.x * turn.x + d.y * turn.y, d.y * turn.x - d.x * turn.y);
+    var deep = DEEP;
+    var last = -b.y;
+    for (var i = 1; i <= 14; i++) {
+      let s = DEEP * f32(i) / 14.0;
+      let in_ = -(bend(q + slope * s, open).y + 0.09 * s);
+      if (in_ < 0.0) { deep = s - DEEP / 14.0 * (-in_) / max(last - in_, 1e-4); break; }
+      last = in_;
+    }
+    if (deep < DEEP) {
+      let at = q + slope * deep;
+      let x = deep / DEEP;
+      let grain = bm_lr_beds(deep * 1.6 + at.x * 0.10, 53, 0.2);
+      let c = stone(at.x * 0.3 + deep * 0.4) * (0.55 + 0.6 * grain.x);
+      // Light comes in from the back and dies toward the mouth.
+      return vec4<f32>(c * (SUN * (0.05 + 2.1 * x * x * x) * open + NIGHT), 0.80);
+    }
+    // The eclipse, far behind.
+    let c = q + slope * 9.0 - vec2<f32>(1.9, 2.45);
+    let r1 = length(c);
+    let ray = tap(vec3<f32>(normalize(c + 1e-4) * 0.35, 0.2 + 0.02 * r1), 0.0);
+    let ring = exp(-abs(r1 - DISC) / 0.09) * 6.0 + exp(-max(r1 - DISC, 0.0) / (0.35 + 1.5 * ray.b * ray.b)) * 2.2;
+    let air = mix(HAZE * 0.42, HAZE * 1.25, exp(-max(r1 - DISC, 0.0) / 1.8));
+    let out = mix(air + SUN * ring, vec3<f32>(0.012, 0.010, 0.010) + SUN * 0.05 * exp((r1 - DISC) / 0.35), smoothstep(DISC + e, DISC - e, r1));
+    // The upper lid hangs in front and shades the top.
+    return vec4<f32>(out * (0.30 + 0.70 * smoothstep(0.0, 1.6, -b.y)) * mix(0.35, 1.0, open), 0.90);
+  }
+  let line = tap(vec3<f32>(d.x * 0.42, 0.33, 0.1), 0.0);
+  let up = 0.400 + 0.20 * (line.a - 0.5) + 0.06 * exp(-pow((d.x - 0.24) / 0.16, 2.0));
+  let top = mix(up, bm_lr_steps(up / 0.022, 0.4) * 0.022, 0.8);
+  if (d.y > top + px) { return vec4<f32>(sky(d), 0.55); }
+  let s = 0.14;
+  let h = relief(q, open);
+  let n = normalize(vec3<f32>(h - relief(q + vec2<f32>(s, 0.0), open), h - relief(q + vec2<f32>(0.0, s), open), s * 1.5));
+  let mask = smoothstep(1.30, 0.55, abs(q.x) / LID.x);
+  let thick = lid_size(b.z, open);
+  // Creases hold shade: between the folds, in the hollow, and where the lids meet when shut.
+  let crease = 1.0 - mask * (0.60 * exp(-pow((b.y - 2.3 * thick) / 0.28, 2.0)) + 0.35 * exp(-pow((b.y - 4.4 * thick) / 0.5, 2.0)));
+  let shut = exp(-b.y / 0.22) * (1.0 - open);
+  // The corners run out into cracks.
+  let wander = (tap(vec3<f32>(q.x * 0.09, 0.45, 0.7), 0.0).g - 0.42) * 2.4;
+  let reach = abs(q.x) / LID.x;
+  let crack = smoothstep(0.80, 0.98, reach) * smoothstep(1.75, 1.05, reach)
+    * exp(-abs(q.y - wander * smoothstep(0.85, 1.3, reach)) / (0.09 + 0.16 * smoothstep(1.6, 0.9, reach)));
+  // In the dark a little light from above picks out the shape of the lids, not the beds.
+  var night = 0.0;
+  if (light < 1.0) {
+    let g = 0.3;
+    let s0 = lid_shape(b, q.x, open);
+    let m = normalize(vec3<f32>(s0 - lid_shape(bend(q + vec2<f32>(g, 0.0), open), q.x + g, open), s0 - lid_shape(bend(q + vec2<f32>(0.0, g), open), q.x, open), g * 1.6));
+    night = 0.8 + 9.0 * pow(max(m.y, 0.0), 2.0) + 1.2 * max(n.y, 0.0);
+  }
+  let fill = 0.22 + 0.95 * max(dot(n, normalize(vec3<f32>(-0.45, 0.80, 0.40))), 0.0);
+  // The dark takes the colour out of the beds and leaves the shape of the lids.
+  let c = mix(vec3<f32>(0.50), stone(b.x * 0.62), 0.25 + 0.75 * light) * crease * (1.0 - 0.85 * max(shut, crack));
+  var col = c * fill * mix(NIGHT * night, vec3<f32>(0.62, 0.60, 0.55), light);
+  // What gets past the lids runs over the lower one and down the cliff.
+  let below = select(0.0, 1.0, b.z < 0.0);
+  let spill = below * (1.6 * exp(-b.y / 0.7) + 0.55 * exp(-b.y / 4.5)) * exp(-pow(q.x / 6.2, 2.0)) * (0.20 + 1.1 * max(n.y, 0.0));
+  let rim = (1.0 - below) * 0.35 * exp(-b.y / 0.35) * exp(-pow(q.x / 7.0, 2.0));
+  col += c * SUN * (spill * 2.4 + rim) * open;
+  // Dust falls from the lids as they move.
+  let fell = clamp((phase - SHUT.x - 0.03) / 0.16, 0.0, 1.0);
+  let curtain = tap(vec3<f32>(q.x * 0.85, q.y * 0.050 + phase * 5.0, 0.9), 0.0).g;
+  let under = max(-q.y - 0.8, 0.0);
+  col += c * light * 0.35 * smoothstep(0.30, 0.85, curtain) * smoothstep(0.0, 0.6, under) * smoothstep(15.0 * fell, 9.0 * fell - 2.0, under)
+    * mask * smoothstep(0.0, 0.2, fell) * (1.0 - smoothstep(0.6, 1.0, fell));
+  return vec4<f32>(mix(col, sky(d), smoothstep(top - px, top + px, d.y)), 0.55);
+}
+
+// Air ------------------------------------------------------------------------------------
+
+fn haze_at(d: vec3<f32>, t: f32) -> vec4<f32> {
+  let mu = max(dot(d, normalize(EYE - CAM)), 0.0);
+  let tint = mix(mix(vec3<f32>(0.64, 0.62, 0.60), HAZE * 0.95, smoothstep(0.80, 0.985, mu)), SUN * 1.35, pow(mu, 40.0) * 0.7);
+  // With the far end dark the air left in the light turns to plain bone.
+  let near = mix(vec3<f32>(0.20, 0.19, 0.18), tint, day(58.0, 6.0));
+  var acc = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  let dt = t / 10.0;
+  for (var i = 0; i < 10; i++) {
+    let p = CAM + d * dt * (f32(i) + 0.5);
+    let sigma = 0.0135 * exp(-max(p.y, 0.0) * 0.045) + 0.030 * exp(-max(p.y, 0.0) * 1.1) * smoothstep(9.0, 40.0, p.z);
+    acc = bm_cv_step(acc, mix(NIGHT * 0.9, near, day(along(p), 0.6 + dt * 0.6)), sigma, dt);
+  }
+  return acc;
+}
+
+// Slits along the joints of the walls. They open like lids once the dark has passed, and shut
+// before the light is back. Only light shows inside.
+fn slits(p: vec3<f32>, y: f32, foot: f32) -> f32 {
+  let row = floor(y * 0.9 + 0.5);
+  let part = tap(vec3<f32>(p.z * 0.085, row * 0.37, p.x * 0.085), 0.0);
+  let h = bm_lr_hash(i32(row) * 31 + i32(floor(p.z * 0.16)), 5);
+  let z = along(p);
+  let a = passes(DARK, z) + 0.010 + 0.030 * h.x;
+  let b = passes(DAWN, z) - 0.022 + 0.012 * h.y;
+  let wake = smoothstep(a, a + 0.045, phase) * (1.0 - smoothstep(b, b + 0.012, phase));
+  if (wake <= 0.0) { return 0.0; }
+  // Most are thin; about one in five opens further.
+  let half = max(part.g - 0.44, 0.0) * mix(0.12, 0.36, smoothstep(0.78, 0.84, h.y)) * mix(0.45, 1.0, smoothstep(5.0, 18.0, p.z)) * wake;
+  let line = (fract(y * 0.9 + 0.5 + (part.a - 0.5) * 0.25) - 0.5) / 0.9;
+  let glow = 0.22 + 1.1 * clamp(0.5 - 0.5 * line / max(half, 1e-3), 0.0, 1.0);
+  return bm_lr_slit(abs(line), half, foot) * glow + 0.09 * exp(-max(abs(line) - half, 0.0) / 0.10) * smoothstep(0.0, 0.03, half);
 }
 
 @fragment
-fn fs_spark(in: SparkVsOut) -> MrtOut {
-  let q = in.quad;
-  let r2 = dot(q, q);
-  let kind = in.info.x;
-  let twinkle = in.info.y;
-  let fade = in.info.w;
-
-  let core = exp(-r2 * select(19.0, 28.0, kind < 0.5 || kind > 3.5));
-  let halo = exp(-sqrt(r2) * 6.0) * select(0.28, 0.14, kind < 0.5);
-  let e = (core + halo) * twinkle * fade;
-  let rgb = in.col * e;
-  let bm = clamp((core * 0.90 + halo * 0.32) * twinkle * fade * select(0.76, 0.34, kind < 0.5), 0.0, 0.92);
-
-  var fo: MrtOut;
-  fo.color = vec4<f32>(rgb, 0.0);
-  fo.mask = vec4<f32>(bm, 0.0, 0.0, 0.0);
-  return fo;
+fn fs_scene(in: VsOut) -> @location(0) vec4<f32> {
+  let px = VIEW * 2.0 / u.u0.z;
+  let uv = vec2<f32>((in.uv.x - 0.5) * u.u0.y / u.u0.z, in.uv.y - 0.5) * 2.0;
+  phase = fract(u.u0.x * u.u1.x / LOOP_S);
+  let d = vec3<f32>(uv.x * VIEW, uv.y * VIEW + LIFT, 1.0);
+  let len = length(d);
+  let rd = d / len;
+  let at = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+  let shown = textureSampleLevel(rock_day, clamp_, at, 0.0);
+  let cover = shown.a;
+  var col = vec3<f32>(0.0);
+  var far = EYE.z * len;
+  if (cover > 0.002) {
+    let flat_ = textureSampleLevel(rock_stone, clamp_, at, 0.0) / cover;
+    let shape = textureSampleLevel(rock_shape, clamp_, at, 0.0) / cover;
+    far = flat_.a;
+    let p = CAM + rd * far;
+    let foot = px * far;
+    let c = flat_.rgb;
+    let light = day(along(p), 0.22 + 0.015 * p.z);
+    let up = shape.x;
+    var lit = shown.rgb / cover;
+    let warm = vec3<f32>(1.0, 0.60, 0.20);
+    let side = abs(p.x - path_x(p.z));
+    let near = side < 2.2 && p.y < 1.8;
+    if (near && side < 1.3 && up > 0.2 && light > 0.005) {
+      // The shadows of the pilgrims.
+      lit = max(lit - c * SUN * SUNLIGHT * shape.w * (1.0 - past(p)), vec3<f32>(0.0));
+    }
+    col = mix(c * NIGHT * (0.6 + 0.5 * up) * shape.z, lit, light);
+    if (light < 1.0) {
+      col += EMBER * slits(p, shape.y, foot) * 1.5 * (1.0 - light) * smoothstep(0.75, 0.45, up) * smoothstep(0.6, 1.2, p.y);
+    }
+    if (near) {
+      // Their lanterns light the ground.
+      let r = max(pilgrims(p).y, 0.0);
+      col += c * warm * (1.0 - 0.96 * light) * 0.085 / (0.030 + r * r * 2.0) * exp(-r * 2.2) * (0.4 + 0.6 * max(up, 0.0));
+    }
+    let h = haze_at(rd, far);
+    col = col * h.a + h.rgb;
+  }
+  if (cover < 0.998) {
+    let f = far_cliff(d.xy, px);
+    let h = haze_at(rd, EYE.z * len);
+    let through = mix(h.a, 1.0, f.a * smoothstep(-0.02, 0.12, d.y));
+    col = mix(f.rgb * through + h.rgb * (1.0 - through) / max(1.0 - h.a, 1e-4), col, cover);
+  }
+  let who = walkers(rd, far, px);
+  if (who.a > 0.0) { col = mix(col, who.rgb, who.a); }
+  return vec4<f32>(max(col, vec3<f32>(0.0)) * u.u1.y, 1.0);
 }

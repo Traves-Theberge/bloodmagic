@@ -1,0 +1,277 @@
+namespace web_terrain_audio
+
+/// Keyboard order. The map and the tiles are one stop each.
+fn stops() -> [(u32,u64);14] {
+    [(TAB,0u64),(TAB,1u64),(TAB,2u64),(TAB,3u64),(EXPORT,0u64),(PLAY,0u64),(MAP,0u64)
+     ,(KEYS,0u64),(SIZE,0u64),(STRETCH,0u64),(TURN,0u64),(RIDGE,0u64),(DRIFT,0u64),(HOLD,0u64)]
+}
+
+fn Studio.focus_area(s: Studio, i: u64) -> Option<bm_folio.Rect> {
+    let (id,index) = stops()[i]
+    if id==KEYS { return .Some(s.layout().keys.bounds()) }
+    if id==EXPORT && !s.played { return .None }
+    for t in s.board.targets() { if t.id==id && t.index==index { return .Some(t.area) } }
+    .None
+}
+
+/// Returns false when focus leaves the page, so the browser moves on.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let n = stops().len
+    let next = if s.focus is .Some(i) { if back { if i==0u64 { n } else { i-1u64 } } else { i+1u64 } } else if back { n-1u64 } else { 0u64 }
+    while next<n && s.focus_area(next).is_none() { next = if back { if next==0u64 { n } else { next-1u64 } } else { next+1u64 } }
+    s.focus = if next<n { .Some(next) } else { .None }
+    s.speak = next<n
+    next<n
+}
+
+/// Several fingers at once. The first one down drives the page; the others
+/// play tiles, so a chord can be held by touch.
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave.
+pub fn Studio.contact(mut s: Studio, phase: u32, x: f64, y: f64, finger: u32 = 1, touch: bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x,y)
+    s.touch = touch
+    let drives = match s.primary { .Some(id) => id==finger, .None => s.finger_at(finger) is .None }
+    if drives {
+        match phase {
+            0u32 => s.move_to(p)
+            1u32 => { s.primary = .Some(finger); s.press(p) }
+            2u32 => { s.move_to(p); s.primary = .None; s.let_go(true) }
+            3u32 => { s.primary = .None; s.let_go(false) }
+            _ => { if s.hand==.Idle { s.hover = .None; s.held_at = .None } }
+        }
+        return
+    }
+    match phase {
+        0u32 => {
+            let .Some(i) = s.finger_at(finger) else { return }
+            let .Some(t) = s.board.hit(p) else { return }
+            let note = s.fingers[i].1
+            if t.id!=KEYS || t.index==note { return }
+            s.note_off(note)
+            s.fingers[i] = (finger,t.index)
+            s.note_on(t.index)
+        }
+        1u32 => {
+            if s.fingers.len()>=8u64 { return }
+            let .Some(t) = s.board.hit(p) else { return }
+            if t.id!=KEYS { return }
+            s.fingers.push((finger,t.index))
+            s.note_on(t.index)
+        }
+        2u32 | 3u32 => {
+            let .Some(i) = s.finger_at(finger) else { return }
+            s.note_off(s.fingers[i].1)
+            let keep: Vec<(u32,u64)> = []
+            for j in 0u64..s.fingers.len() { if j!=i { keep.push(s.fingers[j]) } }
+            s.fingers = keep
+        }
+        _ => {}
+    }
+}
+
+fn Studio.finger_at(s: Studio, finger: u32) -> Option<u64> {
+    for i in 0u64..s.fingers.len() { if s.fingers[i].0==finger { return .Some(i) } }
+    .None
+}
+
+/// Where a point of the stage meets the ground, on the unit square.
+pub fn Studio.ground_under(s: Studio, p: bm_folio.Point) -> Option<(f64,f64)> {
+    let view = s.camera(s.layout().stage)
+    let .Some(q) = view.pick(s.land.raised,SIDE.to_u32(),p.x.to_f32(),p.y.to_f32()) else { return .None }
+    .Some((q.x.to_f64()+0.5,q.y.to_f64()+0.5))
+}
+
+/// Put the middle of the loop at a place on the ground.
+pub fn Studio.put_loop(mut s: Studio, x: f64, y: f64) {
+    s.loop_at.x = bm_folio.clamp(x)
+    s.loop_at.y = bm_folio.clamp(y)
+    s.loop_at = s.loop_at.kept(s.land.width)
+    s.drift_clock = 0.0
+    s.speak = true
+}
+
+fn is_slider(id: u32) -> bool { id>=SIZE && id<=DRIFT }
+
+fn Studio.press(mut s: Studio, p: bm_folio.Point) {
+    s.down = p
+    s.moved = false
+    s.focus = .None
+    s.hover = .Some(p)
+    s.hand = .Pressing
+    let .Some(t) = s.board.hit(p) else { return }
+    if t.id==KEYS { s.hand = .Playing { note: t.index }; s.note_on(t.index) }
+    else if is_slider(t.id) { s.hand = .Sliding { id: t.id }; s.put(t.id,t.fraction(p)) }
+    else if t.id==MAP {
+        if s.ground_under(p) is .Some((x,y)) { s.hand = .Moving; s.put_loop(x,y) }
+        else { s.hand = .Turning { yaw: s.yaw } }
+    }
+}
+
+fn Studio.move_to(mut s: Studio, p: bm_folio.Point) {
+    if p.distance(s.down)/s.density>=(if s.touch { 6.0 } else { 3.0 }) { s.moved = true }
+    s.hover = .Some(p)
+    s.held_at = if s.hand==.Idle { s.lap_under(p) } else { .None }
+    match s.hand {
+        .Idle | .Pressing => {}
+        .Sliding { id } => { for t in s.board.targets() { if t.id==id { s.put(id,t.fraction(p)); break } } }
+        .Playing { note } => {
+            let .Some(t) = s.board.hit(p) else { return }
+            if t.id!=KEYS || t.index==note { return }
+            s.note_off(note)
+            s.hand = .Playing { note: t.index }
+            s.note_on(t.index)
+        }
+        .Moving => { if s.ground_under(p) is .Some((x,y)) { s.put_loop(x,y) } }
+        .Turning { yaw } => { s.yaw = yaw+(p.x-s.down.x)/s.density*0.008 }
+    }
+}
+
+fn Studio.let_go(mut s: Studio, done: bool) {
+    let hand = s.hand
+    s.hand = .Idle
+    if hand is .Playing { note } { s.note_off(note) }
+    if s.touch { s.hover = .None }
+    if done && !s.moved && hand==.Pressing { if s.board.hit(s.down) is .Some(t) { s.choose(t.id,t.index) } }
+}
+
+/// Set one control from its place on the track, 0 to 1.
+pub fn Studio.put(mut s: Studio, id: u32, share: f64) {
+    let v = bm_folio.clamp(share)
+    match id {
+        SIZE => { s.loop_at.radius = (0.02+0.30*v)*s.land.width; s.loop_at = s.loop_at.kept(s.land.width) }
+        STRETCH => s.loop_at.narrow = 1.0-0.85*v
+        TURN => s.loop_at.turn = v*3.141592653589793
+        RIDGE => s.ridge = v
+        _ => { s.drift = v; s.drift_set = true }
+    }
+    s.speak = true
+}
+
+fn Studio.nudge(mut s: Studio, id: u32, by: f64) {
+    let now = match id {
+        SIZE => (s.loop_at.radius/s.land.width-0.02)/0.30
+        STRETCH => (1.0-s.loop_at.narrow)/0.85
+        TURN => s.loop_at.turn/3.141592653589793
+        RIDGE => s.ridge
+        _ => s.drift
+    }
+    s.put(id,now+by)
+}
+
+fn Studio.octave(mut s: Studio, by: i64) {
+    let want = s.shift+by
+    if want< -1i64 || want>3i64 { return }
+    // Notes under a finger or a key would lose their place on the keyboard.
+    for i in 0u64..128u64 { s.note_off(i) }
+    s.shift = want
+    s.speak = true
+}
+
+fn Studio.choose(mut s: Studio, id: u32, index: u64) {
+    match id {
+        TAB => s.open(index)
+        PLAY => s.toggle_sound()
+        EXPORT => { if s.played { s.export() } }
+        HOLD => s.set_hold(!s.staying())
+        OCTAVE => s.octave(if index==0u64 { -1i64 } else { 1i64 })
+        _ => {}
+    }
+}
+
+pub fn Studio.key(mut s: Studio, key: str, shift: bool = false) {
+    let (id,index) = if s.focus is .Some(i) { stops()[i] } else { (0u32,0u64) }
+    if bm_surface.typed_step(key) is .Some(step) {
+        let note = s.typed_base()+step
+        if s.releases { s.note_on(note) } else { s.strike(note) }
+        return
+    }
+    let (x,y): (f64,f64) = match key { "ArrowRight" => (1.0,0.0), "ArrowLeft" => (-1.0,0.0), "ArrowUp" => (0.0,-1.0), "ArrowDown" => (0.0,1.0), _ => (0.0,0.0) }
+    if x!=0.0 || y!=0.0 {
+        if is_slider(id) { s.nudge(id,(x-y)*(if shift { 0.1 } else { 0.02 })) }
+        else if id==KEYS { s.octave(if x-y>0.0 { 1i64 } else { -1i64 }) }
+        else {
+            // The arrows walk the loop over the map as it is seen.
+            let step = if shift { 0.05 } else { 0.01 }
+            let c = std.f64.cos(s.yaw)
+            let n = std.f64.sin(s.yaw)
+            let o = s.loop_at
+            s.put_loop(o.x+step*(x*c+y*n),o.y+step*(y*c-x*n))
+        }
+        return
+    }
+    match key {
+        "1" | "2" | "3" | "4" => s.open((key.byte(0u64)-49u8).to_u64())
+        "Crater" => s.open(0u64)
+        "Himalaya" => s.open(1u64)
+        "Hawaii" => s.open(2u64)
+        "Rift" => s.open(3u64)
+        "Play" => s.toggle_sound()
+        "Export" => { if s.played { s.export() } }
+        "z" | "Z" => s.octave(-1i64)
+        "x" | "X" => s.octave(1i64)
+        "c" | "C" => s.set_hold(!s.staying())
+        " " => { if id==0u32 || id==KEYS || id==MAP { s.toggle_sound() } else { s.choose(id,index) } }
+        "Enter" => { if id!=0u32 { s.choose(id,index) } }
+        "Escape" => { s.focus = .None; s.all_off() }
+        _ => {}
+    }
+}
+
+/// A key on the typing keyboard came up. No name means that all of them are
+/// up; the host says so at the start and when the page loses the keyboard.
+pub fn Studio.key_up(mut s: Studio, key: str) {
+    s.releases = true
+    for step in 0u64..13u64 {
+        if key!="" && bm_surface.typed_step(key)!=.Some(step) { continue }
+        let note = s.typed_base()+step
+        let under = if s.hand is .Playing { note: held } { held==note } else { false }
+        for f in s.fingers { if f.1==note { under = true } }
+        if !under { s.note_off(note) }
+    }
+}
+
+fn number(part: str, name: str) -> Option<f64> {
+    if !part.starts_with(name) { return .None }
+    let v = std.num.parse_f64(part.replace(name,"")) ?? std.f64.NAN
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// `?place=hawaii&x=40&y=55&size=30&edge=60&drift=0` in the query or fragment.
+pub fn Studio.route(mut s: Studio, text: str) {
+    let parts = text.replace("?","&").replace("#","&").split("&")
+    let names = ["crater","himalaya","hawaii","rift"]
+    for part in parts { for i in 0u64..4u64 { if part=="place=${names[i]}" { s.open(i) } } }
+    for part in parts {
+        if number(part,"x=") is .Some(v) { s.put_loop(v/100.0,s.loop_at.y) }
+        if number(part,"y=") is .Some(v) { s.put_loop(s.loop_at.x,v/100.0) }
+        if number(part,"size=") is .Some(v) { s.put(SIZE,v/100.0) }
+        if number(part,"edge=") is .Some(v) { s.put(RIDGE,v/100.0) }
+        if number(part,"drift=") is .Some(v) { s.put(DRIFT,v/100.0) }
+    }
+    s.speak = false
+}
+
+/// What the page tells a reader who cannot see it.
+pub fn Studio.announcement(mut s: Studio) -> str {
+    if !s.speak { return "" }
+    s.speak = false
+    let p = places()[s.place]
+    let lap = "Loop ${distance(s.loop_at.radius*2.0)} across, ground from ${grouped(s.lap_low)} to ${grouped(s.lap_high)} metres."
+    let id = if s.focus is .Some(i) { stops()[i].0 } else { 0u32 }
+    let index = if s.focus is .Some(i) { stops()[i].1 } else { 0u64 }
+    match id {
+        TAB => { let q = places()[index]; "${q.name}, ${q.line}.${if index==s.place { " Chosen." } else { "" }}" }
+        PLAY => if s.sound { "Stop the sound." } else { "Play. The page is silent until you press it." }
+        EXPORT => "Export the last eight seconds as a WAV file."
+        SIZE => "Size. $lap"
+        STRETCH => "Stretch ${fixed(1.0/s.loop_at.narrow,10i64)} to 1."
+        TURN => "Turn ${whole(s.loop_at.turn*57.29577951308232)} degrees."
+        RIDGE => "Edge ${whole(s.ridge*100.0)} percent."
+        DRIFT => "Drift ${whole(s.drift*100.0)} percent."
+        HOLD => if s.hold { "Hold on: notes stay until you play them again." } else if s.staying() { "Some notes stay. Press to let them go." } else { "Hold off." }
+        KEYS => "Notes ${bm_surface.note_label(s.base())} to ${bm_surface.note_label(s.base()+24u64)}."
+        MAP => "Map. Arrows move the loop. $lap"
+        _ => "${p.name}. ${if s.sound { "Playing" } else { "Silent" }}. $lap"
+    }
+}

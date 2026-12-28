@@ -1,6 +1,6 @@
 # Package catalog
 
-440 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+443 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-84 packages in `libs/ui`: components, editors, charts and complete workspaces.
+85 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -383,6 +383,7 @@
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | App | Isometric technical drawings and exploded views |
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
+| [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
 | [`bm_strata`](libs/ui/bm_strata/) | App | Geometry for interactive terrain plates |
 | [`bm_relief`](libs/ui/bm_relief/) | App | Rasterize terrain, cut faces and marks with a shared camera and depth buffer |
@@ -403,7 +404,7 @@
 
 ## Graphics
 
-72 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+74 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -416,6 +417,8 @@
 | [`bm_gpu_plan`](libs/gpu/bm_gpu_plan/) | Experimental | WebGPU passes, buffers and HDR post processing described as data |
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
+| [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |
+| [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
 | [`bm_render_graph`](libs/gpu/bm_render_graph/) | Experimental | Frame graph with barriers, culling and aliasing |
@@ -554,7 +557,7 @@
 
 ## Maps
 
-24 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+25 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -568,6 +571,7 @@
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Core | Registered drawings, storeys and equipment |
 | [`bm_map_time`](libs/maps/bm_map_time/) | Experimental | Survey history and terrain change |
 | [`bm_survey_pair`](libs/maps/bm_survey_pair/) | Experimental | Register and compare dated elevations and colour imagery |
+| [`bm_plan_history`](libs/maps/bm_plan_history/) | Experimental | Compare storeys, equipment and linework across dated drawings |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Core | Station series, LiDAR and radar geometry |
 | [`bm_field_data`](libs/maps/bm_field_data/) | App | Radar volumes and station observations |
 | [`bm_laz`](libs/maps/bm_laz/) | Core | Stream LASzip records and decode COPC nodes |
@@ -618,7 +622,6 @@
 
 | Package | Tier | What it does |
 | --- | --- | --- |
-| [`bm_cabi`](libs/ffi/bm_cabi/) | App | C ABI v4 with ten live Metal widgets, used by the Rust crate |
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | Core | GPUI protocol v6: swapchain, panel table and event rings |
 | [`bm_plugin_wasm`](libs/ffi/bm_plugin_wasm/) | Experimental | Host contract for sandboxed WebAssembly plugins |
 
@@ -626,6 +629,7 @@
 
 | Package | Tier | What it does |
 | --- | --- | --- |
+| [`bm_cabi`](tools/bm_cabi/) | Tool | C ABI v4 with ten live Metal widgets, used by the Rust crate |
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |

@@ -1,0 +1,155 @@
+namespace bm_history_view
+
+/// Indices of the earlier and later dates. Changing either endpoint keeps
+/// both dates ordered and never inserts an observation between samples.
+@derive(Copy,Eq)
+pub struct Interval {
+    pub a:u64
+    pub b:u64
+    pub length:u64
+}
+
+pub fn Interval.valid(p:Interval) -> bool {
+    p.a<p.b && p.b<p.length && p.length<=32
+}
+
+pub fn Interval.select(p:Interval,j:u64,earlier:bool=false) -> Interval {
+    if !p.valid() {return p}
+    let q=p
+    if earlier {q.a=if j>=p.b {p.b-1} else {j}}
+    else if j>=p.length {q.b=p.length-1}
+    else {q.b=if j<=p.a {p.a+1} else {j}}
+    q
+}
+
+pub fn Interval.scrub(p:Interval,fraction:f64,earlier:bool=false) -> Interval {
+    if !p.valid() || !std.f64.is_finite(fraction) {return p}
+    let j=std.f64.round(bm_folio.clamp(fraction)*(p.length-1).to_f64()).to_u64()
+    p.select(j,earlier)
+}
+
+pub fn Interval.step(p:Interval,forward:bool,earlier:bool=false,wrap:bool=false) -> Interval {
+    if !p.valid() {return p}
+    let j=if earlier {p.a} else {p.b}
+    let lo=if earlier {0u64} else {p.a+1}
+    let hi=if earlier {p.b-1} else {p.length-1}
+    if forward {
+        if j<hi {return p.select(j+1,earlier)}
+        if wrap {return p.select(lo,earlier)}
+    } else {
+        if j>lo {return p.select(j-1,earlier)}
+        if wrap {return p.select(hi,earlier)}
+    }
+    p
+}
+
+pub fn Model.interval(m:Model) -> Interval {
+    Interval {a:m.pair.a,b:m.pair.b,length:m.history.frames.len()}
+}
+
+/// One value for each acquisition. Gaps are explicit and break the line.
+/// Horizontal distance encodes sequence even for irregular survey dates.
+@derive(Copy)
+pub struct Track {
+    priv values:[f64;32]=[0.0;32]
+    priv valid:u32=0
+    priv highlights:u32=0
+}
+
+pub fn Track.set(mut t:Track,index:u64,sample:Option<f64>) {
+    if index>=32 {return}
+    let mask=1u32<<index.to_u32()
+    if sample is .Some(value) && std.f64.is_finite(value) {
+        t.values[index]=value
+        t.valid=t.valid|mask
+    } else {t.valid=t.valid & (4294967295u32^mask)}
+}
+
+pub fn Track.sample(t:Track,index:u64) -> Option<f64> {
+    if bm_plan_history.present(t.valid,index) {.Some(t.values[index])} else {.None}
+}
+
+/// Mark an observation without turning a missing reading into a sample.
+pub fn Track.highlight(mut t:Track,index:u64,active:bool=true) {
+    if index>=32 {return}
+    let bit=1u32<<index.to_u32()
+    t.highlights=if active {t.highlights|bit} else {t.highlights & (4294967295u32^bit)}
+}
+
+pub fn Track.highlighted(t:Track,index:u64) -> bool {
+    bm_plan_history.present(t.highlights & t.valid,index)
+}
+
+pub fn Model.track(m:Model) -> Track {
+    let t=Track {}
+    for j in 0u64..m.history.frames.len() {t.set(j,.Some(m.history.count(j).to_f64()))}
+    t
+}
+
+fn Track.range(t:Track,n:u64) -> (f64,f64) {
+    let lo=0.0f64
+    let hi=0.0f64
+    let empty=true
+    for j in 0u64..n {
+        if t.sample(j) is .Some(v) {
+            if empty || v<lo {lo=v}
+            if empty || v>hi {hi=v}
+            empty=false
+        }
+    }
+    (lo,hi)
+}
+
+/// Target indices for the two date selectors, the timeline and playback.
+pub const FIRST_DATE:u64=0
+pub const LAST_DATE:u64=1
+pub const SCRUB:u64=2
+pub const ADVANCE:u64=3
+pub const REWIND:u64=4
+pub const PLAY_DATES:u64=5
+
+fn trace(mut d:bm_surface.Board,b:bm_folio.Panel,p:Interval,t:Track,id:u32) {
+    let k=d.colors
+    let step=b.w/(p.length-1).to_f64()
+    let (low,high)=t.range(p.length)
+    let h=b.h
+    let width=std.f64.max(1.0,b.scale)
+    let start=step*p.a.to_f64()
+    let end=step*p.b.to_f64()
+    d.register(b.bounds(),id,SCRUB)
+    d.c.fill(b.box(start,0.0,end-start,h),k.cool,if d.over(b.bounds()) {0.08} else {0.04})
+    let previous:Option<bm_folio.Point>=.None
+    for j in 0u64..p.length {
+        let x=j.to_f64()*step
+        let active=j==p.a || j==p.b
+        let tone=if j==p.a {LOST} else if j==p.b {ADDED} else {k.edge}
+        let between=j>p.a && j<=p.b
+        d.c.line(b.pt(x,0.0),b.pt(x,h),tone,width)
+        if t.sample(j) is .Some(v) {
+            let y=if high>low {6.0+(h-12.0)*((high-v)/(high-low))} else {h*0.5}
+            let q=b.pt(x,y)
+            if previous is .Some(last) {
+                d.c.line(last,q,if between {k.bright} else {k.dim},b.scale*1.4,if between {0.92} else {0.54})
+            }
+            previous=.Some(q)
+        } else {previous=.None}
+        if active {
+            let y=if j==p.a {0.0} else {h-3.0}
+            d.c.fill(b.box(x-4.0,y,8.0,3.0),tone)
+        }
+    }
+    for j in 0u64..p.length {
+        let x=j.to_f64()*step
+        let active=j==p.a || j==p.b
+        let tone=if j==p.a {LOST} else if j==p.b {ADDED} else {k.text}
+        if t.sample(j) is .Some(v) {
+            let y=if high>low {6.0+(h-12.0)*((high-v)/(high-low))} else {h*0.5}
+            if t.highlighted(j) {d.c.fill(b.box(x-7.0,h-2.5,14.0,2.5),BONE)}
+            let r=if active {4.0} else {1.75}
+            d.c.fill(b.box(x-r-1.0,y-r-1.0,2.0*r+2.0,2.0*r+2.0),k.ground)
+            d.c.fill(b.box(x-r,y-r,2.0*r,2.0*r),tone)
+        } else {
+            d.c.stroke(b.box(x-2.0,h*0.5-2.0,4.0,4.0),tone,width)
+        }
+    }
+}

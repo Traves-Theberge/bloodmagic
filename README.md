@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-440 libraries for UI, graphics, audio, maps and science.
+443 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -84,14 +84,14 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 ## Live studios
 
 <!-- studios:begin (generated from catalog/ by bm_catalog) -->
-40 core studios. Each one opens in the browser.
+42 core studios. Each one opens in the browser.
 
 | | Studios |
 | --- | --- |
 | **Places** | [Strata](https://voidfab.github.io/bloodmagic/web_strata_studio/) · [One Orbit](https://voidfab.github.io/bloodmagic/web_physics_sim/) · [Slow Water](https://voidfab.github.io/bloodmagic/web_ocean_vol/) · [Survey History](https://voidfab.github.io/bloodmagic/web_history_studio/) · [Interchange](https://voidfab.github.io/bloodmagic/web_interchange_studio/) · [Map Atlas](https://voidfab.github.io/bloodmagic/web_map_studio/) · [Field Signals](https://voidfab.github.io/bloodmagic/web_signals_studio/) · [Trail Survey](https://voidfab.github.io/bloodmagic/web_trail_inspector/) · [Cloud Section](https://voidfab.github.io/bloodmagic/web_cloud_inspector/) |
 | **Structures** | [Schematic](https://voidfab.github.io/bloodmagic/web_schematic_studio/) · [Impeller](https://voidfab.github.io/bloodmagic/web_cad_geom/) · [Field Studies](https://voidfab.github.io/bloodmagic/web_field_studies/) · [Layer Inspector](https://voidfab.github.io/bloodmagic/web_layer_inspector/) · [Blueprint Studio](https://voidfab.github.io/bloodmagic/web_blueprint_studio/) · [Project Workspace](https://voidfab.github.io/bloodmagic/web_project_studio/) · [Spatial Console](https://voidfab.github.io/bloodmagic/web_spatial_console/) |
 | **Light and motion** | [Smoke Tunnel](https://voidfab.github.io/bloodmagic/web_mech_aero/) · [Still Lines](https://voidfab.github.io/bloodmagic/web_sparse_pde/) · [Drape](https://voidfab.github.io/bloodmagic/web_xpbd_motion/) · [Floating Ink](https://voidfab.github.io/bloodmagic/web_fluid_sdf/) · [Fold](https://voidfab.github.io/bloodmagic/web_genomics_bio/) · [Night Rounds](https://voidfab.github.io/bloodmagic/web_robotics_slam/) · [Umbra](https://voidfab.github.io/bloodmagic/web_umbra_studio/) · [Entangled](https://voidfab.github.io/bloodmagic/web_quantum_sim/) · [Visual Craft](https://voidfab.github.io/bloodmagic/web_visual_craft/) · [Aetheria](https://voidfab.github.io/bloodmagic/web_signature_showcase/) · [Film](https://voidfab.github.io/bloodmagic/web_film_render/) · [LiDAR Scan](https://voidfab.github.io/bloodmagic/web_lidar_scan/) · [Optics](https://voidfab.github.io/bloodmagic/web_optics_glass/) |
-| **Instruments** | [Kinetic Board](https://voidfab.github.io/bloodmagic/web_kinetic_board/) · [Synth](https://voidfab.github.io/bloodmagic/web_synth_rig/) · [Patch Bay](https://voidfab.github.io/bloodmagic/web_patch_bay/) · [Audio Master](https://voidfab.github.io/bloodmagic/web_audio_master/) · [Signal Receiver](https://voidfab.github.io/bloodmagic/web_sigint_sdr/) |
+| **Instruments** | [Kinetic Board](https://voidfab.github.io/bloodmagic/web_kinetic_board/) · [Synth](https://voidfab.github.io/bloodmagic/web_synth_rig/) · [Terrain Audio](https://voidfab.github.io/bloodmagic/web_terrain_audio/) · [Type Ball](https://voidfab.github.io/bloodmagic/web_term_gfx/) · [Patch Bay](https://voidfab.github.io/bloodmagic/web_patch_bay/) · [Audio Master](https://voidfab.github.io/bloodmagic/web_audio_master/) · [Signal Receiver](https://voidfab.github.io/bloodmagic/web_sigint_sdr/) |
 | **Workbenches** | [Chart Studio](https://voidfab.github.io/bloodmagic/web_chart_studio/) · [Node Graph](https://voidfab.github.io/bloodmagic/web_nodegraph_studio/) · [Timeline](https://voidfab.github.io/bloodmagic/web_timeline_studio/) · [Code Canvas](https://voidfab.github.io/bloodmagic/web_code_canvas/) · [Data Grid](https://voidfab.github.io/bloodmagic/web_datagrid_studio/) · [Dock](https://voidfab.github.io/bloodmagic/web_dock_studio/) |
 
 <details>
@@ -156,7 +156,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
 
 <details>
-<summary>41 app packages that power the core studios</summary>
+<summary>40 app packages that power the core studios</summary>
 
 | Package | What it does |
 | --- | --- |
@@ -200,11 +200,10 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_project`](libs/maps/bm_project/) | Portable field projects and review archives |
 | [`bm_map_workspace`](libs/maps/bm_map_workspace/) | Ordered layers, visibility and picking |
 | [`bm_site_survey`](libs/maps/bm_site_survey/) | Ties terrain heights, an orthophoto and laser returns to a registered plan |
-| [`bm_cabi`](libs/ffi/bm_cabi/) | C ABI v4 with ten live Metal widgets, used by the Rust crate |
 
 </details>
 
-The other 361 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 440 libraries and 13 tools.
+The other 365 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 443 libraries and 14 tools.
 <!-- packages:end -->
 
 ## Native examples

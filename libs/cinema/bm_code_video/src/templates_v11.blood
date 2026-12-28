@@ -1,0 +1,1155 @@
+// SPDX-License-Identifier: MIT
+namespace bm_code_video
+
+/// Minimum material swatch count allowed in a `MaterialSwatchShowcase` shot.
+pub const MIN_MATERIAL_SWATCHES: u64 = 1u64
+/// Maximum material swatch count allowed in a `MaterialSwatchShowcase` shot.
+pub const MAX_MATERIAL_SWATCHES: u64 = 6u64
+/// Minimum sample count per channel in a `TelemetryCompareDual` shot.
+pub const MIN_COMPARE_SAMPLES: u64 = 2u64
+/// Maximum sample count per channel in a `TelemetryCompareDual` shot.
+pub const MAX_COMPARE_SAMPLES: u64 = 64u64
+/// Maximum telemetry value allowed in a `TelemetryCompareDual` shot.
+pub const MAX_COMPARE_VALUE: f64 = 1_000_000.0f64
+
+@derive(Copy)
+priv struct MaterialPalette {
+    base: Rgb8,
+    hi: Rgb8,
+    shadow: Rgb8,
+    accent: Rgb8,
+}
+
+priv fn v11_finish_valid(finish: str) -> bool {
+    finish == "BRUSHED"
+        || finish == "SATIN"
+        || finish == "WEAVE"
+        || finish == "MATTE"
+        || finish == "POLISHED"
+        || finish == "KNURLED"
+}
+
+priv fn v11_goal_valid(goal: str) -> bool {
+    goal == "LOWER" || goal == "HIGHER"
+}
+
+priv fn v11_material_palette(name: str, fallback: Rgb8) -> MaterialPalette {
+    if name == "GUNMETAL" {
+        return MaterialPalette {
+            base: Rgb8.new(66u8, 74u8, 86u8),
+            hi: Rgb8.new(134u8, 148u8, 166u8),
+            shadow: Rgb8.new(28u8, 33u8, 40u8),
+            accent: Rgb8.new(146u8, 178u8, 204u8),
+        }
+    }
+    if name == "BRASS" {
+        return MaterialPalette {
+            base: Rgb8.new(164u8, 126u8, 56u8),
+            hi: Rgb8.new(240u8, 206u8, 118u8),
+            shadow: Rgb8.new(72u8, 52u8, 22u8),
+            accent: Rgb8.new(232u8, 192u8, 96u8),
+        }
+    }
+    if name == "CARBON" {
+        return MaterialPalette {
+            base: Rgb8.new(28u8, 31u8, 37u8),
+            hi: Rgb8.new(86u8, 93u8, 106u8),
+            shadow: Rgb8.new(10u8, 12u8, 15u8),
+            accent: Rgb8.new(148u8, 168u8, 186u8),
+        }
+    }
+    if name == "CERAMIC" {
+        return MaterialPalette {
+            base: Rgb8.new(204u8, 206u8, 200u8),
+            hi: Rgb8.new(246u8, 246u8, 242u8),
+            shadow: Rgb8.new(136u8, 140u8, 138u8),
+            accent: Rgb8.new(224u8, 222u8, 214u8),
+        }
+    }
+    if name == "COPPER" {
+        return MaterialPalette {
+            base: Rgb8.new(162u8, 82u8, 52u8),
+            hi: Rgb8.new(246u8, 158u8, 114u8),
+            shadow: Rgb8.new(72u8, 30u8, 20u8),
+            accent: Rgb8.new(238u8, 146u8, 104u8),
+        }
+    }
+    MaterialPalette {
+        base: Rgb8.lerp(Rgb8.new(72u8, 78u8, 88u8), fallback, 0.25f64),
+        hi: Rgb8.lerp(Rgb8.new(150u8, 160u8, 174u8), fallback, 0.30f64),
+        shadow: Rgb8.new(26u8, 30u8, 36u8),
+        accent: fallback,
+    }
+}
+
+priv fn v11_hash2(ix: u32, iy: u32) -> f64 {
+    let h = ix.wrapping_mul(374761393u32) ^ iy.wrapping_mul(668265263u32)
+    h = (h ^ (h >> 13u32)).wrapping_mul(1274126177u32)
+    h = h ^ (h >> 16u32)
+    (h & 65535u32).to_f64() / 65535.0f64
+}
+
+priv fn v11_format_fixed2(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "0.00"
+    }
+    let out = std.bytes.Bytes.new()
+    let av = if v < 0.0f64 { 0.0f64 - v } else { v }
+    let scaled = std.f64.round(av * 100.0f64).to_u64()
+    if v < 0.0f64 && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    out.push_u64(scaled / 100u64)
+    out.push_byte(46u8)
+    let frac = scaled % 100u64
+    if frac < 10u64 {
+        out.push_byte(48u8)
+    }
+    out.push_u64(frac)
+    bytes_to_str_fallback(out, "0.00")
+}
+
+priv fn v11_format_signed_pct(base_v: f64, cand_v: f64) -> str {
+    if !std.f64.is_finite(base_v) || !std.f64.is_finite(cand_v) || std.f64.abs(base_v) <= 0.0001f64 {
+        return "0.0%"
+    }
+    let pct = ((cand_v - base_v) / base_v) * 100.0f64
+    concat_str(format_signed_fixed1(pct), "%")
+}
+
+priv fn v11_roughness_cue(r: f64) -> str {
+    if r <= 0.22f64 { return "MIRROR" }
+    if r <= 0.45f64 { return "SEMI-GLOSS" }
+    if r <= 0.68f64 { return "SATIN" }
+    "MATTE"
+}
+
+priv fn v11_metallic_cue(m: f64) -> str {
+    if m >= 0.85f64 { return "CONDUCTOR" }
+    if m >= 0.40f64 { return "COMPOSITE" }
+    "DIELECTRIC"
+}
+
+priv fn v11_is_favorable(goal: str, base_v: f64, cand_v: f64) -> bool {
+    if goal == "HIGHER" {
+        return cand_v >= base_v
+    }
+    cand_v <= base_v
+}
+
+priv fn v11_samples_stats(values: Vec<f32>, goal: str, threshold: f64) -> (f64, f64, f64, f64) {
+    let n = values.len()
+    if n == 0u64 {
+        return (0.0f64, 0.0f64, 0.0f64, 1.0f64)
+    }
+    let sum = 0.0f64
+    let peak = 0.0f64
+    let lo = MAX_COMPARE_VALUE
+    let ok_n = 0u64
+    for i in 0u64..n {
+        let raw = values[i].to_f64()
+        let v = if std.f64.is_finite(raw) && raw >= 0.0f64 { raw } else { 0.0f64 }
+        sum += v
+        if v > peak { peak = v }
+        if v < lo { lo = v }
+        let pass = if goal == "HIGHER" { v >= threshold } else { v <= threshold }
+        if pass { ok_n += 1u64 }
+    }
+    (sum / n.to_f64(), peak, lo, ok_n.to_f64() / n.to_f64())
+}
+
+priv fn preflight_v11_template(
+    shot: Shot,
+    idx: i64,
+    base_scale: u32,
+    safe_w: u32,
+    mut findings: Vec<PreflightFinding>,
+) {
+    match shot.template {
+        .MaterialSwatchShowcase { title, subtitle, gallery_id, names, finishes, roughness, metallic, reflectance, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "material swatch showcase text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            let ns = names.len()
+            let bad = title.len() == 0u64 || title.len() > 72u64
+                || subtitle.len() > 96u64
+                || gallery_id.len() == 0u64 || gallery_id.len() > 24u64
+                || has_control_byte(title)
+                || has_control_byte(subtitle)
+                || has_control_byte(gallery_id)
+                || ns < MIN_MATERIAL_SWATCHES
+                || ns > MAX_MATERIAL_SWATCHES
+                || finishes.len() != ns
+                || roughness.len() != ns
+                || metallic.len() != ns
+                || reflectance.len() != ns
+            let wide_text = text_pixel_width(title, base_scale) > safe_w
+                || text_pixel_width(subtitle, base_scale) > safe_w
+            if !bad {
+                for i in 0u64..ns {
+                    let nm = names[i]
+                    let fn_s = finishes[i]
+                    let r = roughness[i].to_f64()
+                    let m = metallic[i].to_f64()
+                    let f = reflectance[i].to_f64()
+                    if nm.len() == 0u64 || nm.len() > 16u64 || has_control_byte(nm)
+                        || !v11_finish_valid(fn_s)
+                        || !std.f64.is_finite(r) || r < 0.0f64 || r > 1.0f64
+                        || !std.f64.is_finite(m) || m < 0.0f64 || m > 1.0f64
+                        || !std.f64.is_finite(f) || f < 0.0f64 || f > 1.0f64
+                    {
+                        bad = true
+                    }
+                }
+            }
+            if bad {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "material swatch showcase requires 1..6 valid swatches, known finish, finite 0..1 PBR specs, bounded lengths, and no control chars",
+                })
+            }
+            if wide_text {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "material swatch showcase text overflows 5% TV safe area",
+                })
+            }
+        },
+        .TelemetryCompareDual { title, subtitle, left_label, right_label, unit, goal, threshold, baseline_samples, candidate_samples, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "telemetry compare dual text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            let nb = baseline_samples.len()
+            let nc = candidate_samples.len()
+            let th = threshold.to_f64()
+            let bad = title.len() == 0u64 || title.len() > 72u64
+                || subtitle.len() > 96u64
+                || left_label.len() == 0u64 || left_label.len() > 20u64
+                || right_label.len() == 0u64 || right_label.len() > 20u64
+                || unit.len() > 12u64
+                || has_control_byte(title)
+                || has_control_byte(subtitle)
+                || has_control_byte(left_label)
+                || has_control_byte(right_label)
+                || has_control_byte(unit)
+                || !v11_goal_valid(goal)
+                || !std.f64.is_finite(th) || th < 0.0f64 || th > MAX_COMPARE_VALUE
+                || nb < MIN_COMPARE_SAMPLES || nb > MAX_COMPARE_SAMPLES
+                || nc != nb
+            let wide_text = text_pixel_width(title, base_scale) > safe_w
+                || text_pixel_width(subtitle, base_scale) > safe_w
+            if !bad {
+                for i in 0u64..nb {
+                    let bv = baseline_samples[i].to_f64()
+                    let cv = candidate_samples[i].to_f64()
+                    if !std.f64.is_finite(bv) || bv < 0.0f64 || bv > MAX_COMPARE_VALUE
+                        || !std.f64.is_finite(cv) || cv < 0.0f64 || cv > MAX_COMPARE_VALUE
+                    {
+                        bad = true
+                    }
+                }
+            }
+            if bad {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "telemetry compare dual requires 2..64 paired finite non-negative samples, valid goal, valid threshold, bounded lengths, and no control chars",
+                })
+            }
+            if wide_text {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "telemetry compare dual text overflows 5% TV safe area",
+                })
+            }
+        },
+        _ => preflight_v12_template(shot, idx, base_scale, safe_w, mut findings),
+    }
+}
+
+priv fn emit_v11_template_bloodshot(tmpl: ShotTemplate, mut out: std.bytes.Bytes) {
+    match tmpl {
+        .MaterialSwatchShowcase { title, subtitle, gallery_id, names, finishes: _, roughness: _, metallic: _, reflectance: _, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.material_swatch_showcase(\"")
+            push_source_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, subtitle)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, gallery_id)
+            out.push_str("\", ")
+            out.push_u64(names.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        .TelemetryCompareDual { title, subtitle, left_label, right_label, unit, goal, threshold: _, baseline_samples, candidate_samples: _, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.telemetry_compare_dual(\"")
+            push_source_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, subtitle)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, left_label)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, right_label)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, unit)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, goal)
+            out.push_str("\", ")
+            out.push_u64(baseline_samples.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        _ => emit_v12_template_bloodshot(tmpl, mut out),
+    }
+}
+
+priv struct MaterialSwatchMeta {
+    title: str,
+    subtitle: str,
+    gallery_id: str,
+    local_ms: u64,
+    frame_idx: u64,
+    fps: u32,
+}
+
+priv struct TelemetryCompareMeta {
+    title: str,
+    subtitle: str,
+    left_label: str,
+    right_label: str,
+    unit: str,
+    goal: str,
+    threshold: f32,
+    local_ms: u64,
+    frame_idx: u64,
+    fps: u32,
+}
+
+@derive(Copy)
+priv struct SwatchSlabGeom {
+    rx: f64,
+    ry: f64,
+    rw: f64,
+    rh: f64,
+    radius: f64,
+    px_scale: f64,
+}
+
+priv fn draw_material_slab(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    geom: SwatchSlabGeom,
+    pal: MaterialPalette,
+    finish: str,
+    rough_v: f64,
+    focus: f64,
+    spec_pos: f64,
+) {
+    let rw = geom.rw
+    let rh = geom.rh
+    if rw <= 2.0f64 || rh <= 2.0f64 {
+        return
+    }
+    let rx = geom.rx
+    let ry = geom.ry
+    let max_r = if rw < rh { rw * 0.5f64 } else { rh * 0.5f64 }
+    let rad = if geom.radius > max_r { max_r } else { geom.radius }
+    let x0 = clamp_i32_f64(std.f64.floor(rx - 1.5f64), 0i32, w.to_i32())
+    let x1 = clamp_i32_f64(std.f64.ceil(rx + rw + 1.5f64), 0i32, w.to_i32())
+    let y0 = clamp_i32_f64(std.f64.floor(ry - 1.5f64), 0i32, h.to_i32())
+    let y1 = clamp_i32_f64(std.f64.ceil(ry + rh + 1.5f64), 0i32, h.to_i32())
+    let cx = rx + rw * 0.5f64
+    let cy = ry + rh * 0.5f64
+    let hx = rw * 0.5f64 - rad
+    let hy = rh * 0.5f64 - rad
+    let inv_rw = 1.0f64 / rw
+    let inv_rh = 1.0f64 / rh
+    let cell_px = std.f64.round(8.0f64 * geom.px_scale).to_u32()
+    let cell = if cell_px < 4u32 { 4u32 } else { cell_px }
+    let dim = 0.54f64 + 0.46f64 * focus
+    let spec_w = 0.14f64 + rough_v * 0.34f64
+    let spec_gain = (0.34f64 + 0.52f64 * (1.0f64 - rough_v * 0.55f64)) * (0.58f64 + 0.54f64 * focus)
+    let border_c = Rgb8.lerp(Rgb8.lerp(pal.base, Rgb8.white(), 0.24f64), pal.accent, 0.35f64 + 0.55f64 * focus)
+    let border_a = 0.42f64 + 0.56f64 * focus
+    let sheen_tint = Rgb8.lerp(pal.hi, Rgb8.white(), 0.28f64)
+
+    for yi in y0..y1 {
+        let py = yi.to_f64() + 0.5f64
+        let v = clamp01((py - ry) * inv_rh)
+        let qy = std.f64.abs(py - cy) - hy
+        let oy = if qy > 0.0f64 { qy } else { 0.0f64 }
+        let sy_u = yi.to_u32()
+        let row_n = v11_hash2(7u32, sy_u)
+        let row_band = v11_hash2(19u32, sy_u / 2u32)
+        for xi in x0..x1 {
+            let px = xi.to_f64() + 0.5f64
+            let qx = std.f64.abs(px - cx) - hx
+            let ox = if qx > 0.0f64 { qx } else { 0.0f64 }
+            let inside = if qx > qy { qx } else { qy }
+            let neg_in = if inside < 0.0f64 { inside } else { 0.0f64 }
+            let sd = std.f64.sqrt(ox * ox + oy * oy) + neg_in - rad
+            let cov = clamp01(0.5f64 - sd)
+            if cov > 0.0f64 {
+                let u = clamp01((px - rx) * inv_rw)
+                let sx_u = xi.to_u32()
+                let diag = u * 0.68f64 + v * 0.32f64
+                let d_spec = std.f64.abs(diag - spec_pos)
+                let s_norm = clamp01(1.0f64 - d_spec / spec_w)
+                let spec = s_norm * s_norm * spec_gain
+                let d_spec2 = std.f64.abs(diag - (spec_pos + 0.24f64))
+                let s2 = clamp01(1.0f64 - d_spec2 / (spec_w * 0.42f64))
+                let spec2 = if finish == "POLISHED" { s2 * s2 * 0.44f64 * (0.65f64 + 0.35f64 * focus) } else { 0.0f64 }
+
+                // Base studio cylinder falloff (subtle vertical & horizontal machination curve).
+                let arch = 1.0f64 - (u - 0.5f64) * (u - 0.5f64) * 1.15f64
+                let body = clamp01(0.28f64 + 0.48f64 * (1.0f64 - v * 0.58f64) * arch)
+                let c = Rgb8.lerp(pal.shadow, pal.base, body)
+
+                if finish == "BRUSHED" {
+                    let streak = v11_hash2(sx_u / 18u32, sy_u)
+                    let grain = (row_n * 0.62f64 + streak * 0.38f64) - 0.5f64
+                    let brush_t = clamp01(grain * 0.34f64 + 0.5f64)
+                    c = Rgb8.lerp(c, if brush_t > 0.5f64 { pal.hi } else { pal.shadow }, std.f64.abs(grain) * 0.42f64)
+                } else if finish == "SATIN" {
+                    let fine = v11_hash2(sx_u / 24u32, sy_u)
+                    let grain = (row_band * 0.58f64 + fine * 0.42f64) - 0.5f64
+                    c = Rgb8.lerp(c, if grain > 0.0f64 { pal.hi } else { pal.shadow }, std.f64.abs(grain) * 0.28f64)
+                } else if finish == "WEAVE" {
+                    let tx = sx_u / cell
+                    let ty = sy_u / cell
+                    let lx = (sx_u % cell).to_f64() / cell.to_f64()
+                    let ly = (sy_u % cell).to_f64() / cell.to_f64()
+                    let twill = (tx + ty) % 4u32
+                    let strand = if twill < 2u32 {
+                        let hump = 1.0f64 - (ly - 0.5f64) * (ly - 0.5f64) * 3.6f64
+                        let edge = if ly < 0.14f64 || ly > 0.86f64 { 0.30f64 } else { 1.0f64 }
+                        clamp01(hump) * edge * 0.96f64
+                    } else {
+                        let hump = 1.0f64 - (lx - 0.5f64) * (lx - 0.5f64) * 3.6f64
+                        let edge = if lx < 0.14f64 || lx > 0.86f64 { 0.30f64 } else { 1.0f64 }
+                        clamp01(hump) * edge * 0.62f64
+                    }
+                    c = Rgb8.lerp(pal.shadow, pal.hi, strand * (0.68f64 + 0.32f64 * arch))
+                } else if finish == "MATTE" {
+                    let speckle = v11_hash2(sx_u, sy_u) - 0.5f64
+                    let fine_p = v11_hash2(sx_u / 2u32 + 13u32, sy_u / 2u32 + 7u32) - 0.5f64
+                    let g = (speckle * 0.65f64 + fine_p * 0.35f64)
+                    c = Rgb8.lerp(c, if g > 0.0f64 { pal.hi } else { pal.shadow }, std.f64.abs(g) * 0.24f64)
+                } else if finish == "POLISHED" {
+                    let lathe = row_band - 0.5f64
+                    c = Rgb8.lerp(c, if lathe > 0.0f64 { pal.hi } else { pal.shadow }, std.f64.abs(lathe) * 0.12f64)
+                } else {
+                    // KNURLED diamond relief
+                    let ax = (sx_u + sy_u) % cell
+                    let bx = (sx_u + (cell * 64u32) - sy_u) % cell
+                    let rid = if ax < bx { ax } else { bx }
+                    let kt = rid.to_f64() / (cell.to_f64() * 0.5f64)
+                    c = Rgb8.lerp(pal.shadow, pal.hi, clamp01(kt) * 0.72f64)
+                }
+
+                // Apply clearcoat/anisotropic specular sheen.
+                let sheen_amt = clamp01(spec + spec2)
+                c = Rgb8.lerp(c, sheen_tint, sheen_amt)
+
+                // Top crisp machined chamfer highlight strip inside slab edge.
+                if sd > -2.4f64 * geom.px_scale && py < cy {
+                    c = Rgb8.lerp(c, Rgb8.white(), 0.20f64 * (0.5f64 + 0.5f64 * focus))
+                }
+                // Apply subtle spotlight focus attenuation so active swatch pops unmistakably.
+                c = Rgb8.lerp(Rgb8.new(10u8, 13u8, 18u8), c, dim)
+                blend_pixel_rgb(mut rgb, w, h, xi, yi, c, cov)
+            }
+            if border_a > 0.005f64 {
+                let bcov = clamp01(1.0f64 - std.f64.abs(sd + 0.45f64))
+                if bcov > 0.0f64 {
+                    blend_pixel_rgb(mut rgb, w, h, xi, yi, border_c, border_a * bcov)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_material_swatch_showcase(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    info: MaterialSwatchMeta,
+    names: Vec<str>,
+    finishes: Vec<str>,
+    roughness: Vec<f32>,
+    metallic: Vec<f32>,
+    reflectance: Vec<f32>,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let ns = names.len()
+    if ns == 0u64 {
+        draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+        return
+    }
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let safe_r = mxf + swf
+    let safe_b = (h - my).to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(10u8, 13u8, 18u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+
+    let sweep_u = clamp01(p_clamped)
+    let spot_f = if ns == 1u64 { 0.0f64 } else { sweep_u * (ns - 1u64).to_f64() }
+    let active_idx = if ns == 1u64 {
+        0u64
+    } else {
+        let idx_c = std.f64.round(spot_f).to_u64()
+        if idx_c >= ns { ns - 1u64 } else { idx_c }
+    }
+    let active_pal = v11_material_palette(names[active_idx], accent_rgb)
+    let active_c = active_pal.accent
+
+    // Smoothly interpolated PBR readouts follow the gliding spotlight.
+    let i_lo = if ns == 1u64 { 0u64 } else { std.f64.floor(spot_f).to_u64() }
+    if i_lo >= ns { i_lo = ns - 1u64 }
+    let i_hi = if i_lo + 1u64 < ns { i_lo + 1u64 } else { i_lo }
+    let frac = if i_hi == i_lo { 0.0f64 } else { smoothstep01(spot_f - i_lo.to_f64()) }
+    let disp_r = roughness[i_lo].to_f64() + (roughness[i_hi].to_f64() - roughness[i_lo].to_f64()) * frac
+    let disp_m = metallic[i_lo].to_f64() + (metallic[i_hi].to_f64() - metallic[i_lo].to_f64()) * frac
+    let disp_f = reflectance[i_lo].to_f64() + (reflectance[i_hi].to_f64() - reflectance[i_lo].to_f64()) * frac
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, active_c, 0.28f64)
+
+    let inset_x = 16.0f64 * px_scale
+    let content_l = mxf + inset_x
+    let content_r = safe_r - inset_x
+    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+
+    // Header band.
+    let header_y = myf + 8.0f64 * px_scale
+    let title_cap = fit_vector_cap_h(info.title, content_w * 0.56f64, hf * 0.036f64, hf * 0.020f64, 0.055f64)
+    let kicker_cap = hf * 0.015f64
+    let header_h = title_cap + kicker_cap + 9.0f64 * px_scale
+    let bar_w = 5.0f64 * px_scale
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, header_y, bar_w, header_h, 0.0f64, active_c, 0.96f64)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y, info.title, title_cap, 0.058f64, 0.055f64, text_rgb, 1.0f64, is_dark)
+    let sub_txt = if info.subtitle.len() > 0u64 {
+        info.subtitle.clone()
+    } else {
+        concat_str(info.gallery_id, " // SURFACE SPEC LIBRARY")
+    }
+    let sub_cap = fit_vector_cap_h(sub_txt, content_w * 0.56f64, kicker_cap, hf * 0.011f64, 0.10f64)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y + title_cap + 9.0f64 * px_scale, sub_txt, sub_cap, 0.045f64, 0.10f64, muted, 0.88f64, false)
+
+    let chip_cap = hf * 0.015f64
+    let chip_px = 11.0f64 * px_scale
+    let chip_py = 6.5f64 * px_scale
+    let chip_h = chip_cap + chip_py * 2.0f64
+    let chip_y = header_y + (header_h - chip_h) * 0.5f64
+    let a_lbl = concat_str(format_step_slash(active_idx + 1u64, ns), concat_str("  ", names[active_idx]))
+    let a_w = measure_vector_text(a_lbl, chip_cap, 0.09f64) + chip_px * 2.0f64
+    let _ = draw_v8_chip(mut rgb, w, h, content_r - a_w, chip_y, a_lbl, chip_cap, chip_px, chip_py, active_c, 0.20f64, 0.90f64, px_scale)
+    let g_w = measure_vector_text(info.gallery_id, chip_cap, 0.09f64) + chip_px * 2.0f64
+    let _ = draw_v8_chip(mut rgb, w, h, content_r - a_w - 10.0f64 * px_scale - g_w, chip_y, info.gallery_id, chip_cap, chip_px, chip_py, muted, 0.10f64, 0.54f64, px_scale)
+
+    let sep_y = header_y + header_h + 14.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, rule_c, 0.84f64, hairline)
+
+    // Machined gallery slabs (open stage, zero enclosing container box).
+    let gap = 20.0f64 * px_scale
+    let raw_sw = (content_w - gap * (ns - 1u64).to_f64()) / ns.to_f64()
+    let slab_w = if raw_sw > 280.0f64 * px_scale { 280.0f64 * px_scale } else { raw_sw }
+    let total_row_w = slab_w * ns.to_f64() + gap * (ns - 1u64).to_f64()
+    let row_l = content_l + (content_w - total_row_w) * 0.5f64
+    let gallery_t = sep_y + 28.0f64 * px_scale
+    let slab_h = 304.0f64 * px_scale
+    let slab_rad = 8.0f64 * px_scale
+    let label_base_y = gallery_t + slab_h + 16.0f64 * px_scale
+
+    // Overhead roving spotlight aura softly layered behind the active slab (no hard edge).
+    let spot_cx = row_l + slab_w * 0.5f64 + spot_f * (slab_w + gap)
+    fill_rounded_rect_aa(mut rgb, w, h, spot_cx - slab_w * 0.85f64, gallery_t - 28.0f64 * px_scale, slab_w * 1.70f64, slab_h + 52.0f64 * px_scale, 88.0f64 * px_scale, active_c, if is_dark { 0.022f64 } else { 0.018f64 })
+    fill_rounded_rect_aa(mut rgb, w, h, spot_cx - slab_w * 0.62f64, gallery_t - 16.0f64 * px_scale, slab_w * 1.24f64, slab_h + 28.0f64 * px_scale, 56.0f64 * px_scale, active_c, if is_dark { 0.028f64 } else { 0.020f64 })
+
+    for i in 0u64..ns {
+        let sx = row_l + i.to_f64() * (slab_w + gap)
+        let dist = std.f64.abs(i.to_f64() - spot_f)
+        let focus = smoothstep01(clamp01(1.0f64 - dist * 0.88f64))
+        let lift = 10.0f64 * px_scale * focus
+        let sy = gallery_t - lift
+        let pal = v11_material_palette(names[i], accent_rgb)
+        let r_val = clamp01(roughness[i].to_f64())
+        let m_val = clamp01(metallic[i].to_f64())
+        let f_val = clamp01(reflectance[i].to_f64())
+
+        // Ambient rim glow + grounding shadow beneath active/inactive machined plate.
+        fill_rounded_rect_aa(mut rgb, w, h, sx + 4.0f64 * px_scale, sy + 12.0f64 * px_scale + lift * 0.5f64, slab_w - 8.0f64 * px_scale, slab_h, slab_rad, Rgb8.new(2u8, 3u8, 6u8), 0.36f64 + 0.16f64 * focus)
+        if focus > 0.08f64 {
+            fill_rounded_rect_aa(mut rgb, w, h, sx - 5.0f64 * px_scale, sy - 5.0f64 * px_scale, slab_w + 10.0f64 * px_scale, slab_h + 10.0f64 * px_scale, slab_rad + 4.0f64 * px_scale, pal.accent, 0.14f64 * focus)
+        }
+
+        // Specular reflection glides cleanly across the swatch face as the spotlight pans.
+        let spec_pos = 0.22f64 + 0.58f64 * sweep_u + (i.to_f64() - spot_f) * 0.10f64
+        draw_material_slab(
+            mut rgb, w, h,
+            SwatchSlabGeom { rx: sx, ry: sy, rw: slab_w, rh: slab_h, radius: slab_rad, px_scale: px_scale },
+            pal, finishes[i], r_val, focus, spec_pos,
+        )
+
+        // Etched top-left index number with guaranteed luminance contrast against dimmed slab.
+        let dim_s = 0.54f64 + 0.46f64 * focus
+        let mid_c = Rgb8.lerp(Rgb8.new(10u8, 13u8, 18u8), Rgb8.lerp(pal.shadow, pal.base, 0.62f64), dim_s)
+        let is_light_mid = Rgb8.luminance(mid_c) > 0.32f64
+        let etch_ink = if is_light_mid { Rgb8.new(20u8, 24u8, 30u8) } else { Rgb8.new(244u8, 245u8, 242u8) }
+        if !is_light_mid {
+            fill_rounded_rect_aa(mut rgb, w, h, sx + 10.0f64 * px_scale, sy + 10.0f64 * px_scale, 30.0f64 * px_scale, 20.0f64 * px_scale, 3.0f64 * px_scale, Rgb8.new(8u8, 11u8, 16u8), 0.48f64)
+        }
+        draw_vector_text(mut rgb, w, h, sx + 15.0f64 * px_scale, sy + 14.0f64 * px_scale, format_two_digit_index(i + 1u64), hf * 0.017f64, 0.052f64, 0.10f64, etch_ink, 0.72f64 + 0.28f64 * focus, false)
+        // Subtle chamfered sheen tick top-right.
+        fill_rounded_rect_aa(mut rgb, w, h, sx + slab_w - 30.0f64 * px_scale, sy + 20.0f64 * px_scale, 16.0f64 * px_scale, 1.5f64 * px_scale, 0.0f64, etch_ink, 0.42f64 + 0.42f64 * focus)
+
+        // Steady baseline caption, finish label, and 3 micro PBR ratio bars underneath slab.
+        let bar_h = if focus > 0.3f64 { 2.5f64 * hairline } else { hairline }
+        let bar_col = Rgb8.lerp(rule_c, pal.accent, focus)
+        fill_rounded_rect_aa(mut rgb, w, h, sx, label_base_y - 6.0f64 * px_scale, slab_w, bar_h, 0.0f64, bar_col, 0.56f64 + 0.44f64 * focus)
+
+        let name_cap = fit_vector_cap_h(names[i], slab_w * 0.92f64, hf * 0.022f64, hf * 0.013f64, 0.06f64)
+        let lbl_c = Rgb8.lerp(muted, text_rgb, 0.32f64 + 0.68f64 * focus)
+        draw_vector_text(mut rgb, w, h, sx, label_base_y + 7.0f64 * px_scale, names[i], name_cap, 0.056f64, 0.06f64, lbl_c, 0.88f64 + 0.12f64 * focus, is_dark && focus > 0.4f64)
+        draw_vector_text(mut rgb, w, h, sx, label_base_y + 29.0f64 * px_scale, finishes[i], hf * 0.013f64, 0.044f64, 0.12f64, Rgb8.lerp(muted, pal.accent, focus * 0.72f64), 0.74f64 + 0.24f64 * focus, false)
+
+        // Compact 3-segment R / M / F profile strip positioned clearly beneath finish text.
+        let mg = 10.0f64 * px_scale
+        let mw = (slab_w - mg * 2.0f64) / 3.0f64
+        let my_bar = label_base_y + 60.0f64 * px_scale
+        let vals_bar: Vec<f64> = [r_val, m_val, f_val]
+        let ticks_bar: Vec<str> = ["R", "M", "F"]
+        for k in 0u64..3u64 {
+            let bx = sx + k.to_f64() * (mw + mg)
+            fill_rounded_rect_aa(mut rgb, w, h, bx, my_bar, mw, 3.0f64 * px_scale, 1.5f64 * px_scale, track_bg, 0.94f64)
+            fill_rounded_rect_aa(mut rgb, w, h, bx, my_bar, mw, 3.0f64 * px_scale, 1.5f64 * px_scale, rule_c, 0.34f64)
+            let fw = mw * vals_bar[k]
+            if fw > 1.0f64 {
+                fill_rounded_rect_aa(mut rgb, w, h, bx, my_bar, fw, 3.0f64 * px_scale, 1.5f64 * px_scale, Rgb8.lerp(muted, pal.accent, 0.28f64 + 0.72f64 * focus), 0.70f64 + 0.28f64 * focus)
+            }
+            draw_vector_text(mut rgb, w, h, bx, my_bar - 11.0f64 * px_scale, ticks_bar[k], hf * 0.011f64, 0.040f64, 0.04f64, muted, 0.62f64 + 0.30f64 * focus, false)
+        }
+    }
+
+    // Borderless 4-column active specimen specification strip.
+    let spec_sep_y = label_base_y + 78.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, spec_sep_y, rule_c, 0.72f64, hairline)
+
+    let footer_h = 44.0f64 * px_scale
+    let footer_t = safe_b - footer_h
+    let st_y = spec_sep_y + 18.0f64 * px_scale
+    let st_h = if footer_t > st_y + 44.0f64 * px_scale { footer_t - st_y - 14.0f64 * px_scale } else { 44.0f64 * px_scale }
+
+    let d1 = content_l + 286.0f64 * px_scale
+    let d2 = d1 + 278.0f64 * px_scale
+    let d3 = d2 + 278.0f64 * px_scale
+    draw_hairline_v(mut rgb, w, h, d1, st_y + 2.0f64 * px_scale, st_y + st_h - 4.0f64 * px_scale, rule_c, 0.62f64, hairline)
+    draw_hairline_v(mut rgb, w, h, d2, st_y + 2.0f64 * px_scale, st_y + st_h - 4.0f64 * px_scale, rule_c, 0.62f64, hairline)
+    draw_hairline_v(mut rgb, w, h, d3, st_y + 2.0f64 * px_scale, st_y + st_h - 4.0f64 * px_scale, rule_c, 0.62f64, hairline)
+
+    let k_cap = hf * 0.013f64
+    let v_cap = hf * 0.036f64
+    draw_vector_text(mut rgb, w, h, content_l, st_y + 2.0f64 * px_scale, "ACTIVE SPECIMEN", k_cap, 0.044f64, 0.12f64, muted, 0.84f64, false)
+    let act_name_cap = fit_vector_cap_h(names[active_idx], 260.0f64 * px_scale, v_cap, hf * 0.020f64, 0.05f64)
+    draw_vector_text(mut rgb, w, h, content_l, st_y + 22.0f64 * px_scale, names[active_idx], act_name_cap, 0.058f64, 0.05f64, text_rgb, 1.0f64, is_dark)
+    let f_chip_cap = hf * 0.013f64
+    let _ = draw_v8_chip(mut rgb, w, h, content_l, st_y + 56.0f64 * px_scale, finishes[active_idx], f_chip_cap, 9.0f64 * px_scale, 3.5f64 * px_scale, active_c, 0.18f64, 0.86f64, px_scale)
+
+    let col_specs: Vec<(f64, f64, str, f64, str)> = [
+        (d1 + 24.0f64 * px_scale, d2 - 24.0f64 * px_scale, "ROUGHNESS", disp_r, v11_roughness_cue(disp_r)),
+        (d2 + 24.0f64 * px_scale, d3 - 24.0f64 * px_scale, "METALLIC", disp_m, v11_metallic_cue(disp_m)),
+        (d3 + 24.0f64 * px_scale, content_r, "REFLECTANCE", disp_f, "F0 INDEX"),
+    ]
+    for ci in 0u64..3u64 {
+        let (cx0, cx1, lbl, val, cue) = col_specs[ci]
+        let cw = cx1 - cx0
+        draw_vector_text(mut rgb, w, h, cx0, st_y + 2.0f64 * px_scale, lbl, k_cap, 0.044f64, 0.12f64, muted, 0.84f64, false)
+        draw_vector_text(mut rgb, w, h, cx0, st_y + 22.0f64 * px_scale, v11_format_fixed2(val), v_cap, 0.058f64, 0.04f64, text_rgb, 1.0f64, is_dark)
+        draw_vector_text_right(mut rgb, w, h, cx1, st_y + 32.0f64 * px_scale, cue, hf * 0.013f64, 0.044f64, 0.10f64, active_c, 0.90f64, false)
+        let r_y = st_y + 62.0f64 * px_scale
+        fill_rounded_rect_aa(mut rgb, w, h, cx0, r_y, cw, 4.0f64 * px_scale, 2.0f64 * px_scale, track_bg, 0.96f64)
+        fill_rounded_rect_aa(mut rgb, w, h, cx0, r_y, cw, 4.0f64 * px_scale, 2.0f64 * px_scale, rule_c, 0.36f64)
+        let fill_w = cw * clamp01(val)
+        if fill_w > 2.0f64 {
+            fill_rounded_rect_vgrad_aa(mut rgb, w, h, cx0, r_y, fill_w, 4.0f64 * px_scale, 2.0f64 * px_scale, Rgb8.lerp(active_c, Rgb8.white(), 0.25f64), active_c, 0.98f64, active_c, 0.0f64)
+        }
+    }
+
+    // Footer strip with spotlight position pips.
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, footer_t, rule_c, 0.72f64, hairline)
+    let fy = footer_t + 16.0f64 * px_scale
+    let f_cap = hf * 0.013f64
+    draw_vector_text(mut rgb, w, h, content_l, fy, "SPOTLIGHT SWEEP // D65 STUDIO", f_cap, 0.045f64, 0.09f64, muted, 0.86f64, false)
+
+    let pip_w = 24.0f64 * px_scale
+    let pip_gap = 8.0f64 * px_scale
+    let pip_tot = pip_w * ns.to_f64() + pip_gap * (ns - 1u64).to_f64()
+    let pip_x0 = content_l + (content_w - pip_tot) * 0.5f64
+    for pi in 0u64..ns {
+        let px_i = pip_x0 + pi.to_f64() * (pip_w + pip_gap)
+        let p_pal = v11_material_palette(names[pi], accent_rgb)
+        let is_a = pi == active_idx
+        fill_rounded_rect_aa(mut rgb, w, h, px_i, fy + 2.5f64 * px_scale, pip_w, 4.0f64 * px_scale, 2.0f64 * px_scale, if is_a { p_pal.accent } else { rule_c }, if is_a { 0.98f64 } else { 0.56f64 })
+    }
+
+    let tc_txt = concat_str(format_timecode_ms(info.local_ms, info.fps), concat_str("  ", format_frame_counter(info.frame_idx)))
+    draw_vector_text_right(mut rgb, w, h, content_r, fy, tc_txt, f_cap, 0.044f64, 0.08f64, muted, 0.80f64, false)
+
+    let rail_h = 3.0f64 * hairline
+    let rail_y = safe_b - rail_h
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, rail_y, content_w, rail_h, 0.0f64, track_bg, 0.96f64)
+    if content_w * sweep_u > 1.5f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, rail_y, content_w * sweep_u, rail_h, 0.0f64, Rgb8.lerp(active_c, Rgb8.white(), 0.25f64), active_c, 0.96f64, active_c, 0.0f64)
+    }
+}
+
+priv struct CompareChannelSpec {
+    x0: f64,
+    x1: f64,
+    body_t: f64,
+    plot_t: f64,
+    plot_b: f64,
+    px_scale: f64,
+    hairline: f64,
+    hf: f64,
+    label: str,
+    unit: str,
+    goal: str,
+    threshold: f64,
+    y_max: f64,
+    sweep_u: f64,
+    color: Rgb8,
+    ghost_color: Rgb8,
+    text_rgb: Rgb8,
+    muted: Rgb8,
+    rule_c: Rgb8,
+    is_dark: bool,
+    show_ghost_ref: bool,
+    live_delta_txt: str,
+    live_delta_c: Rgb8,
+}
+
+priv fn draw_compare_channel(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    spec: CompareChannelSpec,
+    samples: Vec<f32>,
+    ref_samples: Vec<f32>,
+) {
+    let (avg_v, peak_v, lo_v, _comp) = v11_samples_stats(samples, spec.goal, spec.threshold)
+
+    let live_v = sample_catmull_rom(samples, spec.sweep_u)
+    let live_clamped = if live_v < 0.0f64 { 0.0f64 } else { live_v }
+    let live_breach = if spec.goal == "HIGHER" { live_clamped < spec.threshold } else { live_clamped > spec.threshold }
+    let peak_breach = if spec.goal == "HIGHER" { lo_v < spec.threshold } else { peak_v > spec.threshold }
+    let sla_lbl = if peak_breach { "SLA BREACH" } else { "WITHIN SLA" }
+    let sla_c = if peak_breach { pi_signal() } else { pi_ok() }
+
+    // Channel header row.
+    draw_aa_disc(mut rgb, w, h, spec.x0 + 5.0f64 * spec.px_scale, spec.body_t + 8.5f64 * spec.px_scale, 4.5f64 * spec.px_scale, spec.color, 0.96f64)
+    draw_vector_text(mut rgb, w, h, spec.x0 + 18.0f64 * spec.px_scale, spec.body_t + 1.0f64 * spec.px_scale, spec.label, spec.hf * 0.022f64, 0.056f64, 0.09f64, spec.text_rgb, 0.98f64, spec.is_dark)
+    let chip_cap = spec.hf * 0.013f64
+    let cw = measure_vector_text(sla_lbl, chip_cap, 0.09f64) + 18.0f64 * spec.px_scale
+    let _ = draw_v8_chip(mut rgb, w, h, spec.x1 - cw, spec.body_t - 1.0f64 * spec.px_scale, sla_lbl, chip_cap, 9.0f64 * spec.px_scale, 4.5f64 * spec.px_scale, sla_c, 0.18f64, 0.84f64, spec.px_scale)
+
+    // Hero live swept readout + compact AVG / PEAK right-aligned stats.
+    let hero_y = spec.body_t + 36.0f64 * spec.px_scale
+    let live_txt = format_value_unit(live_clamped, spec.unit)
+    let live_cap = fit_vector_cap_h(live_txt, (spec.x1 - spec.x0) * 0.44f64, spec.hf * 0.048f64, spec.hf * 0.024f64, 0.04f64)
+    draw_vector_text(mut rgb, w, h, spec.x0, hero_y, live_txt, live_cap, 0.060f64, 0.04f64, if live_breach { pi_signal() } else { spec.text_rgb }, 1.0f64, spec.is_dark)
+    if spec.live_delta_txt.len() > 0u64 {
+        let lw = measure_vector_text(live_txt, live_cap, 0.04f64)
+        draw_vector_text(mut rgb, w, h, spec.x0 + lw + 12.0f64 * spec.px_scale, hero_y + live_cap - spec.hf * 0.020f64, spec.live_delta_txt, spec.hf * 0.018f64, 0.050f64, 0.06f64, spec.live_delta_c, 0.96f64, false)
+    }
+
+    let s_lbl_cap = spec.hf * 0.012f64
+    let s_val_cap = spec.hf * 0.019f64
+    let pk_x = spec.x1
+    draw_vector_text_right(mut rgb, w, h, pk_x, hero_y + 2.0f64 * spec.px_scale, "PEAK", s_lbl_cap, 0.044f64, 0.11f64, spec.muted, 0.80f64, false)
+    draw_vector_text_right(mut rgb, w, h, pk_x, hero_y + 18.0f64 * spec.px_scale, format_metric_fixed1(peak_v), s_val_cap, 0.052f64, 0.05f64, spec.text_rgb, 0.94f64, false)
+    let div_x = pk_x - 84.0f64 * spec.px_scale
+    draw_hairline_v(mut rgb, w, h, div_x, hero_y + 4.0f64 * spec.px_scale, hero_y + 34.0f64 * spec.px_scale, spec.rule_c, 0.56f64, spec.hairline)
+    draw_vector_text_right(mut rgb, w, h, div_x - 16.0f64 * spec.px_scale, hero_y + 2.0f64 * spec.px_scale, "AVG", s_lbl_cap, 0.044f64, 0.11f64, spec.muted, 0.80f64, false)
+    draw_vector_text_right(mut rgb, w, h, div_x - 16.0f64 * spec.px_scale, hero_y + 18.0f64 * spec.px_scale, format_metric_fixed1(avg_v), s_val_cap, 0.052f64, 0.05f64, spec.color, 0.96f64, false)
+
+    draw_hairline_h(mut rgb, w, h, spec.x0, spec.x1, spec.plot_t - 22.0f64 * spec.px_scale, spec.rule_c, 0.42f64, spec.hairline)
+
+    // Plot area bounds (shared Y scale across both channels).
+    let plot_l = spec.x0 + 54.0f64 * spec.px_scale
+    let plot_r = spec.x1 - 8.0f64 * spec.px_scale
+    let plot_w = if plot_r > plot_l + 40.0f64 * spec.px_scale { plot_r - plot_l } else { 40.0f64 * spec.px_scale }
+    let plot_h = if spec.plot_b > spec.plot_t + 40.0f64 * spec.px_scale { spec.plot_b - spec.plot_t } else { 40.0f64 * spec.px_scale }
+    let th_y = spec.plot_b - clamp01(spec.threshold / spec.y_max) * plot_h
+
+    // Translucent threshold band highlighting breach zone according to goal polarity.
+    if spec.goal == "HIGHER" {
+        if spec.plot_b > th_y + 1.0f64 {
+            fill_rounded_rect_aa(mut rgb, w, h, plot_l, th_y, plot_w, spec.plot_b - th_y, 0.0f64, pi_amber(), if spec.is_dark { 0.068f64 } else { 0.09f64 })
+        }
+    } else {
+        if th_y > spec.plot_t + 1.0f64 {
+            fill_rounded_rect_aa(mut rgb, w, h, plot_l, spec.plot_t, plot_w, th_y - spec.plot_t, 0.0f64, pi_amber(), if spec.is_dark { 0.068f64 } else { 0.09f64 })
+        }
+    }
+
+    // Horizontal gridlines & shared Y-axis labels.
+    let tick_cap = spec.hf * 0.013f64
+    for gi in 0u64..5u64 {
+        let gf = gi.to_f64() / 4.0f64
+        let gy = spec.plot_b - gf * plot_h
+        draw_hairline_h(mut rgb, w, h, plot_l, plot_r, gy, spec.rule_c, if gi == 0u64 { 0.90f64 } else { 0.34f64 }, if gi == 0u64 { 1.3f64 * spec.hairline } else { spec.hairline })
+        if gi == 0u64 || gi == 2u64 || gi == 4u64 {
+            draw_vector_text_right(mut rgb, w, h, plot_l - 9.0f64 * spec.px_scale, gy - tick_cap * 0.5f64, format_metric_f64(spec.y_max * gf), tick_cap, 0.044f64, 0.06f64, spec.muted, 0.84f64, false)
+        }
+    }
+
+    // Faint vertical quarter guides & X-axis labels.
+    let x_lbls: Vec<str> = ["0%", "25%", "50%", "75%", "100%"]
+    for xi_i in 0u64..5u64 {
+        let xf = xi_i.to_f64() / 4.0f64
+        let gx = plot_l + plot_w * xf
+        if xi_i > 0u64 && xi_i < 4u64 {
+            draw_hairline_v(mut rgb, w, h, gx, spec.plot_t, spec.plot_b, spec.rule_c, 0.22f64, spec.hairline)
+        }
+        draw_vector_text_centered(mut rgb, w, h, gx, spec.plot_b + 10.0f64 * spec.px_scale, x_lbls[xi_i], spec.hf * 0.012f64, 0.044f64, 0.06f64, spec.muted, 0.72f64, false)
+    }
+
+    // Crisp dashed threshold line + compact pill label anchored safely inside plot bounds.
+    draw_dashed_h(mut rgb, w, h, plot_l, plot_r, th_y, 7.0f64 * spec.px_scale, 4.5f64 * spec.px_scale, pi_amber(), 0.84f64, 1.3f64 * spec.hairline)
+    let th_txt = concat_str("LIMIT ", format_metric_fixed1(spec.threshold))
+    let th_cap = spec.hf * 0.012f64
+    let th_tw = measure_vector_text(th_txt, th_cap, 0.08f64)
+    let th_lbl_y = if th_y > spec.plot_t + 18.0f64 * spec.px_scale { th_y - 14.0f64 * spec.px_scale } else { th_y + 5.0f64 * spec.px_scale }
+    fill_rounded_rect_aa(mut rgb, w, h, plot_r - th_tw - 10.0f64 * spec.px_scale, th_lbl_y - 2.0f64 * spec.px_scale, th_tw + 10.0f64 * spec.px_scale, th_cap + 4.0f64 * spec.px_scale, 2.0f64 * spec.px_scale, Rgb8.new(11u8, 15u8, 22u8), 0.78f64)
+    draw_vector_text_right(mut rgb, w, h, plot_r - 5.0f64 * spec.px_scale, th_lbl_y, th_txt, th_cap, 0.046f64, 0.08f64, pi_amber(), 0.94f64, false)
+
+    // Optional reference baseline ghost curve on candidate side for instant comparison.
+    let segs = 72u64
+    if spec.show_ghost_ref && ref_samples.len() >= 2u64 {
+        let rx_prev = plot_l
+        let ry_prev = spec.plot_b - clamp01(sample_catmull_rom(ref_samples, 0.0f64) / spec.y_max) * plot_h
+        for si in 1u64..(segs + 1u64) {
+            let u = si.to_f64() / segs.to_f64()
+            let nx = plot_l + plot_w * u
+            let ny = spec.plot_b - clamp01(sample_catmull_rom(ref_samples, u) / spec.y_max) * plot_h
+            draw_aa_segment(mut rgb, w, h, rx_prev, ry_prev, nx, ny, 0.8f64 * spec.px_scale, spec.ghost_color, 0.28f64)
+            rx_prev = nx
+            ry_prev = ny
+        }
+    }
+
+    // Preview ghost curve across full width so curve silhouette reads even at t=0.
+    let gx_prev = plot_l
+    let gy_prev = spec.plot_b - clamp01(sample_catmull_rom(samples, 0.0f64) / spec.y_max) * plot_h
+    for si in 1u64..(segs + 1u64) {
+        let u = si.to_f64() / segs.to_f64()
+        let nx = plot_l + plot_w * u
+        let ny = spec.plot_b - clamp01(sample_catmull_rom(samples, u) / spec.y_max) * plot_h
+        draw_aa_segment(mut rgb, w, h, gx_prev, gy_prev, nx, ny, 0.85f64 * spec.px_scale, spec.color, 0.22f64)
+        gx_prev = nx
+        gy_prev = ny
+    }
+
+    // Gradient area fill beneath the revealed curve up to sweep_u.
+    let sweep_x = plot_l + plot_w * spec.sweep_u
+    let ix0 = clamp_i32_f64(std.f64.floor(plot_l), 0i32, w.to_i32())
+    let ix1 = clamp_i32_f64(std.f64.ceil(sweep_x), 0i32, w.to_i32())
+    let iy_bot = clamp_i32_f64(std.f64.floor(spec.plot_b), 0i32, h.to_i32())
+    for xi in ix0..ix1 {
+        let u = clamp01((xi.to_f64() + 0.5f64 - plot_l) / plot_w)
+        let sv = sample_catmull_rom(samples, u)
+        let cy_top = spec.plot_b - clamp01(sv / spec.y_max) * plot_h
+        let iy_top = clamp_i32_f64(std.f64.floor(cy_top), 0i32, h.to_i32())
+        let col_h = spec.plot_b - cy_top
+        if col_h > 0.5f64 {
+            let inv_ch = 1.0f64 / col_h
+            for yi in iy_top..iy_bot {
+                let f = clamp01((spec.plot_b - (yi.to_f64() + 0.5f64)) * inv_ch)
+                let a = (0.03f64 + 0.22f64 * f * f)
+                blend_pixel_rgb(mut rgb, w, h, xi, yi, spec.color, a)
+            }
+        }
+    }
+
+    // Glowing revealed sparkline curve.
+    let px_prev = plot_l
+    let py_prev = spec.plot_b - clamp01(sample_catmull_rom(samples, 0.0f64) / spec.y_max) * plot_h
+    let rev_segs = std.f64.ceil(segs.to_f64() * spec.sweep_u).to_u64()
+    if spec.sweep_u > 0.004f64 {
+        for si in 1u64..(rev_segs + 1u64) {
+            let u_raw = si.to_f64() / segs.to_f64()
+            let u = if u_raw > spec.sweep_u { spec.sweep_u } else { u_raw }
+            let nx = plot_l + plot_w * u
+            let ny = spec.plot_b - clamp01(sample_catmull_rom(samples, u) / spec.y_max) * plot_h
+            draw_aa_segment_glow(mut rgb, w, h, px_prev, py_prev, nx, ny, 7.5f64 * spec.px_scale, spec.color, 0.16f64)
+            draw_aa_segment(mut rgb, w, h, px_prev, py_prev, nx, ny, 1.5f64 * spec.px_scale, spec.color, 0.99f64)
+            px_prev = nx
+            py_prev = ny
+            if u >= spec.sweep_u {
+                break
+            }
+        }
+    }
+
+    // Synchronized animated vertical sweep line + live cursor dot.
+    let cur_y = spec.plot_b - clamp01(live_clamped / spec.y_max) * plot_h
+    let cur_c = if live_breach { pi_signal() } else { spec.color }
+    draw_vertical_glow_line(mut rgb, w, h, sweep_x, spec.plot_t - 6.0f64 * spec.px_scale, spec.plot_b, 8.0f64 * spec.px_scale, cur_c, 0.22f64)
+    draw_hairline_v(mut rgb, w, h, sweep_x, spec.plot_t - 6.0f64 * spec.px_scale, spec.plot_b, Rgb8.white(), 0.48f64, spec.hairline)
+    draw_aa_diamond(mut rgb, w, h, sweep_x, spec.plot_t - 6.0f64 * spec.px_scale, 4.6f64 * spec.px_scale, cur_c, 0.98f64, Rgb8.white(), 1.8f64 * spec.px_scale)
+    draw_dashed_h(mut rgb, w, h, plot_l, sweep_x, cur_y, 4.0f64 * spec.px_scale, 4.0f64 * spec.px_scale, cur_c, 0.42f64, spec.hairline)
+    draw_glow_cursor(mut rgb, w, h, sweep_x, cur_y, spec.px_scale * 0.90f64, cur_c)
+}
+
+priv fn render_telemetry_compare_dual(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    info: TelemetryCompareMeta,
+    baseline_samples: Vec<f32>,
+    candidate_samples: Vec<f32>,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let _ = accent_rgb
+    if baseline_samples.len() < 2u64 || candidate_samples.len() < 2u64 {
+        draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+        return
+    }
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let safe_r = mxf + swf
+    let safe_b = (h - my).to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(10u8, 13u8, 18u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+
+    let th = info.threshold.to_f64()
+    let (base_avg, base_peak, _base_lo, base_comp) = v11_samples_stats(baseline_samples, info.goal, th)
+    let (cand_avg, cand_peak, _cand_lo, cand_comp) = v11_samples_stats(candidate_samples, info.goal, th)
+    let raw_max = if base_peak > cand_peak { base_peak } else { cand_peak }
+    if th > raw_max { raw_max = th }
+    let y_max = nice_bar_axis_ceil(if raw_max < 1.0f64 { 1.0f64 } else { raw_max * 1.15f64 })
+
+    let improved = v11_is_favorable(info.goal, base_avg, cand_avg)
+    let delta_flat = std.f64.abs(cand_avg - base_avg) <= 0.001f64
+    let base_c = pi_info()
+    let delta_c = if delta_flat { pi_info() } else if improved { pi_ok() } else { pi_signal() }
+    let cand_c = delta_c
+
+    let sweep_u = clamp01(p_clamped)
+    let live_base = sample_catmull_rom(baseline_samples, sweep_u)
+    let live_cand = sample_catmull_rom(candidate_samples, sweep_u)
+    let live_diff = live_cand - live_base
+    let live_ok = v11_is_favorable(info.goal, live_base, live_cand)
+    let live_c = if std.f64.abs(live_diff) <= 0.05f64 { pi_info() } else if live_ok { pi_ok() } else { pi_signal() }
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, delta_c, 0.28f64)
+
+    let inset_x = 16.0f64 * px_scale
+    let content_l = mxf + inset_x
+    let content_r = safe_r - inset_x
+    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+
+    // Header band with prominent delta percentage pill + SLA goal badge.
+    let header_y = myf + 8.0f64 * px_scale
+    let title_cap = fit_vector_cap_h(info.title, content_w * 0.54f64, hf * 0.036f64, hf * 0.020f64, 0.055f64)
+    let kicker_cap = hf * 0.015f64
+    let header_h = title_cap + kicker_cap + 9.0f64 * px_scale
+    let bar_w = 5.0f64 * px_scale
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, header_y, bar_w, header_h, 0.0f64, delta_c, 0.96f64)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y, info.title, title_cap, 0.058f64, 0.055f64, text_rgb, 1.0f64, is_dark)
+    let sub_txt = if info.subtitle.len() > 0u64 {
+        info.subtitle.clone()
+    } else {
+        "SYNCHRONIZED DUAL-CHANNEL COMPARISON"
+    }
+    let sub_cap = fit_vector_cap_h(sub_txt, content_w * 0.54f64, kicker_cap, hf * 0.011f64, 0.10f64)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y + title_cap + 9.0f64 * px_scale, sub_txt, sub_cap, 0.045f64, 0.10f64, muted, 0.88f64, false)
+
+    let pct_str = v11_format_signed_pct(base_avg, cand_avg)
+    let pill_cap = hf * 0.020f64
+    let pill_px = 14.0f64 * px_scale
+    let pill_py = 7.5f64 * px_scale
+    let pill_h = pill_cap + pill_py * 2.0f64
+    let pill_y = header_y + (header_h - pill_h) * 0.5f64
+    let tri_pad = 16.0f64 * px_scale
+    let p_tw = measure_vector_text(pct_str, pill_cap, 0.07f64)
+    let p_bw = p_tw + tri_pad + pill_px * 2.0f64
+    let p_bx = content_r - p_bw
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, p_bx, pill_y, p_bw, pill_h, 3.0f64 * px_scale, delta_c, delta_c, 0.20f64, delta_c, 0.90f64)
+    fill_rounded_rect_aa(mut rgb, w, h, p_bx, pill_y, 3.0f64 * px_scale, pill_h, 0.0f64, delta_c, 0.98f64)
+    let dir = if delta_flat { 0i32 } else if cand_avg > base_avg { 1i32 } else { -1i32 }
+    draw_aa_delta_tri(mut rgb, w, h, p_bx + pill_px + 4.5f64 * px_scale, pill_y + pill_h * 0.5f64, 4.8f64 * px_scale, 4.4f64 * px_scale, dir, delta_c, 0.98f64)
+    draw_vector_text(mut rgb, w, h, p_bx + pill_px + tri_pad, pill_y + pill_py, pct_str, pill_cap, 0.058f64, 0.07f64, delta_c, 1.0f64, false)
+
+    let goal_lbl = concat_str("GOAL: ", info.goal)
+    let g_cap = hf * 0.014f64
+    let g_w = measure_vector_text(goal_lbl, g_cap, 0.09f64) + 20.0f64 * px_scale
+    let _ = draw_v8_chip(mut rgb, w, h, p_bx - 10.0f64 * px_scale - g_w, pill_y + 3.0f64 * px_scale, goal_lbl, g_cap, 10.0f64 * px_scale, 6.0f64 * px_scale, pi_amber(), 0.14f64, 0.72f64, px_scale)
+
+    let sep_y = header_y + header_h + 14.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, rule_c, 0.84f64, hairline)
+
+    // Open side-by-side dual-channel comparison stage (no enclosing cards).
+    let footer_h = 44.0f64 * px_scale
+    let footer_t = safe_b - footer_h
+    let sum_sep_y = footer_t - 84.0f64 * px_scale
+    let body_t = sep_y + 20.0f64 * px_scale
+    let body_b = sum_sep_y - 14.0f64 * px_scale
+    let mid_x = content_l + content_w * 0.5f64
+    let col_gap = 26.0f64 * px_scale
+    draw_hairline_v(mut rgb, w, h, mid_x, body_t, body_b, rule_c, 0.66f64, hairline)
+
+    let plot_t = body_t + 114.0f64 * px_scale
+    let plot_b = body_b - 28.0f64 * px_scale
+
+    draw_compare_channel(
+        mut rgb, w, h,
+        CompareChannelSpec {
+            x0: content_l, x1: mid_x - col_gap,
+            body_t: body_t, plot_t: plot_t, plot_b: plot_b,
+            px_scale: px_scale, hairline: hairline, hf: hf,
+            label: info.left_label.clone(), unit: info.unit.clone(), goal: info.goal.clone(),
+            threshold: th, y_max: y_max, sweep_u: sweep_u,
+            color: base_c, ghost_color: base_c, text_rgb: text_rgb, muted: muted, rule_c: rule_c,
+            is_dark: is_dark, show_ghost_ref: false,
+            live_delta_txt: "", live_delta_c: muted,
+        },
+        baseline_samples, candidate_samples,
+    )
+
+    let live_d_txt = format_signed_fixed1(live_diff)
+    draw_compare_channel(
+        mut rgb, w, h,
+        CompareChannelSpec {
+            x0: mid_x + col_gap, x1: content_r,
+            body_t: body_t, plot_t: plot_t, plot_b: plot_b,
+            px_scale: px_scale, hairline: hairline, hf: hf,
+            label: info.right_label.clone(), unit: info.unit.clone(), goal: info.goal.clone(),
+            threshold: th, y_max: y_max, sweep_u: sweep_u,
+            color: cand_c, ghost_color: base_c, text_rgb: text_rgb, muted: muted, rule_c: rule_c,
+            is_dark: is_dark, show_ghost_ref: true,
+            live_delta_txt: live_d_txt, live_delta_c: live_c,
+        },
+        candidate_samples, baseline_samples,
+    )
+
+    // Bottom borderless 4-column summary readout strip.
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, sum_sep_y, rule_c, 0.72f64, hairline)
+    let st_y = sum_sep_y + 14.0f64 * px_scale
+    let st_h = footer_t - st_y - 12.0f64 * px_scale
+    let s1 = content_l + 266.0f64 * px_scale
+    let s2 = s1 + 266.0f64 * px_scale
+    let s3 = content_r - 240.0f64 * px_scale
+    draw_hairline_v(mut rgb, w, h, s1, st_y + 2.0f64 * px_scale, st_y + st_h, rule_c, 0.60f64, hairline)
+    draw_hairline_v(mut rgb, w, h, s2, st_y + 2.0f64 * px_scale, st_y + st_h, rule_c, 0.60f64, hairline)
+    draw_hairline_v(mut rgb, w, h, s3, st_y + 2.0f64 * px_scale, st_y + st_h, rule_c, 0.60f64, hairline)
+
+    let k_cap = hf * 0.013f64
+    let v_cap = hf * 0.032f64
+    draw_vector_text(mut rgb, w, h, content_l, st_y, "AVG DELTA", k_cap, 0.044f64, 0.12f64, muted, 0.84f64, false)
+    draw_vector_text(mut rgb, w, h, content_l, st_y + 22.0f64 * px_scale, pct_str, v_cap, 0.058f64, 0.04f64, delta_c, 1.0f64, false)
+    let avg_diff_txt = concat_str(format_signed_fixed1(cand_avg - base_avg), if info.unit.len() > 0u64 { concat_str(" ", info.unit) } else { "" })
+    draw_vector_text_right(mut rgb, w, h, s1 - 24.0f64 * px_scale, st_y + 30.0f64 * px_scale, avg_diff_txt, hf * 0.015f64, 0.046f64, 0.06f64, muted, 0.88f64, false)
+
+    let pk_pct = v11_format_signed_pct(base_peak, cand_peak)
+    let pk_ok = v11_is_favorable(info.goal, base_peak, cand_peak)
+    let pk_c = if std.f64.abs(cand_peak - base_peak) <= 0.001f64 { pi_info() } else if pk_ok { pi_ok() } else { pi_signal() }
+    draw_vector_text(mut rgb, w, h, s1 + 24.0f64 * px_scale, st_y, "PEAK DELTA", k_cap, 0.044f64, 0.12f64, muted, 0.84f64, false)
+    draw_vector_text(mut rgb, w, h, s1 + 24.0f64 * px_scale, st_y + 22.0f64 * px_scale, pk_pct, v_cap, 0.058f64, 0.04f64, pk_c, 1.0f64, false)
+
+    // Dual SLA compliance bars.
+    let c_x0 = s2 + 24.0f64 * px_scale
+    let c_x1 = s3 - 24.0f64 * px_scale
+    let c_bw = if c_x1 > c_x0 + 60.0f64 * px_scale { c_x1 - c_x0 } else { 60.0f64 * px_scale }
+    draw_vector_text(mut rgb, w, h, c_x0, st_y, "THRESHOLD COMPLIANCE", k_cap, 0.044f64, 0.12f64, muted, 0.84f64, false)
+    let b_row_y = st_y + 22.0f64 * px_scale
+    let c_row_y = st_y + 42.0f64 * px_scale
+    let bar_l = c_x0 + 48.0f64 * px_scale
+    let bar_len = if c_bw > 104.0f64 * px_scale { c_bw - 104.0f64 * px_scale } else { 40.0f64 * px_scale }
+    draw_vector_text(mut rgb, w, h, c_x0, b_row_y, "BASE", hf * 0.012f64, 0.044f64, 0.08f64, base_c, 0.90f64, false)
+    fill_rounded_rect_aa(mut rgb, w, h, bar_l, b_row_y + 3.0f64 * px_scale, bar_len, 4.0f64 * px_scale, 2.0f64 * px_scale, track_bg, 0.96f64)
+    fill_rounded_rect_aa(mut rgb, w, h, bar_l, b_row_y + 3.0f64 * px_scale, bar_len, 4.0f64 * px_scale, 2.0f64 * px_scale, rule_c, 0.36f64)
+    if bar_len * base_comp > 1.5f64 {
+        fill_rounded_rect_aa(mut rgb, w, h, bar_l, b_row_y + 3.0f64 * px_scale, bar_len * base_comp, 4.0f64 * px_scale, 2.0f64 * px_scale, base_c, 0.94f64)
+    }
+    draw_vector_text_right(mut rgb, w, h, c_x1, b_row_y, format_pct_u64(base_comp), hf * 0.013f64, 0.046f64, 0.06f64, text_rgb, 0.90f64, false)
+
+    draw_vector_text(mut rgb, w, h, c_x0, c_row_y, "CAND", hf * 0.012f64, 0.044f64, 0.08f64, cand_c, 0.94f64, false)
+    fill_rounded_rect_aa(mut rgb, w, h, bar_l, c_row_y + 3.0f64 * px_scale, bar_len, 4.0f64 * px_scale, 2.0f64 * px_scale, track_bg, 0.96f64)
+    fill_rounded_rect_aa(mut rgb, w, h, bar_l, c_row_y + 3.0f64 * px_scale, bar_len, 4.0f64 * px_scale, 2.0f64 * px_scale, rule_c, 0.36f64)
+    if bar_len * cand_comp > 1.5f64 {
+        fill_rounded_rect_aa(mut rgb, w, h, bar_l, c_row_y + 3.0f64 * px_scale, bar_len * cand_comp, 4.0f64 * px_scale, 2.0f64 * px_scale, cand_c, 0.96f64)
+    }
+    draw_vector_text_right(mut rgb, w, h, c_x1, c_row_y, format_pct_u64(cand_comp), hf * 0.013f64, 0.046f64, 0.06f64, text_rgb, 0.94f64, false)
+
+    draw_vector_text_right(mut rgb, w, h, content_r, st_y, "LIVE DELTA AT SWEEP", k_cap, 0.044f64, 0.12f64, muted, 0.84f64, false)
+    let live_full = concat_str(format_signed_fixed1(live_diff), if info.unit.len() > 0u64 { concat_str(" ", info.unit) } else { "" })
+    draw_vector_text_right(mut rgb, w, h, content_r, st_y + 22.0f64 * px_scale, live_full, v_cap, 0.058f64, 0.04f64, live_c, 1.0f64, false)
+
+    // Footer strip.
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, footer_t, rule_c, 0.72f64, hairline)
+    let fy = footer_t + 16.0f64 * px_scale
+    let f_cap = hf * 0.013f64
+    let f_goal = if info.goal == "HIGHER" { "HIGHER IS BETTER" } else { "LOWER IS BETTER" }
+    draw_vector_text(mut rgb, w, h, content_l, fy, concat_str("DUAL-CHANNEL SYNC // ", f_goal), f_cap, 0.045f64, 0.09f64, muted, 0.86f64, false)
+    let tc_txt = concat_str(format_timecode_ms(info.local_ms, info.fps), concat_str("  ", format_frame_counter(info.frame_idx)))
+    draw_vector_text_right(mut rgb, w, h, content_r, fy, tc_txt, f_cap, 0.044f64, 0.08f64, muted, 0.80f64, false)
+
+    let rail_h = 3.0f64 * hairline
+    let rail_y = safe_b - rail_h
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, rail_y, content_w, rail_h, 0.0f64, track_bg, 0.96f64)
+    if content_w * sweep_u > 1.5f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, rail_y, content_w * sweep_u, rail_h, 0.0f64, Rgb8.lerp(delta_c, Rgb8.white(), 0.25f64), delta_c, 0.96f64, delta_c, 0.0f64)
+    }
+}

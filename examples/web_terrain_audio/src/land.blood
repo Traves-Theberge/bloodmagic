@@ -1,0 +1,266 @@
+namespace web_terrain_audio
+
+// The ground. Every place is resampled once onto the same square grid, so the
+// loop, the drawing and the sound all read one set of heights.
+
+/// Samples along one edge of the ground.
+const SIDE: u64 = 385u64
+
+struct Place {
+    name: str
+    line: str
+    source: str
+    terms: str
+    spacing: str
+    /// Width of the square in metres, and how much taller than life it is drawn.
+    width: f64
+    taller: f64
+    /// Where the loop starts: centre from 0 to 1, and its radius in metres.
+    x: f64
+    y: f64
+    radius: f64
+    contour: f64
+    /// What the samples leave out of the highest ground.
+    note: str
+}
+
+fn places() -> [Place;4] {
+    [
+        Place { name: "CRATER", line: "MOUNT ST. HELENS, WASHINGTON", source: "USGS 3DEP", terms: "Public domain", spacing: "20 m"
+            width: 6000.0, taller: 1.35, x: 0.47, y: 0.46, radius: 900.0, contour: 50.0
+            note: "The highest sample lies just below the 2,549 m summit." }
+        Place { name: "HIMALAYA", line: "FROM THE PLAINS TO THE PLATEAU", source: "NOAA ETOPO 2022", terms: "CC0 1.0", spacing: "10 arcmin"
+            width: 1400000.0, taller: 26.0, x: 0.50, y: 0.50, radius: 210000.0, contour: 500.0
+            note: "A sample stands for about 18 km of ground, so peaks read low. Everest is 8,849 m." }
+        Place { name: "HAWAII", line: "A CHAIN OF PEAKS ON A FLAT SEA FLOOR", source: "NOAA ETOPO 2022", terms: "CC0 1.0", spacing: "10 arcmin"
+            width: 1100000.0, taller: 22.0, x: 0.58, y: 0.55, radius: 150000.0, contour: 500.0
+            note: "A sample stands for about 18 km of ground, so peaks read low. Mauna Kea is 4,207 m." }
+        Place { name: "RIFT", line: "WHERE THE ATLANTIC PULLS APART", source: "NOAA ETOPO 2022", terms: "CC0 1.0", spacing: "10 arcmin"
+            width: 1800000.0, taller: 42.0, x: 0.50, y: 0.50, radius: 260000.0, contour: 500.0
+            note: "A sample stands for about 18 km of ground, so peaks read low. Flores, in the Azores, is 914 m." }
+    ]
+}
+
+/// Latitude and longitude at the middle of the places cut from the globe.
+fn middle_of(i: u64) -> (f64,f64) {
+    match i { 1u64 => (29.0,86.0), 2u64 => (20.4,-157.2), _ => (33.0,-39.0) }
+}
+
+pub struct Land {
+    /// Heights in metres, north to south, west to east.
+    pub metres: Vec<f32>
+    /// The same heights above the lowest one, in widths of the square, as drawn.
+    pub raised: Vec<f32>
+    pub light: Vec<u8>
+    pub low: f64
+    pub high: f64
+    /// The lowest and highest sample of the source inside the square. The
+    /// curve between samples passes a little beyond them.
+    pub least: f64
+    pub most: f64
+    pub width: f64
+    pub rise: f64
+}
+
+priv fn short(data: [u8], i: u64) -> f64 {
+    let at = i*2u64
+    if at+1u64>=data.len { return 0.0 }
+    let v = data[at].to_i64()|(data[at+1u64].to_i64()<<8i64)
+    (if v>=32768i64 { v-65536i64 } else { v }).to_f64()
+}
+
+/// Catmull-Rom through four samples.
+@inline(always)
+fn between(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    b+0.5*t*(c-a+t*(2.0*a-5.0*b+4.0*c-d+t*(3.0*(b-c)+d-a)))
+}
+
+priv fn column(i: i64, w: u64, wrap: bool) -> u64 {
+    let n = w.to_i64()
+    (if wrap { ((i%n)+n)%n } else { std.num.min(n-1i64,std.num.max(0i64,i)) }).to_u64()
+}
+
+/// Read a stored grid between its samples. `wrap` joins the east and west edges.
+priv fn stored(data: [u8], w: u64, h: u64, x: f64, y: f64, wrap: bool) -> f64 {
+    let bx = std.f64.floor(x)
+    let by = std.f64.floor(y)
+    let rows: [f64;4] = [0.0;4]
+    for j in 0u64..4u64 {
+        let r = std.num.min(h.to_i64()-1i64,std.num.max(0i64,by.to_i64()+j.to_i64()-1i64)).to_u64()*w
+        let i = bx.to_i64()
+        rows[j] = between(short(data,r+column(i-1i64,w,wrap)),short(data,r+column(i,w,wrap)),short(data,r+column(i+1i64,w,wrap)),short(data,r+column(i+2i64,w,wrap)),x-bx)
+    }
+    between(rows[0],rows[1],rows[2],rows[3],y-by)
+}
+
+/// The lowest and highest stored sample inside the square, in metres.
+priv fn extremes(place: u64, survey: [u8], globe: [u8]) -> (f64,f64) {
+    let least = 1.0e9
+    let most = -1.0e9
+    if place==0u64 {
+        for i in 0u64..90601u64 {
+            let z = short(survey,i)*0.1
+            least = std.f64.min(least,z)
+            most = std.f64.max(most,z)
+        }
+        return (least,most)
+    }
+    let p = places()[place]
+    let (lat,lon) = middle_of(place)
+    for j in 0u64..1080u64 {
+        let north = 90.0-(j.to_f64()+0.5)/6.0
+        if std.f64.abs(north-lat)>0.5*p.width/111195.0 { continue }
+        let half = 0.5*p.width/(111195.0*std.f64.cos(north*0.017453292519943295))
+        for i in 0u64..2160u64 {
+            if std.f64.abs((i.to_f64()+0.5)/6.0-180.0-lon)>half { continue }
+            let z = short(globe,j*2160u64+i)*16.0
+            least = std.f64.min(least,z)
+            most = std.f64.max(most,z)
+        }
+    }
+    (least,most)
+}
+
+/// `survey` is the 301 by 301 grid in decimetres. `globe` holds 2160 by 1080
+/// heights in steps of 16 m, from 90 north and 180 west.
+pub fn Land.cut(place: u64, survey: [u8], globe: [u8]) -> Option<Land> {
+    if survey.len!=181202u64 || globe.len!=4665600u64 || place>=4u64 { return .None }
+    let p = places()[place]
+    let metres: Vec<f32> = Vec.with_capacity(SIDE*SIDE)
+    let low = 1.0e9
+    let high = -1.0e9
+    let (lat,lon) = middle_of(place)
+    for j in 0u64..SIDE {
+        let v = j.to_f64()/(SIDE-1u64).to_f64()
+        for i in 0u64..SIDE {
+            let u = i.to_f64()/(SIDE-1u64).to_f64()
+            let z = if place==0u64 { stored(survey,301u64,301u64,u*300.0,v*300.0,false)*0.1 } else {
+                let north = lat+(0.5-v)*p.width/111195.0
+                let east = lon+(u-0.5)*p.width/(111195.0*std.f64.cos(north*0.017453292519943295))
+                stored(globe,2160u64,1080u64,(east+180.0)*6.0-0.5,(90.0-north)*6.0-0.5,true)*16.0
+            }
+            if z<low { low = z }
+            if z>high { high = z }
+            metres.push(z.to_f32())
+        }
+    }
+    let rise = p.taller/p.width
+    let raised: Vec<f32> = Vec.with_capacity(SIDE*SIDE)
+    for i in 0u64..SIDE*SIDE { raised.push(((metres[i].to_f64()-low)*rise+0.0002).to_f32()) }
+    let light = sunlight(raised)
+    let (least,most) = extremes(place,survey,globe)
+    .Some(Land { metres, raised, light, low, high, least, most, width: p.width, rise })
+}
+
+/// How much steeper than drawn the light takes the ground to be. A place that
+/// is mostly plain gets the same range from bright side to dark as a mountain.
+priv fn relief_gain(grid: [f32]) -> f64 {
+    let m = (SIDE-1u64).to_f64()
+    // Slopes in steps of a hundredth, to find the middle one.
+    let counts: [u64;400] = [0u64;400]
+    for j in 1u64..SIDE {
+        for i in 1u64..SIDE {
+            let k = j*SIDE+i
+            let dx = (grid[k]-grid[k-1u64]).to_f64()*m
+            let dy = (grid[k]-grid[k-SIDE]).to_f64()*m
+            counts[std.f64.min(399.0,100.0*std.f64.sqrt(dx*dx+dy*dy)).to_u64()] += 1u64
+        }
+    }
+    let half = (SIDE-1u64)*(SIDE-1u64)/2u64
+    let sum = 0u64
+    for i in 0u64..400u64 {
+        sum += counts[i]
+        if sum>half { return std.f64.clamp(39.0/(i.to_f64()+0.5),1.0,3.5) }
+    }
+    1.0
+}
+
+/// A low sun from the west, with the shadows the ground throws. The sun stands
+/// lower than it could, because it is the shadows that show the shape.
+priv fn sunlight(grid: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SIDE*SIDE)
+    let n = SIDE.to_i64()
+    let gain = relief_gain(grid)
+    let m = (SIDE-1u64).to_f64()*gain
+    // Open ground is lit brighter too, so the shadows on it stand out.
+    let sun = 1.05+0.22*(gain-1.0)
+    let sx: f64 = -0.92
+    let sy: f64 = -0.39
+    let low = 0.30
+    let high = std.f64.sqrt(1.0-low*low)
+    for j in 0i64..n {
+        for i in 0i64..n {
+            let h = grid[(j*n+i).to_u64()].to_f64()
+            let e = grid[(j*n+std.num.min(n-1i64,i+1i64)).to_u64()].to_f64()
+            let w = grid[(j*n+std.num.max(0i64,i-1i64)).to_u64()].to_f64()
+            let s = grid[(std.num.min(n-1i64,j+1i64)*n+i).to_u64()].to_f64()
+            let o = grid[(std.num.max(0i64,j-1i64)*n+i).to_u64()].to_f64()
+            let dx = (e-w)*m*0.5
+            let dy = (s-o)*m*0.5
+            let turned = (low-high*(sx*dx+sy*dy))/std.f64.sqrt(1.0+dx*dx+dy*dy)
+            // The steepest rise towards the sun, against how high it stands.
+            let rise: f64 = 0.0
+            let step: f64 = 1.5
+            while step<90.0 {
+                let x = std.f64.round(i.to_f64()+sx*step).to_i64()
+                let y = std.f64.round(j.to_f64()+sy*step).to_i64()
+                if x<0i64 || y<0i64 { break }
+                rise = std.f64.max(rise,(grid[(y*n+x).to_u64()].to_f64()-h)*m/step)
+                step *= 1.13
+            }
+            let clear = bm_folio.clamp(1.0-(rise-low/high*0.7)/(low/high*0.8))
+            let sky = 0.10+0.06/std.f64.sqrt(1.0+dx*dx+dy*dy)
+            out.push((255.0*bm_folio.clamp(sky+sun*clear*std.f64.max(0.0,turned))+0.5).to_u8())
+        }
+    }
+    out
+}
+
+/// Height in metres at a place on the square, from 0 to 1 each way.
+pub fn Land.height(l: Land, u: f64, v: f64) -> f64 {
+    let n = (SIDE-1u64).to_f64()
+    let x = bm_folio.clamp(u)*n
+    let y = bm_folio.clamp(v)*n
+    let bx = std.f64.min(std.f64.floor(x),n-1.0)
+    let by = std.f64.min(std.f64.floor(y),n-1.0)
+    let cx = bx.to_i64()
+    let cy = by.to_i64()
+    let top = SIDE.to_i64()-1i64
+    let rows: [f64;4] = [0.0;4]
+    for j in 0u64..4u64 {
+        let r = std.num.min(top,std.num.max(0i64,cy+j.to_i64()-1i64)).to_u64()*SIDE
+        let a = l.metres[r+std.num.max(0i64,cx-1i64).to_u64()].to_f64()
+        let b = l.metres[r+cx.to_u64()].to_f64()
+        let c = l.metres[r+std.num.min(top,cx+1i64).to_u64()].to_f64()
+        let d = l.metres[r+std.num.min(top,cx+2i64).to_u64()].to_f64()
+        rows[j] = between(a,b,c,d,x-bx)
+    }
+    between(rows[0],rows[1],rows[2],rows[3],y-by)
+}
+
+fn across(i: u64) -> f32 { i.to_f32()/(SIDE-1u64).to_f32()-0.5f32 }
+
+/// Sides of the block, down to a flat base, as triangles.
+fn Land.walls(l: Land) -> Vec<bm_relief.Mark> {
+    let out: Vec<bm_relief.Mark> = []
+    let base = -0.035f32
+    let n = SIDE-1u64
+    for side in 0u64..4u64 {
+        let shade = match side { 0u64 => 0.16f32, 1u64 => 0.42f32, 2u64 => 0.30f32, _ => 0.20f32 }
+        for k in 0u64..n {
+            let (ax,ay) = match side { 0u64 => (k,0u64), 1u64 => (k,n), 2u64 => (n,k), _ => (0u64,k) }
+            let (bx,by) = match side { 0u64 => (k+1u64,0u64), 1u64 => (k+1u64,n), 2u64 => (n,k+1u64), _ => (0u64,k+1u64) }
+            let a = bm_relief.Mark { x: across(ax), y: across(ay), z: l.raised[ay*SIDE+ax]-0.0004f32, light: shade }
+            let b = bm_relief.Mark { x: across(bx), y: across(by), z: l.raised[by*SIDE+bx]-0.0004f32, light: shade }
+            let c = bm_relief.Mark { x: a.x, y: a.y, z: base, light: shade*0.4f32 }
+            let d = bm_relief.Mark { x: b.x, y: b.y, z: base, light: shade*0.4f32 }
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            out.push(b)
+            out.push(d)
+            out.push(c)
+        }
+    }
+    out
+}

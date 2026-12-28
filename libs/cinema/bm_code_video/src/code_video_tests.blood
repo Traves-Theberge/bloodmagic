@@ -1161,3 +1161,749 @@ test "every quote, backslash and control character survives the JSON" {
     let json = emit_ffmpeg_manifest_json(project)
     assert std.json.Cursor.new(std.bytes.of_str(json)).field("title")?.as_str()? == text
 }
+
+test "17 IncidentTimelineReel and RackAuditSummary verify render and reject adversarial inputs" {
+    let script = """
+preset 320x180
+theme obsidian_cyan
+incident_timeline_reel "US-WEST LATENCY SPIKE" "Sequential telemetry trace" "INC-2041" 184000 ["00:00|INFO|EDGE|Elevated p99 tail latency detected", "00:18|WARN|QUEUE|Retry depth crossed 75 pct watermark", "00:52|CRIT|STORE|Primary replica quorum timeout", "01:44|WARN|ROUTER|Traffic shifted to standby pool", "03:04|RESOLVED|EDGE|Latency nominal across all zones"] 1.5s #9ccbdb
+rack_audit_summary "RACK A04 AUDIT SUMMARY" "Pre-commission verification" "RACK-A04" "AUTO" ["CLEARANCE|42.0 mm|0.84|PASS|MIN 35 mm", "THERMAL LOUVER|78 pct|0.78|PASS|MIN 70 pct", "AIRFLOW DELTA|14.2 C|0.79|PASS|MAX 18.0 C", "POWER BUDGET|8.6 kW|0.86|WARN|CAP 10.0 kW", "CAMERA FOV|96 deg|0.64|FAIL|MIN 105 deg"] 1.5s #9ccbdb
+"""
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert VideoProject.total_frames(proj) == 90u64
+    assert preflight_project(proj).ok
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "incident_timeline_reel"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "rack_audit_summary"
+
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let i0 = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let i0_dup = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let i_mid = unwrap_bytes(render_frame_ppm(proj, 22u64))
+    let i_end = unwrap_bytes(render_frame_ppm(proj, 44u64))
+    let r0 = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let r_mid = unwrap_bytes(render_frame_ppm(proj, 67u64))
+    let r_end = unwrap_bytes(render_frame_ppm(proj, 89u64))
+    assert i0.len() == expected_len && i_mid.len() == expected_len && i_end.len() == expected_len
+    assert r0.len() == expected_len && r_mid.len() == expected_len && r_end.len() == expected_len
+    assert frame_fnv1a_hash(i0) == frame_fnv1a_hash(i0_dup)
+    assert frame_fnv1a_hash(i0) != frame_fnv1a_hash(i_mid)
+    assert frame_fnv1a_hash(i_mid) != frame_fnv1a_hash(i_end)
+    assert frame_fnv1a_hash(r0) != frame_fnv1a_hash(r_mid)
+    assert frame_fnv1a_hash(r_mid) != frame_fnv1a_hash(r_end)
+
+    let i_diff_a = 0u64
+    let i_diff_b = 0u64
+    let r_diff_a = 0u64
+    let r_diff_b = 0u64
+    for i in 15u64..expected_len {
+        if i0[i] != i_mid[i] { i_diff_a += 1u64 }
+        if i_mid[i] != i_end[i] { i_diff_b += 1u64 }
+        if r0[i] != r_mid[i] { r_diff_a += 1u64 }
+        if r_mid[i] != r_end[i] { r_diff_b += 1u64 }
+    }
+    assert i_diff_a > 500u64 && i_diff_b > 500u64 && r_diff_a > 500u64 && r_diff_b > 200u64
+
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.incident_timeline_reel(\"US-WEST LATENCY SPIKE\"")
+    assert src.contains("frame.rack_audit_summary(\"RACK A04 AUDIT SUMMARY\"")
+    let manifest = emit_ffmpeg_manifest_json(proj)
+    assert manifest.contains("\"kind\":\"incident_timeline_reel\"")
+    assert manifest.contains("\"kind\":\"rack_audit_summary\"")
+
+    let esc_p = VideoProject.new("q\"\\test", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_inc", 1000u64, .Linear, move .IncidentTimelineReel {
+        title: "NODE \"A\" \\ TRACE", subtitle: "Escaped", incident_id: "INC-1", window_ms: 1000u32,
+        times: ["00:00"], severities: ["INFO"], sources: ["API"], summaries: ["ok"],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let esc_src = unwrap_str(emit_bloodshot_source(esc_p))
+    assert esc_src.contains("NODE \\\"A\\\" \\\\ TRACE")
+    let esc_json = emit_ffmpeg_manifest_json(esc_p)
+    assert std.json.Cursor.new(std.bytes.of_str(esc_json)).field("title")?.as_str()? == "q\"\\test"
+
+    assert match parse_storyboard_script("theme obsidian_cyan\nincident_timeline_reel \"T\" \"\" \"INC-1\" 0 [\"00:00|INFO|A|ok\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nincident_timeline_reel \"T\" \"\" \"INC-1\" 1000 [\"00:00|BOGUS|A|ok\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nrack_audit_summary \"T\" \"\" \"R-1\" \"BOGUS\" [\"C|1|0.5|PASS|L\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nrack_audit_summary \"T\" \"\" \"R-1\" \"AUTO\" [\"C|1|1.4|PASS|L\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nrack_audit_summary \"T\" \"\" \"R-1\" \"AUTO\" [\"C|1|NaN|PASS|L\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    let bad_p = VideoProject.new("adv10", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut bad_p, move Shot.new("inc_empty", 1000u64, .Linear, move .IncidentTimelineReel {
+        title: "EMPTY", subtitle: "", incident_id: "INC-1", window_ms: 1000u32,
+        times: [], severities: [], sources: [], summaries: [],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("inc_ctrl", 1000u64, .Linear, move .IncidentTimelineReel {
+        title: "BAD", subtitle: "", incident_id: "INC-1", window_ms: 1000u32,
+        times: ["00:00"], severities: ["INFO"], sources: ["API"], summaries: ["bad\nline"],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("rack_empty", 1000u64, .Linear, move .RackAuditSummary {
+        title: "EMPTY", subtitle: "", rack_id: "R-1", verdict: "AUTO",
+        labels: [], readings: [], ratios: [], statuses: [], thresholds: [],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("rack_ovf", 1000u64, .Linear, move .RackAuditSummary {
+        title: "OVF", subtitle: "", rack_id: "R-1", verdict: "AUTO",
+        labels: ["ABCDEFGHIJKLMNOPQRSTUVWXYZ"], readings: ["1"], ratios: [0.5f32], statuses: ["PASS"], thresholds: [""],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 4u64
+}
+
+test "18 MaterialSwatchShowcase and TelemetryCompareDual verify render and reject adversarial inputs" {
+    let script = """
+preset 320x180
+theme obsidian_cyan
+material_swatch_showcase "MATERIAL SWATCH GALLERY" "Machined PBR surface deck" "MAT-V11" ["GUNMETAL|BRUSHED|0.34|0.92|0.62", "BRASS|SATIN|0.26|0.96|0.78", "CARBON|WEAVE|0.42|0.28|0.54", "CERAMIC|MATTE|0.78|0.08|0.40", "COPPER|POLISHED|0.18|0.98|0.88"] 1.5s #9ccbdb
+telemetry_compare_dual "FRAME TIME COMPARISON" "Dual-channel P95 trace" "BASELINE" "CANDIDATE" "ms" "LOWER" 20.0 [28.4, 27.1, 29.8, 31.2, 26.5, 25.0, 27.9, 24.8, 26.2, 23.9] [18.2, 17.6, 16.4, 15.8, 17.1, 15.2, 14.9, 14.3, 13.8, 13.4] 1.5s #9bd8b2
+"""
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert VideoProject.total_frames(proj) == 90u64
+    assert preflight_project(proj).ok
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "material_swatch_showcase"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "telemetry_compare_dual"
+
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let m0 = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let m0_dup = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let m_mid = unwrap_bytes(render_frame_ppm(proj, 22u64))
+    let m_end = unwrap_bytes(render_frame_ppm(proj, 44u64))
+    let c0 = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let c_mid = unwrap_bytes(render_frame_ppm(proj, 67u64))
+    let c_end = unwrap_bytes(render_frame_ppm(proj, 89u64))
+    assert m0.len() == expected_len && m_mid.len() == expected_len && m_end.len() == expected_len
+    assert c0.len() == expected_len && c_mid.len() == expected_len && c_end.len() == expected_len
+    assert frame_fnv1a_hash(m0) == frame_fnv1a_hash(m0_dup)
+    assert frame_fnv1a_hash(m0) != frame_fnv1a_hash(m_mid)
+    assert frame_fnv1a_hash(m_mid) != frame_fnv1a_hash(m_end)
+    assert frame_fnv1a_hash(c0) != frame_fnv1a_hash(c_mid)
+    assert frame_fnv1a_hash(c_mid) != frame_fnv1a_hash(c_end)
+
+    let m_diff_a = 0u64
+    let m_diff_b = 0u64
+    let c_diff_a = 0u64
+    let c_diff_b = 0u64
+    for i in 15u64..expected_len {
+        if m0[i] != m_mid[i] { m_diff_a += 1u64 }
+        if m_mid[i] != m_end[i] { m_diff_b += 1u64 }
+        if c0[i] != c_mid[i] { c_diff_a += 1u64 }
+        if c_mid[i] != c_end[i] { c_diff_b += 1u64 }
+    }
+    assert m_diff_a > 500u64 && m_diff_b > 500u64 && c_diff_a > 500u64 && c_diff_b > 300u64
+
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.material_swatch_showcase(\"MATERIAL SWATCH GALLERY\"")
+    assert src.contains("frame.telemetry_compare_dual(\"FRAME TIME COMPARISON\"")
+    let manifest = emit_ffmpeg_manifest_json(proj)
+    assert manifest.contains("\"kind\":\"material_swatch_showcase\"")
+    assert manifest.contains("\"kind\":\"telemetry_compare_dual\"")
+
+    let esc_p = VideoProject.new("q\"\\v11", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_mat", 1000u64, .Linear, move .MaterialSwatchShowcase {
+        title: "ALLOY \"A\" \\ DECK", subtitle: "Escaped", gallery_id: "M-1",
+        names: ["GUNMETAL"], finishes: ["BRUSHED"], roughness: [0.3f32], metallic: [0.9f32], reflectance: [0.6f32],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_cmp", 1000u64, .Linear, move .TelemetryCompareDual {
+        title: "DIFF \"B\" \\ RUN", subtitle: "Escaped", left_label: "BASE", right_label: "CAND",
+        unit: "ms", goal: "LOWER", threshold: 20.0f32,
+        baseline_samples: [25.0f32, 22.0f32], candidate_samples: [18.0f32, 16.0f32],
+        accent_rgb: Rgb8.new(155u8, 216u8, 178u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let esc_src = unwrap_str(emit_bloodshot_source(esc_p))
+    assert esc_src.contains("ALLOY \\\"A\\\" \\\\ DECK")
+    assert esc_src.contains("DIFF \\\"B\\\" \\\\ RUN")
+    let esc_json = emit_ffmpeg_manifest_json(esc_p)
+    assert std.json.Cursor.new(std.bytes.of_str(esc_json)).field("title")?.as_str()? == "q\"\\v11"
+
+    assert match parse_storyboard_script("theme obsidian_cyan\nmaterial_swatch_showcase \"T\" \"\" \"M-1\" [\"GUNMETAL|BOGUS|0.3|0.9|0.6\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nmaterial_swatch_showcase \"T\" \"\" \"M-1\" [\"GUNMETAL|BRUSHED|1.4|0.9|0.6\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nmaterial_swatch_showcase \"T\" \"\" \"M-1\" [\"GUNMETAL|BRUSHED|NaN|0.9|0.6\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\ntelemetry_compare_dual \"T\" \"\" \"B\" \"C\" \"ms\" \"BOGUS\" 10 [1,2] [1,2] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\ntelemetry_compare_dual \"T\" \"\" \"B\" \"C\" \"ms\" \"LOWER\" NaN [1,2] [1,2] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\ntelemetry_compare_dual \"T\" \"\" \"B\" \"C\" \"ms\" \"LOWER\" 10 [1,2,3] [1,2] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    let bad_p = VideoProject.new("adv11", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut bad_p, move Shot.new("mat_empty", 1000u64, .Linear, move .MaterialSwatchShowcase {
+        title: "EMPTY", subtitle: "", gallery_id: "M-1",
+        names: [], finishes: [], roughness: [], metallic: [], reflectance: [],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("mat_ovf", 1000u64, .Linear, move .MaterialSwatchShowcase {
+        title: "OVF", subtitle: "", gallery_id: "M-1",
+        names: ["A", "B", "C", "D", "E", "F", "G"], finishes: ["BRUSHED", "BRUSHED", "BRUSHED", "BRUSHED", "BRUSHED", "BRUSHED", "BRUSHED"],
+        roughness: [0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32],
+        metallic: [0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32],
+        reflectance: [0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("cmp_empty", 1000u64, .Linear, move .TelemetryCompareDual {
+        title: "EMPTY", subtitle: "", left_label: "B", right_label: "C", unit: "ms", goal: "LOWER", threshold: 10.0f32,
+        baseline_samples: [], candidate_samples: [],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("cmp_ovf", 1000u64, .Linear, move .TelemetryCompareDual {
+        title: "OVF", subtitle: "", left_label: "B", right_label: "C", unit: "ms", goal: "LOWER", threshold: 10.0f32,
+        baseline_samples: [1_500_000.0f32, 10.0f32], candidate_samples: [10.0f32, 10.0f32],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 4u64
+}
+
+test "19 AgentMacroReplay and WitnessDiffReport verify render and reject adversarial inputs" {
+    let script = """
+preset 320x180
+theme obsidian_cyan
+agent_macro_replay "AGENT MACRO REPLAY" "Deterministic command execution reel" "MCR-042" "COMMIT" "CRC32C:8F4A2C19" ["rpc|Fetch scene graph|studio.graph.pull|62.5|OK", "preset|Apply night grade|look.preset.obsidian|48.0|OK", "scrub|Seek timeline cursor|playhead.ms.1500|74.0|OK", "modal|Approve atomic batch|gate.confirm.commit|55.5|OK", "verify|Verify digest seal|crc32c.seal.check|42.0|OK"] 1.5s #9ccbdb
+witness_diff_report "WITNESS DIFF REPORT" "Cryptographic proof-bundle comparator" "bundle-left-v1" "bundle-right-v1" "chain_link_break" "artifact_digest" 3 "a1b2c3d4e5f60718" "99f8e7d6c5b4a321" "0f1e2d3c4b5a6978" "fe12dc34ba569870" ["ingest|11aa22bb33cc|11aa22bb33cc", "parse|44dd55ee66ff|44dd55ee66ff", "compile|77aa88bb99cc|77aa88bb99cc", "verify|0123456789ab|deadbeef89ab", "sign|c0ffee123456|99ffee123456", "seal|abcdef012345|55cdef012345"] 1.5s #6ce0a0
+"""
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert VideoProject.total_frames(proj) == 90u64
+    assert preflight_project(proj).ok
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "agent_macro_replay"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "witness_diff_report"
+
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let m0 = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let m0_dup = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let m_mid = unwrap_bytes(render_frame_ppm(proj, 22u64))
+    let m_end = unwrap_bytes(render_frame_ppm(proj, 44u64))
+    let w0 = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let w_mid = unwrap_bytes(render_frame_ppm(proj, 67u64))
+    let w_end = unwrap_bytes(render_frame_ppm(proj, 89u64))
+    assert m0.len() == expected_len && m_mid.len() == expected_len && m_end.len() == expected_len
+    assert w0.len() == expected_len && w_mid.len() == expected_len && w_end.len() == expected_len
+    assert frame_fnv1a_hash(m0) == frame_fnv1a_hash(m0_dup)
+    assert frame_fnv1a_hash(m0) != frame_fnv1a_hash(m_mid)
+    assert frame_fnv1a_hash(m_mid) != frame_fnv1a_hash(m_end)
+    assert frame_fnv1a_hash(w0) != frame_fnv1a_hash(w_mid)
+    assert frame_fnv1a_hash(w_mid) != frame_fnv1a_hash(w_end)
+
+    let m_diff_a = 0u64
+    let m_diff_b = 0u64
+    let w_diff_a = 0u64
+    let w_diff_b = 0u64
+    for i in 15u64..expected_len {
+        if m0[i] != m_mid[i] { m_diff_a += 1u64 }
+        if m_mid[i] != m_end[i] { m_diff_b += 1u64 }
+        if w0[i] != w_mid[i] { w_diff_a += 1u64 }
+        if w_mid[i] != w_end[i] { w_diff_b += 1u64 }
+    }
+    assert m_diff_a > 500u64 && m_diff_b > 500u64 && w_diff_a > 500u64 && w_diff_b > 500u64
+
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.agent_macro_replay(\"AGENT MACRO REPLAY\"")
+    assert src.contains("frame.witness_diff_report(\"WITNESS DIFF REPORT\"")
+    let manifest = emit_ffmpeg_manifest_json(proj)
+    assert manifest.contains("\"kind\":\"agent_macro_replay\"")
+    assert manifest.contains("\"kind\":\"witness_diff_report\"")
+
+    let esc_p = VideoProject.new("q\"\\v12", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_macro", 1000u64, .Linear, move .AgentMacroReplay {
+        title: "MACRO \"A\" \\ RUN", subtitle: "Escaped", macro_id: "M-1", outcome: "ROLLBACK", digest: "CRC32C:1234ABCD",
+        step_kinds: ["verify"], step_labels: ["Check"], step_targets: ["t.0"], step_durations_ms: [10.0f32], step_statuses: ["ROLLED_BACK"],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_wit", 1000u64, .Linear, move .WitnessDiffReport {
+        title: "DIFF \"B\" \\ OK", subtitle: "Match", left_bundle_id: "left-1", right_bundle_id: "right-1",
+        diff_kind: "match", diverging_field: "", break_stage_index: -1i32,
+        left_root_hex: "0123abcd", right_root_hex: "0123ABCD", left_bundle_digest: "89ef0123", right_bundle_digest: "89ef0123",
+        stage_names: ["ingest"], left_leaf_hex: ["aabb"], right_leaf_hex: ["AABB"],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    assert preflight_project(esc_p).ok
+    let esc_src = unwrap_str(emit_bloodshot_source(esc_p))
+    assert esc_src.contains("MACRO \\\"A\\\" \\\\ RUN")
+    assert esc_src.contains("DIFF \\\"B\\\" \\\\ OK")
+    let esc_json = emit_ffmpeg_manifest_json(esc_p)
+    assert std.json.Cursor.new(std.bytes.of_str(esc_json)).field("title")?.as_str()? == "q\"\\v12"
+
+    assert match parse_storyboard_script("theme obsidian_cyan\nagent_macro_replay \"T\" \"\" \"M-1\" \"BOGUS\" \"ABCD\" [\"rpc|Go|t|10|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nagent_macro_replay \"T\" \"\" \"M-1\" \"COMMIT\" \"ABCD\" [\"bogus|Go|t|10|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nagent_macro_replay \"T\" \"\" \"M-1\" \"COMMIT\" \"ABCD\" [\"rpc|Go|t|NaN|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nwitness_diff_report \"T\" \"\" \"l\" \"r\" \"bogus\" \"\" -1 \"0123abcd\" \"0123abcd\" \"89ef0123\" \"89ef0123\" [\"s0|aabb|aabb\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nwitness_diff_report \"T\" \"\" \"l\" \"r\" \"match\" \"\" NaN \"0123abcd\" \"0123abcd\" \"89ef0123\" \"89ef0123\" [\"s0|aabb|aabb\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nwitness_diff_report \"T\" \"\" \"l\" \"r\" \"chain_link_break\" \"d\" 5 \"0123abcd\" \"9999abcd\" \"89ef0123\" \"89ef0123\" [\"s0|aabb|ccdd\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+
+    let bad_p = VideoProject.new("adv12", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut bad_p, move Shot.new("m_empty", 1000u64, .Linear, move .AgentMacroReplay {
+        title: "EMPTY", subtitle: "", macro_id: "M-1", outcome: "COMMIT", digest: "ABCD",
+        step_kinds: [], step_labels: [], step_targets: [], step_durations_ms: [], step_statuses: [],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("m_ovf", 1000u64, .Linear, move .AgentMacroReplay {
+        title: "OVF", subtitle: "", macro_id: "M-1", outcome: "COMMIT", digest: "ABCD",
+        step_kinds: ["rpc", "preset", "scrub", "modal", "verify", "rpc", "verify"],
+        step_labels: ["a", "b", "c", "d", "e", "f", "g"], step_targets: ["", "", "", "", "", "", ""],
+        step_durations_ms: [1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        step_statuses: ["OK", "OK", "OK", "OK", "OK", "OK", "OK"],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("m_dur", 1000u64, .Linear, move .AgentMacroReplay {
+        title: "DUR", subtitle: "", macro_id: "M-1", outcome: "COMMIT", digest: "ABCD",
+        step_kinds: ["rpc"], step_labels: ["a"], step_targets: [""], step_durations_ms: [900_000.0f32], step_statuses: ["OK"],
+        accent_rgb: Rgb8.new(156u8, 203u8, 219u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("w_empty", 1000u64, .Linear, move .WitnessDiffReport {
+        title: "EMPTY", subtitle: "", left_bundle_id: "l", right_bundle_id: "r",
+        diff_kind: "match", diverging_field: "", break_stage_index: -1i32,
+        left_root_hex: "0123abcd", right_root_hex: "0123abcd", left_bundle_digest: "89ef0123", right_bundle_digest: "89ef0123",
+        stage_names: [], left_leaf_hex: [], right_leaf_hex: [],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("w_badhex", 1000u64, .Linear, move .WitnessDiffReport {
+        title: "HEX", subtitle: "", left_bundle_id: "l", right_bundle_id: "r",
+        diff_kind: "root_mismatch", diverging_field: "merkle_root", break_stage_index: -1i32,
+        left_root_hex: "not-hex!", right_root_hex: "0123abcd", left_bundle_digest: "89ef0123", right_bundle_digest: "89ef0123",
+        stage_names: ["s0"], left_leaf_hex: ["aabb"], right_leaf_hex: ["aabb"],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("w_fake_match", 1000u64, .Linear, move .WitnessDiffReport {
+        title: "FAKE", subtitle: "", left_bundle_id: "l", right_bundle_id: "r",
+        diff_kind: "match", diverging_field: "", break_stage_index: -1i32,
+        left_root_hex: "0123abcd", right_root_hex: "9999abcd", left_bundle_digest: "89ef0123", right_bundle_digest: "89ef0123",
+        stage_names: ["s0"], left_leaf_hex: ["aabb"], right_leaf_hex: ["aabb"],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 6u64
+}
+
+test "20 FiberOverlayDiagram and IncidentStemMeters verify render and reject adversarial inputs" {
+    let script = """
+preset 320x180
+theme obsidian_cyan
+fiber_overlay_diagram "FIBER OVERLAY DIAGRAM" "Rack interconnect patch schematic" "RACK-A04" "mixed" "SPINE-A // U40" "LEAF-B // U28" ["L01|OS2|1|1|400|UP", "L02|OM4|2|4|200|UP", "L03|DAC|3|2|100|DEGRADED", "L04|CopperCat6A|5|6|10|DOWN", "L05|OS2|6|7|400|UP", "L06|OM4|8|8|200|STANDBY"] 1.5s #38d6e8
+incident_stem_meters "INCIDENT STEM METERS" "Broadcast cue headroom board" 48000 0.95 ["INFO PULSE|info_pulse|-2.16|-11.40|0.0002|180", "WARN DOUBLE|warn_double|-1.31|-9.20|-0.0001|360", "CRIT KLAXON|crit_klaxon|-0.72|-6.80|0.0004|480", "RESOLVED CHIME|resolved_chime|-1.72|-10.60|0.0000|420"] 1.5s #6ce0a0
+"""
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert VideoProject.total_frames(proj) == 90u64
+    assert preflight_project(proj).ok
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "fiber_overlay_diagram"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "incident_stem_meters"
+
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let f0 = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let f0_dup = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let f_mid = unwrap_bytes(render_frame_ppm(proj, 22u64))
+    let f_end = unwrap_bytes(render_frame_ppm(proj, 44u64))
+    let s0 = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let s_mid = unwrap_bytes(render_frame_ppm(proj, 67u64))
+    let s_end = unwrap_bytes(render_frame_ppm(proj, 89u64))
+    assert f0.len() == expected_len && f_mid.len() == expected_len && f_end.len() == expected_len
+    assert s0.len() == expected_len && s_mid.len() == expected_len && s_end.len() == expected_len
+    assert frame_fnv1a_hash(f0) == frame_fnv1a_hash(f0_dup)
+    assert frame_fnv1a_hash(f0) != frame_fnv1a_hash(f_mid)
+    assert frame_fnv1a_hash(f_mid) != frame_fnv1a_hash(f_end)
+    assert frame_fnv1a_hash(s0) != frame_fnv1a_hash(s_mid)
+    assert frame_fnv1a_hash(s_mid) != frame_fnv1a_hash(s_end)
+
+    let f_diff_a = 0u64
+    let f_diff_b = 0u64
+    let s_diff_a = 0u64
+    let s_diff_b = 0u64
+    for i in 15u64..expected_len {
+        if f0[i] != f_mid[i] { f_diff_a += 1u64 }
+        if f_mid[i] != f_end[i] { f_diff_b += 1u64 }
+        if s0[i] != s_mid[i] { s_diff_a += 1u64 }
+        if s_mid[i] != s_end[i] { s_diff_b += 1u64 }
+    }
+    assert f_diff_a > 500u64 && f_diff_b > 500u64 && s_diff_a > 500u64 && s_diff_b > 500u64
+
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.fiber_overlay_diagram(\"FIBER OVERLAY DIAGRAM\"")
+    assert src.contains("frame.incident_stem_meters(\"INCIDENT STEM METERS\"")
+    let manifest = emit_ffmpeg_manifest_json(proj)
+    assert manifest.contains("\"kind\":\"fiber_overlay_diagram\"")
+    assert manifest.contains("\"kind\":\"incident_stem_meters\"")
+
+    let esc_p = VideoProject.new("q\"\\v13", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_fiber", 1000u64, .Linear, move .FiberOverlayDiagram {
+        title: "FIBER \"A\" \\ MAP", subtitle: "Esc", rack_id: "R-1", route_mode: "cubic",
+        left_panel: "L1", right_panel: "R1",
+        link_ids: ["L1"], link_kinds: ["OS2"], link_from_ports: [1u32], link_to_ports: [1u32],
+        link_gbps: [400.0f32], link_statuses: ["UP"],
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_stem", 1000u64, .Linear, move .IncidentStemMeters {
+        title: "STEM \"B\" \\ DB", subtitle: "Esc", sample_rate_hz: 48000u32, ceiling_linear: 0.95f32,
+        motif_ids: ["INFO"], motif_kinds: ["info_pulse"], peak_dbfs: [-2.1f32], rms_dbfs: [-11.0f32],
+        dc_offsets: [0.0f32], durations_ms: [180u32],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    assert preflight_project(esc_p).ok
+    let esc_src = unwrap_str(emit_bloodshot_source(esc_p))
+    assert esc_src.contains("FIBER \\\"A\\\" \\\\ MAP")
+    assert esc_src.contains("STEM \\\"B\\\" \\\\ DB")
+    let esc_json = emit_ffmpeg_manifest_json(esc_p)
+    assert std.json.Cursor.new(std.bytes.of_str(esc_json)).field("title")?.as_str()? == "q\"\\v13"
+
+    assert match parse_storyboard_script("theme obsidian_cyan\nfiber_overlay_diagram \"T\" \"\" \"R\" \"bogus\" \"L\" \"R\" [\"L1|OS2|1|1|100|UP\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nfiber_overlay_diagram \"T\" \"\" \"R\" \"cubic\" \"L\" \"R\" [\"L1|OS2|1|1|NaN|UP\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nincident_stem_meters \"T\" \"\" 48000 NaN [\"INFO|info_pulse|-2.0|-10.0|0.0|180\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nincident_stem_meters \"T\" \"\" 48000 0.95 [\"INFO|bogus|-2.0|-10.0|0.0|180\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+
+    let nan32 = std.f32.from_bits(0x7fc0_0000u32)
+    let bad_p = VideoProject.new("adv13", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut bad_p, move Shot.new("f_empty", 1000u64, .Linear, move .FiberOverlayDiagram {
+        title: "EMPTY", subtitle: "", rack_id: "R1", route_mode: "orthogonal", left_panel: "L", right_panel: "R",
+        link_ids: [], link_kinds: [], link_from_ports: [], link_to_ports: [], link_gbps: [], link_statuses: [],
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("f_ovf", 1000u64, .Linear, move .FiberOverlayDiagram {
+        title: "OVF", subtitle: "", rack_id: "R1", route_mode: "cubic", left_panel: "L", right_panel: "R",
+        link_ids: ["L1"], link_kinds: ["OS2"], link_from_ports: [9u32], link_to_ports: [1u32],
+        link_gbps: [2000.0f32], link_statuses: ["UP"],
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("s_empty", 1000u64, .Linear, move .IncidentStemMeters {
+        title: "EMPTY", subtitle: "", sample_rate_hz: 48000u32, ceiling_linear: 0.95f32,
+        motif_ids: [], motif_kinds: [], peak_dbfs: [], rms_dbfs: [], dc_offsets: [], durations_ms: [],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("s_nan", 1000u64, .Linear, move .IncidentStemMeters {
+        title: "NAN", subtitle: "", sample_rate_hz: 48000u32, ceiling_linear: 0.95f32,
+        motif_ids: ["I"], motif_kinds: ["info_pulse"], peak_dbfs: [nan32], rms_dbfs: [-10.0f32],
+        dc_offsets: [0.0f32], durations_ms: [180u32],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("s_ovf", 1000u64, .Linear, move .IncidentStemMeters {
+        title: "OVF", subtitle: "", sample_rate_hz: 4000u32, ceiling_linear: 1.50f32,
+        motif_ids: ["I"], motif_kinds: ["info_pulse"], peak_dbfs: [-2.0f32], rms_dbfs: [-1.0f32],
+        dc_offsets: [0.9f32], durations_ms: [20000u32],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 5u64
+}
+
+test "21 BlueprintCrossAudit and ControlContractMatrix verify render and reject adversarial inputs" {
+    let script = concat_str(
+        "project \"Q245 v14 Showcase\"\npreset preview\ntheme obsidian_cyan\n",
+        concat_str(
+            "blueprint_cross_audit \"BLUEPRINT CROSS AUDIT\" \"RACK-04 // OVL-MAIN\" \"RACK-04\" \"OVL-MAIN\" \"WARN\" [\"CLEARANCE|1.24 M|0.88|PASS\",\"THERMAL|0.86|0.86|PASS\",\"AIRFLOW|248 CFM|0.62|WARN\",\"CAMERA FOV|CLEAR|0.94|PASS\"] [\"OS2|520|800\",\"OM4|340|400\",\"DAC|180|400\",\"CopperCat6A|6|10\"] 0.625 0 1 1.5s #38d6e8\n",
+            "control_contract_matrix \"CONTROL CONTRACT MATRIX\" \"TYPED SCHEMA VERIFICATION\" \"bm.agent_control.v2\" \"COMMIT\" 4 \"a4f9c2017e3b88d0\" [\"PresetSelector|preset.look|EXACT MAX 128|OBSIDIAN|1\",\"TimelineScrub|timeline.scrub|0..120S STRICT|42.5 S|1\",\"HudModal|hud.inspector|HOTKEY + FOCUS|CLOSED|1\",\"RotaryKnob|gain.master|0.00..1.00 LOG|0.72|1\",\"RangeSlider|band.window|MIN..MAX NORM|0.20 - 0.85|1\"] 1.5s #6ce0a0\n",
+        ),
+    )
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "blueprint_cross_audit"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "control_contract_matrix"
+    assert preflight_project(proj).ok
+
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let a0 = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let a0_dup = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let a_mid = unwrap_bytes(render_frame_ppm(proj, 22u64))
+    let a_end = unwrap_bytes(render_frame_ppm(proj, 44u64))
+    let b0 = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let b0_dup = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let b_mid = unwrap_bytes(render_frame_ppm(proj, 67u64))
+    let b_end = unwrap_bytes(render_frame_ppm(proj, 89u64))
+    assert a0.len() == expected_len && b_end.len() == expected_len
+    assert frame_fnv1a_hash(a0) == frame_fnv1a_hash(a0_dup)
+    assert frame_fnv1a_hash(b0) == frame_fnv1a_hash(b0_dup)
+
+    let a_d0 = 0u64
+    let a_d1 = 0u64
+    let b_d0 = 0u64
+    let b_d1 = 0u64
+    for i in 15u64..expected_len {
+        if a0[i] != a_mid[i] { a_d0 += 1u64 }
+        if a_mid[i] != a_end[i] { a_d1 += 1u64 }
+        if b0[i] != b_mid[i] { b_d0 += 1u64 }
+        if b_mid[i] != b_end[i] { b_d1 += 1u64 }
+    }
+    assert a_d0 > 200u64 && a_d1 > 100u64 && b_d0 > 500u64 && b_d1 > 500u64
+
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.blueprint_cross_audit(\"BLUEPRINT CROSS AUDIT\"")
+    assert src.contains("frame.control_contract_matrix(\"CONTROL CONTRACT MATRIX\"")
+
+    let esc_p = VideoProject.new("q\"\\v14", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_cross", 1000u64, .Linear, move .BlueprintCrossAudit {
+        title: "R\"\\4", subtitle: "S\"\\1", rack_id: "RK\"\\1", overlay_id: "OV\"\\1", verdict: "PASS",
+        check_labels: ["CLEARANCE"], check_readings: ["1.0 M"], check_ratios: [0.9f32], check_statuses: ["PASS"],
+        fiber_kinds: ["OS2"], fiber_used_gbps: [100.0f32], fiber_cap_gbps: [400.0f32],
+        port_util_ratio: 0.25f32, congested_ports: 0u32, thermal_prox_count: 0u32,
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_ctrl", 1000u64, .Linear, move .ControlContractMatrix {
+        title: "C\"\\2", subtitle: "D\"\\3", protocol_version: "v\"\\2", atom_state: "COMMIT",
+        revision: 1u32, digest_hex: "0123456789abcdef",
+        row_kinds: ["RotaryKnob"], row_ids: ["gain.main"], row_schemas: ["0..1"], row_values: ["0.5"], row_valid: [1u32],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let esc_src = unwrap_str(emit_bloodshot_source(esc_p))
+    assert esc_src.contains("R\\\"\\\\4") && esc_src.contains("C\\\"\\\\2")
+    let man_json = emit_ffmpeg_manifest_json(esc_p)
+    assert std.json.Cursor.new(std.bytes.of_str(man_json)).field("title")?.as_str()? == "q\"\\v14"
+
+    assert match parse_storyboard_script("theme obsidian_cyan\nblueprint_cross_audit \"T\" \"\" \"R\" \"O\" \"BOGUS\" [\"C|1M|0.9|PASS\"] [\"OS2|10|100\"] 0.2 0 0 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nblueprint_cross_audit \"T\" \"\" \"R\" \"O\" \"PASS\" [\"C|1M|0.9|PASS\"] [\"OS2|10|100\"] NaN 0 0 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\ncontrol_contract_matrix \"T\" \"\" \"v2\" \"BOGUS\" 1 \"0123456789abcdef\" [\"RotaryKnob|k|s|v|1\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\ncontrol_contract_matrix \"T\" \"\" \"v2\" \"COMMIT\" 1 \"not_hex!\" [\"RotaryKnob|k|s|v|1\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+
+    let nan32 = std.f32.from_bits(0x7fc0_0000u32)
+    let bad_p = VideoProject.new("adv14", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut bad_p, move Shot.new("x_empty", 1000u64, .Linear, move .BlueprintCrossAudit {
+        title: "EMPTY", subtitle: "", rack_id: "R1", overlay_id: "O1", verdict: "PASS",
+        check_labels: [], check_readings: [], check_ratios: [], check_statuses: [],
+        fiber_kinds: [], fiber_used_gbps: [], fiber_cap_gbps: [],
+        port_util_ratio: 0.2f32, congested_ports: 0u32, thermal_prox_count: 0u32,
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("x_nan", 1000u64, .Linear, move .BlueprintCrossAudit {
+        title: "NAN", subtitle: "", rack_id: "R1", overlay_id: "O1", verdict: "PASS",
+        check_labels: ["C"], check_readings: ["1"], check_ratios: [nan32], check_statuses: ["PASS"],
+        fiber_kinds: ["OS2"], fiber_used_gbps: [10.0f32], fiber_cap_gbps: [9000.0f32],
+        port_util_ratio: 1.5f32, congested_ports: 99u32, thermal_prox_count: 0u32,
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("c_empty", 1000u64, .Linear, move .ControlContractMatrix {
+        title: "EMPTY", subtitle: "", protocol_version: "v2", atom_state: "COMMIT",
+        revision: 1u32, digest_hex: "0123456789abcdef",
+        row_kinds: [], row_ids: [], row_schemas: [], row_values: [], row_valid: [],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("c_ovf", 1000u64, .Linear, move .ControlContractMatrix {
+        title: "OVF", subtitle: "", protocol_version: "v2", atom_state: "COMMIT",
+        revision: 1u32, digest_hex: "zzzzzzzz",
+        row_kinds: ["RotaryKnob"], row_ids: ["g"], row_schemas: ["0..1"], row_values: ["1"], row_valid: [2u32],
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 4u64
+}
+
+test "22 CameraContinuitySheet and SplatBudgetAudit verify render and reject adversarial inputs" {
+    let script = concat_str(
+        "project \"Q248 v15 Showcase\"\npreset preview\ntheme obsidian_cyan\n",
+        concat_str(
+            "camera_continuity_sheet \"CAMERA CONTINUITY SHEET\" \"SEQ-04 // TIMELINE + AXIS AUDIT\" \"SEQ-04\" \"9c4b21e805a3f712\" [\"S01|HARD|2800|35.0|0.0|0.0|0|0\",\"S02|DISSOLVE|3400|50.0|4.2|22.0|0|0\",\"S03|MATCH_CUT|2600|48.0|1.1|8.0|0|0\",\"S04|HARD|3800|82.0|11.5|46.0|1|0\",\"S05|DISSOLVE|3200|52.0|3.8|19.0|0|0\",\"S06|MATCH_CUT|3000|38.0|2.4|12.0|0|1\"] 1.5s #38d6e8\n",
+            "splat_budget_audit \"SPLAT BUDGET AUDIT\" \"SCENE-07 // Q200 QUALITY + VRAM\" \"SCENE-07\" \"WARN\" 128400 19820 108580 392.4 512.0 64.5 100.0 1024 42 0 \"7e2f90a41c8b53d6\" 1.5s #6ce0a0\n",
+        ),
+    )
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "camera_continuity_sheet"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "splat_budget_audit"
+    assert preflight_project(proj).ok
+
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let a0 = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let a0_dup = unwrap_bytes(render_frame_ppm(proj, 0u64))
+    let a_mid = unwrap_bytes(render_frame_ppm(proj, 22u64))
+    let a_end = unwrap_bytes(render_frame_ppm(proj, 44u64))
+    let b0 = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let b0_dup = unwrap_bytes(render_frame_ppm(proj, 45u64))
+    let b_mid = unwrap_bytes(render_frame_ppm(proj, 67u64))
+    let b_end = unwrap_bytes(render_frame_ppm(proj, 89u64))
+    assert a0.len() == expected_len && b_end.len() == expected_len
+    assert frame_fnv1a_hash(a0) == frame_fnv1a_hash(a0_dup)
+    assert frame_fnv1a_hash(b0) == frame_fnv1a_hash(b0_dup)
+
+    let a_d0 = 0u64
+    let a_d1 = 0u64
+    let b_d0 = 0u64
+    let b_d1 = 0u64
+    for i in 15u64..expected_len {
+        if a0[i] != a_mid[i] { a_d0 += 1u64 }
+        if a_mid[i] != a_end[i] { a_d1 += 1u64 }
+        if b0[i] != b_mid[i] { b_d0 += 1u64 }
+        if b_mid[i] != b_end[i] { b_d1 += 1u64 }
+    }
+    assert a_d0 > 400u64 && a_d1 > 400u64 && b_d0 > 400u64 && b_d1 > 100u64
+
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.camera_continuity_sheet(\"CAMERA CONTINUITY SHEET\"")
+    assert src.contains("frame.splat_budget_audit(\"SPLAT BUDGET AUDIT\"")
+
+    let esc_p = VideoProject.new("q\"\\v15", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_cont", 1000u64, .Linear, move .CameraContinuitySheet {
+        title: "C\"\\5", subtitle: "S\"\\1", sequence_id: "SQ\"\\1", digest_hex: "0123456789abcdef",
+        shot_ids: ["S1", "S2"], cut_kinds: ["HARD", "MATCH_CUT"], durations_ms: [1000u32, 1000u32],
+        fov_deg: [35.0f32, 50.0f32], eye_jump_m: [0.0f32, 2.0f32], angle_jump_deg: [0.0f32, 15.0f32],
+        line_flags: [0u32, 0u32], ground_flags: [0u32, 0u32],
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut esc_p, move Shot.new("esc_splat", 1000u64, .Linear, move .SplatBudgetAudit {
+        title: "P\"\\2", subtitle: "D\"\\3", scene_id: "SC\"\\7", verdict: "PASS",
+        input_splats: 1000u32, pruned_splats: 100u32, kept_splats: 900u32,
+        vram_used_mb: 10.0f32, vram_cap_mb: 64.0f32, max_aniso_seen: 12.0f32, aniso_limit: 100.0f32,
+        low_opacity_count: 0u32, non_unit_quat_count: 0u32, non_finite_count: 0u32,
+        digest_hex: "fedcba9876543210",
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let esc_src = unwrap_str(emit_bloodshot_source(esc_p))
+    assert esc_src.contains("C\\\"\\\\5") && esc_src.contains("P\\\"\\\\2")
+    let man_json = emit_ffmpeg_manifest_json(esc_p)
+    assert std.json.Cursor.new(std.bytes.of_str(man_json)).field("title")?.as_str()? == "q\"\\v15"
+
+    assert match parse_storyboard_script("theme obsidian_cyan\ncamera_continuity_sheet \"T\" \"\" \"S\" \"0123456789abcdef\" [\"S1|BOGUS|1000|35|0|0|0|0\",\"S2|HARD|1000|50|1|1|0|0\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\ncamera_continuity_sheet \"T\" \"\" \"S\" \"0123456789abcdef\" [\"S1|HARD|1000|NaN|0|0|0|0\",\"S2|HARD|1000|50|1|1|0|0\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nsplat_budget_audit \"T\" \"\" \"SC\" \"PASS\" 1000 100 900 NaN 64 12 100 0 0 0 \"0123456789abcdef\" 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme obsidian_cyan\nsplat_budget_audit \"T\" \"\" \"SC\" \"BOGUS\" 1000 100 900 10 64 12 100 0 0 0 \"0123456789abcdef\" 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+
+    let nan32 = std.f32.from_bits(0x7fc0_0000u32)
+    let bad_p = VideoProject.new("adv15", VideoSpec.preview_320x180_30())
+    VideoProject.add_shot(mut bad_p, move Shot.new("cc_empty", 1000u64, .Linear, move .CameraContinuitySheet {
+        title: "EMPTY", subtitle: "", sequence_id: "S1", digest_hex: "0123456789abcdef",
+        shot_ids: [], cut_kinds: [], durations_ms: [], fov_deg: [], eye_jump_m: [],
+        angle_jump_deg: [], line_flags: [], ground_flags: [],
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("cc_bad", 1000u64, .Linear, move .CameraContinuitySheet {
+        title: "BAD", subtitle: "", sequence_id: "S1", digest_hex: "nothex!!",
+        shot_ids: ["S1", "S2"], cut_kinds: ["HARD", "DISSOLVE"], durations_ms: [0u32, 1000u32],
+        fov_deg: [nan32, 50.0f32], eye_jump_m: [0.0f32, 999.0f32], angle_jump_deg: [0.0f32, 200.0f32],
+        line_flags: [0u32, 2u32], ground_flags: [0u32, 0u32],
+        accent_rgb: Rgb8.new(56u8, 214u8, 232u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("sp_cons", 1000u64, .Linear, move .SplatBudgetAudit {
+        title: "MISMATCH", subtitle: "", scene_id: "SC", verdict: "PASS",
+        input_splats: 1000u32, pruned_splats: 400u32, kept_splats: 500u32,
+        vram_used_mb: 10.0f32, vram_cap_mb: 64.0f32, max_aniso_seen: 12.0f32, aniso_limit: 100.0f32,
+        low_opacity_count: 0u32, non_unit_quat_count: 0u32, non_finite_count: 0u32,
+        digest_hex: "0123456789abcdef",
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("sp_ovf", 1000u64, .Linear, move .SplatBudgetAudit {
+        title: "OVF", subtitle: "", scene_id: "SC", verdict: "PASS",
+        input_splats: 200_000_000u32, pruned_splats: 0u32, kept_splats: 200_000_000u32,
+        vram_used_mb: nan32, vram_cap_mb: 0.0f32, max_aniso_seen: 0.5f32, aniso_limit: 100.0f32,
+        low_opacity_count: 0u32, non_unit_quat_count: 0u32, non_finite_count: 0u32,
+        digest_hex: "zzzzzzzz",
+        accent_rgb: Rgb8.new(108u8, 224u8, 160u8), bg_rgb: Rgb8.new(9u8, 13u8, 20u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 4u64
+}
