@@ -1,0 +1,166 @@
+namespace bm_interchange
+
+const TOUR:u32=41u32
+
+struct Viewpoint {
+    camera:Camera
+    cursor:bm_timetable.Cursor
+    layers:Layers
+}
+
+struct Passage {
+    view:View
+    title:str
+    from:f64
+    to:f64
+    seconds:f64=3.5
+}
+
+struct Guide {
+    time:bm_surface.Tour=bm_surface.Tour.new()
+    saved:Option<Viewpoint>=.None
+    steps:Vec<Passage>=[]
+    stamp:f64= -1.0
+}
+
+// Calls are ordered by travel, including on reverse runs. Give the longest
+// intermediate dwell its own stop. Never invent a wait for an express run.
+fn passages(j:Journey) -> Vec<Passage> {
+    let run=j.net.runs[j.cursor.run]
+    let line=j.net.lines[run.line]
+    let first=line.stops[run.stop(0)].name
+    let last=line.stops[run.stop(run.count()-1)].name
+    let arrive=mix(run.start,run.end,0.42)
+    let leave=arrive
+    let station=""
+    for i in 1u64..(run.count()-1) {
+        let at=run.calls[i*3+1]
+        let depart=run.calls[i*3+2]
+        if depart-at>leave-arrive {
+            arrive=at
+            leave=depart
+            station=line.stops[run.stop(i)].name.clone()
+        }
+    }
+    let step=mix(run.start,arrive,0.56)
+    let section=mix(leave,run.end,0.40)
+    let diagram=mix(leave,run.end,0.74)
+    let steps:Vec<Passage>=[]
+    steps.push(Passage {view:.City,title:"Depart ${first}",from:run.start,to:step})
+    let title=if j.scene.is_some() {"Lift the structures off the routes"} else {"Separate routes by level"}
+    steps.push(Passage {view:.Separate,title,from:step,to:arrive})
+    if leave>arrive {
+        let seconds=(leave-arrive).to_u64()
+        steps.push(Passage {view:.Separate,title:"${seconds} s at ${station}",from:arrive,to:leave,seconds:2.7})
+    }
+    steps.push(Passage {view:.Time,title:"Follow time down the orange trace",from:leave,to:section,seconds:4.0})
+    steps.push(Passage {view:.Diagram,title:"Unfold each route by distance",from:section,to:diagram})
+    steps.push(Passage {view:.City,title:"Arrive at ${last}",from:diagram,to:run.end,seconds:3.8})
+    steps
+}
+
+/// The tour follows the selected run, including a run in a local file.
+pub fn Studio.tour(a:Studio) -> bm_surface.Tour {a.guide.time}
+
+pub fn Studio.play_tour(mut a:Studio) -> bool {
+    if a.embedded || a.guide.time.active() || a.ui.menu!=.None || a.ui.drag.is_some() || a.ui.opening {return false}
+    let j=a.journey
+    let steps=passages(j)
+    let saved=Viewpoint {camera:j.camera,cursor:j.cursor,layers:j.layers}
+    let count=steps.len()
+    a.guide=Guide {saved:.Some(saved),steps}
+    a.journey.cursor.playing=false
+    a.journey.layers=Layers.new()
+    a.journey.layers.mass=a.journey.scene.is_some()
+    a.ui.focus=.None
+    a.board.modal()
+    a.describe=true
+    a.dirty=true
+    a.guide.time.start(count)
+}
+
+/// Restore the interrupted service clock without advancing over the tour.
+pub fn Studio.end_tour(mut a:Studio) {
+    if a.guide.saved is .Some(v) {
+        a.journey.camera=v.camera
+        a.journey.cursor=v.cursor
+        a.journey.layers=v.layers
+    } else {return}
+    a.guide=Guide {}
+    a.ui.drag=.None
+    a.ui.focus=.None
+    a.board.modal()
+    a.last=0.0
+    a.describe=true
+    a.dirty=true
+}
+
+fn Studio.transport(mut a:Studio, index:u64) {
+    if !a.guide.time.active() {
+        if index==bm_surface.TOUR_PLAY {let _=a.play_tour()}
+        return
+    }
+    if index==bm_surface.TOUR_EXIT {a.end_tour();return}
+    if a.guide.time.command(index) {
+        if index!=bm_surface.TOUR_PLAY {a.ui.focus=.None}
+        a.dirty=true
+        a.describe=true
+    }
+}
+
+pub fn Studio.hidden(mut a:Studio) {
+    a.ui.drag=.None
+    a.ui.pinch=.None
+    a.ui.hover=.None
+    a.last=0.0
+    if a.guide.time.playing() {
+        a.guide.time.pause()
+        a.describe=true
+    }
+    a.dirty=true
+}
+
+fn Guide.caption(g:Guide) -> str {g.steps[g.time.cue()].title.clone()}
+
+fn Guide.describe(g:Guide,ui:Interaction) -> str {
+    if ui.focus is .Some(h) {if h.id==TOUR {return g.time.label(h.index)}}
+    if g.time.playback()==.Finished {return "Tour complete. Replay or exit."}
+    let mode=if g.time.playing() {"Tour"} else {"Paused"}
+    "${mode} ${g.time.cue()+1} of ${g.time.length()}. ${g.caption()}."
+}
+
+// Reconstruct every pose from its cue, so seeking, replay and throttling
+// cannot change the path. Resting camera poses reuse the city raster.
+fn pose_at(mut j:Journey,g:Guide,quiet:bool) -> bool {
+    let i=g.time.cue()
+    let step=g.steps[i]
+    let line=j.net.lines[j.line()]
+    let prior=if i>0 {g.steps[i-1].view} else {step.view}
+    let camera=Camera.new(prior,line)
+    camera.set(step.view,line)
+    let progress=if quiet {1.0} else {g.time.progress()}
+    let _=camera.advance(progress*1.7,quiet)
+    let end=if i+1==g.time.length() {0.80} else {1.0}
+    let t=clamp(progress/end)
+    j.cursor.time=mix(step.from,step.to,t)
+    j.camera=camera
+    !camera.moving()
+}
+
+fn Studio.play_frame(mut a:Studio,now:f64) -> bool {
+    let duration=a.guide.steps[a.guide.time.cue()].seconds
+    let changed=a.guide.time.advance(now,duration)
+    if a.guide.time.enter() || (changed && !a.guide.time.playing()) {
+        a.describe=true
+        a.dirty=true
+    }
+    if !a.dirty && (!changed || a.reduced || now-a.guide.stamp<0.031) {return false}
+    a.dirty=false
+    a.guide.stamp=now
+    let detail=pose_at(mut a.journey,a.guide,a.reduced)
+    a.board.begin(a.ui.hover)
+    let b=surface(a.board)
+    draw_trip(mut a.board,b,mut a.journey,a.guide,detail)
+    focus_ring(mut a.board,a.ui)
+    true
+}
