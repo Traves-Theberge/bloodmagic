@@ -1714,3 +1714,770 @@ pub fn compile_overlay_micro_bevels(
     }
     pack_micro_bevels(upgraded.view_of(), batch.logical_w, batch.logical_h)
 }
+
+/// Maximum `UiWaveform` records permitted in a single waveform batch.
+pub const MAX_WAVEFORMS_PER_PANEL: u64 = 256u64
+/// Maximum `WaveformSample` envelope entries permitted in a single `UiWaveform`.
+pub const MAX_WAVEFORM_SAMPLES: u64 = 512u64
+/// Maximum total `WaveformSample` entries permitted across a packed waveform sample buffer.
+pub const MAX_WAVEFORM_TOTAL_SAMPLES: u64 = 8192u64
+/// Exact serialized byte size of `UiWaveform` (64 bytes, `[[buffer(12)]]`).
+pub const PACKED_WAVEFORM_BYTES: u64 = 64u64
+/// Exact serialized byte size of `WaveformSample` (8 bytes, `[[buffer(13)]]`).
+pub const PACKED_WAVEFORM_SAMPLE_BYTES: u64 = 8u64
+
+/// `UiWaveform.flags` bit mirroring `[-peak, +peak]` symmetrically around the vertical centerline.
+pub const WAVEFORM_FLAG_SYMMETRIC: u32 = 1u32
+/// `UiWaveform.flags` bit enabling translucent peak-envelope interior fill.
+pub const WAVEFORM_FLAG_ENVELOPE_FILL: u32 = 2u32
+/// `UiWaveform.flags` bit enabling the horizontal anti-aliased centerline.
+pub const WAVEFORM_FLAG_CENTER_LINE: u32 = 4u32
+/// `UiWaveform.flags` bit enabling amplitude threshold color shift toward `threshold_rgba`.
+pub const WAVEFORM_FLAG_THRESHOLD_SHIFT: u32 = 8u32
+/// `UiWaveform.flags` bit enabling packed scissor clipping (`clip_x`, `clip_y`).
+pub const WAVEFORM_FLAG_CLIP: u32 = 16u32
+/// Bitmask of all valid `UiWaveform.flags` bits.
+pub const WAVEFORM_ALL_FLAGS: u32 = 31u32
+
+/// Maximum `UiMatrixGrid` records permitted in a single matrix-grid batch.
+pub const MAX_MATRIX_GRIDS_PER_PANEL: u64 = 256u64
+/// Maximum columns or rows permitted in a single `UiMatrixGrid`.
+pub const MAX_MATRIX_DIM: u32 = 64u32
+/// Maximum cells (`cols * rows`) permitted in a single `UiMatrixGrid`.
+pub const MAX_MATRIX_CELLS_PER_GRID: u64 = 1024u64
+/// Maximum total `MatrixCell` records permitted across a packed matrix-cell buffer.
+pub const MAX_MATRIX_TOTAL_CELLS: u64 = 8192u64
+/// Exact serialized byte size of `UiMatrixGrid` (64 bytes, `[[buffer(14)]]`).
+pub const PACKED_MATRIX_GRID_BYTES: u64 = 64u64
+/// Exact serialized byte size of `MatrixCell` (8 bytes, `[[buffer(15)]]`).
+pub const PACKED_MATRIX_CELL_BYTES: u64 = 8u64
+
+/// `UiMatrixGrid.flags` bit enabling directional beveled cell pitch shading.
+pub const MATRIX_GRID_FLAG_BEVEL: u32 = 1u32
+/// `UiMatrixGrid.flags` bit enabling subtle sinusoidal pulse on active/hover/fault cells.
+pub const MATRIX_GRID_FLAG_PULSE: u32 = 2u32
+/// `UiMatrixGrid.flags` bit enabling packed scissor clipping (`clip_x`, `clip_y`).
+pub const MATRIX_GRID_FLAG_CLIP: u32 = 4u32
+/// Bitmask of all valid `UiMatrixGrid.flags` bits.
+pub const MATRIX_GRID_ALL_FLAGS: u32 = 7u32
+
+/// `MatrixCell` state code for an idle telemetry cell.
+pub const MATRIX_CELL_IDLE: u32 = 0u32
+/// `MatrixCell` state code for an active telemetry cell with subtle pulse.
+pub const MATRIX_CELL_ACTIVE: u32 = 1u32
+/// `MatrixCell` state code for a hovered telemetry cell with border highlight and pulse.
+pub const MATRIX_CELL_HOVER: u32 = 2u32
+/// `MatrixCell` state code for a fault/alert telemetry cell with alert pulse.
+pub const MATRIX_CELL_FAULT: u32 = 3u32
+/// Maximum valid `MatrixCell` state code.
+pub const MATRIX_CELL_MAX_STATE: u32 = 3u32
+
+/// Deterministic layer identifier for `UiWaveform` in `PanelOverlayExtBatch`.
+pub const OVERLAY_LAYER_WAVEFORMS: u32 = 5u32
+/// Deterministic layer identifier for `UiMatrixGrid` in `PanelOverlayExtBatch`.
+pub const OVERLAY_LAYER_MATRIX_GRIDS: u32 = 6u32
+/// Maximum combined overlay primitives across all 7 layers in a `PanelOverlayExtBatch`.
+pub const MAX_OVERLAY_EXT_PRIMITIVES_PER_PANEL: u64 = 1536u64
+
+/// Fail-closed validation error returned when compiling or packing `UiWaveform`, `UiMatrixGrid`,
+/// or `PanelOverlayExtBatch`.
+@derive(Copy, Eq, Show)
+pub enum PanelTelemetryError {
+    InvalidPanelSize,
+    InvalidScissor,
+    OutOfBoundsRecord,
+    InvalidRecordValue,
+    InvalidWaveform,
+    TooManyWaveforms,
+    TooManyWaveformSamples,
+    InvalidGridDimensions,
+    InvalidCellState,
+    TooManyMatrixGrids,
+    TooManyMatrixCells,
+    OverlayError,
+    TooManyOverlayPrimitives,
+}
+
+/// Returns the stable snake_case error code for `err`.
+pub fn PanelTelemetryError.code(err: PanelTelemetryError) -> str {
+    match err {
+        .InvalidPanelSize => "invalid_panel_size",
+        .InvalidScissor => "invalid_scissor",
+        .OutOfBoundsRecord => "out_of_bounds_record",
+        .InvalidRecordValue => "invalid_record_value",
+        .InvalidWaveform => "invalid_waveform",
+        .TooManyWaveforms => "too_many_waveforms",
+        .TooManyWaveformSamples => "too_many_waveform_samples",
+        .InvalidGridDimensions => "invalid_grid_dimensions",
+        .InvalidCellState => "invalid_cell_state",
+        .TooManyMatrixGrids => "too_many_matrix_grids",
+        .TooManyMatrixCells => "too_many_matrix_cells",
+        .OverlayError => "overlay_error",
+        .TooManyOverlayPrimitives => "too_many_overlay_primitives",
+    }
+}
+
+priv fn tel_map_prim_err(err: PanelPrimitiveError) -> PanelTelemetryError {
+    match err {
+        .InvalidPanelSize => .InvalidPanelSize,
+        .InvalidScissor => .InvalidScissor,
+        .OutOfBoundsRecord => .OutOfBoundsRecord,
+        _ => .InvalidRecordValue,
+    }
+}
+
+priv fn tel_validate_logical_dims(logical_w: u32, logical_h: u32) -> Result<(), PanelTelemetryError> {
+    match prim_validate_logical_dims(logical_w, logical_h) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(tel_map_prim_err(e)),
+    }
+}
+
+priv fn tel_validate_packed_clip(clip_x: u32, clip_y: u32) -> Result<(), PanelTelemetryError> {
+    match prim_validate_packed_clip(clip_x, clip_y) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(tel_map_prim_err(e)),
+    }
+}
+
+/// Normalized oscilloscope/RF/audio envelope sample matching `MSL_PANEL_RASTER_LIB` `[[buffer(13)]]` (8B `float2`).
+@derive(Copy)
+pub struct WaveformSample {
+    pub min_val: f32,
+    pub max_val: f32,
+}
+
+/// GPU-instanced anti-aliased waveform strip matching `MSL_PANEL_RASTER_LIB` `[[buffer(12)]]` (64B).
+/// All colors are premultiplied RGBA8.
+@derive(Copy)
+pub struct UiWaveform {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub stroke_width: f32,
+    pub threshold: f32,
+    pub sample_offset: u32,
+    pub sample_count: u32,
+    pub fill_rgba: u32,
+    pub stroke_rgba: u32,
+    pub threshold_rgba: u32,
+    pub center_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+    pub pad0: u32,
+}
+
+/// Returns a copy of `w` with packed scissor clipping enabled for `[x, x + width] x [y, y + height]`.
+pub fn UiWaveform.with_clip(w: UiWaveform, x: f32, y: f32, width: f32, height: f32) -> UiWaveform {
+    UiWaveform {
+        rect_x: w.rect_x,
+        rect_y: w.rect_y,
+        rect_w: w.rect_w,
+        rect_h: w.rect_h,
+        stroke_width: w.stroke_width,
+        threshold: w.threshold,
+        sample_offset: w.sample_offset,
+        sample_count: w.sample_count,
+        fill_rgba: w.fill_rgba,
+        stroke_rgba: w.stroke_rgba,
+        threshold_rgba: w.threshold_rgba,
+        center_rgba: w.center_rgba,
+        flags: w.flags | WAVEFORM_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + width),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + height),
+        pad0: 0u32,
+    }
+}
+
+/// Packed little-endian descriptor and sample buffers for `panel_waveform_vs` / `panel_waveform_fs`.
+pub struct PackedWaveformBuffers {
+    pub waveform_bytes: std.bytes.Bytes,
+    pub sample_bytes: std.bytes.Bytes,
+    pub waveform_count: u32,
+    pub sample_count: u32,
+}
+
+/// Validates envelope samples and builds a bounded `UiWaveform` descriptor referencing `sample_offset`.
+pub fn compile_waveform(
+    samples: [WaveformSample],
+    sample_offset: u32,
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    stroke_width: f32,
+    threshold: f32,
+    fill_rgba: u32,
+    stroke_rgba: u32,
+    threshold_rgba: u32,
+    center_rgba: u32,
+    flags: u32,
+    clip_x: u32,
+    clip_y: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<UiWaveform, PanelTelemetryError> {
+    tel_validate_logical_dims(logical_w, logical_h)?
+    let n = samples.len()
+    if n < 2u64 {
+        return .Err(.InvalidWaveform)
+    }
+    if n > MAX_WAVEFORM_SAMPLES || sample_offset.to_u64() > MAX_WAVEFORM_TOTAL_SAMPLES - n {
+        return .Err(.TooManyWaveformSamples)
+    }
+    for i in 0u64..n {
+        let s = samples[i]
+        if !prim_finite_f32(s.min_val) || !prim_finite_f32(s.max_val)
+            || s.min_val < -1.0f32 || s.max_val > 1.0f32 || s.min_val > s.max_val
+        {
+            return .Err(.InvalidRecordValue)
+        }
+    }
+    let wf = UiWaveform {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        stroke_width: stroke_width,
+        threshold: threshold,
+        sample_offset: sample_offset,
+        sample_count: n.to_u32(),
+        fill_rgba: fill_rgba,
+        stroke_rgba: stroke_rgba,
+        threshold_rgba: threshold_rgba,
+        center_rgba: center_rgba,
+        flags: flags,
+        clip_x: clip_x,
+        clip_y: clip_y,
+        pad0: 0u32,
+    }
+    validate_waveform(wf, sample_offset.to_u64() + n, logical_w, logical_h)?
+    .Ok(wf)
+}
+
+/// Validates a `UiWaveform` descriptor against `total_samples` and panel dimensions.
+pub fn validate_waveform(
+    w: UiWaveform,
+    total_samples: u64,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), PanelTelemetryError> {
+    tel_validate_logical_dims(logical_w, logical_h)?
+    if w.sample_count < 2u32 {
+        return .Err(.InvalidWaveform)
+    }
+    if total_samples > MAX_WAVEFORM_TOTAL_SAMPLES
+        || w.sample_count.to_u64() > MAX_WAVEFORM_SAMPLES
+        || w.sample_offset.to_u64() > total_samples
+        || w.sample_count.to_u64() > total_samples - w.sample_offset.to_u64()
+    {
+        return .Err(.TooManyWaveformSamples)
+    }
+    if !prim_finite_f32(w.rect_x) || !prim_finite_f32(w.rect_y)
+        || !prim_finite_f32(w.rect_w) || !prim_finite_f32(w.rect_h)
+        || !prim_finite_f32(w.stroke_width) || !prim_finite_f32(w.threshold)
+        || w.rect_w <= 0.0f32 || w.rect_h <= 0.0f32
+        || w.stroke_width < 0.0f32
+        || w.threshold < 0.0f32 || w.threshold > 1.0f32
+        || w.flags > WAVEFORM_ALL_FLAGS
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (w.flags & WAVEFORM_FLAG_CLIP) != 0u32 {
+        tel_validate_packed_clip(w.clip_x, w.clip_y)?
+    }
+    let pad = w.stroke_width.to_f64() * 0.5f64 + PRIM_STROKE_AA_PAD_LOGICAL
+    if !prim_overlaps_panel(
+        w.rect_x.to_f64() - pad,
+        w.rect_y.to_f64() - pad,
+        w.rect_x.to_f64() + w.rect_w.to_f64() + pad,
+        w.rect_y.to_f64() + w.rect_h.to_f64() + pad,
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+/// Validates and packs waveform descriptors (`[[buffer(12)]]`, 64B) and samples (`[[buffer(13)]]`, 8B).
+pub fn pack_waveform_buffers(
+    waveforms: [UiWaveform],
+    samples: [WaveformSample],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PackedWaveformBuffers, PanelTelemetryError> {
+    tel_validate_logical_dims(logical_w, logical_h)?
+    if waveforms.len() > MAX_WAVEFORMS_PER_PANEL {
+        return .Err(.TooManyWaveforms)
+    }
+    if samples.len() > MAX_WAVEFORM_TOTAL_SAMPLES {
+        return .Err(.TooManyWaveformSamples)
+    }
+    let sample_bytes = std.bytes.Bytes.with_capacity(samples.len() * PACKED_WAVEFORM_SAMPLE_BYTES)
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if !prim_finite_f32(s.min_val) || !prim_finite_f32(s.max_val)
+            || s.min_val < -1.0f32 || s.max_val > 1.0f32 || s.min_val > s.max_val
+        {
+            return .Err(.InvalidRecordValue)
+        }
+        prim_push_f32_le(mut sample_bytes, s.min_val)
+        prim_push_f32_le(mut sample_bytes, s.max_val)
+    }
+    let waveform_bytes = std.bytes.Bytes.with_capacity(waveforms.len() * PACKED_WAVEFORM_BYTES)
+    for i in 0u64..waveforms.len() {
+        let w = waveforms[i]
+        validate_waveform(w, samples.len(), logical_w, logical_h)?
+        prim_push_f32_le(mut waveform_bytes, w.rect_x)
+        prim_push_f32_le(mut waveform_bytes, w.rect_y)
+        prim_push_f32_le(mut waveform_bytes, w.rect_w)
+        prim_push_f32_le(mut waveform_bytes, w.rect_h)
+        prim_push_f32_le(mut waveform_bytes, w.stroke_width)
+        prim_push_f32_le(mut waveform_bytes, w.threshold)
+        prim_push_u32_le(mut waveform_bytes, w.sample_offset)
+        prim_push_u32_le(mut waveform_bytes, w.sample_count)
+        prim_push_u32_le(mut waveform_bytes, w.fill_rgba)
+        prim_push_u32_le(mut waveform_bytes, w.stroke_rgba)
+        prim_push_u32_le(mut waveform_bytes, w.threshold_rgba)
+        prim_push_u32_le(mut waveform_bytes, w.center_rgba)
+        prim_push_u32_le(mut waveform_bytes, w.flags)
+        prim_push_u32_le(mut waveform_bytes, w.clip_x)
+        prim_push_u32_le(mut waveform_bytes, w.clip_y)
+        prim_push_u32_le(mut waveform_bytes, w.pad0)
+    }
+    .Ok(PackedWaveformBuffers {
+        waveform_bytes: move waveform_bytes,
+        sample_bytes: move sample_bytes,
+        waveform_count: waveforms.len().to_u32(),
+        sample_count: samples.len().to_u32(),
+    })
+}
+
+/// Per-cell telemetry/sensor record matching `MSL_PANEL_RASTER_LIB` `[[buffer(15)]]` (8B `uint2`).
+/// `tint_rgba` is premultiplied RGBA8; `intensity_state` packs 16-bit intensity in bits `0..15`
+/// and `MATRIX_CELL_*` state in bits `16..23`.
+@derive(Copy)
+pub struct MatrixCell {
+    pub tint_rgba: u32,
+    pub intensity_state: u32,
+}
+
+/// Constructs a `MatrixCell` clamping finite `intensity` into `[0.0, 1.0]`.
+pub fn MatrixCell.new(tint_rgba: u32, intensity: f32, state: u32) -> MatrixCell {
+    let clamped = if !prim_finite_f32(intensity) || intensity < 0.0f32 {
+        0.0f32
+    } else if intensity > 1.0f32 {
+        1.0f32
+    } else {
+        intensity
+    }
+    let q = (clamped * 65535.0f32 + 0.5f32).to_u32() & 0xFFFFu32
+    MatrixCell {
+        tint_rgba: tint_rgba,
+        intensity_state: q | ((state & 0xFFFFu32) << 16u32),
+    }
+}
+
+/// GPU-instanced telemetry/sensor status matrix grid matching `MSL_PANEL_RASTER_LIB` `[[buffer(14)]]` (64B).
+/// All colors are premultiplied RGBA8.
+@derive(Copy)
+pub struct UiMatrixGrid {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_gap: f32,
+    pub corner_radius: f32,
+    pub bevel_width: f32,
+    pub pulse_phase: f32,
+    pub cell_offset: u32,
+    pub base_rgba: u32,
+    pub border_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+}
+
+/// Constructs a `UiMatrixGrid` descriptor with beveled cells and pulse enabled.
+pub fn UiMatrixGrid.new(
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    cols: u32,
+    rows: u32,
+    cell_gap: f32,
+    corner_radius: f32,
+    bevel_width: f32,
+    pulse_phase: f32,
+    cell_offset: u32,
+    base_rgba: u32,
+    border_rgba: u32,
+) -> UiMatrixGrid {
+    UiMatrixGrid {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        cols: cols,
+        rows: rows,
+        cell_gap: cell_gap,
+        corner_radius: corner_radius,
+        bevel_width: bevel_width,
+        pulse_phase: pulse_phase,
+        cell_offset: cell_offset,
+        base_rgba: base_rgba,
+        border_rgba: border_rgba,
+        flags: MATRIX_GRID_FLAG_BEVEL | MATRIX_GRID_FLAG_PULSE,
+        clip_x: 0u32,
+        clip_y: 0u32,
+    }
+}
+
+/// Returns a copy of `g` with packed scissor clipping enabled for `[x, x + w] x [y, y + h]`.
+pub fn UiMatrixGrid.with_clip(g: UiMatrixGrid, x: f32, y: f32, w: f32, h: f32) -> UiMatrixGrid {
+    UiMatrixGrid {
+        rect_x: g.rect_x,
+        rect_y: g.rect_y,
+        rect_w: g.rect_w,
+        rect_h: g.rect_h,
+        cols: g.cols,
+        rows: g.rows,
+        cell_gap: g.cell_gap,
+        corner_radius: g.corner_radius,
+        bevel_width: g.bevel_width,
+        pulse_phase: g.pulse_phase,
+        cell_offset: g.cell_offset,
+        base_rgba: g.base_rgba,
+        border_rgba: g.border_rgba,
+        flags: g.flags | MATRIX_GRID_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+    }
+}
+
+/// Packed little-endian descriptor and cell buffers for `panel_matrix_grid_vs` / `panel_matrix_grid_fs`.
+pub struct PackedMatrixGridBuffers {
+    pub grid_bytes: std.bytes.Bytes,
+    pub cell_bytes: std.bytes.Bytes,
+    pub grid_count: u32,
+    pub cell_count: u32,
+}
+
+/// Validates a `MatrixCell` state code and reserved upper flag bits.
+pub fn validate_matrix_cell(c: MatrixCell) -> Result<(), PanelTelemetryError> {
+    let state = (c.intensity_state >> 16u32) & 0xFFu32
+    let reserved = (c.intensity_state >> 24u32) & 0xFFu32
+    if state > MATRIX_CELL_MAX_STATE || reserved != 0u32 {
+        return .Err(.InvalidCellState)
+    }
+    .Ok(())
+}
+
+/// Validates a `UiMatrixGrid` descriptor against `total_cells` and panel dimensions.
+pub fn validate_matrix_grid(
+    g: UiMatrixGrid,
+    total_cells: u64,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), PanelTelemetryError> {
+    tel_validate_logical_dims(logical_w, logical_h)?
+    if g.cols == 0u32 || g.rows == 0u32 || g.cols > MAX_MATRIX_DIM || g.rows > MAX_MATRIX_DIM {
+        return .Err(.InvalidGridDimensions)
+    }
+    let cell_count = g.cols.to_u64() * g.rows.to_u64()
+    if cell_count > MAX_MATRIX_CELLS_PER_GRID
+        || total_cells > MAX_MATRIX_TOTAL_CELLS
+        || g.cell_offset.to_u64() > total_cells
+        || cell_count > total_cells - g.cell_offset.to_u64()
+    {
+        return .Err(.TooManyMatrixCells)
+    }
+    if !prim_finite_f32(g.rect_x) || !prim_finite_f32(g.rect_y)
+        || !prim_finite_f32(g.rect_w) || !prim_finite_f32(g.rect_h)
+        || !prim_finite_f32(g.cell_gap) || !prim_finite_f32(g.corner_radius)
+        || !prim_finite_f32(g.bevel_width) || !prim_finite_f32(g.pulse_phase)
+        || g.rect_w <= 0.0f32 || g.rect_h <= 0.0f32
+        || g.cell_gap < 0.0f32 || g.corner_radius < 0.0f32 || g.bevel_width < 0.0f32
+        || g.flags > MATRIX_GRID_ALL_FLAGS
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (g.flags & MATRIX_GRID_FLAG_CLIP) != 0u32 {
+        tel_validate_packed_clip(g.clip_x, g.clip_y)?
+    }
+    if !prim_overlaps_panel(
+        g.rect_x.to_f64(),
+        g.rect_y.to_f64(),
+        g.rect_x.to_f64() + g.rect_w.to_f64(),
+        g.rect_y.to_f64() + g.rect_h.to_f64(),
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+/// Validates and packs matrix-grid descriptors (`[[buffer(14)]]`, 64B) and cells (`[[buffer(15)]]`, 8B).
+pub fn pack_matrix_grid_buffers(
+    grids: [UiMatrixGrid],
+    cells: [MatrixCell],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PackedMatrixGridBuffers, PanelTelemetryError> {
+    tel_validate_logical_dims(logical_w, logical_h)?
+    if grids.len() > MAX_MATRIX_GRIDS_PER_PANEL {
+        return .Err(.TooManyMatrixGrids)
+    }
+    if cells.len() > MAX_MATRIX_TOTAL_CELLS {
+        return .Err(.TooManyMatrixCells)
+    }
+    let cell_bytes = std.bytes.Bytes.with_capacity(cells.len() * PACKED_MATRIX_CELL_BYTES)
+    for i in 0u64..cells.len() {
+        let c = cells[i]
+        validate_matrix_cell(c)?
+        prim_push_u32_le(mut cell_bytes, c.tint_rgba)
+        prim_push_u32_le(mut cell_bytes, c.intensity_state)
+    }
+    let grid_bytes = std.bytes.Bytes.with_capacity(grids.len() * PACKED_MATRIX_GRID_BYTES)
+    for i in 0u64..grids.len() {
+        let g = grids[i]
+        validate_matrix_grid(g, cells.len(), logical_w, logical_h)?
+        prim_push_f32_le(mut grid_bytes, g.rect_x)
+        prim_push_f32_le(mut grid_bytes, g.rect_y)
+        prim_push_f32_le(mut grid_bytes, g.rect_w)
+        prim_push_f32_le(mut grid_bytes, g.rect_h)
+        prim_push_u32_le(mut grid_bytes, g.cols)
+        prim_push_u32_le(mut grid_bytes, g.rows)
+        prim_push_f32_le(mut grid_bytes, g.cell_gap)
+        prim_push_f32_le(mut grid_bytes, g.corner_radius)
+        prim_push_f32_le(mut grid_bytes, g.bevel_width)
+        prim_push_f32_le(mut grid_bytes, g.pulse_phase)
+        prim_push_u32_le(mut grid_bytes, g.cell_offset)
+        prim_push_u32_le(mut grid_bytes, g.base_rgba)
+        prim_push_u32_le(mut grid_bytes, g.border_rgba)
+        prim_push_u32_le(mut grid_bytes, g.flags)
+        prim_push_u32_le(mut grid_bytes, g.clip_x)
+        prim_push_u32_le(mut grid_bytes, g.clip_y)
+    }
+    .Ok(PackedMatrixGridBuffers {
+        grid_bytes: move grid_bytes,
+        cell_bytes: move cell_bytes,
+        grid_count: grids.len().to_u32(),
+        cell_count: cells.len().to_u32(),
+    })
+}
+
+/// Extended overlay batch integrating `UiWaveform` and `UiMatrixGrid` with `PanelOverlayBatch`
+/// without altering existing `PanelOverlayBatch` / `PackedPanelOverlayBuffers` layouts.
+pub struct PanelOverlayExtBatch {
+    pub base: PanelOverlayBatch,
+    pub waveforms: Vec<UiWaveform>,
+    pub waveform_samples: Vec<WaveformSample>,
+    pub matrix_grids: Vec<UiMatrixGrid>,
+    pub matrix_cells: Vec<MatrixCell>,
+}
+
+/// Ready-to-bind little-endian GPU byte buffers emitted by `PanelOverlayExtBatch.pack` in z-order:
+/// `bevels -> matrix_grids -> progress -> arcs -> waveforms -> sparklines -> glyphs`.
+pub struct PackedPanelOverlayExtBuffers {
+    pub base: PackedPanelOverlayBuffers,
+    pub waveform_bytes: std.bytes.Bytes,
+    pub waveform_sample_bytes: std.bytes.Bytes,
+    pub matrix_grid_bytes: std.bytes.Bytes,
+    pub matrix_cell_bytes: std.bytes.Bytes,
+    pub waveform_count: u32,
+    pub waveform_sample_count: u32,
+    pub matrix_grid_count: u32,
+    pub matrix_cell_count: u32,
+    pub total_primitives: u32,
+    pub total_bytes: u64,
+    pub layer_order: [u32; 7],
+}
+
+/// Creates an empty extended overlay batch for a `(logical_w, logical_h)` panel.
+pub fn PanelOverlayExtBatch.new(logical_w: u32, logical_h: u32) -> Result<PanelOverlayExtBatch, PanelTelemetryError> {
+    let base = match PanelOverlayBatch.new(logical_w, logical_h) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(.InvalidPanelSize) }
+    }
+    .Ok(PanelOverlayExtBatch.from_overlay(move base))
+}
+
+/// Wraps an existing `PanelOverlayBatch` to append `UiWaveform` and `UiMatrixGrid` primitives.
+pub fn PanelOverlayExtBatch.from_overlay(move base: PanelOverlayBatch) -> PanelOverlayExtBatch {
+    PanelOverlayExtBatch {
+        base: move base,
+        waveforms: [],
+        waveform_samples: [],
+        matrix_grids: [],
+        matrix_cells: [],
+    }
+}
+
+/// Returns total queued primitive count across all 7 overlay layers.
+pub fn PanelOverlayExtBatch.total_primitives(b: PanelOverlayExtBatch) -> u64 {
+    b.base.total_primitives() + b.waveforms.len() + b.matrix_grids.len()
+}
+
+/// Validates and appends a `UiWaveform` and its envelope samples, rebasing `sample_offset`.
+pub fn PanelOverlayExtBatch.push_waveform(
+    mut b: PanelOverlayExtBatch,
+    w: UiWaveform,
+    samples: [WaveformSample],
+) -> Result<(), PanelTelemetryError> {
+    if b.waveforms.len() >= MAX_WAVEFORMS_PER_PANEL {
+        return .Err(.TooManyWaveforms)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_EXT_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    if samples.len() < 2u64 || samples.len() != w.sample_count.to_u64() {
+        return .Err(.InvalidWaveform)
+    }
+    if samples.len() > MAX_WAVEFORM_SAMPLES
+        || b.waveform_samples.len() > MAX_WAVEFORM_TOTAL_SAMPLES
+        || samples.len() > MAX_WAVEFORM_TOTAL_SAMPLES - b.waveform_samples.len()
+    {
+        return .Err(.TooManyWaveformSamples)
+    }
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if !prim_finite_f32(s.min_val) || !prim_finite_f32(s.max_val)
+            || s.min_val < -1.0f32 || s.max_val > 1.0f32 || s.min_val > s.max_val
+        {
+            return .Err(.InvalidRecordValue)
+        }
+    }
+    let rebased = UiWaveform {
+        rect_x: w.rect_x,
+        rect_y: w.rect_y,
+        rect_w: w.rect_w,
+        rect_h: w.rect_h,
+        stroke_width: w.stroke_width,
+        threshold: w.threshold,
+        sample_offset: b.waveform_samples.len().to_u32(),
+        sample_count: w.sample_count,
+        fill_rgba: w.fill_rgba,
+        stroke_rgba: w.stroke_rgba,
+        threshold_rgba: w.threshold_rgba,
+        center_rgba: w.center_rgba,
+        flags: w.flags,
+        clip_x: w.clip_x,
+        clip_y: w.clip_y,
+        pad0: 0u32,
+    }
+    validate_waveform(rebased, b.waveform_samples.len() + samples.len(), b.base.logical_w, b.base.logical_h)?
+    for i in 0u64..samples.len() {
+        b.waveform_samples.push(samples[i])
+    }
+    b.waveforms.push(rebased)
+    .Ok(())
+}
+
+/// Validates and appends a `UiMatrixGrid` and its cell records, rebasing `cell_offset`.
+pub fn PanelOverlayExtBatch.push_matrix_grid(
+    mut b: PanelOverlayExtBatch,
+    g: UiMatrixGrid,
+    cells: [MatrixCell],
+) -> Result<(), PanelTelemetryError> {
+    if b.matrix_grids.len() >= MAX_MATRIX_GRIDS_PER_PANEL {
+        return .Err(.TooManyMatrixGrids)
+    }
+    if b.total_primitives() >= MAX_OVERLAY_EXT_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    if g.cols == 0u32 || g.rows == 0u32 || g.cols > MAX_MATRIX_DIM || g.rows > MAX_MATRIX_DIM {
+        return .Err(.InvalidGridDimensions)
+    }
+    let expected = g.cols.to_u64() * g.rows.to_u64()
+    if expected > MAX_MATRIX_CELLS_PER_GRID
+        || cells.len() != expected
+        || b.matrix_cells.len() > MAX_MATRIX_TOTAL_CELLS
+        || cells.len() > MAX_MATRIX_TOTAL_CELLS - b.matrix_cells.len()
+    {
+        return .Err(.TooManyMatrixCells)
+    }
+    for i in 0u64..cells.len() {
+        validate_matrix_cell(cells[i])?
+    }
+    let rebased = UiMatrixGrid {
+        rect_x: g.rect_x,
+        rect_y: g.rect_y,
+        rect_w: g.rect_w,
+        rect_h: g.rect_h,
+        cols: g.cols,
+        rows: g.rows,
+        cell_gap: g.cell_gap,
+        corner_radius: g.corner_radius,
+        bevel_width: g.bevel_width,
+        pulse_phase: g.pulse_phase,
+        cell_offset: b.matrix_cells.len().to_u32(),
+        base_rgba: g.base_rgba,
+        border_rgba: g.border_rgba,
+        flags: g.flags,
+        clip_x: g.clip_x,
+        clip_y: g.clip_y,
+    }
+    validate_matrix_grid(rebased, b.matrix_cells.len() + cells.len(), b.base.logical_w, b.base.logical_h)?
+    for i in 0u64..cells.len() {
+        b.matrix_cells.push(cells[i])
+    }
+    b.matrix_grids.push(rebased)
+    .Ok(())
+}
+
+/// Fail-closed validation and packing of all 7 layers in deterministic z-order:
+/// `bevels -> matrix_grids -> progress -> arcs -> waveforms -> sparklines -> glyphs`.
+pub fn PanelOverlayExtBatch.pack(b: PanelOverlayExtBatch) -> Result<PackedPanelOverlayExtBuffers, PanelTelemetryError> {
+    tel_validate_logical_dims(b.base.logical_w, b.base.logical_h)?
+    if b.waveforms.len() > MAX_WAVEFORMS_PER_PANEL {
+        return .Err(.TooManyWaveforms)
+    }
+    if b.matrix_grids.len() > MAX_MATRIX_GRIDS_PER_PANEL {
+        return .Err(.TooManyMatrixGrids)
+    }
+    let total_prims = b.total_primitives()
+    if total_prims > MAX_OVERLAY_EXT_PRIMITIVES_PER_PANEL {
+        return .Err(.TooManyOverlayPrimitives)
+    }
+    let wf_packed = pack_waveform_buffers(b.waveforms.view_of(), b.waveform_samples.view_of(), b.base.logical_w, b.base.logical_h)?
+    let mg_packed = pack_matrix_grid_buffers(b.matrix_grids.view_of(), b.matrix_cells.view_of(), b.base.logical_w, b.base.logical_h)?
+    let base_packed = match b.base.pack() {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(.OverlayError) }
+    }
+    let total_bytes = base_packed.total_bytes
+        + wf_packed.waveform_bytes.len()
+        + wf_packed.sample_bytes.len()
+        + mg_packed.grid_bytes.len()
+        + mg_packed.cell_bytes.len()
+    .Ok(PackedPanelOverlayExtBuffers {
+        base: move base_packed,
+        waveform_bytes: move wf_packed.waveform_bytes,
+        waveform_sample_bytes: move wf_packed.sample_bytes,
+        matrix_grid_bytes: move mg_packed.grid_bytes,
+        matrix_cell_bytes: move mg_packed.cell_bytes,
+        waveform_count: wf_packed.waveform_count,
+        waveform_sample_count: wf_packed.sample_count,
+        matrix_grid_count: mg_packed.grid_count,
+        matrix_cell_count: mg_packed.cell_count,
+        total_primitives: total_prims.to_u32(),
+        total_bytes: total_bytes,
+        layer_order: [
+            OVERLAY_LAYER_BEVELS,
+            OVERLAY_LAYER_MATRIX_GRIDS,
+            OVERLAY_LAYER_PROGRESS,
+            OVERLAY_LAYER_ARCS,
+            OVERLAY_LAYER_WAVEFORMS,
+            OVERLAY_LAYER_SPARKLINES,
+            OVERLAY_LAYER_GLYPHS,
+        ],
+    })
+}
