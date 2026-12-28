@@ -9,7 +9,7 @@ blood test bm_pages_check --timeout 180
 blood run bm_pages_check.main -- --verbose
 ```
 
-`--docs` reads every page, stylesheet and guide under `docs/`. It reports missing files and anchors, API reference links that no longer match their source line, and studio lists that disagree with the pages. It prints the first 30 issues, or all of them with `--verbose`. Run `blood run bm_docgen_cli.main` first if you changed library code.
+`--docs` reads every page, stylesheet and guide under `docs/`. It reports missing files and anchors, API reference links that no longer match their source line, and studio lists that disagree with the pages. Every hosted studio needs one dedicated Storybook entry. Links to a shared tab do not count toward that total. The checker prints the first 30 issues, or all of them with `--verbose`. Run `blood run bm_docgen_cli.main` first if you changed library code.
 
 The local check compares `catalog/studios.txt` with the gallery and `docs/web_*/index.html`. It also checks for missing files, empty responses and invalid WebAssembly and WebP headers. Unit tests use in-memory HTTP responses.
 
