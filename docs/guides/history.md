@@ -241,6 +241,27 @@ Route board events as for `Station` above. This example uses targets 200 through
 - Outside a tour, **1**, **2** and **3** select Wipe, Change or B alone. **P** switches between orbit and plan on terrain, or toggles snow labels on classified imagery. **C** toggles contours, **R** toggles the section line and **Q** switches the scene mask. **I** opens measurements on small screens.
 - Drag across the row profile or use the arrow keys on the map to move the probe. Shift increases the step to ten samples. Tab to a threshold or divider to adjust it with arrows. Brackets move B through time. Hold Shift to move A. Date playback requires three or more observations.
 
+### Export the active comparison
+
+Call the widget's `plate` method with the same board used for drawing. It paints a separate 16:9 canvas at full detail. The interactive canvas, hover, controls and tour stay in place. A plate shows the selected dates, probe or placement, section and credit, with the timeline along the foot of the page.
+
+```blood
+fn print_comparison(widget:bm_history_view.Study,mut board:bm_surface.Board) -> Option<Vec<u8>> {
+    let page=widget.plate(mut board)?
+    .Some(page.into_pdf_at(240))
+}
+```
+
+The default 3840 × 2160 canvas makes a borderless 16 × 9 inch page at 240 pixels per inch. For a PNG, use `page.into_png(240)`. A custom width must be divisible by 16 and between 960 and 3840 inclusive. A plan comparison uses `station.plate(mut board)`. To collect several plates, push each canvas into a [Book](../api/bm_folio.html) with `book.push(move page)`. Call `book.finish_at(240)` to preserve each page’s dimensions or `book.finish()` to centre each image on portrait A3.
+
+| Data | Raster `widget.model` | Plan `station.model` |
+| --- | --- | --- |
+| Measurement report | `report()` | `report()` |
+| Whole series | `history_csv()` at the probe | `history_csv()` for each revision |
+| Selected pair | `section_csv()` along the probe row | `placements_csv()` by device tag |
+
+The report returns a version 1 JSON string. Each table returns UTF-8 bytes with a header and CRLF rows. Missing readings stay null in JSON and blank in CSV. A placement uses calibrated coordinates in metres and heading in radians even when the drawing is rotated or floors are separated for inspection. Local paths and request URLs stay out of the report. A title or credit you supply is visible to the recipient.
+
 ### Draw a measured surface or photograph
 
 [Survey](../api/bm_history_view.html) accepts the same series from `dome`, `sentinel`, `Series.registered` or `Registration.finish`. Use [Depth](../api/bm_relief.html) once per canvas and reuse it across frames. The following draws the last observation against the first, with an area for the rest of the application outside the view.
