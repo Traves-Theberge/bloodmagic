@@ -173,3 +173,10 @@ fn bm_cv_strike(x: f32) -> f32 {
   let c = 0.45 * step(0.42, x) * exp(-(x - 0.42) * 9.0);
   return (a + b + c) * min(x * 60.0, 1.0) * (1.0 - x);
 }
+
+// The lit edge of one dome, 0..1. away and up are the slopes of the signed distance along
+// the view and upwards: the edge glows where the surface turns away from us and faces up.
+fn bm_cv_lip(away: f32, up: f32) -> f32 {
+  let turn = clamp(0.85 + away * 2.0, 0.0, 1.0);
+  return turn * turn * smoothstep(-0.05, 0.60, up);
+}

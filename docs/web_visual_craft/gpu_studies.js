@@ -2390,13 +2390,28 @@ export async function loadGpuStudies(stage) {
     });
   } catch (e) { console.warn("Study 25 GPU load failed:", e); }
 
-  // Study 26 (id=25): Crimson Storm Vortex (logarithmic arterial-crimson cyclone,
-  // backlit obsidian-slate thunderhead bowl & instanced streamline embers/ash).
+  // Study 26 (id=25): Crimson Storm Vortex (two lit cloud volumes: a spiral storm over a cumulus sea)
   try {
-    const code = await fetchWgsl("./study_26_crimson_storm_vortex.wgsl");
-    const scenePipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_scene", stdlib: true, label: "s26-scene" });
-    const emberPipe = stage.createPipeline(code, { vsEntry: "vs_ember", fsEntry: "fs_ember", stdlib: true, additive: true, label: "s26-ember" });
-    let cached = null, sceneBG = null, emberBG = null;
+    const [cloud, bake, study] = await Promise.all(["../components/cloud-volume.wgsl", "../components/cloud-bake.wgsl", "./study_26_crimson_storm_vortex.wgsl"].map(fetchWgsl));
+    const code = cloud + study;
+    const side = 128, levels = 8;
+    const noise = dev.createTexture({ dimension: "3d", size: [side, side, side], format: "rgba8unorm", mipLevelCount: levels, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+    const tile = dev.createSampler({ addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" });
+    const bakeModule = dev.createShaderModule({ code: cloud + bake });
+    const bakeEnc = dev.createCommandEncoder();
+    const [first, rest] = await Promise.all(["bm_cv_bake", "bm_cv_mip"].map((entryPoint) => dev.createComputePipelineAsync({ layout: "auto", compute: { module: bakeModule, entryPoint } })));
+    for (let l = 0; l < levels; l++) {
+      const pipe = l ? rest : first;
+      const entries = [{ binding: 0, resource: noise.createView({ baseMipLevel: l, mipLevelCount: 1 }) }];
+      if (l) entries.push({ binding: 1, resource: noise.createView({ baseMipLevel: l - 1, mipLevelCount: 1 }) });
+      const p = bakeEnc.beginComputePass();
+      p.setPipeline(pipe); p.setBindGroup(0, dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries }));
+      p.dispatchWorkgroups(...Array(3).fill(Math.ceil((side >> l) / 4)));
+      p.end();
+    }
+    dev.queue.submit([bakeEnc.finish()]);
+    const scenePipe = stage.createPipeline(code, { vsEntry: "vs_quad", fsEntry: "fs_scene", label: "s26-scene" });
+    let cached = null, sceneBG = null;
     registry.set(25, {
       gpu: [512, 768],
       gpuHi: [768, 1152],
@@ -2414,19 +2429,17 @@ export async function loadGpuStudies(stage) {
       record(enc, sceneView, uBuf) {
         if (cached !== uBuf) {
           cached = uBuf;
-          sceneBG = dev.createBindGroup({ layout: scenePipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
-          emberBG = dev.createBindGroup({ layout: emberPipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uBuf } }] });
+          sceneBG = dev.createBindGroup({
+            layout: scenePipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uBuf } },
+              { binding: 1, resource: noise.createView() },
+              { binding: 2, resource: tile },
+            ],
+          });
         }
-        const p = enc.beginRenderPass({
-          colorAttachments: [{
-            view: sceneView,
-            loadOp: "clear",
-            storeOp: "store",
-            clearValue: { r: 0.0003, g: 0.0003, b: 0.0005, a: 0.0 },
-          }],
-        });
+        const p = enc.beginRenderPass({ colorAttachments: [{ view: sceneView, loadOp: "clear", storeOp: "store" }] });
         p.setPipeline(scenePipe); p.setBindGroup(0, sceneBG); p.draw(3);
-        p.setPipeline(emberPipe); p.setBindGroup(0, emberBG); p.draw(6, 420);
         p.end();
       },
     });
