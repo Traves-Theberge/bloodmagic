@@ -1,0 +1,99 @@
+namespace bm_plan_history
+
+@derive(Copy,Eq)
+struct Endpoint {x:u64,y:u64,z:u64}
+
+@derive(Copy,Eq)
+struct Segment {a:Endpoint,b:Endpoint,floor:u32}
+
+// Quantisation agrees with the editor for negative half-millimetres.
+// Bias after rounding so the identity is unsigned even for a basement.
+fn snap(x:f64) -> u64 {
+    (std.f64.floor(x*1000.0+0.5)+10000000000000.0).to_u64()
+}
+
+fn within(x:f64) -> bool {x>= -1e10 && x<=1e10}
+
+fn endpoint(v:bm_map_plans.Vertex) -> Endpoint fails {Issue} {
+    if !within(v.x) || !within(v.y) || !within(v.z) {fail Issue.Point}
+    Endpoint {x:snap(v.x),y:snap(v.y),z:snap(v.z)}
+}
+
+fn segment(e:bm_map_plans.Edge,floor:u32) -> Segment fails {Issue} {
+    let a=endpoint(e.a)?
+    let b=endpoint(e.b)?
+    if a.x>b.x || (a.x==b.x && (a.y>b.y || (a.y==b.y && a.z>b.z))) {
+        return Segment {a:b,b:a,floor}
+    }
+    Segment {a,b,floor}
+}
+
+impl std.SipHash for Segment {
+    fn sip_hash(s:Segment,key:std.crypto.SipKey) -> u64 {
+        // One fixed-width, little-endian record on both targets.
+        let bytes=[0u8;52]
+        let words=[s.a.x,s.a.y,s.a.z,s.b.x,s.b.y,s.b.z]
+        for i in 0u64..6 {
+            for j in 0u64..8 {bytes[8*i+j]=(words[i]>>(j*8)).to_u8()}
+        }
+        for j in 0u64..4 {bytes[48+j]=(s.floor.to_u64()>>(j*8)).to_u8()}
+        key.hash13(bytes)
+    }
+}
+
+struct Index {
+    edges:std.SecureMap<Segment,u32>
+    tags:std.SecureMap<str,u32>
+    count:u64=0
+}
+
+// A content-derived key keeps the index portable across native and WASM
+// without an entropy dependency. Equality always compares the complete key.
+fn index_for(raw:[u8]) -> Index {
+    let h=std.hash.Blake3.new()
+    h.update(raw)
+    let d=h.finish()
+    let bytes=[0u8;16]
+    for i in 0u64..16 {bytes[i]=d[i]}
+    let key=std.crypto.SipKey.from_bytes(bytes)
+    Index {edges:std.SecureMap.with_key(key),tags:std.SecureMap.with_key(key)}
+}
+
+fn record(mut index:Index,mut lines:Vec<Line>,edge:bm_map_plans.Edge,level:u32,pen:Pen,
+          mask:u32,group:Option<bm_blueprint.Discipline>=.None) fails {Issue} {
+    if index.count>=1600000 {fail Issue.Limit}
+    index.count+=1
+    let key=segment(edge,level)?
+    if index.edges.get_cloned(key) is .Some(n) {
+        let i=n.to_u64()
+        lines[i].presence=lines[i].presence|mask
+        return
+    }
+    if lines.len()>=450000 {fail Issue.Limit}
+    index.edges.insert(key,lines.len().to_u32())
+    lines.push(Line {edge,level,pen,presence:mask,group})
+}
+
+fn History.measure(mut h:History) fails {Issue} {
+    if h.lines.is_empty() {fail Issue.Empty}
+    let a=h.lines[0].edge.a
+    let b=a
+    let counts=[0u64;32]
+    for line in h.lines {
+        for v in [line.edge.a,line.edge.b] {
+            if v.x<a.x {a.x=v.x}
+            if v.y<a.y {a.y=v.y}
+            if v.z<a.z {a.z=v.z}
+            if v.x>b.x {b.x=v.x}
+            if v.y>b.y {b.y=v.y}
+            if v.z>b.z {b.z=v.z}
+        }
+        for i in 0u64..h.frames.len() {
+            if present(line.presence,i) {counts[i]+=1}
+        }
+    }
+    let xy=std.f64.max(b.x-a.x,b.y-a.y)
+    h.origin=bm_map_plans.Vertex {x:(a.x+b.x)*0.5,y:(a.y+b.y)*0.5,z:(a.z+b.z)*0.5}
+    h.span=1.05*std.f64.max(1.0,std.f64.max(xy,(b.z-a.z)*1.2))
+    for i in 0u64..h.frames.len() {h.frames[i].edges=counts[i]}
+}

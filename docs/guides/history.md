@@ -137,6 +137,28 @@ To recognise a public Sentinel-2 colour scene, pass its full URL to `Scene.for_u
 
 For remote data, call `raster(prefix, length)`, then `reader(prefix, job.window)`. Each `Reader.next()` gives a byte offset and length. Read exactly that span, verify the response against the same object version and pass its start and bytes to `Reader.accept`. `Reader.finish` yields the same pixels as a local read. Bound each request to the advertised span. One window can use at most 8,388,608 pixels, 65,536 blocks, 64 MiB per block and 256 MiB of block work.
 
+### Register dated plans
+
+[`bm_plan_history`](../api/bm_plan_history.html) accepts plain or gzipped [Blueprint Studio exports](blueprints.md#export-and-reopen). Use a common project origin and axes, calibrate every sheet and check the floor names across files. The last argument to `plan` records this confirmation. The library cannot infer it from two unrelated drawings.
+
+```blood
+fn placement_changes(a:[u8], b:[u8]) -> bm_plan_history.Counts fails {bm_plan_history.Issue} {
+    // Both files already use the same project origin, axes and level names.
+    let r=bm_plan_history.Registration.plan(["2025-07-24","2025-10-09"],true)?
+    r.accept(0,a)?
+    r.accept(1,b)?
+    let history=r.finish()?
+    let comparison=history.compare(0,1)?
+    comparison.counts
+}
+```
+
+For files supplied out of order, `r.next()` returns the original source index needed next. Pass that index and the corresponding bytes to `accept`. The result of `finish` uses chronological indices. A month covers all of its days. Two overlapping date ranges are ambiguous and fail before decoding. For each file, the larger of compressed and expanded length counts toward the 96 MiB total for the series. The index admits up to 32 floors, 1,600,000 source segments and 450,000 distinct lines.
+
+Use `history.track("CAM-202")` to find an instrument. Pass its index to `history.select(comparison, index, true)` for the earlier location or omit the last argument for the later one. Each selection identifies the floor and an optional index into `history.placements`. A [placement](../api/bm_blueprint.html) can build its own 3D wireframe using `wireframe()`. A door retains its opening percentage and a camera retains its pan and tilt. Coordinates stay in registered metres when the viewer separates the storeys.
+
+`bm_plan_history.cascade(bytes)` reads the [bundled Cascade 17 project](../web_project_studio/data/cascade.blueprint.json.gz) into an illustrative ten-stage timeline. For a working example of the function above, supply `cascade_project(bytes, 6)` and `cascade_project(bytes, 9)`. There are 54 unchanged placements and 202 additions. The two project files retain editor data, including view presets. Only share a full project when you intend to share that information.
+
 ## Rebuild and verify
 
 Run the following from the repository root. The source cache should live outside the checkout. The first two commands fetch the [USGS elevation archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges. They require Node 24, curl and unzip. The browser checks use the [temporary Playwright installation](industrial-components.md).
@@ -145,7 +167,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
