@@ -18,7 +18,7 @@ struct StageUniforms {
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
-// Shared exact horological geometry constants (synchronized with gpu_studies.js).
+// Shared exact horological geometry constants (the same numbers as in growth_dial.blood).
 const R_AP: f32 = 0.156;         // pure obsidian aperture edge
 const R_COLLAR: f32 = 0.184;     // inner calendar collar outer edge (root sockets sit at 0.184)
 const R_CAL_IN: f32 = 0.742;     // outer calendar inner Vernier rail

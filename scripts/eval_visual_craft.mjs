@@ -95,17 +95,6 @@ function usage() {
 }
 
 function resolveStudyWgsl(studyId) {
-  const js = fs.readFileSync(path.join(VC_DIR, "gpu_studies.js"), "utf8");
-  const tupleRe = new RegExp(`\\[\\s*${studyId}\\s*,\\s*"\\.\\/(study_[a-zA-Z0-9_]+\\.wgsl)"`);
-  const tupleMatch = tupleRe.exec(js);
-  if (tupleMatch) return path.join(VC_DIR, tupleMatch[1]);
-  const regRe = new RegExp(`registry\\.set\\(\\s*${studyId}\\s*,`);
-  const regMatch = regRe.exec(js);
-  if (regMatch) {
-    const before = js.slice(0, regMatch.index);
-    const fetches = [...before.matchAll(/fetchWgsl\("\.\/(study_[a-zA-Z0-9_]+\.wgsl)"\)/g)];
-    if (fetches.length) return path.join(VC_DIR, fetches[fetches.length - 1][1]);
-  }
   const pad = String(studyId + 1).padStart(2, "0");
   const found = fs.readdirSync(VC_DIR).find((f) => f.startsWith(`study_${pad}_`) && f.endsWith(".wgsl"));
   if (found) return path.join(VC_DIR, found);
@@ -196,9 +185,9 @@ async function installPageHelpers(study) {
     }
     return null;
   };
-  const gpu = await sized("t=0");
+  const gpu = await sized("t=0&size=small");
   if (!gpu) return { active: false };
-  await sized("t=0&res=hi");
+  await sized("t=0&size=large");
   await new Promise((r) => setTimeout(r, 1500));
   const k = Math.min(0.75, 640 / Math.max(...gpu));
   return { active: true, gpu, gpuHi: [stage.width, stage.height], evalSize: gpu.map((v) => v * k) };
