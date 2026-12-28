@@ -52,6 +52,10 @@ pub struct Room {
     priv large: bool = false
     /// Fixed picture size, for captures.
     priv size: Option<(u32, u32)> = .None
+    /// Screen pixels per logical pixel, and how many pixels the GPU can fill in time.
+    priv ratio: f64 = 1.0
+    priv pace: Pace
+    priv late: f64 = -1.0
     priv quiet: bool = false
     priv shown: bool = true
     // GPU
@@ -94,7 +98,7 @@ pub fn Room.load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str = ""
     let entries = catalogue()
     let dials: Vec<[f64; 3]> = []
     for e in entries { dials.push(first(e)) }
-    let r = Room { board: bm_surface.Board.new(move c, move fonts, density), entries: move entries, dials: move dials, from: bm_folio.pt(0.0, 0.0) }
+    let r = Room { board: bm_surface.Board.new(move c, move fonts, density), entries: move entries, dials: move dials, pace: Pace.new(59u64), from: bm_folio.pt(0.0, 0.0) }
     r.route(query)
     move r
 }
@@ -128,6 +132,8 @@ pub fn Room.route(mut r: Room, query: str) {
                     r.playing = false
                 }
             }
+            "size" if value == "small" => { r.size = .Some(r.entries[r.at].size) }
+            "size" if value == "large" => { r.size = .Some(r.entries[r.at].large) }
             "size" => {
                 let side = value.split("x")
                 if side.len() == 2u64 && number(side[0]) is .Some(w) && number(side[1]) is .Some(h) && w >= 16.0 && h >= 16.0 && w <= 2048.0 && h <= 2048.0 {
@@ -179,21 +185,36 @@ fn Room.change(mut r: Room) {
     r.soft_from = -1.0
 }
 
-fn Room.pixels(r: Room) -> (u32, u32) {
+/// The study's own proportions.
+fn Room.pixels(r: Room) -> (u32, u32) { r.size ?? r.entries[r.at].size }
+
+/// The size to draw at: the screen's, or as much of it as the GPU can fill in time. High resolution
+/// and stills take the screen's whole density, and at least the study's larger size.
+fn Room.target(r: Room) -> (u32, u32) {
     if r.size is .Some(s) { return s }
     let e = r.entries[r.at]
-    if r.large { e.large } else { e.size }
+    let box = r.frame_box()
+    let k = std.f64.max(1.0, std.f64.min(2.0, r.ratio))
+    let full = box.h * k
+    let share = e.size.0.to_f64() / e.size.1.to_f64()
+    let high = if r.large { std.f64.max(full, e.large.1.to_f64()) }
+        else if !r.playing { full }
+        else { std.f64.min(full, (r.pace.pixels(r.at, e.size) / share).sqrt()) }
+    let tall = std.f64.max(64.0, std.f64.min(2048.0, high))
+    ((tall * share + 0.5).floor().to_u32(), (tall + 0.5).floor().to_u32())
 }
 
 /// Describe the current study to the stage, at the current size.
-fn Room.rebuild(mut r: Room) {
+fn Room.rebuild(mut r: Room, hide: bool = true) {
     r.change()
     r.picture = .None
     r.order = ""
     if r.engine == .Software || r.format.is_empty() { return }
     let .Some(scene) = study_scene(r.entries[r.at].id) else { return }
-    let (w, h) = r.pixels()
+    let (w, h) = r.target()
     let of = scene.plan(w, h, r.format, "../components/")
+    of.plan.hide = hide
+    r.pace.restart()
     if of.plan.faults().len > 0u64 { r.fall_back("Bad plan, ${of.plan.faults()[0]}"); return }
     r.plan = of.plan.json()
     r.picture = .Some(Built { of: move of, look: scene.look, width: w, height: h })
@@ -235,8 +256,7 @@ fn Room.resolution(mut r: Room) {
     r.large = !r.large
     r.size = .None
     r.rebuild()
-    let (w, h) = r.pixels()
-    r.spoken = "${w} by ${h} pixels"
+    r.spoken = if r.large { "High resolution" } else { "Resolution follows the GPU" }
 }
 
 /// Ask for a PNG of the next frame.
@@ -303,8 +323,25 @@ fn Room.fall_back(mut r: Room, reason: str) {
     r.change()
 }
 
-/// Take the plan waiting for the stage, if any.
-pub fn Room.plan_size(r: Room) -> u64 { r.plan.len }
+/// Bytes of the plan waiting for the stage, if any. `ratio` is the screen's pixel ratio. A picture that
+/// no longer fits its place or its time is planned again here, once the window has come to rest.
+pub fn Room.plan_size(mut r: Room, ratio: f64) -> u64 {
+    if std.f64.is_finite(ratio) && ratio > 0.0 { r.ratio = ratio }
+    if r.engine == .Running && r.picture is .Some(p) && !r.saving {
+        let (w, h) = r.target()
+        let off = (h.to_f64() / p.height.to_f64() - 1.0).abs()
+        if off < 0.04 { r.late = -1.0 }
+        else if r.late < 0.0 { r.late = r.last }
+        else if r.last - r.late > 0.2 { r.late = -1.0; r.rebuild(false) }
+    }
+    r.plan.len
+}
+
+/// How long the GPU took over a frame, in milliseconds.
+pub fn Room.timed(mut r: Room, ms: f64) {
+    if r.engine != .Running || !r.playing || r.large || r.size.is_some() { return }
+    if r.picture is .Some(p) { r.pace.note(r.at, ms, p.width.to_f64() * p.height.to_f64()) }
+}
 
 pub fn Room.take_plan(mut r: Room) -> str { std.mem.take(mut r.plan) }
 
@@ -366,6 +403,7 @@ pub fn Room.step(mut r: Room, now: f64, reduced: bool) -> bool {
     }
     let gap = if r.last < 0.0 { 0.0 } else { now - r.last }
     r.last = now
+    if r.engine == .Running && r.playing { r.pace.shown(gap * 1000.0) }
     let live = r.engine == .Running || r.engine == .Software
     if r.playing && r.shown && live { r.seconds += std.f64.max(0.0, std.f64.min(gap, 0.25)) }
     let drew = r.engine == .Software && r.shown && r.soften(now, gap)

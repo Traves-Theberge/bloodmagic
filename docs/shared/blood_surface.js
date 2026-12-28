@@ -33,7 +33,7 @@ export function handoff(spec, file, fail) {
 
 // Optional WebGPU stage. The module describes each call as data, in order, and picks every
 // size, format and shader. This code links references, keeps results and submits passes.
-//   plan   { size: [w, h], calls: [[target, method, ...args]], passes: [[method, ...args, steps?]] }
+//   plan   { size: [w, h], hide: true to blank the canvas while it builds, calls: [[target, method, ...args]], passes: [[method, ...args, steps?]] }
 //   frame  { place: [x, y, w, h, top, right, bottom, left], write: [[call, offset, slot, n]],
 //            run: [pass], read: [call, w, h] }
 //   target is "device", "queue", "context" or the index of an earlier call. An argument may hold
@@ -54,6 +54,7 @@ const STAGE_METHODS = {
 function createStage(sheet, api, id, bytes, send) {
   const UNAVAILABLE = 0, READY = 1, LOST = 2, BUILT = 3, ERROR = 4, SHOWN = 5, HIDDEN = 6;
   const context = sheet.getContext("webgpu"), sources = new Map(), decoder = new TextDecoder();
+  let timing = false;
   let device, kept = new Map(), plan, busy = true, reading = false, closed = false, serial = 0, placed;
   const tell = (kind, text = "") => send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n));
   const take = (size, fill) => size && send(new Uint8Array(size), (p, n) =>
@@ -134,7 +135,7 @@ function createStage(sheet, api, id, bytes, send) {
     // Calls are compared by meaning: a reference is the call behind it, bytes are their tag.
     const name = (_, v) => v?.bytes ? v.bytes.slice(1) : typeof v?.$ === "number" ? { $: keys[v.$] } : v;
     JSON.stringify(next.calls, (_, v) => { v?.text?.forEach(source); return v; });
-    [sheet.width, sheet.height] = next.size; // Also clears the last picture.
+    if (next.hide) { sheet.style.cssText = "visibility:hidden"; placed = undefined; }
     owner.pushErrorScope("validation");
     let failure;
     try {
@@ -186,7 +187,7 @@ function createStage(sheet, api, id, bytes, send) {
   }
   function step() {
     if (busy) return;
-    const next = take(api.gpu_plan_size(id), api.gpu_plan);
+    const next = take(api.gpu_plan_size(id, devicePixelRatio), api.gpu_plan);
     if (next) {
       const owner = device;
       busy = true;
@@ -202,7 +203,16 @@ function createStage(sheet, api, id, bytes, send) {
       sheet.style.cssText = now.place ? `left:${x}px;top:${y}px;width:${w}px;height:${h}px;clip-path:inset(${clip.map(v => `${v}px`).join(" ")})` : "visibility:hidden";
     }
     for (const [call, offset, ...slot] of now.write ?? []) device.queue.writeBuffer(made(plan.results, call), offset, load(slot));
-    if (now.run?.length) device.queue.submit([encode(now.run.map(i => made(plan.linked, i)))]);
+    if (now.run?.length) {
+      // Sized with the first frame, so the old picture stays up until there is a new one.
+      if (sheet.width !== plan.size[0] || sheet.height !== plan.size[1]) [sheet.width, sheet.height] = plan.size;
+      const from = performance.now(), queue = device.queue;
+      queue.submit([encode(now.run.map(i => made(plan.linked, i)))]);
+      if (api.gpu_time && !timing) {
+        timing = true;
+        queue.onSubmittedWorkDone().then(() => { if (!closed) api.gpu_time(id, performance.now() - from); }).catch(() => {}).finally(() => { timing = false; });
+      }
+    }
     if (now.read && !reading) {
       reading = true;
       copy(now.read).catch(e => tell(ERROR, e.message)).finally(() => { reading = false; });
