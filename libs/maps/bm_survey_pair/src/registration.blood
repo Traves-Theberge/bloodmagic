@@ -1,0 +1,207 @@
+namespace bm_survey_pair
+
+/// A dated input. Supply a fallback unit code only for a height file that
+/// omits its unit. The coordinate epoch is separate from these dates.
+pub struct Survey {
+    pub source:Source
+    pub date:str
+    pub unit:u32=0
+    pub id:str=""
+}
+
+/// A request identifies the caller's original input, even when the
+/// surveys were supplied in a different order from their acquisition.
+@derive(Copy)
+pub struct Request {
+    pub index:u64
+    pub window:bm_geotiff.Window
+}
+
+/// Plan all intersections before reading any sample blocks. Accept one
+/// complete window at a time and publish only a fully checked series.
+pub struct Registration {
+    priv inputs:Vec<Survey>
+    priv requests:Vec<Request>
+    priv result:Series
+}
+
+pub fn Registration.count(r:Registration) -> u64 {r.requests.len()}
+pub fn Registration.received(r:Registration) -> u64 {r.result.frames.len()}
+
+pub fn Registration.next(r:Registration) -> Option<Request> {
+    if r.received()>=r.count() {return .None}
+    .Some(r.requests[r.received()])
+}
+
+pub fn Registration.plan(move inputs:Vec<Survey>,base:u64,x:u64,y:u64,n:u64,
+                         confirm:bool=false,epoch:Option<f64>=.None) -> Registration fails {Issue} {
+    let count=inputs.len()
+    if count<2 || count>32 {fail Issue.Count}
+    if base>=count {fail Issue.Reference}
+    if epoch is .Some(year) && !(year>=1.0 && year<10000.0) {fail Issue.Epoch}
+    let reference=inputs[base].source
+    let grid=reference.grid(count,x,y,n)?
+    grid.epoch=epoch
+    let dates:Vec<Stamp> = Vec.with_capacity(count)
+    let missing=false
+    let scenes=0u64
+    for i in 0u64..count {
+        let .Some(date)=Stamp.read(inputs[i].date) else {fail Issue.Date}
+        dates.push(move date)
+        let s=inputs[i].source
+        s.validate()?
+        if inputs[i].id.len>128 {fail Issue.Source}
+        if Scene.for_id(inputs[i].id) is .Some(scene) {
+            if scene.date!=inputs[i].date {fail Issue.Date}
+            if s.kind!=.Image {fail Issue.Kind}
+            if scene.epsg!=s.info.epsg {fail Issue.Projection}
+            scenes+=1
+        }
+        if s.info.epsg!=grid.epsg {fail Issue.Projection}
+        if s.kind!=reference.kind {fail Issue.Kind}
+        if s.kind==.Image {continue}
+        if s.info.vertical==0 {missing=true}
+        else if grid.vertical==0 {grid.vertical=s.info.vertical}
+        else if grid.vertical!=s.info.vertical {fail Issue.Datum}
+        let info=s.info
+        let supplied=inputs[i].unit
+        if info.unit==0 {info.unit=supplied}
+        if (supplied!=0 && supplied!=info.unit) || info.metres() is .None {fail Issue.Units}
+        inputs[i].source.info=info
+    }
+    let indices=order(dates)?
+    if missing && !confirm {fail Issue.Confirm}
+    // A comparison can proceed with the operator's confirmation. Keep
+    // the vertical CRS unknown in exports when any input omits it.
+    if missing {grid.vertical=0}
+    let requests:Vec<Request> = Vec.with_capacity(count)
+    let origin=0u64
+    for i in indices {
+        let window=inputs[i].source.window(grid)?
+        if i==base {origin=requests.len()}
+        requests.push(Request {index:i,window})
+    }
+    let kind=reference.kind
+    let code=grid.vertical
+    let datum=if kind==.Image {"RGB"} else if code==0 {"User confirmed"} else if code==5703 {"NAVD88"} else {"EPSG ${code}"}
+    let result=Series {kind,grid:move grid,frames:Vec.with_capacity(count),title:"Field study",local:true,
+        base:origin,detail:if scenes==count {"Sentinel-2 TCI"} else if kind==.Image {"Orthophoto"} else {"Elevation"},credit:"GeoTIFF",
+        datum,low:1000000.0,high: -1000000.0}
+    Registration {inputs:move inputs,requests:move requests,result:move result}
+}
+
+pub fn Registration.accept(mut r:Registration,index:u64,tile:bm_geotiff.Pixels) fails {Issue} {
+    let .Some(job)=r.next() else {fail Issue.Sequence}
+    let w=job.window
+    let v=tile.window
+    if index!=job.index || v.x!=w.x || v.y!=w.y || v.width!=w.width || v.height!=w.height {
+        fail Issue.Sequence
+    }
+    let s=r.inputs[index].source
+    let .Some(stamp)=Stamp.read(r.inputs[index].date) else {fail Issue.Date}
+    let steps=steps(s,r.result.grid,w)?
+    let t=s.info.transform
+    let spacing=std.f64.sqrt(std.f64.abs(t.column.x*t.row.y-t.column.y*t.row.x))
+    let frame=Observation {stamp:move stamp,id:r.inputs[index].id.clone(),spacing,columns:s.width,rows:s.height,
+        source_unit:s.info.unit,source_vertical:s.info.vertical,source_scale:s.info.scale,source_offset:s.info.offset,
+        transform:[t.origin.x,t.column.x,t.row.x,t.origin.y,t.column.y,t.row.y]}
+    let n=r.result.grid.n
+    let stats=if s.kind==.Surface {
+        let .Some(m)=s.info.metres() else {fail Issue.Units}
+        frame.z=Vec.filled(n*n,std.f32.from_bits(0x7fc00000u32))
+        surface(steps,n,tile,m,mut frame.z)?
+    } else {
+        frame.pixels=Vec.filled(4*n*n,0u8)
+        imagery(steps,n,tile,mut frame.pixels)?
+    }
+    if stats.valid==0 {fail Issue.NoSamples}
+    frame.valid=stats.valid
+    r.result.low=std.f64.min(r.result.low,stats.low)
+    r.result.high=std.f64.max(r.result.high,stats.high)
+    r.result.frames.push(move frame)
+}
+
+fn overlap(s:Series,a:u64,b:u64) -> bool {
+    let n=s.grid.n
+    let first=s.frames[a]
+    let last=s.frames[b]
+    if s.kind==.Image {
+        for i in 0u64..(n*n) {
+            if first.pixels[4*i+3]==255 && last.pixels[4*i+3]==255 {return true}
+        }
+    } else {
+        for y in 0u64..(n-1) {
+            for x in 0u64..(n-1) {
+                let i=y*n+x
+                // Same NE–SW diagonal as bm_map_time.SurveyGrid.compare.
+                // A single complete triangle still represents measured area.
+                if present(first,last,i+1) && present(first,last,i+n) &&
+                    (present(first,last,i) || present(first,last,i+n+1)) {return true}
+            }
+        }
+    }
+    false
+}
+
+fn present(a:Observation,b:Observation,k:u64) -> bool {
+    std.f32.is_finite(a.z[k]) && std.f32.is_finite(b.z[k])
+}
+
+pub fn Registration.finish(move r:Registration) -> Series fails {Issue} {
+    if r.received()!=r.count() {fail Issue.Sequence}
+    let base=r.result.base
+    for i in 0u64..r.count() {
+        if i!=base && !overlap(r.result,base,i) {fail Issue.NoOverlap}
+    }
+    let by=r.result.attribution()
+    if by!="" {r.result.credit=move by}
+    move r.result
+}
+
+fn Series.shaped(s:Series,index:u64) -> bool {
+    let .Some(count)=s.grid.samples(s.frames.len()) else {return false}
+    if index>=s.frames.len() {return false}
+    if s.kind==.Surface {return s.frames[index].z.len()==count}
+    s.frames[index].pixels.len()==4*count
+}
+
+/// Prefer the widest time span, falling back to the reference date if
+/// the earliest and latest footprints do not overlap one another.
+pub fn Series.first_pair(s:Series) -> Option<(u64,u64)> {
+    if !s.shaped(0) {return .None}
+    let last=s.frames.len()-1
+    if s.shaped(last) && overlap(s,0,last) {return .Some((0u64,last))}
+    if s.base!=0 && s.base!=last && s.shaped(s.base) && overlap(s,0,s.base) {
+        return .Some((0u64,s.base))
+    }
+    .None
+}
+
+/// Nearest sample to the window centre that was measured on both dates.
+/// Resolve ties from north to south, then west to east.
+pub fn Series.centre(s:Series,a:u64,b:u64) -> Option<(u64,u64)> {
+    if a>=b || !s.shaped(a) || !s.shaped(b) {return .None}
+    let n=s.grid.n
+    let first=s.frames[a]
+    let last=s.frames[b]
+    let best=2*n*n
+    let point:Option<(u64,u64)>=.None
+    let mid=n-1
+    for y in 0u64..n {
+        let dy=if y*2>mid {y*2-mid} else {mid-y*2}
+        if dy*dy>=best {continue}
+        for x in 0u64..n {
+            let dx=if x*2>mid {x*2-mid} else {mid-x*2}
+            let d=dx*dx+dy*dy
+            if d>=best {continue}
+            let k=y*n+x
+            if s.kind==.Surface {
+                if !present(first,last,k) {continue}
+            } else if first.pixels[4*k+3]!=255 || last.pixels[4*k+3]!=255 {continue}
+            point=.Some((x,y))
+            best=d
+            if d==0 {return point}
+        }
+    }
+    point
+}

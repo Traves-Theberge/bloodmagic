@@ -1,0 +1,141 @@
+namespace bm_survey_pair
+
+fn fixture() -> Source {
+    let t=bm_geo.GeoTransform {
+        origin:bm_geo.XY {x:500000.0,y:5100003.0}
+        column:bm_geo.XY {x:1.0,y:0.0}
+        row:bm_geo.XY {x:0.0,y: -1.0}
+    }
+    let info=bm_geotiff.Reference {epsg:32610,transform:t,vertical:5703,unit:9001}
+    Source {kind:.Surface,width:3,height:3,info}
+}
+
+fn surveys(first:Source,last:Source) -> Vec<Survey> {
+    [Survey {source:first,date:"2023-01"},Survey {source:last,date:"2024-01-20"}]
+}
+
+test "rotated height windows register on pixel centres in date order" {
+    let a=fixture()
+    let b=a
+    b.info.transform.origin.x+=3.0
+    b.info.transform.column=bm_geo.XY {x:0.0,y: -1.0}
+    b.info.transform.row=bm_geo.XY {x: -1.0,y:0.0}
+    assert b.limit(2)==0 && a.limit(2)==3
+    let list:Vec<Survey>=[Survey {source:b,date:"2024-01-20"},Survey {source:a,date:"2023-01"}]
+    let r=Registration.plan(move list,1,0,0,3,false,.Some(2020.5))?
+    let .Some(job)=r.next() else {assert false;return}
+    assert job.index==1 && job.window.width==3 && job.window.height==3
+    let first=bm_geotiff.Pixels {window:job.window,heights:[0.0f64,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0]}
+    assert (try r.accept(0,first)) is .Err(.Sequence)
+    r.accept(1,first)?
+    assert r.received()==1
+    let .Some(next)=r.next() else {assert false;return}
+    assert next.index==0
+    let after=bm_geotiff.Pixels {window:next.window,heights:[12.0f64,15.0,18.0,11.0,14.0,17.0,10.0,13.0,16.0]}
+    r.accept(0,after)?
+    assert r.next() is .None
+    let s=r.finish()?
+    assert s.local && s.base==0 && s.grid.epoch==.Some(2020.5)
+    assert s.grid.coordinates(0,0)==.Some((500000.5,5100002.5))
+    assert s.frames[0].stamp.text=="2023-01" && s.frames[1].valid==9
+    assert s.frames[1].transform[1]==0.0 && s.frames[1].spacing==1.0
+    let p=s.compare(0,1,0.0)?
+    for v in p.field {assert v==10.0f32}
+    let .Some(stats)=p.surface else {assert false;return}
+    assert stats.measured_m2==4.0 && stats.net_m3()==.Some(40.0)
+}
+
+test "interpolation honours no-data, zero and the last sample without extrapolating" {
+    let z=[0.0f64,2.0,4.0,6.0]
+    assert height(z,2,2,1.0,1.0)==.Some(3.0)
+    assert height(z,2,2,0.499,0.5) is .None
+    assert height(z,2,2,1.500000001,1.5)==.Some(6.0)
+    z[3]=std.f64.from_bits(0x7ff8000000000000u64)
+    assert height(z,2,2,1.0,1.0) is .None
+    assert height(z,2,2,0.5,0.5)==.Some(0.0)
+    assert height(z,2,2,1.0,0.5)==.Some(1.0)
+    assert height(z,2,2,0.5,1.0)==.Some(2.0)
+}
+
+test "datum, epoch, projection and overlap cannot be inferred from neighbouring dates" {
+    let a=fixture()
+    let b=a
+    b.info.epsg=32611
+    assert (try Registration.plan(surveys(a,b),0,0,0,2)) is .Err(.Projection)
+    b=a
+    b.info.vertical=5773
+    assert (try Registration.plan(surveys(a,b),0,0,0,2,true)) is .Err(.Datum)
+    b.info.vertical=0
+    assert (try Registration.plan(surveys(a,b),0,0,0,2)) is .Err(.Confirm)
+    assert (try Registration.plan(surveys(a,b),0,0,0,2,true,.Some(0.0))) is .Err(.Epoch)
+    b.info.unit=0
+    assert (try Registration.plan(surveys(a,b),0,0,0,2,true)) is .Err(.Units)
+    b=a
+    b.info.transform.origin.x+=100.0
+    assert (try Registration.plan(surveys(a,b),0,0,0,2)) is .Err(.NoOverlap)
+    b=a
+    b.kind=.Image
+    assert (try Registration.plan(surveys(a,b),0,0,0,2)) is .Err(.Kind)
+    assert (try Registration.plan(surveys(a,a),0,2,0,2)) is .Err(.Extent)
+}
+
+test "foot conversion preserves the only common triangle and ignores gaps" {
+    let a=fixture()
+    let b=a
+    b.info.unit=0
+    b.info.vertical=0
+    let pair=surveys(a,b)
+    pair[1].unit=9002
+    let r=Registration.plan(move pair,0,0,0,2,true)?
+    let w=bm_geotiff.Window {x:0,y:0,width:2,height:2}
+    r.accept(0,bm_geotiff.Pixels {window:w,heights:[0.0f64,0.0,0.0,0.0]})?
+    let gap=std.f64.from_bits(0x7ff8000000000000u64)
+    r.accept(1,bm_geotiff.Pixels {window:w,heights:[10.0f64,10.0,10.0,gap]})?
+    let s=r.finish()?
+    assert s.grid.vertical==0 && s.frames[0].source_vertical==5703 && s.frames[1].source_vertical==0
+    assert s.frames[1].source_unit==9002 && s.frames[1].valid==3
+    let p=s.compare(0,1,0.1)?
+    let .Some(stats)=p.surface else {assert false;return}
+    assert stats.measured_m2==0.5 && std.f64.abs(stats.rise_m3-1.524)<0.00001
+}
+
+test "colour samples use containing pixels and fully opaque common coverage" {
+    let a=fixture()
+    a.kind=.Image
+    let r=Registration.plan(surveys(a,a),0,1,1,2)?
+    let w=bm_geotiff.Window {x:1,y:1,width:2,height:2}
+    let before=bm_geotiff.Pixels {window:w,rgba:Vec.filled(16u64,255u8)}
+    let after=bm_geotiff.Pixels {window:w,rgba:Vec.filled(16u64,0u8)}
+    assert (try r.accept(0,after)) is .Err(.NoSamples)
+    assert r.received()==0
+    r.accept(0,before)?
+    after.rgba[3]=255
+    after.rgba[7]=254
+    r.accept(1,after)?
+    let s=r.finish()?
+    assert s.frames[1].valid==1 && !s.classified()
+    let p=s.compare(0,1,4.0)?
+    let .Some(m)=p.image else {assert false;return}
+    assert m.measured==1 && m.mean_distance==255.0
+}
+
+
+test "choose a common pair when the first and last swaths do not meet" {
+    let a=fixture()
+    let list:Vec<Survey>=[
+        Survey {source:a,date:"2020-02-02"},
+        Survey {source:a,date:"2020-02-01"},
+        Survey {source:a,date:"2020-02-03"}
+    ]
+    let r=Registration.plan(move list,0,0,0,3)?
+    let z=std.f64.from_bits(0x7ff8000000000000u64)
+    let .Some(job)=r.next() else {assert false;return}
+    let window=job.window
+    r.accept(1,bm_geotiff.Pixels {window,heights:[1.0f64,1.0,z,1.0,z,z,z,z,z]})?
+    r.accept(0,bm_geotiff.Pixels {window,heights:Vec.filled(9,2.0f64)})?
+    r.accept(2,bm_geotiff.Pixels {window,heights:[z,z,z,z,z,3.0,z,3.0,3.0]})?
+    let s=r.finish()?
+    assert s.first_pair()==.Some((0u64,1u64))
+    assert s.centre(0,1)==.Some((1u64,0u64))
+    assert s.centre(0,2) is .None && s.centre(0,3) is .None
+}

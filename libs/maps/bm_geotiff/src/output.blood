@@ -1,0 +1,176 @@
+namespace bm_geotiff
+
+/// A little-endian GeoTIFF 1.1 grid. The affine transform maps the
+/// upper left pixel corner. Pixel centres are at half-integer offsets.
+@derive(Copy, Show)
+pub struct Output {
+    pub width:u64
+    pub height:u64
+    pub epsg:u32
+    pub transform:bm_geo.GeoTransform
+}
+
+/// Scalar change and index maps remain distinct from absolute elevation.
+@derive(Copy, Eq, Show)
+pub enum Unit {Metres,Degrees,Dimensionless}
+
+struct Header {
+    bytes:Vec<u8>
+    count:u64=0
+}
+
+fn header() -> Header {
+    // Space for up to eighteen tags, the next link and eight-byte padding.
+    let b=Vec.filled(232u64,0u8)
+    b.put_u16_le(0,0x4949u16)
+    b.put_u16_le(2,42u16)
+    b.put_u32_le(4,8u32)
+    Header {bytes:move b}
+}
+
+fn Header.slot(mut h:Header,code:u16,kind:u16,count:u64,width:u64) -> u64 {
+    let at=10+h.count*12
+    h.count+=1
+    h.bytes.put_u16_le(at,code)
+    h.bytes.put_u16_le(at+2,kind)
+    h.bytes.put_u32_le(at+4,count.to_u32())
+    let length=count*width
+    if length<=4 {return at+8}
+    let addr=h.bytes.len()
+    h.bytes.resize_u8(addr+(length+7)/8*8,0u8)
+    h.bytes.put_u32_le(at+8,addr.to_u32())
+    addr
+}
+
+fn Header.long(mut h:Header,code:u16,value:u64) {
+    let at=h.slot(code,4,1,4)
+    h.bytes.put_u32_le(at,value.to_u32())
+}
+
+fn Header.shorts(mut h:Header,code:u16,data:[u16]) {
+    let at=h.slot(code,3,data.len(),2)
+    for i in 0u64..data.len() {h.bytes.put_u16_le(at+i*2,data[i])}
+}
+
+fn Header.doubles(mut h:Header,code:u16,data:[f64]) {
+    let at=h.slot(code,12,data.len(),8)
+    for i in 0u64..data.len() {h.bytes.put_u64_le(at+i*8,data[i].to_bits())}
+}
+
+fn Header.label(mut h:Header,code:u16,value:str) {
+    let n=smaller(value.len,1024)
+    let at=h.slot(code,2,n+1,1)
+    for j in 0u64..n {
+        let b=value.byte(j)
+        h.bytes[at+j]=if b<32 || b>126 {32u8} else {b}
+    }
+}
+
+fn Header.locate(mut h:Header,o:Output,z:bool,vertical:u32) {
+    let t=o.transform
+    let a=t.column.x
+    let b=t.row.x
+    let c=t.column.y
+    let d=t.row.y
+    let x=t.origin.x
+    let y=t.origin.y
+    let rise=if z {1.0f64} else {0.0f64}
+    if b==0.0 && c==0.0 && a>0.0 && d<0.0 {
+        h.doubles(33550,[a,-d,rise])
+        h.doubles(33922,[0.0f64,0.0,0.0,x,y,0.0])
+    } else {
+        h.doubles(34264,[a,b,0.0,x,c,d,0.0,y,0.0,0.0,rise,0.0,0.0,0.0,0.0,1.0])
+    }
+    let model=if o.epsg==4326 {2u16} else {1u16}
+    let crs=if model==2 {2048u16} else {3072u16}
+    let epsg=o.epsg.to_u16()
+    if z && vertical==5703 {
+        h.shorts(34735,[1u16,1,1,5,1024,0,1,model,1025,0,1,1,crs,0,1,epsg,4096,0,1,5703,4099,0,1,9001])
+    } else {
+        h.shorts(34735,[1u16,1,1,3,1024,0,1,model,1025,0,1,1,crs,0,1,epsg])
+    }
+}
+
+fn measurement(name:str) -> bool {
+    if name.len==0 || name.len>64 {return false}
+    for i in 0u64..name.len {
+        let b=name.byte(i)
+        if b>='a' && b<='z' {continue}
+        if i==0 || (b!='_' && (b<'0' || b>'9')) {return false}
+    }
+    true
+}
+
+fn Output.encode(o:Output,values:[f32],rgb:[u8],vertical:u32,name:str,unit:Unit,credit:str) -> Vec<u8> fails {Issue} {
+    if o.width==0 || o.height==0 || o.width>16777216 || o.height>16777216 ||
+        o.width*o.height>16777216 {fail Issue.Size}
+    if o.epsg==0 || o.epsg>=32767 || !o.transform.valid() {fail Issue.Reference}
+    let dem=rgb.len()==0
+    let total=o.width*o.height
+    if (dem && values.len()!=total) || (!dem && rgb.len()!=4*total) {fail Issue.Size}
+    if credit.len>4096 {fail Issue.Field}
+    let desc=if dem {"Elevation (m)"} else {"Rendered map"}
+    if name!="" {
+        if !measurement(name) {fail Issue.Band}
+        desc="BloodMagic analysis | ${name}"
+    }
+    let h=header()
+    let rows=smaller(o.height,larger(1,65536/o.width))
+    let strips=(o.height+rows-1)/rows
+    h.long(256,o.width)
+    h.long(257,o.height)
+    if dem {h.shorts(258,[32u16])} else {h.shorts(258,[8u16,8,8,8])}
+    h.shorts(259,[1u16])
+    h.shorts(262,[if dem {1u16} else {2u16}])
+    h.label(270,"${desc} | ${credit}")
+    let offsets=h.slot(273,4,strips,4)
+    h.shorts(277,[if dem {1u16} else {4u16}])
+    h.long(278,rows)
+    let sizes=h.slot(279,4,strips,4)
+    h.shorts(284,[1u16])
+    h.label(305,"BloodMagic")
+    if dem {h.shorts(339,[3u16])} else {h.shorts(338,[2u16])}
+    h.locate(o,dem,vertical)
+    if dem {
+        let u=match unit {.Metres=>"m",.Degrees=>"degree",.Dimensionless=>"1"}
+        let item=if name=="" {""} else {"<Item name=\"DESCRIPTION\" sample=\"0\" role=\"description\">${name}</Item>"}
+        h.label(42112,"<GDALMetadata>${item}<Item name=\"UNITTYPE\" sample=\"0\" role=\"unittype\">${u}</Item></GDALMetadata>")
+        h.label(42113,"nan")
+    }
+    h.bytes.put_u16_le(8,h.count.to_u16())
+    let head=h.bytes.len()
+    for j in 0u64..strips {
+        let length=4*o.width*smaller(rows,o.height-j*rows)
+        h.bytes.put_u32_le(offsets+j*4,(head+4*j*rows*o.width).to_u32())
+        h.bytes.put_u32_le(sizes+j*4,length.to_u32())
+    }
+    h.bytes.resize_u8(head+4*total,0u8)
+    if dem {
+        for i in 0u64..total {
+            let bits=if std.f32.is_finite(values[i]) {values[i].to_bits()} else {0x7fc00000u32}
+            h.bytes.put_u32_le(head+4*i,bits)
+        }
+    } else {h.bytes.copy_from_slice(head,rgb,0,rgb.len())}
+    move h.bytes
+}
+
+/// Store absolute elevations in metres. A non-finite value is a gap.
+/// NAVD88 (5703) is written only when explicitly supplied.
+pub fn Output.heights(o:Output,z:[f32],vertical:u32=0,credit:str="") -> Vec<u8> fails {Issue} {
+    if vertical!=0 && vertical!=5703 {fail Issue.Reference}
+    o.encode(z,[],vertical,"",.Metres,credit)?
+}
+
+/// Encode straight, interleaved RGBA8 at the original resolution.
+pub fn Output.colour(o:Output,rgba:[u8],credit:str="") -> Vec<u8> fails {Issue} {
+    if rgba.len()==0 {fail Issue.Size}
+    o.encode([],rgba,0,"",.Dimensionless,credit)?
+}
+
+/// Write a named float band without a vertical CRS. The measurement
+/// identifier starts with a lowercase letter and may also contain digits
+/// or underscores. The elevation reader rejects this product.
+pub fn Output.analysis(o:Output,field:[f32],name:str,unit:Unit,credit:str="") -> Vec<u8> fails {Issue} {
+    if !measurement(name) {fail Issue.Band}
+    o.encode(field,[],0,name,unit,credit)?
+}

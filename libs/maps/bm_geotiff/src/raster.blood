@@ -1,0 +1,123 @@
+namespace bm_geotiff
+
+/// Geometry of one resolution. A level above zero is a positioning
+/// aid. Always request level zero for original survey measurements.
+@derive(Copy, Show)
+pub struct Shape {
+    pub width:u64
+    pub height:u64
+    pub masked:bool
+}
+
+@derive(Copy)
+struct Level {
+    data:Image
+    mask:Option<Image>=.None
+}
+
+fn Level.shape(l:Level) -> Shape {
+    Shape {width:l.data.width,height:l.data.height,masked:l.mask is .Some(_)}
+}
+
+/// A validated header, including offsets into the original TIFF.
+/// Independent of transport. A prefix can back subsequent range reads.
+pub struct Raster {
+    pub reference:Reference
+    priv base:Image
+    priv mask:Option<Image>
+    priv levels:Vec<Level>
+    priv length:u64
+    priv prefix:u64
+}
+
+pub fn Raster.width(t:Raster) -> u64 {t.base.width}
+pub fn Raster.height(t:Raster) -> u64 {t.base.height}
+pub fn Raster.elevation(t:Raster) -> bool {t.base.bands==1}
+pub fn Raster.count(t:Raster) -> u64 {1+t.levels.len()}
+
+fn Raster.level(t:Raster,i:u64) -> Option<Level> {
+    if i==0 {return .Some(Level {data:t.base,mask:t.mask})}
+    if i>t.levels.len() {return .None}
+    .Some(t.levels[i-1])
+}
+
+pub fn Raster.shape(t:Raster,i:u64=0) -> Option<Shape> {
+    let l=t.level(i)?
+    .Some(l.shape())
+}
+
+/// World coordinates for a crop. Reduced images cover the base image's
+/// outer edges, including odd dimensions. Use (0.5, 0.5) for the centre
+/// of the first sample and (0, 0) for its upper left corner.
+pub fn Raster.window_transform(t:Raster,w:Window,level:u64=0) -> Option<bm_geo.GeoTransform> {
+    let s=t.shape(level)?
+    if w.width==0 || w.height==0 || !fits(s.width,w.x,w.width) ||
+        !fits(s.height,w.y,w.height) {return .None}
+    let a=t.reference.transform
+    let u=t.width().to_f64()/s.width.to_f64()
+    let v=t.height().to_f64()/s.height.to_f64()
+    let origin=a.world(w.x.to_f64()*u,w.y.to_f64()*v)
+    bm_geo.GeoTransform.from_gdal([origin.x,a.column.x*u,a.row.x*v,origin.y,a.column.y*u,a.row.y*v])
+}
+
+fn same_size(a:Image,b:Image) -> bool {a.width==b.width && a.height==b.height}
+
+fn mask_for(t:Image,masks:[Image]) -> Option<Image> fails {Issue} {
+    let m:Option<Image>=.None
+    for i in 0u64..masks.len() {
+        if !same_size(masks[i],t) {continue}
+        if m is .Some(_) {fail Issue.Directory}
+        m=.Some(masks[i])
+    }
+    m
+}
+
+fn open_raster(raw:[u8],length:u64,with_images:bool) -> Raster fails {Issue} {
+    if length<raw.len() {fail Issue.Bounds}
+    let f=Format.parse(raw)?
+    let first=f.first(raw)
+    let d=f.directory(raw,first)?
+    if d.string(raw,270)?.starts_with("BloodMagic analysis | ") {fail Issue.Band}
+    let base=describe(d,raw,false,with_images)?
+    let info=reference(d,raw,base.bands==1)?
+    let pending:Vec<u64> = []
+    children(d,raw,mut pending)?
+    let seen:Set<u64> = Set.new()
+    let _=seen.insert(first)
+    let masks:Vec<Image> = []
+    let reduced:Vec<Image> = []
+    let i=0u64
+    while i<pending.len() {
+        let at=pending[i]
+        if !seen.insert(at) {fail Issue.Directory}
+        let item=f.directory(raw,at)?
+        children(item,raw,mut pending)?
+        let flags=item.uint(raw,254)?
+        if (flags & 4u64)!=0 {
+            if item.uint(raw,256)?==base.width && item.uint(raw,257)?==base.height {
+                masks.push(describe(item,raw,true)?)
+            } else if with_images && (try describe(item,raw,true)) is .Ok(m) {
+                masks.push(m)
+            }
+        } else if with_images && (flags & 1u64)!=0 && (try describe(item,raw,false,true)) is .Ok(level) {
+            if (level.bands==1)==(base.bands==1) && level.width<=base.width && level.height<=base.height &&
+                !same_size(base,level) {reduced.push(level)}
+        }
+        i+=1
+    }
+    let mask=mask_for(base,masks)?
+    let levels:Vec<Level> = []
+    for j in 0u64..reduced.len() {
+        let m=mask_for(reduced[j],masks)?
+        if mask is .Some(_) && m is .None {continue}
+        levels.push(Level {data:reduced[j],mask:m})
+    }
+    Raster {reference:info,base,mask,levels:move levels,length,prefix:raw.len()}
+}
+
+/// Read the base image, optional masks and reduced images from the
+/// directories. Supply the complete local file, or its prefix containing
+/// all directories and tag values with the known byte length of the file.
+pub fn raster(raw:[u8],length:u64=0) -> Raster fails {Issue} {
+    open_raster(raw,if length==0 {raw.len()} else {length},true)?
+}
