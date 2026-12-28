@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lens
+
+// Correction by damped least squares: small changes of the curvatures and air gaps that shrink the
+// spots while the focal length stays. The same method lens designers have used since the 1960s.
+
+/// Holds the damping between steps, so that a page can take one step in each frame.
+pub struct Solver {
+    /// The focal length to keep.
+    pub focal: f64
+    pub distance: f64
+    priv damp: f64 = 1.0
+    /// Root mean square error after the last step.
+    pub error: f64 = 0.0
+    /// Steps in a row that gained almost nothing.
+    pub idle: u64 = 0u64
+}
+
+pub fn Solver.new(l: Lens, focal: f64, distance: f64) -> Solver {
+    let s = Solver { focal, distance }
+    s.error = size_of(errors(l, focal, distance))
+    move s
+}
+
+/// Film heights that count, as shares of the half diagonal, with their weights.
+const FIELDS: [(f64, f64); 3] = [(0.0, 1.0), (0.45, 0.7), (0.78, 0.45)]
+/// Half of the iris. The other half mirrors it.
+const POINTS: [(f64, f64); 7] = [(0.9, 0.0), (0.5, 0.0), (-0.5, 0.0), (-0.9, 0.0), (0.0, 0.9), (0.0, 0.5), (0.6, 0.6)]
+
+/// What is wrong with a lens: transverse errors from the chief ray in millimetres, then how far
+/// the focal length and the spaces are from what they should be.
+fn errors(l: Lens, focal: f64, distance: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(140)
+    let b = l.bench(distance)
+    let open = b.trains[1].faces[b.trains[1].iris].reach
+    let film = b.trains[1].film
+    for (share, weight) in FIELDS {
+        let spot = b.spot(share * l.frame)
+        let chief: Option<Ray> = if spot is .Some(s) { b.aim(s, Pupil { y: 0.0, z: 0.0 }) } else { .None }
+        let middle = 0.0
+        if chief is .Some(c) {
+            let r = c
+            if b.trains[1].through(mut r, false) == .Through { middle = r.to(film).y }
+        }
+        for (py, pz) in POINTS {
+            let start: Option<Ray> = if spot is .Some(s) { b.aim(s, Pupil { y: py * open, z: pz * open }) } else { .None }
+            for w in 0u64..3u64 {
+                // A ray that fails counts as a large, steady error.
+                let e = (0.6f64, 0.6f64)
+                if start is .Some(c) {
+                    let r = c
+                    if b.trains[w].through(mut r, false) == .Through {
+                        let q = r.to(film)
+                        e = (q.y - middle, q.z)
+                    }
+                }
+                out.push(weight * e.0)
+                out.push(weight * e.1)
+            }
+        }
+    }
+    out.push((b.order.focal / focal - 1.0) * 6.0)
+    for i in 0u64..l.surfaces.len() - 1u64 {
+        let least = if l.surfaces[i].glass.is_some() { 0.8 } else { 0.12 }
+        out.push(std.f64.max(least - l.space(i), 0.0) * 2.0)
+    }
+    move out
+}
+
+fn size_of(e: [f64]) -> f64 {
+    let sum = 0.0
+    for x in e { sum += x * x }
+    (sum / e.len.to_f64()).sqrt()
+}
+
+/// Things that may change: curvatures as sag at the rim, air gaps, and the film.
+enum Knob { Curve(u64), Gap(u64), Film }
+
+fn Lens.knobs(l: Lens) -> Vec<Knob> {
+    let out: Vec<Knob> = []
+    for i in 0u64..l.surfaces.len() {
+        let s = l.surfaces[i]
+        if !s.iris { out.push(.Curve(i)) }
+        if s.glass.is_none() && i + 1u64 < l.surfaces.len() { out.push(.Gap(i)) }
+    }
+    out.push(.Film)
+    move out
+}
+
+fn Lens.turn(mut l: Lens, k: Knob, by: f64) {
+    match k {
+        .Curve(i) => {
+            let r = l.surfaces[i].reach
+            l.surfaces[i].curve = std.f64.clamp(l.surfaces[i].curve + 2.0 * by / (r * r), -0.96 / r, 0.96 / r)
+        }
+        .Gap(i) => { l.surfaces[i].gap += by }
+        .Film => { l.film += by }
+    }
+}
+
+/// Solve `m x = v` for a symmetric positive matrix in place, row by row. False if it is singular.
+fn cholesky(mut m: [f64], mut v: [f64], n: u64) -> bool {
+    for i in 0u64..n {
+        for j in 0u64..i + 1u64 {
+            let s = m[i * n + j]
+            for k in 0u64..j { s -= m[i * n + k] * m[j * n + k] }
+            if i == j {
+                if s <= 0.0 { return false }
+                m[i * n + i] = s.sqrt()
+            } else { m[i * n + j] = s / m[j * n + j] }
+        }
+    }
+    for i in 0u64..n {
+        for k in 0u64..i { v[i] -= m[i * n + k] * v[k] }
+        v[i] /= m[i * n + i]
+    }
+    for q in 0u64..n {
+        let i = n - 1u64 - q
+        for k in i + 1u64..n { v[i] -= m[k * n + i] * v[k] }
+        v[i] /= m[i * n + i]
+    }
+    true
+}
+
+/// One damped step. The lens only changes if it gets better, so the error never grows. Returns
+/// false once more steps would not help.
+pub fn Solver.step(mut s: Solver, mut l: Lens) -> bool {
+    let knobs = l.knobs()
+    let n = knobs.len()
+    let now = errors(l, s.focal, s.distance)
+    let start = size_of(now)
+    let slopes: Vec<Vec<f64>> = Vec.with_capacity(n)
+    let h = 1e-5
+    for k in knobs {
+        let q = l.clone()
+        q.turn(k, h)
+        let e = errors(q, s.focal, s.distance)
+        for i in 0u64..e.len() { e[i] = (e[i] - now[i]) / h }
+        slopes.push(move e)
+    }
+    let square: Vec<f64> = Vec.filled(n * n, 0.0)
+    let right: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0u64..n {
+        for j in 0u64..i + 1u64 {
+            let sum = 0.0
+            for q in 0u64..now.len() { sum += slopes[i][q] * slopes[j][q] }
+            square[i * n + j] = sum
+        }
+        for q in 0u64..now.len() { right[i] -= slopes[i][q] * now[q] }
+    }
+    for _ in 0u64..9u64 {
+        let m = square.clone()
+        let v = right.clone()
+        for i in 0u64..n { m[i * n + i] += s.damp * (square[i * n + i] + 0.02) }
+        if cholesky(mut m[..], mut v[..], n) {
+            let q = l.clone()
+            // Glass moves by at most half a millimetre in one step.
+            let most = 0.0
+            for x in v { most = std.f64.max(most, std.f64.abs(x)) }
+            let part = if most > 0.5 { 0.5 / most } else { 1.0 }
+            for i in 0u64..n { q.turn(knobs[i], v[i] * part) }
+            let error = size_of(errors(q, s.focal, s.distance))
+            if error < start && q.sound() {
+                s.idle = if error > start * 0.9985 { s.idle + 1u64 } else { 0u64 }
+                s.error = error
+                s.damp = std.f64.max(s.damp * 0.3, 1e-7)
+                l = move q
+                return s.idle < 6u64
+            }
+        }
+        s.damp = std.f64.min(s.damp * 6.0, 1e6)
+    }
+    s.error = start
+    false
+}
+
+/// No surface touches the next one.
+pub fn Lens.sound(l: Lens) -> bool {
+    for i in 0u64..l.surfaces.len() - 1u64 { if l.space(i) <= 0.02 { return false } }
+    l.film > 2.0
+}

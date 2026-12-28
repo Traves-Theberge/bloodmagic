@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lens
+
+fn near(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "glasses reproduce their catalogue index and Abbe number" {
+    // nd and Vd as the makers print them.
+    let book: [(Glass, f64, f64); 12] = [(.NBk7, 1.5168, 64.17), (.NSk16, 1.62041, 60.32), (.F2, 1.62004, 36.37), (.F5, 1.60342, 38.03),
+        (.NBaf10, 1.67003, 47.11), (.Sf15, 1.69895, 30.07), (.NLaf3, 1.717, 47.96), (.Sf5, 1.6727, 32.21), (.Sf6, 1.80518, 25.43),
+        (.NKzfs5, 1.65412, 39.7), (.KLak11, 1.6583, 57.3), (.Sk18, 1.63854, 55.48)]
+    for row in book {
+        assert near(row.0.index(LINE_D), row.1, 0.00001)
+        assert near(row.0.abbe(), row.2, 0.02)
+    }
+}
+
+test "the shader's three-term index stays within 0.00008 from 0.45 to 0.65" {
+    for g in GLASSES {
+        let k = g.quick()
+        for i in 0u64..21u64 {
+            let w = 0.45 + 0.01 * i.to_f64()
+            assert near(k[0] + k[1] / (w * w) + k[2] / (w * w * w * w), g.index(w), 0.00008)
+        }
+    }
+}
+
+test "Snell's law holds at a tilted interface and light past the critical angle is refused" {
+    let n = Glass.NBk7.index(LINE_D)
+    for i in 0u64..9u64 {
+        let a = 0.17 * i.to_f64()
+        let .Some(d) = refract([std.f64.cos(a), std.f64.sin(a), 0.0], [-1.0, 0.0, 0.0], 1.0 / n) else { assert false; return }
+        assert near(std.f64.sin(a), n * d[1], 1e-14)
+        assert near(d[0] * d[0] + d[1] * d[1] + d[2] * d[2], 1.0, 1e-14)
+    }
+    let edge = std.f64.asin(1.0 / n)
+    assert refract([std.f64.cos(edge - 0.001), std.f64.sin(edge - 0.001), 0.0], [-1.0, 0.0, 0.0], n).is_some()
+    assert refract([std.f64.cos(edge + 0.001), std.f64.sin(edge + 0.001), 0.0], [-1.0, 0.0, 0.0], n).is_none()
+}
+
+fn pair(a: f64, b: f64, thick: f64) -> Lens {
+    Lens { name: "", source: "", film: 100.0, open: 5.0, surfaces: [
+        Surface { curve: a, gap: thick, glass: .Some(.NBk7), reach: 5.0 }, Surface { curve: b, gap: 0.0, reach: 5.0 },
+        Surface { curve: 0.0, gap: 0.0, reach: 5.0, iris: true }] }
+}
+
+test "one element agrees with the lensmaker's equation, thick and thin" {
+    let n = Glass.NBk7.index(LINE_D)
+    for (a, b) in [(0.02f64, -0.013f64), (0.03, 0.011), (-0.02, 0.017)] {
+        for t in [1e-9f64, 4.0, 11.0] {
+            let o = pair(a, b, t).train(LINE_D).order()
+            let p = (n - 1.0) * (a - b + (n - 1.0) * t * a * b / n)
+            assert near(o.focal * p, 1.0, 1e-12)
+            assert near(o.back, o.focal * (1.0 - (n - 1.0) * t * a / n), 1e-9)
+        }
+    }
+}
+
+test "real rays close to the axis land on the first-order focus" {
+    for l in [double_gauss(), triplet(), fisheye(), singlet()] {
+        let t = l.train(LINE_D)
+        let o = t.order()
+        let r = Ray { x: -5.0, y: 0.001, z: 0.0, dx: 1.0, dy: 0.0, dz: 0.0 }
+        assert t.through(mut r) == .Through
+        assert near(-0.001 * r.dx / r.dy, o.focal, o.focal * 1e-6)
+        assert near(r.to(t.faces[t.faces.len() - 1].x + o.back).y, 0.0, 1e-8)
+    }
+}
+
+test "published lenses have their published focal lengths and apertures" {
+    // The triplet's file is solved for 50 mm at 0.55 um and an entrance pupil of 10 mm at f/5.
+    assert near(triplet().train(0.55).order().focal, 50.0, 0.001)
+    let g = double_gauss().train(LINE_D).order()
+    assert near(g.focal, 50.0, 0.5)
+    assert near(g.stop_number(), 2.0, 0.05)
+    let f = fisheye().train(LINE_D).order()
+    assert near(f.focal, 16.0, 0.3)
+    assert near(f.stop_number(), 4.0, 0.15)
+    assert near(singlet().train(LINE_D).order().focal, 50.0, 1e-6)
+}
+
+test "a ray that is sent back retraces its path" {
+    for l in [double_gauss(), triplet(), fisheye()] {
+        let t = l.train(0.5)
+        let r = Ray.towards(-60.0, 1.0, -3.0, 0.0, 0.5, 0.8)
+        assert t.through(mut r, false) == .Through
+        let b = Ray { dx: -r.dx, dy: -r.dy, dz: -r.dz, ..r.to(r.x + 7.0) }
+        assert t.through(mut b, false) == .Through
+        let home = b.to(-60.0)
+        assert near(home.y, 1.0, 1e-9) && near(home.z, -3.0, 1e-9)
+    }
+}
+
+test "rays stop at the blades, at the rim and at total reflection" {
+    let l = double_gauss()
+    l.open = 2.0
+    let t = l.train(LINE_D)
+    let r = Ray { x: -5.0, y: 8.0, z: 0.0, dx: 1.0, dy: 0.0, dz: 0.0 }
+    assert t.through(mut r) == .Blades
+    assert near(r.x, l.at(l.iris()), 1e-12)
+    let q = Ray { x: -5.0, y: 13.0, z: 0.0, dx: 1.0, dy: 0.0, dz: 0.0 }
+    assert t.through(mut q) == .Rim
+    // From inside a hemisphere of glass, 0.8 of the radius out, light cannot leave.
+    let dome = Face { x: 10.0, curve: -0.1, reach: 10.0, before: 1.5168, after: 1.0, iris: false }
+    let s = Ray { x: 0.0, y: 8.0, z: 0.0, dx: 1.0, dy: 0.0, dz: 0.0 }
+    assert dome.cross(mut s, true) == .Reflected
+}
+
+test "moving and bending glass never pushes surfaces through each other" {
+    let all = [double_gauss(), triplet(), fisheye(), singlet()]
+    for l in mut all {
+        for e in l.elements() {
+            let end = l.end()
+            let _ = l.shift(e.at, 50.0)
+            let _ = l.shift(e.at, -90.0)
+            l.bend(e.at, 0.4)
+            l.bend(e.at + 1, 0.4)
+            l.bend(e.at, -0.4)
+            for i in 0u64..l.surfaces.len() - 1u64 { assert l.space(i) > 0.0 }
+            assert near(l.end(), end, 1e-9)
+        }
+    }
+}
