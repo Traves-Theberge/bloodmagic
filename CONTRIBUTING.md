@@ -60,6 +60,8 @@ blood test $(blood run bm_catalog.main -- --shard 1/12) --all-reaching --timeout
 
 The full suite takes about half an hour.
 
+Before a release, commit and run `blood run bm_catalog.main -- --installs`. It checks a new project that uses every library, and takes about nine minutes.
+
 - Never loosen a tolerance or golden value to make a test pass. Find out why it moved.
 - `docs/api` and `docs/storybook/catalog.js` are generated. Do not edit them by hand.
 - When an ABI version changes, update the tests and labels of everything that reports it.
