@@ -1,0 +1,82 @@
+namespace bm_plan_history
+
+/// Plan before reading source documents. After next() gives a source index,
+/// supply that file's bytes. Only one decoded drawing is needed at a time.
+pub struct Registration {
+    priv history:History
+    priv index:Index
+    priv step:u64=0
+    priv budget:u64=BUDGET
+    priv valid:bool=true
+}
+
+/// Set confirmed once the caller has checked origins, axes and named floors.
+/// Timestamps order the input. A month overlaps any day in that month.
+pub fn Registration.plan(dates:[str],confirmed:bool) -> Registration fails {Issue} {
+    if !confirmed {fail Issue.Confirm}
+    if dates.len()<2 || dates.len()>32 {fail Issue.Count}
+    let stamps:Vec<bm_survey_pair.Stamp>=[]
+    for date in dates {
+        let .Some(stamp)=bm_survey_pair.Stamp.read(date) else {fail Issue.Date}
+        stamps.push(move stamp)
+    }
+    let .Ok(order)=try bm_survey_pair.order(stamps) else {fail Issue.Overlap}
+    let h=History {}
+    for i in order {h.frames.push(Frame {date:stamps[i].text.clone(),source:i})}
+    Registration {history:move h,index:index_for([])}
+}
+
+pub fn Registration.next(r:Registration) -> Option<u64> {
+    if !r.valid || r.step>=r.history.frames.len() {return .None}
+    .Some(r.history.frames[r.step].source)
+}
+
+pub fn Registration.received(r:Registration) -> u64 {r.step}
+
+fn unpack(raw:[u8],limit:u64) -> Vec<u8> fails {Issue} {
+    if raw.len()>limit {fail Issue.Size}
+    let .Ok(data)=try std.compress.gzip.decompress(raw,limit) else {fail Issue.Project}
+    if data.len()>limit {fail Issue.Size}
+    move data
+}
+
+fn compressed(raw:[u8]) -> bool {raw.len()>=2 && raw[0]==31 && raw[1]==139}
+
+fn load_project(raw:[u8]) -> bm_blueprint.Building fails {Issue} {
+    // The caller accounts for one outer gzip stream. Do not recursively
+    // decode an embedded archive as another project.
+    if compressed(raw) {fail Issue.Project}
+    let .Ok(scene)=try bm_blueprint.load_all_layers(raw) else {fail Issue.Project}
+    for l in scene.levels {if !l.calibrated {fail Issue.Calibration}}
+    move scene
+}
+
+fn Registration.add(mut r:Registration,raw:[u8],cost:u64) fails {Issue} {
+    let scene=load_project(raw)?
+    if r.step==0 {r.index=index_for(raw)}
+    // A merge may fail part way through a floor. Never publish a partial
+    // history or resume writing to a half-recorded date.
+    r.valid=false
+    observe(mut r.history,mut r.index,scene,r.step)?
+    r.budget-=cost
+    r.step+=1
+    r.valid=true
+}
+
+/// Accept JSON or a gzip export. Charge the larger of encoded and decoded
+/// lengths against the 96 MiB series budget.
+pub fn Registration.accept(mut r:Registration,source:u64,raw:[u8]) fails {Issue} {
+    if r.next()!=.Some(source) {fail Issue.Sequence}
+    if raw.len()>r.budget {fail Issue.Size}
+    if compressed(raw) {
+        let data=unpack(raw,r.budget)?
+        r.add(data,if raw.len()>data.len() {raw.len()} else {data.len()})?
+    } else {r.add(raw,raw.len())?}
+}
+
+pub fn Registration.finish(move r:Registration) -> History fails {Issue} {
+    if !r.valid || r.step!=r.history.frames.len() {fail Issue.Sequence}
+    r.history.arrange()
+    r.history.measure()?
+    move r.history
+}
