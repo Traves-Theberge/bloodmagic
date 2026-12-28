@@ -1,0 +1,1000 @@
+// SPDX-License-Identifier: MIT
+namespace bm_vtracer
+
+/// Maximum number of layers accepted by `render_layered_svg` and `render_layered_dxf`.
+pub const MAX_LAYERS: u64 = 64u64
+/// Maximum total vertices permitted across all layers in a layered export.
+pub const MAX_TOTAL_VERTICES: u64 = 131072u64
+/// Maximum UTF-8 byte length permitted for SVG text/style attributes.
+pub const MAX_ATTR_BYTES: u64 = 128u64
+/// Maximum ASCII byte length permitted for SVG layer IDs.
+pub const MAX_LAYER_NAME_BYTES: u64 = 64u64
+/// Maximum ASCII byte length permitted for uppercase DXF table layer names.
+pub const MAX_DXF_LAYER_NAME_BYTES: u64 = 31u64
+
+priv const EXT_FNV1A64_OFFSET: u64 = 14695981039346656037u64
+priv const EXT_FNV1A64_PRIME: u64 = 1099511628211u64
+priv const EXT_DEGEN_AREA_EPS: f64 = 1.0e-9f64
+priv const EXT_DEGEN_SPAN_EPS: f64 = 1.0e-9f64
+priv const EXT_DUP_DIST_SQ_EPS: f64 = 1.0e-24f64
+priv const EXT_CROSS_TOL: f64 = 1.0e-12f64
+priv const EXT_MAX_INTERSECT_VERTS: u64 = 512u64
+
+priv const EXT_B_TAB: u8 = 9u8
+priv const EXT_B_COLON: u8 = 58u8
+priv const EXT_B_SLASH: u8 = 47u8
+priv const EXT_B_BSLASH: u8 = 92u8
+priv const EXT_B_UPPER_A: u8 = 65u8
+priv const EXT_B_UPPER_Z: u8 = 90u8
+priv const EXT_B_LOWER_A: u8 = 97u8
+priv const EXT_B_LOWER_Z: u8 = 122u8
+priv const EXT_B_UNDERSCORE: u8 = 95u8
+priv const EXT_B_HASH: u8 = 35u8
+priv const EXT_B_LPAREN: u8 = 40u8
+priv const EXT_B_RPAREN: u8 = 41u8
+priv const EXT_B_COMMA: u8 = 44u8
+priv const EXT_B_PERCENT: u8 = 37u8
+priv const EXT_B_NINE: u8 = 57u8
+priv const EXT_B_LBRACKET: u8 = 91u8
+priv const EXT_B_SEMI: u8 = 59u8
+priv const EXT_B_EQ: u8 = 61u8
+priv const EXT_I64_MIN_MAG: u64 = 9223372036854775808u64
+
+@derive(Copy)
+priv struct BBox2 {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+/// Result of auditing and repairing outer-vs-hole contour winding.
+pub struct WindingAuditResult {
+    pub contours: Vec<Contour>,
+    pub outer_count: u64,
+    pub hole_count: u64,
+    pub reversed_count: u64,
+    pub relabeled_count: u64,
+    pub net_area: f64,
+}
+
+/// Specification for one bounded layer group in `render_layered_svg`.
+pub struct SvgLayerSpec {
+    pub id: str,
+    pub label: str,
+    pub z_index: i64,
+    pub fill: str,
+    pub stroke: str,
+    pub stroke_width: f64,
+    pub opacity: f64,
+    pub fill_rule: str,
+    pub contours: Vec<Contour>,
+}
+
+/// Deterministic output and FNV-1a digest returned by `render_layered_svg`.
+pub struct LayeredSvgOutput {
+    pub svg: str,
+    pub digest_fnv1a64: u64,
+    pub digest_hex: str,
+    pub layer_count: u64,
+    pub contour_count: u64,
+    pub vertex_count: u64,
+}
+
+/// Specification for one bounded CAD layer in `render_layered_dxf`.
+pub struct DxfLayerSpec {
+    pub name: str,
+    pub color_index: u8,
+    pub z_index: i64,
+    pub contours: Vec<Contour>,
+}
+
+/// Deterministic output and FNV-1a digest returned by `render_layered_dxf`.
+pub struct LayeredDxfOutput {
+    pub dxf: str,
+    pub digest_fnv1a64: u64,
+    pub digest_hex: str,
+    pub layer_count: u64,
+    pub polyline_count: u64,
+    pub vertex_count: u64,
+}
+
+priv fn ext_clone_contours(src: Vec<Contour>) -> Vec<Contour> {
+    let out: Vec<Contour> = Vec.with_capacity<Contour>(src.len())
+    for i in 0u64..src.len() {
+        let c = src[i]
+        out.push(Contour {
+            points: clone_points(c.points),
+            winding: c.winding,
+            signed_area: c.signed_area,
+            area: c.area,
+        })
+    }
+    out
+}
+
+/// Returns a default `SvgLayerSpec` with `id` and `contours`.
+pub fn SvgLayerSpec.default(id: str, contours: Vec<Contour>) -> SvgLayerSpec {
+    SvgLayerSpec {
+        id: id.clone(),
+        label: "",
+        z_index: 0i64,
+        fill: "#000000",
+        stroke: "none",
+        stroke_width: 0.0f64,
+        opacity: 1.0f64,
+        fill_rule: "evenodd",
+        contours: ext_clone_contours(contours),
+    }
+}
+
+/// Returns a default `DxfLayerSpec` with ACI color 7 (white/black).
+pub fn DxfLayerSpec.default(name: str, contours: Vec<Contour>) -> DxfLayerSpec {
+    DxfLayerSpec {
+        name: name.clone(),
+        color_index: 7u8,
+        z_index: 0i64,
+        contours: ext_clone_contours(contours),
+    }
+}
+
+priv fn ext_u64_wrap_mul(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xffffffffu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xffffffffu64
+    let b1 = b >> 32u64
+    let p0 = a0 * b0
+    let cross = ((a0 * b1) & 0xffffffffu64) + ((a1 * b0) & 0xffffffffu64)
+    let hi = ((p0 >> 32u64) + cross) & 0xffffffffu64
+    (hi << 32u64) | (p0 & 0xffffffffu64)
+}
+
+/// Computes the 64-bit FNV-1a digest over the UTF-8 bytes of `s`.
+pub fn fnv1a64_str(s: str) -> u64 {
+    let h = EXT_FNV1A64_OFFSET
+    for i in 0u64..s.len() {
+        h = ext_u64_wrap_mul(h ^ s.byte(i).to_u64(), EXT_FNV1A64_PRIME)
+    }
+    h
+}
+
+/// Returns the lowercase 16-hex-character FNV-1a 64-bit digest of `s`.
+pub fn fnv1a64_hex(s: str) -> Result<str, VtracerError> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_hex(fnv1a64_str(s), 16u64, .Lower)
+    bytes_to_str(out)
+}
+
+priv fn ext_u64_hex(v: u64) -> Result<str, VtracerError> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_hex(v, 16u64, .Lower)
+    bytes_to_str(out)
+}
+
+priv fn ext_to_lower_ascii(b: u8) -> u8 {
+    if b >= EXT_B_UPPER_A && b <= EXT_B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn ext_to_upper_ascii(b: u8) -> u8 {
+    if b >= EXT_B_LOWER_A && b <= EXT_B_LOWER_Z { b - 32u8 } else { b }
+}
+
+priv fn ext_is_ascii_alpha(b: u8) -> bool {
+    (b >= EXT_B_UPPER_A && b <= EXT_B_UPPER_Z) || (b >= EXT_B_LOWER_A && b <= EXT_B_LOWER_Z)
+}
+
+priv fn ext_is_ascii_digit(b: u8) -> bool {
+    b >= B_ZERO && b <= EXT_B_NINE
+}
+
+priv fn ext_is_ascii_alnum(b: u8) -> bool {
+    ext_is_ascii_alpha(b) || ext_is_ascii_digit(b)
+}
+
+priv fn ext_match_ci_at(s: str, pos: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if pos > s.len() || m > s.len() - pos {
+        return false
+    }
+    for i in 0u64..m {
+        if ext_to_lower_ascii(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_contains_ci(s: str, needle_lower: str) -> bool {
+    if needle_lower.len() == 0u64 || needle_lower.len() > s.len() {
+        return false
+    }
+    let limit = s.len() - needle_lower.len() + 1u64
+    for i in 0u64..limit {
+        if ext_match_ci_at(s, i, needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ext_is_path_boundary(b: u8) -> bool {
+    b == B_SPACE || b == EXT_B_TAB || b == B_QUOT || b == B_APOS
+        || b == EXT_B_EQ || b == EXT_B_LPAREN || b == EXT_B_LBRACKET
+        || b == EXT_B_COMMA || b == EXT_B_SEMI || b == EXT_B_COLON
+        || b == B_LT || b == B_GT
+}
+
+priv fn ext_has_host_path(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if i > 0u64 && !ext_is_path_boundary(s.byte(i - 1u64)) {
+            continue
+        }
+        if ext_match_ci_at(s, i, "file://")
+            || ext_match_ci_at(s, i, "~/")
+            || ext_match_ci_at(s, i, "~\\")
+            || ext_match_ci_at(s, i, "\\\\")
+            || ext_match_ci_at(s, i, "/users/")
+            || ext_match_ci_at(s, i, "/home/")
+            || ext_match_ci_at(s, i, "/var/")
+            || ext_match_ci_at(s, i, "/tmp/")
+            || ext_match_ci_at(s, i, "/etc/")
+            || ext_match_ci_at(s, i, "/opt/")
+            || ext_match_ci_at(s, i, "/private/")
+            || ext_match_ci_at(s, i, "/root/")
+            || ext_match_ci_at(s, i, "/volumes/")
+            || ext_match_ci_at(s, i, "/system/")
+            || ext_match_ci_at(s, i, "/library/")
+            || ext_match_ci_at(s, i, "/proc/")
+            || ext_match_ci_at(s, i, "/sys/")
+        {
+            return true
+        }
+        if i + 2u64 < n && ext_is_ascii_alpha(s.byte(i)) && s.byte(i + 1u64) == EXT_B_COLON {
+            let sep = s.byte(i + 2u64)
+            if sep == EXT_B_BSLASH || sep == EXT_B_SLASH {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ext_validate_svg_id(id: str) -> Result<(), VtracerError> {
+    let n = id.len()
+    if n == 0u64 || n > MAX_LAYER_NAME_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    let first = id.byte(0u64)
+    if !ext_is_ascii_alpha(first) && first != EXT_B_UNDERSCORE {
+        return .Err(.InvalidParameter)
+    }
+    for i in 1u64..n {
+        let b = id.byte(i)
+        if !ext_is_ascii_alnum(b) && b != EXT_B_UNDERSCORE && b != B_MINUS {
+            return .Err(.InvalidParameter)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ext_validate_svg_text_attr(s: str) -> Result<(), VtracerError> {
+    if s.len() > MAX_ATTR_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < B_SPACE || b >= B_DEL {
+            return .Err(.InvalidParameter)
+        }
+    }
+    if ext_contains_ci(s, "javascript:")
+        || ext_contains_ci(s, "vbscript:")
+        || ext_contains_ci(s, "data:text/html")
+        || ext_has_host_path(s)
+    {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+priv fn ext_validate_svg_paint(s: str) -> Result<(), VtracerError> {
+    if s.len() > MAX_ATTR_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = ext_is_ascii_alnum(b)
+            || b == EXT_B_HASH
+            || b == EXT_B_LPAREN
+            || b == EXT_B_RPAREN
+            || b == EXT_B_COMMA
+            || b == B_DOT
+            || b == EXT_B_PERCENT
+            || b == B_MINUS
+            || b == B_SPACE
+        if !ok {
+            return .Err(.InvalidParameter)
+        }
+    }
+    if ext_contains_ci(s, "javascript:")
+        || ext_contains_ci(s, "url(")
+        || ext_has_host_path(s)
+    {
+        return .Err(.InvalidParameter)
+    }
+    .Ok(())
+}
+
+priv fn ext_validate_svg_fill_rule(rule: str) -> Result<str, VtracerError> {
+    if rule.len() == 0u64 || rule == "evenodd" {
+        .Ok("evenodd")
+    } else if rule == "nonzero" {
+        .Ok("nonzero")
+    } else {
+        .Err(.InvalidParameter)
+    }
+}
+
+priv fn ext_sanitize_dxf_layer_name(name: str) -> Result<str, VtracerError> {
+    let n = name.len()
+    if n == 0u64 || n > MAX_DXF_LAYER_NAME_BYTES {
+        return .Err(.InvalidParameter)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if !ext_is_ascii_alnum(b) && b != EXT_B_UNDERSCORE && b != B_MINUS {
+            return .Err(.InvalidParameter)
+        }
+        out.push_byte(ext_to_upper_ascii(b))
+    }
+    bytes_to_str(out)
+}
+
+priv fn ext_str_cmp(a: str, b: str) -> i64 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return -1i64
+        }
+        if ba > bb {
+            return 1i64
+        }
+    }
+    if a.len() < b.len() {
+        -1i64
+    } else if a.len() > b.len() {
+        1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn ext_push_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(B_MINUS)
+        let min_v = -9223372036854775807i64 - 1i64
+        let mag = if v == min_v { EXT_I64_MIN_MAG } else { (0i64 - v).to_u64() }
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn ext_orient2d(a: Point2, b: Point2, c: Point2) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn ext_segments_strictly_cross(a: Point2, b: Point2, c: Point2, d: Point2) -> bool {
+    let o1 = ext_orient2d(a, b, c)
+    let o2 = ext_orient2d(a, b, d)
+    let o3 = ext_orient2d(c, d, a)
+    let o4 = ext_orient2d(c, d, b)
+    let opp1 = (o1 > EXT_CROSS_TOL && o2 < 0.0f64 - EXT_CROSS_TOL)
+        || (o1 < 0.0f64 - EXT_CROSS_TOL && o2 > EXT_CROSS_TOL)
+    let opp2 = (o3 > EXT_CROSS_TOL && o4 < 0.0f64 - EXT_CROSS_TOL)
+        || (o3 < 0.0f64 - EXT_CROSS_TOL && o4 > EXT_CROSS_TOL)
+    opp1 && opp2
+}
+
+priv fn ext_validate_contour_ring(points: Vec<Point2>, min_area: f64) -> Result<(f64, BBox2), VtracerError> {
+    let n = points.len()
+    if n < 3u64 {
+        return .Err(.InvalidParameter)
+    }
+    if n > MAX_CONTOUR_VERTICES {
+        return .Err(.CapacityExceeded)
+    }
+    validate_points_finite(points)?
+
+    let p0 = points[0u64]
+    let min_x = p0.x
+    let max_x = p0.x
+    let min_y = p0.y
+    let max_y = p0.y
+    for i in 0u64..n {
+        let p = points[i]
+        let q = points[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let d2 = dx * dx + dy * dy
+        if !std.f64.is_finite(d2) {
+            return .Err(.NonFiniteValue)
+        }
+        if d2 <= EXT_DUP_DIST_SQ_EPS {
+            return .Err(.InvalidParameter)
+        }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+
+    let span_x = max_x - min_x
+    let span_y = max_y - min_y
+    if !std.f64.is_finite(span_x) || !std.f64.is_finite(span_y) {
+        return .Err(.NonFiniteValue)
+    }
+    if span_x <= EXT_DEGEN_SPAN_EPS || span_y <= EXT_DEGEN_SPAN_EPS {
+        return .Err(.InvalidParameter)
+    }
+
+    let sa = signed_polygon_area(points)
+    if !std.f64.is_finite(sa) {
+        return .Err(.NonFiniteValue)
+    }
+    let eff_min = if min_area > EXT_DEGEN_AREA_EPS { min_area } else { EXT_DEGEN_AREA_EPS }
+    if std.f64.abs(sa) <= eff_min {
+        return .Err(.InvalidParameter)
+    }
+
+    if n <= EXT_MAX_INTERSECT_VERTS {
+        for i in 0u64..n {
+            let i_next = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+            let a = points[i]
+            let b = points[i_next]
+            for j in (i + 2u64)..n {
+                if i == 0u64 && j == n - 1u64 {
+                    continue
+                }
+                let j_next = if j + 1u64 < n { j + 1u64 } else { 0u64 }
+                if ext_segments_strictly_cross(a, b, points[j], points[j_next]) {
+                    return .Err(.InvalidParameter)
+                }
+            }
+        }
+    }
+
+    .Ok((sa, BBox2 { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y }))
+}
+
+priv fn ext_point_on_segment(p: Point2, a: Point2, b: Point2) -> bool {
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let max_x = if a.x > b.x { a.x } else { b.x }
+    let min_y = if a.y < b.y { a.y } else { b.y }
+    let max_y = if a.y > b.y { a.y } else { b.y }
+    if p.x < min_x - EXT_CROSS_TOL || p.x > max_x + EXT_CROSS_TOL
+        || p.y < min_y - EXT_CROSS_TOL || p.y > max_y + EXT_CROSS_TOL
+    {
+        return false
+    }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let seg_len = std.f64.sqrt(dx * dx + dy * dy)
+    std.f64.abs(ext_orient2d(a, b, p)) <= EXT_CROSS_TOL * (if seg_len > 1.0f64 { seg_len } else { 1.0f64 })
+}
+
+priv fn ext_point_in_ring(p: Point2, ring: Vec<Point2>) -> i64 {
+    let n = ring.len()
+    let inside = false
+    for i in 0u64..n {
+        let a = ring[i]
+        let b = ring[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        if ext_point_on_segment(p, a, b) {
+            return 0i64
+        }
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_hit = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x_hit {
+                inside = !inside
+            }
+        }
+    }
+    if inside { 1i64 } else { -1i64 }
+}
+
+priv fn ext_contour_contains(
+    outer_pts: Vec<Point2>,
+    outer_bbox: BBox2,
+    outer_area: f64,
+    inner_pts: Vec<Point2>,
+    inner_bbox: BBox2,
+    inner_area: f64,
+) -> bool {
+    if outer_area <= inner_area {
+        return false
+    }
+    if outer_bbox.min_x > inner_bbox.min_x || inner_bbox.max_x > outer_bbox.max_x
+        || outer_bbox.min_y > inner_bbox.min_y || inner_bbox.max_y > outer_bbox.max_y
+    {
+        return false
+    }
+    for i in 0u64..inner_pts.len() {
+        let probe = ext_point_in_ring(inner_pts[i], outer_pts)
+        if probe == 1i64 {
+            return true
+        }
+        if probe == -1i64 {
+            return false
+        }
+    }
+    false
+}
+
+priv fn ext_reverse_points(src: Vec<Point2>) -> Vec<Point2> {
+    let n = src.len()
+    let out: Vec<Point2> = Vec.with_capacity<Point2>(n)
+    for k in 0u64..n {
+        out.push(src[n - 1u64 - k])
+    }
+    out
+}
+
+/// Validates contour geometry and enforces opposing outer-vs-hole winding by nesting depth.
+pub fn audit_and_fix_contour_winding(
+    contours: Vec<Contour>,
+    min_area: f64,
+) -> Result<WindingAuditResult, VtracerError> {
+    if !std.f64.is_finite(min_area) {
+        return .Err(.NonFiniteValue)
+    }
+    if min_area < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    let count = contours.len()
+    if count > MAX_CONTOURS {
+        return .Err(.CapacityExceeded)
+    }
+
+    let areas: Vec<f64> = Vec.with_capacity<f64>(count)
+    let abs_areas: Vec<f64> = Vec.with_capacity<f64>(count)
+    let bboxes: Vec<BBox2> = Vec.with_capacity<BBox2>(count)
+    let total_verts = 0u64
+    for i in 0u64..count {
+        let (sa, bbox) = ext_validate_contour_ring(contours[i].points, min_area)?
+        let vlen = contours[i].points.len()
+        if vlen > MAX_TOTAL_VERTICES - total_verts {
+            return .Err(.CapacityExceeded)
+        }
+        total_verts += vlen
+        areas.push(sa)
+        abs_areas.push(std.f64.abs(sa))
+        bboxes.push(bbox)
+    }
+
+    let fixed: Vec<Contour> = Vec.with_capacity<Contour>(count)
+    let outer_count = 0u64
+    let hole_count = 0u64
+    let reversed_count = 0u64
+    let relabeled_count = 0u64
+    let net_area = 0.0f64
+
+    for i in 0u64..count {
+        let depth = 0u64
+        for j in 0u64..count {
+            if i == j {
+                continue
+            }
+            if ext_contour_contains(
+                contours[j].points,
+                bboxes[j],
+                abs_areas[j],
+                contours[i].points,
+                bboxes[i],
+                abs_areas[i],
+            ) {
+                depth += 1u64
+            }
+        }
+        let expected: ContourWinding = if (depth & 1u64) == 0u64 { .Outer } else { .Hole }
+        let sa = areas[i]
+        let need_rev = match expected {
+            .Outer => sa < 0.0f64,
+            .Hole => sa > 0.0f64,
+        }
+        let oriented = if need_rev {
+            reversed_count += 1u64
+            canonicalize_ring(ext_reverse_points(contours[i].points))
+        } else {
+            canonicalize_ring(contours[i].points)
+        }
+        let final_sa = signed_polygon_area(oriented)
+        if !std.f64.is_finite(final_sa) {
+            return .Err(.NonFiniteValue)
+        }
+        if contours[i].winding != expected {
+            relabeled_count += 1u64
+        }
+        match expected {
+            .Outer => outer_count += 1u64,
+            .Hole => hole_count += 1u64,
+        }
+        net_area += final_sa
+        fixed.push(Contour {
+            points: move oriented,
+            winding: expected,
+            signed_area: final_sa,
+            area: std.f64.abs(final_sa),
+        })
+    }
+
+    if !std.f64.is_finite(net_area) {
+        return .Err(.NonFiniteValue)
+    }
+    .Ok(WindingAuditResult {
+        contours: move fixed,
+        outer_count: outer_count,
+        hole_count: hole_count,
+        reversed_count: reversed_count,
+        relabeled_count: relabeled_count,
+        net_area: net_area,
+    })
+}
+
+priv fn ext_sort_svg_order(layers: Vec<SvgLayerSpec>) -> Vec<u64> {
+    let n = layers.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let key_z = layers[key_idx].z_index
+        let key_id = layers[key_idx].id
+        let pos = i
+        while pos > 0u64 {
+            let prev_idx = order[pos - 1u64]
+            let prev_z = layers[prev_idx].z_index
+            let swap = if prev_z != key_z {
+                prev_z > key_z
+            } else {
+                ext_str_cmp(layers[prev_idx].id, key_id) > 0i64
+            }
+            if !swap {
+                break
+            }
+            order[pos] = prev_idx
+            pos -= 1u64
+        }
+        order[pos] = key_idx
+    }
+    order
+}
+
+/// Renders bounded, deterministically ordered SVG layer groups with strict escaping and FNV-1a digest.
+pub fn render_layered_svg(
+    width: u64,
+    height: u64,
+    layers: Vec<SvgLayerSpec>,
+    opts: SvgOptions,
+) -> Result<LayeredSvgOutput, VtracerError> {
+    let _ = checked_dims(width, height)?
+    if opts.precision > MAX_FLOAT_PRECISION {
+        return .Err(.InvalidParameter)
+    }
+    if !std.f64.is_finite(opts.stroke_width) {
+        return .Err(.NonFiniteValue)
+    }
+    if opts.stroke_width < 0.0f64 {
+        return .Err(.InvalidParameter)
+    }
+    ext_validate_svg_text_attr(opts.title)?
+    ext_validate_svg_paint(opts.background)?
+    ext_validate_svg_paint(opts.fill)?
+    ext_validate_svg_paint(opts.stroke)?
+
+    let layer_n = layers.len()
+    if layer_n > MAX_LAYERS {
+        return .Err(.CapacityExceeded)
+    }
+
+    let total_contours = 0u64
+    let total_vertices = 0u64
+    for i in 0u64..layer_n {
+        let spec = layers[i]
+        ext_validate_svg_id(spec.id)?
+        ext_validate_svg_text_attr(spec.label)?
+        ext_validate_svg_paint(spec.fill)?
+        ext_validate_svg_paint(spec.stroke)?
+        let _ = ext_validate_svg_fill_rule(spec.fill_rule)?
+        if !std.f64.is_finite(spec.stroke_width) || !std.f64.is_finite(spec.opacity) {
+            return .Err(.NonFiniteValue)
+        }
+        if spec.stroke_width < 0.0f64 || spec.opacity < 0.0f64 || spec.opacity > 1.0f64 {
+            return .Err(.InvalidParameter)
+        }
+        for prev in 0u64..i {
+            if layers[prev].id == spec.id {
+                return .Err(.InvalidParameter)
+            }
+        }
+        if spec.contours.len() > MAX_CONTOURS - total_contours {
+            return .Err(.CapacityExceeded)
+        }
+        total_contours += spec.contours.len()
+        for ci in 0u64..spec.contours.len() {
+            let vlen = spec.contours[ci].points.len()
+            if vlen > MAX_TOTAL_VERTICES - total_vertices {
+                return .Err(.CapacityExceeded)
+            }
+            total_vertices += vlen
+        }
+    }
+
+    let order = ext_sort_svg_order(layers)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_u64(width)
+    out.push_str("\" height=\"")
+    out.push_u64(height)
+    out.push_str("\" viewBox=\"0 0 ")
+    out.push_u64(width)
+    out.push_byte(B_SPACE)
+    out.push_u64(height)
+    out.push_str("\">\n")
+
+    if opts.title.len() > 0u64 {
+        out.push_str("  <title>")
+        push_xml_escaped(mut out, opts.title)
+        out.push_str("</title>\n")
+    }
+    if opts.background.len() > 0u64 {
+        out.push_str("  <rect width=\"")
+        out.push_u64(width)
+        out.push_str("\" height=\"")
+        out.push_u64(height)
+        out.push_str("\" fill=\"")
+        push_xml_escaped(mut out, opts.background)
+        out.push_str("\"/>\n")
+    }
+
+    for oi in 0u64..order.len() {
+        let spec = layers[order[oi]]
+        let audited = audit_and_fix_contour_winding(spec.contours, 0.0f64)?
+        let fill_rule = ext_validate_svg_fill_rule(spec.fill_rule)?
+        let fill = if spec.fill.len() > 0u64 {
+            spec.fill
+        } else if opts.fill.len() > 0u64 {
+            opts.fill
+        } else {
+            "none"
+        }
+        let stroke = if spec.stroke.len() > 0u64 { spec.stroke } else { opts.stroke }
+        let stroke_w = if spec.stroke.len() > 0u64 { spec.stroke_width } else { opts.stroke_width }
+
+        out.push_str("  <g id=\"")
+        out.push_str(spec.id)
+        out.push_str("\" data-layer-id=\"")
+        out.push_str(spec.id)
+        if spec.label.len() > 0u64 {
+            out.push_str("\" data-label=\"")
+            push_xml_escaped(mut out, spec.label)
+        }
+        out.push_str("\" data-z=\"")
+        ext_push_i64(mut out, spec.z_index)
+        out.push_str("\" opacity=\"")
+        push_fixed_f64(mut out, spec.opacity, opts.precision)?
+        out.push_str("\">\n")
+
+        if audited.contours.len() > 0u64 {
+            out.push_str("    <path d=\"")
+            for ci in 0u64..audited.contours.len() {
+                if ci > 0u64 {
+                    out.push_byte(B_SPACE)
+                }
+                push_contour_svg_path(mut out, audited.contours[ci], opts.precision, opts.path_mode)?
+                if out.len() > MAX_EXPORT_BYTES {
+                    return .Err(.CapacityExceeded)
+                }
+            }
+            out.push_str("\" fill=\"")
+            push_xml_escaped(mut out, fill)
+            out.push_str("\" fill-rule=\"")
+            out.push_str(fill_rule)
+            out.push_byte(B_QUOT)
+            if stroke.len() > 0u64 && stroke != "none" {
+                out.push_str(" stroke=\"")
+                push_xml_escaped(mut out, stroke)
+                out.push_str("\" stroke-width=\"")
+                push_fixed_f64(mut out, stroke_w, opts.precision)?
+                out.push_byte(B_QUOT)
+            }
+            out.push_str("/>\n")
+        }
+        out.push_str("  </g>\n")
+        if out.len() > MAX_EXPORT_BYTES {
+            return .Err(.CapacityExceeded)
+        }
+    }
+
+    out.push_str("</svg>\n")
+    let svg = bytes_to_str(out)?
+    let digest = fnv1a64_str(svg)
+    let digest_hex = ext_u64_hex(digest)?
+    .Ok(LayeredSvgOutput {
+        svg: svg,
+        digest_fnv1a64: digest,
+        digest_hex: digest_hex,
+        layer_count: layer_n,
+        contour_count: total_contours,
+        vertex_count: total_vertices,
+    })
+}
+
+priv fn ext_sort_dxf_order(layers: Vec<DxfLayerSpec>, upper_names: Vec<str>) -> Vec<u64> {
+    let n = layers.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let key_z = layers[key_idx].z_index
+        let key_name = upper_names[key_idx]
+        let pos = i
+        while pos > 0u64 {
+            let prev_idx = order[pos - 1u64]
+            let prev_z = layers[prev_idx].z_index
+            let swap = if prev_z != key_z {
+                prev_z > key_z
+            } else {
+                ext_str_cmp(upper_names[prev_idx], key_name) > 0i64
+            }
+            if !swap {
+                break
+            }
+            order[pos] = prev_idx
+            pos -= 1u64
+        }
+        order[pos] = key_idx
+    }
+    order
+}
+
+/// Renders bounded, multi-layer millimeter-scaled ASCII DXF (`LWPOLYLINE`) with uppercase layer names.
+pub fn render_layered_dxf(
+    width: u64,
+    height: u64,
+    layers: Vec<DxfLayerSpec>,
+    mm_per_px: f64,
+    precision: u64,
+    y_axis: DxfYAxis,
+) -> Result<LayeredDxfOutput, VtracerError> {
+    let _ = checked_dims(width, height)?
+    if !std.f64.is_finite(mm_per_px) {
+        return .Err(.NonFiniteValue)
+    }
+    if mm_per_px <= 0.0f64 || mm_per_px > MAX_MM_PER_PX {
+        return .Err(.InvalidParameter)
+    }
+    if precision > MAX_FLOAT_PRECISION {
+        return .Err(.InvalidParameter)
+    }
+    let layer_n = layers.len()
+    if layer_n > MAX_LAYERS {
+        return .Err(.CapacityExceeded)
+    }
+
+    let upper_names: Vec<str> = Vec.with_capacity<str>(layer_n)
+    let total_contours = 0u64
+    let total_vertices = 0u64
+    for i in 0u64..layer_n {
+        let spec = layers[i]
+        let upper = ext_sanitize_dxf_layer_name(spec.name)?
+        if spec.color_index == 0u8 {
+            return .Err(.InvalidParameter)
+        }
+        for prev in 0u64..i {
+            if upper_names[prev] == upper {
+                return .Err(.InvalidParameter)
+            }
+        }
+        upper_names.push(upper)
+        if spec.contours.len() > MAX_CONTOURS - total_contours {
+            return .Err(.CapacityExceeded)
+        }
+        total_contours += spec.contours.len()
+        for ci in 0u64..spec.contours.len() {
+            let pts = spec.contours[ci].points
+            let _ = ext_validate_contour_ring(pts, 0.0f64)?
+            if pts.len() > MAX_TOTAL_VERTICES - total_vertices {
+                return .Err(.CapacityExceeded)
+            }
+            total_vertices += pts.len()
+        }
+    }
+
+    let order = ext_sort_dxf_order(layers, upper_names)
+    let w_mm = width.to_f64() * mm_per_px
+    let h_mm = height.to_f64() * mm_per_px
+    let h_px = height.to_f64()
+
+    let out = std.bytes.Bytes.new()
+    push_dxf_group_str(mut out, "0", "SECTION")
+    push_dxf_group_str(mut out, "2", "HEADER")
+    push_dxf_group_str(mut out, "9", "$$ACADVER")
+    push_dxf_group_str(mut out, "1", "AC1015")
+    push_dxf_group_str(mut out, "9", "$$INSUNITS")
+    push_dxf_group_str(mut out, "70", "4")
+    push_dxf_group_str(mut out, "9", "$$MEASUREMENT")
+    push_dxf_group_str(mut out, "70", "1")
+    push_dxf_group_str(mut out, "9", "$$EXTMIN")
+    push_dxf_group_f64(mut out, "10", 0.0f64, precision)?
+    push_dxf_group_f64(mut out, "20", 0.0f64, precision)?
+    push_dxf_group_str(mut out, "9", "$$EXTMAX")
+    push_dxf_group_f64(mut out, "10", w_mm, precision)?
+    push_dxf_group_f64(mut out, "20", h_mm, precision)?
+    push_dxf_group_str(mut out, "0", "ENDSEC")
+
+    push_dxf_group_str(mut out, "0", "SECTION")
+    push_dxf_group_str(mut out, "2", "TABLES")
+    push_dxf_group_str(mut out, "0", "TABLE")
+    push_dxf_group_str(mut out, "2", "LAYER")
+    push_dxf_group_u64(mut out, "70", layer_n)
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        push_dxf_group_str(mut out, "0", "LAYER")
+        push_dxf_group_str(mut out, "2", upper_names[idx])
+        push_dxf_group_str(mut out, "70", "0")
+        push_dxf_group_u64(mut out, "62", layers[idx].color_index.to_u64())
+        push_dxf_group_str(mut out, "6", "CONTINUOUS")
+    }
+    push_dxf_group_str(mut out, "0", "ENDTAB")
+    push_dxf_group_str(mut out, "0", "ENDSEC")
+
+    push_dxf_group_str(mut out, "0", "SECTION")
+    push_dxf_group_str(mut out, "2", "ENTITIES")
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        let spec = layers[idx]
+        let layer_name = upper_names[idx]
+        for ci in 0u64..spec.contours.len() {
+            let pts = spec.contours[ci].points
+            let n = pts.len()
+            push_dxf_group_str(mut out, "0", "LWPOLYLINE")
+            push_dxf_group_str(mut out, "8", layer_name)
+            push_dxf_group_u64(mut out, "90", n)
+            push_dxf_group_str(mut out, "70", "1")
+            for vi in 0u64..n {
+                let p = pts[vi]
+                let x_mm = p.x * mm_per_px
+                let y_mm = match y_axis {
+                    .CadYUp => (h_px - p.y) * mm_per_px,
+                    .ImageYDown => p.y * mm_per_px,
+                }
+                push_dxf_group_f64(mut out, "10", x_mm, precision)?
+                push_dxf_group_f64(mut out, "20", y_mm, precision)?
+            }
+            if out.len() > MAX_EXPORT_BYTES {
+                return .Err(.CapacityExceeded)
+            }
+        }
+    }
+
+    push_dxf_group_str(mut out, "0", "ENDSEC")
+    push_dxf_group_str(mut out, "0", "EOF")
+    let dxf = bytes_to_str(out)?
+    let digest = fnv1a64_str(dxf)
+    let digest_hex = ext_u64_hex(digest)?
+    .Ok(LayeredDxfOutput {
+        dxf: dxf,
+        digest_fnv1a64: digest,
+        digest_hex: digest_hex,
+        layer_count: layer_n,
+        polyline_count: total_contours,
+        vertex_count: total_vertices,
+    })
+}
