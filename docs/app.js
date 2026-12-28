@@ -638,18 +638,18 @@ let frame = deck.lift(a, b, .Frame)`
   {
     id: "film_render",
     cmdId: 53,
-    name: "Film Render Studio",
-    tag: "NLE / SPRINGS / RASTER / CAPTIONS",
-    primitive: "bm_film_timeline + bm_motion_spring + bm_frame_render + bm_subtitle_caption",
-    wasmSize: "24.8 KB",
-    wasmBytes: "25,392 B",
-    gpuMs: "0.72 ms",
-    wgslLines: "29.97 DF NLE + Closed-Form Springs + Live 160x100 RGBA8 Raster + Karaoke VTT",
+    name: "Grading Room",
+    primitive: "bm_grade + bm_film_timeline + bm_gpu_plan",
+    wasmSize: "1.9 MB",
+    wasmBytes: "1.9 MB",
+    wgslLines: "A short film to grade, print and cut",
+    summary: "A short film to grade, print and cut",
+    metrics: [["Shots", "Four, traced live"], ["Export", "CDL, cube, EDL"]],
+    preview: "./covers/film_render.webp",
     href: "./web_film_render/",
-    tagline: "Programmable motion-film engine: SMPTE 29.97 DF/60fps NLE & precomps, analytical springs & Catmull-Rom choreography, live 2D SDF RGBA8 rasterizer w/ FNV-1a locks & broadcast karaoke captions.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.72 ms Metal",
-    code: `// web_film_render — zero-import NLE + Springs + Raster + Captions
-set_mode(2); step_studio(0.016);`
+    tagline: "Grade a short film that is traced as you watch, print it on film stock, and cut it.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test grading_room`
   },
   {
     id: "audio_master",
