@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+namespace bm_stream_md
+
+priv fn ext_test_parse_chunks(doc: str, chunk_size: u64) -> Vec<MdBlock> {
+    let parser = StreamMdParser.new()
+    let n = doc.len()
+    let i = 0u64
+    while i < n {
+        let end = if i + chunk_size <= n { i + chunk_size } else { n }
+        let slice: Vec<u8> = Vec.with_capacity(end - i)
+        for k in i..end {
+            slice.push(doc.byte(k))
+        }
+        let _ = push_bytes(mut parser, slice)
+        i = end
+    }
+    let _ = finish(mut parser)
+    parser.blocks()
+}
+
+priv fn ext_test_has_raw_ctrl_or_del(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+test "ext 1. sanitize_md_url enforces strict allowlist and blocks smuggling" {
+    assert sanitize_md_url("#sec-2") == .Some("#sec-2")
+    assert sanitize_md_url("docs/guide.md") == .Some("docs/guide.md")
+    assert sanitize_md_url("./intro.html?a=1&b=2#top") == .Some("./intro.html?a=1&b=2#top")
+    assert sanitize_md_url("/docs/index.html") == .Some("/docs/index.html")
+    assert sanitize_md_url("https://example.invalid/path?x=1&y=2#frag") == .Some("https://example.invalid/path?x=1&y=2#frag")
+    assert sanitize_md_url("HTTP://example.invalid:8080/ok") == .Some("HTTP://example.invalid:8080/ok")
+    assert sanitize_md_url("MaIlTo:user@example.invalid?subject=hi") == .Some("MaIlTo:user@example.invalid?subject=hi")
+
+    assert sanitize_md_url("") == .None
+    assert sanitize_md_url("#") == .None
+    assert sanitize_md_url("javascript:alert(1)") == .None
+    assert sanitize_md_url("JaVaScRiPt:alert(1)") == .None
+    assert sanitize_md_url("java\tscript:alert(1)") == .None
+    assert sanitize_md_url("java\nscript:alert(1)") == .None
+    assert sanitize_md_url("java\rscript:alert(1)") == .None
+    assert sanitize_md_url("java\x00script:alert(1)") == .None
+    assert sanitize_md_url("java\x7fscript:alert(1)") == .None
+    assert sanitize_md_url("java&#x0a;script:alert(1)") == .None
+    assert sanitize_md_url("&#106;avascript:alert(1)") == .None
+    assert sanitize_md_url("java&NewLine;script:alert(1)") == .None
+    assert sanitize_md_url("javascript&colon;alert(1)") == .None
+    assert sanitize_md_url("vbscript:msgbox(1)") == .None
+    assert sanitize_md_url("data:text/html,hi") == .None
+    assert sanitize_md_url("file:///etc/passwd") == .None
+    assert sanitize_md_url(" //evil.example.invalid") == .None
+    assert sanitize_md_url("//evil.example.invalid/x") == .None
+    assert sanitize_md_url("/\\evil.example.invalid/x") == .None
+    assert sanitize_md_url("a//b") == .None
+    assert sanitize_md_url("../secret") == .None
+    assert sanitize_md_url("a/../b") == .None
+    assert sanitize_md_url("a/%2e%2e/b") == .None
+    assert sanitize_md_url("a/b:c") == .None
+    assert sanitize_md_url(" https://example.invalid") == .None
+    assert sanitize_md_url("https://example.invalid ") == .None
+    assert sanitize_md_url("https://example.invalid/a%00b") == .None
+    assert sanitize_md_url("https://") == .None
+    assert sanitize_md_url("mailto:not-an-address") == .None
+    assert sanitize_md_url("https://user@example.invalid/") == .None
+
+    let big = std.bytes.Bytes.with_capacity(MAX_MD_URL_BYTES + 2u64)
+    big.push_byte(35u8)
+    for _ in 0u64..(MAX_MD_URL_BYTES + 1u64) {
+        big.push_byte(97u8)
+    }
+    let big_url = try { big.to_str()? } catch { std.Malformed { .. } => { assert false; return } }
+    assert sanitize_md_url(big_url) == .None
+}
+
+test "ext 2. chunk invariance (1-byte vs 7-byte vs full) for safe HTML and TOC digest" {
+    let doc = "# Sec [1]\n\nRead [docs](https://example.invalid/doc?a=1&b=2) and [skip](javascript:alert(1)).\n\n## Sec\n\nFoot [^ref-2] and [3].\n\n### Sec\n\n```rust\nlet x = 1;\n```\n"
+    let full = ext_test_parse_chunks(doc, doc.len())
+    let by1 = ext_test_parse_chunks(doc, 1u64)
+    let by7 = ext_test_parse_chunks(doc, 7u64)
+
+    let html_full = match render_safe_stream_html(full) { .Ok(h) => h, .Err(_) => { assert false; "" } }
+    let html_1 = match render_safe_stream_html(by1) { .Ok(h) => h, .Err(_) => { assert false; "" } }
+    let html_7 = match render_safe_stream_html(by7) { .Ok(h) => h, .Err(_) => { assert false; "" } }
+    assert html_full == html_1
+    assert html_full == html_7
+    assert html_full.contains("<h1 id=\"sec-1\">")
+    assert html_full.contains("<h2 id=\"sec\">")
+    assert html_full.contains("<h3 id=\"sec-2\">")
+    assert html_full.contains("<a href=\"https://example.invalid/doc?a=1&amp;b=2\" rel=\"noopener noreferrer\">docs</a>")
+    assert !html_full.contains("javascript:")
+    assert html_full.contains("and skip.")
+
+    let toc_full = match extract_toc_and_citations(full) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let toc_1 = match extract_toc_and_citations(by1) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    let toc_7 = match extract_toc_and_citations(by7) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    assert toc_full.digest_sha256.len() == 64u64
+    assert toc_full.digest_sha256 == toc_1.digest_sha256
+    assert toc_full.digest_sha256 == toc_7.digest_sha256
+    assert toc_full.digest_fnv1a64 == toc_1.digest_fnv1a64
+    assert toc_full.digest_fnv1a64 == toc_7.digest_fnv1a64
+    assert render_toc_json(toc_full) == render_toc_json(toc_1)
+    assert render_toc_json(toc_full) == render_toc_json(toc_7)
+}
+
+test "ext 3. render_safe_stream_html rejects raw script, iframe, and on*= handlers" {
+    let script_blocks: Vec<MdBlock> = [MdBlock.Paragraph { text: "<script>alert(1)</script>" }]
+    assert match render_safe_stream_html(script_blocks) {
+        .Err(.ForbiddenHtmlTag) => true,
+        _ => false,
+    }
+
+    let obfuscated_script: Vec<MdBlock> = [MdBlock.Paragraph { text: "<scr\x00ipt>alert(1)</script>" }]
+    assert match render_safe_stream_html(obfuscated_script) {
+        .Err(.ForbiddenHtmlTag) => true,
+        _ => false,
+    }
+
+    let iframe_blocks: Vec<MdBlock> = [MdBlock.Heading { level: 2u8, text: "<IFRAME src=\"x\">" }]
+    assert match render_safe_stream_html(iframe_blocks) {
+        .Err(.ForbiddenHtmlTag) => true,
+        _ => false,
+    }
+
+    let tag_handler: Vec<MdBlock> = [MdBlock.Paragraph { text: "<img src=x onerror=alert(1)>" }]
+    assert match render_safe_stream_html(tag_handler) {
+        .Err(.ForbiddenEventHandler) => true,
+        _ => false,
+    }
+
+    let bare_handler: Vec<MdBlock> = [MdBlock.Paragraph { text: "onerror=alert(1)" }]
+    assert match render_safe_stream_html(bare_handler) {
+        .Err(.ForbiddenEventHandler) => true,
+        _ => false,
+    }
+
+    let safe_prose: Vec<MdBlock> = [MdBlock.Paragraph { text: "only=true & one=1 <ok> \"q\" 's'" }]
+    let safe_html = match render_safe_stream_html(safe_prose) { .Ok(h) => h, .Err(_) => { assert false; "" } }
+    assert safe_html.contains("only=true &amp; one=1 &lt;ok&gt; &quot;q&quot; &#39;s&#39;")
+    assert StreamMdExtError.label(.ForbiddenHtmlTag) == "forbidden_html_tag"
+    assert StreamMdExtError.label(.ForbiddenEventHandler) == "forbidden_event_handler"
+}
+
+test "ext 4. attribute escaping and JSON output neutralize control and DEL bytes" {
+    let dirty = "a&b<c>d\"e'f\x00g\x07h\ti\rj\nk\x7fl"
+    let attr = escape_html_attr(dirty)
+    assert !ext_test_has_raw_ctrl_or_del(attr)
+    assert attr.contains("&amp;")
+    assert attr.contains("&lt;")
+    assert attr.contains("&gt;")
+    assert attr.contains("&quot;")
+    assert attr.contains("&#39;")
+    assert attr.contains("&#xFFFD;")
+
+    let blocks: Vec<MdBlock> = [
+        MdBlock.Heading { level: 1u8, text: "Path /home/alice/secret.txt\x00\x7f\"quoted\"" },
+        MdBlock.Paragraph { text: "Cite [1] and [2]." },
+    ]
+    let toc = match extract_toc_and_citations(blocks) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    assert !toc.headings[0u64].text.contains("/home/alice")
+    assert toc.headings[0u64].text.contains("<redacted>")
+    let json = render_toc_json(toc)
+    assert !ext_test_has_raw_ctrl_or_del(json)
+    assert !json.contains("/home/alice")
+    assert json.contains("\"schema\":\"bm.stream_md.toc.v1\"")
+    assert json.contains("\"redacted\":true")
+    assert json.contains("\\u0000")
+    assert json.contains("\\u007f")
+    assert json.contains("\\\"quoted\\\"")
+}
+
+test "ext 5. duplicate heading slug dedup and oversized bounds fail closed" {
+    let blocks: Vec<MdBlock> = [
+        MdBlock.Heading { level: 1u8, text: "Sec" },
+        MdBlock.Heading { level: 2u8, text: "Sec" },
+        MdBlock.Heading { level: 2u8, text: "Sec 2" },
+        MdBlock.Heading { level: 3u8, text: "λ —" },
+    ]
+    let toc = match extract_toc_and_citations(blocks) { .Ok(t) => t, .Err(_) => { assert false; return } }
+    assert toc.headings.len() == 4u64
+    assert toc.headings[0u64].slug == "sec"
+    assert toc.headings[1u64].slug == "sec-2"
+    assert toc.headings[2u64].slug == "sec-2-2"
+    assert toc.headings[3u64].slug == "section"
+
+    assert match extract_toc_and_citations_with_limits(blocks, TocLimits { max_headings: 2u64, max_citations: 16u64 }) {
+        .Err(.MaxHeadingsExceeded) => true,
+        _ => false,
+    }
+
+    let cite_blocks: Vec<MdBlock> = [MdBlock.Paragraph { text: "[1] [2] [3]" }]
+    assert match extract_toc_and_citations_with_limits(cite_blocks, TocLimits { max_headings: 16u64, max_citations: 2u64 }) {
+        .Err(.MaxCitationsExceeded) => true,
+        _ => false,
+    }
+
+    assert match render_safe_stream_html_with_limits(blocks, 2u64, 4096u64) {
+        .Err(.MaxBlocksExceeded) => true,
+        _ => false,
+    }
+    assert match render_safe_stream_html_with_limits(blocks, 16u64, 16u64) {
+        .Err(.MaxOutputBytesExceeded) => true,
+        _ => false,
+    }
+}

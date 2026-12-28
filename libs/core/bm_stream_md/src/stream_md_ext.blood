@@ -1,0 +1,1438 @@
+// SPDX-License-Identifier: MIT
+namespace bm_stream_md
+
+/// Canonical schema version emitted by `render_toc_json`.
+pub const TOC_SCHEMA_VERSION: str = "bm.stream_md.toc.v1"
+/// Default maximum number of headings allowed by `extract_toc_and_citations`.
+pub const DEFAULT_MAX_TOC_HEADINGS: u64 = 256u64
+/// Default maximum number of citations allowed by `extract_toc_and_citations`.
+pub const DEFAULT_MAX_TOC_CITATIONS: u64 = 512u64
+/// Maximum byte length of a generated ASCII heading slug.
+pub const MAX_SLUG_BYTES: u64 = 128u64
+/// Maximum byte length accepted by `sanitize_md_url`.
+pub const MAX_MD_URL_BYTES: u64 = 2048u64
+/// Default maximum number of blocks accepted by `render_safe_stream_html`.
+pub const MAX_SAFE_HTML_BLOCKS: u64 = 4096u64
+/// Default maximum output bytes emitted by `render_safe_stream_html`.
+pub const MAX_SAFE_HTML_BYTES: u64 = 1048576u64
+
+priv const EXT_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const EXT_FNV64_PRIME: u64 = 0x100000001b3u64
+priv const EXT_REDACTED_PATH: str = "<redacted>"
+
+priv const EXT_B_TAB: u8 = 9u8
+priv const EXT_B_LF: u8 = 10u8
+priv const EXT_B_CR: u8 = 13u8
+priv const EXT_B_SPACE: u8 = 32u8
+priv const EXT_B_DQUOTE: u8 = 34u8
+priv const EXT_B_HASH: u8 = 35u8
+priv const EXT_B_PCT: u8 = 37u8
+priv const EXT_B_AMP: u8 = 38u8
+priv const EXT_B_SQUOTE: u8 = 39u8
+priv const EXT_B_LPAREN: u8 = 40u8
+priv const EXT_B_RPAREN: u8 = 41u8
+priv const EXT_B_MINUS: u8 = 45u8
+priv const EXT_B_DOT: u8 = 46u8
+priv const EXT_B_SLASH: u8 = 47u8
+priv const EXT_B_ZERO: u8 = 48u8
+priv const EXT_B_NINE: u8 = 57u8
+priv const EXT_B_COLON: u8 = 58u8
+priv const EXT_B_SEMI: u8 = 59u8
+priv const EXT_B_LT: u8 = 60u8
+priv const EXT_B_EQ: u8 = 61u8
+priv const EXT_B_GT: u8 = 62u8
+priv const EXT_B_QUEST: u8 = 63u8
+priv const EXT_B_AT: u8 = 64u8
+priv const EXT_B_UPPER_A: u8 = 65u8
+priv const EXT_B_UPPER_Z: u8 = 90u8
+priv const EXT_B_LBRACKET: u8 = 91u8
+priv const EXT_B_BACKSLASH: u8 = 92u8
+priv const EXT_B_RBRACKET: u8 = 93u8
+priv const EXT_B_BACKTICK: u8 = 96u8
+priv const EXT_B_LOWER_A: u8 = 97u8
+priv const EXT_B_LOWER_F: u8 = 102u8
+priv const EXT_B_LOWER_Z: u8 = 122u8
+priv const EXT_B_LBRACE: u8 = 123u8
+priv const EXT_B_RBRACE: u8 = 125u8
+priv const EXT_B_DEL: u8 = 127u8
+
+/// Fail-closed error returned by safe HTML emission and bounded TOC extraction.
+@derive(Copy, Eq, Show)
+pub enum StreamMdExtError {
+    ForbiddenHtmlTag,
+    ForbiddenEventHandler,
+    MaxHeadingsExceeded,
+    MaxCitationsExceeded,
+    MaxBlocksExceeded,
+    MaxOutputBytesExceeded,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn StreamMdExtError.label(err: StreamMdExtError) -> str {
+    match err {
+        .ForbiddenHtmlTag => "forbidden_html_tag",
+        .ForbiddenEventHandler => "forbidden_event_handler",
+        .MaxHeadingsExceeded => "max_headings_exceeded",
+        .MaxCitationsExceeded => "max_citations_exceeded",
+        .MaxBlocksExceeded => "max_blocks_exceeded",
+        .MaxOutputBytesExceeded => "max_output_bytes_exceeded",
+    }
+}
+
+/// Bounded extraction limits enforced fail-closed by `extract_toc_and_citations_with_limits`.
+@derive(Copy, Eq, Show)
+pub struct TocLimits {
+    pub max_headings: u64,
+    pub max_citations: u64,
+}
+
+/// Returns the default `TocLimits`.
+pub fn TocLimits.default() -> TocLimits {
+    TocLimits {
+        max_headings: DEFAULT_MAX_TOC_HEADINGS,
+        max_citations: DEFAULT_MAX_TOC_CITATIONS,
+    }
+}
+
+/// One deterministic heading anchor entry extracted from committed blocks.
+pub struct TocEntry {
+    pub level: u8,
+    pub text: str,
+    pub slug: str,
+    pub block_index: u64,
+}
+
+/// Deterministic TOC anchors, inline citations, and canonical digests.
+pub struct TocAndCitations {
+    pub headings: Vec<TocEntry>,
+    pub citations: Vec<Citation>,
+    pub digest_sha256: str,
+    pub digest_fnv1a64: u64,
+}
+
+// ============================================================================
+// Low-level byte, hex, digest, and redaction helpers
+// ============================================================================
+
+priv fn ext_bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn ext_str_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start <= n { start } else { n }
+    let hi = if end <= n { end } else { n }
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    ext_bytes_to_str(out)
+}
+
+priv fn ext_is_ctrl(b: u8) -> bool {
+    b < EXT_B_SPACE || b == EXT_B_DEL
+}
+
+priv fn ext_is_c1_ctrl(s: str, i: u64) -> bool {
+    i + 1u64 < s.len() && s.byte(i) == 0xc2u8 && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8
+}
+
+priv fn ext_is_digit(b: u8) -> bool {
+    b >= EXT_B_ZERO && b <= EXT_B_NINE
+}
+
+priv fn ext_is_alpha(b: u8) -> bool {
+    (b >= EXT_B_UPPER_A && b <= EXT_B_UPPER_Z) || (b >= EXT_B_LOWER_A && b <= EXT_B_LOWER_Z)
+}
+
+priv fn ext_is_alnum(b: u8) -> bool {
+    ext_is_alpha(b) || ext_is_digit(b)
+}
+
+priv fn ext_ascii_lower(b: u8) -> u8 {
+    if b >= EXT_B_UPPER_A && b <= EXT_B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn ext_hex_val(b: u8) -> i64 {
+    let lo = ext_ascii_lower(b)
+    if lo >= EXT_B_ZERO && lo <= EXT_B_NINE {
+        return (lo - EXT_B_ZERO).to_i64()
+    }
+    if lo >= EXT_B_LOWER_A && lo <= EXT_B_LOWER_F {
+        return 10i64 + (lo - EXT_B_LOWER_A).to_i64()
+    }
+    -1i64
+}
+
+priv fn ext_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { EXT_B_ZERO + n } else { EXT_B_LOWER_A + (n - 10u8) }
+}
+
+priv fn ext_starts_with_ci(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if ext_ascii_lower(s.byte(pos + i)) != ext_ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_starts_with_exact(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_u64_to_str(v: u64) -> str {
+    if v == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        digits.push(EXT_B_ZERO + (x % 10u64).to_u8())
+        x = x / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    ext_bytes_to_str(out)
+}
+
+priv fn ext_u64_to_hex16(v: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        raw.push(((v >> shift) & 0xffu64).to_u8())
+    }
+    std.enc.hex_str(raw)
+}
+
+@overflow(wrap)
+priv fn ext_fnv1a64_bytes(data: [u8]) -> u64 {
+    let h = EXT_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= EXT_FNV64_PRIME
+    }
+    h
+}
+
+priv fn ext_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn ext_push_lp_str(mut buf: Vec<u8>, s: str) {
+    ext_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn ext_is_path_delimiter(b: u8) -> bool {
+    b <= EXT_B_SPACE
+        || b == EXT_B_DEL
+        || b == EXT_B_DQUOTE
+        || b == EXT_B_SQUOTE
+        || b == EXT_B_LPAREN
+        || b == EXT_B_RPAREN
+        || b == EXT_B_LBRACKET
+        || b == EXT_B_RBRACKET
+        || b == EXT_B_LBRACE
+        || b == EXT_B_RBRACE
+        || b == EXT_B_LT
+        || b == EXT_B_GT
+        || b == 44u8
+        || b == EXT_B_SEMI
+}
+
+priv fn ext_match_host_path_prefix(s: str, pos: u64) -> u64 {
+    if pos > 0u64 {
+        let prev = s.byte(pos - 1u64)
+        if ext_is_alnum(prev) || prev == EXT_B_SLASH || prev == 95u8 {
+            return 0u64
+        }
+    }
+    if ext_starts_with_ci(s, pos, "file://") {
+        return 7u64
+    }
+    if ext_starts_with_exact(s, pos, "/Users/") {
+        return 7u64
+    }
+    if ext_starts_with_exact(s, pos, "/home/") {
+        return 6u64
+    }
+    if ext_starts_with_exact(s, pos, "/private/") {
+        return 9u64
+    }
+    if ext_starts_with_exact(s, pos, "/var/") {
+        return 5u64
+    }
+    if ext_starts_with_exact(s, pos, "/tmp/") {
+        return 5u64
+    }
+    if ext_starts_with_exact(s, pos, "/etc/") {
+        return 5u64
+    }
+    if ext_starts_with_exact(s, pos, "/opt/") {
+        return 5u64
+    }
+    if pos + 2u64 < s.len()
+        && ext_is_alpha(s.byte(pos))
+        && s.byte(pos + 1u64) == EXT_B_COLON
+        && s.byte(pos + 2u64) == EXT_B_BACKSLASH
+    {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn ext_redact_host_paths(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let plen = ext_match_host_path_prefix(s, i)
+        if plen > 0u64 {
+            let j = i + plen
+            while j < n && !ext_is_path_delimiter(s.byte(j)) {
+                j += 1u64
+            }
+            if j > i + plen {
+                out.push_str(EXT_REDACTED_PATH)
+                i = j
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    ext_bytes_to_str(out)
+}
+
+// ============================================================================
+// Strict URL sanitizer
+// ============================================================================
+
+priv fn ext_is_forbidden_url_entity(s: str, amp_pos: u64, strict_any_entity: bool) -> bool {
+    let n = s.len()
+    if amp_pos + 1u64 >= n {
+        return false
+    }
+    if s.byte(amp_pos + 1u64) == EXT_B_HASH {
+        return true
+    }
+    let j = amp_pos + 1u64
+    while j < n && ext_is_alpha(s.byte(j)) && j - amp_pos <= 16u64 {
+        j += 1u64
+    }
+    if j == amp_pos + 1u64 {
+        return false
+    }
+    let has_semi = j < n && s.byte(j) == EXT_B_SEMI
+    if strict_any_entity && has_semi {
+        return true
+    }
+    let name = ext_str_slice(s, amp_pos + 1u64, j)
+    let dangerous = ext_eq_ci(name, "tab")
+        || ext_eq_ci(name, "newline")
+        || ext_eq_ci(name, "colon")
+        || ext_eq_ci(name, "sol")
+        || ext_eq_ci(name, "bsol")
+        || ext_eq_ci(name, "lt")
+        || ext_eq_ci(name, "gt")
+        || ext_eq_ci(name, "quot")
+        || ext_eq_ci(name, "apos")
+    dangerous
+}
+
+priv fn ext_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ext_ascii_lower(a.byte(i)) != ext_ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_has_dotdot_segment(path: str) -> bool {
+    let n = path.len()
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || path.byte(i) == EXT_B_SLASH {
+            let seg_len = i - seg_start
+            if seg_len == 2u64
+                && path.byte(seg_start) == EXT_B_DOT
+                && path.byte(seg_start + 1u64) == EXT_B_DOT
+            {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ext_has_encoded_hazard(url: str, is_relative: bool) -> bool {
+    let n = url.len()
+    let i = 0u64
+    while i < n {
+        if url.byte(i) == EXT_B_PCT {
+            if i + 2u64 >= n {
+                return false
+            }
+            let hi = ext_hex_val(url.byte(i + 1u64))
+            let lo = ext_hex_val(url.byte(i + 2u64))
+            if hi >= 0i64 && lo >= 0i64 {
+                let code = (hi * 16i64 + lo).to_u8()
+                if ext_is_ctrl(code) || code == EXT_B_BACKSLASH {
+                    return true
+                }
+                if is_relative && (code == EXT_B_COLON || code == EXT_B_SLASH) {
+                    return true
+                }
+                if is_relative && code == EXT_B_DOT {
+                    if i + 3u64 < n && url.byte(i + 3u64) == EXT_B_DOT {
+                        return true
+                    }
+                    if i > 0u64 && url.byte(i - 1u64) == EXT_B_DOT {
+                        return true
+                    }
+                    if i + 5u64 < n && url.byte(i + 3u64) == EXT_B_PCT {
+                        let hi2 = ext_hex_val(url.byte(i + 4u64))
+                        let lo2 = ext_hex_val(url.byte(i + 5u64))
+                        if hi2 == 2i64 && lo2 == 14i64 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ext_valid_http_authority(url: str, start: u64) -> bool {
+    let n = url.len()
+    if start >= n {
+        return false
+    }
+    let end = start
+    while end < n {
+        let b = url.byte(end)
+        if b == EXT_B_SLASH || b == EXT_B_QUEST || b == EXT_B_HASH {
+            break
+        }
+        end += 1u64
+    }
+    if end == start {
+        return false
+    }
+    let first = url.byte(start)
+    if first == EXT_B_DOT || first == EXT_B_COLON || first == EXT_B_AT {
+        return false
+    }
+    let seen_colon = false
+    let port_digits = 0u64
+    let host_alnum = false
+    for i in start..end {
+        let b = url.byte(i)
+        if b == EXT_B_AT {
+            return false
+        }
+        if b == EXT_B_COLON {
+            if seen_colon {
+                return false
+            }
+            seen_colon = true
+        } else if seen_colon {
+            if !ext_is_digit(b) || port_digits >= 5u64 {
+                return false
+            }
+            port_digits += 1u64
+        } else if ext_is_alnum(b) {
+            host_alnum = true
+        } else if b != EXT_B_DOT && b != EXT_B_MINUS {
+            return false
+        }
+    }
+    if seen_colon && port_digits == 0u64 {
+        return false
+    }
+    host_alnum
+}
+
+priv fn ext_valid_mailto(url: str, start: u64) -> bool {
+    let n = url.len()
+    if start >= n {
+        return false
+    }
+    let end = start
+    while end < n && url.byte(end) != EXT_B_QUEST {
+        end += 1u64
+    }
+    if end == start {
+        return false
+    }
+    let at_pos = end
+    let at_count = 0u64
+    for i in start..end {
+        let b = url.byte(i)
+        if b == EXT_B_AT {
+            at_pos = i
+            at_count += 1u64
+        } else if b == EXT_B_SLASH || b == EXT_B_COLON || b == EXT_B_HASH {
+            return false
+        }
+    }
+    at_count == 1u64 && at_pos > start && at_pos + 1u64 < end
+}
+
+/// Strictly validates a Markdown link URL against the allowlist:
+/// `#fragment`, relative paths without `:`, `//`, `\`, or `..` traversal,
+/// and `http://`, `https://`, or `mailto:` (case-insensitive).
+/// Rejects control/DEL/C1/whitespace bytes, quotes/angle brackets, and entity/percent smuggling.
+pub fn sanitize_md_url(url: str) -> Option<str> {
+    let n = url.len()
+    if n == 0u64 || n > MAX_MD_URL_BYTES {
+        return .None
+    }
+    let seen_query = false
+    let seen_colon = false
+    let seen_slash = false
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b <= EXT_B_SPACE || b == EXT_B_DEL || ext_is_c1_ctrl(url, i) {
+            return .None
+        }
+        if b == EXT_B_LT || b == EXT_B_GT || b == EXT_B_DQUOTE || b == EXT_B_SQUOTE || b == EXT_B_BACKTICK || b == EXT_B_BACKSLASH {
+            return .None
+        }
+        if b == EXT_B_QUEST {
+            seen_query = true
+        } else if b == EXT_B_COLON {
+            seen_colon = true
+        } else if b == EXT_B_SLASH {
+            seen_slash = true
+        }
+        if b == EXT_B_AMP {
+            let strict_entity = !seen_query || !seen_slash
+            if ext_is_forbidden_url_entity(url, i, strict_entity) {
+                return .None
+            }
+        }
+    }
+    if url.byte(0u64) == EXT_B_HASH {
+        if n < 2u64 || ext_has_encoded_hazard(url, false) {
+            return .None
+        }
+        return .Some(url.clone())
+    }
+    if ext_starts_with_ci(url, 0u64, "https://") {
+        if ext_has_encoded_hazard(url, false) || !ext_valid_http_authority(url, 8u64) {
+            return .None
+        }
+        return .Some(url.clone())
+    }
+    if ext_starts_with_ci(url, 0u64, "http://") {
+        if ext_has_encoded_hazard(url, false) || !ext_valid_http_authority(url, 7u64) {
+            return .None
+        }
+        return .Some(url.clone())
+    }
+    if ext_starts_with_ci(url, 0u64, "mailto:") {
+        if ext_has_encoded_hazard(url, false) || !ext_valid_mailto(url, 7u64) {
+            return .None
+        }
+        return .Some(url.clone())
+    }
+    if seen_colon {
+        return .None
+    }
+    if ext_has_encoded_hazard(url, true) {
+        return .None
+    }
+    let path_end = n
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b == EXT_B_QUEST || b == EXT_B_HASH {
+            path_end = i
+            break
+        }
+        if b == EXT_B_SLASH && i + 1u64 < n && url.byte(i + 1u64) == EXT_B_SLASH {
+            return .None
+        }
+    }
+    for i in 0u64..(if n > 0u64 { n - 1u64 } else { 0u64 }) {
+        if url.byte(i) == EXT_B_SLASH && url.byte(i + 1u64) == EXT_B_SLASH {
+            return .None
+        }
+    }
+    if ext_has_dotdot_segment(ext_str_slice(url, 0u64, path_end)) {
+        return .None
+    }
+    .Some(url.clone())
+}
+
+// ============================================================================
+// Safe HTML scanner, escaper, and bounded renderer
+// ============================================================================
+
+priv fn ext_bytes_push_byte(mut out: std.bytes.Bytes, b: u8, max_bytes: u64) -> Result<(), StreamMdExtError> {
+    if out.len() >= max_bytes {
+        return .Err(.MaxOutputBytesExceeded)
+    }
+    out.push_byte(b)
+    .Ok(())
+}
+
+priv fn ext_bytes_push_str(mut out: std.bytes.Bytes, s: str, max_bytes: u64) -> Result<(), StreamMdExtError> {
+    let n = s.len()
+    if n > max_bytes || out.len() > max_bytes - n {
+        return .Err(.MaxOutputBytesExceeded)
+    }
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn ext_push_safe_html(
+    mut out: std.bytes.Bytes,
+    s: str,
+    allow_lf: bool,
+    max_bytes: u64,
+) -> Result<(), StreamMdExtError> {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if ext_is_c1_ctrl(s, i) {
+            ext_bytes_push_str(mut out, "&#xFFFD;", max_bytes)?
+            i += 2u64
+            continue
+        }
+        if b == EXT_B_AMP {
+            ext_bytes_push_str(mut out, "&amp;", max_bytes)?
+        } else if b == EXT_B_LT {
+            ext_bytes_push_str(mut out, "&lt;", max_bytes)?
+        } else if b == EXT_B_GT {
+            ext_bytes_push_str(mut out, "&gt;", max_bytes)?
+        } else if b == EXT_B_DQUOTE {
+            ext_bytes_push_str(mut out, "&quot;", max_bytes)?
+        } else if b == EXT_B_SQUOTE {
+            ext_bytes_push_str(mut out, "&#39;", max_bytes)?
+        } else if ext_is_ctrl(b) && !(allow_lf && b == EXT_B_LF) {
+            ext_bytes_push_str(mut out, "&#xFFFD;", max_bytes)?
+        } else {
+            ext_bytes_push_byte(mut out, b, max_bytes)?
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Escapes `&`, `<`, `>`, `"`, `'` and neutralizes all ASCII control, DEL, and C1 control bytes
+/// to `&#xFFFD;` for safe HTML attribute values.
+pub fn escape_html_attr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let _ = ext_push_safe_html(mut out, s, false, MAX_SAFE_HTML_BYTES)
+    ext_bytes_to_str(out)
+}
+
+priv fn ext_is_forbidden_tag_name(name: str) -> bool {
+    ext_eq_ci(name, "script")
+        || ext_eq_ci(name, "iframe")
+        || ext_eq_ci(name, "object")
+        || ext_eq_ci(name, "embed")
+        || ext_eq_ci(name, "svg")
+        || ext_eq_ci(name, "math")
+        || ext_eq_ci(name, "style")
+        || ext_eq_ci(name, "meta")
+        || ext_eq_ci(name, "link")
+        || ext_eq_ci(name, "base")
+        || ext_eq_ci(name, "form")
+        || ext_eq_ci(name, "applet")
+}
+
+priv fn ext_is_known_event_handler(name: str) -> bool {
+    ext_eq_ci(name, "onerror")
+        || ext_eq_ci(name, "onload")
+        || ext_eq_ci(name, "onclick")
+        || ext_eq_ci(name, "onmouseover")
+        || ext_eq_ci(name, "onmouseout")
+        || ext_eq_ci(name, "onmouseenter")
+        || ext_eq_ci(name, "onmouseleave")
+        || ext_eq_ci(name, "onfocus")
+        || ext_eq_ci(name, "onblur")
+        || ext_eq_ci(name, "onsubmit")
+        || ext_eq_ci(name, "onchange")
+        || ext_eq_ci(name, "oninput")
+        || ext_eq_ci(name, "onkeydown")
+        || ext_eq_ci(name, "onkeyup")
+        || ext_eq_ci(name, "onkeypress")
+        || ext_eq_ci(name, "ontoggle")
+        || ext_eq_ci(name, "onanimationstart")
+        || ext_eq_ci(name, "onpointerover")
+        || ext_eq_ci(name, "onpointerdown")
+        || ext_eq_ci(name, "onauxclick")
+        || ext_eq_ci(name, "onbeforeunload")
+        || ext_eq_ci(name, "onunload")
+        || ext_eq_ci(name, "onresize")
+        || ext_eq_ci(name, "onscroll")
+        || ext_eq_ci(name, "oncontextmenu")
+        || ext_eq_ci(name, "ondblclick")
+        || ext_eq_ci(name, "ondrag")
+        || ext_eq_ci(name, "ondrop")
+        || ext_eq_ci(name, "onpaste")
+        || ext_eq_ci(name, "oncopy")
+        || ext_eq_ci(name, "oncut")
+        || ext_eq_ci(name, "onwheel")
+        || ext_eq_ci(name, "onabort")
+        || ext_eq_ci(name, "onformdata")
+        || ext_eq_ci(name, "oninvalid")
+        || ext_eq_ci(name, "onreset")
+        || ext_eq_ci(name, "onsearch")
+        || ext_eq_ci(name, "onselect")
+        || ext_eq_ci(name, "onstart")
+}
+
+// Strips ASCII control/DEL bytes so obfuscations like `<scr\0ipt>` or `on\0error=` cannot bypass scanning.
+priv fn ext_strip_ctrl_for_scan(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < EXT_B_SPACE && b != EXT_B_TAB && b != EXT_B_LF && b != EXT_B_CR {
+            continue
+        }
+        if b == EXT_B_DEL {
+            continue
+        }
+        out.push_byte(b)
+    }
+    ext_bytes_to_str(out)
+}
+
+priv fn ext_scan_tag_contents(s: str, start: u64) -> Option<StreamMdExtError> {
+    let n = s.len()
+    let i = start
+    while i < n && s.byte(i) != EXT_B_GT {
+        let b = s.byte(i)
+        if b <= EXT_B_SPACE || b == EXT_B_SLASH || b == EXT_B_DQUOTE || b == EXT_B_SQUOTE {
+            i += 1u64
+            continue
+        }
+        if ext_is_alpha(b) {
+            let ws = i
+            while i < n && ext_is_alpha(s.byte(i)) {
+                i += 1u64
+            }
+            let attr = ext_str_slice(s, ws, i)
+            let k = i
+            while k < n && s.byte(k) <= EXT_B_SPACE {
+                k += 1u64
+            }
+            if attr.len() >= 3u64
+                && ext_ascii_lower(attr.byte(0u64)) == 111u8
+                && ext_ascii_lower(attr.byte(1u64)) == 110u8
+                && k < n
+                && s.byte(k) == EXT_B_EQ
+            {
+                return .Some(.ForbiddenEventHandler)
+            }
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ext_scan_unsafe_html(raw: str) -> Result<(), StreamMdExtError> {
+    let s = ext_strip_ctrl_for_scan(raw)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == EXT_B_LT {
+            let j = i + 1u64
+            while j < n && s.byte(j) <= EXT_B_SPACE {
+                j += 1u64
+            }
+            if j < n && s.byte(j) == EXT_B_SLASH {
+                j += 1u64
+                while j < n && s.byte(j) <= EXT_B_SPACE {
+                    j += 1u64
+                }
+            }
+            if j < n && ext_is_alpha(s.byte(j)) {
+                let ts = j
+                while j < n && ext_is_alpha(s.byte(j)) {
+                    j += 1u64
+                }
+                let tag = ext_str_slice(s, ts, j)
+                let after = if j < n { s.byte(j) } else { EXT_B_GT }
+                if ext_is_forbidden_tag_name(tag)
+                    && (after <= EXT_B_SPACE || after == EXT_B_SLASH || after == EXT_B_GT || after == EXT_B_EQ)
+                {
+                    return .Err(.ForbiddenHtmlTag)
+                }
+                match ext_scan_tag_contents(s, j) {
+                    .Some(err) => return .Err(err),
+                    .None => {},
+                }
+            }
+        }
+        if ext_is_alpha(b) {
+            let prev_ok = i == 0u64 || !ext_is_alnum(s.byte(i - 1u64))
+            if prev_ok && (ext_ascii_lower(b) == 111u8) && i + 1u64 < n && ext_ascii_lower(s.byte(i + 1u64)) == 110u8 {
+                let j = i
+                while j < n && ext_is_alpha(s.byte(j)) {
+                    j += 1u64
+                }
+                let word = ext_str_slice(s, i, j)
+                let k = j
+                while k < n && s.byte(k) <= EXT_B_SPACE {
+                    k += 1u64
+                }
+                if k < n && s.byte(k) == EXT_B_EQ && ext_is_known_event_handler(word) {
+                    return .Err(.ForbiddenEventHandler)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn ext_push_safe_text_and_cites(
+    mut out: std.bytes.Bytes,
+    text: str,
+    allow_lf: bool,
+    max_bytes: u64,
+) -> Result<(), StreamMdExtError> {
+    let cites = extract_citations(text)
+    if cites.len() == 0u64 {
+        return ext_push_safe_html(mut out, text, allow_lf, max_bytes)
+    }
+    let pos = 0u64
+    for i in 0u64..cites.len() {
+        let c = cites[i]
+        if c.start > pos {
+            ext_push_safe_html(mut out, ext_str_slice(text, pos, c.start), allow_lf, max_bytes)?
+        }
+        ext_bytes_push_str(mut out, "<sup class=\"citation\" data-cite=\"", max_bytes)?
+        ext_push_safe_html(mut out, c.id, false, max_bytes)?
+        ext_bytes_push_str(mut out, "\">[", max_bytes)?
+        if c.kind == .Footnote {
+            ext_bytes_push_byte(mut out, 94u8, max_bytes)?
+        }
+        ext_push_safe_html(mut out, c.id, false, max_bytes)?
+        ext_bytes_push_str(mut out, "]</sup>", max_bytes)?
+        pos = c.end
+    }
+    if pos < text.len() {
+        ext_push_safe_html(mut out, ext_str_slice(text, pos, text.len()), allow_lf, max_bytes)?
+    }
+    .Ok(())
+}
+
+priv fn ext_push_safe_inline_html(
+    mut out: std.bytes.Bytes,
+    text: str,
+    allow_lf: bool,
+    max_bytes: u64,
+) -> Result<(), StreamMdExtError> {
+    let n = text.len()
+    let seg_start = 0u64
+    let i = 0u64
+    let in_code_ticks = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if in_code_ticks > 0u64 {
+            if b == EXT_B_BACKTICK {
+                let run = 0u64
+                while i + run < n && text.byte(i + run) == EXT_B_BACKTICK {
+                    run += 1u64
+                }
+                if run == in_code_ticks {
+                    in_code_ticks = 0u64
+                }
+                i += run
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if b == EXT_B_BACKSLASH && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == EXT_B_BACKTICK {
+            let run = 0u64
+            while i + run < n && text.byte(i + run) == EXT_B_BACKTICK {
+                run += 1u64
+            }
+            let found_close = false
+            let k = i + run
+            while k < n {
+                if text.byte(k) == EXT_B_BACKTICK {
+                    let crun = 0u64
+                    while k + crun < n && text.byte(k + crun) == EXT_B_BACKTICK {
+                        crun += 1u64
+                    }
+                    if crun == run {
+                        found_close = true
+                        break
+                    }
+                    k += crun
+                } else {
+                    k += 1u64
+                }
+            }
+            if found_close {
+                in_code_ticks = run
+            }
+            i += run
+            continue
+        }
+        if b == EXT_B_LBRACKET {
+            let close_br = i + 1u64
+            while close_br < n && text.byte(close_br) != EXT_B_RBRACKET && text.byte(close_br) != EXT_B_LF {
+                if text.byte(close_br) == EXT_B_BACKSLASH && close_br + 1u64 < n {
+                    close_br += 2u64
+                } else {
+                    close_br += 1u64
+                }
+            }
+            if close_br + 1u64 < n && text.byte(close_br) == EXT_B_RBRACKET && text.byte(close_br + 1u64) == EXT_B_LPAREN {
+                let url_start = close_br + 2u64
+                let depth = 1u64
+                let close_p = url_start
+                while close_p < n && depth > 0u64 {
+                    let cb = text.byte(close_p)
+                    if cb == EXT_B_LPAREN {
+                        depth += 1u64
+                    } else if cb == EXT_B_RPAREN {
+                        depth -= 1u64
+                        if depth == 0u64 {
+                            break
+                        }
+                    } else if cb == EXT_B_LF {
+                        break
+                    }
+                    close_p += 1u64
+                }
+                if depth == 0u64 {
+                    if i > seg_start {
+                        ext_push_safe_text_and_cites(
+                            mut out,
+                            ext_str_slice(text, seg_start, i),
+                            allow_lf,
+                            max_bytes,
+                        )?
+                    }
+                    let label = ext_str_slice(text, i + 1u64, close_br)
+                    let raw_url = ext_str_slice(text, url_start, close_p)
+                    match sanitize_md_url(raw_url) {
+                        .Some(safe_url) => {
+                            ext_bytes_push_str(mut out, "<a href=\"", max_bytes)?
+                            ext_push_safe_html(mut out, safe_url, false, max_bytes)?
+                            ext_bytes_push_str(mut out, "\" rel=\"noopener noreferrer\">", max_bytes)?
+                            ext_push_safe_text_and_cites(mut out, label, false, max_bytes)?
+                            ext_bytes_push_str(mut out, "</a>", max_bytes)?
+                        },
+                        .None => {
+                            ext_push_safe_text_and_cites(mut out, label, false, max_bytes)?
+                        },
+                    }
+                    i = close_p + 1u64
+                    seg_start = i
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        ext_push_safe_text_and_cites(mut out, ext_str_slice(text, seg_start, n), allow_lf, max_bytes)?
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Deterministic ASCII heading slug generation & deduplication
+// ============================================================================
+
+priv fn ext_trim_trailing_hyphen(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == EXT_B_MINUS {
+        end -= 1u64
+    }
+    ext_str_slice(s, 0u64, end)
+}
+
+priv fn ext_make_base_slug(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_sep = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if ext_is_alnum(b) {
+            if pending_sep && out.len() > 0u64 {
+                if out.len() >= MAX_SLUG_BYTES {
+                    break
+                }
+                out.push_byte(EXT_B_MINUS)
+            }
+            if out.len() >= MAX_SLUG_BYTES {
+                break
+            }
+            out.push_byte(ext_ascii_lower(b))
+            pending_sep = false
+        } else if b < 0x80u8 {
+            pending_sep = true
+        }
+    }
+    let slug = ext_trim_trailing_hyphen(ext_bytes_to_str(out))
+    if slug.len() == 0u64 { "section" } else { slug }
+}
+
+priv fn ext_slug_exists(seen: Vec<str>, candidate: str) -> bool {
+    for i in 0u64..seen.len() {
+        if seen[i] == candidate {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ext_next_unique_slug(mut seen: Vec<str>, heading_text: str) -> str {
+    let base = ext_make_base_slug(heading_text)
+    if !ext_slug_exists(seen, base) {
+        seen.push(base.clone())
+        return base
+    }
+    let n = 2u64
+    while true {
+        let suffix = ext_u64_to_str(n)
+        let max_base = if MAX_SLUG_BYTES > suffix.len() + 1u64 {
+            MAX_SLUG_BYTES - suffix.len() - 1u64
+        } else {
+            0u64
+        }
+        let stem = ext_trim_trailing_hyphen(ext_str_slice(base, 0u64, max_base))
+        let cand_b = std.bytes.Bytes.with_capacity(stem.len() + 1u64 + suffix.len())
+        if stem.len() > 0u64 {
+            cand_b.push_str(stem)
+        } else {
+            cand_b.push_str("s")
+        }
+        cand_b.push_byte(EXT_B_MINUS)
+        cand_b.push_str(suffix)
+        let cand = ext_bytes_to_str(cand_b)
+        if !ext_slug_exists(seen, cand) {
+            seen.push(cand.clone())
+            return cand
+        }
+        n += 1u64
+    }
+    "section"
+}
+
+priv fn ext_push_safe_block_html(
+    mut out: std.bytes.Bytes,
+    block: MdBlock,
+    mut seen_slugs: Vec<str>,
+    max_bytes: u64,
+) -> Result<(), StreamMdExtError> {
+    match block {
+        .Heading { level, text } => {
+            ext_scan_unsafe_html(text)?
+            let clamped = if level < 1u8 { 1u8 } else if level > 6u8 { 6u8 } else { level }
+            let tag = ext_u64_to_str(clamped.to_u64())
+            let slug = ext_next_unique_slug(mut seen_slugs, ext_redact_host_paths(text))
+            ext_bytes_push_str(mut out, "<h", max_bytes)?
+            ext_bytes_push_str(mut out, tag, max_bytes)?
+            ext_bytes_push_str(mut out, " id=\"", max_bytes)?
+            ext_push_safe_html(mut out, slug, false, max_bytes)?
+            ext_bytes_push_str(mut out, "\">", max_bytes)?
+            ext_push_safe_inline_html(mut out, text, false, max_bytes)?
+            ext_bytes_push_str(mut out, "</h", max_bytes)?
+            ext_bytes_push_str(mut out, tag, max_bytes)?
+            ext_bytes_push_str(mut out, ">", max_bytes)?
+        },
+        .Paragraph { text } => {
+            ext_scan_unsafe_html(text)?
+            ext_bytes_push_str(mut out, "<p>", max_bytes)?
+            ext_push_safe_inline_html(mut out, text, true, max_bytes)?
+            ext_bytes_push_str(mut out, "</p>", max_bytes)?
+        },
+        .CodeFence { lang, body, closed } => {
+            ext_scan_unsafe_html(lang)?
+            ext_bytes_push_str(mut out, "<pre><code", max_bytes)?
+            if lang.len() > 0u64 {
+                ext_bytes_push_str(mut out, " class=\"language-", max_bytes)?
+                ext_push_safe_html(mut out, lang, false, max_bytes)?
+                ext_bytes_push_str(mut out, "\"", max_bytes)?
+            }
+            ext_bytes_push_str(mut out, " data-closed=\"", max_bytes)?
+            ext_bytes_push_str(mut out, if closed { "true" } else { "false" }, max_bytes)?
+            ext_bytes_push_str(mut out, "\">", max_bytes)?
+            ext_push_safe_html(mut out, body, true, max_bytes)?
+            ext_bytes_push_str(mut out, "</code></pre>", max_bytes)?
+        },
+        .Callout { kind, title, body } => {
+            ext_scan_unsafe_html(title)?
+            ext_scan_unsafe_html(body)?
+            let slug = CalloutKind.slug(kind)
+            ext_bytes_push_str(mut out, "<aside class=\"callout callout-", max_bytes)?
+            ext_bytes_push_str(mut out, slug, max_bytes)?
+            ext_bytes_push_str(mut out, "\" data-callout=\"", max_bytes)?
+            ext_bytes_push_str(mut out, slug, max_bytes)?
+            ext_bytes_push_str(mut out, "\"><p class=\"callout-title\">", max_bytes)?
+            ext_push_safe_inline_html(mut out, title, false, max_bytes)?
+            ext_bytes_push_str(mut out, "</p><div class=\"callout-body\">", max_bytes)?
+            ext_push_safe_inline_html(mut out, body, true, max_bytes)?
+            ext_bytes_push_str(mut out, "</div></aside>", max_bytes)?
+        },
+        .BlockQuote { text } => {
+            ext_scan_unsafe_html(text)?
+            ext_bytes_push_str(mut out, "<blockquote><p>", max_bytes)?
+            ext_push_safe_inline_html(mut out, text, true, max_bytes)?
+            ext_bytes_push_str(mut out, "</p></blockquote>", max_bytes)?
+        },
+        .MathBlock { tex, closed } => {
+            ext_scan_unsafe_html(tex)?
+            ext_bytes_push_str(mut out, "<div class=\"math-block\" data-closed=\"", max_bytes)?
+            ext_bytes_push_str(mut out, if closed { "true" } else { "false" }, max_bytes)?
+            ext_bytes_push_str(mut out, "\">", max_bytes)?
+            ext_push_safe_html(mut out, tex, true, max_bytes)?
+            ext_bytes_push_str(mut out, "</div>", max_bytes)?
+        },
+        .ListItem { ordered, text } => {
+            ext_scan_unsafe_html(text)?
+            ext_bytes_push_str(mut out, "<li data-ordered=\"", max_bytes)?
+            ext_bytes_push_str(mut out, if ordered { "true" } else { "false" }, max_bytes)?
+            ext_bytes_push_str(mut out, "\">", max_bytes)?
+            ext_push_safe_inline_html(mut out, text, false, max_bytes)?
+            ext_bytes_push_str(mut out, "</li>", max_bytes)?
+        },
+        .Table { headers, rows } => {
+            ext_bytes_push_str(mut out, "<table><thead><tr>", max_bytes)?
+            for c in 0u64..headers.len() {
+                ext_scan_unsafe_html(headers[c])?
+                ext_bytes_push_str(mut out, "<th>", max_bytes)?
+                ext_push_safe_inline_html(mut out, headers[c], false, max_bytes)?
+                ext_bytes_push_str(mut out, "</th>", max_bytes)?
+            }
+            ext_bytes_push_str(mut out, "</tr></thead><tbody>", max_bytes)?
+            for r in 0u64..rows.len() {
+                ext_bytes_push_str(mut out, "<tr>", max_bytes)?
+                for c in 0u64..rows[r].len() {
+                    ext_scan_unsafe_html(rows[r][c])?
+                    ext_bytes_push_str(mut out, "<td>", max_bytes)?
+                    ext_push_safe_inline_html(mut out, rows[r][c], false, max_bytes)?
+                    ext_bytes_push_str(mut out, "</td>", max_bytes)?
+                }
+                ext_bytes_push_str(mut out, "</tr>", max_bytes)?
+            }
+            ext_bytes_push_str(mut out, "</tbody></table>", max_bytes)?
+        },
+        .ThematicBreak => {
+            ext_bytes_push_str(mut out, "<hr />", max_bytes)?
+        },
+    }
+    .Ok(())
+}
+
+/// Renders parsed blocks to bounded, deterministic safe HTML using default limits.
+/// Fails closed on raw forbidden tags (`<script>`, `<iframe>`, etc.) and `on*=` event handlers,
+/// sanitizes link URLs via `sanitize_md_url`, assigns deduplicated heading `id` slugs,
+/// and escapes `& < > " '` plus control/DEL/C1 bytes.
+pub fn render_safe_stream_html(blocks: Vec<MdBlock>) -> Result<str, StreamMdExtError> {
+    render_safe_stream_html_with_limits(blocks, MAX_SAFE_HTML_BLOCKS, MAX_SAFE_HTML_BYTES)
+}
+
+/// Renders parsed blocks to safe HTML with explicit block-count and output-byte bounds.
+pub fn render_safe_stream_html_with_limits(
+    blocks: Vec<MdBlock>,
+    max_blocks: u64,
+    max_output_bytes: u64,
+) -> Result<str, StreamMdExtError> {
+    let n = blocks.len()
+    if n > max_blocks {
+        return .Err(.MaxBlocksExceeded)
+    }
+    let out = std.bytes.Bytes.new()
+    let seen_slugs: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        match blocks[i] {
+            .ListItem { ordered, text: _ } => {
+                let is_ordered = ordered
+                ext_bytes_push_str(mut out, if is_ordered { "<ol>" } else { "<ul>" }, max_output_bytes)?
+                while i < n {
+                    let cont = match blocks[i] {
+                        .ListItem { ordered: o2, text: t2 } => {
+                            if o2 == is_ordered {
+                                ext_scan_unsafe_html(t2)?
+                                ext_bytes_push_str(mut out, "<li>", max_output_bytes)?
+                                ext_push_safe_inline_html(mut out, t2, false, max_output_bytes)?
+                                ext_bytes_push_str(mut out, "</li>", max_output_bytes)?
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        _ => false,
+                    }
+                    if cont {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                ext_bytes_push_str(mut out, if is_ordered { "</ol>" } else { "</ul>" }, max_output_bytes)?
+            },
+            _ => {
+                ext_push_safe_block_html(mut out, MdBlock.duplicate(blocks[i]), mut seen_slugs, max_output_bytes)?
+                i += 1u64
+            },
+        }
+    }
+    .Ok(ext_bytes_to_str(out))
+}
+
+// ============================================================================
+// Bounded TOC heading-slug & citation extraction + canonical JSON
+// ============================================================================
+
+priv fn ext_append_citations_bounded(
+    mut dst: Vec<Citation>,
+    src: Vec<Citation>,
+    max_citations: u64,
+) -> Result<(), StreamMdExtError> {
+    if src.len() > max_citations || dst.len() > max_citations - src.len() {
+        return .Err(.MaxCitationsExceeded)
+    }
+    for i in 0u64..src.len() {
+        dst.push(Citation {
+            kind: src[i].kind,
+            id: src[i].id.clone(),
+            start: src[i].start,
+            end: src[i].end,
+        })
+    }
+    .Ok(())
+}
+
+priv fn ext_citation_kind_str(kind: CitationKind) -> str {
+    match kind {
+        .Numeric => "numeric",
+        .Footnote => "footnote",
+    }
+}
+
+priv fn ext_toc_canonical_bytes(headings: Vec<TocEntry>, citations: Vec<Citation>) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    ext_push_lp_str(mut buf, TOC_SCHEMA_VERSION)
+    ext_push_u64_be(mut buf, headings.len())
+    for i in 0u64..headings.len() {
+        let h = headings[i]
+        buf.push(h.level)
+        ext_push_u64_be(mut buf, h.block_index)
+        ext_push_lp_str(mut buf, h.slug)
+        ext_push_lp_str(mut buf, ext_redact_host_paths(h.text))
+    }
+    ext_push_u64_be(mut buf, citations.len())
+    for i in 0u64..citations.len() {
+        let c = citations[i]
+        ext_push_lp_str(mut buf, ext_citation_kind_str(c.kind))
+        ext_push_lp_str(mut buf, c.id)
+        ext_push_u64_be(mut buf, c.start)
+        ext_push_u64_be(mut buf, c.end)
+    }
+    move buf
+}
+
+/// Extracts unique deduplicated ASCII heading slugs and inline citations using default bounds.
+/// Host paths in heading text are redacted before slug generation and digesting.
+pub fn extract_toc_and_citations(blocks: Vec<MdBlock>) -> Result<TocAndCitations, StreamMdExtError> {
+    extract_toc_and_citations_with_limits(blocks, TocLimits.default())
+}
+
+/// Extracts unique deduplicated ASCII heading slugs and inline citations with explicit bounds.
+pub fn extract_toc_and_citations_with_limits(
+    blocks: Vec<MdBlock>,
+    limits: TocLimits,
+) -> Result<TocAndCitations, StreamMdExtError> {
+    let headings: Vec<TocEntry> = []
+    let seen_slugs: Vec<str> = []
+    let citations: Vec<Citation> = []
+    for i in 0u64..blocks.len() {
+        match blocks[i] {
+            .Heading { level, text } => {
+                if headings.len() >= limits.max_headings {
+                    return .Err(.MaxHeadingsExceeded)
+                }
+                let clamped = if level < 1u8 { 1u8 } else if level > 6u8 { 6u8 } else { level }
+                let safe_text = ext_redact_host_paths(text)
+                let slug = ext_next_unique_slug(mut seen_slugs, safe_text)
+                headings.push(TocEntry {
+                    level: clamped,
+                    text: safe_text,
+                    slug: slug,
+                    block_index: i,
+                })
+                ext_append_citations_bounded(mut citations, extract_citations(text), limits.max_citations)?
+            },
+            .Paragraph { text } => {
+                ext_append_citations_bounded(mut citations, extract_citations(text), limits.max_citations)?
+            },
+            .Callout { kind: _, title, body } => {
+                ext_append_citations_bounded(mut citations, extract_citations(title), limits.max_citations)?
+                ext_append_citations_bounded(mut citations, extract_citations(body), limits.max_citations)?
+            },
+            .BlockQuote { text } => {
+                ext_append_citations_bounded(mut citations, extract_citations(text), limits.max_citations)?
+            },
+            .ListItem { ordered: _, text } => {
+                ext_append_citations_bounded(mut citations, extract_citations(text), limits.max_citations)?
+            },
+            .Table { headers, rows } => {
+                for c in 0u64..headers.len() {
+                    ext_append_citations_bounded(mut citations, extract_citations(headers[c]), limits.max_citations)?
+                }
+                for r in 0u64..rows.len() {
+                    for c in 0u64..rows[r].len() {
+                        ext_append_citations_bounded(mut citations, extract_citations(rows[r][c]), limits.max_citations)?
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let canon = ext_toc_canonical_bytes(headings, citations)
+    let digest_sha256 = std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(canon)))
+    let digest_fnv1a64 = ext_fnv1a64_bytes(canon)
+    .Ok(TocAndCitations {
+        headings: move headings,
+        citations: move citations,
+        digest_sha256: digest_sha256,
+        digest_fnv1a64: digest_fnv1a64,
+    })
+}
+
+priv fn ext_push_json_u00xx(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("\\u00")
+    out.push_byte(ext_hex_nibble((b >> 4u8) & 0x0fu8))
+    out.push_byte(ext_hex_nibble(b & 0x0fu8))
+}
+
+priv fn ext_json_push_str_strict(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(EXT_B_DQUOTE)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if ext_is_c1_ctrl(s, i) {
+            ext_push_json_u00xx(mut out, s.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        if b == EXT_B_DQUOTE {
+            out.push_str("\\\"")
+        } else if b == EXT_B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == EXT_B_LF {
+            out.push_str("\\n")
+        } else if b == EXT_B_CR {
+            out.push_str("\\r")
+        } else if b == EXT_B_TAB {
+            out.push_str("\\t")
+        } else if ext_is_ctrl(b) {
+            ext_push_json_u00xx(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(EXT_B_DQUOTE)
+}
+
+/// Renders `toc` to deterministic, strictly escaped JSON with host paths redacted and
+/// both SHA-256 and FNV-1a 64-bit hex digests embedded.
+pub fn render_toc_json(toc: TocAndCitations) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":")
+    ext_json_push_str_strict(mut out, TOC_SCHEMA_VERSION)
+    out.push_str(",\"redacted\":true,\"digest_sha256\":")
+    ext_json_push_str_strict(mut out, toc.digest_sha256)
+    out.push_str(",\"digest_fnv1a64\":")
+    ext_json_push_str_strict(mut out, ext_u64_to_hex16(toc.digest_fnv1a64))
+    out.push_str(",\"headings\":[")
+    for i in 0u64..toc.headings.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let h = toc.headings[i]
+        out.push_str("{\"level\":")
+        out.push_str(ext_u64_to_str(h.level.to_u64()))
+        out.push_str(",\"block_index\":")
+        out.push_str(ext_u64_to_str(h.block_index))
+        out.push_str(",\"slug\":")
+        ext_json_push_str_strict(mut out, h.slug)
+        out.push_str(",\"text\":")
+        ext_json_push_str_strict(mut out, ext_redact_host_paths(h.text))
+        out.push_str("}")
+    }
+    out.push_str("],\"citations\":[")
+    for i in 0u64..toc.citations.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let c = toc.citations[i]
+        out.push_str("{\"kind\":")
+        ext_json_push_str_strict(mut out, ext_citation_kind_str(c.kind))
+        out.push_str(",\"id\":")
+        ext_json_push_str_strict(mut out, c.id)
+        out.push_str(",\"start\":")
+        out.push_str(ext_u64_to_str(c.start))
+        out.push_str(",\"end\":")
+        out.push_str(ext_u64_to_str(c.end))
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    ext_bytes_to_str(out)
+}
