@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+// Veil Bloom: a scene whose cloth is simulated by the solver of bm_drape. study_32_mourner.wgsl holds
+// the unseen body and the story, study_32_veil_cloth.wgsl moves the body and lays the cloth out.
+// The cloth starts again each round while it is above the picture, so the join is never seen.
+
+const VEIL: u32 = 31u32
+const VEIL_SIDE: u64 = 192u64
+const MOTHS: u32 = 1500u32
+/// From the crown to the hem in front, at the sides and behind, in metres.
+const VEIL_CUT: [f32; 3] = [1.35f32, 1.45f32, 1.75f32]
+/// Length of the story in steps of a sixtieth of a second.
+const VEIL_ROUND: u64 = 1680u64
+/// Shown when motion is reduced: the veil at rest.
+const VEIL_STILL: f64 = 12.0
+/// Solver steps in one frame while catching up unseen, and while on show.
+const VEIL_BURST: u64 = 8u64
+const VEIL_SHOWN: u64 = 3u64
+/// Further behind than this while playing, the story goes on from where it is.
+const VEIL_LATE: u64 = 12u64
+
+fn veil_setup() -> bm_drape.Setup {
+    // Thin silk: it bends easily and the air holds it up.
+    bm_drape.Setup { side: VEIL_SIDE, shear: 4.0f32, bend: 16.0f32, fold: 0.70f32, thick: 0.012f32, rub: 0.08f32, grip: 0.8f32,
+        air_across: 9.0f32, air_along: 0.8f32, head: 0.105f32, dots_x: 8u64, dots_y: 8u64, shadow: 8u64, samples: 1u64, dust: 8u64, ink_scale: 1u64, substeps: 12u64 }
+}
+
+struct Veil {
+    of: bm_gpu_plan.Picture
+    priv look: bm_gpu_plan.Look
+    priv setup: bm_drape.Setup
+    priv uniforms: Vec<bm_gpu_plan.Ref>
+    /// The first pass of a round, and the same step for each burst slot.
+    priv first: u64
+    priv steps: Vec<u64>
+    /// Steps taken since the round began, and the study second it began.
+    priv done: u64 = 0u64
+    priv from: f64 = 0.0
+    priv frames: u64 = 0u64
+    /// Uniform bytes of this frame: the picture's, then one for each step.
+    priv bytes: Vec<Vec<u8>> = []
+}
+
+fn Veil.new(width: u32, height: u32, format: str) -> Veil {
+    let s = veil_setup()
+    let scene = study_32()
+    let of = scene.plan(width, height, format, "../components/")
+    let uniforms: Vec<bm_gpu_plan.Ref> = []
+    let (first, steps) = veil_passes(mut of.plan, s, of.stores, mut uniforms)
+    Veil { of: move of, look: scene.look, setup: s, uniforms: move uniforms, first, steps: move steps }
+}
+
+/// The solver's passes. It shares its first two buffers with the picture.
+fn veil_passes(mut p: bm_gpu_plan.Plan, s: bm_drape.Setup, shown: [bm_gpu_plan.Ref], mut uniforms: Vec<bm_gpu_plan.Ref>) -> (u64, Vec<u64>) {
+    let sizes = s.sizes()
+    for i in 0u64..VEIL_BURST { uniforms.push(p.buffer("veil step ${i}", sizes[0], bm_gpu_plan.BUFFER_UNIFORM | bm_gpu_plan.BUFFER_COPY)) }
+    let table = bm_drape.Pattern.cut(bm_drape.veil_cut(s.side, s.head, VEIL_CUT[0], VEIL_CUT[1], VEIL_CUT[2])).table()
+    let store: Vec<bm_gpu_plan.Ref> = []
+    for i in 1u64..9u64 {
+        store.push(if i == 1u64 { shown[0] } else if i == 6u64 { shown[1] }
+            else if i == 3u64 { p.filled("veil pattern", bm_gpu_plan.float_bytes(table), bm_gpu_plan.BUFFER_STORAGE) }
+            else { p.buffer("veil ${NAMES[i]}", sizes[i], bm_gpu_plan.BUFFER_STORAGE) })
+    }
+    let entries: Vec<bm_gpu_plan.Entry> = [.Uniform]
+    for _ in 0u64..8u64 { entries.push(.Storage) }
+    let (layout, slots) = p.shared_layout(entries)
+    let module = p.shader("veil cloth", ["study_32_mourner.wgsl", "study_32_veil_cloth.wgsl"], s.solver())
+    let kernels: Vec<(str, bm_gpu_plan.Ref)> = []
+    let all: Vec<bm_drape.Pass> = [bm_drape.Pass { kernel: "hang", x: (s.side * s.side + 63u64) / 64u64 }]
+    for k in s.frame(false, false) { all.push(k.clone()) }
+    for k in all {
+        let known = false
+        for (name, _) in kernels { known = known || name == k.kernel }
+        if !known { kernels.push((k.kernel.clone(), p.compute_pipeline(module, k.kernel, layout.json()))) }
+    }
+    let steps: Vec<u64> = []
+    let first = 0u64
+    for i in 0u64..VEIL_BURST {
+        let binds: Vec<bm_gpu_plan.Bind> = [.Buffer { slot: 0u32, of: uniforms[i] }]
+        for k in 0u64..8u64 { binds.push(.Buffer { slot: k.to_u32() + 1u32, of: store[k] }) }
+        let group = p.group(slots, binds)
+        if i == 0u64 {
+            let start = bm_gpu_plan.Pass.compute()
+            dispatches(mut start, kernels, group, all)
+            first = p.pass(start)
+        }
+        let step = bm_gpu_plan.Pass.compute()
+        dispatches(mut step, kernels, group, s.frame(false, false))
+        steps.push(p.pass(step))
+    }
+    (first, move steps)
+}
+
+/// Go on with the cloth of an earlier plan for the same device: equal buffers are kept.
+fn Veil.resume(mut x: Veil, old: Veil) {
+    x.done = old.done
+    x.from = old.from
+}
+
+/// Steps between the start of the round and a study second.
+fn Veil.steps_at(x: Veil, seconds: f64) -> u64 { std.f64.max(0.0, (seconds - x.from) * 60.0 + 0.5).floor().to_u64() + 1u64 }
+
+fn round_start(seconds: f64) -> f64 {
+    let round = VEIL_ROUND.to_f64() / 60.0
+    (seconds / round).floor() * round
+}
+
+/// True if a study second belongs to the round the cloth is in.
+fn Veil.holds(x: Veil, seconds: f64) -> bool {
+    x.done > 0u64 && seconds > x.from - 0.01 && x.steps_at(seconds) <= VEIL_ROUND + VEIL_LATE
+}
+
+/// True while a held second has not been reached yet.
+fn Veil.behind(x: Veil, seconds: f64) -> bool { !x.holds(seconds) || x.steps_at(seconds) > x.done }
+
+/// Steps due at a study second. Going back, or to another round, starts the cloth again.
+fn Veil.due(mut x: Veil, seconds: f64, playing: bool) -> u64 {
+    let want = x.steps_at(seconds)
+    if !x.holds(seconds) || want + 1u64 < x.done {
+        x.done = 0u64
+        x.from = round_start(seconds)
+        want = x.steps_at(seconds)
+    }
+    let due = want.saturating_sub(x.done)
+    if playing && due > VEIL_LATE {
+        // The story waits for the cloth and goes on from here.
+        x.from = seconds - x.done.to_f64() / 60.0
+        return 1u64
+    }
+    due
+}
+
+/// Writes and passes for the picture at a study second.
+fn Veil.frame(mut x: Veil, v: View) -> bm_gpu_plan.Frame {
+    let f = bm_gpu_plan.Frame {}
+    let due = x.due(v.seconds, v.playing)
+    let n = std.num.min(due, if v.playing { VEIL_SHOWN } else { VEIL_BURST })
+    let (w, h) = (x.of.plan.width, x.of.plan.height)
+    x.bytes = [[]]
+    let taken = 0u64
+    while taken < n {
+        if x.done >= VEIL_ROUND {
+            // The first step of a round has its uniforms in the first slot.
+            if taken > 0u64 { break }
+            x.done = 0u64
+            x.from += VEIL_ROUND.to_f64() / 60.0
+        }
+        let t = x.done.to_f32() / 60.0f32
+        let m = bm_drape.Moment { clock: t, scene: t, last: std.f32.max(0.0f32, t - 1.0f32 / 60.0f32), fresh: x.done == 0u64 }
+        x.bytes.push(bm_gpu_plan.float_bytes(x.setup.uniform(m)))
+        f.run.push(if m.fresh { x.first } else { x.steps[taken] })
+        x.done += 1u64
+        taken += 1u64
+    }
+    x.bytes[0] = x.look.uniforms(x.done.saturating_sub(1u64).to_f32() / 60.0f32, w, h, std.f64.min(2.0, v.density).to_f32(),
+        v.dials[0].to_f32(), v.dials[1].to_f32(), v.dials[2].to_f32(), VEIL.to_f32())
+    f.writes.push(bm_gpu_plan.Write { to: x.of.uniforms, size: x.bytes[0].len() })
+    for i in 0u64..taken { f.writes.push(bm_gpu_plan.Write { to: x.uniforms[i], slot: i.to_u32() + 1u32, size: x.bytes[i + 1u64].len() }) }
+    let there = due == taken
+    let saving = v.saving && there
+    // While catching up on a held second nothing is drawn until the cloth is there.
+    if there || v.playing { for k in x.of.run(x.frames, saving) { f.run.push(k) } }
+    if saving {
+        f.read = .Some(x.of.copy)
+        f.width = w
+        f.height = h
+    }
+    x.frames += 1u64
+    move f
+}
+
+/// Bytes the stage asks for: this frame's uniforms, or the plan's own data.
+fn Veil.bytes(x: Veil, slot: u32, mut out: [u8]) -> u64 {
+    let i = slot.to_u64()
+    if i < x.bytes.len() { return if x.bytes[i].len() == out.len { std.slice.copy_bytes(mut out, x.bytes[i]) } else { 0u64 } }
+    x.of.plan.bytes(slot, mut out)
+}
