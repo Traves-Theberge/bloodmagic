@@ -85,7 +85,7 @@
     { slug: "web_fluid_sdf", title: "Floating Ink", pkg: "bm_marbling", desc: "Drop ink on water, draw a stylus or comb through it, blow across the surface, then lift a print. Ink never blurs, because every edge is kept as a curve." },
     { slug: "web_form_studio", title: "Form Studio", pkg: "bm_forms", desc: "Validated controls, OKLCH picker and tag combobox." },
     { slug: "web_kinetic_board", title: "Kinetic Board", pkg: "bm_splitflap", desc: "144-drum Solari split-flap, VFD and Nixie showcase." },
-    { slug: "web_lidar_scan", title: "LIDAR Scan", pkg: "bm_lidar", desc: "Spatial point-cloud and depth scan showcase." },
+    { slug: "web_lidar_scan", title: "LiDAR Scan", pkg: "bm_site_scan", desc: "Sweep a hall with no light, aim the laser by hand, compare two sweeps and measure between two returns." },
     { slug: "web_history_studio", title: "Survey History", pkg: "bm_map_time", desc: "Compare two flights, play a season of satellite views or trace the construction of a six-level station." },
     { slug: "web_field_studies", title: "Field Studies", pkg: "bm_field_studies", desc: "Inspect a building network, a seismic section, Atlantic drifters or a package graph. Print the four drawings in Folio." },
     { slug: "web_interchange_studio", title: "Interchange", pkg: "bm_route_trace", desc: "Follow a train through Midtown, separate routes from buildings and inspect a time chart. Open local schedules." },

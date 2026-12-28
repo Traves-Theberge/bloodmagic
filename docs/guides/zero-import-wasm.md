@@ -39,7 +39,6 @@ Open `http://localhost:8080/`. Use `?edges=chamfered&reduced=1` on a studio URL 
 | Directory | Binary | Bytes |
 | --- | --- | --- |
 | `docs/web_signature_showcase/` | `signature_showcase.wasm` | `11,484` |
-| `docs/web_lidar_scan/` | `lidar_scan.wasm` | `12,142` |
 | `docs/web_tree_studio/` | `tree_studio.wasm` | `15,242` |
 | `docs/web_overlay_studio/` | `overlay_studio.wasm` | `17,648` |
 | `docs/web_chart_studio/` | `chart_studio.wasm` | `17,866` |

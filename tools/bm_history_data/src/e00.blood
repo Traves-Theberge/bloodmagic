@@ -1,0 +1,106 @@
+namespace bm_history_data
+
+// The pinned USGS ZIP uses ordinary local headers with sizes in the header.
+// Scan those records in place. Inflate only a named grid and never unpack
+// an archive path to the filesystem.
+fn member(zip:[u8],name:str) -> Vec<u8> fails {Rejected} {
+    let at=0u64
+    while zip.len-at>=30 && std.bytes.load_u32_le(zip,at)==0x04034b50 {
+        if std.bytes.load_u16_le(zip,at+6)!=0 {break}
+        let size=std.bytes.load_u32_le(zip,at+18).to_u64()
+        let length=std.bytes.load_u32_le(zip,at+22).to_u64()
+        let end=at+30+std.bytes.load_u16_le(zip,at+26).to_u64()
+        let start=end+std.bytes.load_u16_le(zip,at+28).to_u64()
+        if start>zip.len || size>zip.len-start {break}
+        if std.text.from_utf8_lossy(zip[at+30..end])==name {
+            if length>32000000 || std.bytes.load_u16_le(zip,at+8)!=8 {break}
+            let .Ok(data)=try std.compress.deflate.inflate_raw(zip[start..start+size],length) else {break}
+            if data.len()!=length || std.hash.crc32(data)!=std.bytes.load_u32_le(zip,at+14) {break}
+            return move data
+        }
+        at=start+size
+    }
+    fail Rejected {why:"Invalid USGS archive member ${name}."}
+}
+
+struct Dem {
+    w:u64,h:u64,left:f64,top:f64,step:f64
+    z:Vec<f64>
+}
+
+fn number(field:[u8]) -> f64 fails {Rejected} {
+    let first=0u64
+    while first<field.len && field[first]==32 {first+=1}
+    let v:Option<f64>=try std.num.parse_f64_bytes(field[first..field.len])
+    if v is .Some(x) && std.f64.is_finite(x) {return x}
+    fail Rejected {why:"Expected a finite E00 grid value."}
+}
+
+fn pair(line:str) -> (f64,f64) fails {Rejected} {
+    let raw=std.bytes.of_str(line)
+    if raw.len()!=42 {fail Rejected {why:"Invalid E00 grid edge."}}
+    (number(raw[0..21])?,number(raw[21..42])?)
+}
+
+// The six header records describe pixel edges. Each subsequent row uses
+// groups of five E14 values with padding at the eastern edge.
+fn grid(bytes:[u8]) -> Dem fails {Rejected} {
+    let lines:Vec<str>=[]
+    let at=0u64
+    for _ in 0u64..6 {
+        let end=std.bytes.find(bytes,at,bytes.len,[10u8])
+        if end>=bytes.len || end-at>256 {fail Rejected {why:"Truncated E00 grid."}}
+        let right=if end>at && bytes[end-1]==13 {end-1} else {end}
+        lines.push(std.text.from_utf8_lossy(bytes[at..right]))
+        at=end+1
+    }
+    if lines[1].trim()!="GRD  2" || lines[2].len<20 {fail Rejected {why:"Expected an Arc/Info grid."}}
+    let shape=std.bytes.of_str(lines[2])
+    let w=number(shape[0..10])?
+    let h=number(shape[10..20])?
+    let (dx,dy)=pair(lines[3])?
+    let (left,bottom)=pair(lines[4])?
+    let (right,top)=pair(lines[5])?
+    if dx!=dy || dx<=0.0 || w<1.0 || w>10000.0 || h<1.0 || h>10000.0 || w*h>3000000.0 ||
+        w!=std.f64.floor(w) || h!=std.f64.floor(h) ||
+        std.f64.abs(right-left-dx*w)>0.00001 || std.f64.abs(top-bottom-dy*h)>0.00001 {
+        fail Rejected {why:"Inconsistent E00 grid geometry."}
+    }
+    let width=w.to_u64()
+    let height=h.to_u64()
+    let z:Vec<f64>=[]
+    for _ in 0u64..height {
+        for x in 0u64..width {
+            if at+14>bytes.len {fail Rejected {why:"Truncated E00 row."}}
+            let v=number(bytes[at..at+14])?
+            z.push(if v< -1.0e30 {std.f64.from_bits(0x7ff8000000000000u64)} else {v})
+            at+=14
+            if x+1==width {at+=14*((5-width%5)%5)}
+            if x%5==4 || x+1==width {
+                if at<bytes.len && bytes[at]==13 {at+=1}
+                if at>=bytes.len || bytes[at]!=10 {fail Rejected {why:"Invalid E00 record length."}}
+                at+=1
+            }
+        }
+    }
+    if at+3>bytes.len || std.text.from_utf8_lossy(bytes[at..at+3])!="EOG" {fail Rejected {why:"Missing E00 end marker."}}
+    Dem {w:width,h:height,left,top,step:dx,z:move z}
+}
+
+fn Dem.scan(d:Dem,k:u64,fraction:f64) -> f64 {
+    let z=d.z[k]
+    if fraction==0.0 {return z}
+    z+(d.z[k+1]-z)*fraction
+}
+
+fn Dem.sample(d:Dem,east:f64,north:f64) -> Option<f64> {
+    let x=(east-d.left)/d.step-0.5
+    let y=(d.top-north)/d.step-0.5
+    if x<0.0 || y<0.0 || x>(d.w-1).to_f64() || y>(d.h-1).to_f64() {return .None}
+    let i=std.f64.floor(x)
+    let j=std.f64.floor(y)
+    let k=j.to_u64()*d.w+i.to_u64()
+    let z=d.scan(k,x-i)
+    if y!=j {z+=(d.scan(k+d.w,x-i)-z)*(y-j)}
+    if std.f64.is_finite(z) {.Some(z)} else {.None}
+}

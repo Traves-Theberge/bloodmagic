@@ -128,17 +128,17 @@ pub fn step_patchbay(dt_s: f32) -> u32 {
 }`
   },
   {
-    id: 9, title: "bm_lidar", cat: 1, layer: "Viz & Showcase",
-    desc: "Real-time volumetric point-cloud radar sweep with acoustic ping decay and depth heatmaps.",
-    memory: "16 KB BSS / 11.9 KB WASM", targets: "Metal + WebGPU WGSL",
+    id: 9, title: "bm_site_scan", cat: 1, layer: "Viz & Showcase",
+    desc: "A panoramic laser scanner with beam spread, range noise and lost returns, and a comparison that finds what moved between two sweeps.",
+    memory: "10.9 MB a sweep", targets: "WebGPU WGSL + processor",
     showcaseId: "lidar_scan",
-    code: `// bm_lidar — volumetric radar sweep & point-cloud decay solver
-@export("step_lidar")
-pub fn step_lidar(dt_s: f32) -> u32 {
-    // 360-deg beam sweep, surface echo scatter & phosphor decay buffer
-    // Zero heap allocations, 0 WASM imports, 11.9 KB freestanding WASM
-    advance_radar_sweep(dt_s)
-}`
+    code: `// bm_site_scan: sweep a place twice and mark what disagrees
+let raster = bm_site_scan.sixteenth()
+let first = bm_site_scan.Sweep.new(raster, station, 0.0, 1u32)
+let later = bm_site_scan.Sweep.new(raster, station, 0.0, 2u32)
+while first.advance(before) is .Some(_) {}
+while later.advance(after) is .Some(_) {}
+for col in 0u32..raster.cols { let _ = later.compare(first, col, false, mut space) }`
   },
   {
     id: 10, title: "bm_lighting", cat: 2, layer: "GPU & Type",
@@ -218,15 +218,18 @@ const SHOWCASES = [
   {
     id: "lidar_scan",
     cmdId: 9,
-    name: "LidarScan",
-    primitive: "bm_lidar",
-    wasmSize: "11.9 KB",
-    wasmBytes: "12,142 B",
-    gpuMs: "0.41 ms",
-    wgslLines: "lidar.wgsl (28 KB)",
+    name: "LiDAR Scan",
+    primitive: "bm_site_scan",
+    wasmSize: "1.0 MB",
+    wasmBytes: "1.0 MB",
+    wgslLines: "Two sweeps of a dark hall",
+    summary: "Two sweeps of a dark hall",
+    metrics: [["Sweep", "2.7 M points"], ["Export", "CSV · Picture"]],
+    preview: "./covers/lidar_scan.webp",
     href: "./web_lidar_scan/",
-    tagline: "Real-time volumetric point-cloud radar sweep with acoustic ping decay and WebGPU depth shaders.",
-    guarantees: "caps: [] · 0 WASM imports · 16 KB BSS slab"
+    tagline: "A laser sweeps a hall with no light. Compare each sweep with the first and see what has moved.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test bm_site_scan`
   },
   {
     id: "nodegraph_studio",
@@ -835,15 +838,16 @@ set_mode(0); step_studio(0.016);`
     id: "history_studio",
     cmdId: 77,
     name: "Survey History",
-    primitive: "bm_map_time + bm_map_topo",
-    wasmSize: "7.4 KB",
-    wasmBytes: "7,606 B",
+    primitive: "bm_history_studio + bm_history_view",
+    wasmSize: "1.97 MiB",
+    wasmBytes: "2,063,117 B",
+    preview: "./covers/history_studio.webp",
     summary: "Dated surveys · Change detection",
     metrics: [["DEMs", "27"], ["Scenes", "7"]],
     wgslLines: "Elevation · Imagery · Plans",
     href: "./web_history_studio/",
     tagline: "Measure how the St. Helens dome grew, compare a season of satellite scenes or follow a device through construction. Open dated GeoTIFFs or Blueprint projects.",
-    guarantees: "0 WASM imports · 4K plates · GeoTIFF",
+    guarantees: "Native and WASM · Guided tours · 4K plates · GeoTIFF",
     code: `let before = bm_map_time.Acquisition {
     year: 2000u32, month: 9u32, day: 0u32
 }

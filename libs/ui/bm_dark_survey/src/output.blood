@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dark_survey
+
+// Files for the visitor, and the sound.
+
+/// Digits of a length in millimetres, as metres.
+priv fn metres(mut b: std.bytes.Bytes, v: f32) {
+    let n = (v.to_f64().abs() * 1000.0 + 0.5).floor().to_u64()
+    if v < 0.0 && n > 0u64 { b.push_byte('-') }
+    b.push_u64(n / 1000u64)
+    b.push_byte('.')
+    let r = n % 1000u64
+    b.push_byte((48u64 + r / 100u64).to_u8())
+    b.push_byte((48u64 + r / 10u64 % 10u64).to_u8())
+    b.push_byte((48u64 + r % 10u64).to_u8())
+}
+
+priv fn rows(mut b: std.bytes.Bytes, s: bm_site_scan.Sweep) {
+    for col in 0u32..s.raster.cols {
+        for row in 0u32..s.raster.rows {
+            let c = s.cell(col, row)
+            // Points a newer sweep confirms are left out, so no surface is written twice.
+            if c == 0u32 || (c & bm_site_scan.RENEWED) != 0u32 { continue }
+            line(mut b, s.serial, s.point(col, row), c)
+        }
+    }
+}
+
+priv fn line(mut b: std.bytes.Bytes, source: u32, p: bm_site_scan.Vec3, c: u32) {
+    b.push_u64(source.to_u64())
+    b.push_byte(',')
+    metres(mut b, p.x)
+    b.push_byte(',')
+    metres(mut b, p.z)
+    b.push_byte(',')
+    metres(mut b, p.y)
+    b.push_byte(',')
+    b.push_u64((bm_site_scan.code_of(c) * 257u32).to_u64())
+    b.push_str(if (c & bm_site_scan.CHANGED) != 0u32 { ",1\r\n" } else { ",0\r\n" })
+}
+
+/// Every point on show as CSV, z up, with the column names of `bm_point_cloud`. `source` is the sweep.
+fn Studio.csv(s: Studio) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.total() * 36u64 + 64u64)
+    b.push_str("source,x,y,z,intensity,changed\r\n")
+    rows(mut b, s.first)
+    if s.second { rows(mut b, s.latest) }
+    for k in s.kept { rows(mut b, k) }
+    for i in 0u64..s.shots.points.len() { line(mut b, 0u32, s.shots.points[i], s.shots.cells[i]) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn Studio.export(mut s: Studio) {
+    let data = s.csv()
+    s.message = "SAVED ${fixed(data.len().to_f64() / 1000000.0, 1u32)} MB CSV"
+    s.say("Points saved as CSV")
+    s.file = .Some(bm_surface.Download { name: "hall-3-sweep-${two(s.current().serial)}.csv", data: move data })
+}
+
+fn Studio.picture(mut s: Studio) {
+    if s.gpu.engine == .Running { s.gpu.saving = true; s.moved = true; return }
+    let (w, h) = s.picture_size()
+    let v = s.view()
+    let looks = s.looks()
+    let p = bm_site_scan.Painter.new(w, h)
+    p.cover(v, s.first, looks[0])
+    if s.second { p.cover(v, s.latest, looks[1]) }
+    p.add(v, s.first, looks[0])
+    if s.second { p.add(v, s.latest, looks[1]) }
+    let out = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+    for i in 0u64..out.len() { if i % 4u64 != 3u64 { out[i] = 0u8 } }
+    p.develop(s.exposure(), mut out, w.to_u64(), 0u64, 0u64)
+    s.keep_picture(w.to_u64(), h.to_u64(), out)
+}
+
+fn Studio.keep_picture(mut s: Studio, w: u64, h: u64, data: [u8]) {
+    let .Some(c) = bm_folio.Canvas.new(w, h) else { return }
+    if c.pixels.len() != data.len { return }
+    let _ = std.slice.copy_bytes(mut c.pixels, data)
+    s.file = .Some(bm_surface.Download { name: "hall-3-sweep-${two(s.current().serial)}.png", data: c.into_png() })
+    s.message = "SAVED ${w} × ${h} PNG"
+    s.say("Picture saved")
+    s.dirty = true
+}
+
+/// The motor of the head, and a low note under it that rises with what has changed.
+struct Hum {
+    turn: f64 = 0.0
+    beat: f64 = 0.0
+    under: f64 = 0.0
+    motor: f64 = 0.0
+    dread: f64 = 0.0
+}
+
+const HZ: f64 = 48000.0
+
+/// Fill two planes of samples. Quiet by design: the loudest it gets is about −24 dB.
+fn Hum.fill(mut h: Hum, mut planes: [f32], running: bool, changed: f64) {
+    let n = planes.len / 2u64
+    let to = if running { 1.0 } else { 0.0 }
+    let low = std.f64.min(1.0, changed / 90.0)
+    for i in 0u64..n {
+        h.motor += (to - h.motor) * 0.00004
+        h.dread += (low - h.dread) * 0.00001
+        h.turn = std.f64.fract(h.turn + 97.0 / HZ)
+        h.beat = std.f64.fract(h.beat + 11.6 / HZ)
+        h.under = std.f64.fract(h.under + 36.7 / HZ)
+        let a = std.f64.TAU * h.turn
+        let whirr = (a.sin() + 0.35 * (a * 3.0).sin() + 0.12 * (a * 8.0).sin()) * (0.75 + 0.25 * (std.f64.TAU * h.beat).sin()) * h.motor * 0.022
+        let u = std.f64.TAU * h.under
+        let deep = (u.sin() + 0.5 * (u * 2.0 + 0.6).sin()) * h.dread * 0.035
+        let wide = (std.f64.TAU * h.beat * 0.5).cos() * 0.15
+        planes[i] = (whirr * (1.0 - wide) + deep).to_f32()
+        planes[n + i] = (whirr * (1.0 + wide) + deep).to_f32()
+    }
+}

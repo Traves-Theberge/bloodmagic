@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+namespace bm_site_scan
+
+priv fn wall_sweep(far: f32) -> Sweep {
+    let w = World.build([Solid { shape: .Block, at: vec3(0.0, 0.0, far + 0.5), frame: level(), size: vec3(40.0, 40.0, 0.5), matter: 0u32 }], [Matter { albedo: 0.8 }])
+    let s = Sweep.new(coarse(960u32), vec3(0.0, 0.0, 0.0), 0.0, 1u32)
+    while s.advance(w) is .Some(_) {}
+    move s
+}
+
+test "projection and its inverse agree, and up on the page is up in the hall" {
+    let v = View.look(vec3(1.0, 2.0, 3.0), 0.4, -0.2, 1.0, 800u32, 600u32)
+    let p = v.eye.add(v.through(613.0, 122.0).times(17.0))
+    let .Some((x, y, z)) = v.project(p) else { assert false; return }
+    assert (x - 613.0).abs() < 0.01 && (y - 122.0).abs() < 0.01 && z > 10.0 && z < 17.0
+    let .Some((_, higher, _)) = v.project(p.add(vec3(0.0, 1.0, 0.0))) else { assert false; return }
+    assert higher < y
+    assert v.project(v.eye.sub(v.ahead)) is .None
+}
+
+test "a wall is as bright from afar as from close by" {
+    let s = wall_sweep(12.0)
+    let mean: Vec<f32> = []
+    for back in [6.0f32, 16.0] {
+        let p = Painter.new(160u32, 120u32)
+        let v = View.look(vec3(0.0, 0.0, -back), 0.0, 0.0, 0.35, 160u32, 120u32)
+        p.cover(v, s)
+        p.add(v, s)
+        let sum = 0.0f32
+        for y in 40u64..80u64 { for x in 60u64..100u64 { sum += p.light[(y * 160u64 + x) * 3u64] } }
+        mean.push(sum / 1600.0)
+    }
+    assert mean[0] > 0.1
+    assert (mean[1] / mean[0] - 1.0).abs() < 0.15
+}
+
+test "a return behind a nearer one is dimmed and a renewed one is not drawn" {
+    let s = wall_sweep(12.0)
+    let v = View.look(vec3(0.0, 0.0, 0.0), 0.0, 0.0, 0.5, 120u32, 90u32)
+    let open = Painter.new(120u32, 90u32)
+    open.cover(v, s)
+    open.add(v, s)
+    let behind = Painter.new(120u32, 90u32)
+    std.slice.fill(mut behind.depth, 5.0f32)
+    behind.add(v, s)
+    let (a, b) = (0.0f32, 0.0f32)
+    for x in open.light { a += x }
+    for x in behind.light { b += x }
+    assert (b / a - HIDDEN).abs() < 0.001
+    for i in 0u64..s.cells.len() { if s.cells[i] != 0u32 { s.cells[i] |= RENEWED } }
+    let none = Painter.new(120u32, 90u32)
+    none.add(v, s)
+    for x in none.light { assert x == 0.0 }
+}
+
+test "the plan for the GPU is sound, and a frame only touches what it made" {
+    let r = sixteenth()
+    let c = Cloud.new(2280u32, 1352u32, "bgra8unorm", r, 2.0)
+    assert c.plan.faults().len == 0u64
+    let s = Sweep.new(coarse(96u32), vec3(1.0, 2.0, 3.0), 0.5, 1u32)
+    let v = View.look(vec3(0.0, 0.0, 0.0), 0.0, 0.0, 1.0, 2280u32, 1352u32)
+    let bytes = c.uniform_bytes(v, 4.0, [s.tripod()], [Look { beam: .Some(3u32) }], 7u64, [])
+    assert bytes.len() == UNIFORM_BYTES
+    let columns = r.rows.to_u64() * 4u64
+    let f = bm_gpu_plan.Frame { writes: [
+        bm_gpu_plan.Write { to: c.uniforms, size: bytes.len() },
+        bm_gpu_plan.Write { to: c.cells, offset: r.cells() * 12u64 + columns * 2559u64, slot: 1u32, size: columns },
+        bm_gpu_plan.Write { to: c.shots, offset: 16u64, slot: 2u32, size: 32u64 },
+    ], run: c.run([0u32, 3u32], true, true) }
+    assert c.plan.review_frame(f).len() == 0u64
+}
+
+test "columns and hand-fired points go to the GPU as the words they are kept in" {
+    let s = Sweep.new(coarse(96u32), vec3(0.0, 0.0, 0.0), 0.0, 1u32)
+    let rows = s.raster.rows.to_u64()
+    s.cells[rows * 5u64 + 2u64] = 0x01020304u32
+    let out = Vec.filled(rows * 8u64, 0u8)
+    assert s.column_bytes(5u32, 7u32, mut out) == rows * 8u64
+    assert out[8] == 4u8 && out[9] == 3u8 && out[10] == 2u8 && out[11] == 1u8
+    assert s.column_bytes(5u32, 8u32, mut out) == 0u64
+}
+
+test "hand-fired points spread about their aim, wrap round and mark what moved" {
+    let room = World.build([Solid { shape: .Block, at: vec3(0.0, 0.0, 12.5), frame: level(), size: vec3(40.0, 40.0, 0.5), matter: 0u32 }], [Matter { albedo: 0.8 }])
+    let nearer = World.build([Solid { shape: .Block, at: vec3(0.0, 0.0, 11.5), frame: level(), size: vec3(40.0, 40.0, 0.5), matter: 0u32 }], [Matter { albedo: 0.8 }])
+    let known = Sweep.new(coarse(720u32), vec3(0.0, 0.0, 0.0), 0.0, 1u32)
+    while known.advance(room) is .Some(_) {}
+    let space = Voxels.new(vec3(-20.0, -20.0, 0.0), vec3(20.0, 20.0, 20.0), 0.25)
+    let h = Shots.new(1000u64)
+    let (from, kept, mean) = h.burst(room, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.05, 600u32, known, mut space)
+    assert from == 0u64 && kept == 600u64 && (mean - 12.0).abs() < 0.2 && space.count == 0u64
+    let inside = 0u32
+    for p in h.points { if (p.x * p.x + p.y * p.y).sqrt() / p.z < 0.05 { inside += 1u32 } }
+    // One standard deviation of a round spot holds 39 percent.
+    assert inside > 200u32 && inside < 270u32
+    let _ = h.burst(nearer, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.05, 600u32, known, mut space)
+    assert h.points.len() == 1000u64 && h.head == 200u64 && space.count > 10u64
+    assert (h.cells[199] & CHANGED) != 0u32
+}

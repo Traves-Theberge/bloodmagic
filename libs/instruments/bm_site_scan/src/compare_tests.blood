@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+namespace bm_site_scan
+
+// A room 20 m square and 6 m high with one block in it.
+priv fn room(x: f32, z: f32, half: f32, hush: Option<Vec3> = .None) -> World {
+    let m = [Matter { albedo: 0.5 }, Matter { albedo: 0.0 }]
+    let solids = [
+        Solid { shape: .Block, at: vec3(0.0, -0.5, 0.0), frame: level(), size: vec3(11.0, 0.5, 11.0), matter: 0u32 },
+        Solid { shape: .Block, at: vec3(0.0, 6.5, 0.0), frame: level(), size: vec3(11.0, 0.5, 11.0), matter: 0u32 },
+        Solid { shape: .Block, at: vec3(-10.5, 3.0, 0.0), frame: level(), size: vec3(0.5, 4.0, 11.0), matter: 0u32 },
+        Solid { shape: .Block, at: vec3(10.5, 3.0, 0.0), frame: level(), size: vec3(0.5, 4.0, 11.0), matter: 0u32 },
+        Solid { shape: .Block, at: vec3(0.0, 3.0, -10.5), frame: level(), size: vec3(11.0, 4.0, 0.5), matter: 0u32 },
+        Solid { shape: .Block, at: vec3(0.0, 3.0, 10.5), frame: level(), size: vec3(11.0, 4.0, 0.5), matter: 0u32 },
+        Solid { shape: .Block, at: vec3(x, half, z), frame: level(), size: vec3(half, half, half), matter: 0u32 },
+    ].to_vec()
+    if hush is .Some(at) { solids.push(Solid { shape: .Block, at, frame: level(), size: vec3(0.3, 1.2, 0.3), matter: 1u32 }) }
+    World.build(solids, m)
+}
+
+priv fn swept(w: World, station: Vec3, serial: u32, yaw: f32 = 0.0) -> Sweep {
+    let s = Sweep.new(coarse(720u32), station, yaw, serial)
+    while s.advance(w) is .Some(_) {}
+    move s
+}
+
+priv fn all(mut a: Sweep, b: Sweep, renew: bool, mut space: Voxels) -> Marked {
+    let sum = Marked {}
+    for c in 0u32..a.raster.cols {
+        let m = a.compare(b, c, renew, mut space)
+        sum.changed += m.changed
+        sum.silent += m.silent
+    }
+    sum
+}
+
+priv fn cubes() -> Voxels { Voxels.new(vec3(-11.0, -1.0, -11.0), vec3(11.0, 7.0, 11.0), 0.25) }
+
+test "nothing moved, so nothing is marked" {
+    let w = room(3.0, 4.0, 0.5)
+    let a = swept(w, vec3(0.0, 1.7, 0.0), 1u32)
+    let b = swept(w, vec3(0.0, 1.7, 0.0), 2u32)
+    let v = cubes()
+    let m = all(mut b, a, false, mut v)
+    assert m.changed == 0u32 && m.silent == 0u32 && v.count == 0u64
+    // The same from another station, turned: most of the room is confirmed and none of it contradicted.
+    let c = swept(w, vec3(-4.0, 1.5, -3.0), 3u32, 0.7)
+    let n = all(mut c, a, false, mut v)
+    assert (n.changed + n.silent).to_f64() < c.returned.to_f64() * 0.0005
+}
+
+test "a moved block is new where it stands and gone where it stood" {
+    let station = vec3(0.0, 1.7, 0.0)
+    let a = swept(room(3.0, 4.0, 0.5), station, 1u32)
+    let b = swept(room(3.0, 5.5, 0.5), station, 2u32)
+    let v = cubes()
+    let fresh = all(mut b, a, false, mut v)
+    assert fresh.changed > 100u32
+    // Every marked point of the new sweep lies on the block where it now stands.
+    for c in 0u32..b.raster.cols {
+        for r in 0u32..b.raster.rows {
+            if (b.cell(c, r) & CHANGED) == 0u32 { continue }
+            let p = b.point(c, r)
+            assert (p.x - 3.0).abs() < 0.6 && (p.z - 5.5).abs() < 0.6 && p.y < 1.1
+        }
+    }
+    let gone = all(mut a, b, true, mut v)
+    assert gone.changed > 100u32
+    let kept = 0u64
+    for c in 0u32..a.raster.cols {
+        for r in 0u32..a.raster.rows {
+            let cell = a.cell(c, r)
+            if (cell & RENEWED) != 0u32 { kept += 1u64 }
+            if (cell & CHANGED) == 0u32 { continue }
+            let p = a.point(c, r)
+            assert (p.x - 3.0).abs() < 0.6 && (p.z - 4.0).abs() < 0.6 && p.y < 1.1
+        }
+    }
+    assert kept.to_f64() > a.returned.to_f64() * 0.97
+    // Three faces of a one metre cube fill between 40 and 61 cubes a quarter metre wide, twice over.
+    assert v.volume() > 0.8 && v.volume() < 2.6
+}
+
+test "a move below the detectable distance is not reported and one above it is" {
+    let station = vec3(0.0, 1.7, 0.0)
+    let a = swept(room(3.0, 4.0, 0.5), station, 1u32)
+    let least = detectable(4.0, 0.5, a.raster.step())
+    assert least > 0.02 && least < 0.05
+    let v = cubes()
+    let still = swept(room(3.0, 4.0 - least * 0.4, 0.5), station, 2u32)
+    assert all(mut still, a, false, mut v).changed < 5u32
+    let moved = swept(room(3.0, 4.0 - least * 4.0, 0.5), station, 3u32)
+    assert all(mut moved, a, false, mut v).changed > 100u32
+}
+
+test "something that returns nothing is found by what it hides" {
+    let station = vec3(0.0, 1.7, 0.0)
+    let a = swept(room(3.0, 4.0, 0.5), station, 1u32)
+    let b = swept(room(3.0, 4.0, 0.5, .Some(vec3(-3.0, 1.2, -5.0))), station, 2u32)
+    let v = cubes()
+    let fresh = all(mut b, a, false, mut v)
+    assert fresh.changed == 0u32 && fresh.silent == 0u32
+    let lost = all(mut a, b, true, mut v)
+    assert lost.changed == 0u32 && lost.silent > 300u32
+    // All of it lies beyond the thing, along the beams it stopped.
+    for c in 0u32..a.raster.cols {
+        for r in 0u32..a.raster.rows {
+            if (a.cell(c, r) & SILENT) == 0u32 { continue }
+            let d = a.point(c, r).sub(station)
+            assert d.z < -4.0 && (d.x / d.z - 0.6).abs() < 0.12
+        }
+    }
+}
+
+test "a place the other sweep could not see is not called a change" {
+    let a = swept(room(0.0, 4.0, 1.0), vec3(0.0, 1.0, 0.0), 1u32)
+    // From behind the block, its far side and the floor in its shadow are new but not changed.
+    let b = swept(room(0.0, 4.0, 1.0), vec3(0.0, 1.0, 8.0), 2u32)
+    let v = cubes()
+    let m = all(mut b, a, false, mut v)
+    assert (m.changed + m.silent).to_f64() < b.returned.to_f64() * 0.0005
+    let p = vec3(0.0, 1.0, 5.0)
+    assert a.judge(p, 3.0, 0.5) == Verdict.Unseen
+}
+
+test "cubes are counted once and ignored outside their space" {
+    let v = Voxels.new(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0), 0.5)
+    v.add(vec3(0.1, 0.1, 0.1))
+    v.add(vec3(0.2, 0.3, 0.4))
+    v.add(vec3(0.7, 0.1, 0.1))
+    v.add(vec3(-0.1, 0.0, 0.0))
+    v.add(vec3(9.0, 0.0, 0.0))
+    assert v.count == 2u64 && v.volume() == 0.25
+    v.clear()
+    assert v.count == 0u64
+}
+
+test "changed cubes that touch form one region with the right place and size" {
+    let v = Voxels.new(vec3(0.0, 0.0, 0.0), vec3(30.0, 6.0, 30.0), 0.25)
+    for i in 0u32..4u32 { for j in 0u32..4u32 { for k in 0u32..4u32 {
+        v.add(vec3(4.1 + 0.25 * i.to_f32(), 1.1 + 0.25 * j.to_f32(), 4.1 + 0.25 * k.to_f32()))
+        if i < 3u32 { v.add(vec3(20.1 + 0.25 * i.to_f32(), 1.1 + 0.25 * j.to_f32(), 20.1 + 0.25 * k.to_f32())) }
+    } } }
+    v.add(vec3(29.0, 1.0, 2.0))
+    let r = v.regions(5u64, 8u32)
+    assert r.len() == 2u64
+    assert r[0].cubes == 64u32 && (r[0].volume - 1.0).abs() < 0.0001
+    assert (r[0].center.x - 4.5).abs() < 0.13 && (r[0].center.y - 1.5).abs() < 0.13 && (r[0].center.z - 4.5).abs() < 0.13
+    assert r[1].cubes == 48u32 && r[1].center.x > 20.0
+    assert v.regions(1u64, 1u32).len() == 1u64
+}
