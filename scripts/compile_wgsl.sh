@@ -49,4 +49,4 @@ for dir in libs/gpu/bm_wgsl libs/gpu/bm_wgsl_suite; do
 done
 
 echo "=== [4/4] Test shader compilation, binding layouts and live Metal rendering ==="
-blood test bm_optics bm_wgsl bm_wgsl_suite bm_platform_gpu --timeout 180
+blood test bm_optics bm_wgsl bm_wgsl_suite bm_platform_gpu --timeout 180 --show-output
