@@ -237,7 +237,7 @@ blood build project_workspace.main --release --opt 3 -o ./project_workspace
 ./project_workspace --query '?tag=PTZ-203&view=plan' --png plan.png
 ./project_workspace --smoke
 ./project_workspace --memory > desktop-memory.csv
-blood build project_workspace_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_layer_inspector/layers.wasm
+blood run bm_wasm_build.main -- project_workspace_surface
 blood test bm_blueprint bm_blueprint_view bm_layer_tree bm_workspace project_workspace_wasm --timeout 180
 ```
 
@@ -333,7 +333,7 @@ blood test bm_project bm_stored_zip bm_map_workspace --timeout 180
 blood test bm_route_profile bm_section_view bm_workspace project_workspace_wasm --timeout 180
 blood test bm_laz bm_point_cloud bm_point_view bm_cloud_section field_recorder_wasm --timeout 180
 blood test bm_site_survey bm_blueprint bm_blueprint_view bm_layer_tree --timeout 180
-blood build project_workspace_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_layer_inspector/layers.wasm
+blood run bm_wasm_build.main -- project_workspace_surface
 python3 -m http.server 8000 --directory docs
 ```
 

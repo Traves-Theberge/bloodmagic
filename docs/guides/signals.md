@@ -286,8 +286,7 @@ The second query covers two readings and one break. Keep the index with the exac
 ```sh
 blood test bm_field_data bm_geotiff bm_field_signals field_signals field_signals_wasm --timeout 180
 blood test bm_geo bm_laz bm_point_cloud bm_point_view bm_map_signals bm_recording bm_field_recorder field_recorder_wasm --timeout 180
-sh scripts/build_field_signals.sh
-sh scripts/build_field_recorder.sh
+blood run bm_wasm_build.main -- field_signals_surface field_recorder_surface
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
 

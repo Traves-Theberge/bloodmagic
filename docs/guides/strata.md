@@ -133,7 +133,7 @@ The browser build imports one synchronous pixel submission function. The shared 
 
 ```sh
 blood test bm_strata bm_relief bm_strata_view spatial_plates_wasm --timeout 180
-sh scripts/build_strata_wasm.sh
+blood run bm_wasm_build.main -- spatial_plates_surface
 node scripts/check_strata_browser.cjs http://127.0.0.1:8000/
 ```
 

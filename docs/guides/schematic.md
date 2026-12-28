@@ -151,7 +151,7 @@ Use `pick` and `Anchor.locate` to keep a pin attached while vertices move. Keep 
 The public studio uses checked-in, compressed data. No API credentials or browser-side data service is required. From the repository root, run the geometry build and focused checks with Blood 0.0.19 and Node 24.
 
 ```sh
-./scripts/build_schematic_wasm.sh
+blood run bm_wasm_build.main -- schematic_studio schematic_film
 blood test bm_schematic bm_mp4_isobmff --timeout 180
 node --test scripts/check_schematic_studio.mjs
 ```

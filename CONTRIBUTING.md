@@ -44,7 +44,8 @@ Look in `std` first with `blood map --sig`. Blood 0.0.24 already has:
 blood check
 blood test bm_forms form_studio              # what you changed
 blood run bm_catalog.main -- --check         # lists, tables and gallery
-python3 scripts/check_docs.py
+blood run bm_pages_check.main -- --docs
+blood run bm_wasm_build.main -- web_marbling  # rebuild a page's module, listed in catalog/wasm.txt
 ```
 
 After GitHub Pages publishes a commit, run `blood run bm_pages_check.main` from that checkout to [verify the hosted studios](tools/bm_pages_check/). Add `-- --local` for an offline check before pushing.
@@ -53,7 +54,7 @@ To work out the packages from a diff, or run one slice of the full suite:
 
 ```sh
 blood test $(git diff --name-only origin/main...HEAD | blood run bm_catalog.main -- --changed)
-./scripts/compile_wgsl.sh                    # once, before the full suite
+blood run bm_wgsl_codegen.main -- --metal    # once, before the full suite
 blood test $(blood run bm_catalog.main -- --shard 1/12) --all-reaching --timeout 180
 ```
 

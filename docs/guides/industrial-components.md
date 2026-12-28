@@ -184,7 +184,7 @@ blood build bm_storybook_codegen.main --dev -o "$out/catalog"
 "$out/catalog" --check
 blood build bm_docgen_cli.main --dev -o "$out/reference"
 "$out/reference" --check
-python3 scripts/check_docs.py
+blood run bm_pages_check.main -- --docs
 ```
 
 Run either generator without `--check` to refresh its output. Keep the shared styles in `docs/api.css`, browser behavior in `docs/api.js` and page markup in `tools/bm_docgen_cli/src/reference.blood`. The generator replaces files in `docs/api/`.
@@ -208,7 +208,7 @@ For a complete example, compare [Signal inspector](../components/starter.html) a
 After editing the controls or their public assets, rebuild the module and then both downloads from the repository root.
 
 ```sh
-blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
+blood run bm_wasm_build.main -- instruments_wasm
 blood run bm_starter_pack.main
 blood run bm_starter_pack.main -- --check
 blood test bm_instruments instruments_wasm bm_timetable bm_starter_pack bm_browser_check --timeout 180

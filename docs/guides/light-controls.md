@@ -62,7 +62,7 @@ blood pkg fetch
 blood run instruments.main -- --png inspector.png
 blood run instruments.main -- --open samples.csv
 blood test bm_instruments bm_light_controls instruments_wasm --timeout 180
-blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
+blood run bm_wasm_build.main -- instruments_wasm
 ```
 
 The desktop picker uses macOS. The command-line path and the headless PNG export are also available without the picker. The examples below describe the existing browser custom elements still used by other studios. The downloadable starter uses the Blood types above.
@@ -291,10 +291,10 @@ Umbra reports elapsed time, frequency and amplitude in the distributed audio. Th
 ## Build and check
 
 ```sh
-blood build umbra_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_umbra_studio/umbra.wasm
+blood run bm_wasm_build.main -- umbra_wasm
 blood test bm_umbra bm_schematic bm_audio_io umbra_wasm bm_caustics bm_audio_dsp_pro bm_light_controls bm_light_metal umbra --timeout 180
 # Shared optical kernel used by the other embedded instruments
-./scripts/build_umbra_wasm.sh
+blood run bm_wasm_build.main -- umbra_studio
 node --test scripts/check_umbra_studio.mjs
 python3 -m http.server 8769 --directory docs
 ```

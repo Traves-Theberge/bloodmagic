@@ -69,7 +69,7 @@ The [world archive](../web_map_studio/data/globe/world.pmtiles) uses the Natural
 ```sh
 python scripts/build_street_samples.py washington-260101.osm.pbf /path/to/streets-cache
 python scripts/build_world_sample.py /path/to/globe-cache
-sh scripts/build_map_wasm.sh
+blood run bm_wasm_build.main -- atlas_globe atlas_analysis atlas_galaxy atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
 blood test bm_geo bm_map_vector bm_map_tiles bm_map_galaxy bm_map_topo
 node --test scripts/check_vectors.mjs scripts/check_atlas.mjs
 node scripts/check_vectors_browser.cjs http://localhost:8080/
@@ -114,7 +114,7 @@ The elevation readout uses a separate global grid of 10 arc minute cells, about 
 
 The sources load from the documentation site only when Globe opens. The CPU renderer is available with [renderer=canvas](../web_map_studio/?mode=3&renderer=canvas). To regenerate data, install the Python dependencies listed in `scripts/build_globe_sample.py` and pass that script an external cache directory. It checks the source hashes before using them. Run `python3 scripts/build_globe_sample.py --overview-only` to rebuild just the 1,024-pixel overview from the bundled JPEGs.
 
-Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood modules. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
+Use `blood run bm_wasm_build.main --` with a package name to rebuild a standalone Blood module. `catalog/wasm.txt` lists them. Run `node --test scripts/check_atlas.mjs` for coordinate, archive and geometry tests. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
 
 ## Explore a simulated galaxy
 
@@ -126,7 +126,7 @@ Use `sh scripts/build_map_wasm.sh` to rebuild the standalone Blood modules. Run 
 - Select a jump in the sequence, then open **Star system**. Click a planet or use the arrow keys on the planetary strip. **Run orbits** advances model time. Each orbit solves Kepler’s equation using its own eccentricity and period. **Compress AU** uses a square-root radius so inner planets remain visible. Switch it off for linear spacing. The planet symbols and star are enlarged. The shaded band is a simple luminosity-based temperature zone.
 - Export the plotted view as PNG, the relay network or current star system as JSON, or the jump sequence as CSV. Interstellar distances use kly. System distances use astronomical units, periods use years, temperature uses kelvin and planetary radii use Earth radii.
 
-For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The browser loads a separate catalog module on demand. Rebuild it with `sh scripts/build_map_wasm.sh atlas_galaxy`.
+For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The browser loads a separate catalog module on demand. Rebuild it with `blood run bm_wasm_build.main -- atlas_galaxy`.
 
 ## Explore terrain in three dimensions
 

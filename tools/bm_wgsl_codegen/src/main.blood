@@ -20,8 +20,57 @@ priv fn write_spirv(path: str, words: Vec<u32>) needs { std.sys.Fs } fails { std
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move raw))?
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+struct MetalError { message: str }
+
+/// Run one of the Xcode Metal tools.
+priv fn xcrun(tool: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, MetalError } {
+    let cmd = std.sys.command("xcrun")
+    for arg in ["-sdk", "macosx", tool.clone()] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { fail MetalError { message: "xcrun ${tool} failed.\n${out.stderr}" } }
+}
+
+/// Compile a Metal source to a library, through an intermediate file beside it.
+priv fn metallib(source: str, library: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, MetalError } {
+    let air = "${library}.air"
+    xcrun("metal", ["-c", source.clone(), "-o", air.clone()])?
+    xcrun("metallib", [air.clone(), "-o", library.clone()])?
+    std.sys.Fs.remove(air)?
+}
+
+/// The tracked optics files are references that this tool does not write.
+priv fn optics_issue(spirv: [u8], hlsl: str, metal: str) -> str {
+    let magic = [3u8, 2, 35, 7]
+    for i in 0u64..4 { if i >= spirv.len() || spirv[i] != magic[i] { return "SPIR-V has the wrong magic number" } }
+    if !hlsl.contains("bm_optics_render") || !hlsl.contains("cbuffer") { return "HLSL lacks its entry point or cbuffer" }
+    if !metal.contains("[[buffer(0)]]") || !metal.contains("[[buffer(1)]]") { return "Metal lacks explicit buffer bindings" }
+    if metal.contains("fake0") { return "Metal still has placeholder bindings" }
+    ""
+}
+
+priv fn build_metal(sources: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, MetalError } {
+    let optics = "libs/gpu/bm_optics/generated/bm_optics"
+    let issue = optics_issue(std.sys.Fs.read("${optics}.spv")?, source("${optics}.hlsl")?, source("${optics}.metal")?)
+    if !issue.is_empty() { fail MetalError { message: "${optics}: ${issue}" } }
+    // The optics package compiles its source at run time, so this copy only proves it builds.
+    let scratch = "libs/gpu/bm_wgsl/generated/bm_optics.metallib"
+    metallib("${optics}.metal", scratch)?
+    std.sys.Fs.remove(scratch)?
+    for path in sources { metallib(path, path.replace(".metal", ".metallib"))? }
+    std.sys.Stdio.write_out("Built ${sources.len()} Metal libraries\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let metal = args.len() == 1 && args[0] == "--metal"
+    if !args.is_empty() && !metal {
+        std.sys.Stdio.eprintln("Usage: bm_wgsl_codegen [--metal]\n  --metal  also check the optics shader and build the Metal libraries with Xcode")
+        return 2
+    }
     try {
+        let sources: Vec<str> = []
         let core = bm_wgsl.all_shader_specs()
         std.sys.Fs.make_dir_all("libs/gpu/bm_wgsl/generated")?
         for spec in core {
@@ -29,6 +78,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let wgsl = source(spec.wgsl_path)?
             let out = bm_wgsl.compile_wgsl_all_targets(spec.entry_fn, wgsl)?
             write_spirv(spec.spv_path, out.spv_words)?
+            sources.push(spec.metal_path.clone())
             std.sys.Fs.write(spec.metal_path, std.bytes.of_str(out.metal_src))?
             std.sys.Fs.write(spec.hlsl_path, std.bytes.of_str(out.hlsl_src))?
             std.sys.Fs.write("libs/gpu/bm_wgsl/generated/${spec.name}.wgsl", std.bytes.of_str(wgsl))?
@@ -40,14 +90,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let wgsl = source(spec.wgsl_path)?
             let out = bm_wgsl_suite.compile_wgsl_all_targets(spec.entry_fn, wgsl)?
             write_spirv(spec.spv_path, out.spv_words)?
+            sources.push(spec.metal_path.clone())
             std.sys.Fs.write(spec.metal_path, std.bytes.of_str(out.metal_src))?
             std.sys.Fs.write(spec.hlsl_path, std.bytes.of_str(out.hlsl_src))?
             std.sys.Fs.write(spec.gen_wgsl_path, std.bytes.of_str(out.wgsl_src))?
         }
         std.sys.Fs.write("docs/components/cloud-volume.wgsl", std.bytes.of_str(bm_volumetrics.WGSL_CLOUD_VOLUME))?
         std.sys.Fs.write("docs/components/cloud-bake.wgsl", std.bytes.of_str(bm_volumetrics.WGSL_CLOUD_BAKE))?
+        if metal { build_metal(sources)? }
         0u8
     } catch {
+        MetalError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1u8
+        }
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Cannot read the shader or write its generated files. Run from the workspace root.")
             2u8
@@ -65,4 +121,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             1u8
         }
     }
+}
+
+test "the optics references need their format marker, entry point and bindings" {
+    let spirv = [3u8, 2, 35, 7, 0]
+    let hlsl = "cbuffer P {} void bm_optics_render() {}"
+    let metal = "a [[buffer(0)]] b [[buffer(1)]]"
+    assert optics_issue(spirv, hlsl, metal).is_empty()
+    assert !optics_issue(spirv[1..5], hlsl, metal).is_empty()
+    assert !optics_issue(spirv[0..3], hlsl, metal).is_empty()
+    assert !optics_issue(spirv, "void bm_optics_render() {}", metal).is_empty()
+    assert !optics_issue(spirv, hlsl, "a [[buffer(0)]]").is_empty()
+    assert !optics_issue(spirv, hlsl, "${metal} fake0").is_empty()
 }

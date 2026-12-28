@@ -1,0 +1,116 @@
+namespace bm_wasm_build
+
+const USAGE: str = "Usage: bm_wasm_build [--check] (--all | PACKAGE...)\n  Build modules from catalog/wasm.txt and write them under docs/.\n  --check  build and compare, but write nothing"
+
+/// The only function a page may lend a module. See docs/shared/blood_surface.js.
+const PRESENT: str = "env.blood_present_rgba"
+
+struct Module { package: str, path: str, opt: str, pages: u64 }
+
+fn parse(table: str, mut errors: Vec<str>) -> Vec<Module> {
+    let out: Vec<Module> = []
+    let seen = Set.new<str>()
+    for line in table.lines() {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        let cells: Vec<str> = []
+        for cell in line.split("|") { cells.push(cell.trim()) }
+        let good = cells.len() == 4 && !cells[0].is_empty() && !cells[0].contains(" ")
+            && cells[1].ends_with(".wasm") && !cells[1].contains("..") && (cells[2] == "z" || cells[2] == "3")
+        let pages = if good && cells[3] != "-" { std.text.parse_u64(cells[3]) ?? 0 } else { 0u64 }
+        if !good || pages > 65536 || (cells[3] != "-" && pages == 0) {
+            errors.push("Unreadable row in catalog/wasm.txt: ${line}")
+            continue
+        }
+        if !seen.insert(cells[0].clone()) {
+            errors.push("${cells[0]} is listed twice in catalog/wasm.txt")
+            continue
+        }
+        out.push(Module { package: cells[0].clone(), path: "docs/${cells[1]}", opt: cells[2].clone(), pages })
+    }
+    out
+}
+
+/// Whether a module names a folder of the computer that built it.
+fn leaks(data: [u8], folders: [str]) -> bool {
+    for folder in folders {
+        if folder.len() < 2 { continue }
+        let needle = std.bytes.of_str("${folder}/")
+        if std.bytes.find(data, 0, data.len(), needle) < data.len() { return true }
+    }
+    false
+}
+
+/// Compile one module to `scratch`, then check it and apply its memory limit.
+fn compile(module: Module, scratch: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Rejected } {
+    let cmd = std.sys.command("blood")
+    for arg in ["--frozen", "build", module.package.clone(), "--target", "wasm32-unknown-unknown", "--emit", "cdylib",
+        "--release", "--opt", module.opt.clone(), "-o", scratch.clone()] { std.sys.arg(mut cmd, arg) }
+    let done = std.sys.Process.run_status(cmd)?
+    if !(done.status is .Code(0)) { fail Rejected { why: "does not build\n${done.stdout}${done.stderr}" } }
+    let data = std.sys.Fs.read(scratch)?
+    std.sys.Fs.remove(scratch)?
+    let needs = try { imports(data)? } catch { Error.Format => { fail Rejected { why: "is not a module with function imports only" } } }
+    for name in needs { if name != PRESENT { fail Rejected { why: "needs the import ${name}" } } }
+    if leaks(data, [std.os.env("PWD") ?? "", std.os.env("HOME") ?? ""]) { fail Rejected { why: "contains a path from this computer" } }
+    if module.pages == 0 { return data }
+    try { limit(data, module.pages)? } catch { Error.Format => { fail Rejected { why: "does not fit in ${module.pages} pages" } } }
+}
+
+struct Rejected { why: str }
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let check = false
+    let all = false
+    let names: Vec<str> = []
+    for arg in std.os.args() {
+        if arg == "--check" { check = true }
+        else if arg == "--all" { all = true }
+        else { names.push(arg.clone()) }
+    }
+    let errors: Vec<str> = []
+    let table = parse(std.sys.Fs.read_text("catalog/wasm.txt")?, mut errors)
+    for name in names {
+        let known = false
+        for module in table { if module.package == name { known = true } }
+        if !known { errors.push("catalog/wasm.txt has no package ${name}") }
+    }
+    if !errors.is_empty() || all == !names.is_empty() {
+        for error in errors { std.sys.Stdio.eprintln(error) }
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let failed = 0u64
+    let scratch = "${std.sys.temp_dir()}/bm_wasm_build.${std.sys.Process.pid()}.wasm"
+    for module in table {
+        if !all && !names.contains(module.package) { continue }
+        let data = try { compile(module, scratch)? } catch {
+            Rejected { why } => {
+                std.sys.Stdio.eprintln("${module.package} ${why}")
+                failed += 1
+                continue
+            },
+            _ => ?,
+        }
+        let old: Vec<u8> = if std.sys.Fs.exists(module.path)? { std.sys.Fs.read(module.path)? } else { [] }
+        let same = std.bytes.eq(old, data)
+        if !same && check { failed += 1 }
+        if !same && !check { std.sys.Fs.write(module.path, data)? }
+        let note = if same { "current" } else if check { "stale" } else { "written" }
+        std.sys.Stdio.write_out("${note}  ${module.path}  ${data.len()} bytes\n")?
+    }
+    if failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try { run()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Cannot start Blood or access the modules. Run at the BloodMagic root with blood on the PATH.")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("catalog/wasm.txt must be UTF-8.")
+            2
+        },
+    }
+}

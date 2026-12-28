@@ -103,7 +103,7 @@ blood pkg fetch
 blood run instruments.main -- --pair --png routes.png
 blood run instruments.main -- --pair --open schedule.json
 blood test bm_instruments bm_route_trace instruments_wasm --timeout 180
-blood build instruments_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/components/instruments.wasm
+blood run bm_wasm_build.main -- instruments_wasm
 ```
 
 ### Embed a single route
@@ -165,7 +165,7 @@ From the repository root, run the same Blood interaction and file tests used by 
 
 ```sh
 blood test bm_map_city bm_timetable bm_route_trace bm_interchange interchange_wasm --timeout 180
-blood build interchange_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_interchange_studio/interchange.wasm
+blood run bm_wasm_build.main -- interchange_surface
 python3 -m http.server 8080 --bind 127.0.0.1 --directory docs
 ```
 

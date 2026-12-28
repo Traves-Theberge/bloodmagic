@@ -58,8 +58,7 @@ blood build field_studies.main --release --opt 3 -o "$out/studies"
 Use `--assets path/to/docs` to read assets from another directory. The window writes uniquely named files to the current directory or an existing `--output-dir`. The window title and standard error report the destination. Command-line export writes to the exact path passed. The smoke check reads four frames back from an offscreen window. It changes study by keyboard, opens Folio by pointer and closes it with Escape. It checks the active view, the pixel count and that the image changes each time.
 
 ```sh
-blood build field_studies_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o "$out/studies.wasm"
-install -m 644 "$out/studies.wasm" docs/web_field_studies/studies.wasm
+blood run bm_wasm_build.main -- field_studies_surface
 "$out/studies" --cover docs/web_field_studies/cover.png
 python3 -m http.server 8000 --directory docs
 ```

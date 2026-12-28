@@ -635,5 +635,5 @@
 | [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Tool | Compile WGSL to Metal, SPIR-V and HLSL |
 | [`bm_benchmark`](tools/bm_benchmark/) | Tool | Shared workloads for native and WASM comparisons |
 | [`bm_measure`](tools/bm_measure/) | Tool | Native timing runner for those workloads |
-| [`bm_wasm_limit`](tools/bm_wasm_limit/) | Tool | Set a memory limit on standalone Blood WebAssembly workers |
+| [`bm_wasm_build`](tools/bm_wasm_build/) | Tool | Build the browser modules listed in `catalog/wasm.txt` and check that they are current and need no imports |
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |

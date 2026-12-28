@@ -1,0 +1,445 @@
+namespace bm_pages_check
+
+const SOURCE: str = "https://github.com/voidfab/bloodmagic/blob/main/"
+
+/// The parts of an HTML page that links and catalogs refer to.
+struct Page {
+    ids: Set<str> = Set.new<str>(),
+    links: Vec<str> = [],
+    sources: Vec<str> = [],
+    tabs: u64 = 0,
+}
+
+/// A checkout's `docs/` folder. Paths are relative to the repository root.
+/// Files come from directory listings, so a link with the wrong case is an
+/// error on every platform.
+struct Site {
+    files: Set<str> = Set.new<str>(),
+    dirs: Set<str> = Set.new<str>(),
+    paths: Vec<str> = [],
+    pages: Map<str, Page> = Map.new<str, Page>(),
+    guides: Map<str, str> = Map.new<str, str>(),
+}
+
+@derive(std.Json)
+struct Item { kind: str, name: str }
+
+@derive(std.Json)
+struct Module { name: str, items: Vec<Item> }
+
+@derive(std.Json)
+struct Reference { modules: Vec<Module> }
+
+@derive(std.Json)
+struct Story { name: str, studio: Option<str> }
+
+fn space(c: u8) -> bool { std.text.is_ascii_space(c) }
+
+fn word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+fn word_end(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from, word) }
+
+fn record(tag: str, attrs: Map<str, str>, mut page: Page) {
+    let id = attrs.lookup("id") ?? ""
+    if !id.is_empty() { page.ids.insert(id) }
+    if (attrs.lookup("role") ?? "") == "tab" { page.tabs += 1 }
+    if tag == "a" && std.text.split_whitespace(attrs.lookup("class") ?? "").contains("source") {
+        page.sources.push(attrs.lookup("href") ?? "")
+    }
+    for key in ["src", "href", "poster"] {
+        let link = attrs.lookup(key) ?? ""
+        if !link.is_empty() { page.links.push(link) }
+    }
+}
+
+/// Read start tags and their attributes. Comments, scripts and other raw text
+/// are skipped. The last of two attributes with the same name wins.
+fn parse_page(source: str) -> Page {
+    let page = Page {}
+    let n = source.len()
+    let i = 0u64
+    while i < n {
+        i = source.find_from("<", i) ?? n
+        if i + 1 >= n { break }
+        if source.matches_at(i, "<!--") {
+            let end = source.find_from("-->", i + 4) ?? n
+            i = end + 3
+            continue
+        }
+        let c = source.byte(i + 1)
+        if c == '!' || c == '?' || c == '/' {
+            i = source.find_from(">", i) ?? n
+            continue
+        }
+        if !std.text.is_ascii_alpha(c) {
+            i += 1
+            continue
+        }
+        let start = i + 1
+        i = std.text.skip_bytes(source, start, |b| !space(b) && b != '/' && b != '>')
+        let tag = std.text.ascii_lower_str(source[start..i].clone())
+        let attrs = Map.new<str, str>()
+        loop {
+            i = std.text.skip_bytes(source, i, |b| space(b) || b == '/')
+            if i >= n || source.byte(i) == '>' { break }
+            let from = i
+            i = std.text.skip_bytes(source, i + 1, |b| !space(b) && b != '/' && b != '>' && b != '=')
+            let name = std.text.ascii_lower_str(source[from..i].clone())
+            let at = std.text.skip_bytes(source, i, space)
+            let value = ""
+            if at < n && source.byte(at) == '=' {
+                i = std.text.skip_bytes(source, at + 1, space)
+                if i >= n { break }
+                let quote = source.byte(i)
+                let quoted = quote == '"' || quote == 39u8
+                if quoted { i += 1 }
+                let begin = i
+                i = if quoted { std.text.skip_bytes(source, i, |b| b != quote) }
+                    else { std.text.skip_bytes(source, i, |b| !space(b) && b != '>') }
+                value = html.decode_entities_in(source[begin..i].clone(), .Attribute)
+                if quoted { i += 1 }
+            }
+            attrs.insert(name, value)
+        }
+        if i >= n { break }
+        record(tag, attrs, mut page)
+        if tag == "script" || tag == "style" || tag == "title" || tag == "textarea" {
+            i = std.text.find_fold_from(source, "</${tag}", i) ?? n
+        }
+    }
+    page
+}
+
+/// Runs of other characters become one dash. `lower` must be lowercase.
+fn dashed(lower: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0u64..lower.len() {
+        let c = lower.byte(i)
+        if std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) {
+            out.push_byte(c)
+            gap = false
+        } else if !gap {
+            out.push("-")
+            gap = true
+        }
+    }
+    out
+}
+
+/// The guide reader gives headings their ids after it renders the Markdown.
+fn guide_anchor(page: Page, guides: Map<str, str>, query: str, fragment: str) -> bool {
+    let name = ""
+    for pair in query.split("&") {
+        let .Ok(part) = try std.text.split_once(pair, "=") else { continue }
+        if part.before != "read" || part.after.is_empty() { continue }
+        std.enc.push_percent_decode_form_lossy(mut name, part.after)
+        break
+    }
+    if !page.links.contains("./${name}.md") { return false }
+    let .Some(text) = guides.lookup(name) else { return false }
+    let ids = page.ids.clone()
+    let code = false
+    for line in text.lines() {
+        if line.starts_with("```") { code = !code }
+        if code || !(line.starts_with("## ") || line.starts_with("### ")) { continue }
+        let title = ((line.split_once(" ") ?? std.text.Pair { before: "", after: "" }).after).replace("`", "").trim().lower()
+        let slug = dashed(title)
+        if slug.ends_with("-") { slug = slug[0u64..slug.len() - 1].clone() }
+        if slug.is_empty() { slug = "section" }
+        let anchor = slug.clone()
+        let suffix = 2u64
+        while ids.contains(anchor) {
+            anchor = "${slug}-${suffix}"
+            suffix += 1
+        }
+        if anchor == fragment { return true }
+        ids.insert(anchor)
+    }
+    false
+}
+
+/// Resolve `path` against the folder of `from`. None leaves the repository.
+fn target(from: str, path: str) -> Option<str> {
+    let parts = from.split("/")
+    let _ = parts.pop() ?? ""
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part != ".." { parts.push(part.clone()) }
+        else if parts.is_empty() { return .None }
+        else { let _ = parts.pop() ?? "" }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+fn scheme(url: str) -> bool {
+    let end = std.text.skip_bytes(url, 0, |b| std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.')
+    end > 0 && end < url.len() && url.byte(end) == ':' && std.text.is_ascii_alpha(url.byte(0))
+}
+
+fn check_links(path: str, urls: Vec<str>, site: Site, mut errors: Vec<str>) {
+    for url in urls {
+        if scheme(url) || url.starts_with("//") { continue }
+        let hash = url.find("#") ?? url.len()
+        let mark = url[0u64..hash].find("?") ?? hash
+        if url.starts_with("/") {
+            errors.push("${path} uses a site-root path outside the project base: ${url}")
+            continue
+        }
+        let to = path.clone()
+        if mark > 0 {
+            let relative = ""
+            std.enc.push_percent_decode_lossy(mut relative, url[0u64..mark])
+            to = target(path, relative) ?? ""
+        }
+        if site.dirs.contains(to) { to = "${to}/index.html" }
+        if !site.files.contains(to) {
+            errors.push("${path} has a missing Pages asset: ${url}")
+            continue
+        }
+        if hash + 1 >= url.len() { continue }
+        let .Some(page) = site.pages.get_view(to) else { continue }
+        let fragment = ""
+        std.enc.push_percent_decode_lossy(mut fragment, url[hash + 1..url.len()])
+        if page.ids.contains(fragment) { continue }
+        if to == "docs/guides/index.html" && mark < hash
+            && guide_anchor(page, site.guides, url[mark + 1..hash], fragment) { continue }
+        errors.push("${path} has a missing anchor: ${url}")
+    }
+}
+
+fn css_links(css: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < css.len() {
+        let at = css.find_from("url(", i) ?? css.len()
+        i = std.text.skip_bytes(css, at + 4, space)
+        if i >= css.len() { break }
+        if css.byte(i) == '"' || css.byte(i) == 39u8 { i += 1 }
+        let start = i
+        i = std.text.skip_bytes(css, i, |b| !space(b) && b != '"' && b != 39u8 && b != ')')
+        if i > start { out.push(css[start..i].clone()) }
+    }
+    out
+}
+
+fn markdown_links(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < text.len() {
+        let start = (text.find_from("](", i) ?? text.len()) + 2
+        if start >= text.len() { break }
+        i = std.text.skip_bytes(text, start, |b| !space(b) && b != ')')
+        if i > start && i < text.len() && text.byte(i) == ')' { out.push(text[start..i].clone()) }
+    }
+    out
+}
+
+/// Every `web_` name that stands between `before` and `after`.
+fn studio_names(text: str, before: str, after: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < text.len() {
+        let start = (text.find_from("${before}web_", i) ?? text.len()) + before.len()
+        if start >= text.len() { break }
+        i = word_end(text, start)
+        if i > start + 4 && text.matches_at(i, after) { out.push(text[start..i].clone()) }
+    }
+    out
+}
+
+struct Shared { name: str, slug: str, mode: u64 }
+
+/// Entries such as `bm_name: ["web_studio", 2, "Label"]`.
+fn shared_studios(text: str) -> Vec<Shared> {
+    let out: Vec<Shared> = []
+    let marker = ": [\""
+    let i = 0u64
+    while i < text.len() {
+        let at = text.find_from("${marker}web_", i) ?? text.len()
+        if at >= text.len() { break }
+        let slug = at + marker.len()
+        i = word_end(text, slug)
+        if i <= slug + 4 || !text.matches_at(i, "\", ") { continue }
+        let digits = i + 3
+        let end = std.text.skip_bytes(text, digits, std.text.is_ascii_digit)
+        let start = std.text.rskip_bytes(text, at, word)
+        if start == at || !text.matches_at(end, ",") { continue }
+        let mode: Option<u64> = try std.text.parse_u64(text[digits..end])
+        out.push(Shared { name: text[start..at].clone(), slug: text[slug..i].clone(), mode: mode ?? 0 })
+    }
+    out
+}
+
+/// Keep source links paired with their declaration. A package has many files.
+fn check_reference(reference: Reference, site: Site, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let packages = Set.new<str>()
+    for module in reference.modules { packages.insert(module.name.clone()) }
+    for path in site.paths {
+        let .Ok(file) = try std.text.strip_prefix(path, "docs/api/") else { continue }
+        if !file.starts_with("bm_") || !file.ends_with(".html") || file.contains("/") { continue }
+        if !packages.contains(file[0u64..file.len() - 5].clone()) {
+            errors.push("${file} is no longer in the package index")
+        }
+    }
+    let sources = Map.new<str, Vec<str>>()
+    for module in reference.modules {
+        let name = module.name
+        let .Some(page) = site.pages.get_view("docs/api/${name}.html") else {
+            errors.push("Missing API page for ${name}")
+            continue
+        }
+        if page.sources.len() != module.items.len() {
+            errors.push("${name} has a different number of declarations and source links")
+        }
+        let seen = Set.new<str>()
+        for i in 0u64..std.num.min(page.sources.len(), module.items.len()) {
+            let item = module.items[i]
+            let href = page.sources[i]
+            // The same fragments as the search results in api.js.
+            let slug = dashed(std.text.lower(item.name))
+            if slug.starts_with("-") { slug = slug[1u64..slug.len()].clone() }
+            if slug.is_empty() { slug = "item" }
+            let anchor = "${item.kind.replace(" ", "-")}-${slug}"
+            if !page.ids.contains(anchor) || !seen.insert(anchor.clone()) {
+                errors.push("${name} has a missing or ambiguous search result: #${anchor}")
+            }
+            let rest = std.text.strip_prefix(href, SOURCE) ?? ""
+            let hash = rest.find("#L") ?? rest.len()
+            let file = rest[0u64..hash].clone()
+            let line = std.text.parse_u64(rest[std.num.min(hash + 2, rest.len())..rest.len()]) ?? 0
+            if !file.is_empty() && !sources.contains(file) {
+                let text: Option<str> = try std.sys.Fs.read_text(file)
+                if text is .Some(text) { sources.insert(file.clone(), text.lines()) }
+            }
+            let rows = sources.get_view(file)
+            if line == 0 || rows is .None {
+                errors.push("${name} has an invalid source link: ${href}")
+                continue
+            }
+            let .Some(text) = rows else { continue }
+            if line > text.len() || !text[line - 1].contains(item.name) {
+                errors.push("${name}.${item.name} does not match ${file} line ${line}")
+            }
+        }
+    }
+}
+
+fn check_entries(section: str, entries: Vec<str>, studios: Set<str>, mut errors: Vec<str>) {
+    let all = studios.clone()
+    for slug in entries { all.insert(slug.clone()) }
+    let names = all.items()
+    names.sort()
+    for slug in names {
+        let count = 0u64
+        for entry in entries { if entry == slug { count += 1 } }
+        if count != 1 || !studios.contains(slug) {
+            errors.push("${section} needs exactly one entry and a page for ${slug}")
+        }
+    }
+}
+
+/// Returns the number of different stories.
+fn check_stories(stories: Vec<Story>, shared: Vec<Shared>, studios: Set<str>, site: Site, mut errors: Vec<str>) -> u64 {
+    let by_name = Map.new<str, str>()
+    for story in stories { by_name.insert(story.name.clone(), story.studio.clone() ?? "") }
+    for name in by_name.keys() {
+        let studio = by_name.lookup(name) ?? ""
+        if !site.pages.contains("docs/api/${name}.html") {
+            errors.push("Storybook links to a missing reference for ${name}")
+        }
+        if !studio.is_empty() && !studios.contains(studio) {
+            errors.push("${name} points to missing studio ${studio}")
+        }
+    }
+    for link in shared {
+        let studio = by_name.lookup(link.name)
+        let page = site.pages.get_view("docs/${link.slug}/index.html")
+        let tabs = if page is .Some(p) { p.tabs } else { 0u64 }
+        if studio is .None || page is .None {
+            errors.push("Invalid shared studio link from ${link.name} to ${link.slug}")
+        } else if !(studio ?? "").is_empty() {
+            errors.push("${link.name} already has a dedicated studio")
+        } else if tabs > 0 && link.mode >= tabs {
+            errors.push("${link.name} selects a missing tab in ${link.slug}")
+        }
+    }
+    if stories.is_empty() || by_name.len() != stories.len() {
+        errors.push("Missing or duplicate stories in the generated catalog")
+    }
+    by_name.len()
+}
+
+/// Each generated story is one JSON object on its own line.
+fn read_stories(catalog: str) -> Vec<Story> fails { std.json.Bad } {
+    let out: Vec<Story> = []
+    for line in catalog.lines() {
+        let row = line.trim().trim_matches(",")
+        if row.starts_with("{\"id\":") { out.push(std.json.decode<Story>(row)?) }
+    }
+    out
+}
+
+fn scan(dir: str, mut site: Site) needs { std.sys.Fs } fails { std.sys.IoError } {
+    site.dirs.insert(dir.clone())
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "${dir}/${entry.name}"
+        if entry.kind is .Dir { scan(path, mut site)? }
+        else {
+            site.files.insert(path.clone())
+            site.paths.push(path)
+        }
+    }
+}
+
+/// Check internal links, the API reference and the studio lists under `docs/`.
+fn check_docs(verbose: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let site = Site {}
+    scan("docs", mut site)?
+    site.paths.sort()
+    let studios = Set.new<str>()
+    let count = 0u64
+    for path in site.paths {
+        if path.ends_with(".html") {
+            site.pages.insert(path.clone(), parse_page(std.sys.Fs.read_text(path)?))
+            count += 1
+            let parts = path.split("/")
+            if parts.len() == 3 && parts[1].starts_with("web_") && parts[2] == "index.html" {
+                studios.insert(parts[1].clone())
+            }
+        } else if path.starts_with("docs/guides/") && path.ends_with(".md") {
+            let name = path[12u64..path.len() - 3].clone()
+            if !name.contains("/") { site.guides.insert(name, std.sys.Fs.read_text(path)?) }
+        }
+    }
+    let errors: Vec<str> = []
+    for path in site.paths {
+        if site.pages.get_view(path) is .Some(page) { check_links(path, page.links, site, mut errors) }
+    }
+    for path in site.paths {
+        if path.ends_with(".css") {
+            check_links(path, css_links(std.sys.Fs.read_text(path)?), site, mut errors)
+        }
+    }
+    for name in site.guides.keys() {
+        let text = site.guides.lookup(name) ?? ""
+        check_links("docs/guides/${name}.md", markdown_links(text), site, mut errors)
+    }
+    let reference = std.json.decode<Reference>(std.sys.Fs.read_text("docs/api/search_index.json")?)?
+    check_reference(reference, site, mut errors)
+    let gallery = studio_names(std.sys.Fs.read_text("docs/app.js")?, "href: \"./", "/\"")
+    check_entries("Playground", gallery, studios, mut errors)
+    let book = studio_names(std.sys.Fs.read_text("docs/storybook/app.js")?, "slug: \"", "\"")
+    check_entries("All studios", book, studios, mut errors)
+    let stories = read_stories(std.sys.Fs.read_text("docs/storybook/catalog.js")?)?
+    let shared = shared_studios(std.sys.Fs.read_text("docs/storybook/availability.js")?)
+    let distinct = check_stories(stories, shared, studios, site, mut errors)
+    for i in 0u64..errors.len() {
+        if i < 30 || verbose { std.sys.Stdio.eprintln(errors[i]) }
+    }
+    let links = 0u64
+    for module in reference.modules { links += module.items.len() }
+    std.sys.Stdio.write_out("Checked ${count} pages, ${distinct} stories and ${links} API links. Found ${errors.len()} issues.\n")?
+    if errors.is_empty() { 0 } else { 1 }
+}

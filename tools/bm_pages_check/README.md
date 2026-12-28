@@ -3,10 +3,13 @@
 Run these commands at the repository root. Use the commit GitHub Pages published so you can distinguish a stale deployment from a newer local change.
 
 ```sh
+blood run bm_pages_check.main -- --docs
 blood run bm_pages_check.main -- --local
 blood test bm_pages_check --timeout 180
 blood run bm_pages_check.main -- --verbose
 ```
+
+`--docs` reads every page, stylesheet and guide under `docs/`. It reports missing files and anchors, API reference links that no longer match their source line, and studio lists that disagree with the pages. It prints the first 30 issues, or all of them with `--verbose`. Run `blood run bm_docgen_cli.main` first if you changed library code.
 
 The local check compares `catalog/studios.txt` with the gallery and `docs/web_*/index.html`. It also checks for missing files, empty responses and invalid WebAssembly and WebP headers. Unit tests use in-memory HTTP responses.
 

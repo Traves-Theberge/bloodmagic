@@ -95,7 +95,7 @@ Run the following from the repository root. The source cache should live outside
 ```sh
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
-sh scripts/build_map_wasm.sh atlas_time
+blood run bm_wasm_build.main -- atlas_time
 blood test bm_map_time --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1

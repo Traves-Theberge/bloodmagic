@@ -273,10 +273,8 @@ Use `Mount.new` to align a physical symbol with a registered sheet. `Mount.place
 The browser uses the same geometry through a standalone WebAssembly module. A second module loads on demand for analysis. In [`bm_map_topo`](../api/bm_map_topo.html), `Earthwork.add_triangle` accumulates an area and three vertex differences. `TriangulatedGrid.sightline` accepts fractional column and row coordinates and returns the least vertical clearance and its fraction along the ray. The independent control script compares the results against GEOS intersections, SciPy gradients and GDAL raster registration. The browser test uses the optional Playwright setup in the [industrial component guide](./industrial-components.md).
 
 ```sh
-./scripts/build_blueprint_wasm.sh
 blood test bm_geo bm_map_plans bm_map_topo bm_storybook
-sh scripts/build_map_wasm.sh atlas_analysis
-sh scripts/build_map_laz.sh
+blood run bm_wasm_build.main -- atlas_plans atlas_analysis map_laz
 node --test scripts/check_blueprint.mjs scripts/check_facility.mjs scripts/check_survey_window.mjs scripts/check_analysis.mjs
 uv run scripts/check_blueprint_control.py
 uv run scripts/check_analysis_control.py

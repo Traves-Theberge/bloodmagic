@@ -31,21 +31,16 @@ Metal    Vulkan   DX12     WebGPU
 
 ## Build and verify
 
-Run this from the repository root on macOS with Blood 0.0.24, Python 3 and the Xcode Metal tools. Do this before running the full native suite on a fresh checkout.
+Run this from the repository root on macOS with Blood 0.0.24 and the Xcode Metal tools. Do this before running the full native suite on a fresh checkout.
 
 ```sh
-./scripts/compile_wgsl.sh
+blood run bm_wgsl_codegen.main -- --metal
+blood test bm_optics bm_wgsl bm_wgsl_suite bm_platform_gpu --timeout 180
 ```
 
-The script checks the tracked optics artifacts in `libs/gpu/bm_optics/generated` and builds `bm_wgsl_codegen`. The tool reads the four core shaders and five studio shaders from their registries. It writes WGSL, Metal, SPIR-V and HLSL into the ignored `generated/` directories of `bm_wgsl` and `bm_wgsl_suite`. The script compiles those Metal sources into nine local `.metallib` files, then runs the optics, shader and platform tests.
+The tool reads the four core shaders and five studio shaders from their registries. It writes WGSL, Metal, SPIR-V and HLSL into the ignored `generated/` directories of `bm_wgsl` and `bm_wgsl_suite`. With `--metal` it also checks the tracked optics artifacts in `libs/gpu/bm_optics/generated` and compiles the Metal sources into nine local `.metallib` files.
 
-For source translation alone, run the following commands. The generator does not produce Metal binaries or update the tracked optics references.
-
-```sh
-out="$(mktemp -d)"
-blood build bm_wgsl_codegen.main --dev -o "$out/generate"
-"$out/generate"
-```
+Leave out `--metal` for source translation alone, which needs no Xcode tools. The tool never updates the tracked optics references.
 
 ## Select a panel style
 

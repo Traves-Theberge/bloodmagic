@@ -66,7 +66,7 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | `bm_richtext/` | Pure-Blood (`caps: []`) **100,000-line `O(1)` virtualized rich-text / code & structured log editor core** (11-kind syntax tokenizer, critically-damped spring caret, `Cmd+F` search, undo/redo) + single-pass Metal GPU renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_type` |
 | `bm_table/` | Pure-Blood (`caps: []`) **100,000-row virtualized sortable, filterable, column-resizable data grid & hierarchical tree-table core** + single-pass Metal GPU compute renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_type` |
 | `bm_font/` | Cross-platform **zero-CoreText, zero-FFI (`caps: []`) pure-Blood TrueType/WOFF2 font loader, shaper, analytic Bezier R8 rasterizer & shelf atlas packer** feeding `bm_type` GPU JFA SDF (`OpenMono` OFL fonts bundled in `bm_font/assets/`) | `font_raster` (`woff`, `shape`, `font`, `brotli`) |
-| `bm_optics/` | **Single-source WGSL (`shaders/bm_optics.wgsl`) physical edge-refraction, Snell chromatic dispersion & Fresnel liquid-glass material engine** with in-process pure-Blood `bnaga` 4-target cross-compilation (Metal 2.4 MSL, Vulkan SPIR-V `0x07230203`, DX12 HLSL SM 5.1, WebGPU WGSL), checked-in `generated/bm_optics.{metal,spv,hlsl}`, `scripts/compile_wgsl.sh` & zero-alloc Metal compute renderer | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
+| `bm_optics/` | **Single-source WGSL (`shaders/bm_optics.wgsl`) physical edge-refraction, Snell chromatic dispersion & Fresnel liquid-glass material engine** with in-process pure-Blood `bnaga` 4-target cross-compilation (Metal 2.4 MSL, Vulkan SPIR-V `0x07230203`, DX12 HLSL SM 5.1, WebGPU WGSL), checked-in `generated/bm_optics.{metal,spv,hlsl}`, `bm_wgsl_codegen --metal` & zero-alloc Metal compute renderer | `metal`, `bm_core`, `bm_gpu`, `bnaga` |
 | `bm_dock/` | Pure-Blood docking / tiling **multi-pane binary split-tree window manager & tab-strip primitive** (`src/dock.blood`, WASM-ready) + single-pass Apple Silicon Metal GPU compute renderer | `bm_theme`, `bm_ui_draw`, `metal`, `bm_core`, `bm_type` |
 | `bm_forms/` | Pure-Blood **accessible form controls**: validated text inputs, OKLCH/HSV perceptual color picker, numeric scrubbers, searchable multi-tag combobox, spring check/radio groups + Metal GPU compute renderer | `bm_ui_draw`, `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin` |
 | `bm_overlay/` | Pure-Blood **cascading context menus, collision-aware popovers, focus-trapped modal dialogs & slide-over drawers, and hover-delay rich tooltips** + Metal GPU renderer | `bm_ui_draw`, `metal`, `bm_core`, `bm_type`, `bm_theme`, `bm_plugin`, `bm_layout` |
@@ -116,7 +116,7 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | `bm_cli_scaffold/` | [Starter generator](tools/bm_cli_scaffold/README.md) for desktop, native + WASM, and GPUI projects. Use `--out` with a fresh directory. | Pure Blood (`caps: [.Env, .Fs, .Stdio]`) |
 | `bm_browser_check/` | [Browser migration check](tools/bm_browser_check/README.md) for shared Blood views. Run `blood test bm_browser_check` before shipping a studio. | Pure Blood (`caps: [.Env, .Fs, .Stdio]`) |
 | `bm_docgen_cli/` | Generates the searchable [API reference](https://voidfab.github.io/bloodmagic/api/) from the libraries in `libs/`. | `bm_docgen`, `bm_storybook` |
-| `bm_wgsl_codegen/` | Compiles nine registry shaders to WGSL, Metal, SPIR-V and HLSL. Run `./scripts/compile_wgsl.sh` before the full native suite. | `bm_wgsl`, `bm_wgsl_suite` |
+| `bm_wgsl_codegen/` | Compiles nine registry shaders to WGSL, Metal, SPIR-V and HLSL. Run `blood run bm_wgsl_codegen.main -- --metal` before the full native suite. | `bm_wgsl`, `bm_wgsl_suite` |
 | `bm_storybook_codegen/` | [Build or check the browser catalog](docs/guides/industrial-components.md#check-the-hosted-docs), the SVG sprite sheet and 18 reference panels from the Blood libraries. | `bm_storybook`, `bm_theme`, `bm_ui_draw`, `bm_font`, `bm_wm`, `bm_icon_pack` |
 | `libs/magic/bm_magic_motion/` | Pure-Blood (`caps: []`) **Magic Page motion primitives over native `motion` + `verify`**: CRT `Boot`, circular `Arm` wavefront skin-flip w/ continuous mid-flight reversal, `FlingDeck`/`Coast`, 4-corner `FocusBracket`/`ValueKeys` & `.cues` `CueSheet`/`Flow` (`10/10`, `373.6 ns` wavefront) | `motion`, `verify` |
 | `libs/magic/bm_magic_instruments/` | Pure-Blood (`caps: []`) **Magic Page kinetic instruments over native `math` + `motion` + `std.simd`**: `RingInstrument`/`RingStack`, `TrackPlot`/`Callout`, woven `Iris`, **2,000-dot SoA+SIMD `f32x4` `Swarm` (`7.15 µs`)**, `Skein`, 7-piece `Reticle`, `WireRoute`, `Well`, `ReadingBand`, `WaitingLine` & `Alarm` (`9/9`) | `math`, `motion`, `verify` |
@@ -394,12 +394,12 @@ let rc = field.step_and_shade(uniforms, 8u64, mut stats)?
 
 ## Native example commands
 
-The native demos use macOS and Metal. Install Blood 0.0.24, the Xcode Metal tools and Python 3. The capture examples also use FFmpeg. Run these commands from the repository root.
+The native demos use macOS and Metal. Install Blood 0.0.24, the Xcode Metal tools and Python 3 (for the local web server). The capture examples also use FFmpeg. Run these commands from the repository root.
 
 ```sh
 # Resolve the native workspace and generate local Metal libraries before testing.
 blood check
-./scripts/compile_wgsl.sh
+blood run bm_wgsl_codegen.main -- --metal
 BLOOD_NO_VERDICT_CACHE=1 blood test --timeout 180 --show-output
 
 # Serve the playground, Storybook and browser studios. Stop the server with Ctrl+C.
@@ -498,14 +498,15 @@ NEXUS_REPO_DIR=. ./bloodmagic-nexus
 ./bloodmagic-meridian-vault --time 12.0 --screenshot meridian-vault-convergence.png
 
 # Wrap any built binary into a double-clickable, ad-hoc signed macOS .app bundle
-./scripts/package_app.sh ./bloodmagic-type-foundry TypeFoundry.app dev.voidfab.bloodmagic.typefoundry "Type Foundry"
-./scripts/package_app.sh ./bloodmagic-tactile-deck TactileDeck.app dev.voidfab.bloodmagic.tactiledeck "Tactile Deck"
-./scripts/package_app.sh ./bloodmagic-signal09 Signal09.app dev.voidfab.bloodmagic.signal09 "Signal 09"
-./scripts/package_app.sh ./bloodmagic-stairwell087 Stairwell087.app dev.voidfab.bloodmagic.stairwell087 "Stairwell 087"
-./scripts/package_app.sh ./bloodmagic-mainframe079 Mainframe079.app dev.voidfab.bloodmagic.mainframe079 "Mainframe 079"
-./scripts/package_app.sh ./bloodmagic-siteecho SiteEcho.app dev.voidfab.bloodmagic.siteecho "Site Echo"
-./scripts/package_app.sh ./bloodmagic-meridian-vault MeridianVault.app dev.voidfab.bloodmagic.meridianvault "Meridian Vault"
-./scripts/package_app.sh ./bloodmagic-nexus NexusDesktop.app dev.voidfab.bloodmagic.nexus "Nexus Desktop"
+blood build bm_cli_scaffold.main -o bloodmagic
+./bloodmagic bundle ./bloodmagic-type-foundry TypeFoundry.app dev.voidfab.bloodmagic.typefoundry "Type Foundry"
+./bloodmagic bundle ./bloodmagic-tactile-deck TactileDeck.app dev.voidfab.bloodmagic.tactiledeck "Tactile Deck"
+./bloodmagic bundle ./bloodmagic-signal09 Signal09.app dev.voidfab.bloodmagic.signal09 "Signal 09"
+./bloodmagic bundle ./bloodmagic-stairwell087 Stairwell087.app dev.voidfab.bloodmagic.stairwell087 "Stairwell 087"
+./bloodmagic bundle ./bloodmagic-mainframe079 Mainframe079.app dev.voidfab.bloodmagic.mainframe079 "Mainframe 079"
+./bloodmagic bundle ./bloodmagic-siteecho SiteEcho.app dev.voidfab.bloodmagic.siteecho "Site Echo"
+./bloodmagic bundle ./bloodmagic-meridian-vault MeridianVault.app dev.voidfab.bloodmagic.meridianvault "Meridian Vault"
+./bloodmagic bundle ./bloodmagic-nexus NexusDesktop.app dev.voidfab.bloodmagic.nexus "Nexus Desktop"
 ```
 
 ## Historical Apple Silicon results

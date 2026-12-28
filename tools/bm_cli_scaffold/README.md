@@ -57,3 +57,11 @@ The CLI bundles the shared browser loader so it works outside a checkout.
 After changing `src/browser.blood`, rebuild the CLI and run
 `"$out/bloodmagic" --print-loader > docs/shared/blood_surface.js` from the
 BloodMagic root. The scaffold test checks byte-for-byte agreement.
+
+## Wrap a binary in a Mac app
+
+```sh
+"$out/bloodmagic" bundle ./bloodmagic-signal09 Signal09.app dev.example.signal09 "Signal 09"
+```
+
+This writes `Info.plist`, copies the binary and signs the app for this computer only. It replaces an earlier app at the same path and refuses any other folder.
