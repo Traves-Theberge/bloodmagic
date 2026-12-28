@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wgsl
+
+// Runs the layered rock and shadow march libraries on Metal: 64 columns, one row per value.
+priv const ROCK_PROBE: str = """
+@group(0) @binding(0) var<uniform> u: array<vec4<f32>, 16>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(16, 16)
+fn rock_probe(@builtin(global_invocation_id) id: vec3<u32>) {
+  let x = (f32(id.x) + 0.5) / u[0].x;
+  let bed = bm_lr_beds(x * 24.0 - 12.0, 5, 0.1);
+  let bend = bm_lr_bend(x * 24.0 - 12.0, -3.0, 4.3, 5.0);
+  let s = bm_sh_step(bm_sh_step(bm_sh_start(0.5), 1.0 - x * 0.5, 9.0, 0.01, 2.0), 0.9 - x, 9.0, 0.01, 2.0);
+  var v = 0.0;
+  switch id.y {
+    case 0u: { v = bm_lr_hash(i32(id.x) - 32, 9).x; }
+    case 1u: { v = bm_lr_hash(i32(id.x) - 32, 9).y; }
+    case 2u: { v = bed.x; }
+    case 3u: { v = bed.y; }
+    case 4u: { v = bed.z; }
+    case 5u: { v = bed.w; }
+    case 6u: { v = bm_lr_steps(x * 5.0 - 2.0, 0.3); }
+    case 7u: { v = bend.x; }
+    case 8u: { v = bend.y; }
+    case 9u: { v = bm_lr_slit(x, 0.4, 0.2); }
+    case 13u: { v = bm_lr_ledge(x * 1.2, x * 9.0 - 4.0, x * 5.0, 0.8, 0.9, 0.03, 31); }
+    case 10u: { v = s.x; }
+    case 11u: { v = s.y; }
+    default: { v = bm_sh_light(s); }
+  }
+  out[id.y * u32(u[0].x) + id.x] = bitcast<u32>(v);
+}
+"""
+
+priv fn rock_expected(row: u64, col: u64) -> f32 {
+    let x = (col.to_f32() + 0.5f32) / 64.0f32
+    let bed = bm_terrain_erosion.rock_bed(x * 24.0f32 - 12.0f32, 5i32, 0.1f32)
+    let bend = bm_terrain_erosion.rock_bend(x * 24.0f32 - 12.0f32, -3.0f32, 4.3f32, 5.0f32)
+    let s = bm_sdf3d.ShadowMarch.start(0.5f32).step(1.0f32 - x * 0.5f32, 9.0f32, 0.01f32, 2.0f32).step(0.9f32 - x, 9.0f32, 0.01f32, 2.0f32)
+    let h = bm_terrain_erosion.rock_hash(col.to_i32() - 32i32, 9i32)
+    if row == 0u64 { h.0 }
+    else if row == 1u64 { h.1 }
+    else if row == 2u64 { bed.stand }
+    else if row == 3u64 { bed.joint }
+    else if row == 4u64 { bed.id.to_f32() }
+    else if row == 5u64 { bed.tone }
+    else if row == 6u64 { bm_terrain_erosion.rock_steps(x * 5.0f32 - 2.0f32, 0.3f32) }
+    else if row == 7u64 { bend.0 }
+    else if row == 8u64 { bend.1 }
+    else if row == 9u64 { bm_terrain_erosion.rock_slit(x, 0.4f32, 0.2f32) }
+    else if row == 13u64 { bm_terrain_erosion.RockWall { thick: 0.8f32, depth: 0.9f32, worn: 0.03f32, seed: 31i32 }.distance(x * 1.2f32, x * 9.0f32 - 4.0f32, x * 5.0f32) }
+    else if row == 10u64 { s.t }
+    else if row == 11u64 { s.light }
+    else { s.lit() }
+}
+
+test "layered rock and the shadow march compile for every target and Metal agrees with the CPU" {
+    let targets = compile_wgsl_all_targets("rock_probe", "${bm_terrain_erosion.WGSL_LAYERED_ROCK}${bm_sdf3d.WGSL_SHADOW_MARCH}${ROCK_PROBE}")?
+    assert targets.hlsl_src.contains("bm_lr_beds")
+    assert targets.spv_words[0u64] == SPIRV_MAGIC
+    provide { metal.MetalSys } {
+        let run = WgslCoreRunner.create_from_msl(64u64, 14u64, "rock_probe", targets.metal_src)?
+        defer run.close()
+        let u = run.uniform_mut()
+        u[0u64] = 64.0f32
+        let stats = bm_core.FrameStats.new()
+        let _ = run.dispatch(mut stats)?
+        let raw = run.staging_view()
+        let wrong = ""
+        for row in 0u64..14u64 {
+            let worst = 0.0f32
+            for col in 0u64..64u64 {
+                let o = (row * 64u64 + col) * 4u64
+                let bits = raw[o].to_u32() | (raw[o + 1u64].to_u32() << 8u32) | (raw[o + 2u64].to_u32() << 16u32) | (raw[o + 3u64].to_u32() << 24u32)
+                let gap = (std.f32.from_bits(bits) - rock_expected(row, col)).abs()
+                if gap > worst { worst = gap }
+            }
+            if worst >= 0.001f32 { wrong = "${wrong} row ${row} by ${worst}" }
+        }
+        assert wrong == ""
+    }
+}
