@@ -1,0 +1,123 @@
+namespace bm_history_view
+
+@derive(Copy,Eq,Show)
+pub enum View { Wipe, Change, Single }
+
+/// Angles in radians. Panning uses viewport fractions so a shared view
+/// survives layout changes. Plan view preserves the last 3D bearing.
+@derive(Copy)
+pub struct Pose {
+    pub plan:bool=false
+    pub yaw:f64= -0.54
+    pub pitch:f64=0.4
+    pub zoom:f64=1.0
+    pub dx:f64=0.0
+    pub dy:f64=0.0
+}
+
+fn usable(r:bm_folio.Rect) -> bool {
+    r.w>0.0 && r.h>0.0 && std.f64.is_finite(r.x+r.y+r.w+r.h)
+}
+
+fn crop(a:bm_folio.Rect,b:bm_folio.Rect) -> Option<bm_folio.Rect> {
+    if !usable(a) || !usable(b) {return .None}
+    let x=std.f64.max(a.x,b.x)
+    let y=std.f64.max(a.y,b.y)
+    let w=std.f64.min(a.x+a.w,b.x+b.w)-x
+    let h=std.f64.min(a.y+a.h,b.y+b.h)-y
+    if w>0.0 && h>0.0 {.Some(bm_folio.rect(x,y,w,h))} else {.None}
+}
+
+fn Pose.valid(p:Pose) -> bool {
+    std.f64.is_finite(p.yaw) && p.pitch>=0.0 && p.pitch<=1.5707963267948966 &&
+        p.zoom>=0.4 && p.zoom<=20.0 && p.dx>= -12.0 && p.dx<=12.0 && p.dy>= -12.0 && p.dy<=12.0
+}
+
+pub fn Pose.pan(mut p:Pose,area:bm_folio.Rect,x:f64,y:f64) {
+    if !usable(area) || !std.f64.is_finite(x+y) {return}
+    p.dx=bm_folio.clamp(p.dx+x/area.w,-12.0,12.0)
+    p.dy=bm_folio.clamp(p.dy+y/area.h,-12.0,12.0)
+}
+
+/// Keep the registered point beneath the cursor while zooming.
+pub fn Pose.magnify(mut p:Pose,area:bm_folio.Rect,anchor:bm_folio.Point,factor:f64) {
+    if !p.valid() || !usable(area) || !(factor>0.0) || !std.f64.is_finite(anchor.x+anchor.y+factor) {return}
+    let next=bm_folio.clamp(p.zoom*factor,0.4,20.0)
+    let f=1.0-next/p.zoom
+    let x=anchor.x-area.x-(0.5+p.dx)*area.w
+    let y=anchor.y-area.y-(0.5+p.dy)*area.h
+    p.pan(area,x*f,y*f)
+    p.zoom=next
+}
+
+pub fn Pose.orbit(mut p:Pose,dx:f64,dy:f64) {
+    if p.plan || !std.f64.is_finite(dx+dy) {return}
+    p.yaw+=dx
+    p.pitch=bm_folio.clamp(p.pitch+dy,0.05,1.54)
+}
+
+@derive(Copy)
+pub struct SiteFrame {
+    pub area:bm_folio.Rect
+    pub plan:bool
+    pub gap:f64
+    pub scale:f64
+    priv ox:f64
+    priv oy:f64
+    priv center:bm_map_plans.Vertex
+    priv co:f64
+    priv si:f64
+    priv lift:f64
+    priv depth:f64
+}
+
+@inline(always)
+pub fn SiteFrame.project(f:SiteFrame,v:bm_map_plans.Vertex,floor:u32) -> bm_folio.Point {
+    let x=v.x-f.center.x
+    let y=v.y-f.center.y
+    let z=v.z-f.center.z+floor.to_f64()*f.gap
+    let u=x*f.co-y*f.si
+    let w= -(x*f.si+y*f.co)*f.depth-z*f.lift
+    bm_folio.pt(f.ox+u*f.scale,f.oy+w*f.scale)
+}
+
+/// Return local project XY on a known height plane. Undo any display-only
+/// separation before intersecting the plane with the cursor ray.
+pub fn SiteFrame.locate(f:SiteFrame,p:bm_folio.Point,z:f64,floor:u32) -> Option<bm_map_plans.Point> {
+    if !f.area.has(p) || !std.f64.is_finite(z) || f.depth<1e-7 || !(f.scale>0.0) {return .None}
+    let u=(p.x-f.ox)/f.scale
+    let w=(p.y-f.oy)/f.scale
+    let v= -(w+(z-f.center.z+floor.to_f64()*f.gap)*f.lift)/f.depth
+    .Some(bm_map_plans.Point {x:f.center.x+u*f.co+v*f.si,y:f.center.y-u*f.si+v*f.co})
+}
+
+/// Fit the union of all dates once. Neither endpoint changes the framing.
+/// Separation is a fraction of the series span across the full stack.
+pub fn site_frame(h:bm_plan_history.History,area:bm_folio.Rect,p:Pose,separation:f64=0.0) -> Option<SiteFrame> {
+    if h.lines.is_empty() || h.floors.is_empty() || !usable(area) || !p.valid() ||
+        !(separation>=0.0 && separation<=1.0 && h.span>0.0) {return .None}
+    let gap=if p.plan || h.floors.len()<2 {0.0} else {h.span*separation/(h.floors.len()-1).to_f64()}
+    let yaw=if p.plan {0.0} else {p.yaw}
+    let f=SiteFrame {area,plan:p.plan,gap,scale:1.0,ox:0.0,oy:0.0,center:h.origin,
+        co:std.f64.cos(yaw),si:std.f64.sin(yaw),
+        lift:if p.plan {0.0} else {std.f64.cos(p.pitch)},
+        depth:if p.plan {1.0} else {std.f64.sin(p.pitch)}}
+    let low=bm_folio.pt(1e30,1e30)
+    let high=bm_folio.pt(-1e30,-1e30)
+    for line in h.lines {
+        for v in [line.edge.a,line.edge.b] {
+            let q=f.project(v,line.level)
+            if q.x<low.x {low.x=q.x}
+            if q.x>high.x {high.x=q.x}
+            if q.y<low.y {low.y=q.y}
+            if q.y>high.y {high.y=q.y}
+        }
+    }
+    let width=std.f64.max(0.05,high.x-low.x)
+    let height=std.f64.max(0.05,high.y-low.y)
+    f.scale=0.927*p.zoom*std.f64.min(area.w/width,area.h/height)
+    if !(f.scale>0.0 && f.scale<1e12) {return .None}
+    f.ox=area.x+area.w*(0.5+p.dx)-f.scale*(low.x+high.x)*0.5
+    f.oy=area.y+area.h*(0.5+p.dy)-f.scale*(low.y+high.y)*0.5
+    .Some(f)
+}
