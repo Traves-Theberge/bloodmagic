@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: MIT
+namespace bm_hex_grid
+
+/// Maximum number of distinct cells permitted in a `HexRollupTable`.
+pub const MAX_ROLLUP_CELLS: u64 = 16384u64
+/// Maximum step count permitted for `hex_grid_path`.
+pub const MAX_PATH_STEPS: u64 = 4096u64
+/// Maximum UTF-8 byte length permitted for GeoJSON layer labels.
+pub const MAX_GEOJSON_LABEL_BYTES: u64 = 128u64
+/// Canonical schema identifier emitted inside GeoJSON rollup exports.
+pub const GEOJSON_ROLLUP_SCHEMA: str = "bm.hex_grid.rollup.v1"
+
+priv const FNV1A64_OFFSET: u64 = 14695981039346656037u64
+priv const FNV1A64_PRIME: u64 = 1099511628211u64
+priv const U64_MAX: u64 = 18446744073709551615u64
+priv const ROLLUP_DOMAIN: str = "bm_hex_grid.rollup.v1"
+priv const GEOJSON_DOMAIN: str = "bm_hex_grid.geojson.v1"
+priv const REDACTED_PATH: str = "<redacted>"
+
+/// Linear ring winding order emitted by GeoJSON polygon export.
+@derive(Copy, Eq, Show)
+pub enum RingWinding {
+    Ccw,
+    Cw,
+}
+
+/// Returns the canonical lowercase label (`"ccw"` or `"cw"`) for `w`.
+pub fn RingWinding.label(w: RingWinding) -> str {
+    match w {
+        .Ccw => "ccw",
+        .Cw => "cw",
+    }
+}
+
+/// Aggregated sample weight and count stored for one cell in a `HexRollupTable`.
+@derive(Copy, Show)
+pub struct HexRollupEntry {
+    pub cell: HexCell,
+    pub weight_sum: f64,
+    pub sample_count: u64,
+}
+
+/// Bounded deterministic per-cell density accumulator supporting parent-resolution rollup.
+pub struct HexRollupTable {
+    pub resolution: u8,
+    pub max_cells: u64,
+    pub entries: Vec<HexRollupEntry>,
+}
+
+priv fn ext_norm_f64(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn ext_is_valid_weight(w: f64) -> bool {
+    std.f64.is_finite(w) && w >= 0.0f64
+}
+
+priv fn ext_u64_wrap_mul(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xffffffffu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xffffffffu64
+    let b1 = b >> 32u64
+    let p0 = a0 * b0
+    let cross = ((a0 * b1) & 0xffffffffu64) + ((a1 * b0) & 0xffffffffu64)
+    let hi = ((p0 >> 32u64) + cross) & 0xffffffffu64
+    (hi << 32u64) | (p0 & 0xffffffffu64)
+}
+
+priv fn ext_fnv_u8(h: u64, b: u8) -> u64 {
+    ext_u64_wrap_mul(h ^ b.to_u64(), FNV1A64_PRIME)
+}
+
+priv fn ext_fnv_u64_le(h: u64, v: u64) -> u64 {
+    let x = h
+    for shift in 0u64..8u64 {
+        x = ext_fnv_u8(x, ((v >> (shift * 8u64)) & 0xffu64).to_u8())
+    }
+    x
+}
+
+priv fn ext_fnv_f64(h: u64, v: f64) -> u64 {
+    ext_fnv_u64_le(h, ext_norm_f64(v).to_bits())
+}
+
+priv fn ext_fnv_str_lp(h: u64, s: str) -> u64 {
+    let x = ext_fnv_u64_le(h, s.len())
+    for i in 0u64..s.len() {
+        x = ext_fnv_u8(x, s.byte(i))
+    }
+    x
+}
+
+priv fn ext_u64_hex_lower(v: u64) -> Result<str, HexError> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_hex(v, 16u64, .Lower)
+    bytes_to_str(b)
+}
+
+priv fn ext_find_entry(entries: [HexRollupEntry], cell_raw: u64) -> i64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = entries[mid].cell.raw
+        if cur == cell_raw {
+            return mid.to_i64()
+        }
+        if cur < cell_raw {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    -1i64
+}
+
+priv fn ext_merge_entry(
+    mut table: HexRollupTable,
+    cell: HexCell,
+    weight: f64,
+    count: u64,
+) -> Result<(), HexError> {
+    let res = HexCell.resolution(cell)?
+    if res != table.resolution {
+        return .Err(.InvalidResolution)
+    }
+    if !ext_is_valid_weight(weight) {
+        return .Err(.InvalidCoord)
+    }
+    let norm_w = ext_norm_f64(weight)
+    let idx = ext_find_entry(table.entries, cell.raw)
+    if idx >= 0i64 {
+        let i = idx.to_u64()
+        let cur = table.entries[i]
+        let new_w = cur.weight_sum + norm_w
+        if !std.f64.is_finite(new_w) {
+            return .Err(.LimitExceeded)
+        }
+        if cur.sample_count > U64_MAX - count {
+            return .Err(.LimitExceeded)
+        }
+        table.entries[i] = HexRollupEntry {
+            cell: cur.cell,
+            weight_sum: ext_norm_f64(new_w),
+            sample_count: cur.sample_count + count,
+        }
+        return .Ok(())
+    }
+    if table.entries.len() >= table.max_cells {
+        return .Err(.LimitExceeded)
+    }
+    table.entries.push(HexRollupEntry {
+        cell: cell,
+        weight_sum: norm_w,
+        sample_count: count,
+    })
+    let pos = table.entries.len() - 1u64
+    while pos > 0u64 && table.entries[pos - 1u64].cell.raw > table.entries[pos].cell.raw {
+        let tmp = table.entries[pos - 1u64]
+        table.entries[pos - 1u64] = table.entries[pos]
+        table.entries[pos] = tmp
+        pos -= 1u64
+    }
+    .Ok(())
+}
+
+/// Constructs an empty bounded `HexRollupTable` at `resolution` (`0..=10`) capped at `max_cells` (`1..=16384`).
+pub fn HexRollupTable.new(resolution: u8, max_cells: u64) -> Result<HexRollupTable, HexError> {
+    if resolution > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if max_cells == 0u64 || max_cells > MAX_ROLLUP_CELLS {
+        return .Err(.LimitExceeded)
+    }
+    let entries: Vec<HexRollupEntry> = []
+    .Ok(HexRollupTable {
+        resolution: resolution,
+        max_cells: max_cells,
+        entries: move entries,
+    })
+}
+
+/// Accumulates one finite non-negative sample `weight` into `cell` at `table.resolution`.
+pub fn HexRollupTable.add_cell(mut table: HexRollupTable, cell: HexCell, weight: f64) -> Result<(), HexError> {
+    ext_merge_entry(mut table, cell, weight, 1u64)
+}
+
+/// Indexes `coord` at `table.resolution`, accumulates `weight`, and returns the target `HexCell`.
+pub fn HexRollupTable.add_geo(mut table: HexRollupTable, coord: GeoCoord, weight: f64) -> Result<HexCell, HexError> {
+    if !ext_is_valid_weight(weight) {
+        return .Err(.InvalidCoord)
+    }
+    let cell = lat_lon_to_cell(coord, table.resolution)?
+    ext_merge_entry(mut table, cell, weight, 1u64)?
+    .Ok(cell)
+}
+
+/// Atomically adds `weight_per_cell` to every cell in `grid_disk(origin, k)`, failing closed if any guard trips.
+pub fn HexRollupTable.add_disk(
+    mut table: HexRollupTable,
+    origin: HexCell,
+    k: u32,
+    weight_per_cell: f64,
+) -> Result<u64, HexError> {
+    let origin_res = HexCell.resolution(origin)?
+    if origin_res != table.resolution {
+        return .Err(.InvalidResolution)
+    }
+    if !ext_is_valid_weight(weight_per_cell) {
+        return .Err(.InvalidCoord)
+    }
+    let disk = grid_disk(origin, k)?
+    let new_cells = 0u64
+    for i in 0u64..disk.len() {
+        let idx = ext_find_entry(table.entries, disk[i].raw)
+        if idx >= 0i64 {
+            let cur = table.entries[idx.to_u64()]
+            if !std.f64.is_finite(cur.weight_sum + weight_per_cell) || cur.sample_count == U64_MAX {
+                return .Err(.LimitExceeded)
+            }
+        } else {
+            new_cells += 1u64
+        }
+    }
+    if table.entries.len() > table.max_cells || new_cells > table.max_cells - table.entries.len() {
+        return .Err(.LimitExceeded)
+    }
+    for i in 0u64..disk.len() {
+        ext_merge_entry(mut table, disk[i], weight_per_cell, 1u64)?
+    }
+    .Ok(disk.len())
+}
+
+/// Returns the number of distinct cells currently populated in `table`.
+pub fn HexRollupTable.len(table: HexRollupTable) -> u64 {
+    table.entries.len()
+}
+
+/// Returns the validated total accumulated weight across all entries in `table`.
+pub fn HexRollupTable.total_weight(table: HexRollupTable) -> Result<f64, HexError> {
+    let sum = 0.0f64
+    for i in 0u64..table.entries.len() {
+        let e = table.entries[i]
+        let r = HexCell.resolution(e.cell)?
+        if r != table.resolution {
+            return .Err(.InvalidResolution)
+        }
+        if !ext_is_valid_weight(e.weight_sum) {
+            return .Err(.InvalidCoord)
+        }
+        sum += e.weight_sum
+        if !std.f64.is_finite(sum) {
+            return .Err(.LimitExceeded)
+        }
+    }
+    .Ok(ext_norm_f64(sum))
+}
+
+/// Returns the overflow-checked total sample count across all entries in `table`.
+pub fn HexRollupTable.total_samples(table: HexRollupTable) -> Result<u64, HexError> {
+    let total = 0u64
+    for i in 0u64..table.entries.len() {
+        let c = table.entries[i].sample_count
+        if total > U64_MAX - c {
+            return .Err(.LimitExceeded)
+        }
+        total += c
+    }
+    .Ok(total)
+}
+
+/// Deterministically coarsens `table` to ancestor resolution `parent_res <= table.resolution`, conserving weights and counts.
+pub fn HexRollupTable.rollup_to_parent(table: HexRollupTable, parent_res: u8) -> Result<HexRollupTable, HexError> {
+    if table.resolution > MAX_RESOLUTION || parent_res > MAX_RESOLUTION || parent_res > table.resolution {
+        return .Err(.InvalidResolution)
+    }
+    let out = HexRollupTable.new(parent_res, table.max_cells)?
+    for i in 0u64..table.entries.len() {
+        let e = table.entries[i]
+        let r = HexCell.resolution(e.cell)?
+        if r != table.resolution {
+            return .Err(.InvalidResolution)
+        }
+        if !ext_is_valid_weight(e.weight_sum) {
+            return .Err(.InvalidCoord)
+        }
+        let parent = cell_to_parent(e.cell, parent_res)?
+        ext_merge_entry(mut out, parent, e.weight_sum, e.sample_count)?
+    }
+    .Ok(out)
+}
+
+priv fn ext_sorted_entry_indices(table: HexRollupTable) -> Result<Vec<u64>, HexError> {
+    if table.resolution > MAX_RESOLUTION {
+        return .Err(.InvalidResolution)
+    }
+    if table.max_cells == 0u64 || table.max_cells > MAX_ROLLUP_CELLS || table.entries.len() > table.max_cells {
+        return .Err(.LimitExceeded)
+    }
+    let n = table.entries.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let e = table.entries[i]
+        let r = HexCell.resolution(e.cell)?
+        if r != table.resolution {
+            return .Err(.InvalidResolution)
+        }
+        if !ext_is_valid_weight(e.weight_sum) {
+            return .Err(.InvalidCoord)
+        }
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let cur = order[i]
+        let key = table.entries[cur].cell.raw
+        let j = i
+        while j > 0u64 && table.entries[order[j - 1u64]].cell.raw > key {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = cur
+    }
+    for i in 1u64..n {
+        if table.entries[order[i]].cell.raw == table.entries[order[i - 1u64]].cell.raw {
+            return .Err(.InvalidCell)
+        }
+    }
+    .Ok(order)
+}
+
+/// Computes a canonical FNV-1a-64 digest over `table` independent of insertion order.
+pub fn HexRollupTable.digest_fnv1a(table: HexRollupTable) -> Result<u64, HexError> {
+    let order = ext_sorted_entry_indices(table)?
+    let h = FNV1A64_OFFSET
+    h = ext_fnv_str_lp(h, ROLLUP_DOMAIN)
+    h = ext_fnv_u8(h, table.resolution)
+    h = ext_fnv_u64_le(h, order.len())
+    for i in 0u64..order.len() {
+        let e = table.entries[order[i]]
+        h = ext_fnv_u64_le(h, e.cell.raw)
+        h = ext_fnv_f64(h, e.weight_sum)
+        h = ext_fnv_u64_le(h, e.sample_count)
+    }
+    .Ok(h)
+}
+
+/// Returns the ordered contiguous hex grid path from `a` to `b`, bounded by `max_steps <= MAX_PATH_STEPS`.
+pub fn hex_grid_path(a: HexCell, b: HexCell, max_steps: u64) -> Result<Vec<HexCell>, HexError> {
+    let ra = HexCell.resolution(a)?
+    let rb = HexCell.resolution(b)?
+    if ra != rb {
+        return .Err(.InvalidResolution)
+    }
+    if max_steps > MAX_PATH_STEPS {
+        return .Err(.LimitExceeded)
+    }
+    let dist = grid_distance(a, b)?
+    if dist > max_steps {
+        return .Err(.LimitExceeded)
+    }
+    let out: Vec<HexCell> = Vec.with_capacity<HexCell>(dist + 1u64)
+    if dist == 0u64 {
+        out.push(a)
+        return .Ok(out)
+    }
+    let ca = HexCell.cube(a)?
+    let cb = HexCell.cube(b)?
+    let dq = (cb.q - ca.q).to_f64()
+    let dr = (cb.r - ca.r).to_f64()
+    let n = dist.to_f64()
+    // Asymmetric zero-sum nudge (1e-6, 2e-6, -3e-6) breaks exact edge ties deterministically below 1/(2*MAX_PATH_STEPS).
+    out.push(a)
+    for i in 1u64..dist {
+        let t = i.to_f64() / n
+        let qf = ca.q.to_f64() + dq * t + 1.0e-6f64
+        let rf = ca.r.to_f64() + dr * t + 2.0e-6f64
+        let ax = cube_round_axial(qf, rf)
+        out.push(pack_cell(ra, ax.q, ax.r)?)
+    }
+    out.push(b)
+    .Ok(out)
+}
+
+priv fn ext_is_path_boundary(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 ||
+    b == 40u8 || b == 91u8 || b == 123u8 || b == 61u8 || b == 58u8 || b == 44u8 || b == 59u8
+}
+
+priv fn ext_is_path_stop(b: u8) -> bool {
+    b < 32u8 || b == 127u8 || b == 32u8 || b == 34u8 || b == 39u8 ||
+    b == 41u8 || b == 93u8 || b == 125u8 || b == 44u8 || b == 59u8
+}
+
+priv fn ext_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ext_match_prefix_at(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if pos > s.len() || plen > s.len() - pos {
+        return false
+    }
+    for k in 0u64..plen {
+        if s.byte(pos + k) != prefix.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_is_host_path_start(s: str, pos: u64) -> bool {
+    if pos > 0u64 && !ext_is_path_boundary(s.byte(pos - 1u64)) {
+        return false
+    }
+    if ext_match_prefix_at(s, pos, "/Users/") ||
+       ext_match_prefix_at(s, pos, "/home/") ||
+       ext_match_prefix_at(s, pos, "/tmp/") ||
+       ext_match_prefix_at(s, pos, "/var/") ||
+       ext_match_prefix_at(s, pos, "/private/") ||
+       ext_match_prefix_at(s, pos, "/etc/") ||
+       ext_match_prefix_at(s, pos, "/opt/") ||
+       ext_match_prefix_at(s, pos, "/root/") ||
+       ext_match_prefix_at(s, pos, "/Volumes/") {
+        return true
+    }
+    if pos + 3u64 < s.len() && ext_is_ascii_alpha(s.byte(pos)) && s.byte(pos + 1u64) == 58u8 {
+        let sep = s.byte(pos + 2u64)
+        let next = s.byte(pos + 3u64)
+        if (sep == 92u8 || sep == 47u8) && !ext_is_path_stop(next) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ext_sanitize_host_paths(s: str) -> Result<str, HexError> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        if ext_is_host_path_start(s, i) {
+            out.push_str(REDACTED_PATH)
+            while i < n && !ext_is_path_stop(s.byte(i)) {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    bytes_to_str(out)
+}
+
+priv fn ext_push_escaped_json(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0au8 {
+            out.push_str("\\n")
+        } else if b == 0x0du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x22u8)
+}
+
+/// Strictly escapes `s` as a JSON string literal, redacting host paths and encoding control/DEL bytes as `\u00xx`.
+pub fn escape_geojson_str(s: str) -> Result<str, HexError> {
+    let clean = ext_sanitize_host_paths(s)?
+    let out = std.bytes.Bytes.with_capacity(clean.len() + 2u64)
+    ext_push_escaped_json(mut out, clean)
+    bytes_to_str(out)
+}
+
+priv fn ext_validate_geojson_label(label: str) -> Result<str, HexError> {
+    if label.len() > MAX_GEOJSON_LABEL_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    for i in 0u64..label.len() {
+        let b = label.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return .Err(.InvalidCoord)
+        }
+    }
+    ext_sanitize_host_paths(label)
+}
+
+priv fn ext_push_frac6_trimmed(mut out: std.bytes.Bytes, frac: u64) {
+    if frac == 0u64 {
+        return
+    }
+    let digits: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let tmp = frac
+    let i = 6u64
+    while i > 0u64 {
+        i -= 1u64
+        digits[i] = 0x30u8 + (tmp % 10u64).to_u8()
+        tmp /= 10u64
+    }
+    let end = 6u64
+    while end > 0u64 && digits[end - 1u64] == 0x30u8 {
+        end -= 1u64
+    }
+    if end > 0u64 {
+        out.push_byte(0x2eu8)
+        for k in 0u64..end {
+            out.push_byte(digits[k])
+        }
+    }
+}
+
+priv fn ext_push_f64_json(mut out: std.bytes.Bytes, val: f64) -> Result<(), HexError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.InvalidCoord)
+    }
+    if val == 0.0f64 {
+        out.push_byte(0x30u8)
+        return .Ok(())
+    }
+    let ax = std.f64.abs(val)
+    if ax < 1.0e-12f64 {
+        out.push_byte(0x30u8)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(0x2du8)
+    }
+    if ax >= 1.0e-6f64 && ax <= 9.0e12f64 {
+        let scaled = std.f64.round(ax * 1000000.0f64).to_u64()
+        out.push_u64(scaled / 1000000u64)
+        ext_push_frac6_trimmed(mut out, scaled % 1000000u64)
+        return .Ok(())
+    }
+    let exp = 0i64
+    let m = ax
+    while m >= 10.0f64 && exp < 400i64 {
+        m /= 10.0f64
+        exp += 1i64
+    }
+    while m < 1.0f64 && exp > -400i64 {
+        m *= 10.0f64
+        exp -= 1i64
+    }
+    let scaled_m = std.f64.round(m * 1000000.0f64).to_u64()
+    if scaled_m >= 10000000u64 {
+        scaled_m /= 10u64
+        exp += 1i64
+    }
+    out.push_u64(scaled_m / 1000000u64)
+    ext_push_frac6_trimmed(mut out, scaled_m % 1000000u64)
+    if exp >= 0i64 {
+        out.push_str("e+")
+        out.push_u64(exp.to_u64())
+    } else {
+        out.push_str("e-")
+        out.push_u64((-exp).to_u64())
+    }
+    .Ok(())
+}
+
+priv fn ext_oriented_ring(cell: HexCell, winding: RingWinding) -> Result<Vec<GeoCoord>, HexError> {
+    let raw = cell_boundary(cell)?
+    if raw.len() != 6u64 {
+        return .Err(.InvalidPolygon)
+    }
+    let norm: Vec<GeoCoord> = Vec.with_capacity<GeoCoord>(6u64)
+    for i in 0u64..6u64 {
+        if !std.f64.is_finite(raw[i].lat_deg) || !std.f64.is_finite(raw[i].lon_deg) {
+            return .Err(.InvalidCoord)
+        }
+        let g = GeoCoord {
+            lat_deg: ext_norm_f64(clamp_lat(raw[i].lat_deg)),
+            lon_deg: ext_norm_f64(wrap_lon(raw[i].lon_deg)),
+        }
+        if !GeoCoord.is_valid(g) {
+            return .Err(.InvalidCoord)
+        }
+        norm.push(g)
+    }
+    // Unwrap longitudes relative to vertex 0 so signed area matches winding across the antimeridian.
+    let xs: Vec<f64> = Vec.with_capacity<f64>(6u64)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(6u64)
+    let cur_lon = norm[0u64].lon_deg
+    xs.push(cur_lon)
+    ys.push(norm[0u64].lat_deg)
+    for i in 1u64..6u64 {
+        let delta = norm[i].lon_deg - cur_lon
+        while delta > 180.0f64 {
+            delta -= 360.0f64
+        }
+        while delta < -180.0f64 {
+            delta += 360.0f64
+        }
+        cur_lon += delta
+        xs.push(cur_lon)
+        ys.push(norm[i].lat_deg)
+    }
+    let area2 = 0.0f64
+    let j = 5u64
+    for i in 0u64..6u64 {
+        area2 += xs[j] * ys[i] - xs[i] * ys[j]
+        j = i
+    }
+    let need_reverse = match winding {
+        .Ccw => area2 < 0.0f64,
+        .Cw => area2 > 0.0f64,
+    }
+    let ring: Vec<GeoCoord> = Vec.with_capacity<GeoCoord>(7u64)
+    if need_reverse {
+        ring.push(norm[0u64])
+        let k = 6u64
+        while k > 1u64 {
+            k -= 1u64
+            ring.push(norm[k])
+        }
+    } else {
+        for i in 0u64..6u64 {
+            ring.push(norm[i])
+        }
+    }
+    ring.push(ring[0u64])
+    .Ok(ring)
+}
+
+priv fn ext_push_lon_lat(mut out: std.bytes.Bytes, g: GeoCoord) -> Result<(), HexError> {
+    out.push_byte(0x5bu8)
+    ext_push_f64_json(mut out, g.lon_deg)?
+    out.push_byte(0x2cu8)
+    ext_push_f64_json(mut out, g.lat_deg)?
+    out.push_byte(0x5du8)
+    .Ok(())
+}
+
+/// Computes an FNV-1a-64 digest over a UTF-8 byte sequence.
+pub fn fnv1a64_str(s: str) -> u64 {
+    let h = FNV1A64_OFFSET
+    for i in 0u64..s.len() {
+        h = ext_fnv_u8(h, s.byte(i))
+    }
+    h
+}
+
+/// Exports `table` as a deterministic, strictly escaped GeoJSON `FeatureCollection` with closed `[lon, lat]` polygon rings and an FNV-1a digest.
+pub fn render_rollup_geojson(
+    table: HexRollupTable,
+    layer_label: str,
+    winding: RingWinding,
+) -> Result<str, HexError> {
+    let clean_label = ext_validate_geojson_label(layer_label)?
+    let order = ext_sorted_entry_indices(table)?
+    let total_weight = HexRollupTable.total_weight(table)?
+    let total_samples = HexRollupTable.total_samples(table)?
+
+    let rings: Vec<Vec<GeoCoord>> = Vec.with_capacity<Vec<GeoCoord>>(order.len())
+    let digest = FNV1A64_OFFSET
+    digest = ext_fnv_str_lp(digest, GEOJSON_DOMAIN)
+    digest = ext_fnv_str_lp(digest, clean_label)
+    digest = ext_fnv_u8(digest, table.resolution)
+    digest = ext_fnv_str_lp(digest, RingWinding.label(winding))
+    digest = ext_fnv_u64_le(digest, order.len())
+    digest = ext_fnv_u64_le(digest, total_samples)
+    digest = ext_fnv_f64(digest, total_weight)
+
+    for i in 0u64..order.len() {
+        let e = table.entries[order[i]]
+        let ring = ext_oriented_ring(e.cell, winding)?
+        digest = ext_fnv_u64_le(digest, e.cell.raw)
+        digest = ext_fnv_f64(digest, e.weight_sum)
+        digest = ext_fnv_u64_le(digest, e.sample_count)
+        for k in 0u64..ring.len() {
+            digest = ext_fnv_f64(digest, ring[k].lon_deg)
+            digest = ext_fnv_f64(digest, ring[k].lat_deg)
+        }
+        rings.push(move ring)
+    }
+
+    let digest_hex = ext_u64_hex_lower(digest)?
+    let out = std.bytes.Bytes.with_capacity(256u64 + order.len() * 256u64)
+    out.push_str("{\"type\":\"FeatureCollection\",\"properties\":{\"schema\":")
+    ext_push_escaped_json(mut out, GEOJSON_ROLLUP_SCHEMA)
+    out.push_str(",\"label\":")
+    ext_push_escaped_json(mut out, clean_label)
+    out.push_str(",\"resolution\":")
+    out.push_u64(table.resolution.to_u64())
+    out.push_str(",\"winding\":")
+    ext_push_escaped_json(mut out, RingWinding.label(winding))
+    out.push_str(",\"cell_count\":")
+    out.push_u64(order.len())
+    out.push_str(",\"total_samples\":")
+    out.push_u64(total_samples)
+    out.push_str(",\"total_weight\":")
+    ext_push_f64_json(mut out, total_weight)?
+    out.push_str(",\"digest_fnv1a\":")
+    ext_push_escaped_json(mut out, digest_hex)
+    out.push_str("},\"features\":[")
+
+    for i in 0u64..order.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        let e = table.entries[order[i]]
+        let cell_hex = HexCell.to_hex_str(e.cell)?
+        out.push_str("{\"type\":\"Feature\",\"id\":")
+        ext_push_escaped_json(mut out, cell_hex)
+        out.push_str(",\"properties\":{\"cell\":")
+        ext_push_escaped_json(mut out, cell_hex)
+        out.push_str(",\"resolution\":")
+        out.push_u64(table.resolution.to_u64())
+        out.push_str(",\"weight\":")
+        ext_push_f64_json(mut out, e.weight_sum)?
+        out.push_str(",\"sample_count\":")
+        out.push_u64(e.sample_count)
+        out.push_str("},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[")
+        let ring = rings[i]
+        for k in 0u64..ring.len() {
+            if k > 0u64 {
+                out.push_byte(0x2cu8)
+            }
+            ext_push_lon_lat(mut out, ring[k])?
+        }
+        out.push_str("]]}}")
+    }
+    out.push_str("]}")
+    bytes_to_str(out)
+}
