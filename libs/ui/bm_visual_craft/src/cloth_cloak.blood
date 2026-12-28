@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+// The Hollow Cloak: cloth simulated and drawn by compute kernels from bm_drape. Unlike the other
+// studies it has a past, so a frame is a number of solver steps followed by one picture.
+
+/// Solver steps one frame may take to catch up. Each has its own uniforms, as all writes of a
+/// frame arrive before its passes run.
+const BURST: u64 = 4u64
+/// Further behind than this while playing, the cloth goes on from where it is.
+const LATE: u64 = 12u64
+/// The study's number for the shaders and the link.
+const CLOAK: u32 = 60u32
+/// Seconds after the start when the sitter is seated. Shown when motion is reduced.
+const CLOAK_SEATED: f64 = 7.6
+
+struct Cloak {
+    plan: bm_gpu_plan.Plan
+    /// Readable copy of the picture, filled when a frame asks for it.
+    copy: bm_gpu_plan.Ref
+    priv setup: bm_drape.Setup
+    priv scale: f32
+    priv uniforms: Vec<bm_gpu_plan.Ref>
+    /// Passes for each burst slot.
+    priv first: u64
+    priv steps: Vec<u64>
+    priv draws: Vec<u64>
+    priv show: u64
+    priv shot: u64
+    priv now: bm_drape.Moment
+    /// Steps taken since the start, and the study second that start stands for.
+    priv done: u64 = 0u64
+    priv from: f64 = 0.0
+    /// Uniform bytes of this frame, by burst slot.
+    priv bytes: Vec<Vec<u8>> = []
+}
+
+const NAMES: [str; 9] = ["uniforms", "place", "motion", "pattern", "grid", "body", "normals", "image", "cells"]
+
+fn dispatches(mut into: bm_gpu_plan.Pass, kernels: [(str, bm_gpu_plan.Ref)], group: bm_gpu_plan.Ref, passes: [bm_drape.Pass]) {
+    for p in passes {
+        for (name, kernel) in kernels { if name == p.kernel { into.dispatch(kernel, group, p.x.to_u32(), p.y.to_u32(), 1u32) } }
+    }
+}
+
+/// Everything the stage has to make for one picture size.
+fn Cloak.new(width: u32, height: u32, format: str, side: u64 = 256u64) -> Cloak {
+    let s = bm_drape.Setup { side }
+    let p = bm_gpu_plan.Plan.new(width, height)
+    p.configure(format)
+    let sizes = s.sizes()
+    let uniforms: Vec<bm_gpu_plan.Ref> = []
+    for i in 0u64..BURST { uniforms.push(p.buffer("cloak uniforms ${i}", sizes[0], bm_gpu_plan.BUFFER_UNIFORM | bm_gpu_plan.BUFFER_COPY)) }
+    let table = bm_drape.Pattern.cut(bm_drape.CloakCut { side }).table()
+    let store: Vec<bm_gpu_plan.Ref> = []
+    for i in 1u64..9u64 {
+        store.push(if i == 3u64 { p.filled("cloak pattern", bm_gpu_plan.float_bytes(table), bm_gpu_plan.BUFFER_STORAGE) }
+            else { p.buffer("cloak ${NAMES[i]}", sizes[i], bm_gpu_plan.BUFFER_STORAGE) })
+    }
+    let entries: Vec<bm_gpu_plan.Entry> = [.Uniform]
+    for _ in 0u64..8u64 { entries.push(.Storage) }
+    let (layout, slots) = p.shared_layout(entries)
+    let groups: Vec<bm_gpu_plan.Ref> = []
+    for u in uniforms {
+        let binds: Vec<bm_gpu_plan.Bind> = [.Buffer { slot: 0u32, of: u }]
+        for i in 0u64..8u64 { binds.push(.Buffer { slot: i.to_u32() + 1u32, of: store[i] }) }
+        groups.push(p.group(slots, binds))
+    }
+
+    let module = p.shader_text("cloak", s.sitter())
+    let kernels: Vec<(str, bm_gpu_plan.Ref)> = []
+    for k in s.frame(true, true) {
+        let known = false
+        for (name, _) in kernels { known = known || name == k.kernel }
+        if !known { kernels.push((k.kernel.clone(), p.compute_pipeline(module, k.kernel, layout.json()))) }
+    }
+
+    let order = s.plan()
+    let fresh = bm_gpu_plan.Pass.compute()
+    dispatches(mut fresh, kernels, groups[0], s.frame(true, false))
+    let first = p.pass(fresh)
+    let steps: Vec<u64> = []
+    let draws: Vec<u64> = []
+    for g in groups {
+        let step = bm_gpu_plan.Pass.compute()
+        dispatches(mut step, kernels, g, s.frame(false, false))
+        steps.push(p.pass(step))
+        let draw = bm_gpu_plan.Pass.compute()
+        dispatches(mut draw, kernels, g, order.draw)
+        draws.push(p.pass(draw))
+    }
+
+    let dots = p.shader_text("cloak dots", s.present())
+    let copy = p.texture(bm_gpu_plan.Texture { label: "cloak copy", width, height, format: "rgba8unorm",
+        usage: bm_gpu_plan.TEXTURE_TARGET | bm_gpu_plan.TEXTURE_READ })
+    let shown: Vec<u64> = []
+    for (kind, view) in [(format.clone(), "{\"$\":\"canvas\"}"), ("rgba8unorm", p.view(copy).json())] {
+        let pipeline = p.render_pipeline(dots, "vs_main", "fs_main", "{\"format\":\"${kind}\"}")
+        let group = p.bind(pipeline, [.Buffer { slot: 0u32, of: uniforms[0] }, .Buffer { slot: 1u32, of: store[7] }])
+        let pass = bm_gpu_plan.Pass.render("\"colorAttachments\":[{\"view\":${view},\"clearValue\":[0,0,0,1],\"loadOp\":\"clear\",\"storeOp\":\"store\"}]")
+        pass.draw(pipeline, group, 3u32, 1u32)
+        shown.push(p.pass(pass))
+    }
+    Cloak { plan: move p, copy, setup: s, scale: width.to_f32() / s.dots_x.to_f32(), uniforms: move uniforms, first,
+        steps: move steps, draws: move draws, show: shown[0], shot: shown[1], now: bm_drape.Moment.rising() }
+}
+
+/// Go on with the cloth of an earlier plan for the same device: equal buffers are kept.
+fn Cloak.resume(mut c: Cloak, old: Cloak) {
+    c.now = old.now
+    c.done = old.done
+    c.from = old.from
+}
+
+/// The dials move the camera round the sitter, the light up, and the camera nearer.
+fn Cloak.look(c: Cloak, dials: [f64; 3]) -> [f32; 24] {
+    let m = c.now
+    m.yaw += (dials[0].to_f32() - 1.0f32) * 0.8f32
+    m.distance /= dials[2].to_f32()
+    let u = c.setup.uniform(m)
+    u[17] *= dials[1].to_f32()
+    let l = std.f32.sqrt(u[16] * u[16] + u[17] * u[17] + u[18] * u[18])
+    for i in 16u64..19u64 { u[i] /= l }
+    u[23] = c.scale
+    u
+}
+
+/// Steps due at a study second. The first lays the cloth out; going back starts the scene again.
+fn Cloak.due(mut c: Cloak, seconds: f64, playing: bool) -> u64 {
+    if c.done > 0u64 && c.steps_at(seconds) + 1u64 < c.done {
+        c.now = bm_drape.Moment.rising()
+        c.done = 0u64
+    }
+    if c.done == 0u64 {
+        // Later rounds repeat the first, so a held second is never more than one round away.
+        let round = bm_drape.LENGTH.to_f64()
+        c.from = if playing { seconds } else { (seconds / round).floor() * round }
+    }
+    let want = c.steps_at(seconds)
+    if want <= c.done { return 0u64 }
+    if playing && want - c.done > LATE {
+        c.from = seconds - c.done.to_f64() / 60.0
+        return 1u64
+    }
+    want - c.done
+}
+
+fn Cloak.steps_at(c: Cloak, seconds: f64) -> u64 { std.f64.max(0.0, (seconds - c.from) * 60.0 + 0.5).floor().to_u64() + 1u64 }
+
+/// True while a held second has not been reached yet.
+fn Cloak.behind(c: Cloak, seconds: f64) -> bool { c.done == 0u64 || c.steps_at(seconds) > c.done }
+
+/// Writes and passes for the picture at a study second. A turned dial draws the same cloth again.
+fn Cloak.frame(mut c: Cloak, v: View) -> bm_gpu_plan.Frame {
+    let f = bm_gpu_plan.Frame {}
+    let due = c.due(v.seconds, v.playing)
+    let n = std.num.min(due, BURST)
+    if n == 0u64 && !v.turned && !v.saving { return move f }
+    c.bytes = []
+    let last = 0u64
+    for i in 0u64..n {
+        c.bytes.push(bm_gpu_plan.float_bytes(c.look(v.dials)))
+        f.run.push(if c.now.fresh { c.first } else { c.steps[i] })
+        c.now = c.now.next()
+        c.done += 1u64
+        last = i
+    }
+    if n == 0u64 { c.bytes.push(bm_gpu_plan.float_bytes(c.look(v.dials))) }
+    for i in 0u64..c.bytes.len() { f.writes.push(bm_gpu_plan.Write { to: c.uniforms[i], slot: i.to_u32(), size: c.bytes[i].len() }) }
+    // While catching up only the last second and a half is drawn, so that dots have settled on arrival.
+    if due > n + 90u64 { return move f }
+    f.run.push(c.draws[last])
+    f.run.push(c.show)
+    // Saved once the held second is reached.
+    if v.saving && due == n {
+        f.run.push(c.shot)
+        f.read = .Some(c.copy)
+        f.width = c.plan.width
+        f.height = c.plan.height
+    }
+    move f
+}
+
+/// Bytes the stage asks for: this frame's uniforms, or the plan's own data.
+fn Cloak.bytes(c: Cloak, slot: u32, mut out: [u8]) -> u64 {
+    let i = slot.to_u64()
+    if i < c.bytes.len() { return if c.bytes[i].len() == out.len { std.slice.copy_bytes(mut out, c.bytes[i]) } else { 0u64 } }
+    c.plan.bytes(slot, mut out)
+}
