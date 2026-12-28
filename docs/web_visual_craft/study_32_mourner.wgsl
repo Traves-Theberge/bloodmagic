@@ -11,8 +11,11 @@ const LIMBS: i32 = 15;
 
 fn ease(a: f32, b: f32, x: f32) -> f32 { let t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
 
-// One breath takes four seconds, 0 to 1.
-fn breath(t: f32) -> f32 { return 0.5 - 0.5 * cos(t * 1.5707963); }
+// One breath takes four seconds, 0 to 1: in, slowly out, and a rest. The last one in is deeper.
+fn breath(t: f32) -> f32 {
+  let p = t - 4.0 * floor(t / 4.0);
+  return ease(0.0, 2.0, p) * (1.0 - ease(1.9, 3.9, p)) * (1.0 + 0.6 * step(24.0, t));
+}
 
 // How far the crown of the veil is above the head.
 fn risen(t: f32) -> f32 {
@@ -23,7 +26,7 @@ fn risen(t: f32) -> f32 {
 // A limb: its two ends, each with a radius.
 fn limb(i: i32, t: f32) -> mat2x4<f32> {
   let b = breath(t);
-  let up = vec3<f32>(0.0, 0.010, -0.004) * b;
+  let up = vec3<f32>(0.0, 0.019, -0.007) * b;
   let hip = vec3<f32>(0.0, 0.465, -0.095);
   let chest = vec3<f32>(0.0, 0.780, -0.045) + up;
   let neck = vec3<f32>(0.0, 0.950, 0.025) + up;
@@ -31,7 +34,7 @@ fn limb(i: i32, t: f32) -> mat2x4<f32> {
   // The head hangs forward, with the chin down.
   if (i == 0) { return mat2x4<f32>(vec4<f32>(head, 0.096), vec4<f32>(head + vec3<f32>(0.0, -0.085, 0.040), 0.060)); }
   if (i == 1) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(-0.060, 0.0, 0.0), 0.106), vec4<f32>(hip + vec3<f32>(0.060, 0.0, 0.0), 0.106)); }
-  if (i == 2) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(0.0, 0.06, 0.02), 0.092), vec4<f32>(chest, 0.124 + 0.007 * b)); }
+  if (i == 2) { return mat2x4<f32>(vec4<f32>(hip + vec3<f32>(0.0, 0.06, 0.02), 0.092), vec4<f32>(chest, 0.124 + 0.012 * b)); }
   if (i == 3) { return mat2x4<f32>(vec4<f32>(neck + vec3<f32>(-0.145, -0.055, -0.030), 0.062), vec4<f32>(neck + vec3<f32>(0.145, -0.055, -0.030), 0.062)); }
   if (i == 4) { return mat2x4<f32>(vec4<f32>(neck + vec3<f32>(0.0, -0.03, -0.01), 0.056), vec4<f32>(head + vec3<f32>(0.0, -0.02, -0.04), 0.050)); }
   let s = f32((i - 5) / 5) * 2.0 - 1.0;

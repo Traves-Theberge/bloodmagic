@@ -330,8 +330,8 @@ fn moth_at(vid: u32, id: u32) -> Moth {
   // Wings stand up from the body at rest. In the one breath they are seen they open together, from the head down.
   let wave = breath(t - 0.35 * (1.1 - s.at.y)) * smoothstep(21.5, 22.5, t) * smoothstep(26.6, 25.8, t);
   let beat = 0.10 * sin(BM_TAU * (t * 6.0 / 28.0 * floor(3.0 + 5.0 * own.y) + own.z));
-  var lift = 0.36 + 0.75 * s.h.z * s.h.z * s.h.z + beat - 0.30 * wave;
-  lift *= mix(0.15, 1.0, bare);
+  var lift = 0.36 + 0.75 * s.h.z * s.h.z * s.h.z + beat - 0.36 * wave;
+  lift = max(lift, 0.04) * mix(0.15, 1.0, bare);
   if (away > 0.0) {
     let ahead = flight(id, away + 0.03, s) - flight(id, away, s);
     let air = smoothstep(0.0, 0.4, away);
