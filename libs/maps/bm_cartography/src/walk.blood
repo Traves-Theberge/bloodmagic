@@ -1,0 +1,148 @@
+namespace bm_cartography
+
+const NONE:u32=4294967295
+
+@derive(Copy)
+struct Edge {
+    next:u32
+    other:u32
+    name:u32
+}
+
+fn attach(mut head:[u32],mut edges:Vec<Edge>,a:u32,b:u32,name:u32) {
+    let j=a.to_u64()
+    let previous=head[j]
+    head[j]=edges.len().to_u32()
+    edges.push(Edge {next:previous,other:b,name})
+}
+
+/// Reuse the archive's actual topology. A bridge and a path below it
+/// are connected only if the data includes a shared node.
+pub struct Walk {
+    priv graph:bm_map_vector.Network
+    priv points:Vec<bm_geo.LonLat>
+    priv names:Vec<str>
+    priv head:Vec<u32>
+    priv edges:Vec<Edge>
+}
+
+pub fn Walk.build(p:bm_tile_source.Paths)->Walk fails {Problem} {
+    let n=p.xy.len()/2
+    if p.base.len()!=2 || n==0 || n>150000 || p.xy.len()!=2*n || p.paths.len()>250000 {fail .Network}
+    let points:Vec<bm_geo.LonLat>=Vec.with_capacity(n)
+    for i in 0u64..n {
+        let lon=(p.base[0].to_f64()+p.xy[2*i].to_f64())/1.0e6
+        let lat=(p.base[1].to_f64()+p.xy[2*i+1].to_f64())/1.0e6
+        let a=bm_geo.LonLat {lon,lat}
+        if !valid(a) {fail .Network}
+        points.push(a)
+    }
+    let names:Vec<str>=[]
+    for title in p.names {
+        if title.len>512 {fail .Network}
+        names.push(title.clone())
+    }
+    let count=0u64
+    for path in p.paths {
+        if path.len()<3 || path[0].to_u64()>=names.len() {fail .Network}
+        count+=path.len()-2
+        if count>250000 {fail .Network}
+    }
+    if count==0 {fail .Network}
+    let links:Vec<bm_map_vector.Link>=Vec.with_capacity(count)
+    let edges:Vec<Edge>=Vec.with_capacity(count*2)
+    let head=Vec.filled(n,NONE)
+    for path in p.paths {
+        for j in 2u64..path.len() {
+            let a=path[j-1]
+            let b=path[j]
+            if a.to_u64()>=n || b.to_u64()>=n {fail .Network}
+            if a==b {continue}
+            links.push(bm_map_vector.Link {a,b,two_way:true})
+            attach(mut head,mut edges,a,b,path[0])
+            attach(mut head,mut edges,b,a,path[0])
+        }
+    }
+    if links.is_empty() {fail .Network}
+    let .Ok(net)=try bm_map_vector.Network.build(points,links) else {fail .Network}
+    let .Some(graph)=net else {fail .Network}
+    Walk {graph:move graph,points:move points,head:move head,names:move names,edges:move edges}
+}
+
+pub fn Walk.nodes(w:Walk)->u64 {w.points.len()}
+pub fn Walk.links(w:Walk)->u64 {w.edges.len()/2}
+
+fn Walk.nearest(w:Walk,p:bm_geo.LonLat)->u32 fails {Problem} {
+    if !valid(p) {fail .Coordinate}
+    let k=std.f64.cos(p.lat*bm_map_tiles.DEG_TO_RAD)
+    let best=1.0e9f64
+    let id=NONE
+    for i in 0u64..w.points.len() {
+        let a=w.points[i]
+        let y=a.lat-p.lat
+        if y*y>=best || w.head[i]==NONE {continue}
+        let d=a.lon-p.lon
+        let x=k*(if d>180.0 {d-360.0} else if d< -180.0 {d+360.0} else {d})
+        let sq=x*x+y*y
+        if sq<best {best=sq;id=i.to_u32()}
+    }
+    if id==NONE {fail .Far}
+    let .Some(arc)=bm_geo.GreatCircle.between(p,w.points[id.to_u64()]) else {fail .Far}
+    if arc.length_m()>200.0 {fail .Far}
+    id
+}
+
+pub fn Walk.snap(w:Walk,p:bm_geo.LonLat)->bm_geo.LonLat fails {Problem} {
+    let i=w.nearest(p)?
+    w.points[i.to_u64()]
+}
+
+fn Walk.street(w:Walk,a:u32,b:u32)->str {
+    let i=w.head[a.to_u64()]
+    while i!=NONE {
+        let edge=w.edges[i.to_u64()]
+        if edge.other==b {
+            let s=w.names[edge.name.to_u64()]
+            if s.len!=0 {return s.clone()}
+            break
+        }
+        i=edge.next
+    }
+    "Path"
+}
+
+pub fn Walk.solve(w:Walk,stops:[bm_geo.LonLat])->Metrics fails {Problem} {
+    if stops.len>STOP_CAP {fail .Stops}
+    let m=Metrics {basis:.Network}
+    if stops.len==0 {return move m}
+    let from=w.nearest(stops[0])?
+    m.path.push(w.points[from.to_u64()])
+    m.cumulative.push(0.0)
+    for leg in 1u64..stops.len {
+        let to=w.nearest(stops[leg])?
+        if to==from {m.legs.push(0.0);continue}
+        let .Ok(path)=try w.graph.route(from,to) else {fail .Disconnected}
+        let .Some(itinerary)=path else {fail .Disconnected}
+        let start=m.metres
+        if m.path.len()+itinerary.nodes.len()>TRACK_CAP+1 {fail .Stops}
+        for i in 1u64..itinerary.nodes.len() {
+            let a=itinerary.nodes[i-1]
+            let b=itinerary.nodes[i]
+            let p=w.points[a.to_u64()]
+            let q=w.points[b.to_u64()]
+            let .Some(arc)=bm_geo.GreatCircle.between(p,q) else {fail .Arc}
+            let distance=arc.length_m()
+            let title=w.street(a,b)
+            let n=m.steps.len()
+            if n==0 || m.steps[n-1].name!=title {
+                m.steps.push(Step {name:move title,at:p,metres:distance})
+            } else {m.steps[n-1].metres+=distance}
+            m.metres+=distance
+            m.path.push(q)
+            m.cumulative.push(m.metres)
+        }
+        m.legs.push(m.metres-start)
+        from=to
+    }
+    move m
+}

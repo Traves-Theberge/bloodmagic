@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+namespace grading_room
+
+// Without WebGPU the page grades a chart, or somebody's own picture, on the processor. The shots,
+// halation, grain and weave need a GPU.
+
+const SOFT_W: u64 = 288u64
+const SOFT_H: u64 = 120u64
+
+struct Soft { stale: bool = true, pixels: Vec<[f64; 3]> = [] }
+
+/// Light of the chart: a scale of greys a stop apart, and patches of colour in the light and in shade.
+fn chart(u: f64, v: f64) -> [f64; 3] {
+    let edge = std.f64.min(std.f64.min(u, 1.0 - u) * WIDE, std.f64.min(v, 1.0 - v))
+    if edge < 0.06 { return [0.012, 0.012, 0.012] }
+    if v < 0.34 {
+        let i = ((u * WIDE - 0.06) / (WIDE - 0.12) * 12.0).floor()
+        let y = 0.18 * std.f64.exp2(i - 7.0)
+        return [y, y, y]
+    }
+    let inks: [[f64; 3]; 8] = [[0.40, 0.045, 0.035], [0.56, 0.20, 0.035], [0.60, 0.46, 0.05], [0.09, 0.30, 0.07], [0.05, 0.28, 0.32], [0.035, 0.07, 0.34], [0.26, 0.05, 0.22], [0.42, 0.22, 0.14]]
+    let i = std.f64.clamp((u * WIDE - 0.06) / (WIDE - 0.12) * 8.0, 0.0, 7.9).floor().to_u64()
+    let k: f64 = if v < 0.64 { 1.0 } else { 0.18 }
+    [inks[i][0] * k, inks[i][1] * k, inks[i][2] * k]
+}
+
+/// Light of the shot under the playhead at a place in the picture. None beside somebody's picture.
+fn Studio.soft_light(s: Studio, u: f64, v: f64) -> Option<[f64; 3]> {
+    let (i, k) = place(s.clips, s.frame_now())
+    if s.clips[i].shot.is_none() && s.own is .Some(o) {
+        let wide = o.w.to_f64() / o.h.to_f64() / WIDE
+        let x = (u - 0.5) / std.f64.min(wide, 1.0) + 0.5
+        let y = (v - 0.5) / std.f64.min(1.0 / wide, 1.0) + 0.5
+        if x < 0.0 || x >= 1.0 || y < 0.0 || y >= 1.0 { return .None }
+        let at = (o.offset(s.clips[i].start + k) + (y * o.h.to_f64()).to_u64() * o.w + (x * o.w.to_f64()).to_u64()) * 4u64
+        return .Some([to_light(o.pixels[at]), to_light(o.pixels[at + 1u64]), to_light(o.pixels[at + 2u64])])
+    }
+    .Some(chart(u, v))
+}
+
+fn Studio.soften(mut s: Studio) {
+    let g = s.grade()
+    let t = g.tables()
+    let o = s.other(s.now())
+    let to = o.tables()
+    let out: Vec<[f64; 3]> = Vec.with_capacity(SOFT_W * SOFT_H)
+    for y in 0u64..SOFT_H { for x in 0u64..SOFT_W {
+        let (u, v) = ((x.to_f64() + 0.5) / SOFT_W.to_f64(), (y.to_f64() + 0.5) / SOFT_H.to_f64())
+        let c: [f64; 3] = [0.0, 0.0, 0.0]
+        if s.soft_light(u, v) is .Some(light) {
+            let other = s.plain || (s.split && u > s.wipe)
+            if s.matte && s.tab == 2u64 && !other {
+                let q = g
+                q.key.on = false
+                let m = g.key.matte(q.colour(t, light))
+                c = [m * m, m * m, m * m]
+            } else { c = if other { o.apply(to, light) } else { g.apply(t, light) } }
+        }
+        out.push([bm_grade.to_screen(c[0]), bm_grade.to_screen(c[1]), bm_grade.to_screen(c[2])])
+    } }
+    s.soft.pixels = move out
+    s.soft.stale = false
+}
+
+fn Studio.paint_soft(mut s: Studio, a: Layout) {
+    if s.soft.pixels.is_empty() { return }
+    let k = s.board.density
+    let r = bm_folio.rect(a.picture.x * k, a.picture.y * k, a.picture.w * k, a.picture.h * k)
+    let wide = s.board.c.width
+    let (x0, y0) = (std.f64.max(r.x, 0.0).to_u64(), r.y.to_u64())
+    let (nx, ny) = (std.num.min(r.w.to_u64(), wide - x0), r.h.to_u64())
+    for y in 0u64..ny {
+        let row = std.num.min(y * SOFT_H / ny, SOFT_H - 1u64) * SOFT_W
+        for x in 0u64..nx {
+            let c = s.soft.pixels[row + x * SOFT_W / nx]
+            let at = ((y0 + y) * wide + x0 + x) * 4u64
+            for n in 0u64..3u64 { s.board.c.pixels[at + n] = (c[n] * 255.0 + 0.5).to_u8() }
+        }
+    }
+    for i in 0u64..3u64 { if a.scopes[i].w > 0.0 { s.paint_trace(i, a.scopes[i]) } }
+}
+
+/// Where a colour of the screen lands in a scope, from 0 to 1 in x and up. The shader does the same.
+fn landing(kind: u64, across: f64, c: [f64; 3]) -> (f64, f64) {
+    let y = bm_grade.luma(c)
+    if kind == 0u64 { return (across, y) }
+    if kind <= 3u64 { return (((kind - 1u64).to_f64() + 0.03 + 0.94 * across) / 3.0, c[kind - 1u64]) }
+    (0.5 + 0.94 * (c[2] - y) / 1.8556, 0.5 + 0.94 * (c[0] - y) / 1.5748)
+}
+
+fn Studio.paint_trace(mut s: Studio, scope: u64, r: bm_folio.Rect) {
+    let k = s.board.density
+    let inks: [u32; 5] = [0x80a09au32, 0xff4833u32, 0x38c860u32, 0x4876ffu32, 0xa0a8a4u32]
+    let kinds: [u64; 3] = if scope == 1u64 { [1u64, 2u64, 3u64] } else if scope == 0u64 { [0u64, 0u64, 0u64] } else { [4u64, 4u64, 4u64] }
+    for n in 0u64..(if scope == 1u64 { 3u64 } else { 1u64 }) {
+        for y in 0u64..SOFT_H / 2u64 { for x in 0u64..SOFT_W {
+            let c = s.soft.pixels[y * 2u64 * SOFT_W + x]
+            let (px, py) = landing(kinds[n], (x.to_f64() + 0.5) / SOFT_W.to_f64(), c)
+            s.board.c.pixel(((r.x + px * r.w) * k).to_i64(), ((r.y + r.h - (6.0 + 244.0 * py) / 256.0 * r.h) * k).to_i64(), inks[kinds[n]], 0.4)
+        } }
+    }
+}

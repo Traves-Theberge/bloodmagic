@@ -1,0 +1,236 @@
+namespace bm_cartography_view
+
+fn Studio.failed(mut s:Studio,issue:bm_tile_source.Issue) {
+    s.reads.reset()
+    s.show(.None)
+    s.warn(if issue==.Transfer {"Check byte ranges and CORS, or open a local file."} else {issue.message()})
+}
+
+fn Studio.commit_source(mut s:Studio,move source:bm_tile_source.Source)->bool {
+    let resident=source.resident()
+    if !s.install(LOCAL,move source) {s.reads.reset();return false}
+    let origin=std.mem.replace(mut s.reads.replacement,.None)
+    if !resident {s.reads.live=move origin} else {s.reads.live=.None}
+    s.reads.visited=.None
+    s.reads.start()
+    s.note="Custom archive ready."
+    true
+}
+
+fn Studio.open_part(mut s:Studio,part:Part,span:bm_map_tiles.ByteRange,data:[u8],h:bm_tile_source.Headers)->bool fails {bm_tile_source.Issue} {
+    let .Some(origin)=std.mem.replace(mut s.reads.replacement,.None) else {fail .Transfer}
+    origin.check(span,data.len,h)?
+    let size=origin.size
+    s.reads.replacement=.Some(move origin)
+    if part==.Metadata {
+        let .Some(d)=std.mem.replace(mut s.reads.directory,.None) else {fail .Transfer}
+        let src=bm_tile_source.Source.join(move d,data)?
+        return s.commit_source(move src)
+    }
+    if size==data.len {
+        let src=bm_tile_source.Source.open(std.slice.to_vec(data))?
+        return s.commit_source(move src)
+    }
+    let d=bm_tile_source.Directory.open(data,size)?
+    let m=d.metadata()
+    if m.length==0 || m.within(data.len) {
+        let src=if m.length==0 {bm_tile_source.Source.join(move d,[])?}
+            else {bm_tile_source.Source.join(move d,data[m.offset..m.offset+m.length])?}
+        return s.commit_source(move src)
+    }
+    s.reads.directory=.Some(move d)
+    s.reads.order(.Metadata,m)
+    s.note="Opening archive metadata…"
+    true
+}
+
+fn Sheet.add_features(mut a:Sheet,move entries:Vec<bm_cartography.Feature>,b:bm_folio.Panel) fails {bm_cartography.Problem} {
+    let first=a.plan.rows.len()
+    a.plan.add(move entries,a.graph)?
+    a.private_view=true
+    a.changed()
+    a.v.drawing=false
+    let pos:Option<bm_cartography.Bounds>=.None
+    for i in first..a.plan.rows.len() {
+        for p in a.plan.rows[i].feature.points {
+            if pos is .Some(old) {
+                let next=old
+                next.include(p)
+                pos=.Some(next)
+            } else {pos=.Some(bm_cartography.Bounds.around(p))}
+        }
+    }
+    if pos is .Some(bounds) {
+        let h=a.src.directory.index.header
+        if bounds.left==bounds.right && bounds.bottom==bounds.top {
+            a.v.camera.goto(h,bounds.centre().lonlat(),std.f64.max(h.center_zoom.to_f64(),h.max_zoom.to_f64()+0.4))
+        } else {a.v.camera.fit(h,bounds,b.w,b.h,73.0)}
+        a.v.user_view=true
+        a.follow()
+    }
+}
+
+fn Studio.add_plan(mut s:Studio)->bool {
+    if s.reads.features.is_empty() || s.pending || !s.ready() {return false}
+    let h=s.sheets[s.current].header()
+    let bounds=bm_cartography.Bounds.coverage(h)
+    let outside=false
+    for row in s.reads.features {for p in row.points {if !bounds.contains(p) {outside=true;break}}}
+    if outside && s.sheets[s.current].id!=WORLD {
+        s.choose(WORLD)
+        if s.pending {return true}
+    }
+    if s.page==TILES {s.page=s.last}
+    let n=s.reads.features.len()
+    let input=std.mem.replace(mut s.reads.features,[])
+    let l=Layout.on(s.board,false,s.embedded)
+    if (try s.sheets[s.current].add_features(move input,l.map)) is .Err(e) {s.warn(e.message());return false}
+    s.pages[s.page]=s.sheets[s.current].id
+    s.base.ready=false
+    s.show(.None)
+    s.note=if n==1 {"Imported one feature."} else {"Imported ${n} features."}
+    true
+}
+
+pub fn Studio.import_plan(mut s:Studio,data:[u8])->bool {
+    let graph=s.ready() && s.sheets[s.current].graph.is_some()
+    let entries=match try bm_cartography.read_geojson(data,graph) {
+        .Ok(rows)=>move rows,
+        .Err(e)=>{s.warn(e.message());return false}
+    }
+    s.reads.features=move entries
+    if !s.ready() && !s.pending {s.choose(WORLD)}
+    if s.pending {return true}
+    s.add_plan()
+}
+
+fn Base.store(mut b:Base,move item:bm_cartography.Cell) {
+    let id=item.coord
+    if !b.tiles.put(move item) {let _=b.tiles.put(bm_cartography.Cell.unavailable(id,.Size))}
+    b.ready=false
+}
+
+fn Studio.cell_part(mut s:Studio,part:Part,c:bm_map_tiles.TileCoord,r:bm_map_tiles.ByteRange,data:[u8],h:bm_tile_source.Headers) fails {bm_tile_source.Issue} {
+    let .Some(origin)=std.mem.replace(mut s.reads.live,.None) else {fail .Transfer}
+    let checked=try origin.check(r,data.len,h)
+    s.reads.live=.Some(move origin)
+    if checked is .Err(e) {fail e}
+    if part==.Leaf {
+        s.sheets[s.current].src.remember(r,data)?
+        return
+    }
+    let tile=s.sheets[s.current].src.accept(c,r,data)?
+    if part==.Stored || part==.Payload {
+        let .Some(save)=tile_file(tile,part==.Stored) else {fail .Payload}
+        s.file=.Some(move save)
+        s.reads.export=.None
+        s.note="Tile ready."
+        return
+    }
+    if tile.kind==.Avif {s.queue_image(tile)?;return}
+    let cell=bm_cartography.Cell.decode(tile)?
+    s.base.store(move cell)
+    s.reads.next+=1
+}
+
+/// Ignore late replies, including successful reads from a replaced file.
+pub fn Studio.receive(mut s:Studio,token:u64,data:[u8],h:bm_tile_source.Headers)->bool {
+    if !s.waiting(token) {return false}
+    let .Some(task)=std.mem.replace(mut s.reads.pending,.None) else {return false}
+    s.dirty=true
+    let r=bm_map_tiles.ByteRange {offset:task.job.start,length:task.job.length}
+    let part=task.part
+    if part==.Feature {
+        s.reads.plan=.None
+        if data.len!=r.length {s.warn("Could not read the GeoJSON file.");return false}
+        return s.import_plan(data)
+    }
+    if part==.Prefix || part==.Metadata {
+        if (try s.open_part(part,r,data,h)) is .Err(e) {s.failed(e);return false}
+        return s.ready() || s.reads.pending.is_some()
+    }
+    if !s.ready() || s.sheets[s.current].id!=LOCAL {return false}
+    if (try s.cell_part(part,task.tile,r,data,h)) is .Err(e) {
+        if s.reads.export.is_some() {
+            s.reads.export=.None
+            s.warn(e.message())
+        } else {
+            s.base.store(bm_cartography.Cell.unavailable(task.tile,e))
+            s.reads.next+=1
+        }
+        if e==.Changed {s.reads.next=s.reads.visible.len();s.warn(e.message())}
+        s.schedule()
+        return false
+    }
+    s.schedule()
+    true
+}
+
+
+fn Studio.next_block(mut s:Studio,c:bm_map_tiles.TileCoord,part:Part)->bool fails {bm_tile_source.Issue} {
+    match s.sheets[s.current].src.locate(c)? {
+        .Missing=>{fail .Missing},
+        .Leaf {span}=>{s.reads.order(.Leaf,span,c)},
+        .Data {span}=>{s.reads.order(part,span,c)}
+    }
+    true
+}
+
+fn Studio.schedule(mut s:Studio) {
+    if s.reads.replacement.is_some() || s.reads.plan.is_some() {return}
+    let still=s.ready() && s.sheets[s.current].src.resident() && s.sheets[s.current].header().tile_type==.Avif
+    if !s.ready() || s.pending || s.sheets[s.current].id!=LOCAL || (!still && s.reads.live.is_none()) {
+        s.reads.image=.None
+        s.reads.pending=.None
+        s.reads.export=.None
+        s.reads.visited=.None
+        return
+    }
+    if s.reads.export is .Some(p) {
+        if s.reads.pending.is_some() {return}
+        let c=s.reads.selected
+        if (try s.next_block(c,if p==.Stored {.Stored} else {.Payload})) is .Err(e) {
+            s.reads.export=.None
+            s.warn(e.message())
+        }
+        return
+    }
+    let v=s.sheets[s.current].v
+    let b=Layout.on(s.board,s.tour.active(),s.embedded).map
+    let f=view_frame(b,v)
+    if s.reads.visited!=.Some(f) {
+        let h=s.sheets[s.current].header()
+        let ids=f.visible(h,v.camera.tile_zoom(h))
+        s.reads.visited=.Some(f)
+        s.reads.image=.None
+        s.reads.visible=move ids
+        s.reads.next=0
+        s.reads.pending=.None
+        for id in s.reads.visible {let _=s.base.tiles.touch(id)}
+    }
+    if s.reads.pending.is_some() || s.reads.image.is_some() {return}
+    while s.reads.next<s.reads.visible.len() {
+        let c=s.reads.visible[s.reads.next]
+        if s.base.tiles.index(c).is_some() {s.reads.next+=1;continue}
+        if still {
+            if (try s.memory_image(c)) is .Err(e) {
+                s.base.store(bm_cartography.Cell.unavailable(c,e))
+                s.reads.next+=1
+                continue
+            }
+            return
+        }
+        if (try s.next_block(c,.Cell)) is .Err(e) {
+            s.base.store(bm_cartography.Cell.unavailable(c,e))
+            s.reads.next+=1
+        } else {return}
+    }
+}
+
+fn Studio.request_tile(mut s:Studio,kind:Product) {
+    s.show(.None)
+    s.reads.pending=.None
+    s.reads.selected=s.sheets[s.current].v.target
+    s.reads.export=.Some(kind)
+    s.schedule()
+}

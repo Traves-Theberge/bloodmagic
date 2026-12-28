@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MIT
+namespace bm_dynamics_master
+
+// Between two samples the detector reads seven points from a 32-tap interpolator, eight times the sample rate.
+priv const PHASES: u64 = 8u64
+priv const TAPS: u64 = 32u64
+priv const HALF: u64 = 16u64
+// Kaiser window shape: about 55 dB of rejection, flat to 0.9 of half the sample rate.
+priv const SHAPE: f64 = 5.0
+// The limiter works this far under the ceiling, because a meter that meets EBU Tech 3341 may read 0.2 dB high.
+priv const GUARD_DB: f64 = 0.15
+// The gain needs a few samples to move in, however short the lookahead asked for.
+priv const MIN_RAMP: u64 = 8u64
+// Extra samples the lowest gain is held, so both neighbours of a peak between samples get it.
+priv const HOLD: u64 = 2u64
+
+/// Lookahead true-peak limiter. The gain is lowered smoothly before a peak arrives and never cut in one step.
+pub struct LookaheadLimiter {
+    pub sample_rate: f64,
+    pub ceiling_db: f64,
+    pub lookahead_ms: f64,
+    pub release_ms: f64,
+    ceiling_lin: f64,
+    delay_len: u64,
+    release_coeff: f64,
+    detector: PeakDetector,
+    delay_l: Vec<f64>,
+    delay_r: Vec<f64>,
+    write_pos: u64,
+    lowest: SlidingMin,
+    env_gain: f64,
+    ramp_a: MovingMean,
+    ramp_b: MovingMean,
+    pub last_gain_reduction_db: f64,
+    pub meter: MeterState,
+}
+
+/// Constructs a validated `LookaheadLimiter`.
+/// The delay is `lookahead_ms`, but never under 24 samples: 16 to see a peak between samples and 8 to move the gain.
+pub fn LookaheadLimiter.new(
+    sample_rate: f64,
+    ceiling_db: f64,
+    lookahead_ms: f64,
+    release_ms: f64
+) -> Result<LookaheadLimiter, DynamicsError> {
+    let sr = require_sample_rate(sample_rate)?
+    let ceil_db = require_finite(ceiling_db)?
+    let la_ms = require_positive_ms(lookahead_ms)?
+    let rel_ms = require_positive_ms(release_ms)?
+    let raw_delay = std.f64.round(la_ms * 0.001 * sr).to_u64()
+    if raw_delay > MAX_LOOKAHEAD_SAMPLES {
+        return .Err(.InvalidLookahead)
+    }
+    let delay_len = if raw_delay < HALF + MIN_RAMP { HALF + MIN_RAMP } else { raw_delay }
+    // Two means in a row of a + b - 1 samples together: a ramp with no corners
+    let ramp = delay_len - HALF + 1u64
+    let a = (ramp + 1u64) / 2u64
+    let ceiling = db_to_lin_unchecked(ceil_db - GUARD_DB)
+    .Ok(LookaheadLimiter {
+        sample_rate: sr,
+        ceiling_db: ceil_db,
+        lookahead_ms: la_ms,
+        release_ms: rel_ms,
+        ceiling_lin: ceiling,
+        delay_len: delay_len,
+        release_coeff: time_coeff(rel_ms, sr),
+        detector: PeakDetector.new(ceiling),
+        delay_l: zeros_vec(delay_len),
+        delay_r: zeros_vec(delay_len),
+        write_pos: 0u64,
+        lowest: SlidingMin.new(ramp + HOLD),
+        env_gain: 1.0,
+        ramp_a: MovingMean.new(a),
+        ramp_b: MovingMean.new(ramp + 1u64 - a),
+        last_gain_reduction_db: 0.0,
+        meter: MeterState.new(),
+    })
+}
+
+/// Returns the delay through the limiter in samples.
+pub fn LookaheadLimiter.latency_samples(lim: LookaheadLimiter) -> u64 {
+    lim.delay_len
+}
+
+/// Resets delay lines, history, envelope, and meter state.
+pub fn LookaheadLimiter.reset(mut lim: LookaheadLimiter) {
+    for i in 0u64..lim.delay_len {
+        lim.delay_l[i] = 0.0
+        lim.delay_r[i] = 0.0
+    }
+    lim.write_pos = 0u64
+    lim.detector.reset()
+    lim.lowest.reset()
+    lim.ramp_a.reset()
+    lim.ramp_b.reset()
+    lim.env_gain = 1.0
+    lim.last_gain_reduction_db = 0.0
+    lim.meter.reset()
+}
+
+/// Limits one stereo sample pair. Samples stay 0.15 dB under the ceiling, and a true-peak meter reads peaks between
+/// samples at or under the ceiling. Loud tones of 19 kHz and up that start in one sample can read up to 0.2 dB over.
+pub fn LookaheadLimiter.process_sample(
+    mut lim: LookaheadLimiter,
+    left: f64,
+    right: f64
+) -> Result<(f64, f64), DynamicsError> {
+    let l = require_finite(left)?
+    let r = require_finite(right)?
+    .Ok(lim.tick(l, r))
+}
+
+priv fn LookaheadLimiter.tick(mut lim: LookaheadLimiter, l: f64, r: f64) -> (f64, f64) {
+    let peak = lim.detector.push(l, r)
+    let held = lim.lowest.push(if peak > lim.ceiling_lin { lim.ceiling_lin / peak } else { 1.0 })
+    if held <= lim.env_gain {
+        lim.env_gain = held
+    } else {
+        lim.env_gain = held + lim.release_coeff * (lim.env_gain - held)
+        // Settle, so untouched audio comes out exactly as it went in
+        if held - lim.env_gain < 1.0e-9 { lim.env_gain = held }
+    }
+    let gain = min_f64(1.0, lim.ramp_b.push(lim.ramp_a.push(lim.env_gain)))
+
+    let at = lim.write_pos
+    let out_l = lim.delay_l[at] * gain
+    let out_r = lim.delay_r[at] * gain
+    lim.delay_l[at] = l
+    lim.delay_r[at] = r
+    lim.write_pos = if at + 1u64 == lim.delay_len { 0u64 } else { at + 1u64 }
+
+    let gr_db = if gain >= 1.0 { 0.0 } else { max_f64(0.0, -lin_to_db_unchecked(gain)) }
+    lim.last_gain_reduction_db = gr_db
+    meter_observe(mut lim.meter, l, r, out_l, out_r, gr_db)
+    (out_l, out_r)
+}
+
+/// Processes equal-length stereo buffers through `lim`.
+pub fn LookaheadLimiter.process_buffer(
+    mut lim: LookaheadLimiter,
+    left: Vec<f64>,
+    right: Vec<f64>
+) -> Result<StereoBuffer, DynamicsError> {
+    let n = validate_stereo_pair(left, right)?
+    let out_l: Vec<f64> = Vec.with_capacity(n)
+    let out_r: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let pair = lim.tick(left[i], right[i])
+        out_l.push(pair.0)
+        out_r.push(pair.1)
+    }
+    .Ok(StereoBuffer { left: out_l, right: out_r })
+}
+
+/// Returns the most recent applied gain reduction in dB (`>= 0.0`).
+pub fn LookaheadLimiter.gain_reduction_db(lim: LookaheadLimiter) -> f64 {
+    lim.last_gain_reduction_db
+}
+
+/// Returns a `MasterSnapshot` of the limiter meters and current gain reduction.
+pub fn LookaheadLimiter.snapshot(lim: LookaheadLimiter) -> MasterSnapshot {
+    lim.meter.snapshot(lim.last_gain_reduction_db)
+}
+
+/// Serializes the limiter meter snapshot as deterministic JSON.
+pub fn LookaheadLimiter.snapshot_json(lim: LookaheadLimiter) -> str {
+    lim.snapshot().snapshot_json()
+}
+
+/// Largest level at and just after the sample `HALF` back, both channels together.
+priv struct PeakDetector {
+    taps: Vec<f64>
+    // Each sample is written twice, so the last TAPS are always one run
+    left: Vec<f64>
+    right: Vec<f64>
+    pos: u64
+    // Below this level no point between samples can reach the ceiling
+    quiet: f64
+    loud_for: u64
+}
+
+priv fn PeakDetector.new(ceiling: f64) -> PeakDetector {
+    let taps = interpolator()
+    let most = 1.0
+    for p in 0u64..PHASES - 1u64 {
+        let sum = 0.0
+        for k in 0u64..TAPS { sum += std.f64.abs(taps[p * TAPS + k]) }
+        most = max_f64(most, sum)
+    }
+    PeakDetector {
+        taps: taps
+        left: zeros_vec(2u64 * TAPS)
+        right: zeros_vec(2u64 * TAPS)
+        pos: 0u64
+        quiet: ceiling / most
+        loud_for: 0u64
+    }
+}
+
+priv fn PeakDetector.reset(mut d: PeakDetector) {
+    for i in 0u64..2u64 * TAPS { d.left[i] = 0.0; d.right[i] = 0.0 }
+    d.pos = 0u64
+    d.loud_for = 0u64
+}
+
+priv fn PeakDetector.push(mut d: PeakDetector, l: f64, r: f64) -> f64 {
+    // The run is oldest first, starting at `first`
+    d.left[d.pos] = l
+    d.left[d.pos + TAPS] = l
+    d.right[d.pos] = r
+    d.right[d.pos + TAPS] = r
+    d.pos = if d.pos + 1u64 == TAPS { 0u64 } else { d.pos + 1u64 }
+    let first = d.pos
+    let here = first + TAPS - 1u64 - HALF
+    let peak = max_f64(std.f64.abs(d.left[here]), std.f64.abs(d.right[here]))
+    if std.f64.abs(l) > d.quiet || std.f64.abs(r) > d.quiet { d.loud_for = TAPS }
+    if d.loud_for == 0u64 { return peak }
+    d.loud_for -= 1u64
+    for p in 0u64..PHASES - 1u64 {
+        let a = 0.0
+        let b = 0.0
+        for k in 0u64..TAPS {
+            let c = d.taps[p * TAPS + k]
+            a += c * d.left[first + k]
+            b += c * d.right[first + k]
+        }
+        peak = max_f64(peak, max_f64(std.f64.abs(a), std.f64.abs(b)))
+    }
+    peak
+}
+
+// Sinc under a Kaiser window for the points 1/8 to 7/8 past a sample, oldest tap first, each summing to one.
+priv fn interpolator() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity((PHASES - 1u64) * TAPS)
+    let half = HALF.to_f64()
+    for p in 1u64..PHASES {
+        let sum = 0.0
+        let row: Vec<f64> = Vec.with_capacity(TAPS)
+        for k in 0u64..TAPS {
+            let t = (TAPS - 1u64 - k).to_f64() - half + p.to_f64() / PHASES.to_f64()
+            let u = t / half
+            let sinc = std.f64.sin(std.f64.PI * t) / (std.f64.PI * t)
+            let c = sinc * bessel_i0(SHAPE * std.f64.sqrt(max_f64(0.0, 1.0 - u * u))) / bessel_i0(SHAPE)
+            row.push(c)
+            sum += c
+        }
+        for c in row { out.push(c / sum) }
+    }
+    out
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let term = 1.0
+    let sum = 1.0
+    for k in 1u64..=30u64 {
+        let h = 0.5 * x / k.to_f64()
+        term = term * h * h
+        sum += term
+    }
+    sum
+}
+
+/// Smallest of the last `span` values, in constant time on average.
+priv struct SlidingMin {
+    span: u64
+    // Rising values still in the window, in a ring, each with the step it came in
+    values: Vec<f64>
+    steps: Vec<u64>
+    head: u64
+    count: u64
+    step: u64
+}
+
+priv fn SlidingMin.new(span: u64) -> SlidingMin {
+    SlidingMin { span: span, values: zeros_vec(span), steps: Vec.filled<u64>(span, 0u64), head: 0u64, count: 0u64, step: 0u64 }
+}
+
+priv fn SlidingMin.reset(mut m: SlidingMin) {
+    m.head = 0u64
+    m.count = 0u64
+    m.step = 0u64
+}
+
+priv fn SlidingMin.push(mut m: SlidingMin, v: f64) -> f64 {
+    if m.count > 0u64 && m.steps[m.head] + m.span <= m.step {
+        m.head = (m.head + 1u64) % m.span
+        m.count -= 1u64
+    }
+    while m.count > 0u64 && m.values[(m.head + m.count - 1u64) % m.span] >= v { m.count -= 1u64 }
+    let at = (m.head + m.count) % m.span
+    m.values[at] = v
+    m.steps[at] = m.step
+    m.count += 1u64
+    m.step += 1u64
+    m.values[m.head]
+}
+
+/// Mean of the last values, starting from ones. The sum is taken afresh once a turn, so rounding cannot build up.
+priv struct MovingMean {
+    ring: Vec<f64>
+    pos: u64
+    sum: f64
+}
+
+priv fn MovingMean.new(span: u64) -> MovingMean {
+    MovingMean { ring: fill_vec(span, 1.0), pos: 0u64, sum: span.to_f64() }
+}
+
+priv fn MovingMean.reset(mut m: MovingMean) {
+    for i in 0u64..m.ring.len() { m.ring[i] = 1.0 }
+    m.pos = 0u64
+    m.sum = m.ring.len().to_f64()
+}
+
+priv fn MovingMean.push(mut m: MovingMean, v: f64) -> f64 {
+    m.sum += v - m.ring[m.pos]
+    m.ring[m.pos] = v
+    m.pos += 1u64
+    if m.pos == m.ring.len() {
+        m.pos = 0u64
+        m.sum = 0.0
+        for x in m.ring { m.sum += x }
+    }
+    m.sum / m.ring.len().to_f64()
+}

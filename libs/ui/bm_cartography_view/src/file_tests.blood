@@ -1,0 +1,125 @@
+namespace bm_cartography_view
+
+fn harness(q:str="?mode=7",w:u64=1128,h:u64=744)->Option<Studio> needs {std.sys.Fs} {
+    let files:Vec<Vec<u8>>=[]
+    for i in 0u32..3 {
+        let .Ok(data)=try std.sys.Fs.read("docs/${asset(i)}") else {return .None}
+        files.push(move data)
+    }
+    let .Some(s)=Studio.open(files,w,h,1.0,q) else {return .None}
+    if !feed(mut s) || !s.paint(bm_surface.Tick {}) {return .None}
+    .Some(move s)
+}
+
+fn feed(mut s:Studio)->bool needs {std.sys.Fs} {
+    for i in 3u32..10 {
+        if s.want_files()&(1u32<<i)==0 {continue}
+        let .Ok(raw)=try std.sys.Fs.read("docs/${asset(i)}") else {return false}
+        if !s.supply(i,raw) {return false}
+    }
+    true
+}
+
+fn finish(mut s:Studio,data:[u8],http:bool=false)->u64 {
+    let total=0u64
+    for i in 0u64..224 {
+        let _=s.paint(bm_surface.Tick {seconds:1.0+i.to_f64()*0.05})
+        let .Some(r)=s.request() else {return total}
+        if r.start>=data.len || r.length>data.len-r.start {return 0}
+        let end=r.start+r.length
+        let h=if http {bm_tile_source.Headers {status:206,range:"bytes ${r.start}-${end-1}/${data.len}",etag:"study"}}
+            else {bm_tile_source.Headers {}}
+        if !s.receive(r.token,data[r.start..end],h) {return 0}
+        total+=r.length
+    }
+    0
+}
+
+test "host slices read visible cells, preserve stored bytes and discard replaced request tokens" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness("?mode=9",848,660) else {assert false;return}
+        let raw=std.sys.Fs.read("docs/${asset(6)}")?
+        let batch=s.local([LocalFile {name:"sample.pmtiles",bytes:raw.len()}])
+        assert batch!=0 && s.keep(batch)
+        let .Some(first)=s.request() else {assert false;return}
+        assert first.length==bm_tile_source.ROOT_BYTES && first.start==0 && first.whole==0
+        let next=s.local([LocalFile {name:"survey.pmtiles",bytes:raw.len()}])
+        assert s.keep(next) && !s.keep(batch)
+        assert !s.receive(first.token,[],bm_tile_source.Headers {})
+        let total=finish(mut s,raw)
+        assert total>bm_tile_source.ROOT_BYTES && total<raw.len() && s.base.loaded>0
+        assert s.query()=="" && s.keep(next) && s.sheets[s.current].id==LOCAL
+        let c=s.sheets[s.current].v.target
+        let .Data {span}=s.sheets[s.current].src.locate(c)? else {assert false;return}
+        s.export_file(4)
+        let .Some(r)=s.request() else {assert false;return}
+        assert r.start==span.offset && r.length==span.length
+        assert finish(mut s,raw)==r.length
+        let .Some(file)=s.take_file() else {assert false;return}
+        assert file.data.len()==r.length && file.name.ends_with(".bin")
+        for j in 0u64..r.length {assert file.data[j]==raw[r.start+j]}
+        s.export_file(5)
+        assert finish(mut s,raw)==r.length
+        let .Some(image)=s.take_file() else {assert false;return}
+        assert image.name.ends_with(".jpg") && image.data[0]==255 && image.data[1]==216
+        let bad=s.local([LocalFile {name:"bad.pmtiles",bytes:246}])
+        let .Some(req)=s.request() else {assert false;return}
+        assert !s.receive(req.token,[],bm_tile_source.Headers {})
+        assert !s.keep(bad) && s.keep(next) && s.sheets[s.current].v.target==c
+    }
+}
+
+test "HTTP 206 reads, a small static response and a rejected URL keep the active archive usable" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness() else {assert false;return}
+        let raw=std.sys.Fs.read("docs/${asset(7)}")?
+        assert !s.open_remote("http://example.org/path")
+        assert s.open_remote("https://example.org/study")
+        let .Some(q)=s.request() else {assert false;return}
+        assert q.whole==bm_tile_source.WHOLE_BYTES
+        let total=finish(mut s,raw,true)
+        assert total>0 && total<raw.len() && s.sheets[s.current].id==LOCAL
+        assert s.open_remote("http://localhost:8080/study")
+        let .Some(r)=s.request() else {assert false;return}
+        assert s.receive(r.token,raw,bm_tile_source.Headers {status:200})
+        assert s.sheets[s.current].src.resident() && s.query()==""
+        let .Some(report)=s.output(.Metadata) else {assert false;return}
+        let data=std.json.decode_bytes<std.json.Value>(report.data)?
+        assert data is .Object {..}
+    }
+}
+
+
+test "one-use plan channels suppress history and a local handoff needs no sample archive" {
+    provide {std.sys.Host} {
+        let token="plan-51a80db1-5f43-4042-aea9-d06e01eeeb21"
+        assert plan_channel("?mode=7#${token}x")==""
+        assert plan_channel("?mode=8#plan-data")==""
+        let .Some(s)=harness("?mode=8#${token}") else {assert false;return}
+        assert s.ready() && s.sheets[s.current].id==WORLD
+        assert s.take_channel()==token && s.take_channel()==""
+        assert s.query()==""
+        assert s.import_plan(std.bytes.of_str(r#"{"type":"Point","coordinates":[-122.342,47.609]}"#))
+        assert s.query()==""
+        let cam=s.sheets[s.current].v.camera
+        let h=s.sheets[s.current].header()
+        assert bm_cartography.address(cam.at.lonlat(),cam.tile_zoom(h))==.Some(s.sheets[s.current].v.target)
+        let .Some(local)=harness("?mode=8&source=local#${token}") else {assert false;return}
+        assert !local.ready() && local.want_files()==0 && local.query()==""
+    }
+}
+
+test "image replies require the live token, correct dimensions and exactly one transfer" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness() else {assert false;return}
+        s.codec=24
+        let c=s.sheets[s.current].v.target
+        s.reads.image=.Some(Bitmap {coord:c,span:bm_map_tiles.ByteRange {offset:48,length:4},size:4,bytes:[1u8,2,3,4]})
+        assert s.take_image(3).is_none()
+        let .Some((id,bytes))=s.take_image(4) else {assert false;return}
+        assert id==24 && bytes.len()==4 && s.take_image(4).is_none()
+        assert !s.decoded(23,1,1,bytes) && s.image_id()==24
+        assert !s.decoded(24,2,2,bytes)
+        assert s.image_id()==0 && !s.decoded(24,1,1,bytes)
+    }
+}

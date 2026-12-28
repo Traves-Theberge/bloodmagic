@@ -7,7 +7,7 @@ const usingWK=process.env.ATLAS_WEBKIT==="1";
 const options=usingWK?{executablePath:process.env.ATLAS_WEBKIT_BIN}:{channel:"chrome"};
 
 async function run(browser){
-  const p=await browser.newPage({viewport:{width:1500,height:940},reducedMotion:"reduce",hasTouch:true});
+  const p=await browser.newPage({viewport:{width:1440,height:900},reducedMotion:"reduce",hasTouch:true});
   const errors=[],requests=[];
   p.on("pageerror",e=>errors.push(e.message));
   p.on("response",r=>{if(r.status()>=400)errors.push(r.url()+" "+r.status());});
@@ -16,146 +16,176 @@ async function run(browser){
     if(/^https?:/.test(u.protocol)&&u.origin!==site.origin)errors.push(u.href);
     requests.push(u.pathname);
   });
-  p.setDefaultTimeout(30000);
-  const snap=()=>p.evaluate(()=>window.__bloodmagic.snapshot().atlas);
-  const ready=async view=>{
-    await p.waitForFunction(name=>{
-      const a=window.__bloodmagic?.snapshot().atlas;return a?.ready&&a.view===name&&a.pending===0;
-    },view);
-    await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
+
+  const timeout=site.protocol==="https:"?60000:20000;
+  p.setDefaultTimeout(timeout);
+  const page=new URL("cartography.html?mode=7",site);
+  const fetches=name=>requests.filter(path=>path.endsWith("/"+name+".pmtiles")).length;
+  const key=k=>p.keyboard.press(k),click=(x,y)=>p.mouse.click(x,y);
+  const canvas=p.locator("canvas[data-blood]"),live=p.locator("[data-blood-live]");
+  const frame=()=>p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+  const wait=async text=>{
+    try{await live.filter({hasText:text}).waitFor({state:"attached"});}
+    catch(e){throw Error("Expected "+text+" in "+await live.textContent(),{cause:e});}
+    return live.textContent();
   };
-  const open=async (mode,view,params="")=>{
-    await p.goto(site.href+"?mode="+mode+params);await ready(view);
-  };
-  const click=selector=>p.click(selector);
-  const tab=async(id,view)=>{await click(`[data-mode="${id}"]`);await ready(view);};
-  const file=async(name)=>{
-    await click("#export-btn");
-    const button=p.locator("#chart-export div button").filter({hasText:name});
-    const [item]=await Promise.all([p.waitForEvent("download"),button.click()]);
+  const save=async(row,suffix)=>{
+    await canvas.focus();await key("e");await wait("EXPORT");
+    const [item]=await Promise.all([p.waitForEvent("download"),click(720,254+52*row)]);
+    assert.ok(item.suggestedFilename().endsWith(suffix),item.suggestedFilename());
+    await frame();
     return fs.readFileSync(await item.path());
   };
-  const widths=async(view)=>{
-    for(const width of [320,393,768,841,1024,1280,1500]){
-      await p.setViewportSize({width,height:width<1280?820:940});await ready(view);
-      assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width,"page width in "+view);
-      const bad=await p.locator("#"+view+" .chart-panel").evaluate(el=>
-        [...el.querySelectorAll("section, .chart-row, dl div")].filter(x=>x.scrollWidth>x.clientWidth+2).map(x=>x.innerText.slice(0,50)));
-      assert.deepEqual(bad,[],view+" at "+width+" px");
+  const plan=async()=>JSON.parse(await save(1,".geojson"));
+  const find=async(q,tiles=false)=>{
+    await canvas.focus();await key("/");await wait(tiles?"TILE ADDRESS":"FIND A PLACE");
+    await p.keyboard.insertText(q);await wait(q);await key("Enter");
+  };
+  const input=p.locator("input[data-blood-file]");
+  const imported=async data=>input.setInputFiles({name:"study.geojson",mimeType:"application/geo+json",
+    buffer:Buffer.from(JSON.stringify(data))});
+  const change=async(index,title)=>{
+    await canvas.focus();await key("o");await wait("MAP SOURCE");
+    await click(720,273+51*index);await wait("Tiles. "+title+". Zoom");
+  };
+  const widths=async()=>{
+    for(const width of [320,393,768,841,1024,1280,1440]){
+      const height=width===1440?900:820;
+      await p.setViewportSize({width,height});await frame();
+      assert.deepEqual(await canvas.evaluate(c=>[document.documentElement.scrollWidth,c.clientWidth,c.clientHeight]),
+        [width,width,height]);
     }
   };
 
-  const d=id=>`.chart:not([hidden]) [data-id="${id}"]`;
-  const press=id=>click(d(id));
-  const query=async q=>{await p.fill(d("query"),q);await p.press(d("query"),"Enter");};
-  async function change(source){
-    await p.selectOption(d("source"),source);
-    await p.waitForFunction(s=>window.__bloodmagic.snapshot().atlas.source===s,source);
-    await ready((await snap()).view);
-  }
-  function screen(a,b,point){
-    const k=256*2**a.zoom,y=v=>Math.asinh(Math.tan(v*Math.PI/180));
-    return [b.x+b.width/2+k*(point[0]-a.center[0])/360,b.y+b.height/2+k*(y(a.center[1])-y(point[1]))/(2*Math.PI)];
-  }
-  const archive=(buffer,name="sample.pmtiles")=>p.setInputFiles(d("archive"),{name,buffer,mimeType:"application/octet-stream"});
-  const imported=async data=>p.setInputFiles(d("geojson"),{name:"plan.geojson",buffer:Buffer.from(JSON.stringify(data)),mimeType:"application/geo+json"});
-
-  await open(7,"streets");
-  assert.ok(!requests.some(path=>/sound\.pmtiles|world\.pmtiles|relief\.pmtiles/.test(path)),"lazy sources");
-  const initial=await snap();
-  assert.ok(initial.plan.network>80000&&initial.plan.metres>2000&&initial.plan.vertices>160);
-  const fetches=name=>requests.filter(path=>path.endsWith("/"+name+".pmtiles")).length;
-  assert.equal(fetches("seattle"),1,"the bundled Seattle map uses one snapshot");
-  // Disconnect after initial load. A search, new viewport, inspection and
-  // exports must work without a tile server or further Blob reads.
-  await p.context().setOffline(true);
-  const stored=await file("Offline archive");
-  assert.equal(fetches("seattle"),1,"export reuses the displayed archive without another request");
-  const sample=fs.readFileSync(require("node:path").join(__dirname,"../docs/web_map_studio/data/streets/seattle.pmtiles"));
-  assert.ok(stored.equals(sample),"Offline export must match the complete PMTiles archive in the studio");
-  const drawn=JSON.parse(await file("All features"));
-  assert.equal(drawn.features[0].geometry.type,"LineString");
-  assert.match(drawn.attribution,/OpenStreetMap/);
-  assert.match((await file("Path vertices")).toString(),/cumulative_m/);
-  assert.equal((await file("Map image")).readUInt32BE(0),0x89504e47);
-  await press("carbon");await p.fill(d("seek"),"655");
-  assert.equal((await snap()).trace,.655);
-  await press("trace");await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas.trace>.66);
-  await press("trace");await press("paper");
-  await query("Seattle Art Museum");await ready("streets");assert.ok((await snap()).pin);
-  await press("use");const extended=await snap();
-  assert.ok(extended.plan.points.length===4&&extended.plan.metres>initial.plan.metres);
-  await press("undo");assert.equal((await snap()).plan.metres,initial.plan.metres);
-  await press("redo");assert.equal((await snap()).plan.points.length,4);
-  await press("inspectTile");await ready("tiles");
-  const match=await snap();
-  assert.equal(match.source,"seattle");assert.equal(match.tile,extended.tile);
-  assert.equal(match.errors,0,await p.textContent(d("warning")));
-  const xyz=await p.inputValue(d("xyz"));
-  const id=await p.textContent(d("hilbert"));
-  const footprint=JSON.parse(await file("Tile footprint"));
-  assert.equal(String(footprint.properties.tile_id),id);
-  const bytes=await file("Stored bytes");
-  assert.deepEqual(require("node:zlib").gunzipSync(bytes),await file("Tile payload"));
-  await press("parent");await ready("tiles");assert.notEqual((await snap()).tile,xyz);
-  await press("child3");await ready("tiles");
-  await p.fill(d("xyz"),id);await p.press(d("xyz"),"Enter");await ready("tiles");
-  assert.equal((await snap()).tile,xyz);
-  await p.fill(d("xyz"),"2/43/88");await p.press(d("xyz"),"Enter");
-  assert.match(await p.textContent(d("status")),/tile ID/);
+  await p.goto(page.href);await wait("183 nodes");
   assert.equal(fetches("seattle"),1);
-  await p.context().setOffline(false);
-  await change("visible");
-  assert.match(await p.textContent(d("progress")),/12 \/ 12 tiles/);
-  const parent=(await snap()).tile;
+  assert.equal(requests.filter(s=>s.endsWith(".pmtiles")).length,1);
+  // Exercise the actual downloads and live announcements with the network disconnected.
   await p.context().setOffline(true);
-  await press("child1");await ready("tiles");
-  assert.notEqual((await snap()).tile,parent);
-  await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas.pending===0);
-  assert.equal((await snap()).errors,0,await p.textContent(d("warning")));
-  assert.equal((await file("Tile payload")).readUInt16BE(0),0xffd8);
+  const stored=await save(3,".pmtiles");
+  const sample=fs.readFileSync(require("node:path").join(__dirname,"../docs/web_map_studio/data/streets/seattle.pmtiles"));
+  assert.ok(stored.equals(sample));
+  const initial=await plan(),walk=initial.features[0];
+  assert.match(initial.attribution,/OpenStreetMap/);
+  assert.equal(walk.geometry.type,"LineString");
+  assert.equal(walk.geometry.coordinates.length,183);
+  assert.ok(Math.abs(walk.properties.metres-2007.899)<.01);
+  assert.match((await save(2,".csv")).toString(),/cumulative_m/);
+  assert.equal((await save(0,".png")).readUInt32BE(0),0x89504e47);
+  await key("l");await wait("MAP LAYERS");await click(720,326);await key("Escape");
+  await wait("183 nodes");assert.equal(new URL(p.url()).searchParams.get("style"),"carbon");
+  await click(665,835);const at=await wait("along route");
+  await key("Space");await frame();await frame();await key("Space");
+  assert.notEqual(await wait("along route"),at);
+  await key("l");await wait("MAP LAYERS");await click(837,326);await key("Escape");
+  await wait("183 nodes");assert.equal(new URL(p.url()).searchParams.get("style"),"paper");
+  await find("Seattle Art Museum");await wait("Seattle Art Museum.");
+  await key("Enter");await wait("4 stops");
+  const extended=(await plan()).features[0];
+  assert.equal(extended.properties.stops.length,4);assert.ok(extended.properties.metres>walk.properties.metres);
+  await key("z");await wait("183 nodes");assert.deepEqual((await plan()).features[0],walk);
+  await key("y");await wait("4 stops");
+  await key("i");const inspected=await wait("Tiles. Seattle.");
+  const {properties:{xyz,tile_id}}=JSON.parse(await save(2,".geojson"));
+  assert.ok(inspected.includes(xyz)&&inspected.includes("ID "+tile_id));
+  const bytes=await save(0,".mvt.gz");assert.ok(stored.indexOf(bytes)>0);
+  assert.deepEqual(require("node:zlib").gunzipSync(bytes),await save(1,".mvt"));
+  await click(312,835);await frame();assert.ok(!(await live.textContent()).includes(xyz));
+  await click(1369,335);await frame();
+  await find(String(tile_id),true);await wait("ID "+tile_id);
+  await find("2/43/88",true);await wait("numeric tile ID");
+  await key("Escape");assert.equal(fetches("seattle"),1);
+  await p.context().setOffline(false);
+
+
+  await change(3,"St. Helens · Imagery");
+  await p.context().setOffline(true);
+  assert.equal((await save(1,".jpg")).readUInt16BE(0),0xffd8);
+  const photo=await save(0,".bin");assert.ok(photo.equals(await save(1,".jpg")));
   assert.equal(fetches("visible"),1);
   await p.context().setOffline(false);
-  await change("relief");
-  assert.equal((await file("Tile payload")).readUInt32BE(0),0x89504e47);
-  await change("bands");await press("rasterGrid");await press("bounds");
-  await press("open");
-  await archive(Buffer.from("invalid"));
-  await p.waitForFunction(()=>document.querySelector('#tiles [data-id=error]').textContent.includes("PMTiles"));
-  assert.equal((await snap()).source,"bands");
-  // Open the saved file without any further archive fetches.
+  await change(4,"St. Helens · Terrarium");
+  assert.equal((await save(1,".png")).readUInt32BE(0),0x89504e47);
+  await change(5,"St. Helens · Spectral");
+  assert.equal((await save(1,".png")).readUInt32BE(0),0x89504e47);
+  await key("f");await frame();
+  const archive=buffer=>input.setInputFiles({name:"sample.pmtiles",mimeType:"application/octet-stream",buffer});
+  const prior=p.url();
+  await archive(Buffer.alloc(800));await wait("PMTiles v3");
+  assert.match(await live.textContent(),/Spectral/);
   const count=requests.length;
-  await archive(stored);await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas.source==="local");await ready("tiles");
+  await archive(stored);await wait("Custom archive ready");await frame();
+  assert.equal(p.url(),prior);
   assert.ok(!requests.slice(count).some(s=>s.endsWith(".pmtiles")));
-  assert.equal((await snap()).errors,0);await widths("tiles");
-  await tab(7,"streets");assert.equal((await snap()).plan.points.length,4);
-  await click("#btn-reset");await ready("streets");await press("area");
-  const rect=await p.locator("#streets-map").boundingBox();
-  for(const [x,y] of [[.3,.27],[.55,.45],[.4,.8]])await p.touchscreen.tap(rect.x+rect.width*x,rect.y+rect.height*y);
-  assert.ok((await snap()).plan.area>0);
-  await press("rename");await p.fill(d("name"),"Site A");await p.press(d("name"),"Enter");
-  assert.equal(JSON.parse(await file("All features")).features[1].properties.name,"Site A");
-  await press("remove");await press("undo");assert.ok((await snap()).plan.area>0);
-  await widths("streets");
-  await tab(8,"region");
-  const region=await snap(),b=await p.locator("#region-map").boundingBox();
-  assert.ok(region.plan.area>2e8&&region.plan.area<3e8);
-  const [x,y]=screen(region,b,region.plan.points[0]);
+  await widths();
+  await canvas.focus();await key("1");await wait("4 stops");
+  assert.deepEqual((await plan()).features[0],extended);
+  await key("r");await wait("4 stops");
+  await click(1296,740);await wait("Drawing.");
+  for(const [x,y] of [[308,275],[587,442],[415,653]])await p.touchscreen.tap(x,y);
+  await key("Escape");await frame();
+  const area=(await plan()).features.at(-1);
+  assert.equal(area.geometry.type,"Polygon");assert.ok(area.properties.area_m2>0);
+  await click(1392,119);await wait("EDIT FEATURE");
+  await p.keyboard.insertText("Site A");await wait("Site A");await key("Enter");await frame();
+  assert.equal((await plan()).features.at(-1).properties.name,"Site A");
+  await key("z");await frame();assert.deepEqual((await plan()).features.at(-1),area);
+  await key("y");await wait("Site A");
+  await widths();
+  await canvas.focus();await key("2");await wait("Central Sound");
+  const sound=await plan(),poly=sound.features[0];
+  assert.ok(poly.properties.area_m2>2e8&&poly.properties.area_m2<3e8);
+  const ring=poly.geometry.coordinates[0];
+  assert.deepEqual(ring[0],ring.at(-1));
+  const params=new URL(p.url()).searchParams;
+  const k=256*2**Number(params.get("zoom")),lat=y=>Math.asinh(Math.tan(y*Math.PI/180));
+  const x=532.8+k*(ring[0][0]-Number(params.get("lon")))/360;
+  const y=428+k*(lat(Number(params.get("lat")))-lat(ring[0][1]))/(2*Math.PI);
   await p.mouse.move(x,y);await p.mouse.down();await p.mouse.move(x-25,y-50,{steps:4});await p.mouse.up();
-  assert.notEqual((await snap()).plan.area,region.plan.area);
-  await press("undo");assert.equal((await snap()).plan.area,region.plan.area);
-  const poly=JSON.parse(await file("All features")).features[0];
-  assert.deepEqual(poly.geometry.coordinates[0][0],poly.geometry.coordinates[0].at(-1));
-  await imported({type:"Point",coordinates:[-100,99]});
-  await p.waitForFunction(()=>document.querySelector("#region [data-id=status]").textContent.includes("WGS"));
-  assert.equal((await snap()).plan.count,2);
+  await frame();assert.notEqual((await plan()).features[0].properties.area_m2,poly.properties.area_m2);
+  await key("z");await frame();assert.deepEqual(await plan(),sound);
+  await imported({type:"Point",coordinates:[-100,99]});await wait("Web Mercator");
+  assert.deepEqual(await plan(),sound);
+  const link=p.url();
   await imported({type:"LineString",coordinates:[[-122.33,47.6],[-111.9,40.76],[-104.99,39.74]]});
-  await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas.source==="world"&&window.__bloodmagic.snapshot().atlas.plan.metres>1e6);
-  await ready("region");assert.equal((await snap()).errors,0,await p.textContent(d("warning")));
-  assert.equal(fetches("world"),1,"tiles and metadata must come from one version of the world sample");
-  await press("relief");await press("carbon");
-  await change("sound");assert.equal((await snap()).plan.count,2);
-  await widths("region");
+  assert.match(await wait("Imported one feature"),/Region\. World\./);
+  assert.equal(p.url(),link);
+  assert.ok((await plan()).features.at(-1).properties.metres>1e6);
+  assert.equal(fetches("world"),1);
+  await key("o");await wait("MAP SOURCE");await click(720,324);await wait("Central Sound");
+  assert.deepEqual(await plan(),sound);
+  await widths();
+
+  // Existing Atlas links share one document across the three tabs. The
+  // field renderer, unrelated datasets and other maps should stay cold.
+  const before=requests.length;
+  await p.goto(site.href+"?mode=9",{waitUntil:"domcontentloaded"});
+  const maps=p.frameLocator("#cartography"),status=maps.locator("[data-blood-live]");
+  const ready=text=>status.filter({hasText:text}).waitFor({state:"attached"});
+  const tab=async(mode,text)=>{
+    await p.locator('.mode-btn[data-mode="'+mode+'"]').click();await ready(text);
+    assert.equal(await p.locator(".mode-btn.active").getAttribute("data-mode"),String(mode));
+  };
+  await ready("Tiles. Seattle.");
+  const warm=requests.slice(before);
+  assert.ok(!warm.some(path=>/\/(?:map_atlas_studio\.wasm|globe\.wasm|galaxy\.wasm|coast\.wasm|field\.js|control\.js)$/.test(path)));
+  assert.ok(!warm.some(path=>path.endsWith(".pmtiles")&&!path.endsWith("/seattle.pmtiles")));
+  await tab(7,"Waterfront walk");
+  await maps.locator("canvas").focus();await key("o");await ready("MAP SOURCE");
+  await tab(8,"Central Sound");
+  await maps.locator("canvas").focus();await key("i");await ready("Tiles. Puget Sound.");
+  await p.locator('.mode-btn.active[data-mode="9"]').waitFor({state:"visible"});
+  await tab(7,"Waterfront walk");
+  await maps.locator("canvas").focus();await key("t");await ready("1 of 7");
+  await key("Space");await ready("Paused");
+  for(let n=2;n<=7;n++){await key("ArrowRight");await ready(n+" of 7");}
+  await key("Escape");await ready("Waterfront walk");
+  for(const width of [320,393,638,768,1280]){
+    await p.setViewportSize({width,height:828});await frame();
+    assert.deepEqual(await p.evaluate(()=>[document.documentElement.scrollWidth,
+      [...document.querySelectorAll(".mode-btn")].filter(b=>b.scrollWidth>b.clientWidth+1).map(b=>b.textContent)]),
+      [width,[]]);
+  }
   assert.deepEqual(errors,[]);
   console.log("Cartography browser checks passed ("+(usingWK?"WebKit":"Chrome")+")");
 }

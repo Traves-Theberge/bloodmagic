@@ -1,0 +1,221 @@
+namespace bm_cartography
+
+/// Tile positions in a common, unit-width Web Mercator frame.
+@derive(Copy,Eq,Show)
+pub struct Point {
+    pub x:f64
+    pub y:f64
+}
+
+pub fn project(p:bm_geo.LonLat)->Point {
+    let limit=bm_map_tiles.WEBMERCATOR_MAX_LAT_DEG
+    let lat=std.f64.max(-limit,std.f64.min(limit,p.lat))*bm_map_tiles.DEG_TO_RAD
+    let v=(1.0+std.f64.sin(lat))/std.f64.cos(lat)
+    Point {x:(p.lon+180.0)/360.0,y:0.5-std.f64.ln(v)/bm_map_tiles.TAU}
+}
+
+pub fn Point.lonlat(p:Point)->bm_geo.LonLat {
+    let v=std.f64.exp(bm_map_tiles.PI*(1.0-2.0*p.y))
+    bm_geo.LonLat {lon:p.x*360.0-180.0,lat:std.f64.atan2(0.5*(v-1.0/v),1.0)*bm_map_tiles.RAD_TO_DEG}
+}
+
+const LN2:f64=0.6931471805599453
+
+@derive(Copy,Eq,Show)
+pub struct Bounds {
+    pub left:f64
+    pub top:f64
+    pub right:f64
+    pub bottom:f64
+}
+
+pub fn Bounds.coverage(h:bm_map_tiles.PMTilesHeader)->Bounds {
+    let a=project(bm_geo.LonLat {lon:h.min_lon_e7.to_f64()/1.0e7,lat:h.max_lat_e7.to_f64()/1.0e7})
+    let b=project(bm_geo.LonLat {lon:h.max_lon_e7.to_f64()/1.0e7,lat:h.min_lat_e7.to_f64()/1.0e7})
+    Bounds {left:a.x,top:a.y,right:b.x,bottom:b.y}
+}
+
+pub fn Bounds.contains(b:Bounds,p:bm_geo.LonLat)->bool {
+    if !p.valid() || std.f64.abs(p.lat)>bm_map_tiles.WEBMERCATOR_MAX_LAT_DEG {return false}
+    let q=project(p)
+    q.x>=b.left-1.0e-12 && q.y>=b.top-1.0e-12 && q.x<=b.right+1.0e-12 && q.y<=b.bottom+1.0e-12
+}
+
+pub fn Bounds.centre(b:Bounds)->Point {Point {x:(b.left+b.right)*0.5,y:(b.top+b.bottom)*0.5}}
+
+pub fn Bounds.include(mut b:Bounds,p:bm_geo.LonLat) {
+    let q=project(p)
+    b.left=std.f64.min(b.left,q.x)
+    b.right=std.f64.max(b.right,q.x)
+    b.top=std.f64.min(b.top,q.y)
+    b.bottom=std.f64.max(b.bottom,q.y)
+}
+
+pub fn Bounds.around(p:bm_geo.LonLat)->Bounds {
+    let q=project(p)
+    Bounds {left:q.x,top:q.y,right:q.x,bottom:q.y}
+}
+
+/// Logical zoom and position stay fixed when the viewport density
+/// changes. The tile level and the drawing scale are independent.
+@derive(Copy,Eq,Show)
+pub struct Camera {
+    pub at:Point
+    pub zoom:f64
+}
+
+pub fn Camera.open(h:bm_map_tiles.PMTilesHeader)->Camera {
+    let p=bm_geo.LonLat {lon:h.center_lon_e7.to_f64()/1.0e7,lat:h.center_lat_e7.to_f64()/1.0e7}
+    let c=Camera {at:project(p),zoom:h.center_zoom.to_f64()}
+    c.limit(h)
+    c
+}
+
+pub fn Camera.limit(mut c:Camera,h:bm_map_tiles.PMTilesHeader) {
+    let b=Bounds.coverage(h)
+    c.at.x=bm_folio.clamp(c.at.x,b.left,b.right)
+    c.at.y=bm_folio.clamp(c.at.y,b.top,b.bottom)
+    let low=std.f64.max(0.0,h.min_zoom.to_f64()-1.0)
+    let high=if h.min_zoom==0 && h.max_zoom<=6 {23.0} else {std.f64.min(28.0,h.max_zoom.to_f64()+5.0)}
+    c.zoom=bm_folio.clamp(c.zoom,low,high)
+}
+
+pub fn Camera.goto(mut c:Camera,h:bm_map_tiles.PMTilesHeader,p:bm_geo.LonLat,zoom:f64) {
+    if !p.valid() || !std.f64.is_finite(zoom) {return}
+    c.at=project(p)
+    c.zoom=zoom
+    c.limit(h)
+}
+
+pub fn Camera.fit(mut c:Camera,h:bm_map_tiles.PMTilesHeader,b:Bounds,w:f64,t:f64,padding:f64=48.0) {
+    let dx=b.right-b.left
+    let dy=b.bottom-b.top
+    if dx<0.0 || dy<0.0 || w<=0.0 || t<=0.0 {return}
+    let sx=if dx>0.0 {std.f64.max(48.0,w-2.0*padding)/dx} else {1.0e16}
+    let sy=if dy>0.0 {std.f64.max(48.0,t-2.0*padding)/dy} else {1.0e16}
+    c.at=b.centre()
+    if dx>0.0 || dy>0.0 {c.zoom=std.f64.ln(std.f64.min(sx,sy)/256.0)/LN2}
+    c.limit(h)
+}
+
+@inline(always)
+fn factor(z:f64)->f64 {256.0*std.f64.exp(LN2*z)}
+
+pub fn Camera.pan(mut c:Camera,h:bm_map_tiles.PMTilesHeader,dx:f64,dy:f64) {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {return}
+    let f=factor(c.zoom)
+    c.at.x-=dx/f
+    c.at.y-=dy/f
+    c.limit(h)
+}
+
+/// Offsets from the centre are in logical pixels. Preserve the point
+/// below the cursor unless a coverage edge limits the camera.
+pub fn Camera.magnify(mut c:Camera,h:bm_map_tiles.PMTilesHeader,dz:f64,x:f64=0.0,y:f64=0.0) {
+    if !std.f64.is_finite(dz) || !std.f64.is_finite(x) || !std.f64.is_finite(y) {return}
+    let start=factor(c.zoom)
+    c.zoom+=dz
+    c.limit(h)
+    let delta=1.0/start-1.0/factor(c.zoom)
+    c.at.x+=delta*x
+    c.at.y+=delta*y
+    c.limit(h)
+}
+
+pub fn Camera.tile_zoom(c:Camera,h:bm_map_tiles.PMTilesHeader)->u8 {
+    bm_folio.clamp(c.zoom+1.0e-7,h.min_zoom.to_f64(),h.max_zoom.to_f64()).to_u8()
+}
+
+@derive(Copy,Eq)
+pub struct Frame {
+    pub bounds:bm_folio.Rect
+    pub centre:Point
+    pub scale:f64
+    pub density:f64
+}
+
+pub fn Camera.frame(c:Camera,b:bm_folio.Rect,density:f64=1.0)->Frame {
+    let d=bm_folio.clamp(density,0.1,10.0)
+    Frame {bounds:b,centre:c.at,scale:factor(c.zoom)*d,density:d}
+}
+
+@inline(always)
+pub fn Frame.place(f:Frame,p:Point)->bm_folio.Point {
+    let b=f.bounds
+    bm_folio.pt(b.x+b.w*0.5+(p.x-f.centre.x)*f.scale,b.y+b.h*0.5+(p.y-f.centre.y)*f.scale)
+}
+
+pub fn Frame.screen(f:Frame,p:bm_geo.LonLat)->bm_folio.Point {f.place(project(p))}
+
+pub fn Frame.position(f:Frame,p:bm_folio.Point)->Point {
+    let b=f.bounds
+    Point {x:f.centre.x+(p.x-b.x-b.w*0.5)/f.scale,y:f.centre.y+(p.y-b.y-b.h*0.5)/f.scale}
+}
+
+pub fn Frame.coordinate(f:Frame,p:bm_folio.Point)->bm_geo.LonLat {f.position(p).lonlat()}
+
+pub fn Frame.tile(f:Frame,c:bm_map_tiles.TileCoord)->bm_folio.Rect {
+    let n=(1u64<<c.z.to_u64()).to_f64()
+    let a=f.place(Point {x:c.x.to_f64()/n,y:c.y.to_f64()/n})
+    let side=f.scale/n
+    bm_folio.rect(a.x,a.y,side,side)
+}
+
+/// A header stores integral ten-millionths of a degree. Only snap an
+/// archive edge to a tile edge within that coordinate uncertainty.
+fn edge(v:f64,n:f64,lat:f64)->f64 {
+    let p=v*n
+    let tol=n*5.01e-8/(360.0*std.f64.cos(lat*bm_map_tiles.DEG_TO_RAD))
+    let r=std.f64.round(p)
+    if std.f64.abs(p-r)<=std.f64.min(0.001,tol) {r} else {p}
+}
+
+pub const MAX_VISIBLE:u64=192
+
+/// Emit visible cells centre first, ordered by distance. Adjust zoom
+/// for print-sized viewports to keep tile count bounded.
+pub fn Frame.visible(f:Frame,h:bm_map_tiles.PMTilesHeader,level:u8)->Vec<bm_map_tiles.TileCoord> {
+    let b=Bounds.coverage(h)
+    let a=f.position(f.bounds.at(0.0,0.0))
+    let q=f.position(f.bounds.at(1.0,1.0))
+    let list:Vec<bm_map_tiles.TileCoord>=[]
+    let z=if level<h.min_zoom {h.min_zoom} else if level>h.max_zoom {h.max_zoom} else {level}
+    if h.min_zoom>h.max_zoom || z>26u8 {return move list}
+    if f.scale>factor(h.max_zoom.to_f64()+7.0)*f.density {return move list}
+    loop {
+        let n=(1u64<<z.to_u64()).to_f64()
+        let left=std.f64.floor(bm_folio.clamp(std.f64.max(a.x*n,edge(b.left,n,0.0)),0.0,n)).to_u64()
+        let right=std.f64.ceil(bm_folio.clamp(std.f64.min(q.x*n,edge(b.right,n,0.0)),0.0,n)).to_u64()
+        let top=std.f64.floor(bm_folio.clamp(std.f64.max(a.y*n,edge(b.top,n,h.max_lat_e7.to_f64()/1.0e7)),0.0,n)).to_u64()
+        let bottom=std.f64.ceil(bm_folio.clamp(std.f64.min(q.y*n,edge(b.bottom,n,h.min_lat_e7.to_f64()/1.0e7)),0.0,n)).to_u64()
+        if left>=right || top>=bottom {return move list}
+        if (right-left)*(bottom-top)>MAX_VISIBLE && z>h.min_zoom {z-=1u8;continue}
+        let cx=f.centre.x*n-0.5
+        let cy=f.centre.y*n-0.5
+        let clip=(right-left)*(bottom-top)>MAX_VISIBLE
+        let cols=if clip {std.num.min(right-left,MAX_VISIBLE/std.num.min(12u64,bottom-top))} else {right-left}
+        let rows=if clip {std.num.min(bottom-top,MAX_VISIBLE/cols)} else {bottom-top}
+        let x0=bm_folio.clamp(cx-0.5*(cols-1).to_f64(),left.to_f64(),(right-cols).to_f64()).to_u64()
+        let y0=bm_folio.clamp(cy-0.5*(rows-1).to_f64(),top.to_f64(),(bottom-rows).to_f64()).to_u64()
+        let costs:Vec<f64>=[]
+        for y in y0..y0+rows {
+            for x in x0..x0+cols {
+                let u=x.to_f64()-cx
+                let v=y.to_f64()-cy
+                let cost=u*u+v*v
+                let j=list.len()
+                let c=bm_map_tiles.TileCoord {z,x:x.to_u32(),y:y.to_u32()}
+                costs.push(cost)
+                list.push(c)
+                while j>0 && costs[j-1]>cost {
+                    costs[j]=costs[j-1]
+                    list[j]=list[j-1]
+                    j-=1
+                }
+                list[j]=c
+                costs[j]=cost
+            }
+        }
+        return move list
+    }
+}

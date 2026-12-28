@@ -1,0 +1,123 @@
+namespace bm_cartography_view
+
+@derive(Copy,Eq,Show)
+pub enum Product { Plate, Features, Vertices, Archive, Stored, Payload, Footprint, Metadata }
+
+pub fn Product.name(p:Product)->str {
+    match p {
+        .Plate=>"Map plate",.Features=>"All features",.Vertices=>"Path vertices",.Archive=>"Offline archive",
+        .Stored=>"Stored bytes",.Payload=>"Tile payload",.Footprint=>"Tile footprint",.Metadata=>"Archive metadata"
+    }
+}
+
+fn product(i:u64)->Product {
+    match i {
+        1=>.Features,2=>.Vertices,3=>.Archive,4=>.Stored,5=>.Payload,6=>.Footprint,7=>.Metadata,_=>.Plate
+    }
+}
+
+fn Sheet.allowed(s:Sheet,p:Product)->bool {
+    if p==.Features || p==.Vertices {
+        for r in s.plan.rows {if !r.feature.points.is_empty() {return true}}
+        return false
+    }
+    if p==.Archive {return s.src.resident()}
+    if p==.Stored || p==.Payload {
+        if (try s.src.locate(s.v.target)) is .Ok(.Data {..}) {return true}
+        return false
+    }
+    true
+}
+
+fn title_of(s:Sheet,tiles:bool)->str {
+    if tiles {return "TILE    ${bm_tile_source.xyz(s.v.target)}"}
+    if !s.plan.rows.is_empty() {
+        let r=s.plan.rows[s.plan.active]
+        if !r.feature.points.is_empty() {return compact(r.feature.name,46).upper()}
+    }
+    s.label.upper()
+}
+
+/// Keep the same field of view at denser print resolution. Use the
+/// existing glyph atlas and decoded tile cache for the plate.
+fn plate(mut d:bm_surface.Board,mut base:Base,s:Sheet,box:bm_folio.Panel,tiles:bool)->Option<bm_surface.Download> {
+    let scale=std.f64.min(3000.0/box.w,2200.0/box.h)
+    let w=std.f64.round(box.w*scale).to_u64()
+    let h=std.f64.round(box.h*scale).to_u64()
+    let canvas=bm_folio.Canvas.new(w,h+188)?
+    let old=d.begin_sheet(move canvas)
+    let b=bm_folio.Panel.in_rect(bm_folio.rect(0.0,94.0,w.to_f64(),h.to_f64()),scale)
+    d.c.fill(d.bounds(),DARK)
+    base.draw(mut d,b,s,tiles,true)
+    distance_bar(mut d,b,view_frame(b,s.v),s,true)
+    let width=w.to_f64()
+    let u=std.f64.min(1.0,width/1750.0)
+    let title=title_of(s,tiles)
+    d.c.label(d.fonts,bm_folio.pt(32.0,47.0),title,43.0*u,WHITE,.Display,.Start,width*0.63)
+    let detail=if tiles {"ID ${s.v.target.tile_id()}"} else if !s.plan.rows.is_empty() {metric(s.plan.rows[s.plan.active])} else {""}
+    d.c.label(d.fonts,bm_folio.pt(width-32.0,47.0),detail,35.0*u,HOT,.Mono,.End,width*0.30)
+    let y=h.to_f64()+141.0
+    let q="BLOODMAGIC   /   ${s.label.upper()}   ·   ${degrees(s.v.camera.at.lonlat())}"
+    d.c.label(d.fonts,bm_folio.pt(32.0,y),q,21.0*u,ICE,.Mono,.Start,width*0.48-32.0)
+    let attribution=if s.credit.contains("OpenStreetMap") {"(c) OpenStreetMap contributors   ·   openstreetmap.org/copyright   ·   ODbL 1.0"} else {compact(s.credit,140)}
+    d.c.label(d.fonts,bm_folio.pt(width-32.0,y),attribution,21.0*u,WHITE,.Body,.End,width*0.48-32.0)
+    let result=d.finish_sheet(move old)
+    base.ready=false
+    .Some(bm_surface.Download {name:"atlas-${key(s.id)}.png",data:result.png(300)})
+}
+
+fn tile_file(t:bm_tile_source.Tile,stored:bool)->Option<bm_surface.Download> {
+    let c=t.coord
+    let stem="tile-${c.z}-${c.x}-${c.y}"
+    let ext=bm_tile_source.suffix(t.kind)
+    if stored {
+        let suffix=match t.compression {.Gzip=>"${ext}.gz",.Zstd=>"${ext}.zst",_=>"bin"}
+        return .Some(bm_surface.Download {name:"${stem}.${suffix}",data:std.slice.to_vec(t.stored)})
+    }
+    let .Ok(bytes)=try t.payload() else {return .None}
+    .Some(bm_surface.Download {name:"${stem}.${ext}",data:move bytes})
+}
+
+pub fn Studio.output(mut s:Studio,p:Product)->Option<bm_surface.Download> {
+    if !s.current_map() {return .None}
+    let z=s.sheets[s.current]
+    if !z.allowed(p) {return .None}
+    let source=key(z.id)
+    let c=z.v.target
+    let out=match p {
+        .Plate=>{
+            let l=Layout.on(s.board,s.tour.active(),s.embedded)
+            return plate(mut s.board,mut s.base,z,l.map,s.page==TILES)
+        },
+        .Features=>bm_surface.Download {name:"${source}-plan.geojson",data:z.plan.geojson(z.credit)},
+        .Vertices=>bm_surface.Download {name:"${source}-vertices.csv",data:z.plan.vertices_csv(z.credit)},
+        .Archive=>bm_surface.Download {name:"${source}.pmtiles",data:std.slice.to_vec(z.src.file())},
+        .Footprint=>bm_surface.Download {name:"tile-${c.z}-${c.x}-${c.y}.geojson",data:bm_tile_source.footprint(c)},
+        .Metadata=>bm_surface.Download {name:"${source}-metadata.json",data:z.src.report()},
+        .Stored|.Payload=>{
+            let .Ok(tile)=try z.src.tile(c) else {return .None}
+            return tile_file(tile,p==.Stored)
+        }
+    }
+    .Some(move out)
+}
+
+fn Studio.export_file(mut s:Studio,i:u64) {
+    let p=product(i)
+    if !s.prepare_download(p) {s.warn("Export unavailable for this selection.");return}
+    s.show(.None)
+}
+
+
+/// Native and asynchronous hosts use the same tile extraction path.
+pub fn Studio.prepare_download(mut s:Studio,p:Product)->bool {
+    if !s.current_map() || !s.sheets[s.current].allowed(p) {return false}
+    s.file=.None
+    if !s.sheets[s.current].src.resident() && (p==.Stored || p==.Payload) {
+        s.request_tile(p)
+        return s.reads.pending.is_some()
+    }
+    let file=s.output(p)
+    s.file=move file
+    s.file.is_some()
+}

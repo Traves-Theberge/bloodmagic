@@ -1,0 +1,144 @@
+namespace bm_cartography
+
+fn pair(p:bm_geo.LonLat)->Vec<f64> {[p.lon,p.lat]}
+
+// RFC 7946 uses counterclockwise exteriors and clockwise holes. Keep
+// the first vertex fixed, since it anchors the local measurement plane.
+fn ring_values(p:[bm_geo.LonLat],outer:bool)->Vec<Vec<f64>> {
+    let signed=0.0f64
+    for i in 2u64..p.len {signed+=turn(p[0],p[i-1],p[i])}
+    let result:Vec<Vec<f64>>=[pair(p[0])]
+    let forward=(signed>0.0)==outer
+    for i in 1u64..p.len {result.push(pair(p[if forward {i} else {p.len-i}]))}
+    result.push(pair(p[0]))
+    move result
+}
+
+fn distinct(mut row:Vec<Vec<f64>>,p:bm_geo.LonLat) {
+    let n=row.len()
+    if n==0 || row[n-1][0]!=p.lon || row[n-1][1]!=p.lat {row.push(pair(p))}
+}
+
+fn split_line(p:[bm_geo.LonLat])->Vec<Vec<Vec<f64>>> {
+    let parts:Vec<Vec<Vec<f64>>>=[]
+    let row:Vec<Vec<f64>>=[]
+    let a=p[0]
+    for q in p {
+        let b=q
+        if std.f64.abs(b.lon)==180.0 {b.lon=if a.lon<0.0 {-180.0} else {180.0}}
+        if std.f64.abs(a.lon-b.lon)>180.0 {
+            let seam=if a.lon>0.0 {180.0} else {-180.0}
+            let d=b.lon+2.0*seam-a.lon
+            let y=if d==0.0 {a.lat} else {a.lat+(b.lat-a.lat)*(seam-a.lon)/d}
+            distinct(mut row,ll(seam,y))
+            if row.len()>1 {parts.push(move row)}
+            row=[[-seam,y]]
+        }
+        distinct(mut row,b)
+        a=b
+    }
+    if row.len()>1 {parts.push(move row)}
+    move parts
+}
+
+fn geometry(row:Entry)->str {
+    let f=row.feature
+    let out=r#"{"type":"#
+    if f.closed() {
+        let rings:Vec<Vec<Vec<f64>>>=[ring_values(f.points,true)]
+        for h in f.holes {rings.push(ring_values(h,false))}
+        out.push(r#""Polygon","coordinates":"#)
+        out.push(std.json.encode(rings))
+    } else {
+        let parts=if f.kind==.Walk {split_line(row.metrics.path)} else {split_line(f.points)}
+        if parts.is_empty() {
+            out.push(r#""Point","coordinates":"#)
+            out.push(std.json.encode(pair(f.points[0])))
+        } else if parts.len()==1 {
+            out.push(r#""LineString","coordinates":"#)
+            out.push(std.json.encode(parts[0]))
+        } else {
+            out.push(r#""MultiLineString","coordinates":"#)
+            out.push(std.json.encode(parts))
+        }
+    }
+    out.push("}")
+    move out
+}
+
+pub fn Basis.description(b:Basis)->str {
+    match b {.Tangent=>"WGS 84 tangent plane",.Sphere=>"Mean sphere",.Network=>"Street network"}
+}
+
+pub fn Plan.geojson(p:Plan,credit:str)->Vec<u8> {
+    let out=r#"{"type":"FeatureCollection","attribution":"#
+    out.push(std.json.encode(credit))
+    out.push(r#","features":["#)
+    let started=false
+    for entry in p.rows {
+        let f=entry.feature
+        let m=entry.metrics
+        if f.points.is_empty() {continue}
+        if started {out.push(",")}
+        started=true
+        out.push(r#"{"type":"Feature","geometry":"#)
+        out.push(geometry(entry))
+        out.push(r#","properties":{"name":"#)
+        out.push(std.json.encode(f.name))
+        out.push(r#","kind":"#)
+        out.push(std.json.encode(match f.kind {.Walk=>"walk",.Route=>"line",.Pin=>"pin",.Area=>"area"}))
+        out.push(r#","metres":"#)
+        out.push(std.json.encode(m.metres))
+        out.push(r#","area_m2":"#)
+        if m.area is .Some(a) {out.push(std.json.encode(a))} else {out.push("null")}
+        if m.path.len()>1 {
+            out.push(r#","measurement":"#)
+            out.push(std.json.encode(m.basis.description()))
+        }
+        if f.kind==.Walk {
+            let stops:Vec<Vec<f64>>=[]
+            for q in f.points {stops.push(pair(q))}
+            out.push(r#","stops":"#)
+            out.push(std.json.encode(stops))
+            out.push(r#","labels":"#)
+            out.push(std.json.encode(f.labels))
+        }
+        out.push("}}")
+    }
+    out.push("]}\n")
+    std.bytes.of_str(out)
+}
+
+fn safe_credit(credit:str)->str {
+    let value=clean(credit,512)
+    let out="\""
+    if value.len>0 {
+        let c=value.byte(0)
+        if c==61 || c==43 || c==45 || c==64 {out.push("'")}
+    }
+    let mark=0u64
+    for i in 0u64..value.len {
+        if value.byte(i)==34 {out.push(value[mark..i]);out.push("\"\"");mark=i+1}
+    }
+    out.push(value[mark..value.len])
+    out.push("\"")
+    move out
+}
+
+/// Distances follow the same basis as the active plan. For areas the
+/// CSV lists the exterior vertices. GeoJSON also carries the holes.
+pub fn Plan.vertices_csv(p:Plan,credit:str)->Vec<u8> {
+    let out="feature,vertex,longitude,latitude,leg_m,cumulative_m,attribution\r\n"
+    let attr=safe_credit(credit)
+    for i in 0u64..p.rows.len() {
+        let m=p.rows[i].metrics
+        let previous=0.0f64
+        for j in 0u64..m.path.len() {
+            let q=m.path[j]
+            let total=m.cumulative[j]
+            out.push("${i+1},${j+1},${q.lon},${q.lat},${total-previous},${total},${attr}\r\n")
+            previous=total
+        }
+    }
+    std.bytes.of_str(out)
+}

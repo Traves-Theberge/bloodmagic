@@ -1,7 +1,6 @@
 // Run with the optional playwright-core setup used by check_map_browser.cjs.
 const {chromium,webkit}=require("playwright-core");
 const assert=require("node:assert/strict");
-const fs=require("node:fs");
 const site=new URL("web_map_studio/",(process.argv[2]||"http://localhost:8080/").replace(/\/?$/,"/"));
 const usingWK=process.env.ATLAS_WEBKIT==="1";
 const options=usingWK?{executablePath:process.env.ATLAS_WEBKIT_BIN}:{channel:"chrome"};
@@ -20,39 +19,14 @@ async function run(browser){
   // Cold Pages transfers can take longer than local interactions.
   const transferTime=site.protocol==="https:"?60000:16000;
   p.setDefaultNavigationTimeout(transferTime);
-  const snap=()=>p.evaluate(()=>window.__bloodmagic.snapshot().atlas);
-  const ready=async view=>{
-    await p.waitForFunction(name=>{
-      const a=window.__bloodmagic?.snapshot().atlas;return a?.ready&&a.view===name;
-    },view,{timeout:transferTime});
-    await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
-  };
-  const open=async (mode,view,params="")=>{
-    await p.goto(site.href+"?mode="+mode+params,{waitUntil:"domcontentloaded"});await ready(view);
-  };
   const click=selector=>p.click(selector);
-  const tab=async(id,view)=>{await click(`[data-mode="${id}"]`);await ready(view);};
-  const file=async(name)=>{
-    await click("#export-btn");
-    const button=p.locator("#chart-export div button").filter({hasText:name});
-    const [item]=await Promise.all([p.waitForEvent("download"),button.click()]);
-    return fs.readFileSync(await item.path());
-  };
-  const widths=async(view)=>{
-    for(const width of [320,393,768,841,1024,1280,1500]){
-      await p.setViewportSize({width,height:width<1280?820:940});await ready(view);
-      assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),width,"page width in "+view);
-      const bad=await p.locator("#"+view+" .chart-panel").evaluate(el=>
-        [...el.querySelectorAll("section, .chart-row, dl div")].filter(x=>x.scrollWidth>x.clientWidth+2).map(x=>x.innerText.slice(0,50)));
-      assert.deepEqual(bad,[],view+" at "+width+" px");
-    }
-  };
   // Interaction, retry and export coverage belongs to bm_globe_view
   // and globe_wasm. Check the Atlas frame and tab handoff here.
   await p.goto(site.href+"?mode=3",{waitUntil:"domcontentloaded"});
   const earth=p.frameLocator("#globe").locator("body[data-ready]");
   await earth.waitFor({state:"visible",timeout:transferTime});
   assert.ok(requests.some(path=>path.endsWith("/globe/overview.jpg")));
+  assert.ok(!requests.some(path=>/\/(?:map_atlas_studio\.wasm|cartography\.wasm|field\.js|control\.js)$/.test(path)));
   assert.equal(requests.some(x=>x.endsWith(".pmtiles")),false);
   // Planet selection, route, file and tour checks live in Blood.
   assert.equal(requests.some(path=>path.endsWith("/galaxy.wasm")),false);

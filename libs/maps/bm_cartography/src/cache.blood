@@ -1,0 +1,102 @@
+namespace bm_cartography
+
+pub enum Content {
+    Drawing {paths:Lines}
+    Image {raster:bm_tile_source.Raster}
+    Unavailable {issue:bm_tile_source.Issue}
+}
+
+pub struct Cell {
+    pub coord:bm_map_tiles.TileCoord
+    pub span:bm_map_tiles.ByteRange
+    pub length:u64
+    pub content:Content
+    priv used:u64=0
+    priv cost:u64=0
+}
+
+pub fn Cell.unavailable(c:bm_map_tiles.TileCoord,issue:bm_tile_source.Issue)->Cell {
+    Cell {coord:c,span:bm_map_tiles.ByteRange {offset:0,length:0},length:0,content:.Unavailable {issue},cost:160}
+}
+
+/// Decode a tile once. The renderer and inspector share its geometry,
+/// pixel values and original byte address.
+pub fn Cell.decode(block:bm_tile_source.Tile)->Cell fails {bm_tile_source.Issue} {
+    let raw=block.payload()?
+    let cost=160u64
+    let content=if block.kind==.Mvt {
+        let paths=Lines.open(raw)?
+        cost+=paths.weight()
+        Content.Drawing {paths:move paths}
+    } else {
+        let raster=bm_tile_source.Raster.read(block.kind,raw)?
+        cost+=raster.rgba.len()
+        Content.Image {raster:move raster}
+    }
+    Cell {coord:block.coord,span:block.span,length:raw.len(),content:move content,cost}
+}
+
+pub struct Cache {
+    pub cells:Vec<Cell>=[]
+    pub bytes:u64=0
+    pub limit:u64=50331648
+    priv time:u64=0
+}
+
+pub fn Cache.index(cache:Cache,c:bm_map_tiles.TileCoord)->Option<u64> {
+    for i in 0u64..cache.cells.len() {
+        if cache.cells[i].coord==c {return .Some(i)}
+    }
+    .None
+}
+
+pub fn Cache.touch(mut cache:Cache,c:bm_map_tiles.TileCoord)->bool {
+    let .Some(i)=cache.index(c) else {return false}
+    cache.time=cache.time.wrapping_add(1)
+    cache.cells[i].used=cache.time
+    true
+}
+
+pub fn Cache.put(mut cache:Cache,move cell:Cell)->bool {
+    if cell.cost>cache.limit {return false}
+    if cache.index(cell.coord) is .Some(i) {
+        let .Ok(old)=try cache.cells.remove(i) else {return false}
+        cache.bytes-=old.cost
+    }
+    while cache.cells.len()>=256 || cache.bytes>cache.limit-cell.cost {
+        let slot=0u64
+        for i in 1u64..cache.cells.len() {
+            if cache.cells[i].used<cache.cells[slot].used {slot=i}
+        }
+        let .Ok(old)=try cache.cells.remove(slot) else {return false}
+        cache.bytes-=old.cost
+    }
+    cache.time=cache.time.wrapping_add(1)
+    cell.used=cache.time
+    cache.bytes+=cell.cost
+    cache.cells.push(move cell)
+    true
+}
+
+pub fn Cache.load(mut cache:Cache,source:bm_tile_source.Source,c:bm_map_tiles.TileCoord)->bool {
+    if cache.touch(c) {return true}
+    if !source.resident() {return false}
+    let parsed=try {
+        let data=source.tile(c)?
+        Cell.decode(data)?
+    } catch {issue=>Cell.unavailable(c,issue)}
+    if cache.put(move parsed) {return true}
+    cache.put(Cell.unavailable(c,.Size))
+}
+
+pub fn Cache.new()->Cache {Cache {}}
+
+
+/// A host-decoded still image retains the original archive span and
+/// compressed format for inspection and lossless export.
+pub fn Cell.image(c:bm_map_tiles.TileCoord,span:bm_map_tiles.ByteRange,length:u64,
+                  move image:bm_tile_source.Raster)->Cell fails {bm_tile_source.Issue} {
+    if !bm_tile_source.raster_size(image.w,image.h) || image.rgba.len()!=image.w*image.h*4 {fail .Payload}
+    let cost=image.rgba.len()+160
+    Cell {coord:c,span,length,content:.Image {raster:move image},cost}
+}
