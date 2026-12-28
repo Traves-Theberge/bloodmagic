@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MIT
+namespace bm_volumetrics
+
+// Lit cloud volumes for shaders, with a CPU copy of every function so the shading can be
+// tested and reused off the GPU. The shader text declares no bindings: prepend it to a WGSL
+// shader, or compile the pair to Metal with bm_wgsl.compile_wgsl_all_targets.
+//
+// A cloud is built in three moves:
+//   1. a signed distance to its broad shape, with baked billow noise subtracted from it;
+//   2. cloud_shell turns that distance into density with an edge as thin as you like;
+//   3. march it: take a few steps toward the light for depth, cloud_scatter for colour,
+//      cloud_step to add the result.
+// Step back onto the surface when a ray first enters. Samples then follow the surface, and
+// the step length does not show as bands.
+
+/// The WGSL library. `docs/components/cloud-volume.wgsl` is this text; bm_wgsl_codegen writes it.
+pub const WGSL_CLOUD_VOLUME: str = """
+// SPDX-License-Identifier: MIT
+// Lit cloud volumes: tiling noise, density shaping, self-shadowing, scattering and
+// in-cloud light. Generated from bm_volumetrics (cloud_volume.blood); edit it there.
+//
+// Every name starts with bm_cv_. Nothing here declares a binding: the noise texture and
+// its sampler are passed in, so the same text works in a page, in Metal and in a test.
+
+const BM_CV_TAU: f32 = 6.28318530718;
+
+// Noise ---------------------------------------------------------------------------------
+
+// Three independent values in 0..1 from a lattice point.
+fn bm_cv_hash33(p: vec3<i32>) -> vec3<f32> {
+  var v = vec3<u32>(bitcast<u32>(p.x), bitcast<u32>(p.y), bitcast<u32>(p.z)) * 1664525u + 1013904223u;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v = v ^ (v >> vec3<u32>(16u));
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return vec3<f32>(v >> vec3<u32>(8u)) / 16777216.0;
+}
+
+fn bm_cv_wrap(p: vec3<i32>, n: i32) -> vec3<i32> {
+  return ((p % vec3<i32>(n)) + vec3<i32>(n)) % vec3<i32>(n);
+}
+
+// Gradient noise that repeats every n cells, about -1..1.
+fn bm_cv_gradient(p: vec3<f32>, n: i32, seed: i32) -> f32 {
+  let base = vec3<i32>(floor(p));
+  let f = fract(p);
+  let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  var c: array<f32, 8>;
+  for (var i = 0; i < 8; i++) {
+    let o = vec3<i32>(i & 1, (i >> 1u) & 1, (i >> 2u) & 1);
+    let g = bm_cv_hash33(bm_cv_wrap(base + o, n) + vec3<i32>(seed)) * 2.0 - 1.0;
+    c[i] = dot(g, f - vec3<f32>(o));
+  }
+  let x0 = mix(mix(c[0], c[1], w.x), mix(c[2], c[3], w.x), w.y);
+  let x1 = mix(mix(c[4], c[5], w.x), mix(c[6], c[7], w.x), w.y);
+  return mix(x0, x1, w.z) * 1.35;
+}
+
+// One minus the distance to the nearest feature point, repeating every n cells.
+// Round domes with sharp creases between them: the unit of a cumulus surface.
+fn bm_cv_billow(p: vec3<f32>, n: i32, seed: i32) -> f32 {
+  let base = vec3<i32>(floor(p));
+  let f = fract(p);
+  var best = 8.0;
+  for (var z = -1; z <= 1; z++) {
+    for (var y = -1; y <= 1; y++) {
+      for (var x = -1; x <= 1; x++) {
+        let o = vec3<i32>(x, y, z);
+        let d = vec3<f32>(o) + bm_cv_hash33(bm_cv_wrap(base + o, n) + vec3<i32>(seed)) - f;
+        best = min(best, dot(d, d));
+      }
+    }
+  }
+  return 1.0 - clamp(sqrt(best), 0.0, 1.0);
+}
+
+fn bm_cv_remap(x: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+  return c + (d - c) * clamp((x - a) / max(b - a, 1.0e-5), 0.0, 1.0);
+}
+
+// The baked texel for a point in the unit cube. Every channel tiles.
+//   r  body: broad gradient noise swollen by domes
+//   g  billow: domes on domes, four octaves
+//   b  wisp: folded gradient noise, thin torn sheets
+//   a  drift: smooth and low, for warps and coverage
+fn bm_cv_noise_texel(u: vec3<f32>) -> vec4<f32> {
+  let g4 = bm_cv_gradient(u * 4.0, 4, 11);
+  let g8 = bm_cv_gradient(u * 8.0, 8, 23);
+  let g16 = bm_cv_gradient(u * 16.0, 16, 37);
+  let g32 = bm_cv_gradient(u * 32.0, 32, 41);
+  let w4 = bm_cv_billow(u * 4.0, 4, 53);
+  let w8 = bm_cv_billow(u * 8.0, 8, 67);
+  let w16 = bm_cv_billow(u * 16.0, 16, 71);
+  let w32 = bm_cv_billow(u * 32.0, 32, 83);
+  let grad = clamp(0.5 + 0.5 * (g4 * 0.62 + g8 * 0.28 + g16 * 0.14), 0.0, 1.0);
+  let domes = w4 * 0.62 + w8 * 0.26 + w16 * 0.12;
+  let body = bm_cv_remap(grad, domes * 0.55 - 0.12, 1.0, 0.0, 1.0);
+  let billow = w4 * 0.52 + w8 * 0.26 + w16 * 0.14 + w32 * 0.08;
+  let wisp = 1.0 - clamp(abs(g8) * 1.1 + abs(g16) * 0.6 + abs(g32) * 0.35, 0.0, 1.0);
+  let drift = clamp(0.5 + 0.55 * (g4 + g8 * 0.35), 0.0, 1.0);
+  return vec4<f32>(body, billow, wisp, drift);
+}
+
+// Sampling ------------------------------------------------------------------------------
+
+// Mip level at which one texel of an n-texel tile covers the given footprint.
+fn bm_cv_lod(footprint: f32, tile: f32, n: f32) -> f32 {
+  return max(log2(max(footprint, 1.0e-6) * n / max(tile, 1.0e-6)), 0.0);
+}
+
+// Turn about y by the 3-4-5 angle. A shift of 5k tiles along z stays a whole number of
+// tiles after the turn, so two layers can move together, loop, and never line up.
+fn bm_cv_turn345(p: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(0.8 * p.x + 0.6 * p.z, p.y, 0.8 * p.z - 0.6 * p.x);
+}
+
+// Spiral coordinates. x is constant along an arm and y runs along it, both in turns, both
+// whole over one trip round the axis when multiplied by an integer. pitch is the wind:
+// larger is tighter. Cells keep their shape at every radius when y uses pitch times as
+// many repeats as x.
+fn bm_cv_spiral(p: vec2<f32>, pitch: f32) -> vec2<f32> {
+  let l = log(max(length(p), 1.0e-5));
+  let a = atan2(p.y, p.x);
+  return vec2<f32>(a + pitch * l, a - l / pitch) / BM_CV_TAU;
+}
+
+// Shaping -------------------------------------------------------------------------------
+
+// Density of a surface at signed distance d (negative inside) with an edge of the given
+// width. The noise belongs in d: the edge then stays as crisp as the noise is.
+fn bm_cv_shell(d: f32, edge: f32) -> f32 {
+  let x = clamp(0.5 - d / max(edge, 1.0e-5), 0.0, 1.0);
+  return x * x * (3.0 - 2.0 * x);
+}
+
+// Erode a soft field 0..1 by detail 0..1; thin parts go first.
+fn bm_cv_erode(field: f32, detail: f32, amount: f32) -> f32 {
+  return bm_cv_remap(field, (1.0 - detail) * amount * (1.0 - field * 0.65), 1.0, 0.0, 1.0);
+}
+
+// Light ---------------------------------------------------------------------------------
+
+fn bm_cv_phase(mu: f32, g: f32) -> f32 {
+  let g2 = g * g;
+  let d = max(1.0 + g2 - 2.0 * g * mu, 1.0e-4);
+  return (1.0 - g2) / (12.5663706 * d * sqrt(d));
+}
+
+// Light reaching a sample behind optical depth tau, seen at angle cosine mu. Four orders:
+// each later order keeps the fraction fill of the energy, sees less depth and scatters more
+// evenly, which is what stops a deep cloud going black. A fill near 0.5 is a daylight
+// cumulus; near 0.1 leaves only the lit rims. The result is 1 for even light and no cloud.
+fn bm_cv_scatter(tau: f32, mu: f32, g: f32, fill: f32) -> f32 {
+  var sum = 0.0;
+  var e = 1.0;
+  var k = 1.0;
+  var gg = g;
+  for (var i = 0; i < 4; i++) {
+    sum += e * exp(-tau * k) * (0.75 * bm_cv_phase(mu, gg) + 0.25 * bm_cv_phase(mu, -0.3 * gg));
+    e *= fill;
+    k *= 0.38;
+    gg *= 0.5;
+  }
+  return sum * 12.5663706 / (1.0 + fill * (1.0 + fill * (1.0 + fill)));
+}
+
+// Add one step to (rgb, transmittance), integrating the light exactly over the step so
+// the result does not depend on the step length when density is constant.
+fn bm_cv_step(acc: vec4<f32>, light: vec3<f32>, sigma: f32, dt: f32) -> vec4<f32> {
+  let t = exp(-max(sigma, 0.0) * dt);
+  return vec4<f32>(acc.rgb + acc.a * (1.0 - t) * light, acc.a * t);
+}
+
+// Light from a source inside the cloud at distance d: it diffuses, so it falls as a
+// screened point source with the given reach.
+fn bm_cv_glow(d: f32, reach: f32) -> f32 {
+  let x = d / max(reach, 1.0e-5);
+  return exp(-x) / (1.0 + 8.0 * x * x);
+}
+
+// Brightness of a lightning stroke at time x after it starts, in units of its length:
+// a hard first stroke, two weaker returns, then a short afterglow. Zero outside 0..1.
+fn bm_cv_strike(x: f32) -> f32 {
+  if (x <= 0.0 || x >= 1.0) { return 0.0; }
+  let a = exp(-x * 16.0);
+  let b = 0.7 * step(0.22, x) * exp(-(x - 0.22) * 20.0);
+  let c = 0.45 * step(0.42, x) * exp(-(x - 0.42) * 9.0);
+  return (a + b + c) * min(x * 60.0, 1.0) * (1.0 - x);
+}
+"""
+
+const TAU32: f32 = 6.28318530718f32
+
+@derive(Copy)
+pub struct CloudTexel {
+    pub body: f32
+    pub billow: f32
+    pub wisp: f32
+    pub drift: f32
+}
+
+/// Accumulated light and what is left of the ray.
+@derive(Copy)
+pub struct CloudRay {
+    pub light: math.Vec3
+    pub transmittance: f32
+}
+
+pub fn CloudRay.start() -> CloudRay {
+    CloudRay { light: math.Vec3.new(0.0f32, 0.0f32, 0.0f32), transmittance: 1.0f32 }
+}
+
+@overflow(wrap)
+priv fn cloud_hash33(x: i32, y: i32, z: i32) -> [f32; 3] {
+    let a = x.to_u32() * 1664525u32 + 1013904223u32
+    let b = y.to_u32() * 1664525u32 + 1013904223u32
+    let c = z.to_u32() * 1664525u32 + 1013904223u32
+    a = a + b * c
+    b = b + c * a
+    c = c + a * b
+    a = a ^ (a >> 16u32)
+    b = b ^ (b >> 16u32)
+    c = c ^ (c >> 16u32)
+    a = a + b * c
+    b = b + c * a
+    c = c + a * b
+    [
+        (a >> 8u32).to_f32() / 16777216.0f32,
+        (b >> 8u32).to_f32() / 16777216.0f32,
+        (c >> 8u32).to_f32() / 16777216.0f32,
+    ]
+}
+
+priv fn cloud_wrap(v: i32, n: i32) -> i32 { ((v % n) + n) % n }
+
+/// Gradient noise that repeats every `n` cells, about -1..1.
+pub fn cloud_gradient(p: math.Vec3, n: u32, seed: i32) -> f32 {
+    let cells = n.to_i32()
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let bz = std.f32.floor(p.z)
+    let fx = p.x - bx
+    let fy = p.y - by
+    let fz = p.z - bz
+    let wx = fx * fx * fx * (fx * (fx * 6.0f32 - 15.0f32) + 10.0f32)
+    let wy = fy * fy * fy * (fy * (fy * 6.0f32 - 15.0f32) + 10.0f32)
+    let wz = fz * fz * fz * (fz * (fz * 6.0f32 - 15.0f32) + 10.0f32)
+    let sum = 0.0f32
+    for i in 0i32..8i32 {
+        let ox = i & 1i32
+        let oy = (i >> 1i32) & 1i32
+        let oz = (i >> 2i32) & 1i32
+        let g = cloud_hash33(
+            cloud_wrap(bx.to_i32() + ox, cells) + seed,
+            cloud_wrap(by.to_i32() + oy, cells) + seed,
+            cloud_wrap(bz.to_i32() + oz, cells) + seed,
+        )
+        let dot = (g[0u64] * 2.0f32 - 1.0f32) * (fx - ox.to_f32())
+            + (g[1u64] * 2.0f32 - 1.0f32) * (fy - oy.to_f32())
+            + (g[2u64] * 2.0f32 - 1.0f32) * (fz - oz.to_f32())
+        let w = (if ox == 1i32 { wx } else { 1.0f32 - wx })
+            * (if oy == 1i32 { wy } else { 1.0f32 - wy })
+            * (if oz == 1i32 { wz } else { 1.0f32 - wz })
+        sum += dot * w
+    }
+    sum * 1.35f32
+}
+
+/// One minus the distance to the nearest feature point, repeating every `n` cells.
+pub fn cloud_billow(p: math.Vec3, n: u32, seed: i32) -> f32 {
+    let cells = n.to_i32()
+    let bx = std.f32.floor(p.x)
+    let by = std.f32.floor(p.y)
+    let bz = std.f32.floor(p.z)
+    let best = 8.0f32
+    for oz in -1i32..2i32 {
+        for oy in -1i32..2i32 {
+            for ox in -1i32..2i32 {
+                let h = cloud_hash33(
+                    cloud_wrap(bx.to_i32() + ox, cells) + seed,
+                    cloud_wrap(by.to_i32() + oy, cells) + seed,
+                    cloud_wrap(bz.to_i32() + oz, cells) + seed,
+                )
+                let dx = ox.to_f32() + h[0u64] - (p.x - bx)
+                let dy = oy.to_f32() + h[1u64] - (p.y - by)
+                let dz = oz.to_f32() + h[2u64] - (p.z - bz)
+                best = min_f32(best, dx * dx + dy * dy + dz * dz)
+            }
+        }
+    }
+    1.0f32 - clamp01(std.f32.sqrt(best))
+}
+
+/// The baked texel for a point in the unit cube. Every channel tiles.
+pub fn cloud_noise_texel(u: math.Vec3) -> CloudTexel {
+    let g4 = cloud_gradient(u.scale(4.0f32), 4u32, 11i32)
+    let g8 = cloud_gradient(u.scale(8.0f32), 8u32, 23i32)
+    let g16 = cloud_gradient(u.scale(16.0f32), 16u32, 37i32)
+    let g32 = cloud_gradient(u.scale(32.0f32), 32u32, 41i32)
+    let w4 = cloud_billow(u.scale(4.0f32), 4u32, 53i32)
+    let w8 = cloud_billow(u.scale(8.0f32), 8u32, 67i32)
+    let w16 = cloud_billow(u.scale(16.0f32), 16u32, 71i32)
+    let w32 = cloud_billow(u.scale(32.0f32), 32u32, 83i32)
+    let grad = clamp01(0.5f32 + 0.5f32 * (g4 * 0.62f32 + g8 * 0.28f32 + g16 * 0.14f32))
+    let domes = w4 * 0.62f32 + w8 * 0.26f32 + w16 * 0.12f32
+    CloudTexel {
+        body: remap01(grad, domes * 0.55f32 - 0.12f32, 1.0f32),
+        billow: w4 * 0.52f32 + w8 * 0.26f32 + w16 * 0.14f32 + w32 * 0.08f32,
+        wisp: 1.0f32 - clamp01(g8.abs() * 1.1f32 + g16.abs() * 0.6f32 + g32.abs() * 0.35f32),
+        drift: clamp01(0.5f32 + 0.55f32 * (g4 + g8 * 0.35f32)),
+    }
+}
+
+/// Spiral coordinates in turns: the first is constant along an arm, the second runs along it.
+pub fn cloud_spiral(x: f32, y: f32, pitch: f32) -> (f32, f32) {
+    let l = std.f32.ln(max_f32(std.f32.sqrt(x * x + y * y), 1.0e-5f32))
+    let a = std.f32.atan2(y, x)
+    ((a + pitch * l) / TAU32, (a - l / pitch) / TAU32)
+}
+
+/// Turn about y by the 3-4-5 angle, so a shift of 5k tiles along z stays whole.
+pub fn cloud_turn345(p: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(0.8f32 * p.x + 0.6f32 * p.z, p.y, 0.8f32 * p.z - 0.6f32 * p.x)
+}
+
+/// Density of a surface at signed distance `d` (negative inside) with the given edge width.
+pub fn cloud_shell(d: f32, edge: f32) -> f32 {
+    let x = clamp01(0.5f32 - d / max_f32(edge, 1.0e-5f32))
+    x * x * (3.0f32 - 2.0f32 * x)
+}
+
+/// Erode a soft field 0..1 by detail 0..1; thin parts go first.
+pub fn cloud_erode(field: f32, detail: f32, amount: f32) -> f32 {
+    remap01(field, (1.0f32 - detail) * amount * (1.0f32 - field * 0.65f32), 1.0f32)
+}
+
+/// Light behind optical depth `tau` at angle cosine `mu`, over four scattering orders. `fill` is
+/// the energy each later order keeps: 0.5 for a daylight cumulus, 0.1 for lit rims only.
+pub fn cloud_scatter(tau: f32, mu: f32, g: f32, fill: f32) -> f32 {
+    let sum = 0.0f32
+    let e = 1.0f32
+    let k = 1.0f32
+    let gg = g
+    for _ in 0u32..4u32 {
+        let phase = 0.75f32 * hg_phase(mu, gg) + 0.25f32 * hg_phase(mu, -0.3f32 * gg)
+        sum += e * std.f32.exp(-tau * k) * phase
+        e *= fill
+        k *= 0.38f32
+        gg *= 0.5f32
+    }
+    sum * FOUR_PI / (1.0f32 + fill * (1.0f32 + fill * (1.0f32 + fill)))
+}
+
+/// Add one step of the march, integrating the light exactly over its length.
+pub fn cloud_step(ray: CloudRay, light: math.Vec3, sigma: f32, dt: f32) -> CloudRay {
+    let t = std.f32.exp(-max_f32(sigma, 0.0f32) * dt)
+    CloudRay {
+        light: ray.light.add(light.scale(ray.transmittance * (1.0f32 - t))),
+        transmittance: ray.transmittance * t,
+    }
+}
+
+/// Light from a source inside the cloud: a screened point source with the given reach.
+pub fn cloud_glow(d: f32, reach: f32) -> f32 {
+    let x = d / max_f32(reach, 1.0e-5f32)
+    std.f32.exp(-x) / (1.0f32 + 8.0f32 * x * x)
+}
+
+/// Brightness of a lightning stroke `x` of the way through: a first stroke, two returns, afterglow.
+pub fn cloud_strike(x: f32) -> f32 {
+    if x <= 0.0f32 || x >= 1.0f32 { return 0.0f32 }
+    let a = std.f32.exp(-x * 16.0f32)
+    let b = if x >= 0.22f32 { 0.7f32 * std.f32.exp(-(x - 0.22f32) * 20.0f32) } else { 0.0f32 }
+    let c = if x >= 0.42f32 { 0.45f32 * std.f32.exp(-(x - 0.42f32) * 9.0f32) } else { 0.0f32 }
+    (a + b + c) * min_f32(x * 60.0f32, 1.0f32) * (1.0f32 - x)
+}
