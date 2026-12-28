@@ -4,6 +4,8 @@
 
 Survey History holds a viewpoint and a probe fixed while you move through observations. **A** is earlier and **B** is later. Start with the [USGS dome section in Storybook](../storybook/?story=bm_map_time). Its 97 points sample one west–east row at 10 m intervals. The thin lines between the two selected profiles show intervening surveys. Drag the probe or use the arrow keys, then choose **Open section** to visit those dates and that position on the full 2 m grid.
 
+On a host that supports HTTP byte ranges, a shared link opens the two selected dates at full resolution first. The coloured marks in **Loading timeline** show where they fall in the sequence. You can move the probe, change the threshold or drag the divider while the other dates arrive. Choose **Play tour** to start automatically once they are ready, or press Escape to cancel. If the connection drops, **Retry** resumes the missing dates while keeping the comparison open. A host that serves whole files opens the complete timeline in one download.
+
 For instrument readings at a fixed station, open [Field Signals](./signals.md). It keeps the sample clock, units and missing values for each channel and can align observations with individual radar rays.
 
 ## Compare two dates
@@ -107,6 +109,8 @@ To try your own comparison, save two or more calibrated [Blueprint Studio projec
 
 **Export** provides a 3840 × 2160 PNG, a 16 × 9 inch PDF, a measurement report in JSON and two CSV tables. Raster tables contain a time series at the probe and a west–east section. Plan tables contain revision totals and placement changes with before and after coordinates.
 
+While dates are loading you can save the section CSV and all three GeoTIFFs. The report, probe CSV and print plates include the full timeline, so they stay pending until every observation is present.
+
 The A and B GeoTIFFs share the comparison grid. The transform starts at the upper-left pixel corner. Elevations are floating-point metres. NAVD88 is tagged on absolute heights when known. Keep the JSON alongside the rasters for the coordinate epoch, vertical code and original transforms. The change GeoTIFF holds B minus A in metres, RGB distance, or snow-class change (−1 lost, 0 unchanged, +1 gained). Missing pairs are NaN. The change layer retains values inside the threshold and carries a measurement name to distinguish it from absolute heights.
 
 ## Use the Blood library
@@ -140,6 +144,17 @@ let change = series.difference(0, 26)?
 The two dates share 213,413 elevation samples and 849,964 m² of measured triangles. The signed volume is about +73.22 million m³. The 5 m threshold applies to reported areas, leaving every valid height difference available in `comparison.field`. Each missing value stays missing in the export. The elevation file carries NAVD88. The signed difference is a separate measurement band that the elevation reader rejects.
 
 For `snow.json` and `snow.bin`, call `sentinel`. Call `series.mask(.Strict)` to exclude topographic shadow and unclassified pixels. Calling `series.mask(.Standard)` restores them. The third argument to `series.difference(a, b, true)` selects the snow and ice band. A value of +1 marks gain, −1 marks loss and 0 marks unchanged class membership. Missing observations remain gaps.
+
+### Open a selected pair first
+
+For the two included archives, call `bm_survey_pair.Archive.open(index, .Surface, "2005-09-01", "2005-12-15")` or use `.Image` with Sentinel dates. A [shared view](#restore-a-shared-view) can also call `address.archive(index)` to select the same pair. If the original index has no byte offsets, read the file in full.
+
+1. Use `book.next()` to get a byte offset and count. Pass that interval to `book.accept(data)`. It verifies the compressed bytes against the index and decodes each member within one frame’s size limit. A failed read leaves that request in place.
+2. When `book.loaded() == 2`, call `bm_history_view.Study.new(book.take_pair()?)?` once. The study owns the two full-resolution observations. Call `study.model.restore_link(address)` to apply a shared probe and display settings.
+3. Keep reading while `book.next()` returns an interval. The optional last argument to `study.draw` is `bm_history_view.TimelineProgress {loaded:book.loaded()}`. A board can supply a nonzero `retry` target when reads stop.
+4. Once `book.loaded() == book.count()`, call `study.finish(mut book)`. The same two rasters retain their camera, divider, mask and selection. A host without a board can call `book.finish(mut series)` to get the two new chronological indices.
+
+[Studio](../api/bm_history_studio.html) handles those steps. For a streaming host, read the asset slots in `studio.deferred()` and ask `studio.file_range(slot)` for an optional interval just before each request. Pass the response to `studio.supply(slot, bytes)`. A whole response is valid even for a range request. Supply an empty slice on failure. Always recheck the mask after delivery or input, and discard cancelled responses. A desktop host can also use `studio.want_files()` and deliver whole assets in either order.
 
 ### Use your own aligned arrays
 
@@ -370,6 +385,10 @@ Route board events as for `Station` above. This example uses targets 200 through
 - **Play tour** or **T** starts the walkthrough. The dome visits the 26 surveys after the baseline. The Sentinel tour compares strict and standard coverage. A local series uses its own pair and probe. Space pauses, Left and Right step, and Escape restores the prior view. Use `widget.end_tour(false)` to keep the current view.
 - Outside a tour, **1**, **2** and **3** select Wipe, Change or B alone. **P** switches between orbit and plan on terrain, or toggles snow labels on classified imagery. **C** toggles contours, **R** toggles the section line and **Q** switches the scene mask. **I** opens measurements on small screens.
 - Drag across the row profile or use the arrow keys on the map to move the probe. Shift increases the step to ten samples. Tab to a threshold or divider to adjust it with arrows. Brackets move B through time. Hold Shift to move A. Date playback requires three or more observations.
+
+Moving the probe or changing labels reuses the terrain beneath them. When you drag the wipe divider, the workbench repaints the strip that changes dates. A camera movement uses the preview mesh and the settled view returns to full resolution.
+
+Each study retains at most 12 MiB of map pixels. For a field up to 1,048,576 physical pixels it can keep one layer per comparison mode. Larger fields share one layer up to 3,145,728 pixels and draw directly above that size. Depth, survey data and board storage are separate. Use `dates` and `band` for edits to an existing comparison. To replace the source measurements, construct a fresh `Study`. The lower-level `Survey.draw` and print exports always draw directly.
 
 ### Restore a shared view
 

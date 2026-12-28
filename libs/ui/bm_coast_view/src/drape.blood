@@ -1,0 +1,194 @@
+namespace bm_coast_view
+
+@derive(Copy,Eq)
+struct Paint {
+    geo:Geometry
+    right:Tint
+    left:Option<Tint>
+    cut:u64
+    interval:f64
+    level:f64
+    bathymetry:bool
+    grid:bool
+}
+
+/// Reusable terrain renderer. Reset when swapping the source grid or
+/// editing values in place. Changing the view needs no invalidation.
+pub struct Drape {
+    main:Texture=Texture {}
+    pair:Texture=Texture {}
+    hit:Registration=Registration {}
+    saved:Option<Paint>=.None
+    layer:bm_folio.Layer
+}
+
+pub fn Drape.new()->Drape {Drape {layer:bm_folio.Layer.empty()}}
+
+pub fn Drape.reset(mut d:Drape) {
+    d.saved=.None
+    d.main.key=.None
+    d.pair.key=.None
+    d.hit.key=.None
+    d.hit.w=0
+    d.hit.h=0
+}
+
+@inline(always)
+fn masked(x:u64,y:u64)->u32 {
+    if (x+y)%7<2 {0x394449u32} else {0x1a252bu32}
+}
+
+@inline(always)
+fn deposit(mut pixels:[u8],i:u64,rgb:u32) {
+    pixels[i]=(rgb>>16u32).to_u8()
+    pixels[i+1]=((rgb>>8u32)&255u32).to_u8()
+    pixels[i+2]=(rgb&255u32).to_u8()
+    pixels[i+3]=255u8
+}
+
+@inline(always)
+fn filter(g:bm_coast.Grid,colors:[u32],i:u64,u:f64,v:f64)->u32 {
+    let h=colors[i]
+    let x=i%g.width
+    let y=i/g.width
+    let fx=u-x.to_f64()-0.5
+    let fy=v-y.to_f64()-0.5
+    let l=if fx<0.0 {if x>0 {i-1} else {i}} else if x+1<g.width {i+1} else {i}
+    let t=if fy<0.0 {if y>0 {i-g.width} else {i}} else if y+1<g.height {i+g.width} else {i}
+    let r=colors[l]
+    let a=colors[t]
+    let b=colors[l+t-i]
+    if r==MASK || a==MASK || b==MASK {return h}
+    let k=std.f64.abs(fx)
+    mix(mix(h,r,k),mix(a,b,k),std.f64.abs(fy))
+}
+
+fn nice_step(units:f64)->f64 {
+    let d=1.0e-6f64
+    while d<1.0e12 && d*5.0<units {d*=10.0}
+    if units<=d {d} else if units<=2.0*d {2.0*d} else {5.0*d}
+}
+
+@inline(always)
+fn nearest_line(x:f64)->f64 {std.f64.abs(x-std.f64.round(x))}
+
+@inline(always)
+fn lines(z:bm_coast.Surface,i:u64,x:f64,y:f64,p:Paint,b:f64,k:f64,base:u32)->u32 {
+    let rgb=base
+    if p.interval>0.0 {
+        let n=z.slopes[i]
+        let dx=n.dx.to_f64()
+        let dy=n.dy.to_f64()
+        let slope=std.f64.sqrt(dx*dx+dy*dy)
+        if slope>0.00001 {
+            let h=sample(z,x,y)-p.level
+            let screen=slope*z.grid.step/k
+            let mark=std.f64.round(h/p.interval)
+            if (mark>=0.0 || p.bathymetry) && (mark==0.0 || screen<p.interval*0.63) {
+                let distance=std.f64.abs(h-mark*p.interval)/screen
+                if mark==0.0 {rgb=mix(rgb,0xd8f7f8,0.92*(1.18-distance))}
+                else if mark>0.0 {
+                    let heavy=nearest_line(mark*0.2)<0.0001
+                    let w=if heavy {1.15} else {0.82}
+                    rgb=mix(rgb,0x111410,(w-distance)*0.74)
+                } else {rgb=mix(rgb,0x8fcad8,(0.95-distance)*0.62)}
+            }
+        }
+    }
+    if p.grid {
+        let east=(z.grid.west/z.grid.step+x)/b
+        let north=(z.grid.north/z.grid.step-y)/b
+        let d=std.f64.min(nearest_line(east),nearest_line(north))*b*k
+        if d<1.0 {rgb=mix(rgb,0xdae9e8,0.32*(1.0-d))}
+    }
+    rgb
+}
+
+fn Registration.blit(r:Registration,mut c:bm_folio.Canvas,z:bm_coast.Surface,p:Paint,f:Frame,
+                     right:[u32],left:[u32]) {
+    let g=z.grid
+    let smooth=f.scale>1.02 && r.step==1
+    let end_x=r.x+p.geo.clip.w.to_u64()
+    let end_y=r.y+p.geo.clip.h.to_u64()
+    let b=nice_step(88.0*g.step/f.scale)/g.step
+    let guide=p.interval>0.0 || p.grid
+    for y in 0u64..r.h {
+        let start=y*r.w
+        let row=r.y+y*r.step
+        for x in 0u64..r.w {
+            let q=r.pixels[start+x]
+            if q==EMPTY {continue}
+            let col=r.x+x*r.step
+            let ink=0u32
+            if q>=WALL {
+                ink=mix(0x080e13,0x38566b,(q&255u32).to_f64()/255.0)
+            } else {
+                let i=(q>>20u32).to_u64()*g.width+((q>>4u32)&4095u32).to_u64()
+                if !z.valid(i) {continue}
+                let u=((q&65535u32).to_f64()+0.5)*0.0625
+                let v=((q>>16u32).to_f64()+0.5)*0.0625
+                let pair=col<p.cut
+                if pair {
+                    ink=left[i]
+                    if ink!=MASK && smooth {ink=filter(g,left,i,u,v)}
+                } else {
+                    ink=right[i]
+                    if ink!=MASK && smooth && p.right.mode!=.Classes {ink=filter(g,right,i,u,v)}
+                }
+                if ink==MASK {ink=masked(col,row)}
+                if guide {ink=lines(z,i,u,v,p,b,f.scale,ink)}
+            }
+            let off=4*(row*c.width+col)
+            deposit(mut c.pixels,off,ink)
+            if r.step==2 {
+                if col+1<end_x {deposit(mut c.pixels,off+4,ink)}
+                if row+1<end_y {
+                    let next=off+4*c.width
+                    deposit(mut c.pixels,next,ink)
+                    if col+1<end_x {deposit(mut c.pixels,next+4,ink)}
+                }
+            }
+        }
+    }
+}
+
+// The two colours and the projection are cached independently. Changing a
+// band, dragging a comparison or sampling a section never rebuilds the DEM.
+fn Drape.draw(mut d:Drape,mut c:bm_folio.Canvas,z:bm_coast.Study,area:bm_folio.Rect,
+              v:View,moving:bool=false)->Frame {
+    let old=c.clip(area)
+    let box=c.scissor()
+    let k=v.camera
+    let step=if moving && box.w*box.h>180000.0 {2u64} else {1u64}
+    let geo=Geometry {box:area,clip:box,cam:k,step,water:if k.tilted && k.flat_water {v.level} else {0.0}}
+    let f=k.frame(z.map,area,v.level)
+    let ready=!v.mode.optical() || z.available()
+    let mode:Layer=if ready {v.mode} else {.Relief}
+    let right=v.tint(mode)
+    let pair=v.compare && ready
+    let left:Option<Tint>=if pair {.Some(v.tint(v.pair()))} else {.None}
+    let cut=if pair {bm_folio.clamp(area.x+v.split*area.w,0.0,c.width.to_f64()).to_u64()} else {0u64}
+    let p=Paint {geo,right,left,cut,interval:if v.contours {v.interval.to_f64()} else {0.0},
+                 level:v.level,bathymetry:v.bathymetry,grid:v.grid}
+    if d.saved!=.Some(p) || !c.restore(d.layer) {
+        c.fill(area,MAP_INK)
+        d.main.prepare(z,right)
+        if left is .Some(t) {d.pair.prepare(z,t)}
+        d.hit.prepare(geo,f,z.map)
+        d.hit.blit(mut c,z.map,p,f,d.main.ink,d.pair.ink)
+        if moving {d.saved=.None}
+        else {c.capture_into(box,mut d.layer);d.saved=.Some(p)}
+    }
+    let _=c.clip(old)
+    f
+}
+
+/// Draw an uncluttered map in backing pixels. A missing optical layer
+/// falls back to the elevation surface until the samples arrive.
+pub fn Drape.map(mut d:Drape,mut c:bm_folio.Canvas,z:bm_coast.Study,area:bm_folio.Rect,v:View,
+                 moving:bool=false) {
+    let _=d.draw(mut c,z,area,v,moving)
+}
+
+/// Resolve against the last drawn geometry. Never select a cut wall.
+pub fn Drape.pick(d:Drape,g:bm_coast.Grid,p:bm_folio.Point)->Option<u64> {d.hit.cell(g,p)}
