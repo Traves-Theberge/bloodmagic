@@ -159,6 +159,38 @@ Use `history.track("CAM-202")` to find an instrument. Pass its index to `history
 
 `bm_plan_history.cascade(bytes)` reads the [bundled Cascade 17 project](../web_project_studio/data/cascade.blueprint.json.gz) into an illustrative ten-stage timeline. For a working example of the function above, supply `cascade_project(bytes, 6)` and `cascade_project(bytes, 9)`. There are 54 unchanged placements and 202 additions. The two project files retain editor data, including view presets. Only share a full project when you intend to share that information.
 
+## Build an interactive comparison in Blood
+
+[Station](../api/bm_history_view.html) places the registered drawing, floor list, equipment inspector, date controls and tour inside a [Board](../api/bm_surface.html). Create the view once, then pass it elapsed seconds and the user's motion preference each frame. The following example takes the compressed Cascade 17 bytes.
+
+```blood
+fn station(raw:[u8]) -> bm_history_view.Station fails {bm_plan_history.Issue} {
+    let h=bm_plan_history.cascade(raw)?
+    let view=bm_history_view.Station.new(move h,100)?
+    let _=view.model.dates(7,9)
+    let _=view.model.find("CAM-202")
+    view.model.style.view=.Change
+    view.model.separation=0.32
+    move view
+}
+
+fn show(mut view:bm_history_view.Station,mut board:bm_surface.Board,
+        now:f64,reduced:bool) {
+    let _=view.tick(now,reduced)
+    let area=board.bounds()
+    board.begin()
+    view.draw(mut board,area)
+}
+```
+
+For your own series, pass the result of `Registration.finish()` to `Station.new`. Reserve eight consecutive board target IDs, starting at 100 in this example. Draw into the same rectangle you show on screen. Pass pointer events in canvas pixels to `view.pointer(board, event)`, and route wheel events to `view.wheel(event)`. Pass keys and focus changes to `view.key(name, shift)` and `view.tab(board, back)`. The return value tells the host whether the component handled the event. Read `view.announcement()` after navigation. Call `view.cancel()` on resize or loss of focus.
+
+- **Play tour** or **T** starts the walkthrough. Space pauses it, Left and Right change steps and Escape restores the prior comparison. Direct manipulation keeps the current tour view.
+- Select the tag above the equipment drawing or press **G** to search by tag, type or zone. Left and Right move between result pages. Enter opens an exact tag or the first result on the page. Press Escape to cancel. If the host supplies mobile text input, enable it when `view.searching()` is true and forward commits to `view.append_search(text)`.
+- **Play** advances date B. The date buttons choose A and B. Drag on the timeline to set B, or hold Shift to set A. Brackets step B.
+- **Wipe**, **Change** and **Model** use the same camera. **Plan** isolates one storey. **F** reframes it. Drag the enlarged equipment view to rotate it independently.
+- For a smaller integration use `Model.camera`, `Model.draw` and `Model.pick`. [WireDetail](../api/bm_blueprint_view.html) draws a single placement at a fitted or fixed scale. The `Interval` and `Track` controls also work with numeric observations. Give missing values as `.None` to leave a gap.
+
 ## Rebuild and verify
 
 Run the following from the repository root. The source cache should live outside the checkout. The first two commands fetch the [USGS elevation archive](https://pubs.usgs.gov/of/2008/1169/downloads/MSH_DEMs.zip), Earth Search metadata and the required Sentinel byte ranges. They require Node 24, curl and unzip. The browser checks use the [temporary Playwright installation](industrial-components.md).
@@ -167,7 +199,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_blueprint_view --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
