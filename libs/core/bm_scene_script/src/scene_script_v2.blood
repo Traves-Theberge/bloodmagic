@@ -1,0 +1,1050 @@
+// SPDX-License-Identifier: MIT
+namespace bm_scene_script
+
+/// Canonical schema identifier emitted by `render_continuity_audit_json`.
+pub const CONTINUITY_AUDIT_SCHEMA_VERSION: str = "bm.scene_script.continuity_audit.v2"
+/// Maximum number of camera shots allowed in a `CameraSequence`.
+pub const MAX_SHOTS: u64 = 128u64
+/// Maximum byte length allowed for a shot identifier.
+pub const MAX_SHOT_ID_BYTES: u64 = 64u64
+/// Maximum byte length allowed for a sequence label.
+pub const MAX_SEQUENCE_LABEL_BYTES: u64 = 128u64
+/// Maximum allowed absolute frame index in a `CameraSequence`.
+pub const MAX_SEQUENCE_FRAME: u64 = 10000000u64
+/// Exclusive lower bound for shot vertical field of view in degrees.
+pub const SHOT_MIN_FOV_DEG: f64 = 5.0f64
+/// Exclusive upper bound for shot vertical field of view in degrees.
+pub const SHOT_MAX_FOV_DEG: f64 = 160.0f64
+/// Maximum absolute world coordinate accepted by v2 continuity validation.
+pub const MAX_CONTINUITY_COORD: f64 = 1.0e6f64
+/// Default maximum view-direction angle change across a cut in degrees.
+pub const DEFAULT_MAX_JUMP_ANGLE_DEG: f64 = 45.0f64
+/// Default maximum vertical FOV change across a cut in degrees.
+pub const DEFAULT_MAX_FOV_DELTA_DEG: f64 = 15.0f64
+/// Default maximum focal-target snap distance across a cut in world units.
+pub const DEFAULT_MAX_TARGET_JUMP: f64 = 2.0f64
+/// Default minimum camera-eye clearance above `ground_y` in world units.
+pub const DEFAULT_MIN_GROUND_CLEARANCE: f64 = 0.05f64
+/// Default signed-distance epsilon around the action line in world units.
+pub const DEFAULT_ACTION_LINE_EPS: f64 = 0.05f64
+
+priv const V2_RAD_TO_DEG: f64 = 57.2957795130823208768f64
+priv const V2_EPS: f64 = 1.0e-9f64
+priv const V2_MAX_FORMAT_MAG: f64 = 1.0e11f64
+priv const V2_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const V2_FNV64_PRIME: u64 = 0x100000001b3u64
+priv const V2_AUDIT_DOMAIN: str = "bm.scene_script.continuity_audit.v2"
+
+priv const V2_B_BS: u8 = 8u8
+priv const V2_B_TAB: u8 = 9u8
+priv const V2_B_LF: u8 = 10u8
+priv const V2_B_FF: u8 = 12u8
+priv const V2_B_CR: u8 = 13u8
+priv const V2_B_SPACE: u8 = 32u8
+priv const V2_B_DQUOTE: u8 = 34u8
+priv const V2_B_SQUOTE: u8 = 39u8
+priv const V2_B_LPAREN: u8 = 40u8
+priv const V2_B_RPAREN: u8 = 41u8
+priv const V2_B_COMMA: u8 = 44u8
+priv const V2_B_MINUS: u8 = 45u8
+priv const V2_B_DOT: u8 = 46u8
+priv const V2_B_SLASH: u8 = 47u8
+priv const V2_B_ZERO: u8 = 48u8
+priv const V2_B_COLON: u8 = 58u8
+priv const V2_B_SEMI: u8 = 59u8
+priv const V2_B_LT: u8 = 60u8
+priv const V2_B_EQ: u8 = 61u8
+priv const V2_B_GT: u8 = 62u8
+priv const V2_B_UPPER_A: u8 = 65u8
+priv const V2_B_UPPER_Z: u8 = 90u8
+priv const V2_B_LBRACKET: u8 = 91u8
+priv const V2_B_BACKSLASH: u8 = 92u8
+priv const V2_B_RBRACKET: u8 = 93u8
+priv const V2_B_LOWER_A: u8 = 97u8
+priv const V2_B_LOWER_Z: u8 = 122u8
+priv const V2_B_LBRACE: u8 = 123u8
+priv const V2_B_RBRACE: u8 = 125u8
+priv const V2_B_DEL: u8 = 127u8
+
+/// Fail-closed error returned by multi-shot continuity validation, auditing, and JSON emission.
+@derive(Copy, Eq, Show)
+pub enum ContinuityError {
+    EmptySequence,
+    TooManyShots,
+    NonFiniteValue,
+    OutOfBounds,
+    InvalidFov,
+    DegenerateLookAt,
+    DegenerateActionLine,
+    InvalidFrameSpan,
+    TimelineOverlap,
+    TimelineGap,
+    InvalidShotId,
+    DuplicateShotId,
+    InvalidLabel,
+    InvalidThreshold,
+    ControlByteRejected,
+    HostPathRejected,
+    InvalidUtf8,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn ContinuityError.label(err: ContinuityError) -> str {
+    match err {
+        .EmptySequence => "empty_sequence",
+        .TooManyShots => "too_many_shots",
+        .NonFiniteValue => "non_finite_value",
+        .OutOfBounds => "out_of_bounds",
+        .InvalidFov => "invalid_fov",
+        .DegenerateLookAt => "degenerate_look_at",
+        .DegenerateActionLine => "degenerate_action_line",
+        .InvalidFrameSpan => "invalid_frame_span",
+        .TimelineOverlap => "timeline_overlap",
+        .TimelineGap => "timeline_gap",
+        .InvalidShotId => "invalid_shot_id",
+        .DuplicateShotId => "duplicate_shot_id",
+        .InvalidLabel => "invalid_label",
+        .InvalidThreshold => "invalid_threshold",
+        .ControlByteRejected => "control_byte_rejected",
+        .HostPathRejected => "host_path_rejected",
+        .InvalidUtf8 => "invalid_utf8",
+    }
+}
+
+/// Transition style entering a `CameraShot` from the preceding shot.
+@derive(Copy, Eq, Show)
+pub enum CutType {
+    Hard,
+    Dissolve,
+    MatchCut,
+}
+
+/// Returns a stable snake_case identifier for `cut`.
+pub fn CutType.label(cut: CutType) -> str {
+    match cut {
+        .Hard => "hard",
+        .Dissolve => "dissolve",
+        .MatchCut => "match_cut",
+    }
+}
+
+/// Kind of continuity or contact defect flagged by `audit_camera_cut_continuity`.
+@derive(Copy, Eq, Show)
+pub enum ContinuityFindingKind {
+    JumpAngle,
+    FovSpike,
+    TargetSnap,
+    GroundPenetration,
+    CrossingTheLine,
+}
+
+/// Returns a stable snake_case identifier for `kind`.
+pub fn ContinuityFindingKind.label(kind: ContinuityFindingKind) -> str {
+    match kind {
+        .JumpAngle => "jump_angle",
+        .FovSpike => "fov_spike",
+        .TargetSnap => "target_snap",
+        .GroundPenetration => "ground_penetration",
+        .CrossingTheLine => "crossing_the_line",
+    }
+}
+
+/// Single shot spanning half-open frames `[start_frame, end_frame)` with start/end camera poses.
+pub struct CameraShot {
+    pub id: str,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub start_eye: Vec3,
+    pub end_eye: Vec3,
+    pub start_target: Vec3,
+    pub end_target: Vec3,
+    pub fov_deg: f64,
+    pub cut_type: CutType,
+    pub line_flip_motivated: bool,
+}
+
+/// Constructs a static `CameraShot` where start and end eye/target poses match.
+pub fn CameraShot.static_shot(
+    move id: str,
+    start_frame: u64,
+    end_frame: u64,
+    eye: Vec3,
+    target: Vec3,
+    fov_deg: f64,
+    cut_type: CutType,
+    line_flip_motivated: bool,
+) -> CameraShot {
+    CameraShot {
+        id: move id,
+        start_frame: start_frame,
+        end_frame: end_frame,
+        start_eye: eye,
+        end_eye: eye,
+        start_target: target,
+        end_target: target,
+        fov_deg: fov_deg,
+        cut_type: cut_type,
+        line_flip_motivated: line_flip_motivated,
+    }
+}
+
+/// Ordered multi-shot camera sequence with a ground plane and horizontal 180-degree action axis.
+pub struct CameraSequence {
+    pub label: str,
+    pub ground_y: f64,
+    pub action_origin: Vec3,
+    pub action_axis: Vec3,
+    pub shots: Vec<CameraShot>,
+}
+
+/// Constructs a validated `CameraSequence` with an explicit ground plane and horizontal action axis.
+pub fn CameraSequence.new(
+    move label: str,
+    ground_y: f64,
+    action_origin: Vec3,
+    action_axis: Vec3,
+    move shots: Vec<CameraShot>,
+) -> Result<CameraSequence, ContinuityError> {
+    let seq = CameraSequence {
+        label: move label,
+        ground_y: ground_y,
+        action_origin: action_origin,
+        action_axis: action_axis,
+        shots: move shots,
+    }
+    validate_camera_sequence(seq)?
+    .Ok(move seq)
+}
+
+/// Threshold configuration for `audit_camera_cut_continuity`.
+@derive(Copy, Show)
+pub struct ContinuityThresholds {
+    pub max_jump_angle_deg: f64,
+    pub max_fov_delta_deg: f64,
+    pub max_target_jump: f64,
+    pub min_ground_clearance: f64,
+    pub action_line_eps: f64,
+}
+
+/// Returns the default continuity audit thresholds.
+pub fn ContinuityThresholds.default() -> ContinuityThresholds {
+    ContinuityThresholds {
+        max_jump_angle_deg: DEFAULT_MAX_JUMP_ANGLE_DEG,
+        max_fov_delta_deg: DEFAULT_MAX_FOV_DELTA_DEG,
+        max_target_jump: DEFAULT_MAX_TARGET_JUMP,
+        min_ground_clearance: DEFAULT_MIN_GROUND_CLEARANCE,
+        action_line_eps: DEFAULT_ACTION_LINE_EPS,
+    }
+}
+
+/// Single continuity or ground-contact finding anchored to a shot index and frame.
+pub struct ContinuityFinding {
+    pub shot_index: u64,
+    pub frame: u64,
+    pub shot_id: str,
+    pub kind: ContinuityFindingKind,
+    pub cut_type: CutType,
+    pub measured: f64,
+    pub threshold: f64,
+}
+
+/// Compact shot metadata carried into the deterministic audit receipt.
+pub struct AuditedShotSummary {
+    pub index: u64,
+    pub id: str,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub start_eye: Vec3,
+    pub end_eye: Vec3,
+    pub start_target: Vec3,
+    pub end_target: Vec3,
+    pub fov_deg: f64,
+    pub cut_type: CutType,
+    pub line_flip_motivated: bool,
+}
+
+/// Deterministic multi-shot camera-cut continuity and ground-contact audit result.
+pub struct ContinuityAudit {
+    pub sequence_label: str,
+    pub ground_y: f64,
+    pub shot_count: u64,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub total_frames: u64,
+    pub shots: Vec<AuditedShotSummary>,
+    pub findings: Vec<ContinuityFinding>,
+    pub passed: bool,
+}
+
+priv fn v2_norm_f64(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn v2_kind_rank(kind: ContinuityFindingKind) -> u64 {
+    match kind {
+        .JumpAngle => 0u64,
+        .FovSpike => 1u64,
+        .TargetSnap => 2u64,
+        .GroundPenetration => 3u64,
+        .CrossingTheLine => 4u64,
+    }
+}
+
+priv fn v2_bytes_to_str(b: std.bytes.Bytes) -> Result<str, ContinuityError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn v2_is_ascii_alpha(b: u8) -> bool {
+    (b >= V2_B_UPPER_A && b <= V2_B_UPPER_Z) || (b >= V2_B_LOWER_A && b <= V2_B_LOWER_Z)
+}
+
+priv fn v2_ascii_lower(b: u8) -> u8 {
+    if b >= V2_B_UPPER_A && b <= V2_B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn v2_starts_with_ci(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if v2_ascii_lower(s.byte(pos + i)) != v2_ascii_lower(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_is_path_boundary(b: u8) -> bool {
+    b <= V2_B_SPACE
+        || b == V2_B_DEL
+        || b == V2_B_DQUOTE
+        || b == V2_B_SQUOTE
+        || b == V2_B_LPAREN
+        || b == V2_B_RPAREN
+        || b == V2_B_LBRACKET
+        || b == V2_B_RBRACKET
+        || b == V2_B_LBRACE
+        || b == V2_B_RBRACE
+        || b == V2_B_LT
+        || b == V2_B_GT
+        || b == V2_B_COMMA
+        || b == V2_B_SEMI
+        || b == V2_B_EQ
+        || b == V2_B_COLON
+}
+
+priv fn v2_is_path_end(b: u8) -> bool {
+    b <= V2_B_SPACE
+        || b == V2_B_DEL
+        || b == V2_B_DQUOTE
+        || b == V2_B_SQUOTE
+        || b == V2_B_LPAREN
+        || b == V2_B_RPAREN
+        || b == V2_B_LBRACKET
+        || b == V2_B_RBRACKET
+        || b == V2_B_LBRACE
+        || b == V2_B_RBRACE
+        || b == V2_B_LT
+        || b == V2_B_GT
+        || b == V2_B_COMMA
+        || b == V2_B_SEMI
+}
+
+priv fn v2_has_posix_host_prefix(s: str, pos: u64) -> bool {
+    if pos >= s.len() || s.byte(pos) != V2_B_SLASH {
+        return false
+    }
+    if v2_starts_with_ci(s, pos, "/users/")
+        || v2_starts_with_ci(s, pos, "/home/")
+        || v2_starts_with_ci(s, pos, "/private/")
+        || v2_starts_with_ci(s, pos, "/tmp/")
+        || v2_starts_with_ci(s, pos, "/var/")
+        || v2_starts_with_ci(s, pos, "/etc/")
+        || v2_starts_with_ci(s, pos, "/opt/")
+        || v2_starts_with_ci(s, pos, "/root/")
+        || v2_starts_with_ci(s, pos, "/volumes/")
+        || v2_starts_with_ci(s, pos, "/system/")
+        || v2_starts_with_ci(s, pos, "/library/")
+        || v2_starts_with_ci(s, pos, "/applications/")
+    {
+        return true
+    }
+    // Reject any absolute POSIX path with at least two slash-delimited segments.
+    let i = pos + 1u64
+    let seg_len = 0u64
+    while i < s.len() && !v2_is_path_end(s.byte(i)) {
+        if s.byte(i) == V2_B_SLASH {
+            return seg_len > 0u64
+        }
+        seg_len += 1u64
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2_contains_host_path(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let prev_ok = i == 0u64 || v2_is_path_boundary(s.byte(i - 1u64))
+        if !prev_ok {
+            continue
+        }
+        if v2_starts_with_ci(s, i, "file://") {
+            return true
+        }
+        if i + 2u64 < n
+            && v2_is_ascii_alpha(s.byte(i))
+            && s.byte(i + 1u64) == V2_B_COLON
+            && (s.byte(i + 2u64) == V2_B_BACKSLASH || s.byte(i + 2u64) == V2_B_SLASH)
+        {
+            return true
+        }
+        if i + 2u64 < n
+            && s.byte(i) == V2_B_BACKSLASH
+            && s.byte(i + 1u64) == V2_B_BACKSLASH
+            && !v2_is_path_end(s.byte(i + 2u64))
+        {
+            return true
+        }
+        if v2_has_posix_host_prefix(s, i) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v2_contains_control_byte(s: str) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b < V2_B_SPACE || b == V2_B_DEL {
+            return true
+        }
+        if b == 0xc2u8 && i + 1u64 < n && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8 {
+            return true
+        }
+        if b == 0xe2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 && (s.byte(i + 2u64) == 0xa8u8 || s.byte(i + 2u64) == 0xa9u8) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2_validate_safe_text(s: str) -> Result<(), ContinuityError> {
+    if v2_contains_control_byte(s) {
+        return .Err(.ControlByteRejected)
+    }
+    if v2_contains_host_path(s) {
+        return .Err(.HostPathRejected)
+    }
+    .Ok(())
+}
+
+priv fn v2_validate_f64_bound(v: f64, limit: f64) -> Result<(), ContinuityError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteValue)
+    }
+    if std.f64.abs(v) > limit {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(())
+}
+
+priv fn v2_validate_vec3_bound(v: Vec3) -> Result<(), ContinuityError> {
+    v2_validate_f64_bound(v.x, MAX_CONTINUITY_COORD)?;
+    v2_validate_f64_bound(v.y, MAX_CONTINUITY_COORD)?;
+    v2_validate_f64_bound(v.z, MAX_CONTINUITY_COORD)?;
+    .Ok(())
+}
+
+priv fn v2_validate_pose(eye: Vec3, target: Vec3, fov_deg: f64) -> Result<(), ContinuityError> {
+    v2_validate_vec3_bound(eye)?;
+    v2_validate_vec3_bound(target)?;
+    if !std.f64.is_finite(fov_deg) {
+        return .Err(.NonFiniteValue)
+    }
+    if fov_deg <= SHOT_MIN_FOV_DEG || fov_deg >= SHOT_MAX_FOV_DEG {
+        return .Err(.InvalidFov)
+    }
+    if Vec3.length(Vec3.sub(target, eye)) <= V2_EPS {
+        return .Err(.DegenerateLookAt)
+    }
+    .Ok(())
+}
+
+/// Validates threshold finiteness and range bounds.
+pub fn validate_continuity_thresholds(t: ContinuityThresholds) -> Result<(), ContinuityError> {
+    if !std.f64.is_finite(t.max_jump_angle_deg)
+        || !std.f64.is_finite(t.max_fov_delta_deg)
+        || !std.f64.is_finite(t.max_target_jump)
+        || !std.f64.is_finite(t.min_ground_clearance)
+        || !std.f64.is_finite(t.action_line_eps)
+    {
+        return .Err(.NonFiniteValue)
+    }
+    if t.max_jump_angle_deg <= 0.0f64 || t.max_jump_angle_deg > 180.0f64 {
+        return .Err(.InvalidThreshold)
+    }
+    if t.max_fov_delta_deg < 0.0f64 || t.max_fov_delta_deg > (SHOT_MAX_FOV_DEG - SHOT_MIN_FOV_DEG) {
+        return .Err(.InvalidThreshold)
+    }
+    if t.max_target_jump < 0.0f64 || t.max_target_jump > MAX_CONTINUITY_COORD {
+        return .Err(.InvalidThreshold)
+    }
+    if t.min_ground_clearance < 0.0f64 || t.min_ground_clearance > MAX_CONTINUITY_COORD {
+        return .Err(.InvalidThreshold)
+    }
+    if t.action_line_eps < 0.0f64 || t.action_line_eps > MAX_CONTINUITY_COORD {
+        return .Err(.InvalidThreshold)
+    }
+    .Ok(())
+}
+
+/// Validates shot count, safe text, IDs, finiteness, bounds, poses, action axis, and contiguous timeline.
+pub fn validate_camera_sequence(seq: CameraSequence) -> Result<(), ContinuityError> {
+    if seq.label.len() > MAX_SEQUENCE_LABEL_BYTES {
+        return .Err(.InvalidLabel)
+    }
+    v2_validate_safe_text(seq.label)?;
+    v2_validate_f64_bound(seq.ground_y, MAX_CONTINUITY_COORD)?;
+    v2_validate_vec3_bound(seq.action_origin)?;
+    v2_validate_vec3_bound(seq.action_axis)?;
+    let axis_len = std.f64.sqrt(seq.action_axis.x * seq.action_axis.x + seq.action_axis.z * seq.action_axis.z)
+    if !std.f64.is_finite(axis_len) || axis_len <= V2_EPS {
+        return .Err(.DegenerateActionLine)
+    }
+
+    let n = seq.shots.len()
+    if n == 0u64 {
+        return .Err(.EmptySequence)
+    }
+    if n > MAX_SHOTS {
+        return .Err(.TooManyShots)
+    }
+
+    for i in 0u64..n {
+        let shot = seq.shots[i]
+        if shot.id.len() == 0u64 || shot.id.len() > MAX_SHOT_ID_BYTES {
+            return .Err(.InvalidShotId)
+        }
+        v2_validate_safe_text(shot.id)?;
+        for j in 0u64..i {
+            if seq.shots[j].id == shot.id {
+                return .Err(.DuplicateShotId)
+            }
+        }
+        if shot.start_frame >= shot.end_frame {
+            return .Err(.InvalidFrameSpan)
+        }
+        if shot.end_frame > MAX_SEQUENCE_FRAME {
+            return .Err(.OutOfBounds)
+        }
+        if i > 0u64 {
+            let prev_end = seq.shots[i - 1u64].end_frame
+            if shot.start_frame < prev_end {
+                return .Err(.TimelineOverlap)
+            }
+            if shot.start_frame > prev_end {
+                return .Err(.TimelineGap)
+            }
+        }
+        v2_validate_pose(shot.start_eye, shot.start_target, shot.fov_deg)?;
+        v2_validate_pose(shot.end_eye, shot.end_target, shot.fov_deg)?;
+    }
+    .Ok(())
+}
+
+priv fn v2_angle_between_deg(a: Vec3, b: Vec3) -> f64 {
+    let ua = Vec3.normalize(a)
+    let ub = Vec3.normalize(b)
+    let cross_len = Vec3.length(Vec3.cross(ua, ub))
+    let dot_val = Vec3.dot(ua, ub)
+    std.f64.atan2(cross_len, dot_val) * V2_RAD_TO_DEG
+}
+
+priv fn v2_line_side(origin: Vec3, unit_axis: Vec3, eye: Vec3) -> f64 {
+    let dx = eye.x - origin.x
+    let dz = eye.z - origin.z
+    dx * unit_axis.z - dz * unit_axis.x
+}
+
+priv fn v2_finding_precedes(a: ContinuityFinding, b: ContinuityFinding) -> bool {
+    if a.shot_index != b.shot_index {
+        return a.shot_index < b.shot_index
+    }
+    let ra = v2_kind_rank(a.kind)
+    let rb = v2_kind_rank(b.kind)
+    if ra != rb {
+        return ra < rb
+    }
+    a.frame < b.frame
+}
+
+priv fn v2_sorted_findings(findings: Vec<ContinuityFinding>) -> Vec<ContinuityFinding> {
+    let n = findings.len()
+    let used: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n {
+        used.push(false)
+    }
+    let out: Vec<ContinuityFinding> = Vec.with_capacity<ContinuityFinding>(n)
+    for _step in 0u64..n {
+        let best = n
+        for i in 0u64..n {
+            if used[i] {
+                continue
+            }
+            if best == n || v2_finding_precedes(findings[i], findings[best]) {
+                best = i
+            }
+        }
+        used[best] = true
+        let f = findings[best]
+        out.push(ContinuityFinding {
+            shot_index: f.shot_index,
+            frame: f.frame,
+            shot_id: f.shot_id.clone(),
+            kind: f.kind,
+            cut_type: f.cut_type,
+            measured: f.measured,
+            threshold: f.threshold,
+        })
+    }
+    move out
+}
+
+/// Audits a multi-shot camera sequence for jump angles, FOV spikes, target snaps, ground penetrations, and unmotivated line flips.
+pub fn audit_camera_cut_continuity(
+    seq: CameraSequence,
+    thresholds: ContinuityThresholds,
+) -> Result<ContinuityAudit, ContinuityError> {
+    validate_camera_sequence(seq)?;
+    validate_continuity_thresholds(thresholds)?;
+
+    let axis_len = std.f64.sqrt(seq.action_axis.x * seq.action_axis.x + seq.action_axis.z * seq.action_axis.z)
+    let unit_axis = Vec3.new(seq.action_axis.x / axis_len, 0.0f64, seq.action_axis.z / axis_len)
+
+    let n = seq.shots.len()
+    let summaries: Vec<AuditedShotSummary> = Vec.with_capacity<AuditedShotSummary>(n)
+    let findings: Vec<ContinuityFinding> = []
+
+    for i in 0u64..n {
+        let shot = seq.shots[i]
+        summaries.push(AuditedShotSummary {
+            index: i,
+            id: shot.id.clone(),
+            start_frame: shot.start_frame,
+            end_frame: shot.end_frame,
+            start_eye: shot.start_eye,
+            end_eye: shot.end_eye,
+            start_target: shot.start_target,
+            end_target: shot.end_target,
+            fov_deg: shot.fov_deg,
+            cut_type: shot.cut_type,
+            line_flip_motivated: shot.line_flip_motivated,
+        })
+
+        if i > 0u64 {
+            let prev = seq.shots[i - 1u64]
+            let prev_fwd = Vec3.sub(prev.end_target, prev.end_eye)
+            let cur_fwd = Vec3.sub(shot.start_target, shot.start_eye)
+            let angle_deg = v2_angle_between_deg(prev_fwd, cur_fwd)
+            if angle_deg > thresholds.max_jump_angle_deg {
+                findings.push(ContinuityFinding {
+                    shot_index: i,
+                    frame: shot.start_frame,
+                    shot_id: shot.id.clone(),
+                    kind: .JumpAngle,
+                    cut_type: shot.cut_type,
+                    measured: angle_deg,
+                    threshold: thresholds.max_jump_angle_deg,
+                })
+            }
+
+            let fov_delta = std.f64.abs(shot.fov_deg - prev.fov_deg)
+            if fov_delta > thresholds.max_fov_delta_deg {
+                findings.push(ContinuityFinding {
+                    shot_index: i,
+                    frame: shot.start_frame,
+                    shot_id: shot.id.clone(),
+                    kind: .FovSpike,
+                    cut_type: shot.cut_type,
+                    measured: fov_delta,
+                    threshold: thresholds.max_fov_delta_deg,
+                })
+            }
+
+            let target_jump = Vec3.length(Vec3.sub(shot.start_target, prev.end_target))
+            if target_jump > thresholds.max_target_jump {
+                findings.push(ContinuityFinding {
+                    shot_index: i,
+                    frame: shot.start_frame,
+                    shot_id: shot.id.clone(),
+                    kind: .TargetSnap,
+                    cut_type: shot.cut_type,
+                    measured: target_jump,
+                    threshold: thresholds.max_target_jump,
+                })
+            }
+
+            let s0 = v2_line_side(seq.action_origin, unit_axis, prev.end_eye)
+            let s1 = v2_line_side(seq.action_origin, unit_axis, shot.start_eye)
+            if std.f64.abs(s0) > thresholds.action_line_eps
+                && std.f64.abs(s1) > thresholds.action_line_eps
+                && (s0 * s1) < 0.0f64
+                && !shot.line_flip_motivated
+            {
+                findings.push(ContinuityFinding {
+                    shot_index: i,
+                    frame: shot.start_frame,
+                    shot_id: shot.id.clone(),
+                    kind: .CrossingTheLine,
+                    cut_type: shot.cut_type,
+                    measured: std.f64.abs(s1 - s0),
+                    threshold: thresholds.action_line_eps,
+                })
+            }
+        }
+
+        let min_eye_y = std.f64.min(shot.start_eye.y, shot.end_eye.y)
+        let clearance = min_eye_y - seq.ground_y
+        if clearance < thresholds.min_ground_clearance {
+            let pen_frame = if shot.start_eye.y <= shot.end_eye.y { shot.start_frame } else { shot.end_frame }
+            findings.push(ContinuityFinding {
+                shot_index: i,
+                frame: pen_frame,
+                shot_id: shot.id.clone(),
+                kind: .GroundPenetration,
+                cut_type: shot.cut_type,
+                measured: clearance,
+                threshold: thresholds.min_ground_clearance,
+            })
+        }
+    }
+
+    let sorted = v2_sorted_findings(findings)
+    let first_start = seq.shots[0u64].start_frame
+    let last_end = seq.shots[n - 1u64].end_frame
+    let passed = sorted.len() == 0u64
+
+    .Ok(ContinuityAudit {
+        sequence_label: seq.label.clone(),
+        ground_y: seq.ground_y,
+        shot_count: n,
+        start_frame: first_start,
+        end_frame: last_end,
+        total_frames: last_end - first_start,
+        shots: move summaries,
+        findings: move sorted,
+        passed: passed,
+    })
+}
+
+priv fn v2_push_u4_escape(mut out: std.bytes.Bytes, code: u8) {
+    out.push_str("\\u00")
+    out.push_hex(code.to_u64(), 2u64, .Lower)
+}
+
+priv fn v2_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(V2_B_DQUOTE)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == V2_B_DQUOTE {
+            out.push_str("\\\"")
+        } else if b == V2_B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if b == V2_B_BS {
+            out.push_str("\\b")
+        } else if b == V2_B_TAB {
+            out.push_str("\\t")
+        } else if b == V2_B_LF {
+            out.push_str("\\n")
+        } else if b == V2_B_FF {
+            out.push_str("\\f")
+        } else if b == V2_B_CR {
+            out.push_str("\\r")
+        } else if b < V2_B_SPACE || b == V2_B_DEL {
+            v2_push_u4_escape(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(V2_B_DQUOTE)
+}
+
+priv fn v2_pow10_u64(exp: u64) -> u64 {
+    let acc = 1u64
+    for _i in 0u64..exp {
+        acc *= 10u64
+    }
+    acc
+}
+
+priv fn v2_push_fixed_f64(mut out: std.bytes.Bytes, val: f64, precision: u64) -> Result<(), ContinuityError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteValue)
+    }
+    let ax = std.f64.abs(val)
+    if ax > V2_MAX_FORMAT_MAG {
+        return .Err(.OutOfBounds)
+    }
+    let scale = v2_pow10_u64(precision)
+    let scaled = std.f64.round(ax * scale.to_f64()).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(V2_B_ZERO)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(V2_B_MINUS)
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    out.push_u64(whole)
+    if precision == 0u64 || frac == 0u64 {
+        return .Ok(())
+    }
+    let tmp = frac
+    let last_nonzero = for idx in 0u64..precision {
+        if (tmp % 10u64) != 0u64 {
+            break precision - idx
+        }
+        tmp /= 10u64
+    } else {
+        0u64
+    }
+    out.push_byte(V2_B_DOT)
+    let rem = frac
+    let div = scale / 10u64
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(V2_B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn v2_push_json_vec3(mut out: std.bytes.Bytes, v: Vec3) -> Result<(), ContinuityError> {
+    out.push_str("[")
+    v2_push_fixed_f64(mut out, v.x, 4u64)?;
+    out.push_str(",")
+    v2_push_fixed_f64(mut out, v.y, 4u64)?;
+    out.push_str(",")
+    v2_push_fixed_f64(mut out, v.z, 4u64)?;
+    out.push_str("]")
+    .Ok(())
+}
+
+priv fn v2_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn v2_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn v2_push_u8_bool(mut buf: Vec<u8>, v: bool) {
+    buf.push(if v { 1u8 } else { 0u8 })
+}
+
+priv fn v2_push_lp_str(mut buf: Vec<u8>, s: str) {
+    v2_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn v2_push_digest_f64(mut buf: Vec<u8>, v: f64) -> Result<(), ContinuityError> {
+    if !std.f64.is_finite(v) {
+        return .Err(.NonFiniteValue)
+    }
+    v2_push_u64_be(mut buf, v2_norm_f64(v).to_bits())
+    .Ok(())
+}
+
+priv fn v2_push_digest_vec3(mut buf: Vec<u8>, v: Vec3) -> Result<(), ContinuityError> {
+    v2_push_digest_f64(mut buf, v.x)?;
+    v2_push_digest_f64(mut buf, v.y)?;
+    v2_push_digest_f64(mut buf, v.z)?;
+    .Ok(())
+}
+
+@overflow(wrap)
+priv fn v2_fnv1a64_bytes(data: [u8]) -> u64 {
+    let h = V2_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= V2_FNV64_PRIME
+    }
+    h
+}
+
+priv fn v2_u64_to_hex16(v: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    v2_push_u64_be(mut raw, v)
+    std.enc.hex_str(raw)
+}
+
+priv fn v2_audit_digest_preimage(
+    audit: ContinuityAudit,
+    findings: Vec<ContinuityFinding>,
+) -> Result<Vec<u8>, ContinuityError> {
+    let buf: Vec<u8> = []
+    v2_push_lp_str(mut buf, V2_AUDIT_DOMAIN)
+    v2_push_lp_str(mut buf, audit.sequence_label)
+    v2_push_u8_bool(mut buf, audit.passed)
+    v2_push_digest_f64(mut buf, audit.ground_y)?;
+    v2_push_u64_be(mut buf, audit.shot_count)
+    v2_push_u64_be(mut buf, audit.start_frame)
+    v2_push_u64_be(mut buf, audit.end_frame)
+    v2_push_u64_be(mut buf, audit.total_frames)
+
+    v2_push_u64_be(mut buf, audit.shots.len())
+    for i in 0u64..audit.shots.len() {
+        let s = audit.shots[i]
+        v2_push_u64_be(mut buf, s.index)
+        v2_push_lp_str(mut buf, s.id)
+        v2_push_u64_be(mut buf, s.start_frame)
+        v2_push_u64_be(mut buf, s.end_frame)
+        v2_push_digest_vec3(mut buf, s.start_eye)?;
+        v2_push_digest_vec3(mut buf, s.end_eye)?;
+        v2_push_digest_vec3(mut buf, s.start_target)?;
+        v2_push_digest_vec3(mut buf, s.end_target)?;
+        v2_push_digest_f64(mut buf, s.fov_deg)?;
+        v2_push_lp_str(mut buf, CutType.label(s.cut_type))
+        v2_push_u8_bool(mut buf, s.line_flip_motivated)
+    }
+
+    v2_push_u64_be(mut buf, findings.len())
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        v2_push_u64_be(mut buf, f.shot_index)
+        v2_push_u64_be(mut buf, f.frame)
+        v2_push_lp_str(mut buf, f.shot_id)
+        v2_push_lp_str(mut buf, ContinuityFindingKind.label(f.kind))
+        v2_push_lp_str(mut buf, CutType.label(f.cut_type))
+        v2_push_digest_f64(mut buf, f.measured)?;
+        v2_push_digest_f64(mut buf, f.threshold)?;
+    }
+    .Ok(move buf)
+}
+
+/// Emits a strictly escaped, deterministic JSON continuity audit receipt with SHA-256 and FNV-1a-64 digests, rejecting control bytes and host-path strings.
+pub fn render_continuity_audit_json(audit: ContinuityAudit) -> Result<str, ContinuityError> {
+    if audit.sequence_label.len() > MAX_SEQUENCE_LABEL_BYTES {
+        return .Err(.InvalidLabel)
+    }
+    v2_validate_safe_text(audit.sequence_label)?;
+    for i in 0u64..audit.shots.len() {
+        if audit.shots[i].id.len() == 0u64 || audit.shots[i].id.len() > MAX_SHOT_ID_BYTES {
+            return .Err(.InvalidShotId)
+        }
+        v2_validate_safe_text(audit.shots[i].id)?;
+    }
+    for i in 0u64..audit.findings.len() {
+        if audit.findings[i].shot_id.len() == 0u64 || audit.findings[i].shot_id.len() > MAX_SHOT_ID_BYTES {
+            return .Err(.InvalidShotId)
+        }
+        v2_validate_safe_text(audit.findings[i].shot_id)?;
+    }
+
+    let sorted = v2_sorted_findings(audit.findings)
+    let preimage = v2_audit_digest_preimage(audit, sorted)?
+    let sha256_hex = std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(preimage)))
+    let fnv1a_hex = v2_u64_to_hex16(v2_fnv1a64_bytes(preimage))
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":")
+    v2_push_json_str(mut out, CONTINUITY_AUDIT_SCHEMA_VERSION)
+    out.push_str(",\"sequence_label\":")
+    v2_push_json_str(mut out, audit.sequence_label)
+    out.push_str(",\"passed\":")
+    v2_push_bool(mut out, audit.passed)
+    out.push_str(",\"ground_y\":")
+    v2_push_fixed_f64(mut out, audit.ground_y, 4u64)?;
+    out.push_str(",\"shot_count\":")
+    out.push_u64(audit.shot_count)
+    out.push_str(",\"start_frame\":")
+    out.push_u64(audit.start_frame)
+    out.push_str(",\"end_frame\":")
+    out.push_u64(audit.end_frame)
+    out.push_str(",\"total_frames\":")
+    out.push_u64(audit.total_frames)
+    out.push_str(",\"finding_count\":")
+    out.push_u64(sorted.len())
+    out.push_str(",\"shots\":[")
+    for i in 0u64..audit.shots.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let s = audit.shots[i]
+        out.push_str("{\"index\":")
+        out.push_u64(s.index)
+        out.push_str(",\"id\":")
+        v2_push_json_str(mut out, s.id)
+        out.push_str(",\"start_frame\":")
+        out.push_u64(s.start_frame)
+        out.push_str(",\"end_frame\":")
+        out.push_u64(s.end_frame)
+        out.push_str(",\"start_eye\":")
+        v2_push_json_vec3(mut out, s.start_eye)?;
+        out.push_str(",\"end_eye\":")
+        v2_push_json_vec3(mut out, s.end_eye)?;
+        out.push_str(",\"start_target\":")
+        v2_push_json_vec3(mut out, s.start_target)?;
+        out.push_str(",\"end_target\":")
+        v2_push_json_vec3(mut out, s.end_target)?;
+        out.push_str(",\"fov_deg\":")
+        v2_push_fixed_f64(mut out, s.fov_deg, 4u64)?;
+        out.push_str(",\"cut_type\":")
+        v2_push_json_str(mut out, CutType.label(s.cut_type))
+        out.push_str(",\"line_flip_motivated\":")
+        v2_push_bool(mut out, s.line_flip_motivated)
+        out.push_str("}")
+    }
+    out.push_str("],\"findings\":[")
+    for i in 0u64..sorted.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let f = sorted[i]
+        out.push_str("{\"shot_index\":")
+        out.push_u64(f.shot_index)
+        out.push_str(",\"frame\":")
+        out.push_u64(f.frame)
+        out.push_str(",\"shot_id\":")
+        v2_push_json_str(mut out, f.shot_id)
+        out.push_str(",\"kind\":")
+        v2_push_json_str(mut out, ContinuityFindingKind.label(f.kind))
+        out.push_str(",\"cut_type\":")
+        v2_push_json_str(mut out, CutType.label(f.cut_type))
+        out.push_str(",\"measured\":")
+        v2_push_fixed_f64(mut out, f.measured, 4u64)?;
+        out.push_str(",\"threshold\":")
+        v2_push_fixed_f64(mut out, f.threshold, 4u64)?;
+        out.push_str("}")
+    }
+    out.push_str("],\"digest_sha256\":")
+    v2_push_json_str(mut out, sha256_hex)
+    out.push_str(",\"digest_fnv1a64\":")
+    v2_push_json_str(mut out, fnv1a_hex)
+    out.push_str("}")
+    v2_bytes_to_str(out)
+}

@@ -145,7 +145,12 @@ uint64_t bm_device_current_allocated_size(uint64_t device) {
 int32_t bm_device_supports_residency_sets(uint64_t device) {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)device;
     if (dev == nil) return 0;
-    return [dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)] ? 1 : 0;
+    if (![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return 0;
+    // An older or virtual GPU has the method and still returns no set.
+    @autoreleasepool {
+        id<MTLResidencySet> set = [dev newResidencySetWithDescriptor:[[MTLResidencySetDescriptor alloc] init] error:nil];
+        return set != nil ? 1 : 0;
+    }
 }
 
 static MTLResourceOptions bm_storage_options(uint32_t storage) {

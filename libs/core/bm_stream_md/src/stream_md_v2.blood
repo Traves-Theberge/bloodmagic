@@ -1,0 +1,1586 @@
+// SPDX-License-Identifier: MIT
+namespace bm_stream_md
+
+/// Canonical schema version emitted by `render_md_v2_receipt_json`.
+pub const MD_V2_SCHEMA_VERSION: str = "bm.stream_md.v2"
+/// Default maximum byte length accepted for a fenced code block body.
+pub const DEFAULT_V2_MAX_CODE_BYTES: u64 = 16384u64
+/// Default maximum byte length kept for a sanitized fenced code language tag.
+pub const DEFAULT_V2_MAX_LANG_BYTES: u64 = 32u64
+/// Default maximum column count allowed in a GFM table.
+pub const DEFAULT_V2_MAX_TABLE_COLS: u64 = 16u64
+/// Default maximum body row count allowed in a GFM table.
+pub const DEFAULT_V2_MAX_TABLE_ROWS: u64 = 128u64
+/// Default maximum byte length allowed in a single GFM table cell.
+pub const DEFAULT_V2_MAX_TABLE_CELL_BYTES: u64 = 512u64
+/// Default maximum heading entries allowed in v2 TOC extraction.
+pub const DEFAULT_V2_MAX_HEADINGS: u64 = 256u64
+/// Default maximum blocks accepted by `audit_and_sanitize_md_v2`.
+pub const DEFAULT_V2_MAX_BLOCKS: u64 = 4096u64
+/// Default maximum output bytes emitted by `audit_and_sanitize_md_v2`.
+pub const DEFAULT_V2_MAX_OUTPUT_BYTES: u64 = 1048576u64
+
+priv const V2_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const V2_FNV64_PRIME: u64 = 0x100000001b3u64
+
+priv const V2_B_TAB: u8 = 9u8
+priv const V2_B_LF: u8 = 10u8
+priv const V2_B_CR: u8 = 13u8
+priv const V2_B_SPACE: u8 = 32u8
+priv const V2_B_DQUOTE: u8 = 34u8
+priv const V2_B_HASH: u8 = 35u8
+priv const V2_B_PCT: u8 = 37u8
+priv const V2_B_AMP: u8 = 38u8
+priv const V2_B_SQUOTE: u8 = 39u8
+priv const V2_B_LPAREN: u8 = 40u8
+priv const V2_B_RPAREN: u8 = 41u8
+priv const V2_B_PLUS: u8 = 43u8
+priv const V2_B_MINUS: u8 = 45u8
+priv const V2_B_DOT: u8 = 46u8
+priv const V2_B_SLASH: u8 = 47u8
+priv const V2_B_ZERO: u8 = 48u8
+priv const V2_B_NINE: u8 = 57u8
+priv const V2_B_COLON: u8 = 58u8
+priv const V2_B_SEMI: u8 = 59u8
+priv const V2_B_LT: u8 = 60u8
+priv const V2_B_EQ: u8 = 61u8
+priv const V2_B_GT: u8 = 62u8
+priv const V2_B_QUEST: u8 = 63u8
+priv const V2_B_AT: u8 = 64u8
+priv const V2_B_UPPER_A: u8 = 65u8
+priv const V2_B_UPPER_Z: u8 = 90u8
+priv const V2_B_LBRACKET: u8 = 91u8
+priv const V2_B_BACKSLASH: u8 = 92u8
+priv const V2_B_RBRACKET: u8 = 93u8
+priv const V2_B_UNDERSCORE: u8 = 95u8
+priv const V2_B_BACKTICK: u8 = 96u8
+priv const V2_B_LOWER_A: u8 = 97u8
+priv const V2_B_LOWER_F: u8 = 102u8
+priv const V2_B_LOWER_Z: u8 = 122u8
+priv const V2_B_LBRACE: u8 = 123u8
+priv const V2_B_RBRACE: u8 = 125u8
+priv const V2_B_DEL: u8 = 127u8
+
+/// Fail-closed error returned by v2 link validation, block auditing, and JSON receipt emission.
+@derive(Copy, Eq, Show)
+pub enum StreamMdV2Error {
+    EmptyUrl,
+    UrlTooLong,
+    ControlByte,
+    InvalidLinkScheme,
+    HostNotAllowed,
+    UserinfoForbidden,
+    ProtocolRelativeUrl,
+    PathTraversal,
+    ForbiddenHtmlTag,
+    ForbiddenEventHandler,
+    HostPathForbidden,
+    CodeFenceTooLarge,
+    TableTooManyCols,
+    TableTooManyRows,
+    TableCellTooLarge,
+    MaxHeadingsExceeded,
+    MaxBlocksExceeded,
+    MaxOutputBytesExceeded,
+    InvalidDigest,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn StreamMdV2Error.label(err: StreamMdV2Error) -> str {
+    match err {
+        .EmptyUrl => "empty_url",
+        .UrlTooLong => "url_too_long",
+        .ControlByte => "control_byte",
+        .InvalidLinkScheme => "invalid_link_scheme",
+        .HostNotAllowed => "host_not_allowed",
+        .UserinfoForbidden => "userinfo_forbidden",
+        .ProtocolRelativeUrl => "protocol_relative_url",
+        .PathTraversal => "path_traversal",
+        .ForbiddenHtmlTag => "forbidden_html_tag",
+        .ForbiddenEventHandler => "forbidden_event_handler",
+        .HostPathForbidden => "host_path_forbidden",
+        .CodeFenceTooLarge => "code_fence_too_large",
+        .TableTooManyCols => "table_too_many_cols",
+        .TableTooManyRows => "table_too_many_rows",
+        .TableCellTooLarge => "table_cell_too_large",
+        .MaxHeadingsExceeded => "max_headings_exceeded",
+        .MaxBlocksExceeded => "max_blocks_exceeded",
+        .MaxOutputBytesExceeded => "max_output_bytes_exceeded",
+        .InvalidDigest => "invalid_digest",
+    }
+}
+
+/// Configurable link-scheme and host allowlist policy.
+/// Defaults to strict relative paths and `#anchor` fragments only.
+pub struct LinkPolicy {
+    pub allow_relative: bool,
+    pub allow_anchors: bool,
+    pub allowed_https_hosts: Vec<str>,
+    pub max_url_bytes: u64,
+}
+
+/// Returns the default strict `LinkPolicy` (relative paths and `#anchor` only).
+pub fn LinkPolicy.default() -> LinkPolicy {
+    LinkPolicy {
+        allow_relative: true,
+        allow_anchors: true,
+        allowed_https_hosts: [],
+        max_url_bytes: MAX_MD_URL_BYTES,
+    }
+}
+
+/// Returns a `LinkPolicy` permitting relative paths, `#anchor`, and explicit `https` hosts.
+pub fn LinkPolicy.with_https_hosts(hosts: Vec<str>) -> LinkPolicy {
+    let normalized: Vec<str> = []
+    for i in 0u64..hosts.len() {
+        let lower = v2_str_ascii_lower(hosts[i])
+        if v2_is_valid_hostname(lower) {
+            normalized.push(lower)
+        }
+    }
+    LinkPolicy {
+        allow_relative: true,
+        allow_anchors: true,
+        allowed_https_hosts: move normalized,
+        max_url_bytes: MAX_MD_URL_BYTES,
+    }
+}
+
+/// Resource and safety limits enforced fail-closed by `audit_and_sanitize_md_v2`.
+@derive(Copy, Eq, Show)
+pub struct MdV2Limits {
+    pub max_blocks: u64,
+    pub max_output_bytes: u64,
+    pub max_code_bytes: u64,
+    pub max_lang_bytes: u64,
+    pub max_table_cols: u64,
+    pub max_table_rows: u64,
+    pub max_table_cell_bytes: u64,
+    pub max_headings: u64,
+}
+
+/// Returns the default `MdV2Limits`.
+pub fn MdV2Limits.default() -> MdV2Limits {
+    MdV2Limits {
+        max_blocks: DEFAULT_V2_MAX_BLOCKS,
+        max_output_bytes: DEFAULT_V2_MAX_OUTPUT_BYTES,
+        max_code_bytes: DEFAULT_V2_MAX_CODE_BYTES,
+        max_lang_bytes: DEFAULT_V2_MAX_LANG_BYTES,
+        max_table_cols: DEFAULT_V2_MAX_TABLE_COLS,
+        max_table_rows: DEFAULT_V2_MAX_TABLE_ROWS,
+        max_table_cell_bytes: DEFAULT_V2_MAX_TABLE_CELL_BYTES,
+        max_headings: DEFAULT_V2_MAX_HEADINGS,
+    }
+}
+
+/// Deterministic audit counts produced by `audit_and_sanitize_md_v2`.
+@derive(Eq, Show)
+pub struct MdV2Counts {
+    pub block_count: u64,
+    pub heading_count: u64,
+    pub code_fence_count: u64,
+    pub table_count: u64,
+    pub table_rows_total: u64,
+    pub links_accepted: u64,
+    pub links_stripped: u64,
+    pub code_langs_sanitized: u64,
+    pub unsafe_constructs_rejected: u64,
+}
+
+/// Sanitized output, deduplicated TOC, deterministic counts, and canonical digests.
+pub struct MdV2AuditReport {
+    pub safe_html: str,
+    pub headings: Vec<TocEntry>,
+    pub counts: MdV2Counts,
+    pub policy_allows_https: bool,
+    pub digest_sha256: str,
+    pub digest_fnv1a64: u64,
+}
+
+priv struct V2LangResult {
+    lang: str,
+    changed: bool,
+}
+
+priv fn v2_bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid_utf8>"
+    }
+}
+
+priv fn v2_str_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = if start <= n { start } else { n }
+    let hi = if end <= n { end } else { n }
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    v2_bytes_to_str(out)
+}
+
+priv fn v2_is_ctrl(b: u8) -> bool {
+    b < V2_B_SPACE || b == V2_B_DEL
+}
+
+priv fn v2_is_c1_ctrl(s: str, i: u64) -> bool {
+    i + 1u64 < s.len() && s.byte(i) == 0xc2u8 && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8
+}
+
+priv fn v2_has_ctrl(s: str, allow_lf: bool) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if v2_is_c1_ctrl(s, i) {
+            return true
+        }
+        let b = s.byte(i)
+        if v2_is_ctrl(b) && !(allow_lf && b == V2_B_LF) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2_is_digit(b: u8) -> bool {
+    b >= V2_B_ZERO && b <= V2_B_NINE
+}
+
+priv fn v2_is_alpha(b: u8) -> bool {
+    (b >= V2_B_UPPER_A && b <= V2_B_UPPER_Z) || (b >= V2_B_LOWER_A && b <= V2_B_LOWER_Z)
+}
+
+priv fn v2_is_alnum(b: u8) -> bool {
+    v2_is_alpha(b) || v2_is_digit(b)
+}
+
+priv fn v2_ascii_lower(b: u8) -> u8 {
+    if b >= V2_B_UPPER_A && b <= V2_B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn v2_str_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(v2_ascii_lower(s.byte(i)))
+    }
+    v2_bytes_to_str(out)
+}
+
+priv fn v2_hex_val(b: u8) -> i64 {
+    let lo = v2_ascii_lower(b)
+    if lo >= V2_B_ZERO && lo <= V2_B_NINE {
+        return (lo - V2_B_ZERO).to_i64()
+    }
+    if lo >= V2_B_LOWER_A && lo <= V2_B_LOWER_F {
+        return 10i64 + (lo - V2_B_LOWER_A).to_i64()
+    }
+    -1i64
+}
+
+priv fn v2_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { V2_B_ZERO + n } else { V2_B_LOWER_A + (n - 10u8) }
+}
+
+priv fn v2_is_lower_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= V2_B_ZERO && b <= V2_B_NINE) || (b >= V2_B_LOWER_A && b <= V2_B_LOWER_F)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if v2_ascii_lower(a.byte(i)) != v2_ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_starts_with_ci(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if v2_ascii_lower(s.byte(pos + i)) != v2_ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_starts_with_exact(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v2_u64_to_str(v: u64) -> str {
+    if v == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let x = v
+    while x > 0u64 {
+        digits.push(V2_B_ZERO + (x % 10u64).to_u8())
+        x = x / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    v2_bytes_to_str(out)
+}
+
+priv fn v2_u64_to_hex16(v: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        raw.push(((v >> shift) & 0xffu64).to_u8())
+    }
+    std.enc.hex_str(raw)
+}
+
+@overflow(wrap)
+priv fn v2_fnv1a64_bytes(data: [u8]) -> u64 {
+    let h = V2_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= V2_FNV64_PRIME
+    }
+    h
+}
+
+priv fn v2_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn v2_push_lp_str(mut buf: Vec<u8>, s: str) {
+    v2_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn v2_is_path_delimiter(b: u8) -> bool {
+    b <= V2_B_SPACE
+        || b == V2_B_DEL
+        || b == V2_B_DQUOTE
+        || b == V2_B_SQUOTE
+        || b == V2_B_LPAREN
+        || b == V2_B_RPAREN
+        || b == V2_B_LBRACKET
+        || b == V2_B_RBRACKET
+        || b == V2_B_LBRACE
+        || b == V2_B_RBRACE
+        || b == V2_B_LT
+        || b == V2_B_GT
+        || b == 44u8
+        || b == V2_B_SEMI
+}
+
+priv fn v2_match_host_path_prefix(s: str, pos: u64) -> u64 {
+    if pos > 0u64 {
+        let prev = s.byte(pos - 1u64)
+        if v2_is_alnum(prev) || prev == V2_B_SLASH || prev == V2_B_UNDERSCORE {
+            return 0u64
+        }
+    }
+    if v2_starts_with_ci(s, pos, "file://") {
+        return 7u64
+    }
+    if v2_starts_with_exact(s, pos, "/Users/") {
+        return 7u64
+    }
+    if v2_starts_with_exact(s, pos, "/home/") {
+        return 6u64
+    }
+    if v2_starts_with_exact(s, pos, "/private/") {
+        return 9u64
+    }
+    if v2_starts_with_exact(s, pos, "/var/") {
+        return 5u64
+    }
+    if v2_starts_with_exact(s, pos, "/tmp/") {
+        return 5u64
+    }
+    if v2_starts_with_exact(s, pos, "/etc/") {
+        return 5u64
+    }
+    if v2_starts_with_exact(s, pos, "/opt/") {
+        return 5u64
+    }
+    if pos + 2u64 < s.len()
+        && v2_is_alpha(s.byte(pos))
+        && s.byte(pos + 1u64) == V2_B_COLON
+        && s.byte(pos + 2u64) == V2_B_BACKSLASH
+    {
+        return 3u64
+    }
+    0u64
+}
+
+priv fn v2_has_host_path(s: str) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let plen = v2_match_host_path_prefix(s, i)
+        if plen > 0u64 {
+            let j = i + plen
+            while j < n && !v2_is_path_delimiter(s.byte(j)) {
+                j += 1u64
+            }
+            if j > i + plen {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2_is_valid_hostname(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 || n > 253u64 {
+        return false
+    }
+    if host.byte(0u64) == V2_B_DOT || host.byte(0u64) == V2_B_MINUS {
+        return false
+    }
+    if host.byte(n - 1u64) == V2_B_DOT || host.byte(n - 1u64) == V2_B_MINUS {
+        return false
+    }
+    let has_alnum = false
+    let prev_dot = false
+    for i in 0u64..n {
+        let b = host.byte(i)
+        if v2_is_alnum(b) {
+            has_alnum = true
+            prev_dot = false
+        } else if b == V2_B_DOT {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else if b == V2_B_MINUS {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    has_alnum
+}
+
+priv fn v2_is_forbidden_url_entity(s: str, amp_pos: u64, strict_any_entity: bool) -> bool {
+    let n = s.len()
+    if amp_pos + 1u64 >= n {
+        return false
+    }
+    if s.byte(amp_pos + 1u64) == V2_B_HASH {
+        return true
+    }
+    let j = amp_pos + 1u64
+    while j < n && v2_is_alpha(s.byte(j)) && j - amp_pos <= 16u64 {
+        j += 1u64
+    }
+    if j == amp_pos + 1u64 {
+        return false
+    }
+    let has_semi = j < n && s.byte(j) == V2_B_SEMI
+    if strict_any_entity && has_semi {
+        return true
+    }
+    let name = v2_str_slice(s, amp_pos + 1u64, j)
+    v2_eq_ci(name, "tab")
+        || v2_eq_ci(name, "newline")
+        || v2_eq_ci(name, "colon")
+        || v2_eq_ci(name, "sol")
+        || v2_eq_ci(name, "bsol")
+        || v2_eq_ci(name, "lt")
+        || v2_eq_ci(name, "gt")
+        || v2_eq_ci(name, "quot")
+        || v2_eq_ci(name, "apos")
+}
+
+priv fn v2_check_encoded_hazard(url: str, is_relative: bool) -> Result<(), StreamMdV2Error> {
+    let n = url.len()
+    let i = 0u64
+    while i < n {
+        if url.byte(i) == V2_B_PCT && i + 2u64 < n {
+            let hi = v2_hex_val(url.byte(i + 1u64))
+            let lo = v2_hex_val(url.byte(i + 2u64))
+            if hi >= 0i64 && lo >= 0i64 {
+                let code = (hi * 16i64 + lo).to_u8()
+                if v2_is_ctrl(code) {
+                    return .Err(.ControlByte)
+                }
+                if code == V2_B_BACKSLASH {
+                    return .Err(.InvalidLinkScheme)
+                }
+                if is_relative && (code == V2_B_COLON || code == V2_B_SLASH) {
+                    return .Err(.InvalidLinkScheme)
+                }
+                if is_relative && code == V2_B_DOT {
+                    if i + 3u64 < n && url.byte(i + 3u64) == V2_B_DOT {
+                        return .Err(.PathTraversal)
+                    }
+                    if i > 0u64 && url.byte(i - 1u64) == V2_B_DOT {
+                        return .Err(.PathTraversal)
+                    }
+                    if i + 5u64 < n && url.byte(i + 3u64) == V2_B_PCT {
+                        let hi2 = v2_hex_val(url.byte(i + 4u64))
+                        let lo2 = v2_hex_val(url.byte(i + 5u64))
+                        if hi2 == 2i64 && lo2 == 14i64 {
+                            return .Err(.PathTraversal)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn v2_has_dotdot_segment(path: str) -> bool {
+    let n = path.len()
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || path.byte(i) == V2_B_SLASH {
+            if i - seg_start == 2u64
+                && path.byte(seg_start) == V2_B_DOT
+                && path.byte(seg_start + 1u64) == V2_B_DOT
+            {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2_validate_https_authority(url: str, start: u64) -> Result<str, StreamMdV2Error> {
+    let n = url.len()
+    if start >= n {
+        return .Err(.InvalidLinkScheme)
+    }
+    let end = start
+    while end < n {
+        let b = url.byte(end)
+        if b == V2_B_SLASH || b == V2_B_QUEST || b == V2_B_HASH {
+            break
+        }
+        end += 1u64
+    }
+    if end == start {
+        return .Err(.InvalidLinkScheme)
+    }
+    let seen_colon = false
+    let port_val = 0u64
+    let port_digits = 0u64
+    let host_end = end
+    let i = start
+    while i < end {
+        let b = url.byte(i)
+        if b == V2_B_AT {
+            return .Err(.UserinfoForbidden)
+        }
+        if b == V2_B_PCT && i + 2u64 < end {
+            let hi = v2_hex_val(url.byte(i + 1u64))
+            let lo = v2_hex_val(url.byte(i + 2u64))
+            if hi == 4i64 && lo == 0i64 {
+                return .Err(.UserinfoForbidden)
+            }
+        }
+        if b == V2_B_COLON {
+            if seen_colon {
+                return .Err(.InvalidLinkScheme)
+            }
+            seen_colon = true
+            host_end = i
+        } else if seen_colon {
+            if !v2_is_digit(b) || port_digits >= 5u64 {
+                return .Err(.InvalidLinkScheme)
+            }
+            port_val = port_val * 10u64 + (b - V2_B_ZERO).to_u64()
+            port_digits += 1u64
+        }
+        i += 1u64
+    }
+    if seen_colon && (port_digits == 0u64 || port_val == 0u64 || port_val > 65535u64) {
+        return .Err(.InvalidLinkScheme)
+    }
+    let host = v2_str_ascii_lower(v2_str_slice(url, start, host_end))
+    if !v2_is_valid_hostname(host) {
+        return .Err(.InvalidLinkScheme)
+    }
+    .Ok(host)
+}
+
+priv fn v2_host_allowed(host: str, allowlist: Vec<str>) -> bool {
+    for i in 0u64..allowlist.len() {
+        let entry = v2_str_ascii_lower(allowlist[i])
+        if v2_is_valid_hostname(entry) && entry == host {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates `url` against `policy` fail-closed.
+/// Rejects control/whitespace/C1 bytes, userinfo `@` spoofing, protocol-relative `//`,
+/// disallowed schemes (`javascript:`, `vbscript:`, `data:`, `file://`, `http://`, etc.),
+/// `..` traversal, encoded smuggling, and host-path prefixes.
+pub fn sanitize_url_with_policy(url: str, policy: LinkPolicy) -> Result<str, StreamMdV2Error> {
+    let n = url.len()
+    if n == 0u64 {
+        return .Err(.EmptyUrl)
+    }
+    if n > policy.max_url_bytes {
+        return .Err(.UrlTooLong)
+    }
+    let seen_query = false
+    let seen_colon = false
+    let seen_slash = false
+    let colon_before_delim = false
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b <= V2_B_SPACE || b == V2_B_DEL || v2_is_c1_ctrl(url, i) {
+            return .Err(.ControlByte)
+        }
+        if b == V2_B_LT || b == V2_B_GT || b == V2_B_DQUOTE || b == V2_B_SQUOTE || b == V2_B_BACKTICK || b == V2_B_BACKSLASH {
+            return .Err(.InvalidLinkScheme)
+        }
+        if b == V2_B_QUEST {
+            seen_query = true
+        } else if b == V2_B_SLASH {
+            seen_slash = true
+        } else if b == V2_B_COLON {
+            seen_colon = true
+            if !seen_query && !seen_slash {
+                colon_before_delim = true
+            }
+        }
+        if b == V2_B_AMP {
+            let strict_entity = !seen_query || !seen_slash
+            if v2_is_forbidden_url_entity(url, i, strict_entity) {
+                return .Err(.InvalidLinkScheme)
+            }
+        }
+    }
+    if n >= 2u64 && url.byte(0u64) == V2_B_SLASH && url.byte(1u64) == V2_B_SLASH {
+        return .Err(.ProtocolRelativeUrl)
+    }
+    if url.byte(0u64) == V2_B_HASH {
+        if !policy.allow_anchors {
+            return .Err(.InvalidLinkScheme)
+        }
+        if n < 2u64 {
+            return .Err(.EmptyUrl)
+        }
+        v2_check_encoded_hazard(url, false)?
+        return .Ok(url.clone())
+    }
+    if v2_starts_with_ci(url, 0u64, "https://") {
+        v2_check_encoded_hazard(url, false)?
+        let host = v2_validate_https_authority(url, 8u64)?
+        if policy.allowed_https_hosts.len() == 0u64 {
+            return .Err(.InvalidLinkScheme)
+        }
+        if !v2_host_allowed(host, policy.allowed_https_hosts) {
+            return .Err(.HostNotAllowed)
+        }
+        return .Ok(url.clone())
+    }
+    if colon_before_delim || seen_colon {
+        return .Err(.InvalidLinkScheme)
+    }
+    if !policy.allow_relative {
+        return .Err(.InvalidLinkScheme)
+    }
+    v2_check_encoded_hazard(url, true)?
+    let path_end = n
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b == V2_B_QUEST || b == V2_B_HASH {
+            path_end = i
+            break
+        }
+    }
+    for i in 0u64..(if n > 0u64 { n - 1u64 } else { 0u64 }) {
+        if url.byte(i) == V2_B_SLASH && url.byte(i + 1u64) == V2_B_SLASH {
+            return .Err(.ProtocolRelativeUrl)
+        }
+    }
+    if v2_has_dotdot_segment(v2_str_slice(url, 0u64, path_end)) {
+        return .Err(.PathTraversal)
+    }
+    if v2_has_host_path(url) {
+        return .Err(.HostPathForbidden)
+    }
+    .Ok(url.clone())
+}
+
+// ============================================================================
+// Safe HTML scanner, code-lang sanitizer, escaper, and bounded v2 auditor
+// ============================================================================
+
+priv fn v2_bytes_push_byte(mut out: std.bytes.Bytes, b: u8, max_bytes: u64) -> Result<(), StreamMdV2Error> {
+    if out.len() >= max_bytes {
+        return .Err(.MaxOutputBytesExceeded)
+    }
+    out.push_byte(b)
+    .Ok(())
+}
+
+priv fn v2_bytes_push_str(mut out: std.bytes.Bytes, s: str, max_bytes: u64) -> Result<(), StreamMdV2Error> {
+    let n = s.len()
+    if n > max_bytes || out.len() > max_bytes - n {
+        return .Err(.MaxOutputBytesExceeded)
+    }
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn v2_push_safe_html(
+    mut out: std.bytes.Bytes,
+    s: str,
+    allow_lf: bool,
+    max_bytes: u64,
+) -> Result<(), StreamMdV2Error> {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if v2_is_c1_ctrl(s, i) {
+            v2_bytes_push_str(mut out, "&#xFFFD;", max_bytes)?
+            i += 2u64
+            continue
+        }
+        let b = s.byte(i)
+        if b == V2_B_AMP {
+            v2_bytes_push_str(mut out, "&amp;", max_bytes)?
+        } else if b == V2_B_LT {
+            v2_bytes_push_str(mut out, "&lt;", max_bytes)?
+        } else if b == V2_B_GT {
+            v2_bytes_push_str(mut out, "&gt;", max_bytes)?
+        } else if b == V2_B_DQUOTE {
+            v2_bytes_push_str(mut out, "&quot;", max_bytes)?
+        } else if b == V2_B_SQUOTE {
+            v2_bytes_push_str(mut out, "&#39;", max_bytes)?
+        } else if v2_is_ctrl(b) && !(allow_lf && b == V2_B_LF) {
+            v2_bytes_push_str(mut out, "&#xFFFD;", max_bytes)?
+        } else {
+            v2_bytes_push_byte(mut out, b, max_bytes)?
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn v2_is_forbidden_tag_name(name: str) -> bool {
+    v2_eq_ci(name, "script")
+        || v2_eq_ci(name, "iframe")
+        || v2_eq_ci(name, "object")
+        || v2_eq_ci(name, "embed")
+        || v2_eq_ci(name, "svg")
+        || v2_eq_ci(name, "math")
+        || v2_eq_ci(name, "style")
+        || v2_eq_ci(name, "meta")
+        || v2_eq_ci(name, "link")
+        || v2_eq_ci(name, "base")
+        || v2_eq_ci(name, "form")
+        || v2_eq_ci(name, "applet")
+}
+
+priv fn v2_is_known_event_handler(name: str) -> bool {
+    v2_eq_ci(name, "onerror")
+        || v2_eq_ci(name, "onload")
+        || v2_eq_ci(name, "onclick")
+        || v2_eq_ci(name, "onmouseover")
+        || v2_eq_ci(name, "onmouseout")
+        || v2_eq_ci(name, "onmouseenter")
+        || v2_eq_ci(name, "onmouseleave")
+        || v2_eq_ci(name, "onfocus")
+        || v2_eq_ci(name, "onblur")
+        || v2_eq_ci(name, "onsubmit")
+        || v2_eq_ci(name, "onchange")
+        || v2_eq_ci(name, "oninput")
+        || v2_eq_ci(name, "onkeydown")
+        || v2_eq_ci(name, "onkeyup")
+        || v2_eq_ci(name, "onkeypress")
+        || v2_eq_ci(name, "ontoggle")
+        || v2_eq_ci(name, "onanimationstart")
+        || v2_eq_ci(name, "onpointerover")
+        || v2_eq_ci(name, "onpointerdown")
+        || v2_eq_ci(name, "onauxclick")
+        || v2_eq_ci(name, "onbeforeunload")
+        || v2_eq_ci(name, "onunload")
+        || v2_eq_ci(name, "onresize")
+        || v2_eq_ci(name, "onscroll")
+        || v2_eq_ci(name, "oncontextmenu")
+        || v2_eq_ci(name, "ondblclick")
+        || v2_eq_ci(name, "ondrag")
+        || v2_eq_ci(name, "ondrop")
+        || v2_eq_ci(name, "onpaste")
+        || v2_eq_ci(name, "oncopy")
+        || v2_eq_ci(name, "oncut")
+        || v2_eq_ci(name, "onwheel")
+        || v2_eq_ci(name, "onabort")
+        || v2_eq_ci(name, "onformdata")
+        || v2_eq_ci(name, "oninvalid")
+        || v2_eq_ci(name, "onreset")
+        || v2_eq_ci(name, "onsearch")
+        || v2_eq_ci(name, "onselect")
+        || v2_eq_ci(name, "onstart")
+}
+
+// Strips ASCII control/DEL bytes so obfuscations like `<scr\0ipt>` cannot bypass scanning.
+priv fn v2_strip_ctrl_for_scan(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b < V2_B_SPACE && b != V2_B_TAB && b != V2_B_LF && b != V2_B_CR) || b == V2_B_DEL {
+            continue
+        }
+        out.push_byte(b)
+    }
+    v2_bytes_to_str(out)
+}
+
+priv fn v2_scan_tag_contents(s: str, start: u64) -> Option<StreamMdV2Error> {
+    let n = s.len()
+    let i = start
+    while i < n && s.byte(i) != V2_B_GT {
+        let b = s.byte(i)
+        if b <= V2_B_SPACE || b == V2_B_SLASH || b == V2_B_DQUOTE || b == V2_B_SQUOTE {
+            i += 1u64
+            continue
+        }
+        if v2_is_alpha(b) {
+            let ws = i
+            while i < n && v2_is_alpha(s.byte(i)) {
+                i += 1u64
+            }
+            let attr = v2_str_slice(s, ws, i)
+            let k = i
+            while k < n && s.byte(k) <= V2_B_SPACE {
+                k += 1u64
+            }
+            if attr.len() >= 3u64
+                && v2_ascii_lower(attr.byte(0u64)) == 111u8
+                && v2_ascii_lower(attr.byte(1u64)) == 110u8
+                && k < n
+                && s.byte(k) == V2_B_EQ
+            {
+                return .Some(.ForbiddenEventHandler)
+            }
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn v2_scan_unsafe_html(raw: str) -> Result<(), StreamMdV2Error> {
+    let s = v2_strip_ctrl_for_scan(raw)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == V2_B_LT {
+            let j = i + 1u64
+            while j < n && s.byte(j) <= V2_B_SPACE {
+                j += 1u64
+            }
+            if j < n && s.byte(j) == V2_B_SLASH {
+                j += 1u64
+                while j < n && s.byte(j) <= V2_B_SPACE {
+                    j += 1u64
+                }
+            }
+            if j < n && v2_is_alpha(s.byte(j)) {
+                let ts = j
+                while j < n && v2_is_alpha(s.byte(j)) {
+                    j += 1u64
+                }
+                let tag = v2_str_slice(s, ts, j)
+                let after = if j < n { s.byte(j) } else { V2_B_GT }
+                if v2_is_forbidden_tag_name(tag)
+                    && (after <= V2_B_SPACE || after == V2_B_SLASH || after == V2_B_GT || after == V2_B_EQ)
+                {
+                    return .Err(.ForbiddenHtmlTag)
+                }
+                match v2_scan_tag_contents(s, j) {
+                    .Some(err) => return .Err(err),
+                    .None => {},
+                }
+            }
+        }
+        if v2_is_alpha(b) {
+            let prev_ok = i == 0u64 || !v2_is_alnum(s.byte(i - 1u64))
+            if prev_ok && v2_ascii_lower(b) == 111u8 && i + 1u64 < n && v2_ascii_lower(s.byte(i + 1u64)) == 110u8 {
+                let j = i
+                while j < n && v2_is_alpha(s.byte(j)) {
+                    j += 1u64
+                }
+                let word = v2_str_slice(s, i, j)
+                let k = j
+                while k < n && s.byte(k) <= V2_B_SPACE {
+                    k += 1u64
+                }
+                if k < n && s.byte(k) == V2_B_EQ && v2_is_known_event_handler(word) {
+                    return .Err(.ForbiddenEventHandler)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn v2_sanitize_code_lang(raw: str, max_len: u64) -> V2LangResult {
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let allowed = v2_is_alnum(b) || b == V2_B_MINUS || b == V2_B_UNDERSCORE || b == V2_B_PLUS
+        if !allowed {
+            changed = true
+            continue
+        }
+        if out.len() >= max_len {
+            changed = true
+            break
+        }
+        let lo = v2_ascii_lower(b)
+        if lo != b {
+            changed = true
+        }
+        out.push_byte(lo)
+    }
+    V2LangResult { lang: v2_bytes_to_str(out), changed: changed }
+}
+
+priv fn v2_push_safe_text_and_cites(
+    mut out: std.bytes.Bytes,
+    text: str,
+    allow_lf: bool,
+    max_bytes: u64,
+) -> Result<(), StreamMdV2Error> {
+    let cites = extract_citations(text)
+    if cites.len() == 0u64 {
+        return v2_push_safe_html(mut out, text, allow_lf, max_bytes)
+    }
+    let pos = 0u64
+    for i in 0u64..cites.len() {
+        let c = cites[i]
+        if c.start > pos {
+            v2_push_safe_html(mut out, v2_str_slice(text, pos, c.start), allow_lf, max_bytes)?
+        }
+        v2_bytes_push_str(mut out, "<sup class=\"citation\" data-cite=\"", max_bytes)?
+        v2_push_safe_html(mut out, c.id, false, max_bytes)?
+        v2_bytes_push_str(mut out, "\">[", max_bytes)?
+        if c.kind == .Footnote {
+            v2_bytes_push_byte(mut out, 94u8, max_bytes)?
+        }
+        v2_push_safe_html(mut out, c.id, false, max_bytes)?
+        v2_bytes_push_str(mut out, "]</sup>", max_bytes)?
+        pos = c.end
+    }
+    if pos < text.len() {
+        v2_push_safe_html(mut out, v2_str_slice(text, pos, text.len()), allow_lf, max_bytes)?
+    }
+    .Ok(())
+}
+
+priv fn v2_push_safe_inline_html(
+    mut out: std.bytes.Bytes,
+    text: str,
+    allow_lf: bool,
+    policy: LinkPolicy,
+    max_bytes: u64,
+    mut counts: MdV2Counts,
+) -> Result<(), StreamMdV2Error> {
+    let n = text.len()
+    let seg_start = 0u64
+    let i = 0u64
+    let in_code_ticks = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if in_code_ticks > 0u64 {
+            if b == V2_B_BACKTICK {
+                let run = 0u64
+                while i + run < n && text.byte(i + run) == V2_B_BACKTICK {
+                    run += 1u64
+                }
+                if run == in_code_ticks {
+                    in_code_ticks = 0u64
+                }
+                i += run
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if b == V2_B_BACKSLASH && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == V2_B_BACKTICK {
+            let run = 0u64
+            while i + run < n && text.byte(i + run) == V2_B_BACKTICK {
+                run += 1u64
+            }
+            let found_close = false
+            let k = i + run
+            while k < n {
+                if text.byte(k) == V2_B_BACKTICK {
+                    let crun = 0u64
+                    while k + crun < n && text.byte(k + crun) == V2_B_BACKTICK {
+                        crun += 1u64
+                    }
+                    if crun == run {
+                        found_close = true
+                        break
+                    }
+                    k += crun
+                } else {
+                    k += 1u64
+                }
+            }
+            if found_close {
+                in_code_ticks = run
+            }
+            i += run
+            continue
+        }
+        if b == V2_B_LBRACKET {
+            let close_br = i + 1u64
+            while close_br < n && text.byte(close_br) != V2_B_RBRACKET && text.byte(close_br) != V2_B_LF {
+                if text.byte(close_br) == V2_B_BACKSLASH && close_br + 1u64 < n {
+                    close_br += 2u64
+                } else {
+                    close_br += 1u64
+                }
+            }
+            if close_br + 1u64 < n && text.byte(close_br) == V2_B_RBRACKET && text.byte(close_br + 1u64) == V2_B_LPAREN {
+                let url_start = close_br + 2u64
+                let depth = 1u64
+                let close_p = url_start
+                while close_p < n && depth > 0u64 {
+                    let cb = text.byte(close_p)
+                    if cb == V2_B_LPAREN {
+                        depth += 1u64
+                    } else if cb == V2_B_RPAREN {
+                        depth -= 1u64
+                        if depth == 0u64 {
+                            break
+                        }
+                    } else if cb == V2_B_LF {
+                        break
+                    }
+                    close_p += 1u64
+                }
+                if depth == 0u64 {
+                    if i > seg_start {
+                        v2_push_safe_text_and_cites(
+                            mut out,
+                            v2_str_slice(text, seg_start, i),
+                            allow_lf,
+                            max_bytes,
+                        )?
+                    }
+                    let label = v2_str_slice(text, i + 1u64, close_br)
+                    let raw_url = v2_str_slice(text, url_start, close_p)
+                    match sanitize_url_with_policy(raw_url, policy) {
+                        .Ok(safe_url) => {
+                            counts.links_accepted += 1u64
+                            v2_bytes_push_str(mut out, "<a href=\"", max_bytes)?
+                            v2_push_safe_html(mut out, safe_url, false, max_bytes)?
+                            v2_bytes_push_str(mut out, "\" rel=\"noopener noreferrer\">", max_bytes)?
+                            v2_push_safe_text_and_cites(mut out, label, false, max_bytes)?
+                            v2_bytes_push_str(mut out, "</a>", max_bytes)?
+                        },
+                        .Err(_) => {
+                            counts.links_stripped += 1u64
+                            counts.unsafe_constructs_rejected += 1u64
+                            v2_push_safe_text_and_cites(mut out, label, false, max_bytes)?
+                        },
+                    }
+                    i = close_p + 1u64
+                    seg_start = i
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if seg_start < n {
+        v2_push_safe_text_and_cites(mut out, v2_str_slice(text, seg_start, n), allow_lf, max_bytes)?
+    }
+    .Ok(())
+}
+
+priv fn v2_trim_trailing_hyphen(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == V2_B_MINUS {
+        end -= 1u64
+    }
+    v2_str_slice(s, 0u64, end)
+}
+
+priv fn v2_make_base_slug(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_sep = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if v2_is_alnum(b) {
+            if pending_sep && out.len() > 0u64 {
+                if out.len() >= MAX_SLUG_BYTES {
+                    break
+                }
+                out.push_byte(V2_B_MINUS)
+            }
+            if out.len() >= MAX_SLUG_BYTES {
+                break
+            }
+            out.push_byte(v2_ascii_lower(b))
+            pending_sep = false
+        } else if b < 0x80u8 {
+            pending_sep = true
+        }
+    }
+    let slug = v2_trim_trailing_hyphen(v2_bytes_to_str(out))
+    if slug.len() == 0u64 { "section" } else { slug }
+}
+
+priv fn v2_slug_exists(seen: Vec<str>, candidate: str) -> bool {
+    for i in 0u64..seen.len() {
+        if seen[i] == candidate {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v2_next_unique_slug(mut seen: Vec<str>, heading_text: str) -> str {
+    let base = v2_make_base_slug(heading_text)
+    if !v2_slug_exists(seen, base) {
+        seen.push(base.clone())
+        return base
+    }
+    let n = 2u64
+    while true {
+        let suffix = v2_u64_to_str(n)
+        let max_base = if MAX_SLUG_BYTES > suffix.len() + 1u64 {
+            MAX_SLUG_BYTES - suffix.len() - 1u64
+        } else {
+            0u64
+        }
+        let stem = v2_trim_trailing_hyphen(v2_str_slice(base, 0u64, max_base))
+        let cand_b = std.bytes.Bytes.with_capacity(stem.len() + 1u64 + suffix.len())
+        if stem.len() > 0u64 {
+            cand_b.push_str(stem)
+        } else {
+            cand_b.push_str("s")
+        }
+        cand_b.push_byte(V2_B_MINUS)
+        cand_b.push_str(suffix)
+        let cand = v2_bytes_to_str(cand_b)
+        if !v2_slug_exists(seen, cand) {
+            seen.push(cand.clone())
+            return cand
+        }
+        n += 1u64
+    }
+    "section"
+}
+
+priv fn v2_report_canonical_bytes(
+    safe_html: str,
+    headings: Vec<TocEntry>,
+    counts: MdV2Counts,
+    policy_allows_https: bool,
+) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    v2_push_lp_str(mut buf, MD_V2_SCHEMA_VERSION)
+    buf.push(if policy_allows_https { 1u8 } else { 0u8 })
+    v2_push_u64_be(mut buf, counts.block_count)
+    v2_push_u64_be(mut buf, counts.heading_count)
+    v2_push_u64_be(mut buf, counts.code_fence_count)
+    v2_push_u64_be(mut buf, counts.table_count)
+    v2_push_u64_be(mut buf, counts.table_rows_total)
+    v2_push_u64_be(mut buf, counts.links_accepted)
+    v2_push_u64_be(mut buf, counts.links_stripped)
+    v2_push_u64_be(mut buf, counts.code_langs_sanitized)
+    v2_push_u64_be(mut buf, counts.unsafe_constructs_rejected)
+    v2_push_u64_be(mut buf, headings.len())
+    for i in 0u64..headings.len() {
+        let h = headings[i]
+        buf.push(h.level)
+        v2_push_u64_be(mut buf, h.block_index)
+        v2_push_lp_str(mut buf, h.slug)
+        v2_push_lp_str(mut buf, h.text)
+    }
+    v2_push_lp_str(mut buf, safe_html)
+    move buf
+}
+
+/// Audits and sanitizes parsed Markdown blocks under `policy` and `limits`.
+/// Fails closed on forbidden HTML tags, `on*=` handlers, oversized code fences/tables/cells,
+/// and block/heading/output bounds; strips disallowed links and sanitizes code language tags
+/// while recording deterministic counts and SHA-256 + FNV-1a-64 digests.
+pub fn audit_and_sanitize_md_v2(
+    blocks: Vec<MdBlock>,
+    policy: LinkPolicy,
+    limits: MdV2Limits,
+) -> Result<MdV2AuditReport, StreamMdV2Error> {
+    let n = blocks.len()
+    if n > limits.max_blocks {
+        return .Err(.MaxBlocksExceeded)
+    }
+    let out = std.bytes.Bytes.new()
+    let seen_slugs: Vec<str> = []
+    let headings: Vec<TocEntry> = []
+    let counts = MdV2Counts {
+        block_count: n,
+        heading_count: 0u64,
+        code_fence_count: 0u64,
+        table_count: 0u64,
+        table_rows_total: 0u64,
+        links_accepted: 0u64,
+        links_stripped: 0u64,
+        code_langs_sanitized: 0u64,
+        unsafe_constructs_rejected: 0u64,
+    }
+    let i = 0u64
+    while i < n {
+        match blocks[i] {
+            .ListItem { ordered, text: _ } => {
+                let is_ordered = ordered
+                v2_bytes_push_str(mut out, if is_ordered { "<ol>" } else { "<ul>" }, limits.max_output_bytes)?
+                while i < n {
+                    let cont = match blocks[i] {
+                        .ListItem { ordered: o2, text: t2 } => {
+                            if o2 == is_ordered {
+                                v2_scan_unsafe_html(t2)?
+                                v2_bytes_push_str(mut out, "<li>", limits.max_output_bytes)?
+                                v2_push_safe_inline_html(
+                                    mut out,
+                                    t2,
+                                    false,
+                                    policy,
+                                    limits.max_output_bytes,
+                                    mut counts,
+                                )?
+                                v2_bytes_push_str(mut out, "</li>", limits.max_output_bytes)?
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        _ => false,
+                    }
+                    if cont {
+                        i += 1u64
+                    } else {
+                        break
+                    }
+                }
+                v2_bytes_push_str(mut out, if is_ordered { "</ol>" } else { "</ul>" }, limits.max_output_bytes)?
+            },
+            .Heading { level, text } => {
+                v2_scan_unsafe_html(text)?
+                if headings.len() >= limits.max_headings {
+                    return .Err(.MaxHeadingsExceeded)
+                }
+                let clamped = if level < 1u8 { 1u8 } else if level > 6u8 { 6u8 } else { level }
+                let tag = v2_u64_to_str(clamped.to_u64())
+                let slug = v2_next_unique_slug(mut seen_slugs, text)
+                headings.push(TocEntry {
+                    level: clamped,
+                    text: text.clone(),
+                    slug: slug.clone(),
+                    block_index: i,
+                })
+                counts.heading_count += 1u64
+                v2_bytes_push_str(mut out, "<h", limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, tag, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, " id=\"", limits.max_output_bytes)?
+                v2_push_safe_html(mut out, slug, false, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "\">", limits.max_output_bytes)?
+                v2_push_safe_inline_html(mut out, text, false, policy, limits.max_output_bytes, mut counts)?
+                v2_bytes_push_str(mut out, "</h", limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, tag, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, ">", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .Paragraph { text } => {
+                v2_scan_unsafe_html(text)?
+                v2_bytes_push_str(mut out, "<p>", limits.max_output_bytes)?
+                v2_push_safe_inline_html(mut out, text, true, policy, limits.max_output_bytes, mut counts)?
+                v2_bytes_push_str(mut out, "</p>", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .CodeFence { lang, body, closed } => {
+                v2_scan_unsafe_html(lang)?
+                if body.len() > limits.max_code_bytes {
+                    return .Err(.CodeFenceTooLarge)
+                }
+                let cleaned = v2_sanitize_code_lang(lang, limits.max_lang_bytes)
+                if cleaned.changed {
+                    counts.code_langs_sanitized += 1u64
+                    counts.unsafe_constructs_rejected += 1u64
+                }
+                counts.code_fence_count += 1u64
+                v2_bytes_push_str(mut out, "<pre><code", limits.max_output_bytes)?
+                if cleaned.lang.len() > 0u64 {
+                    v2_bytes_push_str(mut out, " class=\"language-", limits.max_output_bytes)?
+                    v2_push_safe_html(mut out, cleaned.lang, false, limits.max_output_bytes)?
+                    v2_bytes_push_str(mut out, "\"", limits.max_output_bytes)?
+                }
+                v2_bytes_push_str(mut out, " data-closed=\"", limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, if closed { "true" } else { "false" }, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "\">", limits.max_output_bytes)?
+                v2_push_safe_html(mut out, body, true, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "</code></pre>", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .Callout { kind, title, body } => {
+                v2_scan_unsafe_html(title)?
+                v2_scan_unsafe_html(body)?
+                let slug = CalloutKind.slug(kind)
+                v2_bytes_push_str(mut out, "<aside class=\"callout callout-", limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, slug, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "\" data-callout=\"", limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, slug, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "\"><p class=\"callout-title\">", limits.max_output_bytes)?
+                v2_push_safe_inline_html(mut out, title, false, policy, limits.max_output_bytes, mut counts)?
+                v2_bytes_push_str(mut out, "</p><div class=\"callout-body\">", limits.max_output_bytes)?
+                v2_push_safe_inline_html(mut out, body, true, policy, limits.max_output_bytes, mut counts)?
+                v2_bytes_push_str(mut out, "</div></aside>", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .BlockQuote { text } => {
+                v2_scan_unsafe_html(text)?
+                v2_bytes_push_str(mut out, "<blockquote><p>", limits.max_output_bytes)?
+                v2_push_safe_inline_html(mut out, text, true, policy, limits.max_output_bytes, mut counts)?
+                v2_bytes_push_str(mut out, "</p></blockquote>", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .MathBlock { tex, closed } => {
+                v2_scan_unsafe_html(tex)?
+                v2_bytes_push_str(mut out, "<div class=\"math-block\" data-closed=\"", limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, if closed { "true" } else { "false" }, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "\">", limits.max_output_bytes)?
+                v2_push_safe_html(mut out, tex, true, limits.max_output_bytes)?
+                v2_bytes_push_str(mut out, "</div>", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .Table { headers, rows } => {
+                if headers.len() > limits.max_table_cols {
+                    return .Err(.TableTooManyCols)
+                }
+                if rows.len() > limits.max_table_rows {
+                    return .Err(.TableTooManyRows)
+                }
+                counts.table_count += 1u64
+                counts.table_rows_total += rows.len()
+                v2_bytes_push_str(mut out, "<table><thead><tr>", limits.max_output_bytes)?
+                for c in 0u64..headers.len() {
+                    if headers[c].len() > limits.max_table_cell_bytes {
+                        return .Err(.TableCellTooLarge)
+                    }
+                    v2_scan_unsafe_html(headers[c])?
+                    v2_bytes_push_str(mut out, "<th>", limits.max_output_bytes)?
+                    v2_push_safe_inline_html(mut out, headers[c], false, policy, limits.max_output_bytes, mut counts)?
+                    v2_bytes_push_str(mut out, "</th>", limits.max_output_bytes)?
+                }
+                v2_bytes_push_str(mut out, "</tr></thead><tbody>", limits.max_output_bytes)?
+                for r in 0u64..rows.len() {
+                    if rows[r].len() > limits.max_table_cols {
+                        return .Err(.TableTooManyCols)
+                    }
+                    v2_bytes_push_str(mut out, "<tr>", limits.max_output_bytes)?
+                    for c in 0u64..rows[r].len() {
+                        if rows[r][c].len() > limits.max_table_cell_bytes {
+                            return .Err(.TableCellTooLarge)
+                        }
+                        v2_scan_unsafe_html(rows[r][c])?
+                        v2_bytes_push_str(mut out, "<td>", limits.max_output_bytes)?
+                        v2_push_safe_inline_html(
+                            mut out,
+                            rows[r][c],
+                            false,
+                            policy,
+                            limits.max_output_bytes,
+                            mut counts,
+                        )?
+                        v2_bytes_push_str(mut out, "</td>", limits.max_output_bytes)?
+                    }
+                    v2_bytes_push_str(mut out, "</tr>", limits.max_output_bytes)?
+                }
+                v2_bytes_push_str(mut out, "</tbody></table>", limits.max_output_bytes)?
+                i += 1u64
+            },
+            .ThematicBreak => {
+                v2_bytes_push_str(mut out, "<hr />", limits.max_output_bytes)?
+                i += 1u64
+            },
+        }
+    }
+    let safe_html = v2_bytes_to_str(out)
+    let policy_allows_https = policy.allowed_https_hosts.len() > 0u64
+    let canon = v2_report_canonical_bytes(safe_html, headings, counts, policy_allows_https)
+    let digest_sha256 = std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(canon)))
+    let digest_fnv1a64 = v2_fnv1a64_bytes(canon)
+    .Ok(MdV2AuditReport {
+        safe_html: safe_html,
+        headings: move headings,
+        counts: counts,
+        policy_allows_https: policy_allows_https,
+        digest_sha256: digest_sha256,
+        digest_fnv1a64: digest_fnv1a64,
+    })
+}
+
+priv fn v2_push_json_u00xx(mut out: std.bytes.Bytes, b: u8) {
+    out.push_str("\\u00")
+    out.push_byte(v2_hex_nibble((b >> 4u8) & 0x0fu8))
+    out.push_byte(v2_hex_nibble(b & 0x0fu8))
+}
+
+priv fn v2_json_push_str_strict(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(V2_B_DQUOTE)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if v2_is_c1_ctrl(s, i) {
+            v2_push_json_u00xx(mut out, s.byte(i + 1u64))
+            i += 2u64
+            continue
+        }
+        let b = s.byte(i)
+        if b == V2_B_DQUOTE {
+            out.push_str("\\\"")
+        } else if b == V2_B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == V2_B_LF {
+            out.push_str("\\n")
+        } else if b == V2_B_CR {
+            out.push_str("\\r")
+        } else if b == V2_B_TAB {
+            out.push_str("\\t")
+        } else if v2_is_ctrl(b) {
+            v2_push_json_u00xx(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(V2_B_DQUOTE)
+}
+
+/// Renders `report` as escaped, deterministic JSON with SHA-256 and FNV-1a-64 digests.
+/// Fails closed if `report` contains an invalid digest, host-path strings, or control bytes.
+pub fn render_md_v2_receipt_json(report: MdV2AuditReport) -> Result<str, StreamMdV2Error> {
+    if !v2_is_lower_hex64(report.digest_sha256) {
+        return .Err(.InvalidDigest)
+    }
+    if v2_has_ctrl(report.safe_html, true) {
+        return .Err(.ControlByte)
+    }
+    if v2_has_host_path(report.safe_html) {
+        return .Err(.HostPathForbidden)
+    }
+    for i in 0u64..report.headings.len() {
+        let h = report.headings[i]
+        if v2_has_ctrl(h.slug, false) || v2_has_ctrl(h.text, false) {
+            return .Err(.ControlByte)
+        }
+        if v2_has_host_path(h.slug) || v2_has_host_path(h.text) {
+            return .Err(.HostPathForbidden)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":")
+    v2_json_push_str_strict(mut out, MD_V2_SCHEMA_VERSION)
+    out.push_str(",\"digest_sha256\":")
+    v2_json_push_str_strict(mut out, report.digest_sha256)
+    out.push_str(",\"digest_fnv1a64\":")
+    v2_json_push_str_strict(mut out, v2_u64_to_hex16(report.digest_fnv1a64))
+    out.push_str(",\"policy_allows_https\":")
+    out.push_str(if report.policy_allows_https { "true" } else { "false" })
+    out.push_str(",\"safe_html_bytes\":")
+    out.push_str(v2_u64_to_str(report.safe_html.len()))
+    out.push_str(",\"counts\":{\"block_count\":")
+    out.push_str(v2_u64_to_str(report.counts.block_count))
+    out.push_str(",\"heading_count\":")
+    out.push_str(v2_u64_to_str(report.counts.heading_count))
+    out.push_str(",\"code_fence_count\":")
+    out.push_str(v2_u64_to_str(report.counts.code_fence_count))
+    out.push_str(",\"table_count\":")
+    out.push_str(v2_u64_to_str(report.counts.table_count))
+    out.push_str(",\"table_rows_total\":")
+    out.push_str(v2_u64_to_str(report.counts.table_rows_total))
+    out.push_str(",\"links_accepted\":")
+    out.push_str(v2_u64_to_str(report.counts.links_accepted))
+    out.push_str(",\"links_stripped\":")
+    out.push_str(v2_u64_to_str(report.counts.links_stripped))
+    out.push_str(",\"code_langs_sanitized\":")
+    out.push_str(v2_u64_to_str(report.counts.code_langs_sanitized))
+    out.push_str(",\"unsafe_constructs_rejected\":")
+    out.push_str(v2_u64_to_str(report.counts.unsafe_constructs_rejected))
+    out.push_str("},\"headings\":[")
+    for i in 0u64..report.headings.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let h = report.headings[i]
+        out.push_str("{\"level\":")
+        out.push_str(v2_u64_to_str(h.level.to_u64()))
+        out.push_str(",\"block_index\":")
+        out.push_str(v2_u64_to_str(h.block_index))
+        out.push_str(",\"slug\":")
+        v2_json_push_str_strict(mut out, h.slug)
+        out.push_str(",\"text\":")
+        v2_json_push_str_strict(mut out, h.text)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    .Ok(v2_bytes_to_str(out))
+}
