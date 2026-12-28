@@ -1,0 +1,84 @@
+namespace bm_survey_pair
+
+test "A partial read pins a version and a length without trusting a status alone" {
+    let f=RangeFile.open("https://example.org/map.tif?version=a")?
+    let first=bm_geotiff.Span {start:0,length:24}
+    let next=bm_geotiff.Span {start:76,length:24}
+    let h=RangeHeaders {status:206,range:"bytes 0-23/100",length:"24",etag:"\"A\""}
+    assert (try f.check(next,h,24)) is .Err(.Length)
+    h.status=200
+    assert (try f.check(first,h,24)) is .Err(.Status)
+    h.status=206
+    h.encoding="gzip"
+    assert (try f.check(first,h,24)) is .Err(.Encoding)
+    h.encoding="identity"
+    assert f.length()==0
+    assert f.check(first,h,24)? == .Ready && f.length()==100
+    h.range="BYTES 76-99/100"
+    h.etag="\"B\""
+    assert (try f.check(next,h,24)) is .Err(.Version)
+    h.etag="\"A\""
+    h.range="bytes 76-99/101"
+    assert (try f.check(next,h,24)) is .Err(.Version)
+    h.range="bytes 75-98/100"
+    assert (try f.check(next,h,24)) is .Err(.Length)
+    h.range="BYTES 76-99/100"
+    assert f.check(next,h,24)? == .Ready
+    assert (try f.check_head(h)) is .Err(.Order)
+}
+
+test "A short prefix is valid only at the end of a complete object" {
+    let f=RangeFile.open("https://example.org/map.tif")?
+    let span=bm_geotiff.Span {start:0,length:65536}
+    let h=RangeHeaders {status:206}
+    for value in ["bytes 0-7/*","bytes 0-7/01/2","bytes 0-7/9007199254740992",
+                  "bytes 0-7/00000000000000001","bytes 0-7/-8","bytes 00-/8","bytes 0-+7/8",
+                  "bytes 0-7/8x","bytes 0-7/8, 9-10/12","bytes 0-7/8 ","bytes */8","bytes 0-7/7"] {
+        h.range=value.clone()
+        assert (try f.check(span,h,8)) is .Err(_)
+    }
+    h.range="bytes 0-7/12"
+    assert (try f.check(span,h,8)) is .Err(.Length)
+    assert (try f.check(bm_geotiff.Span {start:0,length:8},h,8)) is .Err(.Version)
+    h.range="bytes 0-7/8"
+    assert f.length()==0 && f.check(span,h,8)? == .Ready && f.length()==8
+}
+
+test "Only an immutable Sentinel asset may substitute a matching HEAD for a hidden range" {
+    let .Some(scene)=Scene.for_id("S2A_12SWG_20230417_0_L2A") else {assert false;return}
+    let f=RangeFile.open(scene.address)?
+    let mirror=RangeFile.open("https://example.org/TCI.tif")?
+    let first=bm_geotiff.Span {start:0,length:65536}
+    let h=RangeHeaders {status:206,length:"65536",cors:true,
+        modified:"Tue, 18 Apr 2023 04:36:20 GMT",cache:"public, max-age=31536000, immutable"}
+    assert (try mirror.check(first,h,65536)) is .Err(.Header)
+    assert (try f.check(first,h,60000)) is .Err(.Length)
+    h.cors=false
+    assert (try f.check(first,h,65536)) is .Err(.Version)
+    h.cors=true
+    assert f.check(first,h,65536)? == .Head && f.length()==0
+    assert (try f.check(first,h,65536)) is .Err(.Order)
+    let head=RangeHeaders {status:200,modified:h.modified.clone(),length:"233065496",cors:true,cache:"not-immutable"}
+    assert (try f.check_head(head)) is .Err(.Head)
+    head.cache="immutable"
+    head.modified="Wed, 19 Apr 2023 04:36:20 GMT"
+    assert (try f.check_head(head)) is .Err(.Head)
+    head.modified=h.modified.clone()
+    assert f.length()==0
+    f.check_head(head)?
+    assert f.length()==233065496
+    let window=bm_geotiff.Span {start:155545387,length:1906241}
+    h.length="1906241"
+    assert f.check(window,h,1906241)? == .Ready
+    h.modified="Tue, 18 Apr 2023 04:36:21 GMT"
+    assert (try f.check(window,h,1906241)) is .Err(.Version)
+    assert !archive_time("Sat, 31 Apr 2023 04:36:21 GMT")
+    assert !archive_time("Mon, 24 Jul 2017 24:00:00 GMT")
+}
+
+test "A public address cannot supply credentials, fragments or alternative schemes" {
+    for x in ["http://example.org/a","/demo.tif","file:///data.tif","https://u:p@example.org/",
+              "https:///abs","https://?x","https://a\\b","https://a\r\nid","https://a#f"] {
+        assert (try RangeFile.open(x)) is .Err(.Address)
+    }
+}

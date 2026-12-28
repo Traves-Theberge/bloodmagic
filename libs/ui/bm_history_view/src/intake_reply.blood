@@ -1,0 +1,113 @@
+namespace bm_history_view
+
+fn SourceFile.verify(mut f:SourceFile,span:bm_geotiff.Span,count:u64,h:bm_survey_pair.RangeHeaders) -> bool fails {ImportIssue} {
+    let .Some(r)=std.mem.replace(mut f.remote,.None) else {
+        if count==0 || count!=span.length || span.start>=f.size || count>f.size-span.start {
+            fail ImportIssue.Transfer
+        }
+        return true
+    }
+    let outcome=if span.length==0 {try {
+        r.check_head(h)?
+        bm_survey_pair.Verification.Ready
+    }} else {try r.check(span,h,count)}
+    f.size=r.length()
+    f.remote=.Some(move r)
+    if outcome is .Err(e) {fail ImportIssue.Http(e)}
+    outcome is .Ok(.Ready)
+}
+
+fn Intake.compatible(s:Intake) fails {ImportIssue} {
+    let .Some(first)=s.source(0) else {fail ImportIssue.Sequence}
+    let datum=0u32
+    let eligible=false
+    for i in 0u64..s.count() {
+        let .Some(f)=s.source(i) else {fail ImportIssue.Sequence}
+        if f.limit(s.count())!=0 {eligible=true}
+        if s.files[i].scene is .Some(scene) {
+            if scene.epsg!=f.info.epsg {fail ImportIssue.Survey(.Projection)}
+            if f.kind!=.Image {fail ImportIssue.Survey(.Kind)}
+        }
+        if first.info.epsg!=f.info.epsg {fail ImportIssue.Survey(.Projection)}
+        if first.kind!=f.kind {fail ImportIssue.Survey(.Kind)}
+        if f.kind==.Surface {
+            if f.info.unit!=0 && f.info.metres() is .None {fail ImportIssue.Survey(.Units)}
+            if f.info.vertical!=0 && datum!=0 && f.info.vertical!=datum {fail ImportIssue.Survey(.Datum)}
+            if f.info.vertical!=0 {datum=f.info.vertical}
+        }
+    }
+    if !eligible {fail ImportIssue.Survey(.Reference)}
+}
+
+fn Intake.accept_header(mut s:Intake,j:Job,bytes:[u8],verified:bool) fails {ImportIssue} {
+    if j.span.length!=0 {
+        if s.prefix.len()!=j.span.start || bytes.len()>4194304-s.prefix.len() {fail ImportIssue.Sequence}
+        if s.prefix.is_empty() {s.prefix=bytes.to_vec()}
+        else {for b in bytes {s.prefix.push(b)}}
+    }
+    if !verified {
+        s.todo=.Some(s.job(j.index,bm_geotiff.Span {start:0,length:0}))
+        return
+    }
+    let length=s.files[j.index].size
+    let outcome=try s.raster.index(mut s.prefix,length)
+    if outcome is .Err(e) {fail ImportIssue.Raster(e)}
+    if s.raster.count()==s.count() {
+        s.compatible()?
+        s.phase=.Ready
+    }
+}
+
+fn Intake.accept(mut s:Intake,j:Job,bytes:[u8],h:bm_survey_pair.RangeHeaders) fails {ImportIssue} {
+    if bytes.len()>j.span.length {fail ImportIssue.Transfer}
+    s.todo=.None
+    let verified=s.files[j.index].verify(j.span,bytes.len(),h)?
+    if s.phase==.Headers {s.accept_header(j,bytes,verified)?;return}
+    if !verified || j.span.length==0 {fail ImportIssue.Sequence}
+    if s.phase==.Preview {
+        let .Some(r)=std.mem.replace(mut s.overview,.None) else {fail ImportIssue.Sequence}
+        s.read_blocks(mut r,j,bytes)?
+        s.overview=.Some(move r)
+    } else if s.phase==.Measuring && s.plans {
+        let .Some(r)=std.mem.replace(mut s.revisions,.None) else {fail ImportIssue.Sequence}
+        if (try r.accept(j.index,bytes)) is .Err(e) {fail ImportIssue.Plans(e)}
+        s.revisions=.Some(move r)
+    } else if s.phase==.Measuring && s.pending is .Some(p) {
+        if (try s.raster.accept(p,bytes)) is .Err(e) {fail ImportIssue.Read(e)}
+        s.pending=.None
+    } else {fail ImportIssue.Sequence}
+}
+
+/// Return false for a superseded read. For a transport failure pass an
+/// empty slice and a zero status. HEAD replies have no body. A failed
+/// overview or comparison leaves the established index available.
+pub fn Intake.reply(mut s:Intake,token:u64,bytes:[u8],
+                    headers:bm_survey_pair.RangeHeaders=bm_survey_pair.RangeHeaders {status:0}) -> bool fails {ImportIssue} {
+    let .Some(j)=s.todo else {return false}
+    if j.token!=token {return false}
+    if (try s.accept(j,bytes,headers)) is .Err(e) {
+        s.cancel()
+        fail e
+    }
+    true
+}
+
+// A prefix may end halfway through the first overview block. Join only
+// that block. Subsequent adjacent blocks borrow the reply directly.
+fn Intake.read_blocks(s:Intake,mut r:bm_geotiff.Reader,j:Job,bytes:[u8]) fails {ImportIssue} {
+    let pos=j.span.start
+    let end=pos+bytes.len()
+    while pos<end {
+        let .Some(span)=r.next() else {fail ImportIssue.Sequence}
+        let right=span.start+span.length
+        if span.start>pos || pos>=right || right>end {fail ImportIssue.Sequence}
+        let body=bytes[pos-j.span.start..right-j.span.start]
+        if span.start<pos {
+            let first=bm_geotiff.Span {start:span.start,length:pos-span.start}
+            let .Some(buffer)=s.raster.cached(j.index,first) else {fail ImportIssue.Sequence}
+            for b in body {buffer.push(b)}
+            if (try r.accept(span.start,buffer)) is .Err(e) {fail ImportIssue.Raster(e)}
+        } else if (try r.accept(span.start,body)) is .Err(e) {fail ImportIssue.Raster(e)}
+        pos=right
+    }
+}
