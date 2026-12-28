@@ -19,25 +19,27 @@ struct Body {
   crown: vec4f,   // head centre, stitch strength
   crown0: vec4f,
   axis: mat4x4f,  // head frame, columns; the last holds 1 while the torso is still growing inside the cloth
-  hand: array<vec4f, 2>, // where each hand holds the cloth, and how firmly
+  hand: array<vec4f, 2>, // the arms the cloth is tied to: hand and how firmly it is tied, then elbow and shoulder
+  elbow: array<vec4f, 2>,
+  shoulder: array<vec4f, 2>,
   sub: vec4f,     // substep counter, gravity scale, dressing pull per substep, how far the head has turned to look
 }
 struct Grid { head: array<atomic<u32>, HEADS>, next: array<u32, V> }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> pos: array<vec4f, V>;
 @group(0) @binding(2) var<storage, read_write> vel: array<vec4f, V2>;   // velocity, then position at the start of the substep
-@group(0) @binding(3) var<storage, read_write> cut: array<f32, CUT>;    // six rest lengths per vertex, reach from the crown, flat x and z, then stitches
+@group(0) @binding(3) var<storage, read_write> cut: array<f32, CUT>;    // rest lengths, LINKS per vertex, reach from the crown, flat x and z, then stitches
 @group(0) @binding(4) var<storage, read_write> grid: Grid;
 @group(0) @binding(5) var<storage, read_write> body: Body;
 @group(0) @binding(6) var<storage, read_write> work: array<vec4f, V2>;  // contact shifts, then normals
 @group(0) @binding(7) var<storage, read_write> img: array<atomic<u32>, IMG>;
 @group(0) @binding(8) var<storage, read_write> cells: array<vec4f, CELLS>;
 
-fn rest(i: u32, k: u32) -> f32 { return cut[i * 6u + k]; }
-fn reach(i: u32) -> f32 { return cut[V * 6u + i]; }
-fn flat2(i: u32) -> vec2f { return vec2f(cut[V * 7u + i * 2u], cut[V * 7u + i * 2u + 1u]); }
+fn rest(i: u32, k: u32) -> f32 { return cut[i * LINKS + k]; }
+fn reach(i: u32) -> f32 { return cut[V * LINKS + i]; }
+fn flat2(i: u32) -> vec2f { return vec2f(cut[V * (LINKS + 1u) + i * 2u], cut[V * (LINKS + 1u) + i * 2u + 1u]); }
 
-fn stitch(i: u32) -> vec4f { let k = V * 9u + i * 4u; return vec4f(cut[k], cut[k + 1u], cut[k + 2u], cut[k + 3u]); }
+fn stitch(i: u32) -> vec4f { let k = V * (LINKS + 3u) + i * 4u; return vec4f(cut[k], cut[k + 1u], cut[k + 2u], cut[k + 3u]); }
 
 @compute @workgroup_size(64) fn begin(@builtin(global_invocation_id) g: vec3u) {
   let i = g.x; if (i >= V) { return; }
@@ -81,18 +83,32 @@ fn pull(a: u32, b: u32, k: u32, give: f32) {
   pos[a] = vec4f(pa.xyz + c, pa.w);
   pos[b] = vec4f(pb.xyz - c, pb.w);
 }
-// Six kinds of link, two colours each: no two links in a pass share a vertex.
+// Only pushes: a fold may not close tighter than the cloth allows.
+fn spread(a: u32, b: u32, k: u32) {
+  let l = rest(a, k) * FOLD; if (l <= 0.0) { return; }
+  let pa = pos[a]; let pb = pos[b];
+  let d = pb.xyz - pa.xyz; let len = max(length(d), 1e-6);
+  if (len >= l) { return; }
+  let c = d * ((len - l) / (len * (2.0 + FOLD_GIVE)));
+  pos[a] = vec4f(pa.xyz + c, pa.w);
+  pos[b] = vec4f(pb.xyz - c, pb.w);
+}
+// Eight kinds of link, two colours each: no two links in a pass share a vertex.
 fn link(id: u32, kind: u32, odd: u32) {
   if (id >= V / 2u) { return; }
   let m = id % (N / 2u); let q = id / (N / 2u);
-  let s1 = m * 2u + odd;
-  let s2 = (m >> 1u) * 4u + (m & 1u) + 2u * odd;
-  if (kind == 0u) { if (s1 + 1u < N) { let a = q * N + s1; pull(a, a + 1u, 0u, 0.0); } }
-  else if (kind == 1u) { if (s1 + 1u < N) { let a = s1 * N + q; pull(a, a + N, 1u, 0.0); } }
-  else if (kind == 2u) { if (s1 + 1u < N && q + 1u < N) { let a = s1 * N + q; pull(a, a + N + 1u, 2u, SHEAR); } }
-  else if (kind == 3u) { if (s1 + 1u < N && q > 0u) { let a = s1 * N + q; pull(a, a + N - 1u, 3u, SHEAR); } }
-  else if (kind == 4u) { if (s2 + 2u < N) { let a = q * N + s2; pull(a, a + 2u, 4u, BEND); } }
-  else { if (s2 + 2u < N) { let a = s2 * N + q; pull(a, a + 2u * N, 5u, BEND); } }
+  // Blocks of `span` starts, every other block.
+  let span = array<u32, 8>(1u, 1u, 1u, 1u, 2u, 2u, 4u, 4u)[kind];
+  let s = (m / span) * 2u * span + m % span + span * odd;
+  if (s + span >= N) { return; }
+  if (kind == 0u) { let a = q * N + s; pull(a, a + 1u, 0u, 0.0); }
+  else if (kind == 1u) { let a = s * N + q; pull(a, a + N, 1u, 0.0); }
+  else if (kind == 2u) { if (q + 1u < N) { let a = s * N + q; pull(a, a + N + 1u, 2u, SHEAR); } }
+  else if (kind == 3u) { if (q > 0u) { let a = s * N + q; pull(a, a + N - 1u, 3u, SHEAR); } }
+  else if (kind == 4u) { let a = q * N + s; pull(a, a + 2u, 4u, BEND); }
+  else if (kind == 5u) { let a = s * N + q; pull(a, a + 2u * N, 5u, BEND); }
+  else if (kind == 6u) { let a = q * N + s; spread(a, a + 4u, 6u); }
+  else { let a = s * N + q; spread(a, a + 4u * N, 7u); }
 }
 @compute @workgroup_size(64) fn link_0(@builtin(global_invocation_id) g: vec3u) { link(g.x, 0u, 0u); }
 @compute @workgroup_size(64) fn link_1(@builtin(global_invocation_id) g: vec3u) { link(g.x, 0u, 1u); }
@@ -106,6 +122,10 @@ fn link(id: u32, kind: u32, odd: u32) {
 @compute @workgroup_size(64) fn link_9(@builtin(global_invocation_id) g: vec3u) { link(g.x, 4u, 1u); }
 @compute @workgroup_size(64) fn link_10(@builtin(global_invocation_id) g: vec3u) { link(g.x, 5u, 0u); }
 @compute @workgroup_size(64) fn link_11(@builtin(global_invocation_id) g: vec3u) { link(g.x, 5u, 1u); }
+@compute @workgroup_size(64) fn link_12(@builtin(global_invocation_id) g: vec3u) { link(g.x, 6u, 0u); }
+@compute @workgroup_size(64) fn link_13(@builtin(global_invocation_id) g: vec3u) { link(g.x, 6u, 1u); }
+@compute @workgroup_size(64) fn link_14(@builtin(global_invocation_id) g: vec3u) { link(g.x, 7u, 0u); }
+@compute @workgroup_size(64) fn link_15(@builtin(global_invocation_id) g: vec3u) { link(g.x, 7u, 1u); }
 
 fn hash3(c: vec3i) -> u32 {
   let h = (bitcast<u32>(c.x) * 73856093u) ^ (bitcast<u32>(c.y) * 19349663u) ^ (bitcast<u32>(c.z) * 83492791u);
@@ -161,7 +181,7 @@ fn bell(i: u32, crown: vec3f) -> vec4f {
   work[i] = vec4f(sum * fade / max(1.0, cnt * 0.6), 0.0);
 }
 
-// `home` is where the cloth belongs. With a weight of 1, cloth on the wrong side of the bone goes round to it.
+// `home` points to the side of the body the cloth is cut for. With a weight of 1, cloth on the wrong side of the bone goes round to it.
 fn bone_hit(p: vec3f, q: vec3f, b: Bone, b0: Bone, f: f32, home: vec4f) -> vec3f {
   let a = mix(b0.a, b.a, f); let c = mix(b0.b, b.b, f);
   let ab = c.xyz - a.xyz;
@@ -173,15 +193,16 @@ fn bone_hit(p: vec3f, q: vec3f, b: Bone, b0: Bone, f: f32, home: vec4f) -> vec3f
   if (l >= skin || l < 1e-5) { return p; }
   var n = d / l; let pen = skin - l;
   if (home.w > 0.0) {
-    let side = home.xyz - o; let h = normalize(vec3f(side.x, 0.0, side.z) + vec3f(0.0, 0.0, 1e-5));
-    if (dot(n, h) < 0.0) { n = h; }
+    if (dot(n, home.xyz) < 0.0) { n = home.xyz; }
   }
   var out = p + n * min(pen, 0.02);
   let carry = mix(b.a.xyz - b0.a.xyz, b.b.xyz - b0.b.xyz, t) / P.step.y;
   let rel = out - q - carry;
   let tan = rel - n * dot(rel, n);
   let tl = length(tan);
-  if (tl > 1e-7) { out -= tan * min(1.0, GRIP * pen / tl + 0.02); }
+  // Cloth slides over the body while it grows, or it stays where it first landed.
+  let hold = GRIP * (1.0 - 0.85 * body.axis[3].x);
+  if (tl > 1e-7) { out -= tan * min(1.0, hold * pen / tl + 0.02); }
   return out;
 }
 @compute @workgroup_size(64) fn meet_body(@builtin(global_invocation_id) g: vec3u) {
@@ -196,16 +217,30 @@ fn bone_hit(p: vec3f, q: vec3f, b: Bone, b0: Bone, f: f32, home: vec4f) -> vec3f
     let m = stitch(i);
     if (m.w > 0.0) { p += (crown + (body.axis * vec4f(m.xyz, 0.0)).xyz - p) * live * m.w; }
     else if (m.w < 0.0) {
-      let hand = select(body.hand[0], body.hand[1], m.x > 0.0);
-      p += (hand.xyz + vec3f(m.x * m.y, m.z, 0.0) - p) * hand.w * -m.w;
+      let side = select(0u, 1u, m.x > 0.0); let hand = body.hand[side];
+      let arm = body.elbow[side].xyz - hand.xyz;
+      // Tucked under the outer edge of the forearm.
+      let out = normalize(vec3f(arm.z, 0.0, -arm.x) * select(-1.0, 1.0, side == 0u) + vec3f(0.0, 0.0, 1e-5));
+      let along = abs(m.x) - 1.0; let up = max(along - 1.0, 0.0);
+      let rear = normalize(out * -0.3 + vec3f(0.0, 0.0, -1.0));
+      let hold = hand.xyz + arm * min(along, 1.0) + (body.shoulder[side].xyz - body.elbow[side].xyz) * up * 0.6
+        + mix(out * TUCK.x - vec3f(0.0, TUCK.y, 0.0), rear * (TUCK.x + 0.03), smoothstep(0.0, 0.5, up));
+      p += (hold - p) * hand.w * -m.w;
     }
-    if (body.sub.z > 0.0) { let t = bell(i, crown); p += (t.xyz - p) * body.sub.z * t.w; }
+    if (body.sub.z > 0.0) {
+      // Slack of a hand's width: pinned to a thin shell, the cloth could only buckle into fine ribs.
+      let t = bell(i, crown); let d = t.xyz - p;
+      p += d * body.sub.z * t.w * max(0.0, 1.0 - 0.07 / max(length(d), 1e-4));
+    }
     // No vertex may be farther from the crown than the cloth between them.
     let top = crown + body.axis[1].xyz * HEAD_R;
     let d = p - top; let l = length(d); let far = reach(i) * 1.01 + 0.01;
     if (l > far) { p -= d * ((l - far) / l) * min(1.0, live * 0.5); }
     var home = vec4f(0.0);
-    if (body.axis[3].x > 0.0) { home = vec4f(bell(i, crown).xyz, 1.0); }
+    if (body.axis[3].x > 0.0) {
+      let f2 = flat2(i); let d = (body.axis * vec4f(f2.x, 0.0, f2.y, 0.0)).xyz;
+      home = vec4f(normalize(vec3f(d.x, 0.0, d.z + 1e-5)), 1.0);
+    }
     for (var b = 0u; b < BONES; b++) { p = bone_hit(p, q, body.now[b], body.last[b], f, select(vec4f(0.0), home, b < TORSO)); }
   }
   if (p.y < FLOOR) {
@@ -241,7 +276,7 @@ fn eye() -> Eye {
   let cy = cos(P.view.x); let sy = sin(P.view.x); let cp = cos(P.view.y); let sp = sin(P.view.y);
   let z = vec3f(sy * cp, sp, cy * cp);
   let x = vec3f(cy, 0.0, -sy);
-  return Eye(vec3f(0.0, 0.70, 0.08) + z * P.view.z, x, cross(z, x), z);
+  return Eye(vec3f(0.0, 0.67, 0.08) + z * P.view.z, x, cross(z, x), z);
 }
 fn to_view(e: Eye, p: vec3f) -> vec3f {
   let d = p - e.o; let w = max(-dot(d, e.z), 0.1);
@@ -366,7 +401,20 @@ fn tone(x: u32, y: u32) -> f32 {
   let sky = 0.12 * (n.y * 0.5 + 0.5);
   let edge_ = pow(1.0 - abs(dot(n, eyeward)), 3.0);
   var o = key * P.light.w * mix(0.45, 1.0, open) + (fill + sky) * open + key * edge_ * 0.5;
-  if (inside) { o *= 0.07; }
+  // The lining is black round the face and dim at the hem.
+  // Whatever is seen through the mouth of the hood is in the dark.
+  if (body.crown.w > 0.0) {
+    let from_ = (e.o - body.crown.xyz) * mat3x3f(body.axis[0].xyz, body.axis[1].xyz, body.axis[2].xyz);
+    let to = (p - body.crown.xyz) * mat3x3f(body.axis[0].xyz, body.axis[1].xyz, body.axis[2].xyz);
+    let k = (from_.z - MOUTH.z) / max(from_.z - to.z, 1e-4);
+    let at_ = mix(from_.xy, to.xy, k);
+    if (to.z < MOUTH.z) { o *= smoothstep(0.88, 1.0, length((at_ - vec2f(0.0, 0.045 - MOUTH.y)) / MOUTH.xy)); }
+  }
+  // The lining is black round the face and dim at the hem.
+  // No light reaches into the mouth of the hood.
+  let hd = p - body.crown.xyz; let mouth = vec2f(dot(hd, body.axis[0].xyz) / 0.074, (dot(hd, body.axis[1].xyz) + 0.115) / 0.165);
+  if (body.crown.w > 0.0 && dot(hd, body.axis[2].xyz) > 0.0) { o *= smoothstep(0.85, 1.0, length(mouth)); }
+  if (inside) { let f = flat2(t.a); o *= 0.12 * smoothstep(0.75, 1.1, length(f)); }
   return o;
 }
 fn bayer(x: u32, y: u32) -> f32 {
@@ -396,21 +444,23 @@ fn rnd(n: u32) -> f32 { var x = n * 747796405u + 2891336453u; x = ((x >> ((x >> 
   let c = vec2i(floor(q.xy / f32(SS)));
   if (c.x < 0 || c.y < 0 || c.x >= i32(CW) || c.y >= i32(CH)) { return; }
   let n = u32(c.y) * CW + u32(c.x);
-  if (rnd(s + 7u) < exp(-t * 0.75)) { cells[n].z = 1.0; }
+  if (rnd(s + 7u) < exp(-t * 0.75)) { if (cells[n].y < 4.0) { cells[n].y += 4.0; } }
 }
+// x: radius drawn, y: tone, plus 4 where there is dust, z: radius of the cloth, w: radius of the ghost.
 @compute @workgroup_size(8, 8) fn screen_dots(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= CW || g.y >= CH) { return; }
   let i = g.y * CW + g.x; let c = cells[i];
-  let l = clamp(pow(max(c.y, 0.0), 1.15) * 1.06 - 0.03, 0.0, 1.0);
+  let dusty = c.y >= 4.0; let t = select(c.y, c.y - 4.0, dusty);
+  let l = clamp(pow(max(t, 0.0), 1.15) * 1.06 - 0.03, 0.0, 1.0);
   var want = select(0.0, 0.50 + 0.26 * smoothstep(0.45, 0.95, l), l > bayer(g.x & 7u, g.y & 7u));
-  want = max(want, c.z * 0.42);
-  // Dots grow quickly and shrink slowly. Slower still when the figure goes: it leaves an afterimage.
-  let gone = P.step.w - GONE;
-  let shrink = select(0.22, 0.030, c.w > 0.5 && gone > 0.0 && gone < 3.0);
-  let rate = select(shrink, P.mode.z, want > c.x);
-  let r = select(mix(c.x, want, rate), want, P.mode.x > 0.5);
-  let cloth = select(select(c.w, 0.0, c.z > 0.0), 1.0, want > 0.45);
-  cells[i] = vec4f(r, c.y, 0.0, cloth);
+  if (dusty) { want = max(want, 0.42); }
+  // Dots grow quickly and shrink slowly.
+  let r = select(mix(c.z, want, select(select(0.35, 0.75, P.step.w >= GONE && P.step.w < GONE + 1.5), P.mode.z, want > c.z)), want, P.mode.x > 0.5);
+  // When the figure goes, its last print stays behind and fades on its own.
+  var ghost = c.w * 0.972;
+  if (P.step.w >= GONE && P.mode.y < GONE) { ghost = c.z * 0.92; }
+  if (ghost < 0.06 || P.mode.x > 0.5) { ghost = 0.0; }
+  cells[i] = vec4f(max(r, ghost), t, r, ghost);
 }
 // The finished picture as RGBA bytes over the image buffer, for native output.
 @compute @workgroup_size(8, 8) fn paint(@builtin(global_invocation_id) g: vec3u) {
