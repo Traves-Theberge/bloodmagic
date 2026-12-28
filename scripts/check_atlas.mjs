@@ -40,33 +40,17 @@ test("Atlas location entry and Mercator addressing have explicit domains",()=>{
   }
 });
 
-import {sampleAt,gridData,raster,asciiGrid,transect as islandLine} from "../docs/web_map_studio/island-grid.js";
 import {terrainView} from "../docs/web_map_studio/terrain-mesh.js";
 
-test("Island raster, spectral bands, cross-section and ASCII elevations share one grid",()=>{
+// The viewer and section tests now live in bm_coast and bm_coast_view.
+// Keep the public low-level generator ABI independently usable.
+test("The legacy island module still exposes local elevation and band planes",()=>{
   const mod=new WebAssembly.Module(file("atlas_island.wasm"));
   assert.deepEqual(WebAssembly.Module.imports(mod),[]);
   const w=new WebAssembly.Instance(mod).exports;
   assert.equal(w.coast(10,1025,50,40),0);
-  const coast=gridData(w,1337,240,160,40);
-  assert.ok(coast.min<-1000&&coast.max>1000);
-  const line=islandLine(coast,[[30.5,20.5],[230.5,20.5]]);
-  assert.equal(line.length,8000);
-  assert.equal(line.rows.at(-1).n,5580);
-  const p=sampleAt(coast,130.5,20.5);assert.equal(p.z,line.rows[100].z);
-  assert.equal(sampleAt(coast,240,0),null);
-  const data=asciiGrid(coast).split("\n");
-  assert.equal(data[0],"ncols 240");assert.equal(data[1],"nrows 160");
-  close(+data[26].split(" ")[130],p.z,.001);
-  const settings={mode:0,band:0,azimuth:315,elevation:40,sea:0};
-  const normal=raster(coast,settings);
-  assert.ok(normal.land>raster(coast,{...settings,sea:900}).land);
-  for(const [mode,count] of [2,4,6].entries())for(let band=0;band<count;band++){
-    const image=raster(coast,{...settings,mode,band}).data;
-    assert.equal(image.byteLength,240*160*4);
-    assert.equal(image[3],255);
-    assert.ok(new Set(image).size>12);
-  }
+  assert.equal(w.coast(1337,240,160,40),240*160);
+  assert.ok(w.island_ptr()+240*160*12<=w.memory.buffer.byteLength);
 });
 
 test("Terrain picking projects a visible surface back into the same cell across camera angles",()=>{

@@ -63,30 +63,20 @@ async function run(browser){
   await click('[data-mode="3"]');await earth.waitFor({state:"visible"});
   await click('[data-mode="4"]');await galaxy.waitFor({state:"visible"});
 
-  await open(0,"island","&scene=island");
-  const island=id=>`#island [data-id="${id}"]`;
-  const old=await snap();
-  assert.ok(old.land>0&&old.contours>0);
-  await p.focus(island("sea"));await p.keyboard.press("End");await ready("island");
-  assert.ok((await snap()).land<old.land);
-  await click("#btn-reset");await ready("island");
-  const webgl=await p.evaluate(()=>!!document.createElement("canvas").getContext("webgl2"));
-  if(webgl){
-    await click(island("mesh"));await ready("island");assert.equal((await snap()).tilted,true);
-    const b=await p.locator("#stage").boundingBox();
-    await p.mouse.click(b.x+b.width/2,b.y+b.height*.55);
-    const picked=(await snap()).point;
-    assert.notDeepEqual(picked,old.point);
-    await click(island("flat"));assert.deepEqual((await snap()).point,picked);
+  // The same iframe handles all three tabs. Band selection, picking,
+  // data sources, exports and the tour run in the Blood test suite.
+  assert.equal(requests.some(x=>x.endsWith("/coast.wasm")),false);
+  await p.goto(site.href+"?mode=0&scene=island",{waitUntil:"domcontentloaded"});
+  const coast=p.frameLocator("#coast");
+  await coast.locator("body[data-ready]").waitFor({state:"visible",timeout:transferTime});
+  for(const n of [1,2,0]){
+    await click('[data-mode="'+n+'"]');
+    await coast.locator('button[data-mode="'+n+'"][aria-current=true]').waitFor({state:"attached"});
   }
-  await tab(1,"island");await p.selectOption(island("layer"),"2");
-  assert.equal((await snap()).band,"Surface normals");
-  await tab(2,"island");await p.selectOption(island("layer"),"4");
-  assert.equal((await snap()).band,"Radar SAR");
-  assert.ok((await file("Cross-section")).toString().includes("thermal_c,sar"));
-  await widths("island");
-  await p.fill(island("seed"),"4099");await p.press(island("seed"),"Enter");
-  await p.waitForFunction(()=>window.__bloodmagic.snapshot().atlas?.seed===4099);
+  assert.equal(requests.some(x=>x.endsWith("kauai-optical.gz")),false);
+  await p.selectOption("#scene","kauai");
+  await coast.locator('[data-blood-live]').filter({hasText:"KAUAI"}).waitFor({state:"attached",timeout:transferTime});
+  const webgl=await p.evaluate(()=>!!document.createElement("canvas").getContext("webgl2"));
   if(webgl){
     for(const params of ["?mode=0","?mode=2&scene=rim"]){
       await p.goto(site.href+params);

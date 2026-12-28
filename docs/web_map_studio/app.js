@@ -1,5 +1,4 @@
 import {Streets,Region,TileInspector} from "./map-sheet.js";
-import {Island} from "./island.js";
 import {SurveyControl} from "./control.js";
 import {FieldSurvey} from "./field.js";
 (() => {
@@ -9,12 +8,12 @@ import {FieldSurvey} from "./field.js";
   const charts=new Map();
   const MAP_MODES=["topo", "normal", "satellite", "globe", "galaxy", "lidar", "control", "streets", "region", "tiles"];
   const state={mode:StudioUI.initialMode(MAP_MODES.length)};
-  const fieldActive=()=>state.mode===6||state.mode===5||(state.mode<=2&&$("scene").value!=="island");
+  const surface=()=>state.mode<=2 && $("scene").selectedOptions[0]?.dataset.surface;
+  const fieldActive=()=>state.mode===6||state.mode===5||(state.mode<=2&&!surface());
 
   let inspection=null;
   function activateChart(){
-    const View=fieldActive()||state.mode===3||state.mode===4?null:
-      state.mode===7?Streets:state.mode===8?Region:state.mode===9?TileInspector:Island;
+    const View=state.mode===7?Streets:state.mode===8?Region:state.mode===9?TileInspector:null;
     if(!wasm)return;
     if(chart?.constructor!==View){
       chart?.show(false);chart=null;
@@ -41,6 +40,15 @@ import {FieldSurvey} from "./field.js";
     });
     const field=fieldActive(),reference=state.mode===6,mapping=field&&!reference;
     activateChart();
+    const page=surface(),frame=$("coast");
+    frame.hidden=!page;
+    if(page){
+      const scene=$("scene").value;
+      if(frame.dataset.scene!==scene || !frame.contentDocument?.body?.hasAttribute("data-ready")){
+        frame.dataset.scene=scene;
+        frame.src=page+"?"+new URLSearchParams({scene,mode:state.mode});
+      }else frame.contentDocument.querySelector('button[data-mode="'+state.mode+'"]')?.click();
+    }
     $("field").hidden=$("field-footer").hidden=!mapping;
     $("control").hidden=$("control-footer").hidden=!reference;
     $("open-height-check").hidden=!reference;
@@ -71,7 +79,8 @@ import {FieldSurvey} from "./field.js";
       });
     });
     $("btn-reset").onclick=()=>{
-      if(chart)chart.reset();
+      if(surface())$("coast").contentDocument?.querySelector('button[data-key="r"]')?.click();
+      else if(chart)chart.reset();
       else if(state.mode===6)control?.reset();
       else survey?.reset();
     };
@@ -108,7 +117,7 @@ import {FieldSurvey} from "./field.js";
         $("data-dialog").addEventListener("close",updateUI,{once:true});
         survey.sources.openRim(state.mode);
       } else {
-        if(scene==="island")$("scene").value="island";
+        if(Array.from($("scene").options).some(o=>o.dataset.surface && o.value===scene))$("scene").value=scene;
         updateUI();
       }
     }catch(err){

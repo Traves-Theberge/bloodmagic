@@ -1,0 +1,103 @@
+namespace bm_coast_data
+
+// NOAA's THREDDS service may end a large request after the header. Use
+// eight independently verified DAP2 grid sections with a stride of 3.
+const W:u64=2433
+const ROWS:u64=256
+const H:u64=2048
+const DELTA:f64=0.000277777779
+const WEST:f64= -160.4001851851865+5760.0*0.000092592593
+const SOUTH:f64=21.5498148148165+2304.0*0.000092592593
+
+fn noaa_hash(i:u64)->str {
+    let keys=[
+        "965e977247cee33ac63f8d16b21bdb2f4a734bf00dd71cdd67b4a0fd0742464e",
+        "67fb2cfcf7421cbe10fc71a9385778017b71d3db752f3a2fa1e3ecf941d7ce22",
+        "0b54335130c87d8c3902c3a082151e828ae8632fa106db8fc8a9e4ec4d0b25f8",
+        "63e372be4bd36d674838d63891a7988a8a9274d4ee883a8c84239c15616c9b37",
+        "c3b22f37d014f13fd4d1f377778289f83cf4e0b3a1054fd1cb09d40a47c986aa",
+        "80ad7623dec061c62dc731bda69bbadf8aae0b7b19ec59ed50f41d062dcfdab4",
+        "a57b59d650aa27fc4cabb133f03e2e25bdc67b4479520bc7b1621a6552493815",
+        "5ec298e136ff1817fe06569d8c76841923b768dd95bf1b08cbf6b0a91cc660e3"
+    ]
+    keys[i].clone()
+}
+
+fn dimension(raw:[u8],p:u64,n:u64)->bool {
+    std.bytes.load_u32_be(raw,p).to_u64()==n && std.bytes.load_u32_be(raw,p+4).to_u64()==n
+}
+
+fn axis(raw:[u8],p:u64,n:u64,first:f64)->bool {
+    if !dimension(raw,p,n) {return false}
+    for i in 0u64..n {
+        let value=std.f64.from_bits(std.bytes.load_u64_be(raw,p+8+i*8))
+        if !(std.f64.abs(value-first-i.to_f64()*DELTA)<1.0e-7) {return false}
+    }
+    true
+}
+
+fn strip(raw:[u8],i:u64,mut z:Vec<f32>) fails {Rejected} {
+    let start=208u64
+    let size=ROWS*W
+    let lat=start+8+4*size
+    let lon=lat+8+8*ROWS
+    if i>=8 || raw.len!=lon+8+8*W || digest(raw)!=noaa_hash(i) {fail Rejected {why:"Unexpected NOAA section ${i}."}}
+    if !dimension(raw,start,size) || !axis(raw,lat,ROWS,SOUTH+(i*ROWS).to_f64()*DELTA) ||
+       !axis(raw,lon,W,WEST) {fail Rejected {why:"Unexpected DAP2 coordinates."}}
+    for j in 0u64..size {
+        let h=std.f32.from_bits(std.bytes.load_u32_be(raw,start+8+j*4))
+        if !(h>= -8000.0f32 && h<=2500.0f32) {fail Rejected {why:"Missing or invalid elevation in NOAA section ${i}."}}
+        z.push(h)
+    }
+}
+
+fn sample(z:[f32],u:f64,v:f64)->f64 fails {Rejected} {
+    if !(u>=0.0 && v>=0.0 && u<(W-1).to_f64() && v<(H-1).to_f64()) {
+        fail Rejected {why:"Point outside NOAA grid."}
+    }
+    let x=u.to_u64()
+    let y=v.to_u64()
+    let k=x+y*W
+    let a=u-x.to_f64()
+    let b=v-y.to_f64()
+    let south=(1.0-a)*z[k].to_f64()+a*z[k+1].to_f64()
+    let north=(1.0-a)*z[k+W].to_f64()+a*z[k+W+1].to_f64()
+    (1.0-b)*south+b*north
+}
+
+fn terrain(cache:str,destination:str) needs {std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError,Rejected} {
+    let grid=bm_coast.kauai()
+    let z:Vec<f32>=Vec.with_capacity(W*H)
+    for i in 0u64..8 {
+        let stop=2304u64+i*768+765
+        let bytes=std.sys.Fs.read("${cache}/row-${stop}.dods")?
+        strip(bytes,i,mut z)?
+    }
+    let zone=bm_geo.UtmZone {number:4u8,south:false}
+    let n=grid.width*grid.height
+    let values:Vec<u16>=Vec.with_capacity(n)
+    let low=1.0e5
+    let high= -1.0e5
+    let dry=0u64
+    for y in 0u64..grid.height {
+        for x in 0u64..grid.width {
+            let q=grid.xy(x.to_f64()+0.5,y.to_f64()+0.5)
+            let .Some(p)=zone.unproject(q) else {fail Rejected {why:"Invalid UTM location."}}
+            let h=sample(z,(p.lon-WEST)/DELTA,(p.lat-SOUTH)/DELTA)?
+            let count=std.f64.round(4.0*h)+32768.0
+            if count<0.0 || count>65535.0 {fail Rejected {why:"Elevation outside encoding."}}
+            values.push(count.to_u16())
+            if count>32768.0 {dry+=1}
+            low=std.f64.min(low,h)
+            high=std.f64.max(high,h)
+        }
+    }
+    let data=bm_coast.predict(values,grid.width)
+    let compressed=std.compress.gzip.compress_level(data,9u8)
+    let .Ok(check)=try bm_coast.kauai_heights(compressed) else {fail Rejected {why:"Bad coastal grid."}}
+    for i in 0u64..n {
+        if check[i]*4.0f32!=values[i].to_f32()-32768.0f32 {fail Rejected {why:"Height changed in transit."}}
+    }
+    std.sys.Stdio.eprintln("Kauai before rounding ${low} … ${high} m MHW, ${dry} stored cells above zero, ${compressed.len()} bytes, ${digest(data)}")
+    std.sys.Fs.write_atomic("${destination}/kauai-height.gz",compressed)?
+}
