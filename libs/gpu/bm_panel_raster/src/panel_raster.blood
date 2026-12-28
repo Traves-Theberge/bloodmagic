@@ -5019,4 +5019,408 @@ fragment float4 panel_node_edge_fs(
     }
     return panel_finish_color(col, params);
 }
+
+// Standalone pipelines after buffer slot 30 reuse [[buffer(1)]] for their descriptor buffer because
+// Metal limits each stage to 31 slots (0..30) and slots 0/4 hold UiFrame and PanelRenderParams.
+struct UiToggleSwitch {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float toggle_t;
+    float well_ratio;
+    uint track_rgba;
+    uint active_rgba;
+    uint thumb_rgba;
+    uint led_rgba;
+    uint rim_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    float led_ratio;
+    uint pad;
+};
+
+struct UiRotaryKnob {
+    float cx;
+    float cy;
+    float radius;
+    float value;
+    float min_angle;
+    float max_angle;
+    uint tick_count;
+    uint cap_rgba;
+    uint arc_rgba;
+    uint track_rgba;
+    uint tick_rgba;
+    uint notch_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    uint knurl_count;
+};
+
+static_assert(sizeof(UiToggleSwitch) == 64, "UiToggleSwitch size mismatch");
+static_assert(sizeof(UiRotaryKnob) == 64, "UiRotaryKnob size mismatch");
+
+constant uint TOGGLE_SWITCH_FLAG_VERTICAL = 1u;
+constant uint TOGGLE_SWITCH_FLAG_LED = 2u;
+constant uint TOGGLE_SWITCH_FLAG_DISABLED = 4u;
+constant uint TOGGLE_SWITCH_FLAG_HOVER = 8u;
+constant uint TOGGLE_SWITCH_FLAG_LOCKED = 16u;
+constant uint TOGGLE_SWITCH_FLAG_CLIP = 32u;
+
+constant uint ROTARY_KNOB_FLAG_BIPOLAR = 1u;
+constant uint ROTARY_KNOB_FLAG_TICKS = 2u;
+constant uint ROTARY_KNOB_FLAG_HOVER = 4u;
+constant uint ROTARY_KNOB_FLAG_ACTIVE = 8u;
+constant uint ROTARY_KNOB_FLAG_DISABLED = 16u;
+constant uint ROTARY_KNOB_FLAG_CLIP = 32u;
+
+static inline float4 panel_dim_rgba(float4 c, float desat, float rgb_scale, float alpha_scale) {
+    if (c.w <= 1e-6f) {
+        return float4(0.0f);
+    }
+    float3 straight = clamp(c.xyz / c.w, 0.0f, 1.0f);
+    float luma = dot(straight, float3(0.299f, 0.587f, 0.114f));
+    float3 toned = mix(straight, float3(luma), desat) * rgb_scale;
+    float na = clamp(c.w * alpha_scale, 0.0f, 1.0f);
+    return float4(clamp(toned, 0.0f, 1.0f) * na, na);
+}
+
+static inline float panel_wrap_angle_diff(float a, float center) {
+    float d = a - center;
+    return d - 6.2831853f * round(d * 0.15915494f);
+}
+
+vertex PanelBoxOut panel_toggle_switch_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiToggleSwitch* switches [[buffer(1)]]
+) {
+    UiToggleSwitch s = switches[i];
+    float2 pad = float2(2.0f, 2.0f);
+    float2 lo = float2(s.rect_x, s.rect_y) - pad;
+    float2 sz = float2(s.rect_w, s.rect_h) + 2.0f * pad;
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_toggle_switch_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiToggleSwitch* switches [[buffer(1)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiToggleSwitch s = switches[in.idx];
+    if ((s.flags & TOGGLE_SWITCH_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, s.clip_x, s.clip_y)) {
+        discard_fragment();
+    }
+    if (s.rect_w <= 0.0f || s.rect_h <= 0.0f) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float2 local = in.pt - float2(s.rect_x, s.rect_y);
+    bool vertical = (s.flags & TOGGLE_SWITCH_FLAG_VERTICAL) != 0u;
+    bool show_led = (s.flags & TOGGLE_SWITCH_FLAG_LED) != 0u && s.led_ratio > 0.0f;
+    bool disabled = (s.flags & TOGGLE_SWITCH_FLAG_DISABLED) != 0u;
+    bool locked = (s.flags & TOGGLE_SWITCH_FLAG_LOCKED) != 0u;
+    bool hover = (s.flags & TOGGLE_SWITCH_FLAG_HOVER) != 0u && !disabled;
+
+    float axis_len = vertical ? s.rect_h : s.rect_w;
+    float cross_len = vertical ? s.rect_w : s.rect_h;
+    float along = vertical ? (s.rect_h - local.y) : local.x;
+    float cross = vertical ? local.x : local.y;
+    float c_cross = cross - cross_len * 0.5f;
+    float t = clamp(s.toggle_t, 0.0f, 1.0f);
+
+    float well_h = max(cross_len * clamp(s.well_ratio, 0.25f, 1.0f), 4.0f);
+    float well_half_cross = min(well_h * 0.5f, cross_len * 0.49f);
+    float well_half_along = max(axis_len * 0.5f - 1.0f, well_half_cross);
+    float well_r = min(well_half_cross, well_half_along);
+    float2 well_p = float2(along - axis_len * 0.5f, c_cross);
+    float d_well = panel_rounded_box_sdf(well_p, float2(well_half_along, well_half_cross), well_r);
+
+    float inset = max(well_half_cross * 0.16f, 1.4f);
+    float puck_r = max(well_half_cross - inset, 1.5f);
+    float travel_lo = axis_len * 0.5f - well_half_along + well_half_cross;
+    float travel_hi = axis_len * 0.5f + well_half_along - well_half_cross;
+    float puck_along = mix(travel_lo, travel_hi, t);
+    float2 p_rel = float2(along - puck_along, c_cross);
+
+    float4 track_col = s.track_rgba != 0u ? panel_unpack_rgba8(s.track_rgba) : float4(0.10f, 0.12f, 0.15f, 0.98f);
+    float4 active_col = s.active_rgba != 0u ? panel_unpack_rgba8(s.active_rgba) : float4(0.14f, 0.68f, 0.88f, 0.98f);
+    float4 thumb_col = s.thumb_rgba != 0u ? panel_unpack_rgba8(s.thumb_rgba) : float4(0.76f, 0.80f, 0.86f, 1.0f);
+    float4 led_col = s.led_rgba != 0u ? panel_unpack_rgba8(s.led_rgba) : float4(0.20f, 0.96f, 0.62f, 1.0f);
+    float4 rim_col = s.rim_rgba != 0u ? panel_unpack_rgba8(s.rim_rgba) : float4(0.98f, 0.78f, 0.24f, 1.0f);
+
+    float4 col = float4(0.0f);
+    float well_cov = clamp((0.5f * aa - d_well) / aa, 0.0f, 1.0f);
+    if (well_cov > 0.0f) {
+        float ny = c_cross / max(well_half_cross, 1e-4f);
+        float brush = 0.90f + 0.08f * sin(along * 0.85f + c_cross * 0.30f);
+        float recess = 0.78f + 0.30f * clamp(ny * 0.5f + 0.5f, 0.0f, 1.0f);
+        float3 base_rgb = mix(track_col.xyz, active_col.xyz, t * 0.86f);
+        float side_cov = clamp((puck_along - along) / max(aa * 1.5f, 1.0f) + 0.5f, 0.0f, 1.0f);
+        base_rgb = mix(base_rgb, mix(base_rgb, active_col.xyz, 0.55f), side_cov * t);
+        float3 wrgb = clamp(base_rgb * brush * recess, 0.0f, 1.0f);
+        float inner_lip = clamp((1.05f + 0.5f * aa - abs(d_well + 0.65f)) / aa, 0.0f, 1.0f);
+        wrgb = mix(wrgb, wrgb * 0.45f + float3(0.02f, 0.03f, 0.04f), inner_lip * 0.70f);
+        float wa = mix(track_col.w, active_col.w, t) * well_cov;
+        col = panel_blend_over(col, float4(wrgb * wa, wa));
+    }
+
+    float d_sh = length(p_rel - float2(0.0f, 1.0f)) - (puck_r + 0.3f);
+    float sh_cov = clamp((1.4f - d_sh) / max(aa + 1.4f, 0.5f), 0.0f, 1.0f) * 0.46f * well_cov;
+    if (sh_cov > 0.0f) {
+        col = panel_blend_over(col, float4(0.0f, 0.0f, 0.0f, sh_cov));
+    }
+
+    float d_puck = length(p_rel) - puck_r;
+    float puck_cov = clamp((0.5f * aa - d_puck) / aa, 0.0f, 1.0f);
+    if (puck_cov > 0.0f) {
+        float pr_n = length(p_rel) / max(puck_r, 1e-4f);
+        float ny = p_rel.y / max(puck_r, 1e-4f);
+        float brush = 0.89f + 0.09f * sin(p_rel.x * 1.65f + p_rel.y * 0.45f) + 0.04f * sin(pr_n * 18.0f);
+        float dome = 1.14f - 0.30f * clamp(ny * 0.5f + 0.5f, 0.0f, 1.0f);
+        float3 prgb = clamp(thumb_col.xyz * brush * dome, 0.0f, 1.0f);
+        float rim_band = clamp((0.95f + 0.5f * aa - abs(d_puck + 0.55f)) / aa, 0.0f, 1.0f);
+        float hi_side = clamp(0.55f - ny * 0.65f, 0.0f, 1.0f);
+        prgb = mix(prgb, clamp(prgb * 1.24f + float3(0.16f), 0.0f, 1.0f), rim_band * hi_side * 0.80f);
+        if (locked) {
+            float bar = clamp((0.7f - abs(p_rel.x)) / max(aa, 0.5f), 0.0f, 1.0f)
+                * clamp((puck_r * 0.46f - abs(p_rel.y)) / max(aa, 0.5f), 0.0f, 1.0f);
+            prgb = mix(prgb, prgb * 0.42f, bar * 0.70f);
+        }
+        float pa = thumb_col.w * puck_cov;
+        col = panel_blend_over(col, float4(prgb * pa, pa));
+
+        if (show_led) {
+            float led_r = max(puck_r * clamp(s.led_ratio, 0.10f, 0.45f), 1.1f);
+            float d_led = length(p_rel);
+            float led_cov = clamp((led_r + 0.5f * aa - d_led) / aa, 0.0f, 1.0f);
+            float lit = 0.22f + 0.78f * t;
+            float halo = exp(-(d_led * d_led) / max(led_r * led_r * 2.2f, 1.0f)) * 0.36f * t;
+            if (halo > 0.002f) {
+                float ha = led_col.w * halo * puck_cov;
+                col = panel_blend_over(col, float4(led_col.xyz * ha, ha));
+            }
+            if (led_cov > 0.0f) {
+                float core = clamp(1.0f - d_led / max(led_r, 1e-4f), 0.0f, 1.0f);
+                float3 lrgb = mix(led_col.xyz * lit, float3(1.0f), core * 0.38f * t);
+                float la = led_col.w * led_cov;
+                col = panel_blend_over(col, float4(lrgb * la, la));
+            }
+        }
+    }
+
+    if (hover) {
+        float w_rim = clamp((0.95f + 0.5f * aa - abs(d_well + 0.10f)) / aa, 0.0f, 1.0f);
+        float p_rim = clamp((0.75f + 0.5f * aa - abs(d_puck + 0.20f)) / aa, 0.0f, 1.0f) * 0.70f;
+        float r_cov = max(w_rim, p_rim);
+        if (r_cov > 0.0f) {
+            float ra = rim_col.w * 0.85f * r_cov;
+            col = panel_blend_over(col, float4(rim_col.xyz * ra, ra));
+        }
+    }
+
+    if (disabled) {
+        col = panel_dim_rgba(col, 0.65f, 0.50f, 0.55f);
+    } else if (locked) {
+        col = panel_dim_rgba(col, 0.35f, 0.72f, 0.86f);
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
+
+vertex PanelBoxOut panel_rotary_knob_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiRotaryKnob* knobs [[buffer(1)]]
+) {
+    UiRotaryKnob k = knobs[i];
+    float pad = k.radius + 3.0f;
+    float2 lo = float2(k.cx, k.cy) - float2(pad);
+    float2 sz = float2(pad * 2.0f);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_rotary_knob_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiRotaryKnob* knobs [[buffer(1)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiRotaryKnob k = knobs[in.idx];
+    if ((k.flags & ROTARY_KNOB_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, k.clip_x, k.clip_y)) {
+        discard_fragment();
+    }
+    if (k.radius <= 0.0f || k.max_angle <= k.min_angle) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float2 p = in.pt - float2(k.cx, k.cy);
+    float r = length(p);
+    float R = k.radius;
+    float ang = atan2(p.x, -p.y);
+    float span = k.max_angle - k.min_angle;
+    float mid = 0.5f * (k.min_angle + k.max_angle);
+    float val = clamp(k.value, 0.0f, 1.0f);
+    float val_ang = mix(k.min_angle, k.max_angle, val);
+
+    bool bipolar = (k.flags & ROTARY_KNOB_FLAG_BIPOLAR) != 0u;
+    bool show_ticks = (k.flags & ROTARY_KNOB_FLAG_TICKS) != 0u && k.tick_count >= 2u;
+    bool disabled = (k.flags & ROTARY_KNOB_FLAG_DISABLED) != 0u;
+    bool hover = (k.flags & ROTARY_KNOB_FLAG_HOVER) != 0u && !disabled;
+    bool active = (k.flags & ROTARY_KNOB_FLAG_ACTIVE) != 0u && !disabled;
+
+    float4 cap_col = k.cap_rgba != 0u ? panel_unpack_rgba8(k.cap_rgba) : float4(0.68f, 0.72f, 0.78f, 1.0f);
+    float4 arc_col = k.arc_rgba != 0u ? panel_unpack_rgba8(k.arc_rgba) : float4(0.18f, 0.84f, 0.98f, 1.0f);
+    float4 track_col = k.track_rgba != 0u ? panel_unpack_rgba8(k.track_rgba) : float4(0.18f, 0.21f, 0.26f, 0.92f);
+    float4 tick_col = k.tick_rgba != 0u ? panel_unpack_rgba8(k.tick_rgba) : float4(0.62f, 0.68f, 0.76f, 0.88f);
+    float4 notch_col = k.notch_rgba != 0u ? panel_unpack_rgba8(k.notch_rgba) : float4(0.98f, 0.82f, 0.26f, 1.0f);
+
+    float arc_r = R * 0.90f;
+    float arc_hw = clamp(R * 0.075f, 1.2f, 3.0f);
+    float tick_in = R * 0.72f;
+    float tick_out = R * 0.81f;
+    float skirt_r = R * 0.66f;
+    float cap_r = R * 0.54f;
+    float4 col = float4(0.0f);
+
+    float rel_mid = panel_wrap_angle_diff(ang, mid);
+    float rel_ang = mid + rel_mid;
+    float d_span_rad = span >= 6.282f ? -1.0f : max(k.min_angle - rel_ang, rel_ang - k.max_angle);
+    float d_track_ring = abs(r - arc_r) - arc_hw;
+    float d_track = max(d_track_ring, d_span_rad * max(arc_r, 1.0f));
+    float track_cov = clamp((0.5f * aa - d_track) / aa, 0.0f, 1.0f);
+    if (track_cov > 0.0f) {
+        float ta = track_col.w * track_cov;
+        col = panel_blend_over(col, float4(track_col.xyz * ta, ta));
+    }
+
+    float fill_lo = bipolar ? min(mid, val_ang) : k.min_angle;
+    float fill_hi = bipolar ? max(mid, val_ang) : val_ang;
+    float fill_span = fill_hi - fill_lo;
+    if (fill_span > 0.002f) {
+        float f_mid = 0.5f * (fill_lo + fill_hi);
+        float f_ang = f_mid + panel_wrap_angle_diff(ang, f_mid);
+        float d_fill_rad = fill_span >= 6.282f ? -1.0f : max(fill_lo - f_ang, f_ang - fill_hi);
+        float d_fill = max(d_track_ring, d_fill_rad * max(arc_r, 1.0f));
+        float fill_cov = clamp((0.5f * aa - d_fill) / aa, 0.0f, 1.0f);
+        if (active) {
+            float glow = exp(-max(d_fill, 0.0f) * max(d_fill, 0.0f) / max(arc_hw * arc_hw * 1.4f, 1.0f)) * 0.34f;
+            if (glow > 0.002f) {
+                float ga = arc_col.w * glow;
+                col = panel_blend_over(col, float4(arc_col.xyz * ga, ga));
+            }
+        }
+        if (fill_cov > 0.0f) {
+            float boost = active ? 1.18f : (hover ? 1.08f : 1.0f);
+            float3 frgb = clamp(arc_col.xyz * boost, 0.0f, 1.0f);
+            float fa = arc_col.w * fill_cov;
+            col = panel_blend_over(col, float4(frgb * fa, fa));
+        }
+    }
+
+    if (show_ticks && r >= tick_in - 1.5f && r <= tick_out + 1.5f) {
+        float step = span / float(k.tick_count - 1u);
+        float t_idx = clamp(round((rel_ang - k.min_angle) / max(step, 1e-4f)), 0.0f, float(k.tick_count - 1u));
+        float t_ang = k.min_angle + t_idx * step;
+        float d_t_px = abs(panel_wrap_angle_diff(ang, t_ang)) * max(r, 1.0f);
+        float t_hw = max(0.55f / sc, 0.55f);
+        float radial_cov = clamp((r - tick_in) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp((tick_out - r) / aa + 0.5f, 0.0f, 1.0f);
+        float tk_cov = clamp((t_hw + 0.5f * aa - d_t_px) / aa, 0.0f, 1.0f) * radial_cov;
+        if (tk_cov > 0.0f) {
+            float tka = tick_col.w * tk_cov;
+            col = panel_blend_over(col, float4(tick_col.xyz * tka, tka));
+        }
+    }
+
+    float d_sh = length(p - float2(0.0f, 1.2f)) - (skirt_r + 0.5f);
+    float sh_cov = clamp((1.6f - d_sh) / max(aa + 1.6f, 0.5f), 0.0f, 1.0f) * 0.44f;
+    if (sh_cov > 0.0f) {
+        col = panel_blend_over(col, float4(0.0f, 0.0f, 0.0f, sh_cov));
+    }
+
+    float knurl = k.knurl_count > 0u
+        ? cos(ang * float(k.knurl_count)) * clamp(R * 0.028f, 0.35f, 1.0f)
+        : 0.0f;
+    float d_skirt = r - (skirt_r + knurl);
+    float skirt_cov = clamp((0.5f * aa - d_skirt) / aa, 0.0f, 1.0f);
+    if (skirt_cov > 0.0f) {
+        float k_shade = 0.72f + 0.24f * (k.knurl_count > 0u ? cos(ang * float(k.knurl_count)) : 0.0f);
+        float ny = p.y / max(skirt_r, 1e-4f);
+        float bevel = 0.92f - 0.24f * clamp(ny * 0.5f + 0.5f, 0.0f, 1.0f);
+        float3 srgb = clamp(cap_col.xyz * 0.58f * k_shade * bevel, 0.0f, 1.0f);
+        float sa = cap_col.w * skirt_cov;
+        col = panel_blend_over(col, float4(srgb * sa, sa));
+    }
+
+    float d_cap = r - cap_r;
+    float cap_cov = clamp((0.5f * aa - d_cap) / aa, 0.0f, 1.0f);
+    if (cap_cov > 0.0f) {
+        float rn = r / max(cap_r, 1e-4f);
+        float ny = p.y / max(cap_r, 1e-4f);
+        float radial_lathe = 0.90f + 0.06f * sin(rn * 28.0f) + 0.06f * cos(ang * 2.0f + 0.7f);
+        float dome = 1.12f - 0.28f * clamp(ny * 0.5f + 0.5f, 0.0f, 1.0f);
+        float3 crgb = clamp(cap_col.xyz * radial_lathe * dome, 0.0f, 1.0f);
+        float rim_band = clamp((0.95f + 0.5f * aa - abs(d_cap + 0.55f)) / aa, 0.0f, 1.0f);
+        float hi = clamp(0.55f - ny * 0.65f, 0.0f, 1.0f);
+        crgb = mix(crgb, clamp(crgb * 1.24f + float3(0.16f), 0.0f, 1.0f), rim_band * hi * 0.78f);
+        float ca = cap_col.w * cap_cov;
+        col = panel_blend_over(col, float4(crgb * ca, ca));
+
+        float2 dir = float2(sin(val_ang), -cos(val_ang));
+        float2 nrm = float2(dir.y, -dir.x);
+        float proj = dot(p, dir);
+        float perp = abs(dot(p, nrm));
+        float n_in = cap_r * 0.24f;
+        float n_out = cap_r * 0.94f;
+        float n_hw = clamp(R * 0.055f, 0.9f, 1.9f);
+        float along_cov = clamp((proj - n_in) / aa + 0.5f, 0.0f, 1.0f)
+            * clamp((n_out - proj) / aa + 0.5f, 0.0f, 1.0f);
+        float notch_cov = clamp((n_hw + 0.5f * aa - perp) / aa, 0.0f, 1.0f) * along_cov;
+        if (notch_cov > 0.0f) {
+            float na = notch_col.w * notch_cov;
+            col = panel_blend_over(col, float4(notch_col.xyz * na, na));
+        }
+    }
+
+    if (hover || active) {
+        float rw = active ? 1.25f : 0.85f;
+        float ra = active ? 0.96f : 0.68f;
+        float r_cov = clamp((rw + 0.5f * aa - abs(d_cap + 0.15f)) / aa, 0.0f, 1.0f);
+        if (r_cov > 0.0f) {
+            float ea = arc_col.w * ra * r_cov;
+            col = panel_blend_over(col, float4(arc_col.xyz * ea, ea));
+        }
+    }
+
+    if (disabled) {
+        col = panel_dim_rgba(col, 0.65f, 0.50f, 0.55f);
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
 """
