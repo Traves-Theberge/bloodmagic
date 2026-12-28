@@ -2931,4 +2931,367 @@ fragment float4 panel_status_beacon_fs(
     }
     return panel_finish_color(c, params);
 }
+
+struct UiRadialCompass {
+    float center_x;
+    float center_y;
+    float radius;
+    float ring_width;
+    float heading_rad;
+    float azimuth_rad;
+    uint minor_ticks;
+    uint bezel_rgba;
+    uint tick_rgba;
+    uint cardinal_rgba;
+    uint needle_rgba;
+    uint azimuth_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    uint pad0;
+};
+
+struct UiMeterScale {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float level;
+    float peak_hold;
+    float warn_threshold;
+    float peak_threshold;
+    uint major_ticks;
+    uint minor_ticks;
+    uint nominal_rgba;
+    uint warn_rgba;
+    uint peak_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+static_assert(sizeof(UiRadialCompass) == 64, "UiRadialCompass size mismatch");
+static_assert(sizeof(UiMeterScale) == 64, "UiMeterScale size mismatch");
+
+constant uint COMPASS_FLAG_BEZEL = 1u;
+constant uint COMPASS_FLAG_MINOR_TICKS = 2u;
+constant uint COMPASS_FLAG_CARDINALS = 4u;
+constant uint COMPASS_FLAG_NEEDLE = 8u;
+constant uint COMPASS_FLAG_AZIMUTH = 16u;
+constant uint COMPASS_FLAG_CLIP = 32u;
+
+constant uint METER_FLAG_HORIZONTAL = 1u;
+constant uint METER_FLAG_TICKS = 2u;
+constant uint METER_FLAG_ZONES = 4u;
+constant uint METER_FLAG_PEAK_HOLD = 8u;
+constant uint METER_FLAG_CLIP = 16u;
+
+vertex PanelBoxOut panel_radial_compass_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiRadialCompass* compasses [[buffer(19)]]
+) {
+    UiRadialCompass c = compasses[i];
+    float pad = c.radius + 1.5f;
+    float2 lo = float2(c.center_x - pad, c.center_y - pad);
+    float2 sz = float2(2.0f * pad, 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_radial_compass_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiRadialCompass* compasses [[buffer(19)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiRadialCompass cm = compasses[in.idx];
+    if ((cm.flags & COMPASS_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, cm.clip_x, cm.clip_y)) {
+        discard_fragment();
+    }
+    if (cm.radius <= 0.0f || cm.ring_width <= 0.0f || cm.ring_width > cm.radius) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float2 p = in.pt - float2(cm.center_x, cm.center_y);
+    float dist = length(p);
+    float outer_cov = clamp(0.5f - (dist - cm.radius) * sc, 0.0f, 1.0f);
+    if (outer_cov <= 0.001f) {
+        discard_fragment();
+    }
+    float inner_r = max(cm.radius - cm.ring_width, 0.0f);
+    float4 bezel_base = cm.bezel_rgba != 0u ? panel_unpack_rgba8(cm.bezel_rgba) : float4(0.16f, 0.19f, 0.23f, 1.0f);
+    float4 tick_base = cm.tick_rgba != 0u ? panel_unpack_rgba8(cm.tick_rgba) : float4(0.68f, 0.74f, 0.80f, 1.0f);
+    float4 card_base = cm.cardinal_rgba != 0u ? panel_unpack_rgba8(cm.cardinal_rgba) : float4(0.94f, 0.96f, 0.98f, 1.0f);
+    float4 needle_base = cm.needle_rgba != 0u ? panel_unpack_rgba8(cm.needle_rgba) : float4(0.96f, 0.30f, 0.22f, 1.0f);
+    float4 az_base = cm.azimuth_rgba != 0u ? panel_unpack_rgba8(cm.azimuth_rgba) : float4(0.18f, 0.84f, 0.96f, 1.0f);
+
+    float4 col = float4(0.0f);
+    if ((cm.flags & COMPASS_FLAG_BEZEL) != 0u) {
+        float inner_cov = clamp(0.5f - (dist - inner_r) * sc, 0.0f, 1.0f);
+        float4 dial = float4(bezel_base.xyz * 0.45f, bezel_base.w * 0.88f);
+        float4 dsrc = dial * inner_cov;
+        col = dsrc + col * (1.0f - dsrc.w);
+
+        float bez_cov = max(outer_cov - inner_cov, 0.0f);
+        if (bez_cov > 0.0f) {
+            float raw_ang = atan2(p.y, p.x);
+            float sheen = 0.80f + 0.20f * cos(raw_ang * 2.0f + 0.78539816f);
+            float brushed = 1.0f + 0.08f * sin(dist * 5.0f * sc);
+            float outer_lip = smoothstep(0.0f, max(1.0f / sc, 0.8f), cm.radius - dist);
+            float inner_lip = smoothstep(0.0f, max(1.0f / sc, 0.8f), dist - inner_r);
+            float4 bcol = bezel_base;
+            bcol.xyz = clamp(bcol.xyz * sheen * brushed * mix(0.62f, 1.12f, outer_lip * inner_lip), 0.0f, bcol.w);
+            float4 bsrc = bcol * bez_cov;
+            col = bsrc + col * (1.0f - bsrc.w);
+        }
+
+        float ring_mid = inner_r + 0.5f * cm.ring_width;
+        float ring_hw = max(0.35f / sc, 0.35f);
+        float ring_cov = clamp((ring_hw + 0.5f * aa - abs(dist - ring_mid)) / aa, 0.0f, 1.0f) * outer_cov;
+        if (ring_cov > 0.0f) {
+            float4 rsrc = (tick_base * 0.28f) * ring_cov;
+            col = rsrc + col * (1.0f - rsrc.w);
+        }
+    }
+
+    float ang = atan2(p.x, -p.y);
+    float ang_pos = ang < 0.0f ? ang + 6.2831853f : ang;
+
+    if ((cm.flags & COMPASS_FLAG_MINOR_TICKS) != 0u && cm.minor_ticks > 0u) {
+        float step = 6.2831853f / float(cm.minor_ticks);
+        float idx_f = floor(ang_pos / step + 0.5f);
+        float d_ang = abs(ang_pos - idx_f * step);
+        d_ang = min(d_ang, 6.2831853f - d_ang);
+        float arc_d = d_ang * dist;
+        float t_lo = inner_r + cm.ring_width * 0.14f;
+        float t_hi = inner_r + cm.ring_width * 0.58f;
+        float t_rad = clamp((dist - t_lo) / aa + 0.5f, 0.0f, 1.0f) * clamp((t_hi - dist) / aa + 0.5f, 0.0f, 1.0f);
+        float t_hw = max(0.45f / sc, 0.45f);
+        float t_ang = clamp((t_hw + 0.5f * aa - arc_d) / aa, 0.0f, 1.0f);
+        float t_cov = t_rad * t_ang * outer_cov;
+        if (t_cov > 0.0f) {
+            float4 tsrc = (tick_base * 0.78f) * t_cov;
+            col = tsrc + col * (1.0f - tsrc.w);
+        }
+    }
+
+    if ((cm.flags & COMPASS_FLAG_CARDINALS) != 0u) {
+        float c_step = 1.5707963f;
+        float c_idx = floor(ang_pos / c_step + 0.5f);
+        float d_card = abs(ang_pos - c_idx * c_step);
+        d_card = min(d_card, 6.2831853f - d_card);
+        float card_arc = d_card * dist;
+        bool is_north = c_idx == 0.0f || c_idx == 4.0f;
+        float c_lo = max(inner_r - 1.2f, 0.0f);
+        float c_hi = max(cm.radius - 0.8f, c_lo + 0.5f);
+        float c_rad = clamp((dist - c_lo) / aa + 0.5f, 0.0f, 1.0f) * clamp((c_hi - dist) / aa + 0.5f, 0.0f, 1.0f);
+        float c_hw = is_north ? max(1.2f / sc, 1.2f) : max(0.95f / sc, 0.95f);
+        float c_ang = clamp((c_hw + 0.5f * aa - card_arc) / aa, 0.0f, 1.0f);
+        float c_cov = c_rad * c_ang * outer_cov;
+        if (c_cov > 0.0f) {
+            float4 csrc = card_base * (c_cov * (is_north ? 1.0f : 0.88f));
+            col = csrc + col * (1.0f - csrc.w);
+        }
+    }
+
+    if ((cm.flags & COMPASS_FLAG_AZIMUTH) != 0u) {
+        float2 az_dir = float2(sin(cm.azimuth_rad), -cos(cm.azimuth_rad));
+        float2 az_perp = float2(cos(cm.azimuth_rad), sin(cm.azimuth_rad));
+        float ap = dot(p, az_dir);
+        float al = abs(dot(p, az_perp));
+        float az_hi = cm.radius - 0.3f;
+        float az_lo = max(inner_r - 2.5f, 1.0f);
+        float az_len = max(az_hi - az_lo, 1.0f);
+        float az_t = clamp((ap - az_lo) / az_len, 0.0f, 1.0f);
+        float az_hw = mix(0.35f, max(cm.ring_width * 0.58f, 2.5f), az_t);
+        float notch_depth = az_len * 0.28f;
+        float v_tip = az_lo - ap;
+        float v_outer = al - az_hw;
+        float v_base = ap - (az_hi - (1.0f - clamp(al / max(az_hw, 1e-4f), 0.0f, 1.0f)) * notch_depth);
+        float az_d = max(max(v_tip, v_outer), v_base);
+        float az_cov = clamp(0.5f - az_d * sc, 0.0f, 1.0f) * outer_cov;
+        if (az_cov > 0.0f) {
+            float4 asrc = az_base * az_cov;
+            col = asrc + col * (1.0f - asrc.w);
+        }
+    }
+
+    if ((cm.flags & COMPASS_FLAG_NEEDLE) != 0u) {
+        float2 n_dir = float2(sin(cm.heading_rad), -cos(cm.heading_rad));
+        float2 n_perp = float2(cos(cm.heading_rad), sin(cm.heading_rad));
+        float np = dot(p, n_dir);
+        float nl = abs(dot(p, n_perp));
+        float n_tip = max(inner_r - 0.8f, 2.0f);
+        float n_tail = -max(inner_r * 0.38f, 2.0f);
+        float base_hw = clamp(inner_r * 0.14f, 1.5f, 4.0f);
+        float hw_f = mix(base_hw, 0.25f, clamp(np / max(n_tip, 1.0f), 0.0f, 1.0f));
+        float hw_b = mix(base_hw, base_hw * 0.55f, clamp((-np) / max(-n_tail, 1.0f), 0.0f, 1.0f));
+        float n_hw = np >= 0.0f ? hw_f : hw_b;
+        float n_d = max(max(nl - n_hw, np - n_tip), n_tail - np);
+        float n_cov = clamp(0.5f - n_d * sc, 0.0f, 1.0f) * outer_cov;
+        if (n_cov > 0.0f) {
+            float4 ncol = np >= 0.0f ? needle_base : mix(bezel_base, card_base, 0.45f);
+            float4 nsrc = ncol * n_cov;
+            col = nsrc + col * (1.0f - nsrc.w);
+        }
+        float hub_r = clamp(inner_r * 0.18f, 1.8f, 4.5f);
+        float hub_cov = clamp(0.5f - (dist - hub_r) * sc, 0.0f, 1.0f);
+        if (hub_cov > 0.0f) {
+            float4 hcol = dist > hub_r * 0.55f ? card_base : bezel_base;
+            float4 hsrc = hcol * hub_cov;
+            col = hsrc + col * (1.0f - hsrc.w);
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
+
+vertex PanelBoxOut panel_meter_scale_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiMeterScale* meters [[buffer(20)]]
+) {
+    UiMeterScale m = meters[i];
+    float pad = 1.5f;
+    float2 lo = float2(m.rect_x - pad, m.rect_y - pad);
+    float2 sz = float2(m.rect_w + 2.0f * pad, m.rect_h + 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_meter_scale_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiMeterScale* meters [[buffer(20)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiMeterScale m = meters[in.idx];
+    if ((m.flags & METER_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, m.clip_x, m.clip_y)) {
+        discard_fragment();
+    }
+    if (m.rect_w <= 0.0f || m.rect_h <= 0.0f) {
+        discard_fragment();
+    }
+    bool horiz = (m.flags & METER_FLAG_HORIZONTAL) != 0u;
+    float axis_len = horiz ? m.rect_w : m.rect_h;
+    float cross_len = horiz ? m.rect_h : m.rect_w;
+    float along = horiz ? (in.pt.x - m.rect_x) : ((m.rect_y + m.rect_h) - in.pt.y);
+    float cross = horiz ? (in.pt.y - m.rect_y) : (in.pt.x - m.rect_x);
+
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float along_cov = clamp(along / aa + 0.5f, 0.0f, 1.0f) * clamp((axis_len - along) / aa + 0.5f, 0.0f, 1.0f);
+    float cross_cov = clamp(cross / aa + 0.5f, 0.0f, 1.0f) * clamp((cross_len - cross) / aa + 0.5f, 0.0f, 1.0f);
+    float rect_cov = along_cov * cross_cov;
+    if (rect_cov <= 0.001f) {
+        discard_fragment();
+    }
+
+    bool use_ticks = (m.flags & METER_FLAG_TICKS) != 0u;
+    bool use_zones = (m.flags & METER_FLAG_ZONES) != 0u;
+    float bar_len = use_ticks ? cross_len * 0.62f : cross_len;
+    float bar_cross_cov = clamp(cross / aa + 0.5f, 0.0f, 1.0f) * clamp((bar_len - cross) / aa + 0.5f, 0.0f, 1.0f);
+
+    float4 nom_col = m.nominal_rgba != 0u ? panel_unpack_rgba8(m.nominal_rgba) : float4(0.16f, 0.84f, 0.56f, 1.0f);
+    float4 wrn_col = m.warn_rgba != 0u ? panel_unpack_rgba8(m.warn_rgba) : float4(0.96f, 0.68f, 0.14f, 1.0f);
+    float4 pk_col = m.peak_rgba != 0u ? panel_unpack_rgba8(m.peak_rgba) : float4(0.96f, 0.24f, 0.22f, 1.0f);
+
+    float u = clamp(along / max(axis_len, 1e-4f), 0.0f, 1.0f);
+    float4 zone_col = nom_col;
+    if (use_zones) {
+        float wt = clamp(m.warn_threshold, 0.0f, 1.0f);
+        float pt = clamp(m.peak_threshold, wt, 1.0f);
+        float aa_u = aa / max(axis_len, 1e-4f);
+        float w_m = smoothstep(wt - aa_u, wt + aa_u, u);
+        float p_m = smoothstep(pt - aa_u, pt + aa_u, u);
+        zone_col = mix(mix(nom_col, wrn_col, w_m), pk_col, p_m);
+    }
+
+    float4 col = float4(0.0f);
+    if (bar_cross_cov > 0.0f) {
+        float4 track = float4(0.10f, 0.12f, 0.16f, 0.88f);
+        if (use_zones && cross >= max(bar_len - 2.0f, 0.0f)) {
+            track = mix(track, zone_col * 0.55f, 0.65f);
+        }
+        float4 trsrc = track * (bar_cross_cov * along_cov);
+        col = trsrc + col * (1.0f - trsrc.w);
+
+        float lvl = clamp(m.level, 0.0f, 1.0f);
+        if (lvl > 0.0f) {
+            float lvl_px = lvl * axis_len;
+            float lvl_cov = clamp((lvl_px - along) / aa + 0.5f, 0.0f, 1.0f) * bar_cross_cov * along_cov;
+            if (lvl_cov > 0.0f) {
+                float sheen = 0.88f + 0.12f * sin(clamp(cross / max(bar_len, 1.0f), 0.0f, 1.0f) * 3.14159265f);
+                float4 fcol = zone_col;
+                fcol.xyz = clamp(fcol.xyz * sheen, 0.0f, fcol.w);
+                float4 fsrc = fcol * lvl_cov;
+                col = fsrc + col * (1.0f - fsrc.w);
+            }
+        }
+
+        if ((m.flags & METER_FLAG_PEAK_HOLD) != 0u) {
+            float pk_hw = max(0.9f / sc, 0.9f);
+            float pk_pos = clamp(clamp(m.peak_hold, 0.0f, 1.0f) * axis_len, pk_hw, max(axis_len - pk_hw, pk_hw));
+            float pk_cov = clamp((pk_hw + 0.5f * aa - abs(along - pk_pos)) / aa, 0.0f, 1.0f) * bar_cross_cov * along_cov;
+            if (pk_cov > 0.0f) {
+                float4 psrc = float4(0.98f, 0.98f, 1.0f, 1.0f) * pk_cov;
+                col = psrc + col * (1.0f - psrc.w);
+            }
+        }
+    }
+
+    if (use_ticks && (m.major_ticks > 0u || m.minor_ticks > 0u)) {
+        float ruler_lo = bar_len + 1.0f;
+        float ruler_span = max(cross_len - ruler_lo, 1.0f);
+        float tick_alpha = 0.0f;
+        float4 tick_col = float4(0.76f, 0.82f, 0.88f, 1.0f);
+
+        if (m.major_ticks > 0u) {
+            float maj_step = 1.0f / float(m.major_ticks);
+            float maj_idx = floor(u / maj_step + 0.5f);
+            float maj_pos = clamp(maj_idx * maj_step, 0.0f, 1.0f) * axis_len;
+            float maj_hw = max(0.8f / sc, 0.8f);
+            float maj_a = clamp((maj_hw + 0.5f * aa - abs(along - maj_pos)) / aa, 0.0f, 1.0f);
+            float maj_c = clamp((cross - ruler_lo) / aa + 0.5f, 0.0f, 1.0f) * clamp((cross_len - cross) / aa + 0.5f, 0.0f, 1.0f);
+            tick_alpha = max(tick_alpha, maj_a * maj_c * 0.95f);
+        }
+        if ((m.major_ticks == 0u && m.minor_ticks > 0u) || (m.major_ticks > 0u && m.minor_ticks > 1u)) {
+            float sub_count = m.major_ticks > 0u
+                ? float(m.major_ticks) * float(m.minor_ticks)
+                : float(m.minor_ticks);
+            float min_step = 1.0f / max(sub_count, 1.0f);
+            float min_idx = floor(u / min_step + 0.5f);
+            float min_pos = clamp(min_idx * min_step, 0.0f, 1.0f) * axis_len;
+            float min_hw = max(0.45f / sc, 0.45f);
+            float min_a = clamp((min_hw + 0.5f * aa - abs(along - min_pos)) / aa, 0.0f, 1.0f);
+            float min_hi = ruler_lo + ruler_span * 0.55f;
+            float min_c = clamp((cross - ruler_lo) / aa + 0.5f, 0.0f, 1.0f) * clamp((min_hi - cross) / aa + 0.5f, 0.0f, 1.0f);
+            tick_alpha = max(tick_alpha, min_a * min_c * 0.58f);
+        }
+        if (tick_alpha > 0.0f) {
+            float4 tsrc = tick_col * (tick_alpha * along_cov);
+            col = tsrc + col * (1.0f - tsrc.w);
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
 """
