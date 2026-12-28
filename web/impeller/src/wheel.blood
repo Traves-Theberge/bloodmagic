@@ -17,6 +17,8 @@ pub struct Facts {
     pub middle: f64
     /// Change of the volume when the integral is taken with more points.
     pub doubt: f64
+    /// An integral failed in the last check, so the figures are those from before it.
+    pub stale: bool
     /// Length of the sum of all outward area. It is zero for a closed skin.
     pub open: f64
     /// Distance from the fitted faces to the exact construction.
@@ -45,6 +47,8 @@ pub struct Wheel {
     pub turned: Vec<bm_nurbs_cad.NurbsCurve>
     pub mesh: Mesh
     pub facts: Facts
+    /// Running totals of a check, with fewer and with more points. None once a face failed.
+    sums: [Option<bm_nurbs_cad.SolidProps>; 2]
 }
 
 /// A wheel to look at while a dimension moves. `Wheel.check` finishes it.
@@ -52,8 +56,8 @@ pub fn Wheel.new(s: Section, d: Dims) -> Option<Wheel> {
     let .Some(channel) = Channel.new(s, d) else { return .None }
     let .Some((strips, faces)) = fit(channel, true) else { return .None }
     let .Some(turned) = turn(s, d, channel.at(channel.front, 0.0, 0.0).z) else { return .None }
-    let none = Facts { volume: 0.0, area: 0.0, mass: 0.0, polar: 0.0, middle: 0.0, doubt: 0.0, open: 0.0, misfit: 0.0, gap: 0.0, angle: 0.0, step: 0.0 }
-    let w = Wheel { channel: move channel, strips: move strips, faces: move faces, turned: move turned, mesh: Mesh { v: [], flow: [], t: [], face: [] }, facts: none }
+    let none = Facts { volume: 0.0, area: 0.0, mass: 0.0, polar: 0.0, middle: 0.0, doubt: 0.0, stale: false, open: 0.0, misfit: 0.0, gap: 0.0, angle: 0.0, step: 0.0 }
+    let w = Wheel { channel: move channel, strips: move strips, faces: move faces, turned: move turned, mesh: Mesh { v: [], flow: [], t: [], face: [] }, facts: none, sums: [.None, .None] }
     if !w.build(false) { return .None }
     .Some(move w)
 }
@@ -96,26 +100,42 @@ priv fn turn(s: Section, d: Dims, front: f64) -> Option<Vec<bm_nurbs_cad.NurbsCu
     .Some(move out)
 }
 
-priv fn sum_up(w: Wheel, fitted: u64, round: u64) -> Option<bm_nurbs_cad.SolidProps> {
+/// All copies of one bladed strip.
+priv fn strip_props(w: Wheel, i: u64, points: u64) -> Option<bm_nurbs_cad.SolidProps> {
     let sum = bm_nurbs_cad.SolidProps.zero()
     let n = w.channel.dims.blades.to_f64()
-    for strip in w.faces { for f in strip {
-        let .Ok(p) = bm_nurbs_cad.face_props(f.surf, fitted) else { return .None }
+    for f in w.faces[i] {
+        let .Ok(p) = bm_nurbs_cad.face_props(f.surf, points) else { return .None }
         // Copies stand evenly around the axis, so only what lies along it adds up.
         sum = sum.add(bm_nurbs_cad.SolidProps { volume: n * p.volume, area: n * p.area, moment: bm_nurbs_cad.Vec3.new(0.0, 0.0, n * p.moment.z), polar: n * p.polar, open: bm_nurbs_cad.Vec3.new(0.0, 0.0, n * p.open.z) })
-    } }
+    }
+    .Some(sum)
+}
+
+priv fn turned_props(w: Wheel, points: u64) -> Option<bm_nurbs_cad.SolidProps> {
+    let sum = bm_nurbs_cad.SolidProps.zero()
     let axis = bm_nurbs_cad.Vec3.new(0.0, 0.0, 1.0)
     for c in w.turned {
         let .Ok(s) = bm_nurbs_cad.nurbs_revolve_curve(c, bm_nurbs_cad.Vec3.zero(), axis, bm_nurbs_cad.TAU) else { return .None }
-        let .Ok(p) = bm_nurbs_cad.face_props(s, round) else { return .None }
+        let .Ok(p) = bm_nurbs_cad.face_props(s, points) else { return .None }
         sum = sum.add(p)
     }
     .Some(sum)
 }
 
+/// The sum of two results, or none when either is missing.
+priv fn plus(a: Option<bm_nurbs_cad.SolidProps>, b: Option<bm_nurbs_cad.SolidProps>) -> Option<bm_nurbs_cad.SolidProps> {
+    let .Some(p) = a else { return .None }
+    let .Some(q) = b else { return .None }
+    .Some(p.add(q))
+}
+
 /// Volume, mass and inertia. Quick enough to follow a drag.
 pub fn Wheel.weigh(mut w: Wheel) {
-    if sum_up(w, 3u64, 8u64) is .Some(p) { w.note(p) }
+    let .Some(long) = strip_props(w, 0u64, 3u64) else { return }
+    let .Some(short) = strip_props(w, 1u64, 3u64) else { return }
+    let .Some(turned) = turned_props(w, 8u64) else { return }
+    w.note(long.add(short).add(turned))
 }
 
 priv fn Wheel.note(mut w: Wheel, p: bm_nurbs_cad.SolidProps) {
@@ -129,30 +149,47 @@ priv fn Wheel.note(mut w: Wheel, p: bm_nurbs_cad.SolidProps) {
 
 /// The final fit, the checks behind the numbers and the finer triangles, once a drag
 /// has ended.
-pub fn Wheel.check(mut w: Wheel) {
-    if w.strips[0].draft { if fit(w.channel, false) is .Some((strips, faces)) {
-        w.strips = move strips
-        w.faces = move faces
-    } }
-    if sum_up(w, 5u64, 10u64) is .Some(p) { if sum_up(w, 7u64, 12u64) is .Some(q) {
-        w.note(q)
-        w.facts.doubt = std.f64.abs(p.volume - q.volume)
-    } }
-    let _ = w.build(true)
-    let worst = 0.0
-    for i in 0u64..2u64 { worst = std.f64.max(worst, w.strips[i].misfit(w.channel, w.faces[i])) }
-    w.facts.misfit = worst
-    let gap = 0.0
-    let angle = 0.0
-    let step = 0.0
-    for s in w.seams() {
-        gap = std.f64.max(gap, s.gap)
-        angle = std.f64.max(angle, s.angle)
-        step = std.f64.max(step, s.step)
+pub fn Wheel.check(mut w: Wheel) { for n in 0u64..CHECKS { w.check_part(n) } }
+
+/// Parts of `Wheel.check`, each short enough for one frame.
+pub const CHECKS: u64 = 12u64
+
+/// Do part `n`. The facts hold together again after the last one.
+pub fn Wheel.check_part(mut w: Wheel, n: u64) {
+    match n {
+        0u64 | 1u64 => if w.strips[n].draft {
+            let strip = Strip.new(w.channel, if n == 0u64 { 0.0 } else { SHORT }, false)
+            if strip.faces(w.channel) is .Some(faces) {
+                w.strips[n] = move strip
+                w.faces[n] = move faces
+            }
+        }
+        2u64 => w.sums = [.Some(bm_nurbs_cad.SolidProps.zero()), .Some(bm_nurbs_cad.SolidProps.zero())]
+        3u64 | 4u64 => w.sums[0] = plus(w.sums[0], strip_props(w, n - 3u64, 5u64))
+        5u64 | 6u64 => w.sums[1] = plus(w.sums[1], strip_props(w, n - 5u64, 7u64))
+        7u64 => {
+            // A part of the solid that could not be measured must not pass for no volume.
+            w.facts.stale = true
+            if plus(w.sums[0], turned_props(w, 10u64)) is .Some(p) { if plus(w.sums[1], turned_props(w, 12u64)) is .Some(q) {
+                w.note(q)
+                w.facts.doubt = std.f64.abs(p.volume - q.volume)
+                w.facts.stale = false
+            } }
+        }
+        8u64 => w.facts.misfit = w.strips[0].misfit(w.channel, w.faces[0])
+        9u64 => w.facts.misfit = std.f64.max(w.facts.misfit, w.strips[1].misfit(w.channel, w.faces[1]))
+        10u64 => {
+            w.facts.gap = 0.0
+            w.facts.angle = 0.0
+            w.facts.step = 0.0
+            for s in w.seams() {
+                w.facts.gap = std.f64.max(w.facts.gap, s.gap)
+                w.facts.angle = std.f64.max(w.facts.angle, s.angle * 180.0 / bm_nurbs_cad.PI)
+                w.facts.step = std.f64.max(w.facts.step, s.step)
+            }
+        }
+        _ => { let _ = w.build(true) }
     }
-    w.facts.gap = gap
-    w.facts.angle = angle * 180.0 / bm_nurbs_cad.PI
-    w.facts.step = step
 }
 
 /// The seams that are meant to be smooth: blade to foot, foot to hub, and the
