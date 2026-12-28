@@ -213,6 +213,112 @@ function createStage(sheet, api, id, bytes, send) {
   return { frame, close() { closed = true; device?.destroy(); } };
 }
 
+// Optional sound on the audio thread. A module that exports audio_start also runs in an
+// AudioWorklet, from the same bytes, so a note does not wait for a frame. Blood decides what the
+// two messages between its copies hold: audio_events fills the one to the audio thread,
+// audio_report the one that comes back to audio_played.
+// Only the calls below are ever made there. Blood is told when the thread is ready, and when it
+// cannot start or stops; the buffers in run() then play instead.
+const AUDIO_CALLS = ["audio_start", "audio_apply", "audio_render", "audio_report"];
+const AUDIO_LIMIT = 65536;
+// This function is sent to the audio thread as text, so it can use nothing outside itself.
+function audioThread() {
+  registerProcessor("blood-audio", class extends AudioWorkletProcessor {
+    constructor({ processorOptions: { wasm, calls, limit } }) {
+      super();
+      this.port.onmessage = ({ data }) => this.guard(() => {
+        if (data instanceof ArrayBuffer) { this.spare.push(data); return; }
+        this.bytes(this.inbox, data.length).set(data);
+        if (!this.call.audio_apply(this.id, this.inbox, data.length)) throw new Error("Audio message refused");
+      });
+      this.guard(() => {
+        const { exports } = new WebAssembly.Instance(new WebAssembly.Module(wasm), { env: { blood_present_rgba() {} } });
+        exports.__wasm_call_ctors?.();
+        this.call = Object.fromEntries(calls.map(name => [name, exports[name]]));
+        this.memory = exports.memory;
+        [this.inbox, this.outbox] = [0, 0].map(() => exports.blood_alloc(limit, 16) >>> 0);
+        this.id = this.call.audio_start(sampleRate);
+        if (!this.id) throw new Error("Audio did not start");
+        // Reports travel in these buffers, which come back, so a block makes no new ones.
+        this.spare = Array.from({ length: 8 }, () => new ArrayBuffer(limit));
+        this.turn = 0;
+        this.limit = limit;
+        this.port.postMessage("");
+      });
+    }
+    guard(work) {
+      if (this.closed) return;
+      try { work(); } catch (e) { this.closed = true; this.port.postMessage(e.message || "Audio stopped"); }
+    }
+    bytes(p, n) { return new Uint8Array(this.memory.buffer, p, n); }
+    process(_, [[left, right]]) {
+      this.guard(() => {
+        const n = left.length;
+        if (n * 8 > this.limit || !this.call.audio_render(this.id, currentTime, this.outbox, n * 2)) throw new Error("Audio stopped");
+        if (this.view?.buffer !== this.memory.buffer || this.view.length !== n * 2) {
+          this.view = new Float32Array(this.memory.buffer, this.outbox, n * 2);
+          this.halves = [this.view.subarray(0, n), this.view.subarray(n)];
+        }
+        left.set(this.halves[0]);
+        right.set(this.halves[1]);
+        if (++this.turn % 4 || !this.spare.length) return;
+        const size = this.call.audio_report(this.id, this.outbox, this.limit);
+        if (!size) return;
+        const buffer = this.spare.pop();
+        new Uint8Array(buffer).set(this.bytes(this.outbox, size));
+        this.port.postMessage([buffer, size], [buffer]);
+      });
+      return !this.closed;
+    }
+  });
+}
+function createSpeaker(device, wasm, api, id, send) {
+  const UNAVAILABLE = 0, READY = 1, LOST = 2;
+  let node, ready = false, closed = false;
+  const outbox = api.blood_alloc(AUDIO_LIMIT, 16) >>> 0;
+  const tell = (kind, text = "") => send(encoder.encode(text), (p, n) => api.audio_event(id, kind, p, n));
+  function relay() {
+    if (!ready) return;
+    const n = api.audio_events(id, outbox, AUDIO_LIMIT);
+    if (n) node.port.postMessage(new Uint8Array(api.memory.buffer, outbox, n).slice());
+  }
+  function close(kind, text) {
+    if (closed) return;
+    closed = true;
+    ready = false;
+    clearTimeout(timer);
+    if (node) { node.port.onmessage = null; node.port.close(); node.disconnect(); }
+    api.blood_free(outbox, AUDIO_LIMIT);
+    if (kind !== undefined) tell(kind, text);
+  }
+  const lose = text => close(ready ? LOST : UNAVAILABLE, text);
+  const timer = setTimeout(() => lose("The audio thread did not answer"), 4000);
+  async function open() {
+    const url = URL.createObjectURL(new Blob([`(${audioThread})()`], { type: "text/javascript" }));
+    try { await device.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+    if (closed) return;
+    node = new AudioWorkletNode(device, "blood-audio", { numberOfInputs: 0, outputChannelCount: [2],
+      processorOptions: { wasm, calls: AUDIO_CALLS, limit: AUDIO_LIMIT } });
+    node.onprocessorerror = () => lose("The audio thread stopped");
+    node.port.onmessage = ({ data }) => {
+      if (typeof data === "string") {
+        if (data) return lose(data);
+        clearTimeout(timer);
+        ready = true;
+        tell(READY);
+        return relay();
+      }
+      const [buffer, size] = data;
+      send(new Uint8Array(buffer, 0, size), (p, n) => api.audio_played(id, device.outputLatency || device.baseLatency || 0, p, n));
+      node.port.postMessage(buffer, [buffer]);
+    };
+    node.connect(device.destination);
+  }
+  open().catch(e => lose(e.message));
+  // While this is open the thread plays. Once it closes the buffers do.
+  return { relay, close, get open() { return !closed; } };
+}
+
 async function run() {
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const sources = paths.concat(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []);
@@ -220,13 +326,15 @@ async function run() {
   if ([...deferred].some(i => i >= 32 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
   const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
+  let wasm;
   const [{ instance }, ...assets] = await Promise.all([
-    read(canvas.dataset.blood).then(data => WebAssembly.instantiate(data, {
+    read(canvas.dataset.blood).then(data => WebAssembly.instantiate(wasm = data, {
       env: { blood_present_rgba: present }
     })),
     ...sources.map((_, i) => deferred.has(i) ? empty : load(i))
   ]);
   const api = instance.exports;
+  if (!api.audio_start) wasm = undefined;
   api.__wasm_call_ctors?.();
   const context = canvas.getContext("2d", { alpha: false });
   const alloc = n => api.blood_alloc(n, 16) >>> 0;
@@ -329,7 +437,7 @@ async function run() {
   // Optional audio device. Buffer scheduling stays here. The module
   // supplies two 48 kHz planes and changes its stream ID to flush them.
   const framesPerBlock = 2048;
-  let device, stream, next, pcm;
+  let device, stream, next, pcm, speaker;
   const queued = new Set();
   function flush() {
     for (const source of queued) { source.stop(); source.disconnect(); }
@@ -351,10 +459,11 @@ async function run() {
     try {
       device ??= new AudioContext({ sampleRate: 48000 });
       device.resume().catch(failed);
+      if (wasm) { speaker = createSpeaker(device, wasm, api, id, send); wasm = undefined; }
     } catch { failed(); }
   }
   function fill(clock) {
-    if (!(stream > 0) || device?.state !== "running") return;
+    if (speaker?.open || !(stream > 0) || device?.state !== "running") return;
     const count = framesPerBlock;
     pcm ??= alloc(count * 8);
     const now = device.currentTime;
@@ -516,6 +625,7 @@ async function run() {
     syncFiles();
     syncRequest();
     sound();
+    speaker?.relay();
     syncDevices(true);
     if (api.transfer) download();
     const requested = picker && api.open_file?.(id);
@@ -627,6 +737,7 @@ async function run() {
         (e.clientY - rect.top) * canvas.height / rect.height, e.shiftKey, e.pointerId, e.pointerType === "touch");
       if (event === "pointerdown") sound();
       if (event === "pointerup") { focus(); actions(); }
+      speaker?.relay();
     });
   });
   if (api.wheel) canvas.addEventListener("wheel", e => {
@@ -647,6 +758,15 @@ async function run() {
     e.preventDefault();
     key(e.key, false, e.shiftKey);
   });
+  // Optional key releases. No name means that every key is up: the host says so once at the start,
+  // so a module knows releases will come, and whenever the page loses the keyboard.
+  if (api.key_up) {
+    const up = (value = "") => { send(encoder.encode(value), (p, n) => api.key_up(id, p, n)); speaker?.relay(); };
+    up();
+    canvas.addEventListener("keyup", e => up(e.key));
+    canvas.addEventListener("blur", () => up());
+    addEventListener("blur", () => up());
+  }
   input?.addEventListener("beforeinput", e => {
     if (e.inputType === "deleteContentBackward" && !e.isComposing) {
       e.preventDefault();
@@ -757,7 +877,7 @@ async function run() {
     const changed = api.present
       ? api.present(id, time / 1000, quiet, clock, Date.now())
       : api.frame(id, time / 1000, quiet, buffer, length, clock, Date.now());
-    if (device) { sound(); fill(clock); }
+    if (device) { sound(); speaker?.relay(); fill(clock); }
     if (changed) {
       syncFiles();
       if (!api.present) present(buffer, length);
@@ -796,7 +916,7 @@ async function run() {
   paint(performance.now());
   if (deferred.size) addEventListener("pageshow", () => syncFiles());
   if (api.hidden) document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { api.hidden(id); syncRequest(); syncDevices(); sound(); }
+    if (document.hidden) { api.hidden(id); syncRequest(); syncDevices(); speaker?.relay(); sound(); }
   });
   addEventListener("pagehide", e => {
     ++ticket;
@@ -807,6 +927,7 @@ async function run() {
     for (const key of devices.keys()) release(key);
     if (!e.persisted && device) {
       flush();
+      speaker?.close();
       device.close();
       if (pcm) api.blood_free(pcm, framesPerBlock * 8);
     }
