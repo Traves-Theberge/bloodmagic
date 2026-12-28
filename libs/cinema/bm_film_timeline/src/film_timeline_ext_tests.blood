@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+namespace bm_film_timeline
+
+priv fn str_with_byte(prefix: str, b: u8, suffix: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(prefix)
+    buf.push_byte(b)
+    buf.push_str(suffix)
+    buf.into_str_lossy()
+}
+
+priv fn build_sample_episode() -> EpisodeTrackSpec {
+    let spec = EpisodeTrackSpec.new("Pilot \"Ep 1\" \\ Cut", 120.0, 24u32)
+    spec.max_audio_tail_frames = 24u64
+    spec.add_shot(EpisodeShotClip.cut(10u64, "cam_a1", "Opening", 0.0, 4.0))
+    spec.add_shot(EpisodeShotClip.new(
+        20u64,
+        "cam_b2",
+        "Reveal \"Hero\"",
+        4.0,
+        4.0,
+        12u64,
+        Transition.cross_dissolve(12u64),
+        EaseKind.EaseInOut
+    ))
+    spec.add_shot(EpisodeShotClip.new(
+        30u64,
+        "cam_c3",
+        "Outro",
+        8.0,
+        2.0,
+        0u64,
+        Transition.new(TransitionKind.WipeLeft, 8u64),
+        EaseKind.EaseOut
+    ))
+    spec.add_audio_cue(AudioCueClip.new(
+        101u64,
+        "vo_01",
+        "Host VO",
+        4.0,
+        4.0,
+        6u64,
+        10u64,
+        0u64,
+        1.0
+    ))
+    spec.add_audio_cue(AudioCueClip.new(
+        102u64,
+        "sfx_tail",
+        "Room Tail",
+        8.0,
+        2.0,
+        0u64,
+        16u64,
+        24u64,
+        0.75
+    ))
+    spec.add_caption(CaptionSpan.new(201u64, 1.0, 2.5, "Host", "Line \"one\" \\ two"))
+    spec
+}
+
+priv fn compile_fails(spec: EpisodeTrackSpec) -> bool {
+    try {
+        let _ = compile_episode_plan(spec)?
+        false
+    } catch {
+        EpisodeError.InvalidBpm { .. } => true
+        EpisodeError.InvalidFps { .. } => true
+        EpisodeError.InvalidMeter { .. } => true
+        EpisodeError.InvalidTitle { .. } => true
+        EpisodeError.InvalidText { .. } => true
+        EpisodeError.InvalidTailCap { .. } => true
+        EpisodeError.TooManyShots { .. } => true
+        EpisodeError.TooManyAudioCues { .. } => true
+        EpisodeError.TooManyCaptions { .. } => true
+        EpisodeError.EmptyEpisode => true
+        EpisodeError.InvalidShot { .. } => true
+        EpisodeError.OverlappingShots { .. } => true
+        EpisodeError.InvalidTransition { .. } => true
+        EpisodeError.TransitionTooLong { .. } => true
+        EpisodeError.InvalidAudioCue { .. } => true
+        EpisodeError.AudioOutOfBounds { .. } => true
+        EpisodeError.InvalidCaption { .. } => true
+        EpisodeError.FrameOverflow { .. } => true
+        EpisodeError.InvalidPlan { .. } => true
+    }
+}
+
+test "ext 1. Multi-shot episode compile, J-cut/L-cut math, and determinism" {
+    let p1 = compile_episode_plan(build_sample_episode())?
+    let p2 = compile_episode_plan(build_sample_episode())?
+
+    assert p1.shots.len() == 3u64
+    assert p1.total_video_frames == 120u64
+    assert p1.total_frames == 136u64
+    assert p1.total_runtime_ms == 5667u64
+    assert p1.beat_aligned_cut_count == 3u64
+    assert p1.digest_fnv1a64 != 0u64
+    assert p1.digest_fnv1a64 == p2.digest_fnv1a64
+
+    assert p1.shots[0u64].start_frame == 0u64 && p1.shots[0u64].end_frame == 48u64
+    assert p1.shots[1u64].start_frame == 48u64 && p1.shots[1u64].end_frame == 96u64
+    assert p1.shots[1u64].source_in_frame == 12u64 && p1.shots[1u64].source_out_frame == 60u64
+    assert p1.shots[2u64].start_frame == 96u64 && p1.shots[2u64].end_frame == 120u64
+
+    let vo = p1.audio_cues[0u64]
+    assert vo.base_start_frame == 48u64
+    assert vo.start_frame == 42u64 && vo.end_frame == 106u64 && vo.duration_frames == 64u64
+    assert vo.is_j_cut && vo.is_l_cut
+
+    let tail = p1.audio_cues[1u64]
+    assert tail.start_frame == 96u64 && tail.end_frame == 136u64
+    assert !tail.is_j_cut && tail.is_l_cut
+}
+
+test "ext 2. BPM quantization boundary continuity and off-beat count" {
+    let spec = EpisodeTrackSpec.new("Quantized", 128.0, 30u32)
+    spec.beat_subdiv = 4u32
+    spec.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 1.5))
+    spec.add_shot(EpisodeShotClip.cut(2u64, "B", "S2", 1.5, 2.5))
+    spec.add_shot(EpisodeShotClip.cut(3u64, "C", "S3", 4.0, 2.0))
+
+    let plan = compile_episode_plan(spec)?
+    assert plan.beat_aligned_cut_count == 2u64
+    assert plan.shots[0u64].end_frame == plan.shots[1u64].start_frame
+    assert plan.shots[1u64].end_frame == plan.shots[2u64].start_frame
+    assert plan.shots[1u64].start_frame == quantize_beat_to_frame(1.5, 128.0, 30u32, 4u32)?
+    assert !plan.shots[1u64].beat_aligned
+    assert plan.shots[2u64].beat_aligned
+}
+
+test "ext 3. EDL formatting and JSON escaping with digest sensitivity" {
+    let plan = compile_episode_plan(build_sample_episode())?
+    let edl = render_episode_edl(plan)?
+    assert edl.contains("TITLE: Pilot \"Ep 1\" \\ Cut\n")
+    assert edl.contains("FCM: NON-DROP FRAME\n")
+    assert edl.contains("001  CAM_A1   V     C        00:00:00:00 00:00:02:00 00:00:00:00 00:00:02:00\n")
+    assert edl.contains("002  CAM_B2   V     D    012 00:00:00:12 00:00:02:12 00:00:02:00 00:00:04:00\n")
+    assert edl.contains("003  CAM_C3   V     W001 008 ")
+    assert edl.contains("004  VO_01    AA    C        00:00:00:00 00:00:02:16 00:00:01:18 00:00:04:10\n")
+    assert edl.contains("* AUDIO OVERLAP: lead=6 trail=10\n")
+    assert edl.contains("* LOC: 00:00:00:12 caption Host: Line \"one\" \\ two\n")
+    assert edl.contains("* EPISODE_DIGEST: ")
+
+    let j1 = render_episode_plan_json(plan)?
+    let j2 = render_episode_plan_json(plan)?
+    assert j1 == j2
+    assert j1.contains("\\\"Ep 1\\\" \\\\ Cut")
+    assert j1.contains("Line \\\"one\\\" \\\\ two")
+    assert j1.contains("\"digest_fnv1a64\":\"")
+
+    let altered_spec = build_sample_episode()
+    altered_spec.audio_cues[0u64].gain = 0.5
+    let altered = compile_episode_plan(altered_spec)?
+    assert altered.digest_fnv1a64 != plan.digest_fnv1a64
+}
+
+test "ext 4. Fail-closed BPM, fps, meter, tail cap, and empty episode" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let ninf = -1.0 / 0.0
+
+    let bad_nan = build_sample_episode()
+    bad_nan.bpm = nan
+    let bad_inf = build_sample_episode()
+    bad_inf.bpm = inf
+    let bad_ninf = build_sample_episode()
+    bad_ninf.bpm = ninf
+    let bad_low = build_sample_episode()
+    bad_low.bpm = 19.9
+    let bad_high = build_sample_episode()
+    bad_high.bpm = 300.1
+    let bad_fps0 = build_sample_episode()
+    bad_fps0.fps = 0u32
+    let bad_fps241 = build_sample_episode()
+    bad_fps241.fps = 241u32
+    let bad_bar = build_sample_episode()
+    bad_bar.beats_per_bar = 0u32
+    let bad_sub = build_sample_episode()
+    bad_sub.beat_subdiv = 0u32
+    let bad_tail = build_sample_episode()
+    bad_tail.max_audio_tail_frames = MAX_AUDIO_TAIL_FRAMES + 1u64
+    let empty = EpisodeTrackSpec.new("Empty", 120.0, 24u32)
+
+    assert compile_fails(bad_nan)
+    assert compile_fails(bad_inf)
+    assert compile_fails(bad_ninf)
+    assert compile_fails(bad_low)
+    assert compile_fails(bad_high)
+    assert compile_fails(bad_fps0)
+    assert compile_fails(bad_fps241)
+    assert compile_fails(bad_bar)
+    assert compile_fails(bad_sub)
+    assert compile_fails(bad_tail)
+    assert compile_fails(empty)
+}
+
+test "ext 5. Fail-closed overlaps, audio bounds, transitions, and overflow" {
+    let overlap = EpisodeTrackSpec.new("Overlap", 120.0, 24u32)
+    overlap.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 4.0))
+    overlap.add_shot(EpisodeShotClip.cut(2u64, "B", "S2", 3.0, 4.0))
+    assert compile_fails(overlap)
+
+    let j_under = EpisodeTrackSpec.new("JUnder", 120.0, 24u32)
+    j_under.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 4.0))
+    j_under.add_audio_cue(AudioCueClip.new(1u64, "VO", "Early", 1.0, 1.0, 13u64, 0u64, 0u64, 1.0))
+    assert compile_fails(j_under)
+
+    let l_over = EpisodeTrackSpec.new("LOver", 120.0, 24u32)
+    l_over.max_audio_tail_frames = 10u64
+    l_over.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 4.0))
+    l_over.add_audio_cue(AudioCueClip.new(1u64, "SFX", "Late", 2.0, 2.0, 0u64, 11u64, 0u64, 1.0))
+    assert compile_fails(l_over)
+
+    let tr_too_long = EpisodeTrackSpec.new("TrLong", 120.0, 24u32)
+    tr_too_long.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 4.0))
+    tr_too_long.add_shot(EpisodeShotClip.new(
+        2u64, "B", "S2", 4.0, 2.0, 0u64, Transition.cross_dissolve(13u64), EaseKind.Linear
+    ))
+    assert compile_fails(tr_too_long)
+
+    let tr_ok_boundary = EpisodeTrackSpec.new("TrOk", 120.0, 24u32)
+    tr_ok_boundary.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 4.0))
+    tr_ok_boundary.add_shot(EpisodeShotClip.new(
+        2u64, "B", "S2", 4.0, 2.0, 0u64, Transition.cross_dissolve(12u64), EaseKind.Linear
+    ))
+    let _ = compile_episode_plan(tr_ok_boundary)?
+
+    let tr_first = EpisodeTrackSpec.new("TrFirst", 120.0, 24u32)
+    tr_first.add_shot(EpisodeShotClip.new(
+        1u64, "A", "S1", 0.0, 4.0, 0u64, Transition.cross_dissolve(4u64), EaseKind.Linear
+    ))
+    assert compile_fails(tr_first)
+
+    let tr_cut_nz = EpisodeTrackSpec.new("TrCutNz", 120.0, 24u32)
+    tr_cut_nz.add_shot(EpisodeShotClip.new(
+        1u64, "A", "S1", 0.0, 4.0, 0u64, Transition { kind: TransitionKind.None, duration_frames: 4u64 }, EaseKind.Linear
+    ))
+    assert compile_fails(tr_cut_nz)
+
+    let tr_gap = EpisodeTrackSpec.new("TrGap", 120.0, 24u32)
+    tr_gap.add_shot(EpisodeShotClip.cut(1u64, "A", "S1", 0.0, 2.0))
+    tr_gap.add_shot(EpisodeShotClip.new(
+        2u64, "B", "S2", 4.0, 2.0, 0u64, Transition.new(TransitionKind.WipeRight, 4u64), EaseKind.Linear
+    ))
+    assert compile_fails(tr_gap)
+
+    let src_ov = EpisodeTrackSpec.new("SrcOv", 120.0, 24u32)
+    src_ov.add_shot(EpisodeShotClip.new(
+        1u64, "A", "S1", 0.0, 2.0, std.u64.MAX - 2u64, Transition.none(), EaseKind.Linear
+    ))
+    assert compile_fails(src_ov)
+}
+
+test "ext 6. Fail-closed control and DEL bytes in compile and emitters" {
+    let bad_nl = build_sample_episode()
+    bad_nl.title = str_with_byte("Ep", 10u8, "001 X")
+    let bad_cr = build_sample_episode()
+    bad_cr.shots[0u64].label = str_with_byte("A", 13u8, "B")
+    let bad_tab = build_sample_episode()
+    bad_tab.audio_cues[0u64].label = str_with_byte("V", 9u8, "O")
+    let bad_nul = build_sample_episode()
+    bad_nul.shots[0u64].reel_id = str_with_byte("CAM", 0u8, "1")
+    let bad_us = build_sample_episode()
+    bad_us.captions[0u64].speaker = str_with_byte("H", 31u8, "S")
+    let bad_del = build_sample_episode()
+    bad_del.captions[0u64].text = str_with_byte("Hi", 127u8, "!")
+
+    assert compile_fails(bad_nl)
+    assert compile_fails(bad_cr)
+    assert compile_fails(bad_tab)
+    assert compile_fails(bad_nul)
+    assert compile_fails(bad_us)
+    assert compile_fails(bad_del)
+
+    let mutated = compile_episode_plan(build_sample_episode())?
+    mutated.title = str_with_byte("Bad", 10u8, "Inject")
+    let json_rejected = try { let _ = render_episode_plan_json(mutated)?; false } catch { e => e is .InvalidTitle { .. } }
+    let edl_rejected = try { let _ = render_episode_edl(mutated)?; false } catch { e => e is .InvalidTitle { .. } }
+    assert json_rejected && edl_rejected
+}
+
+test "ext 7. Bounded shot, audio cue, and caption count caps" {
+    let too_many_shots = EpisodeTrackSpec.new("ShotsCap", 120.0, 24u32)
+    for i in 0u64..(MAX_EPISODE_SHOTS + 1u64) {
+        too_many_shots.add_shot(EpisodeShotClip.cut(i, "CAM", "S", i.to_f64(), 1.0))
+    }
+    assert compile_fails(too_many_shots)
+
+    let too_many_audio = EpisodeTrackSpec.new("AudioCap", 120.0, 24u32)
+    too_many_audio.add_shot(EpisodeShotClip.cut(1u64, "CAM", "S", 0.0, 4.0))
+    for i in 0u64..(MAX_AUDIO_CUES + 1u64) {
+        too_many_audio.add_audio_cue(AudioCueClip.new(i, "SFX", "C", 0.0, 1.0, 0u64, 0u64, 0u64, 1.0))
+    }
+    assert compile_fails(too_many_audio)
+
+    let too_many_caps = EpisodeTrackSpec.new("CapsCap", 120.0, 24u32)
+    too_many_caps.add_shot(EpisodeShotClip.cut(1u64, "CAM", "S", 0.0, 4.0))
+    for i in 0u64..(MAX_CAPTION_SPANS + 1u64) {
+        too_many_caps.add_caption(CaptionSpan.new(i, 0.0, 1.0, "H", "T"))
+    }
+    assert compile_fails(too_many_caps)
+}

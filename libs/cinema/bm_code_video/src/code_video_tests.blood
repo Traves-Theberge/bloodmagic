@@ -1044,6 +1044,114 @@ metric_matrix "CLUSTER LATENCY HEATMAP" "Regional P95 snapshot across 3 lanes" [
     assert !bad_rep.ok && bad_rep.findings.len() >= 2u64
 }
 
+test "16 FlowSequence and LogTailStream verify render and reject adversarial inputs" {
+    let script = """
+project "Broadcast V9 Proof"
+preset 320x180
+theme post_industrial
+flow_sequence "EDGE HANDSHAKE TRACE" "Four-actor TLS and session path" ["CLIENT", "EDGE", "AUTH", "STORE"] ["0|1|SYN HELLO|4.2|INFO", "1|2|TOKEN CHECK|11.8|OK", "2|2|VERIFY SIG|2.4|INFO", "2|3|SESSION READ|8.6|OK", "3|1|ACK 200|6.1|OK", "1|0|READY|3.5|OK"] 1.5s #9ccbdb
+log_tail_stream "RUNTIME AUDIT TAIL" "Live structured event feed" "ALERT" ["14:02:11.042|INFO|EDGE|accepted inbound peer session", "14:02:11.118|OK|AUTH|ed25519 signature verified", "14:02:11.204|WARN|QUEUE|burst depth reached 82 pct", "14:02:11.310|CRIT|STORE|replica quorum timeout after 500ms", "14:02:11.390|INFO|RETRY|rerouting read to standby node"] 1.5s 3 #ff713d
+"""
+    let proj = match parse_storyboard_script(script) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VideoProject.new("err", VideoSpec.preview_320x180_30())
+        },
+    }
+    assert proj.shots.len() == 2u64
+    assert VideoProject.total_frames(proj) == 90u64
+    assert preflight_project(proj).ok
+    assert ShotTemplate.kind_name(proj.shots[0u64].template) == "flow_sequence"
+    assert ShotTemplate.kind_name(proj.shots[1u64].template) == "log_tail_stream"
+    let expected_len = 15u64 + 320u64 * 180u64 * 3u64
+    let f_a = unwrap_bytes(render_frame_ppm(proj, 14u64))
+    let f_b = unwrap_bytes(render_frame_ppm(proj, 14u64))
+    let f_late = unwrap_bytes(render_frame_ppm(proj, 40u64))
+    let l_mid = unwrap_bytes(render_frame_ppm(proj, 60u64))
+    let l_end = unwrap_bytes(render_frame_ppm(proj, 86u64))
+    assert f_a.len() == expected_len && f_late.len() == expected_len && l_mid.len() == expected_len && l_end.len() == expected_len
+    assert frame_fnv1a_hash(f_a) == frame_fnv1a_hash(f_b)
+    assert frame_fnv1a_hash(f_a) != frame_fnv1a_hash(f_late)
+    assert frame_fnv1a_hash(l_mid) != frame_fnv1a_hash(l_end)
+    let f_diff = 0u64
+    let l_diff = 0u64
+    for i in 15u64..expected_len {
+        if f_a[i] != f_late[i] { f_diff += 1u64 }
+        if l_mid[i] != l_end[i] { l_diff += 1u64 }
+    }
+    assert f_diff > 600u64 && l_diff > 800u64
+    let src = unwrap_str(emit_bloodshot_source(proj))
+    assert src.contains("frame.flow_sequence(\"EDGE HANDSHAKE TRACE\"")
+    assert src.contains("frame.log_tail_stream(\"RUNTIME AUDIT TAIL\"")
+    let manifest = emit_ffmpeg_manifest_json(proj)
+    assert manifest.contains("\"kind\":\"flow_sequence\"")
+    assert manifest.contains("\"kind\":\"log_tail_stream\"")
+
+    // Reject out-of-range actor, bad status, NaN latency, empty actors, bad filter, bad active_row, low contrast, control char.
+    assert match parse_storyboard_script("theme post_industrial\nflow_sequence \"T\" \"\" [\"A\", \"B\"] [\"0|2|PING|1.0|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme post_industrial\nflow_sequence \"T\" \"\" [\"A\", \"B\"] [\"0|1|PING|1.0|BOGUS\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme post_industrial\nflow_sequence \"T\" \"\" [\"A\", \"B\"] [\"0|1|PING|NaN|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .InvalidNumber,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme post_industrial\nflow_sequence \"T\" \"\" [\"A\"] [\"0|0|PING|1.0|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme custom #101010 #ff713d #101010\nflow_sequence \"T\" \"\" [\"A\", \"B\"] [\"0|1|PING|1.0|OK\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme post_industrial\nlog_tail_stream \"T\" \"\" \"BOGUS\" [\"12:00:00|INFO|API|ok\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme post_industrial\nlog_tail_stream \"T\" \"\" \"ALL\" [\"12:00:00|INFO|API|ok\"] 1.5s 4\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme post_industrial\nlog_tail_stream \"T\" \"\" \"ALL\" [\"12:00:00|NOPE|API|ok\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    assert match parse_storyboard_script("theme custom #101010 #ff713d #101010\nlog_tail_stream \"T\" \"\" \"ALL\" [\"12:00:00|INFO|API|ok\"] 1.5s\n") {
+        .Err(e) => e.kind == .PreflightRejected,
+        .Ok(_) => false,
+    }
+    let bad_p = VideoProject.new("adv9", VideoSpec.preview_320x180_30())
+    let nan32 = (0.0f64 / 0.0f64).to_f32()
+    VideoProject.add_shot(mut bad_p, move Shot.new("bad_seq", 1000u64, .Linear, move .FlowSequence {
+        title: "BAD", subtitle: "", actors: ["A", "B"], from_actor: [0u32], to_actor: [1u32],
+        labels: ["MSG"], latencies_ms: [nan32], statuses: ["OK"],
+        accent_rgb: Rgb8.new(255u8, 113u8, 61u8), bg_rgb: Rgb8.new(13u8, 15u8, 18u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("bad_log_ctrl", 1000u64, .Linear, move .LogTailStream {
+        title: "BAD", subtitle: "", filter_level: "ALL",
+        timestamps: ["12:00:00"], levels: ["INFO"], sources: ["API"], messages: ["bad\nctrl"],
+        active_row: -1i32, accent_rgb: Rgb8.new(255u8, 113u8, 61u8), bg_rgb: Rgb8.new(13u8, 15u8, 18u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("bad_log_empty", 1000u64, .Linear, move .LogTailStream {
+        title: "BAD", subtitle: "", filter_level: "ALL",
+        timestamps: [], levels: [], sources: [], messages: [],
+        active_row: -1i32, accent_rgb: Rgb8.new(255u8, 113u8, 61u8), bg_rgb: Rgb8.new(13u8, 15u8, 18u8),
+    }))
+    VideoProject.add_shot(mut bad_p, move Shot.new("bad_log_ovf", 1000u64, .Linear, move .LogTailStream {
+        title: "BAD", subtitle: "", filter_level: "ALL",
+        timestamps: ["12:00:00"], levels: ["INFO"], sources: ["API"],
+        messages: ["01234567890123456789012345678901234567890123456789012345678901234567890123456789012345"],
+        active_row: -1i32, accent_rgb: Rgb8.new(255u8, 113u8, 61u8), bg_rgb: Rgb8.new(13u8, 15u8, 18u8),
+    }))
+    let bad_rep = preflight_project(bad_p)
+    assert !bad_rep.ok && bad_rep.findings.len() >= 4u64
+}
+
 test "every quote, backslash and control character survives the JSON" {
     let raw: Vec<u8> = []
     for i in 0u64..128u64 { raw.push(i.to_u8()) }
