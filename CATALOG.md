@@ -1,6 +1,6 @@
 # Package catalog
 
-445 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+446 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-85 packages in `libs/ui`: components, editors, charts and complete workspaces.
+86 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -392,6 +392,7 @@
 | [`bm_point_view`](libs/ui/bm_point_view/) | App | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | App | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
 | [`bm_field_studies`](libs/ui/bm_field_studies/) | App | Shared views for the Field Studies app |
+| [`bm_history_studio`](libs/ui/bm_history_studio/) | App | Survey imports, guided comparisons and exports for native and browser hosts |
 | [`bm_field_recorder`](libs/ui/bm_field_recorder/) | Experimental | Survey playback and recorder controls |
 | [`bm_field_signals`](libs/ui/bm_field_signals/) | App | Radar, terrain, gauge and interval views |
 | [`bm_riser`](libs/ui/bm_riser/) | App | Building network risers and isolation studies |

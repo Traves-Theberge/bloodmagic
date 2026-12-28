@@ -15,6 +15,37 @@ For instrument readings at a fixed station, open [Field Signals](./signals.md). 
 
 Links to the examples remember the pair, projection, comparison, divider and selection. A local study keeps its files, dates, field coordinates and equipment tags out of the link. Choose **+ Local** to edit the window or clear the selection. Switching to an example releases the imported series.
 
+## Run the desktop studio
+
+The [History studio](../api/bm_history_studio.html) owns the file selection, menus and exports. [History view](../api/bm_history_view.html) supplies the workbenches, so a standalone application can put them in a different layout. Run these commands at the repository root.
+
+```sh
+blood run history_studio.main
+blood run history_studio.main -- --query '?mode=2&tag=CAM-202&separate=1' --tour
+blood run history_studio.main -- --query '?mode=1&band=snow' --plate snow.png
+blood run history_studio.main -- --powell --window 2048 5120 1024 --pdf powell.pdf
+```
+
+**Play tour** or **T** starts a walkthrough. Space pauses the tour, the arrow keys change stops and Escape restores your comparison. Use **Help** or **?** to adjust date playback. The three intervals leave the narrated tour timing unchanged. **O** opens local files and **E** opens Export. Use **+ Local** to edit an accepted crop. A failed or cancelled replacement keeps the last accepted comparison available.
+
+The examples load only the requested dataset. The desktop host uses the three fonts and the sample files under `docs`. Use `--assets path` to point to another copy. On macOS the file dialogs use the system picker. You can pass `--open` once per file on the command line. Only `--powell` or a deliberate **Read headers** action requests remote imagery. The native transport uses the system HTTPS client at `/usr/bin/curl` with header reporting (7.84 or newer). It omits credentials and refuses redirects. The local reader seeks to the required file ranges and checks the file version before and after each read.
+
+Try a round trip with real elevations. The file names carry their acquisition dates, so opening them in reverse order still compares February 2005 to July 2007.
+
+```sh
+dates='?mode=0&a=2005-02-21&b=2007-07-05'
+blood run history_studio.main -- --query "$dates" --earlier dome-2005-02-21.tif
+blood run history_studio.main -- --query "$dates" --later dome-2007-07-05.tif
+blood run history_studio.main -- --open dome-2007-07-05.tif --open dome-2005-02-21.tif --report pair.json
+blood run history_studio.main -- --open dome-2007-07-05.tif --open dome-2005-02-21.tif --window 96 110 250 --png crop.png
+```
+
+The full pair has 732,954 m² in common and about 27.78 million m³ of net gain. A new local study initially centres its probe, so the point readings can differ. A file name with an ambiguous date leaves the date for you to fill in. Only pass `--confirm-alignment` after checking the shared datum for untagged heights or verifying the common origin, axes and floor names of Blueprint revisions.
+
+- **Screen** uses `--png` with optional `--width` and `--height`. **Plate** uses `--plate` for a 3840 × 2160 PNG or `--pdf` for a 16 × 9 inch print.
+- **Data** uses `--report` for JSON, `--timeline` or `--section` for CSV, and `--change` for the difference GeoTIFF. For plans, the section table lists placement changes. `--earlier` and `--later` export registered GeoTIFFs or editable projects for the simulated build.
+- **Checks** use `--smoke` for a headless native window and `--profile` for CSV timings of input and painting. The profile reports per-frame allocations and process peak RSS separately. It checks that sixty idle ticks leave the pixels alone. The timer excludes window presentation, disk reads and the pixel checksum.
+
 ## Measure elevation change
 
 The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Orange marks a rise from A to B, blue a fall. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
@@ -382,7 +413,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_blueprint_view bm_relief --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_history_studio history_studio bm_blueprint_view bm_relief --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```
