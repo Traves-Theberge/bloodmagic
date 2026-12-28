@@ -1,0 +1,181 @@
+namespace bm_cartography
+
+@derive(Copy)
+struct Stroke {
+    at:bm_folio.Point
+    angle:f64=0.0
+    span:f64=0.0
+}
+
+// Break on bends and subpaths. A label follows the longest run of
+// nearly collinear segments, and always reads from left to right.
+fn baseline(v:[bm_map_vector.Vertex],b:Brush)->Stroke {
+    let p=b.point(v[0])
+    let best=Stroke {at:p}
+    let dx=0.0f64
+    let dy=0.0f64
+    let limit=v.len
+    for i in 1u64..limit+1 {
+        let done=i==limit || v[i].start
+        let q=b.point(v[i-1])
+        let r=if i==limit {q} else {b.point(v[i])}
+        let x=r.x-q.x
+        let y=r.y-q.y
+        let dot=x*dx+y*dy
+        if done || dot<0.0 || dot*dot<0.918*(x*x+y*y)*(dx*dx+dy*dy) {
+            let length=p.distance(q)
+            if length>best.span {
+                let angle=if dx>=0.0 {std.f64.atan2(dy,dx)} else {std.f64.atan2(-dy,-dx)}
+                best=Stroke {at:p.mix(q,0.5),angle,span:length}
+            }
+            p=if done {r} else {q}
+        }
+        dx=r.x-p.x
+        dy=r.y-p.y
+    }
+    best
+}
+
+fn short_name(s:str)->str {
+    let out=""
+    for word in s.split(" ") {
+        if out.len!=0 {out.push(" ")}
+        out.push(match word {
+            "Street"=>"St","Avenue"=>"Ave","Boulevard"=>"Blvd","Drive"=>"Dr",
+            "Road"=>"Rd","Place"=>"Pl","Lane"=>"Ln","Highway"=>"Hwy","Way"=>"Way",
+            "West"=>"W","East"=>"E","North"=>"N","South"=>"S","Northeast"=>"NE",
+            "Northwest"=>"NW","Southwest"=>"SW","Southeast"=>"SE",_=>word
+        })
+    }
+    move out
+}
+
+struct Caption {
+    name:str
+    path:Stroke
+    large:bool
+    water:bool
+    poi:bool
+    size:f64
+}
+
+fn add_names(mut bins:Vec<Vec<Caption>>,s:Lines,r:bm_folio.Rect,f:Frame,zoom:f64,o:Options,mut count:u64) {
+    let u=f.density
+    let pen=Brush {x:r.x,y:r.y,unit:0.0,clip:f.bounds,density:u,width:r.w/(256.0*u)}
+    for key in [Mark.Point,Mark.Street] {
+        let road=key==.Street
+        if road && (!o.roads || zoom<11.7) {continue}
+        for i in s.order[bucket(key)] {
+            if count>=6500 {return}
+            let g=s.shapes[i]
+            if g.name.len==0 || g.name.len>78 {continue}
+            pen.unit=r.w/s.layers[g.layer].extent.to_f64()
+            if !pen.visible(g) {continue}
+            let n=g.rank
+            let v=g.feature.vertices
+            let a=if road {
+                if g.tunnel || g.name.len>48 || (zoom<14.0 && n<2) || (zoom<16.0 && n==0) {continue}
+                let anchor=baseline(s.vertices[v.start..v.end],pen)
+                if anchor.span<36.0*u {continue}
+                anchor
+            } else {
+                if n<=1 && zoom>12.5 {continue}
+                if o.ocean && zoom<3.5 && n==1 && g.name.len>12 {continue}
+                if n>6 && zoom<13.0 {continue}
+                Stroke {at:pen.point(s.vertices[v.start])}
+            }
+            if !f.bounds.has(a.at) {continue}
+            let water=marine(g.category)
+            let large=!road && n<=4
+            let poi=!road && !large && !water
+            let size=if road {if zoom>=16.0 {12.0} else {11.0}} else if large {
+                if n<3 {18.0} else {15.0}
+            } else {12.0}
+            let name=if road {short_name(g.name)} else if large {g.name.upper()} else {g.name.clone()}
+            let group=if !road {n} else if a.span>=155.0*u {14-n} else {21-n}
+            bins[group].push(Caption {name:move name,path:a,large,water,poi,size:size*u})
+            count+=1
+        }
+    }
+}
+
+struct Footprint {
+    box:bm_folio.Rect
+    name:str
+}
+
+fn vacant(taken:[Footprint],r:bm_folio.Rect,name:str,repeat:f64)->bool {
+    let mid=r.at(0.5,0.5)
+    for item in taken {
+        let p=item.box
+        if p.x<r.x+r.w && p.y<r.y+r.h && r.x<p.x+p.w && r.y<p.y+p.h {return false}
+        if item.name==name && (repeat==0.0 || mid.distance(p.at(0.5,0.5))<repeat) {return false}
+    }
+    true
+}
+
+
+fn letters(mut c:bm_folio.Canvas,fonts:bm_folio.Type,label:Caption,p:bm_folio.Point,ink:u32,face:bm_folio.Face) {
+    if label.path.angle==0.0 {
+        c.label(fonts,p,label.name,label.size,ink,face,.Middle)
+    } else {
+        c.rotated(fonts,p,label.name,label.size,label.path.angle,ink,face)
+    }
+}
+
+/// Blocked rectangles are in canvas pixels, like the frame. Each name
+/// competes for a single spot across the tile boundaries.
+pub fn labels(mut c:bm_folio.Canvas,fonts:bm_folio.Type,f:Frame,list:[bm_map_tiles.TileCoord],
+              cache:Cache,o:Options,blocked:[bm_folio.Rect])->u64 {
+    if !o.places {return 0}
+    let bins:Vec<Vec<Caption>>=[]
+    for _ in 0u64..22 {bins.push([])}
+    let zoom=std.f64.ln(f.scale/(f.density*256.0))/LN2
+    let count=0u64
+    for id in list {
+        let .Some(i)=cache.index(id) else {continue}
+        if cache.cells[i].content is .Drawing {paths} {
+            add_names(mut bins,paths,f.tile(id),f,zoom,o,mut count)
+        }
+    }
+    let k=o.style.inks()
+    let b=f.bounds
+    let u=f.density
+    let cap=bm_folio.clamp(b.w*b.h/(u*u*4600.0),12.0,360.0).to_u64()
+    let taken:Vec<Footprint>=[]
+    for box in blocked {taken.push(Footprint {box,name:""})}
+    let old=c.clip(intersect(b,c.scissor()))
+    for group in bins {
+        for t in group {
+            if taken.len()-blocked.len>=cap {break}
+            let p=t.path.at
+            let face=if t.large {bm_folio.Face.Display} else {bm_folio.Face.Body}
+            let width=fonts.measure(face,t.name,t.size)
+            let street=t.path.span>0.0
+            if street && t.path.span<width+4.0*u {continue}
+            let dx=std.f64.abs(std.f64.cos(t.path.angle))
+            let dy=std.f64.abs(std.f64.sin(t.path.angle))
+            let pad=if zoom<12.0 {13.0} else if t.poi {8.0} else {5.0}
+            let x=0.5*(dx*width+dy*t.size)+pad*u
+            let y=0.5*(dy*width+dx*t.size)+0.72*pad*u
+            if p.x-x<b.x || p.y-y<b.y || p.x+x>b.x+b.w || p.y+y>b.y+b.h {continue}
+            let r=bm_folio.rect(p.x-x,p.y-y,2.0*x,2.0*y)
+            if !vacant(taken,r,t.name,if street {310.0*u} else {0.0}) {continue}
+            let halo=if t.water {k.water} else {k.halo}
+            let color=if t.water {k.marine} else if street {k.hint} else {k.ink}
+            let d=if t.large {1.65*u} else {1.2*u}
+            for a in [bm_folio.pt(-d,0.0),bm_folio.pt(0.0,-d),bm_folio.pt(d,0.0),bm_folio.pt(0.0,d)] {
+                letters(mut c,fonts,t,bm_folio.pt(p.x+a.x,p.y+a.y),halo,face)
+            }
+            if t.poi {
+                let dot=bm_folio.rect(p.x-width*0.5-7.0*u,p.y-1.7*u,3.4*u,3.4*u)
+                c.fill(bm_folio.rect(dot.x-u,dot.y-u,dot.w+2.0*u,dot.h+2.0*u),halo)
+                c.fill(dot,k.hot)
+            }
+            letters(mut c,fonts,t,p,color,face)
+            taken.push(Footprint {box:r,name:t.name.clone()})
+        }
+    }
+    let _=c.clip(old)
+    taken.len()-blocked.len
+}

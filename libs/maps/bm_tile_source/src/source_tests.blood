@@ -1,0 +1,128 @@
+namespace bm_tile_source
+
+test "plain XYZ and Hilbert addresses cover every level without rounding" {
+    for c in ["0/0/0","15 5248 11443","26,67108863,67108863","11 / 328 / 715"] {
+        let .Some(x)=address(c) else {assert false;return}
+        assert address(xyz(x))==.Some(x)
+        let id=x.tile_id()
+        assert address("${id}")==.Some(x)
+    }
+    for level in 0u64..27 {
+        let n=1u64<<level
+        for x in [0u64,n-1,n*3/10] {for y in [0u64,n-1,n*7/10] {
+            let c=bm_map_tiles.TileCoord {z:level.to_u8(),x:x.to_u32(),y:y.to_u32()}
+            assert address(xyz(c))==.Some(c)
+            assert address("${c.tile_id()}")==.Some(c)
+        }}
+    }
+    let .Some(last)=address("6004799503160660") else {assert false;return}
+    assert last.z==26 && last.tile_id()==LAST_ID
+    for invalid in ["","5 6","7/128/8","-1","27/0/0","2//1/2","1.0","4/","1 1 1 1","6004799503160661","18446744073709551615"] {
+        assert address(invalid).is_none()
+    }
+    let .Some(root)=address("0") else {assert false;return}
+    assert corner(root).lon== -180.0 && corner(root,true).lon==180.0
+    assert neighbor(root,1,0).is_none()
+    assert (try std.json.decode_bytes<std.json.Value>(footprint(root))) is .Ok(_)
+}
+
+fn sample(name:str)->Option<Source> needs {std.sys.Fs} {
+    let .Ok(bytes)=try std.sys.Fs.read("docs/web_map_studio/data/${name}.pmtiles") else {return .None}
+    let result:Option<Source>=try Source.open(move bytes)
+    result
+}
+
+test "offline search, graph, census and signed elevation attributes survive PMTiles decoding" {
+    provide {std.sys.Host} {
+        let .Some(city)=sample("streets/seattle") else {assert false;return}
+        assert city.info.title=="Seattle" && city.info.places.len()==3238
+        let .Some(walk)=city.info.walk else {assert false;return}
+        assert walk.xy.len()==169794 && walk.names.len()==483 && walk.paths.len()==35553
+        let .Some(sound)=sample("streets/sound") else {assert false;return}
+        assert sound.info.places.len()==8398 && sound.info.walk.is_none()
+        let .Some(world)=sample("globe/world") else {assert false;return}
+        assert world.info.ocean && world.info.title=="World"
+        let .Some(terrain)=sample("relief") else {assert false;return}
+        assert terrain.info.encoding=="terrarium"
+        assert sample("visible").is_some() && sample("bands").is_some()
+    }
+}
+
+test "a host may read a directory and a single tile without transferring the whole archive" {
+    provide {std.sys.Host} {
+        let file=std.sys.Fs.read("docs/web_map_studio/data/streets/seattle.pmtiles")?
+        let root=Directory.open(file[0..ROOT_BYTES],file.len())?
+        let span=root.metadata()
+        let remote=Source.join(move root,file[span.offset..span.offset+span.length])?
+        assert !remote.resident()
+        let .Some(c)=address("15/5248/11443") else {assert false;return}
+        let .Data {span:r}=remote.locate(c)? else {assert false;return}
+        let block=file[r.offset..r.offset+r.length]
+        let t=remote.accept(c,r,block)?
+        assert t.stored.len()==r.length && t.kind==.Mvt
+        assert (try remote.accept(c,r,block[1..block.len])) is .Err(.Bounds)
+        let bytes=t.payload()?
+        let tile=bm_map_vector.decode(bytes)?
+        assert tile.layers.len()>0
+        let local=Source.open(move file)?
+        let other=local.tile(c)?
+        assert other.span==r && other.stored==t.stored
+    }
+}
+
+test "interpretation preserves exact channel values and scene masks" {
+    assert terrarium(0x800180)==1.5
+    assert terrarium(0x7fff00)== -1.0
+    assert ndvi(0x1e0a04)==.Some(0.5)
+    assert ndvi(0x1e0a08).is_none()
+    assert ndvi(0x000005).is_none()
+}
+
+
+test "bounded HTTP ranges reject a switched archive, truncation, malformed totals and a late full response" {
+    for addr in ["https://maps.example/region.pmtiles","http://127.0.0.1:8000/d","http://localhost/demo","http://[::1]:8080/test"] {assert endpoint(addr)}
+    for addr in ["http://maps.example/study","https://x@y/demo","http://localhost.invalid/map","https:///b","https://x:99999/","https://x/\n","file:///x","https://x/b#a"] {assert !endpoint(addr)}
+    let a=Origin.remote(1,"https://maps.example/a")?
+    let r=bm_map_tiles.ByteRange {offset:0,length:1024}
+    assert (try a.check(r,1000,Headers {status:206,range:"bytes 0-999/2000"})) is .Err(_)
+    assert (try a.check(r,1024,Headers {status:206,range:"bytes 1-1024/2000"})) is .Err(_)
+    a.check(r,1024,Headers {status:206,range:"bytes 0-1023/2000",etag:"A"})?
+    assert a.size==2000
+    let tail=bm_map_tiles.ByteRange {offset:1024,length:976}
+    assert (try a.check(tail,976,Headers {status:206,range:"bytes 1024-1999/2000",etag:"B"})) is .Err(.Changed)
+    assert (try a.check(tail,976,Headers {status:206,range:"bytes 1024-1999/2100",etag:"A"})) is .Err(.Changed)
+    assert (try a.check(tail,2000,Headers {status:200})) is .Err(_)
+    a.check(tail,976,Headers {status:206,range:"bytes 1024-1999/2000",etag:"A"})?
+    let b=Origin.remote(2,"http://localhost/data.pmtiles")?
+    b.check(r,2800,Headers {status:200,length:"2800"})?
+    assert b.size==2800
+}
+
+
+test "AVIF bounds come from still-image properties and never a compressed byte pattern" {
+    // ftyp(avif), meta(iprp(ipco(ispe(256,256)))). No actual image data.
+    let bytes:[u8;64]=[
+        0,0,0,16,102,116,121,112,97,118,105,102,0,0,0,0,
+        0,0,0,48,109,101,116,97,0,0,0,0,
+        0,0,0,36,105,112,114,112,0,0,0,28,105,112,99,111,
+        0,0,0,20,105,115,112,101,0,0,0,0,0,0,1,0,0,0,1,0
+    ]
+    assert avif(bytes)
+    for i in 0u64..64 {assert !avif(bytes[0u64..i])}
+    bytes[58]=0
+    assert !avif(bytes)
+    bytes[58]=16
+    assert avif(bytes)
+    bytes[62]=5
+    assert !avif(bytes)
+    bytes[62]=1
+    bytes[58]=17
+    assert !avif(bytes)
+    bytes[58]=1
+    bytes[20]=97
+    assert !avif(bytes)
+    bytes[20]=109
+    bytes[8]=98
+    assert !avif(bytes)
+    assert !raster_size(100,4097) && !raster_size(4096,0)
+}

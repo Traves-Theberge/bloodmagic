@@ -260,22 +260,18 @@ const SHOWCASES = [
   {
     id: "optics_glass",
     cmdId: 10,
-    name: "Optics Glass",
-    primitive: "bm_optics",
-    wasmSize: "13.6 KB",
-    wasmBytes: "13,892 B",
-    gpuMs: "0.35 ms",
-    wgslLines: "bm_optics.wgsl (36 KB)",
+    name: "Lens Bench",
+    primitive: "bm_lens + bm_gpu_plan",
+    wasmSize: "1.1 MB",
+    wasmBytes: "1.1 MB",
+    wgslLines: "A lens cut open, and its picture",
+    summary: "A lens cut open, and its picture",
+    metrics: [["Lenses", "Four prescriptions"], ["Export", "Picture"]],
+    preview: "./covers/optics_glass.webp",
     href: "./web_optics_glass/",
-    tagline: "Single-source WGSL liquid-glass refraction, chromatic dispersion & specular caustics compiled via bnaga to Metal, SPIR-V, HLSL & WebGPU.",
-    guarantees: "caps: [] · 0 WASM imports · 4 KB BSS slab",
-    code: `// bm_optics — single-source WGSL -> Metal/SPIR-V/HLSL/WebGPU liquid glass
-@export("step_optics")
-pub fn step_optics(dt_s: f32) -> u32 {
-    // Updates refractive IOR, dispersion, Fresnel rim & lens spring trajectory
-    // 13.6 KB freestanding Blood WASM, 0 imports, identical shader on all GPUs
-    step_optics_impl(dt_s)
-}`
+    tagline: "Move the glass of a real photographic lens and watch the rays, the focus and the photograph follow.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test lens_bench`
   },
   {
     id: "code_canvas",
@@ -642,18 +638,18 @@ let frame = deck.lift(a, b, .Frame)`
   {
     id: "film_render",
     cmdId: 53,
-    name: "Film Render Studio",
-    tag: "NLE / SPRINGS / RASTER / CAPTIONS",
-    primitive: "bm_film_timeline + bm_motion_spring + bm_frame_render + bm_subtitle_caption",
-    wasmSize: "24.8 KB",
-    wasmBytes: "25,392 B",
-    gpuMs: "0.72 ms",
-    wgslLines: "29.97 DF NLE + Closed-Form Springs + Live 160x100 RGBA8 Raster + Karaoke VTT",
+    name: "Grading Room",
+    primitive: "bm_grade + bm_film_timeline + bm_gpu_plan",
+    wasmSize: "1.9 MB",
+    wasmBytes: "1.9 MB",
+    wgslLines: "A short film to grade, print and cut",
+    summary: "A short film to grade, print and cut",
+    metrics: [["Shots", "Four, traced live"], ["Export", "CDL, cube, EDL"]],
+    preview: "./covers/film_render.webp",
     href: "./web_film_render/",
-    tagline: "Programmable motion-film engine: SMPTE 29.97 DF/60fps NLE & precomps, analytical springs & Catmull-Rom choreography, live 2D SDF RGBA8 rasterizer w/ FNV-1a locks & broadcast karaoke captions.",
-    guarantees: "caps: [] · 0 WASM imports · 23 exports · 0.72 ms Metal",
-    code: `// web_film_render — zero-import NLE + Springs + Raster + Captions
-set_mode(2); step_studio(0.016);`
+    tagline: "Grade a short film that is traced as you watch, print it on film stock, and cut it.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test grading_room`
   },
   {
     id: "audio_master",

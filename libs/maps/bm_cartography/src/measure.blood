@@ -1,0 +1,106 @@
+namespace bm_cartography
+
+fn position(frame:bm_geo.LocalFrame,p:bm_geo.LonLat)->Option<bm_folio.Point> {
+    let g=bm_geo.Geodetic {point:p,height_m:0.0}
+    let .Some(cart)=g.ecef() else {return .None}
+    let q=frame.to_local(cart)
+    if q.east*q.east+q.north*q.north+q.up*q.up>25000000.0 {return .None}
+    .Some(bm_folio.pt(q.east,q.north))
+}
+
+fn local(mut result:Metrics,frame:bm_geo.LocalFrame,ring:[bm_geo.LonLat],closed:bool,hole:bool)->bool {
+    let .Some(origin)=position(frame,ring[0]) else {return false}
+    let last=origin
+    let area=0.0f64
+    for point in ring {
+        let .Some(q)=position(frame,point) else {return false}
+        result.metres+=last.distance(q)
+        area+=(last.x-origin.x)*(q.y-origin.y)-(last.y-origin.y)*(q.x-origin.x)
+        if !hole {
+            result.path.push(point)
+            result.cumulative.push(result.metres)
+        }
+        last=q
+    }
+    if closed {
+        result.metres+=last.distance(origin)
+        let value=std.f64.abs(area)*0.5
+        result.area=.Some((result.area ?? 0.0)+(if hole {-value} else {value}))
+    }
+    true
+}
+
+fn tangent(f:Feature)->Option<Metrics> {
+    let g=bm_geo.Geodetic {point:f.points[0],height_m:0.0}
+    let .Some(frame)=bm_geo.LocalFrame.new(g) else {return .None}
+    let result=Metrics {basis:.Tangent}
+    if !local(mut result,frame,f.points,f.closed(),false) {return .None}
+    for h in f.holes {if !local(mut result,frame,h,true,true) {return .None}}
+    .Some(move result)
+}
+
+fn spherical(mut result:Metrics,ring:[bm_geo.LonLat],closed:bool,hole:bool) fails {Problem} {
+    let n=ring.len
+    let area=0.0f64
+    if !hole {result.path.push(ring[0]);result.cumulative.push(0.0)}
+    let end=if closed {n+1} else {n}
+    for i in 1u64..end {
+        let a=ring[i-1]
+        let b=ring[i%n]
+        let .Some(arc)=bm_geo.GreatCircle.between(a,b) else {fail .Arc}
+        let d=arc.length_m()
+        if closed && i>1 && i<n {
+            let .Some(t)=ring[0].triangle_m2(a,b) else {fail .Arc}
+            area+=t
+        }
+        if !closed {
+            let count=bm_folio.clamp(std.f64.ceil(d/35000.0),1.0,256.0).to_u64()
+            if count>1 && result.path.len()+count+n-i<=TRACK_CAP {
+                for j in 1u64..count {
+                    let t=j.to_f64()/count.to_f64()
+                    let .Some(p)=arc.sample(t) else {fail .Arc}
+                    result.path.push(p)
+                    result.cumulative.push(result.metres+d*t)
+                }
+            }
+        }
+        result.metres+=d
+        if !hole && i<n {
+            result.path.push(b)
+            result.cumulative.push(result.metres)
+        }
+    }
+    if closed {
+        let value=std.f64.abs(area)
+        result.area=.Some((result.area ?? 0.0)+(if hole {-value} else {value}))
+    }
+}
+
+/// One tangent plane for every ring, including holes, within a 5 km
+/// chord of the first vertex. Use great circles for longer distances.
+pub fn Feature.measure(f:Feature,walk:Option<Walk>)->Metrics fails {Problem} {
+    if f.count()>POSITION_CAP {fail .Sizing}
+    for p in f.points {if !valid(p) {fail .Coordinate}}
+    if f.closed() {validate_rings(f.points,f.holes)?} else if !f.holes.is_empty() {fail .Ring}
+    if f.kind==.Walk {
+        let .Some(net)=walk else {fail .Network}
+        for i in 1u64..f.points.len() {
+            if equal(f.points[i-1],f.points[i]) {fail .Duplicate}
+        }
+        return net.solve(f.points)?
+    }
+    if f.kind==.Pin && f.points.len()>1 {fail .Selection}
+    if f.points.len()<2 {
+        let m=Metrics {}
+        if f.points.len()==1 {m.path.push(f.points[0]);m.cumulative.push(0.0)}
+        return move m
+    }
+    let result=if tangent(f) is .Some(m) {move m} else {
+        let m=Metrics {}
+        spherical(mut m,f.points,f.closed(),false)?
+        for h in f.holes {spherical(mut m,h,true,true)?}
+        move m
+    }
+    if result.area is .Some(v) && !(v>0.0) {fail .Area}
+    move result
+}

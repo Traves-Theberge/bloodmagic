@@ -1,0 +1,107 @@
+namespace bm_cartography
+
+@inline(always)
+fn byte(ink:u32,n:u32)->f64 {((ink>>n)&255u32).to_f64()}
+
+@inline(always)
+fn tinted(a:u32,b:u32,t:f64,light:f64=1.0)->u32 {
+    let q=bm_folio.clamp(t)*light
+    let p=light-q
+    bm_folio.rgb(byte(a,16)*p+byte(b,16)*q,byte(a,8)*p+byte(b,8)*q,byte(a,0)*p+byte(b,0)*q)
+}
+
+fn vegetation(ink:u32,k:Palette)->u32 {
+    let .Some(v)=bm_tile_source.ndvi(ink) else {return k.land}
+    if v<0.0 {return tinted(0x184364,0x515763,v*3.0+1.0)}
+    if v<0.21 {return tinted(0x515763,0xc6a980,v/0.21)}
+    if v<0.52 {return tinted(0xc6a980,0x83b884,(v-0.21)/0.31)}
+    tinted(0x83b884,0x064338,(v-0.52)/0.37)
+}
+
+fn elevation(r:bm_tile_source.Raster,x:u64,y:u64,ink:u32,metres:f64)->u32 {
+    let h=bm_tile_source.terrarium(ink)
+    let x0=if x==0 {x} else {x-1}
+    let x1=if x+1==r.w {x} else {x+1}
+    let y0=if y==0 {y} else {y-1}
+    let y1=if y+1==r.h {y} else {y+1}
+    let dx=(bm_tile_source.terrarium(r.at(x1,y) ?? ink)-bm_tile_source.terrarium(r.at(x0,y) ?? ink))/
+        (metres*std.f64.max(1.0,(x1-x0).to_f64()))
+    let dy=(bm_tile_source.terrarium(r.at(x,y1) ?? ink)-bm_tile_source.terrarium(r.at(x,y0) ?? ink))/
+        (metres*std.f64.max(1.0,(y1-y0).to_f64()))
+    let light=bm_folio.clamp(0.29+(0.62+0.64*dx+0.72*dy)/std.f64.sqrt(1.0+dx*dx+dy*dy),0.29,1.43)
+    if h<500.0 {return tinted(0x122936,0x345762,(h+80.0)/580.0,light)}
+    if h<1200.0 {return tinted(0x345762,0x75908b,(h-500.0)/700.0,light)}
+    if h<1850.0 {return tinted(0x75908b,0xb79577,(h-1200.0)/650.0,light)}
+    tinted(0xb79577,0xf5ead6,(h-1850.0)/670.0,light)
+}
+
+@inline(always)
+fn channel(r:bm_tile_source.Raster,x:u64,y:u64)->u32 {
+    let i=4*(y*r.w+x)
+    (r.rgba[i].to_u32()<<16u32)|(r.rgba[i+1].to_u32()<<8u32)|r.rgba[i+2].to_u32()
+}
+
+fn draw_raster(mut c:bm_folio.Canvas,r:bm_tile_source.Raster,b:bm_folio.Rect,f:Frame,o:Options,k:Palette) {
+    if r.w==0 || r.h==0 || r.rgba.len()!=r.w*r.h*4 {return}
+    let box=c.scissor()
+    let sx=r.w.to_f64()/b.w
+    let sy=r.h.to_f64()/b.h
+    let lat=f.coordinate(b.at(0.5,0.5)).lat
+    let metres=std.f64.max(0.01,bm_map_tiles.TAU*bm_geo.A_M*std.f64.cos(lat*bm_map_tiles.DEG_TO_RAD)/(sx*f.scale))
+    let columns:Vec<u64>=Vec.with_capacity(box.w.to_u64())
+    for x in box.x.to_u64()..(box.x+box.w).to_u64() {
+        columns.push(bm_folio.clamp((x.to_f64()+0.5-b.x)*sx,0.0,(r.w-1).to_f64()).to_u64())
+    }
+    for y in box.y.to_u64()..(box.y+box.h).to_u64() {
+        let j=bm_folio.clamp((y.to_f64()+0.5-b.y)*sy,0.0,(r.h-1).to_f64()).to_u64()
+        let last=r.w
+        let ink=0u32
+        let alpha=0.0f64
+        let x=box.x.to_i64()
+        for i in columns {
+            if i!=last {
+                let raw=channel(r,i,j)
+                ink=if o.terrarium && o.relief {elevation(r,i,j,raw,metres)}
+                    else if o.spectral && o.relief {vegetation(raw,k)} else {raw}
+                alpha=r.rgba[4*(j*r.w+i)+3].to_f64()/255.0
+                last=i
+            }
+            c.pixel(x,y.to_i64(),ink,alpha)
+            x+=1
+        }
+    }
+}
+
+/// Reproject a north-up equirectangular plate by latitude. Do not stretch
+/// geographic rows uniformly in a Mercator viewport.
+pub fn relief(mut c:bm_folio.Canvas,f:Frame,r:bm_tile_source.Raster,o:Options) {
+    if !o.relief || !o.ocean || r.w==0 || r.h==0 || r.rgba.len()!=r.w*r.h*4 {return}
+    let p=f.place(Point {x:0.0,y:0.0})
+    let area=intersect(f.bounds,bm_folio.rect(p.x,p.y,f.scale,f.scale))
+    let a=intersect(c.scissor(),area)
+    let weight=if o.style==.Paper {0.26} else if o.style==.Carbon {0.32} else {0.50}
+    let x0=std.f64.ceil(a.x).to_u64()
+    let x1=(a.x+a.w).to_u64()
+    let y0=std.f64.ceil(a.y).to_u64()
+    let y1=(a.y+a.h).to_u64()
+    if x1<=x0 || y1<=y0 {return}
+    let columns:Vec<u64>=Vec.with_capacity(x1-x0)
+    for x in x0..x1 {
+        let u=(x.to_f64()+0.5-p.x)/f.scale
+        columns.push(bm_folio.clamp(u*r.w.to_f64(),0.0,(r.w-1).to_f64()).to_u64())
+    }
+    for y in y0..y1 {
+        let lat=f.coordinate(bm_folio.pt(p.x,y.to_f64()+0.5)).lat
+        let j=bm_folio.clamp((90.0-lat)*r.h.to_f64()/180.0,0.0,(r.h-1).to_f64()).to_u64()
+        let x=x0.to_i64()
+        for i in columns {
+            let color=channel(r,i,j)
+            if o.style==.Carbon {
+                let gray=(byte(color,16)+2.0*byte(color,8)+byte(color,0))*0.25
+                color=bm_folio.rgb(gray,gray,gray)
+            }
+            c.pixel(x,y.to_i64(),color,weight)
+            x+=1
+        }
+    }
+}

@@ -1,8 +1,7 @@
 // A site ties all registered sheets to one point. Map features use the
 // active plan. Wireframes always use real XYZ, without display separation.
 import {area,closed,code,siteControl} from "./geometry.js";
-import {validateRings} from "../web_map_studio/planning.js";
-import {insideProjection} from "../web_map_studio/walk.js";
+import {insideProjection,validateRings} from "../web_map_studio/planning.js";
 
 export function mapPath(scene,id){
   const paths=scene.current.paths;

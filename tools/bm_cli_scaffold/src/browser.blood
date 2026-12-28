@@ -66,7 +66,7 @@ const STAGE_METHODS = {
   context: ["configure"],
   made: ["createView", "getBindGroupLayout"],
   encoder: ["beginRenderPass", "beginComputePass"],
-  pass: ["setPipeline", "setBindGroup", "draw", "dispatchWorkgroups"],
+  pass: ["setPipeline", "setBindGroup", "setIndexBuffer", "draw", "drawIndexed", "dispatchWorkgroups"],
 };
 function createStage(sheet, api, id, bytes, send) {
   const UNAVAILABLE = 0, READY = 1, LOST = 2, BUILT = 3, ERROR = 4, SHOWN = 5, HIDDEN = 6;
@@ -353,6 +353,14 @@ async function run() {
   if ([...deferred].some(i => i >= 32 || i >= sources.length)) throw new Error("Invalid deferred file slot");
   const empty = new Uint8Array();
   const load = i => i < paths.length ? read(sources[i]) : read(sources[i]).catch(() => empty);
+  // Start one declared whole file alongside the module for an exact page URL.
+  // Blood still requests the slot. A different first view cancels the read.
+  const hint = !location.hash && canvas.dataset.prime && JSON.parse(canvas.dataset.prime)[location.search];
+  let early;
+  if (deferred.has(hint)) {
+    const task = new AbortController();
+    early = { task, reply: read(sources[hint], task.signal).catch(() => empty) };
+  }
   let wasm;
   const [{ instance }, ...assets] = await Promise.all([
     read(canvas.dataset.blood).then(data => WebAssembly.instantiate(wasm = data, {
@@ -428,10 +436,14 @@ async function run() {
         pending.get(i)?.abort();
         pending.delete(i);
       } else if (!pending.has(i)) {
-        const task = new AbortController();
+        const range = api.file_range?.(id, i);
+        const first = i === hint && !range && early;
+        if (first) early = null;
+        const task = first?.task ?? new AbortController();
         pending.set(i, task);
         const timer = setTimeout(() => task.abort(), 30000);
-        read(sources[i], task.signal, api.file_range?.(id, i)).catch(() => empty).then(data => {
+        const result = first?.reply ?? read(sources[i], task.signal, range).catch(() => empty);
+        result.then(data => {
           clearTimeout(timer);
           if (pending.get(i) !== task) return;
           pending.delete(i);
@@ -443,6 +455,8 @@ async function run() {
     }
   }
   syncFiles();
+  early?.task.abort();
+  early = null;
 
   function download() {
     const n = api.size?.(id);
@@ -613,6 +627,7 @@ async function run() {
     syncFiles();
     syncRead();
     focus();
+    return batch;
   }
   function syncRead(cancel = false) {
     for (const key of batches.keys()) if (!api.keep_files(id, key)) batches.delete(key);
@@ -627,16 +642,19 @@ async function run() {
     slice = { token, abort: () => task.abort() };
     readSlice(slice, spec, task);
   }
-  async function readSlice(job, { batch, index, address, start, length: count }, task) {
+  async function readSlice(job, { batch, index, address, start, length: count, whole }, task) {
     const timer = setTimeout(job.abort, 30000);
-    let p, n = 0, info = empty;
+    let p, n = 0, info = empty, capacity = count;
     try {
       let body;
       if (!address) {
         body = batches.get(batch)[index].slice(start, start + count).stream();
       } else {
         const url = new URL(address);
-        if (url.protocol !== "https:" || url.username || url.password) return;
+        // Only an opted-in reader may open a development server on this device.
+        const local = whole !== undefined && url.protocol === "http:" &&
+          ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+        if ((!local && url.protocol !== "https:") || url.username || url.password) return;
         const r = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
           cache: "no-store", signal: task.signal, method: count ? "GET" : "HEAD",
           headers: count ? { Range: `bytes=${start}-${start + count - 1}` } : {} });
@@ -644,11 +662,15 @@ async function run() {
         info = encoder.encode(JSON.stringify({ status: r.status, cors: r.type === "cors", range: get("Content-Range"),
           length: get("Content-Length"), etag: get("ETag"), modified: get("Last-Modified"),
           cache: get("Cache-Control"), encoding: get("Content-Encoding") }));
-        if (!count || r.status !== 206 || +get("Content-Length") > count) return;
+        // A module can allow a bounded first read when a static host ignores Range.
+        if (r.status === 200 && start === 0 && Number.isSafeInteger(whole) && whole > 0 && whole <= 16777216) {
+          capacity = whole;
+        } else if (r.status !== 206) return;
+        if (!count || +get("Content-Length") > capacity) return;
         body = r.body;
       }
-      p = alloc(count);
-      n = await readInto(body, p, count, task.signal);
+      p = alloc(capacity);
+      n = await readInto(body, p, capacity, task.signal);
     } catch { info = empty; }
     finally {
       clearTimeout(timer);
@@ -659,8 +681,8 @@ async function run() {
           slice = undefined;
           send(info, (q, m) => api.read_reply(id, job.token, q, m, p || buffer, Math.max(0, n)));
         }
-      } finally { if (p) api.blood_free(p, count); }
-      if (active) syncRead();
+      } finally { if (p) api.blood_free(p, capacity); }
+      if (active) { syncRead(); syncFiles(); }
     }
   }
   async function readInto(body, p, limit, signal) {
@@ -803,6 +825,22 @@ async function run() {
   addEventListener("hashchange", route);
   if (api.query_string) addEventListener("popstate", route);
 
+  // Receive one file selection from a same-origin tab opened with noopener.
+  // Blood validates the one-use channel name and chooses which slices to read.
+  const channelSize = api.inbox_files?.(id, buffer, 256);
+  if (channelSize && globalThis.BroadcastChannel) {
+    const channel = new BroadcastChannel(new TextDecoder().decode(bytes(buffer, channelSize)));
+    const close = () => { clearTimeout(timer); channel.close(); removeEventListener("pagehide", close); };
+    const timer = setTimeout(close, 25000);
+    addEventListener("pagehide", close);
+    history.replaceState(history.state, "", location.pathname + location.search);
+    channel.onmessage = ({ data }) => {
+      if (!Array.isArray(data) || !data.length || !data.every(f => f instanceof File)) return;
+      if (choose(data)) channel.postMessage("received");
+      close();
+    };
+    channel.postMessage("ready");
+  }
   // Match a module-requested, one-use reply port to this window's opener.
   const count = api.inbox?.(id, buffer, 256);
   if (count) {
@@ -974,6 +1012,37 @@ async function run() {
   }
   const sheet = api.gpu_plan && document.querySelector("canvas[data-blood-gpu]");
   const stage = sheet && createStage(sheet, api, id, bytes, send);
+  // Optional still-image codec. The module validates the encoded frame
+  // and owns the request ID. Copy out before awaiting the browser.
+  let decoding = false;
+  async function decodeImage() {
+    if (decoding) return;
+    const size = api.image_size(id);
+    if (!size) return;
+    const p = alloc(size);
+    let token, blob, bitmap, data, width = 0, height = 0;
+    try {
+      token = api.image_read(id, p, size);
+      if (!token) return;
+      blob = new Blob([bytes(p, size)]);
+    } finally { api.blood_free(p, size); }
+    decoding = true;
+    try {
+      bitmap = await createImageBitmap(blob);
+      width = bitmap.width;
+      height = bitmap.height;
+      if (width * height > 4194304) throw Error();
+      const tmp = document.createElement("canvas");
+      tmp.width = width;
+      tmp.height = height;
+      const ctx = tmp.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      data = ctx.getImageData(0, 0, width, height).data;
+    } catch { data = empty; }
+    finally { bitmap?.close(); decoding = false; }
+    if (!send(data, (q, n) => api.image_ready(id, token, width, height, q, n))) decodeImage();
+  }
+
   function paint(time) {
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
     if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
@@ -984,6 +1053,8 @@ async function run() {
     if (device) { sound(); speaker?.relay(); fill(clock); }
     if (changed) {
       syncFiles();
+      if (api.read_spec) syncRead();
+      if (api.image_size) decodeImage();
       if (!api.present) present(buffer, length);
       if (!status.hidden) {
         status.hidden = true;

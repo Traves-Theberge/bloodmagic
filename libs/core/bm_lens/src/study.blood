@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MIT
+namespace bm_lens
+
+// What the lens does to a subject: aimed rays, spots on the film, focus and the field it covers.
+
+/// The three colours that are traced for spots, in micrometres.
+pub const WAVES: [f64; 3] = [LINE_C, 0.55, LINE_F]
+
+/// The lens at its three colours, looking at a flat subject square to the axis.
+pub struct Bench {
+    pub trains: [Train; 3]
+    pub order: Order
+    /// Position of the subject. Negative, because it stands in front.
+    pub subject: f64
+    pub half: f64
+}
+
+/// `distance` is from the front vertex to the subject.
+pub fn Lens.bench(l: Lens, distance: f64) -> Bench {
+    let mid = l.train(WAVES[1])
+    let order = mid.order()
+    Bench { trains: [l.train(WAVES[0]), move mid, l.train(WAVES[2])], order, subject: l.front - distance, half: l.frame }
+}
+
+/// A point of the iris from its centre, in millimetres.
+@derive(Copy)
+pub struct Pupil { pub y: f64, pub z: f64 }
+
+/// Slopes of a ray inside the iris.
+@derive(Copy)
+struct Lean { y: f64, z: f64 }
+
+/// From a point in the iris out to the subject's plane. Infinite when the glass turns the ray back.
+fn Bench.outward(b: Bench, p: Pupil, u: Lean) -> (Ray, End) {
+    let t = b.trains[1]
+    let n = (1.0 + u.y * u.y + u.z * u.z).sqrt()
+    let r = Ray { x: t.faces[t.iris].x, y: p.y, z: p.z, dx: -1.0 / n, dy: -u.y / n, dz: -u.z / n }
+    if t.iris == 0u64 { return (r, .Through) }
+    let e = t.run(mut r, t.iris - 1, 0u64, false)
+    (r, if e == .Through && r.dx > -1e-3 { .Missed } else { e })
+}
+
+/// How far a ray leaving the front misses a subject point, as a difference of angles.
+fn Bench.miss(b: Bench, p: Pupil, u: Lean, y: f64, z: f64) -> Option<Lean> {
+    let (r, e) = b.outward(p, u)
+    if e != .Through { return .None }
+    let want = Ray.towards(r.x, r.y, r.z, b.subject, y, z)
+    .Some(Lean { y: r.dy - want.dy, z: r.dz - want.dz })
+}
+
+/// Newton's method on the slopes in the iris, from a guess.
+fn Bench.solve(b: Bench, p: Pupil, y: f64, z: f64, guess: Lean) -> Option<Lean> {
+    let u = guess
+    let h = 1e-5
+    for _ in 0u64..14u64 {
+        let .Some(m) = b.miss(p, u, y, z) else { return .None }
+        if m.y * m.y + m.z * m.z < 1e-24 { return .Some(u) }
+        let .Some(a) = b.miss(p, Lean { y: u.y + h, z: u.z }, y, z) else { return .None }
+        let .Some(c) = b.miss(p, Lean { y: u.y, z: u.z + h }, y, z) else { return .None }
+        let (a0, a1, c0, c1) = ((a.y - m.y) / h, (a.z - m.z) / h, (c.y - m.y) / h, (c.z - m.z) / h)
+        let det = a0 * c1 - a1 * c0
+        if std.f64.abs(det) < 1e-12 { return .None }
+        let sy = (m.y * c1 - m.z * c0) / det
+        let sz = (m.z * a0 - m.y * a1) / det
+        // Long steps leave the glass of a wide lens.
+        let long = std.f64.max(std.f64.hypot(sy, sz) / 0.12, 1.0)
+        u = Lean { y: u.y - sy / long, z: u.z - sz / long }
+    }
+    let .Some(m) = b.miss(p, u, y, z) else { return .None }
+    if m.y * m.y + m.z * m.z < 1e-14 { .Some(u) } else { .None }
+}
+
+/// A place in the field: the subject point, and the slope of its chief ray in the iris.
+@derive(Copy)
+pub struct Spot { pub y: f64, priv lean: f64 }
+
+/// Follow the chief ray through the middle of the iris to the film.
+fn Bench.landing(b: Bench, lean: f64) -> Option<f64> {
+    let t = b.trains[1]
+    let n = (1.0 + lean * lean).sqrt()
+    let r = Ray { x: t.faces[t.iris].x, y: 0.0, z: 0.0, dx: 1.0 / n, dy: lean / n, dz: 0.0 }
+    let last = t.faces.len() - 1u64
+    if t.iris < last && t.run(mut r, t.iris + 1, last, false) != .Through { return .None }
+    .Some(r.to(t.film).y)
+}
+
+/// The subject point whose chief ray reaches the film at `height` above the axis.
+pub fn Bench.spot(b: Bench, height: f64) -> Option<Spot> {
+    if height == 0.0 { return .Some(Spot { y: 0.0, lean: 0.0 }) }
+    // The landing grows steadily with the slope, so a secant from the paraxial one settles fast.
+    let .Some(k) = b.landing(0.001) else { return .None }
+    let u = height * 0.001 / k
+    for _ in 0u64..12u64 {
+        let .Some(y) = b.landing(u) else { u *= 0.8; continue }
+        let .Some(q) = b.landing(u * 1.0001) else { return .None }
+        let step = (y - height) / ((q - y) / (u * 0.0001))
+        u -= std.f64.clamp(step, -0.15, 0.15)
+        if std.f64.abs(step) < 1e-10 { break }
+    }
+    let (r, e) = b.outward(Pupil { y: 0.0, z: 0.0 }, Lean { y: u, z: 0.0 })
+    if e != .Through { return .None }
+    .Some(Spot { y: r.to(b.subject).y, lean: u })
+}
+
+/// Angle of a chief ray in front of the lens, in radians.
+pub fn Bench.angle(b: Bench, s: Spot) -> f64 {
+    let (r, _) = b.outward(Pupil { y: 0.0, z: 0.0 }, Lean { y: s.lean, z: 0.0 })
+    std.f64.atan2(-r.dy, -r.dx)
+}
+
+/// A ray from the subject point that passes the iris at `p`.
+pub fn Bench.aim(b: Bench, s: Spot, p: Pupil) -> Option<Ray> {
+    let .Some(u) = b.solve(p, s.y, 0.0, Lean { y: s.lean, z: 0.0 }) else { return .None }
+    let (r, e) = b.outward(p, u)
+    if e != .Through { return .None }
+    // Start just in front of the glass, so that far subjects cost no precision.
+    let q = r.to(std.f64.min(r.x, b.trains[1].faces[0].x) - 1.0)
+    .Some(Ray { dx: -q.dx, dy: -q.dy, dz: -q.dz, ..q })
+}
+
+/// Even points over the open iris: the middle and rings of six, twelve, eighteen.
+pub fn pupils(rings: u64) -> Vec<Pupil> {
+    let out: Vec<Pupil> = [Pupil { y: 0.0, z: 0.0 }]
+    for k in 1u64..rings + 1u64 {
+        let r = k.to_f64() / (rings.to_f64() + 0.35)
+        for i in 0u64..6u64 * k {
+            let (s, c) = std.f64.sin_cos((i.to_f64() + 0.25) * std.f64.TAU / (6.0 * k.to_f64()))
+            out.push(Pupil { y: r * c, z: r * s })
+        }
+    }
+    move out
+}
+
+/// Where one ray met the film. `wave` counts red, green, blue.
+@derive(Copy)
+pub struct Hit { pub y: f64, pub z: f64, pub wave: u64, pub sy: f64, pub sz: f64 }
+
+/// Rays from one subject point to the film in three colours, through the points of the iris.
+pub fn Bench.hits(b: Bench, s: Spot, points: [Pupil]) -> Vec<Hit> {
+    let out: Vec<Hit> = Vec.with_capacity(points.len * 3u64)
+    let open = b.trains[1].faces[b.trains[1].iris].reach
+    for p in points {
+        let .Some(start) = b.aim(s, Pupil { y: p.y * open, z: p.z * open }) else { continue }
+        for w in 0u64..3u64 {
+            let r = start
+            if b.trains[w].through(mut r) != .Through { continue }
+            let f = r.to(b.trains[w].film)
+            out.push(Hit { y: f.y, z: f.z, wave: w, sy: f.dy / f.dx, sz: f.dz / f.dx })
+        }
+    }
+    move out
+}
+
+/// Middle of a spot, and the root mean square distance from it.
+@derive(Copy)
+pub struct Blur { pub y: f64, pub z: f64, pub rms: f64 }
+
+pub fn blur(hits: [Hit]) -> Blur {
+    if hits.len == 0u64 { return Blur { y: 0.0, z: 0.0, rms: 0.0 } }
+    let n = hits.len.to_f64()
+    let (y, z) = (0.0f64, 0.0f64)
+    for h in hits { y += h.y; z += h.z }
+    y /= n
+    z /= n
+    let sum = 0.0
+    for h in hits { sum += (h.y - y) * (h.y - y) + (h.z - z) * (h.z - z) }
+    Blur { y, z, rms: (sum / n).sqrt() }
+}
+
+/// How far to move the film so that the spot is as small as it gets.
+pub fn best_shift(hits: [Hit]) -> f64 {
+    if hits.len < 2u64 { return 0.0 }
+    let n = hits.len.to_f64()
+    let (y, z, u, v) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for h in hits { y += h.y / n; z += h.z / n; u += h.sy / n; v += h.sz / n }
+    let (top, low) = (0.0f64, 0.0f64)
+    for h in hits {
+        top += (h.y - y) * (h.sy - u) + (h.z - z) * (h.sz - v)
+        low += (h.sy - u) * (h.sy - u) + (h.sz - v) * (h.sz - v)
+    }
+    if low < 1e-12 { 0.0 } else { -top / low }
+}
+
+/// Put the film where a subject on the axis is sharpest.
+pub fn Lens.focus(mut l: Lens, distance: f64) {
+    let points = pupils(4)
+    for _ in 0u64..3u64 {
+        let b = l.bench(distance)
+        let d = best_shift(b.hits(Spot { y: 0.0, lean: 0.0 }, points))
+        l.film = std.f64.clamp(l.film + d, 4.0, 160.0)
+        if std.f64.abs(d) < 1e-7 { return }
+    }
+}
+
+/// How much farther red light focuses than blue, first order.
+pub fn Lens.colour_shift(l: Lens) -> f64 { l.train(LINE_C).order().back - l.train(LINE_F).order().back }
+
+/// Radius of the first dark ring of diffraction, the smallest spot any lens makes.
+pub fn airy(stop: f64, wave: f64 = 0.55) -> f64 { 1.22 * wave * 0.001 * stop }
+
+/// Share of the light in the middle that reaches the film at a spot, by rays that pass the rims.
+pub fn Bench.passed(b: Bench, s: Spot, points: [Pupil]) -> f64 {
+    let open = b.trains[1].faces[b.trains[1].iris].reach
+    let good = 0u64
+    for p in points {
+        let .Some(r) = b.aim(s, Pupil { y: p.y * open, z: p.z * open }) else { continue }
+        if b.trains[1].through(mut r) == .Through { good += 1 }
+    }
+    good.to_f64() / points.len.to_f64()
+}

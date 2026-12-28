@@ -1,25 +1,31 @@
 # Cartography in Map Atlas
 
-[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/galaxy.html) · [Coast](../web_map_studio/coast.html) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
+[Streets](../web_map_studio/cartography.html?mode=7) · [Region](../web_map_studio/cartography.html?mode=8) · [Tiles](../web_map_studio/cartography.html?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/galaxy.html) · [Coast](../web_map_studio/coast.html) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
 
 For routes with height profiles, open [Mount St. Helens trails](../web_project_studio/?dataset=trails) in Project Workspace. The [workspace guide](./workspace.md) covers GPX, GeoJSON, terrain sampling and section export.
 
+## Take a guided tour
+
+Start with the [Seattle waterfront](../web_map_studio/cartography.html?mode=7&tour=1), [Puget Sound](../web_map_studio/cartography.html?mode=8&tour=1) or [six archives](../web_map_studio/cartography.html?mode=9&tour=1). Each tour has seven stops. Follow the walk from street to street or compare an optical image, an elevation tile and a spectral observation at the same volcano.
+
+Choose **Play tour** or press **T**. Space pauses or resumes, and the left and right arrows step between stops. **Explore here** or Enter keeps the current view. Escape returns to your starting point. The tour leaves features and edit history alone. The [full Atlas](../web_map_studio/?mode=7) also has the terrain, imagery and survey control tabs.
+
 ## Trace a street route
 
-[Open Seattle](../web_map_studio/?mode=7) to follow a walking sketch from the Space Needle through Olympic Sculpture Park to Pike Place Market. The three stops are connected through the mapped street and path network. Use **Trace** or drag the distance slider to move along the route.
+[Open Seattle](../web_map_studio/cartography.html?mode=7) to follow a walking sketch from the Space Needle through Olympic Sculpture Park to Pike Place Market. The three stops are connected through the mapped street and path network. Choose **Trace** or press Space to follow it. Drag the distance slider to scrub the route. The two measured legs total about 2.01 km.
 
-1. Type a name such as `Seattle Art Museum`, or enter `47.60770, -122.33856`. Coordinate entry takes latitude first. Choose **Use point** to add the result as a stop.
-2. Choose **Walk** in the **Add** row for a fresh itinerary. **Draw** adds stops with a click. Drag a numbered vertex to move it. Shift-click beside a segment to insert a point. The map snaps stops to connected nodes within 200 metres.
+1. Choose **Find** or press **/**. Type a name such as `Seattle Art Museum`, or enter `47.60770, -122.33856`. Coordinate entry takes latitude first. Choose **Use point** to add the result as a stop.
+2. Choose **Walk** in the **Add** row for a fresh itinerary. **Draw** adds stops with a click. Drag a numbered vertex to move it. Shift-click beside a segment to insert a point. The map snaps stops to connected nodes within 200 metres. A walk can have up to 64 stops.
 3. **Frame** fits the current feature. **Inspect** lets you pick a place or street without changing your plan. **Reset** restores the camera and keeps your edits.
-4. Use **Export** to save a PNG, a GeoJSON feature collection, a CSV of path vertices or the bundled PMTiles archive. The Seattle archive contains its own search index and network. Reopen it with **Open PMTiles** in a running studio to work without a tile server. Export edits separately before closing the tab or replacing a custom source.
+4. Use **Export** to save a 300 dpi PNG plate with a scale bar and attribution, a GeoJSON feature collection, a CSV of path vertices or the bundled PMTiles archive. The Seattle archive contains its own search index and network. Reopen it with **Open PMTiles** in a running studio to work without a tile server. Export edits separately before closing the tab or replacing a custom source.
 
 **Walk** is a planning example based on a historical snapshot. The graph follows the largest connected subset of selected ways in central Seattle. It treats links as bidirectional and does not model all access restrictions, construction, accessibility, grades or current closures. For maps without a routing graph choose **Route** to connect points directly.
 
 ## Measure a region
 
-[Open Puget Sound](../web_map_studio/?mode=8). Select **Central Sound study** for a boundary or **Cross-sound transect** for a direct route. Both are illustrative sketches. Try **Carbon** to quiet the basemap or **Paper** for a light background.
+[Open Puget Sound](../web_map_studio/cartography.html?mode=8). Choose **Features** or press **P**. Select **Central Sound study** for a boundary or **Cross-sound transect** for a direct route. Both are illustrative sketches. Open **Layers** and try **Carbon** to quiet the basemap or **Paper** for a light background.
 
-- **Area** starts a boundary. A third vertex closes the perimeter. Edges that cross are rejected. Drag a vertex to adjust the shape, remove one with × or restore a change with **Undo** and **Redo**.
+- **Area** starts a boundary. A third vertex closes the perimeter. Edges that cross are rejected. Drag a vertex to adjust the shape, delete a selected vertex with Backspace or restore a change with **Undo** and **Redo**.
 - **Pin** records a location. Use **Edit** to name any feature. The feature selector keeps multiple routes and sites in the same plan.
 - **Import GeoJSON** accepts WGS 84 points, lines, polygons with closed rings, multipart geometries and feature collections. GeoJSON coordinates are longitude first. A plan outside the current archive opens on **World**, a generalized Natural Earth basemap with optional NOAA relief. At close scales the backdrop becomes a reference grid. Open a higher-resolution local archive for site detail.
 - The editor works in two dimensions. Polygon holes contribute to perimeter and subtract from area. Edit the exterior in the studio. Change holes in the source file. Split date-line polygons at 180° before import. A plan import accepts up to 4 MiB, 128 features and 25,000 positions, with up to 2,500 vertices per boundary. Exported features keep names and computed metrics. The editor ignores other source properties and extra coordinate dimensions.
@@ -33,23 +39,58 @@ In [Terrain analysis](../web_blueprint_studio/?site=campus&view=analysis), selec
 
 ### Edit a blueprint feature
 
-In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process hall** and choose **Open in Map Atlas**. The practice sheet opens as a four-corner plan of approximately 960 m². Edit the vertices or add a route to the site. Changes in this tab are independent of the original drawing. See [site placement](./blueprints.md) for custom maps and 3D export.
+In [Blueprint Studio](../web_blueprint_studio/), open **Site**, select **Process hall** and choose **Open in Map Atlas**. The practice sheet opens as a four-corner plan of 960 m² and 128 m perimeter. The two tabs exchange the selected feature and any local archive through a one-use channel. The URL carries neither the drawing nor its coordinates. Edit the vertices or add a route to the site. Changes in this tab are independent of the original drawing. See [site placement](./blueprints.md) for custom maps and 3D export.
 
 ## Inspect an archive
 
-**Inspect tile** opens the current map position in [Tiles](../web_map_studio/?mode=9). Select a cell to see its XYZ address, Hilbert ID, inclusive archive byte range, stored and unpacked sizes, and the vector layers or image dimensions. The small diagram numbers cells in local Hilbert order. Select a neighbor, a child quadrant or **Parent** to navigate. Enter a full tile ID or `15/5248/11443` in the inspector to jump directly.
+**Inspect tile** opens the current map position in [Tiles](../web_map_studio/cartography.html?mode=9). Select a cell to see its XYZ address, Hilbert ID, inclusive archive byte range, stored and unpacked sizes, and the vector layers or image dimensions. The small diagram numbers cells in local Hilbert order. Select a neighbor, a child quadrant or **Parent** to navigate. Choose **Go to** and enter a tile ID such as `590731866` or its XYZ address, [`15/5248/11443`](../web_map_studio/cartography.html?mode=9&source=seattle&tile=15/5248/11443). The arrow keys move to neighboring cells. **Back to map** takes the current archive into the previous planning view.
 
 **Export** offers the exact stored bytes, the payload after PMTiles decompression, a WGS 84 footprint and archive metadata. An image payload retains its image encoding. **Coverage** shows the archive extent. Try **St. Helens · Imagery** for JPEG tiles or **Terrarium** for packed terrain samples. The [Terrain view](../web_map_studio/?mode=0) decodes the latter as elevations.
 
 The studio loads each bundled sample on demand as one file. **Offline archive** saves the exact copy you are viewing, even if the site has been updated or your connection has dropped. The bundled samples are each under 5 MiB.
 
-Use **Open PMTiles** with a local file, an HTTPS endpoint or a local HTTP server. Local file data stays in the tab. Remote sources must allow CORS and HTTP range reads and expose `Content-Range`. If the server ignores the initial range, only files up to 16 MiB can load. The browser accepts [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) with plain or gzip blocks, zooms 0–26, MVT, PNG, JPEG, WebP or AVIF. Image support depends on the browser. A vector tile can expand to 8 MiB. External vector layers use a generic style based on layer names and common properties. Custom files need their own attribution and redistribution permissions.
+Open the source menu with **O**. Choose **Open PMTiles** for a local file or **Open URL** for an HTTPS endpoint. HTTP is supported on loopback for local development. Local file data stays in the tab. Remote sources must allow CORS and HTTP range reads and expose `Content-Range`. If the server ignores the initial range, only files up to 16 MiB can load. The shared reader accepts [PMTiles v3](https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md) with plain, gzip or Zstandard blocks, zooms 0–26, MVT, PNG, JPEG, WebP or AVIF. AVIF previews use the host's still-image decoder. The stored bytes and payload are available even when an AVIF preview cannot be decoded. Decoded images are limited to 4,194,304 pixels with at most 4,096 pixels on either side. A vector tile can expand to 8 MiB. External vector layers use a generic style based on layer names and common properties. Custom files need their own attribution and redistribution permissions.
+
+### Bring a plan or a map
+
+A local PMTiles file and one GeoJSON plan can be selected together or dropped on the map. The reader checks the header and metadata before switching archives. It then requests the visible cells. **Offline archive** is available only when all bytes are already in memory. For a large local or remote source, keep the original file and save the **All features** GeoJSON separately.
+
+A link to a bundled sample records the camera, layers and selected tile. For example, open [Puget Sound in Paper](../web_map_studio/cartography.html?mode=8&style=paper) or the [crater in true colour](../web_map_studio/cartography.html?mode=9&source=visible). After opening a custom map, editing a plan or importing a feature, the address bar can still show the last public view. It never stores your custom URL, file path or edits. To share the changes, send an export.
+
+| Action | Key |
+| --- | --- |
+| Find a place or enter a tile address | / |
+| Map sources, layers, plan or details | O, L, P |
+| Draw, frame the feature, inspect tile or go back | D, F, I |
+| Undo and redo | Z, Y |
+| Zoom in and out | +, − |
+| Reset camera and keep edits | R |
+| Open export or help | E, ? |
 
 ### Native and browser code
 
-[`bm_map_tiles`](../api/bm_map_tiles.html) resolves a PMTiles directory entry into a byte range. Pass the **uncompressed** MVT payload to [`bm_map_vector`](../api/bm_map_vector.html). Keep the source bytes with the decoded tile. Names and string values are spans into those bytes.
+[`bm_cartography_view`](../api/bm_cartography_view.html) owns the layout, labels, selection, undo history, tours and exports. The desktop application and the WebAssembly module both drive the same Blood surface. [`bm_cartography`](../api/bm_cartography.html) provides the camera, tile painting, routing, measurement and GeoJSON code. [`bm_tile_source`](../api/bm_tile_source.html) checks the archive, directory entries, byte ranges and raster limits.
+
+Run from the repository root. The first command opens the native app. Each subsequent command writes a file or prints measurements and exits.
+
+```sh
+blood run cartography_studio.main -- --tour
+blood run cartography_studio.main -- --query '?mode=8&style=paper' --plate sound.png
+blood run cartography_studio.main -- --query '?mode=7' --geojson walk.geojson
+blood run cartography_studio.main -- --query '?mode=9&tile=15/5248/11443' --payload market.mvt
+blood run cartography_studio.main -- --open docs/web_map_studio/data/streets/seattle.pmtiles --plan walk.geojson --csv vertices.csv
+blood run cartography_studio.main -- --profile
+```
+
+Pass `--assets` with the path to the hosted files when working outside the repository root. Use `--quiet` for reduced motion. The macOS window uses the system file picker. Command-line inputs also accept `--url` with a remote archive. The native example uses `/usr/bin/curl` for byte ranges. Choose one output per run. `--png` saves the screen, `--plate` writes the print layout, and `--stored`, `--payload`, `--metadata` and `--footprint` inspect the archive. `--profile` prints elapsed nanoseconds, allocation traffic, buffer copies, peak process RSS and a frame checksum for a repeatable sequence of map actions. Presentation and checksum time are excluded.
+
+For an archive already in memory, open a source and ask for a particular vector tile. Keep the payload while using decoded names and strings, which are spans into those bytes.
 
 ```blood
+let source = bm_tile_source.Source.open(move archive)?
+let cell = bm_map_tiles.TileCoord { z: 15, x: 5248, y: 11443 }
+let stored = source.tile(cell)?
+let bytes = stored.payload()?
 let tile = bm_map_vector.decode(bytes)?
 for layer in tile.layers {
     let name = layer.name.text(bytes)?
@@ -69,8 +110,9 @@ The [world archive](../web_map_studio/data/globe/world.pmtiles) uses the Natural
 ```sh
 python scripts/build_street_samples.py washington-260101.osm.pbf /path/to/streets-cache
 python scripts/build_world_sample.py /path/to/globe-cache
-blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy galaxy_surface coast_surface atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
+blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy galaxy_surface coast_surface cartography_surface atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
 blood test bm_geo bm_globe bm_globe_view globe_wasm globe_studio bm_map_vector bm_map_tiles bm_map_galaxy bm_exoplanets bm_galaxy_view galaxy_wasm galaxy_studio bm_map_topo
+blood test bm_tile_source bm_cartography bm_cartography_view cartography_wasm cartography_studio --timeout 180
 node --test scripts/check_vectors.mjs scripts/check_atlas.mjs
 node scripts/check_vectors_browser.cjs http://localhost:8080/
 ```

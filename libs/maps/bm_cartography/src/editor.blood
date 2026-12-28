@@ -1,0 +1,216 @@
+namespace bm_cartography
+
+pub struct Entry {
+    pub feature:Feature
+    pub metrics:Metrics
+}
+
+struct Edit {
+    start:u64
+    remove:u64
+    active:u64
+    rows:Vec<Entry>=[]
+    cost:u64=0
+}
+
+fn Entry.weight(r:Entry)->u64 {
+    let n=800+r.feature.count()*32+r.metrics.path.len()*24+r.metrics.steps.len()*64+r.feature.name.len
+    for s in r.feature.labels {n+=s.len+24}
+    for step in r.metrics.steps {n+=step.name.len}
+    n
+}
+
+/// A validated plan with reversible edits. History stores only the
+/// changed entries and their solved paths, never copies of the map.
+pub struct Plan {
+    pub rows:Vec<Entry>=[]
+    pub active:u64=0
+    priv past:Vec<Edit>=[]
+    priv future:Vec<Edit>=[]
+}
+
+pub fn Plan.new()->Plan {Plan {}}
+pub fn Plan.undoable(p:Plan)->bool {!p.past.is_empty()}
+pub fn Plan.redoable(p:Plan)->bool {!p.future.is_empty()}
+
+pub fn Plan.extent(p:Plan)->Option<Bounds> {
+    let b:Option<Bounds>=.None
+    for row in p.rows {
+        for pos in row.feature.points {
+            if b is .Some(old) {
+                let next=old
+                next.include(pos)
+                b=.Some(next)
+            } else {b=.Some(Bounds.around(pos))}
+        }
+    }
+    b
+}
+
+fn remember(mut list:Vec<Edit>,move edit:Edit) {
+    list.push(move edit)
+    let total=0u64
+    for item in list {total+=item.cost}
+    while list.len()>40 || (list.len()>1 && total>25165824) {
+        let .Ok(first)=try list.remove(0) else {break}
+        total-=first.cost
+    }
+}
+
+fn Plan.apply(mut p:Plan,move change:Edit)->Edit {
+    let a=change.start
+    let rev=Edit {start:a,remove:change.rows.len(),active:p.active}
+    for _ in 0u64..change.remove {
+        let .Ok(row)=try p.rows.remove(a) else {break}
+        rev.cost+=row.weight()
+        rev.rows.push(move row)
+    }
+    let more=move change.rows
+    while !more.is_empty() {
+        let .Ok(row)=try more.pop() else {break}
+        p.rows.push(move row)
+        let i=p.rows.len()-1
+        while i>a {p.rows.swap(i,i-1);i-=1}
+    }
+    p.active=if p.rows.is_empty() {0u64} else {std.num.min(change.active,p.rows.len()-1)}
+    move rev
+}
+
+fn Plan.edit(mut p:Plan,move change:Edit) {
+    let reverse=p.apply(move change)
+    remember(mut p.past,move reverse)
+    p.future.clear()
+}
+
+pub fn Plan.undo(mut p:Plan,redo:bool=false)->bool {
+    if redo {
+        let .Ok(e)=try p.future.pop() else {return false}
+        let reverse=p.apply(move e)
+        remember(mut p.past,move reverse)
+    } else {
+        let .Ok(e)=try p.past.pop() else {return false}
+        let reverse=p.apply(move e)
+        remember(mut p.future,move reverse)
+    }
+    true
+}
+
+fn prepare(move feature:Feature,walk:Option<Walk>)->Entry fails {Problem} {
+    let f=move feature
+    if f.name.len>128 || f.name.trim()=="" {fail .Name}
+    if f.kind==.Walk {
+        let .Some(w)=walk else {fail .Network}
+        if f.points.len()>STOP_CAP {fail .Stops}
+        for i in 0u64..f.points.len() {
+            let a=w.snap(f.points[i])?
+            f.points[i]=a
+        }
+    }
+    let m=f.measure(walk)?
+    Entry {feature:move f,metrics:move m}
+}
+
+fn Plan.check(p:Plan,a:u64,remove:u64,more:[Entry]) fails {Problem} {
+    if a>p.rows.len() || remove>p.rows.len()-a {fail .Selection}
+    if p.rows.len()-remove+more.len>FEATURE_CAP {fail .Sizing}
+    let n=0u64
+    let cost=0u64
+    for i in 0u64..p.rows.len() {
+        if i>=a && i<a+remove {continue}
+        n+=p.rows[i].feature.count()
+        cost+=p.rows[i].weight()
+    }
+    for row in more {n+=row.feature.count();cost+=row.weight()}
+    if n>POSITION_CAP || cost>33554432 {fail .Sizing}
+}
+
+/// Validate the entire import before committing one reversible change.
+pub fn Plan.add(mut p:Plan,move features:Vec<Feature>,walk:Option<Walk>) fails {Problem} {
+    if features.is_empty() {fail .Empty}
+    if p.rows.len()+features.len()>FEATURE_CAP {fail .Sizing}
+    let a=p.rows.len()
+    let e=Edit {start:a,remove:0,active:a}
+    let input=move features
+    let size=0u64
+    while !input.is_empty() {
+        let .Ok(f)=try input.remove(0) else {fail .Empty}
+        let r=prepare(move f,walk)?
+        size+=r.weight()
+        if size>33554432 {fail .Sizing}
+        e.rows.push(move r)
+    }
+    p.check(a,0,e.rows)?
+    p.edit(move e)
+}
+
+pub fn Plan.load(move features:Vec<Feature>,walk:Option<Walk>)->Plan fails {Problem} {
+    let p=Plan.new()
+    p.add(move features,walk)?
+    p.past.clear()
+    move p
+}
+
+pub fn Plan.select(mut p:Plan,i:u64)->bool {
+    if i>=p.rows.len() {return false}
+    p.active=i
+    true
+}
+
+pub fn Plan.remove(mut p:Plan) fails {Problem} {
+    if p.active>=p.rows.len() {fail .Selection}
+    let a=p.active
+    p.edit(Edit {start:a,remove:1,active:a})
+}
+
+fn Plan.replace(mut p:Plan,move f:Feature,walk:Option<Walk>) fails {Problem} {
+    let a=p.active
+    let r=prepare(move f,walk)?
+    let e=Edit {start:a,remove:1,active:a,rows:[move r]}
+    p.check(a,1,e.rows)?
+    p.edit(move e)
+}
+
+fn Plan.draft(p:Plan)->Feature fails {Problem} {
+    if p.active>=p.rows.len() {fail .Selection}
+    p.rows[p.active].feature.duplicate()
+}
+
+pub fn Plan.rename(mut p:Plan,name:str,walk:Option<Walk>) fails {Problem} {
+    let f=p.draft()?
+    f.name=name.trim().clone()
+    p.replace(move f,walk)?
+}
+
+pub fn Plan.erase(mut p:Plan,index:u64,walk:Option<Walk>) fails {Problem} {
+    let f=p.draft()?
+    if index>=f.points.len() {fail .Selection}
+    if !f.holes.is_empty() && f.points.len()<=3 {fail .Ring}
+    let _=try f.points.remove(index)
+    if index<f.labels.len() {let _=try f.labels.remove(index)}
+    p.replace(move f,walk)?
+}
+
+/// A pin has only one position. For paths and rings, use the current
+/// count as the insertion position to append a vertex.
+pub fn Plan.put(mut p:Plan,point:bm_geo.LonLat,index:u64,replace:bool,label:str,walk:Option<Walk>) fails {Problem} {
+    let f=p.draft()?
+    let id=if f.kind==.Pin {0u64} else {index}
+    let overwrite=if f.kind==.Pin {!f.points.is_empty()} else {replace}
+    if id>f.points.len() || (overwrite && id==f.points.len()) {fail .Selection}
+    if !valid(point) {fail .Coordinate}
+    if label.len>256 {fail .Name}
+    if !overwrite {
+        f.points.push(point)
+        let j=f.points.len()-1
+        while j>id {f.points.swap(j-1,j);j-=1}
+    } else {f.points[id]=point}
+    if !f.labels.is_empty() || label!="" {
+        while f.labels.len()<f.points.len() {f.labels.push("")}
+        if !overwrite {
+            let j=f.labels.len()-1
+            while j>id {f.labels.swap(j-1,j);j-=1}
+        }
+        f.labels[id]=label.clone()
+    }
+    p.replace(move f,walk)?
+}

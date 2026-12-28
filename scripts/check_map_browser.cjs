@@ -255,7 +255,10 @@ async function check(page){
   await open("archive",archive("visible"),"overlay");
   await click("#compare");await ready();assert.equal((await state()).compare,true);
   await page.selectOption("#scene","island");
-  assert.equal((await state()),null);assert.ok(await page.isVisible("#stage"));
+  assert.equal((await state()),null);
+  const island=page.frameLocator("#coast");
+  await island.locator("body[data-ready]").waitFor({state:"visible"});
+  await island.locator("[data-blood-live]").filter({hasText:"ISLAND"}).waitFor({state:"attached"});
   for(const id of [3,4]) {
     await tab(id);
     assert.equal(await page.evaluate(()=>window.__bloodmagic.snapshot().mode),id);

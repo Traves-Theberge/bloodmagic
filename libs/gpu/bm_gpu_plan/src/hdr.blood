@@ -58,6 +58,12 @@ pub struct Draw {
     pub fs: str
     pub vertices: u32 = 3u32
     pub copies: u32 = 1u32
+    /// Number of the first copy, as the shader sees it.
+    pub first: u32 = 0u32
+    /// Draw a list of `Scene.meshes` by its indices, in place of `vertices`.
+    pub mesh: Option<u64> = .None
+    /// Values for the `override` constants of the shader.
+    pub constants: Vec<(str, f64)> = []
     pub blend: Blend = .Off
     /// Mixing in the glow mask, when the pass has one.
     pub glow: Blend = .Off
@@ -124,6 +130,8 @@ pub struct Scene {
     pub stages: Vec<Stage>
     pub look: Look
     pub data: Vec<Vec<u8>> = []
+    /// Index lists for draws, such as `sheet` makes.
+    pub meshes: Vec<Vec<u16>> = []
     /// Textures the fills write.
     pub textures: Vec<Texture> = []
     pub fills: Vec<Fill> = []
@@ -136,6 +144,9 @@ pub struct Picture {
     pub uniforms: Ref
     /// An 8-bit copy of the picture, filled by `capture`.
     pub copy: Ref
+    /// Buffers of the scene's data, in order, for an application that refills them.
+    pub data: Vec<Ref>
+    priv stages: u64
     /// Passes of the fills marked `later`, in order. Each is to run once, before the passes of a frame.
     pub later: Vec<u64>
     /// The buffers of `Scene.stores`.
@@ -147,9 +158,13 @@ pub struct Picture {
     priv shot: u64
 }
 
-/// Passes that draw one frame, and with `capture` also fill the readable copy.
-pub fn Picture.run(p: Picture, frame: u64, capture: bool = false) -> Vec<u64> {
-    let out = if frame % 2u64 == 0u64 { p.even.clone() } else { p.odd.clone() }
+/// Passes that draw one frame, and with `capture` also fill the readable copy. Each bit of `skip`
+/// leaves out the stage with that number, whose layer then stays as it is. A stage that reads
+/// itself has two layers that take turns, so keep `frame` the same while it is left out.
+pub fn Picture.run(p: Picture, frame: u64, capture: bool = false, skip: u64 = 0u64) -> Vec<u64> {
+    let all = if frame % 2u64 == 0u64 { p.even.view_of() } else { p.odd.view_of() }
+    let out: Vec<u64> = Vec.with_capacity(all.len + 2u64)
+    for i in 0u64..all.len { if i >= p.stages || i >= 64u64 || (skip >> i.to_u32()) & 1u64 == 0u64 { out.push(all[i]) } }
     out.push(p.show)
     if capture { out.push(p.shot) }
     move out
@@ -197,6 +212,7 @@ struct Kit {
     layers: Vec<Layer>
     data: Vec<Ref>
     baked: Vec<Ref>
+    meshes: Vec<Ref>
     stores: Vec<Ref>
     uniforms: Ref
     clamp: Ref
@@ -238,56 +254,6 @@ fn Kit.size(k: Kit, name: str) -> (f64, f64) {
 }
 
 /// Make the scene's textures and run its fills. Returns the views the draws read, and the passes kept for later.
-/// Every pipeline of a scene. The browser waits for a pipeline as soon as something is bound to it, so all
-/// of them are asked for before the first binding and compile side by side.
-struct Pipes { fills: Vec<Ref>, draws: Vec<Vec<Ref>>, post: Post }
-struct Post { pick: Ref, down: Ref, up: Ref, streak: Ref, on_screen: Ref, on_copy: Ref }
-
-fn pipes(mut p: Plan, s: Scene, format: str, library: str) -> Pipes {
-    // Fills of one entry, such as the bands of a large picture, share a pipeline.
-    let made: Vec<(Vec<str>, str, Ref)> = []
-    let fills: Vec<Ref> = []
-    for f in s.fills {
-        let known: Option<Ref> = .None
-        for (files, entry, r) in made { if entry == f.entry && files == f.files { known = .Some(r) } }
-        fills.push(if known is .Some(r) { r } else {
-            let module = p.shader(s.label, f.files)
-            let r = p.compute_pipeline(module, f.entry)
-            made.push((f.files.clone(), f.entry.clone(), r))
-            r
-        })
-    }
-    let module = p.shader(s.label, s.files, s.text)
-    let draws: Vec<Vec<Ref>> = []
-    for stage in s.stages {
-        let list: Vec<Ref> = []
-        for d in stage.draws {
-            let targets = target(HDR, d.blend)
-            if stage.glow { targets.push(",${target(MASK, d.glow)}") }
-            let samples = ",\"multisample\":{\"count\":${stage.samples},\"alphaToCoverageEnabled\":${d.coverage}}"
-            list.push(p.render_pipeline(module, d.vs, d.fs, targets, "${depth_state(d.depth)}${samples}"))
-        }
-        draws.push(move list)
-    }
-    let post = post_pipes(mut p, format, library)
-    Pipes { fills: move fills, draws: move draws, post: move post }
-}
-
-fn post_pipes(mut p: Plan, format: str, library: str) -> Post {
-    let layout = post_layout(mut p)
-    let module = p.shader("hdr post", ["${library}hdr-postfx.wgsl"])
-    let hdr = target(HDR, .Off)
-    let lit = target(HDR, .Add)
-    Post {
-        pick: p.render_pipeline(module, "vs_quad", "fs_prefilter", hdr, "", layout),
-        down: p.render_pipeline(module, "vs_quad", "fs_kawase_down", hdr, "", layout),
-        up: p.render_pipeline(module, "vs_quad", "fs_kawase_up", lit, "", layout),
-        streak: p.render_pipeline(module, "vs_quad", "fs_anamorphic_glare", lit, "", layout),
-        on_screen: p.render_pipeline(module, "vs_quad", "fs_composite", target(format, .Off), "", layout),
-        on_copy: p.render_pipeline(module, "vs_quad", "fs_composite", target("rgba8unorm", .Off), "", layout),
-    }
-}
-
 fn bake(mut p: Plan, s: Scene, kernels: [Ref], data: [Ref], tile: Ref) -> (Vec<Ref>, Vec<Pass>) {
     let textures: Vec<Ref> = []
     let views: Vec<Ref> = []
@@ -320,19 +286,55 @@ fn bake(mut p: Plan, s: Scene, kernels: [Ref], data: [Ref], tile: Ref) -> (Vec<R
     (move views, move later)
 }
 
+/// Every pipeline of a picture. A plan asks for all of them before it binds anything: the page waits for a
+/// pipeline only when a call needs it, so it can compile them side by side.
+struct Pipes { fills: Vec<Ref>, draws: Vec<Vec<Ref>>, post: Post }
+
+struct Post { pick: Ref, down: Ref, up: Ref, streak: Ref, on_screen: Ref, on_copy: Ref }
+
+fn compile(mut p: Plan, s: Scene, format: str, library: str) -> Pipes {
+    let module = p.shader(s.label, s.files, s.text)
+    let draws: Vec<Vec<Ref>> = []
+    for stage in s.stages {
+        let list: Vec<Ref> = []
+        for d in stage.draws {
+            let targets = target(HDR, d.blend)
+            if stage.glow { targets.push(",${target(MASK, d.glow)}") }
+            let samples = ",\"multisample\":{\"count\":${stage.samples},\"alphaToCoverageEnabled\":${d.coverage}}"
+            list.push(p.render_pipeline(module, d.vs, d.fs, targets, "${depth_state(d.depth)}${samples}", "\"auto\"", d.constants))
+        }
+        draws.push(move list)
+    }
+    // Fills of one entry, such as the bands of a large picture, share a pipeline.
+    let made: Vec<(Vec<str>, str, Ref)> = []
+    let fills: Vec<Ref> = []
+    for f in s.fills {
+        let known: Option<Ref> = .None
+        for (files, entry, r) in made { if entry == f.entry && files == f.files { known = .Some(r) } }
+        fills.push(if known is .Some(r) { r } else {
+            let kernel = p.shader(s.label, f.files)
+            let r = p.compute_pipeline(kernel, f.entry)
+            made.push((f.files.clone(), f.entry.clone(), r))
+            r
+        })
+    }
+    Pipes { fills: move fills, draws: move draws, post: post_pipes(mut p, format, library) }
+}
+
 /// Turn a scene into a plan at one size. `format` is the canvas format the stage reported and
 /// `library` the folder of the shared shaders.
 pub fn Scene.plan(s: Scene, width: u32, height: u32, format: str, library: str) -> Picture {
     let p = Plan.new(width, height)
     p.configure(format)
+    let pipes = compile(mut p, s, format, library)
     let uniforms = p.buffer("uniforms", 64u64, BUFFER_UNIFORM | BUFFER_COPY)
-    let kit = Kit { layers: [], data: [], baked: [], stores: [], uniforms, clamp: p.sampler(false), repeat: p.sampler(true), tile: p.sampler(true, true) }
+    let kit = Kit { layers: [], data: [], baked: [], meshes: [], stores: [], uniforms, clamp: p.sampler(false), repeat: p.sampler(true), tile: p.sampler(true, true) }
     for i in 0u64..s.data.len() {
         kit.data.push(p.filled("${s.label} data ${i}", s.data[i].clone(), BUFFER_STORAGE | BUFFER_UNIFORM))
     }
+    for i in 0u64..s.meshes.len() { kit.meshes.push(p.indices("${s.label} mesh ${i}", s.meshes[i])) }
     for i in 0u64..s.stores.len() { kit.stores.push(p.buffer("${s.label} store ${i}", s.stores[i], BUFFER_STORAGE)) }
-    let made = pipes(mut p, s, format, library)
-    let (baked, waiting) = bake(mut p, s, made.fills.view_of(), kit.data, kit.tile)
+    let (baked, waiting) = bake(mut p, s, pipes.fills, kit.data, kit.tile)
     kit.baked = move baked
 
     let reads = TEXTURE_SAMPLE | TEXTURE_TARGET
@@ -359,16 +361,16 @@ pub fn Scene.plan(s: Scene, width: u32, height: u32, format: str, library: str) 
     let odd: Vec<u64> = []
     for turn in 0u64..(if looped { 2u64 } else { 1u64 }) {
         for i in 0u64..s.stages.len() {
-            let n = p.pass(scene_pass(mut p, s, s.stages[i], kit, made.draws[i].view_of(), turn, width, height))
+            let n = p.pass(scene_pass(mut p, s, s.stages[i], kit, pipes.draws[i], turn, width, height))
             if turn == 0u64 { even.push(n) } else { odd.push(n) }
         }
     }
     if !looped { odd = even.clone() }
-    let post = finish(mut p, s.look, kit, made.post, width, height)
+    let post = finish(mut p, s.look, kit, pipes.post, width, height)
     for n in post.common { even.push(n); odd.push(n) }
     let later: Vec<u64> = []
     for pass in waiting { later.push(p.pass(pass)) }
-    Picture { plan: move p, uniforms, copy: post.copy, later: move later, stores: kit.stores.clone(), even: move even, odd: move odd, show: post.show, shot: post.shot }
+    Picture { plan: move p, uniforms, copy: post.copy, data: kit.data.clone(), stages: s.stages.len(), later: move later, stores: kit.stores.clone(), even: move even, odd: move odd, show: post.show, shot: post.shot }
 }
 
 fn scene_pass(mut p: Plan, s: Scene, stage: Stage, kit: Kit, pipelines: [Ref], turn: u64, width: u32, height: u32) -> Pass {
@@ -418,7 +420,14 @@ fn scene_pass(mut p: Plan, s: Scene, stage: Stage, kit: Kit, pipelines: [Ref], t
                 },
             })
         }
-        pass.draw(pipeline, p.bind(pipeline, binds), d.vertices, d.copies)
+        let group = p.bind(pipeline, binds)
+        match d.mesh {
+            .None => { p.expect(d.first == 0u32, "draw ${d.vs} can start at a later copy only with a mesh"); pass.draw(pipeline, group, d.vertices, d.copies) }
+            .Some(m) => {
+                let count = if m < s.meshes.len() { s.meshes[m].len().to_u32() } else { 0u32 }
+                pass.draw_indexed(pipeline, group, pick(kit.meshes, m), count, d.copies, d.first)
+            }
+        }
     }
     move pass
 }
@@ -435,8 +444,23 @@ fn Look.flags(l: Look) -> u32 {
     if l.curve >= 9.5f32 { ((l.curve.to_f64() + 0.5) * 0.1).floor().to_u32() } else { 0u32 }
 }
 
+fn post_pipes(mut p: Plan, format: str, library: str) -> Post {
+    let layout = post_layout(mut p)
+    let module = p.shader("hdr post", ["${library}hdr-postfx.wgsl"])
+    let hdr = target(HDR, .Off)
+    let lit = target(HDR, .Add)
+    let pick = p.render_pipeline(module, "vs_quad", "fs_prefilter", hdr, "", layout)
+    let down = p.render_pipeline(module, "vs_quad", "fs_kawase_down", hdr, "", layout)
+    let up = p.render_pipeline(module, "vs_quad", "fs_kawase_up", lit, "", layout)
+    let streak = p.render_pipeline(module, "vs_quad", "fs_anamorphic_glare", lit, "", layout)
+    let on_screen = p.render_pipeline(module, "vs_quad", "fs_composite", target(format, .Off), "", layout)
+    let on_copy = p.render_pipeline(module, "vs_quad", "fs_composite", target("rgba8unorm", .Off), "", layout)
+    Post { pick, down, up, streak, on_screen, on_copy }
+}
+
 fn finish(mut p: Plan, look: Look, kit: Kit, post: Post, width: u32, height: u32) -> Finish {
-    let Post { pick, down, up, streak, on_screen, on_copy } = post
+    let (pick, down, up) = (post.pick, post.down, post.up)
+    let (streak, on_screen, on_copy) = (post.streak, post.on_screen, post.on_copy)
     let none = p.texture(Texture { label: "none", width: 1u32, height: 1u32, format: HDR.clone(), usage: TEXTURE_SAMPLE })
     let empty = p.view(none)
     let sizes: Vec<(u32, u32)> = []
