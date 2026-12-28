@@ -204,7 +204,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 358 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 437 libraries and 12 tools.
+The other 358 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 437 libraries and 13 tools.
 <!-- packages:end -->
 
 ## Native examples

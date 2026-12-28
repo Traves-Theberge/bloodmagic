@@ -1,0 +1,92 @@
+namespace bm_pages_check
+
+const ORIGIN: str = "https://voidfab.github.io/bloodmagic/"
+const GROUP: u64 = 3
+const LIMIT: u64 = 32 * 1024 * 1024
+
+// Exercise the directory URL a gallery visitor opens, including Pages' index
+// resolution. A redirect, custom 404 or successful fallback is not a match.
+fn request(path: str) -> http.ClientRequest {
+    let route = if path.ends_with("/index.html") || path == "index.html" {
+        path[0u64..path.len() - 10].clone()
+    } else { path.clone() }
+    http.ClientRequest.get("${ORIGIN}${route}")
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(LIMIT)
+}
+
+fn accepts(path: str, header: str) -> bool {
+    let mime = header.split(";")[0].trim().lower()
+    if path.ends_with(".html") { return mime == "text/html" }
+    if path.ends_with(".css") { return mime == "text/css" }
+    if path.ends_with(".wasm") { return mime == "application/wasm" }
+    if path.ends_with(".webp") { return mime == "image/webp" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return mime == "text/javascript" || mime == "application/javascript" }
+    !mime.is_empty() && mime != "text/html"
+}
+
+fn local_issue(path: str, body: [u8]) -> str {
+    if body.is_empty() { return "empty file" }
+    if body.len() > LIMIT { return "exceeds the ${LIMIT} byte audit limit" }
+    if path.ends_with(".wasm") && (body.len() < 8 || std.bytes.load_u64_le(body, 0) != 0x000000016d736100u64) {
+        return "invalid WebAssembly header"
+    }
+    if path.ends_with(".webp") && (body.len() < 12 || std.bytes.load_u32_le(body, 0) != 0x46464952u32 ||
+        std.bytes.load_u32_le(body, 8) != 0x50424557u32) { return "invalid WebP header" }
+    ""
+}
+
+struct Check {
+    issue: str = "",
+    transient: bool = false,
+}
+
+fn inspect(path: str, expected: [u8], reply: Result<http.ClientResponse, http.ClientError>) -> Check {
+    match reply {
+        .Err(error) => Check { issue: error.describe(), transient: error.is_retryable() },
+        .Ok(response) => {
+            let status = response.status
+            if status != 200 {
+                return Check {
+                    issue: "HTTP ${status}",
+                    transient: status == 408 || status == 500 || status == 502 || status == 503 || status == 504,
+                }
+            }
+            let mime = response.header("content-type").unwrap_or("")
+            if !accepts(path, mime) { return Check { issue: "unexpected Content-Type ${mime}" } }
+            if response.body.len() != expected.len() {
+                return Check { issue: "got ${response.body.len()} bytes, expected ${expected.len()}" }
+            }
+            for i in 0u64..expected.len() {
+                if expected[i] != response.body[i] { return Check { issue: "content differs at byte ${i}" } }
+            }
+            Check {}
+        },
+    }
+}
+
+struct Report {
+    matched: u64 = 0,
+    bytes: u64 = 0,
+    errors: Vec<str> = [],
+    retry: Vec<str> = [],
+}
+
+// Bound retained bodies as well as concurrent requests. execute_all preserves
+// request order and continues past individual errors.
+fn batch(paths: [str], files: [Vec<u8>], first: bool, mut report: Report) needs { http.Client } {
+    let requests: Vec<http.ClientRequest> = []
+    for path in paths { requests.push(request(path)) }
+    let replies = http.Client.execute_all(requests.view_of(), GROUP)
+    for i in 0u64..paths.len() {
+        let result = inspect(paths[i], files[i].view_of(), replies[i])
+        if result.issue.is_empty() {
+            report.matched += 1
+            report.bytes += files[i].len()
+        } else if first && result.transient {
+            report.retry.push(paths[i].clone())
+        } else {
+            report.errors.push("${paths[i]}  ${result.issue}")
+        }
+    }
+}

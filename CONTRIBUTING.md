@@ -47,6 +47,8 @@ blood run bm_catalog.main -- --check         # lists, tables and gallery
 python3 scripts/check_docs.py
 ```
 
+After GitHub Pages publishes a commit, run `blood run bm_pages_check.main` from that checkout to [verify the hosted studios](tools/bm_pages_check/). Add `-- --local` for an offline check before pushing.
+
 To work out the packages from a diff, or run one slice of the full suite:
 
 ```sh

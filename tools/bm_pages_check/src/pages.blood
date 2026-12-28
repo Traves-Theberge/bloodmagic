@@ -1,0 +1,144 @@
+namespace bm_pages_check
+
+// The gallery and studio templates are local, versioned inputs. Resolve only
+// relative assets under docs/. Never send user data or follow external links.
+fn segment(value: str) -> bool {
+    if value.is_empty() || value.starts_with(".") { return false }
+    for i in 0u64..value.len() {
+        let c = value.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+fn resolve(dir: str, value: str) -> str {
+    let path = value.split("?")[0].split("#")[0].clone()
+    let prefix = "${dir}/"
+    if path.starts_with("../") {
+        prefix = ""
+        path = path[3u64..path.len()].clone()
+    } else if path.starts_with("./") {
+        path = path[2u64..path.len()].clone()
+    }
+    for part in path.split("/") { if !segment(part) { return "" } }
+    if path.is_empty() { return "" }
+    "${prefix}${path}"
+}
+
+// Extract a quoted attribute from the generated markup, including multiline
+// manifests. Match a full name so data-src and src cannot be confused.
+fn attributes(html: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let marker = "${key}="
+    while i < html.len() {
+        let at = html.find_from(marker, i) ?? html.len()
+        i = at + marker.len()
+        if i >= html.len() { break }
+        if at > 0 && html.byte(at - 1) > 32u8 { continue }
+        let quote = html.byte(i)
+        if quote != '"' && quote != 39u8 { continue }
+        i += 1
+        let start = i
+        while i < html.len() && html.byte(i) != quote { i += 1 }
+        if i < html.len() { out.push(html[start..i].trim()) }
+        i += 1
+    }
+    out
+}
+
+fn references(dir: str, html: str, mut errors: Vec<str>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for key in ["src", "href", "data-blood", "data-files", "data-optional-files"] {
+        for value in attributes(html, key) {
+            if key == "href" || key == "src" {
+                let bare = value.split("?")[0].split("#")[0].clone()
+                if !bare.ends_with(".css") && !bare.ends_with(".js") && !bare.ends_with(".mjs") { continue }
+                if value.contains(":") || value.starts_with("//") { continue }
+            }
+            for line in value.lines() {
+                for word in line.replace("\t", " ").split(" ") {
+                    if word.is_empty() { continue }
+                    let path = resolve(dir, word)
+                    if path.is_empty() || (key == "data-blood" && !path.ends_with(".wasm")) {
+                        errors.push("${dir} has an invalid ${key} path ${word}")
+                    } else {
+                        paths.push(path)
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+struct Plan {
+    core: u64 = 0,
+    lab: u64 = 0,
+    paths: Vec<str> = [],
+    seen: Set<str> = Set.new<str>(),
+}
+
+fn add(mut plan: Plan, path: str) {
+    if plan.seen.insert(path.clone()) { plan.paths.push(path.clone()) }
+}
+
+fn plan_site(mut errors: Vec<str>) -> Plan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let walls = bm_catalog.parse_studios(std.sys.Fs.read_text("catalog/studios.txt")?, mut errors)
+    let gallery = std.sys.Fs.read_text("docs/index.html")?
+    let plan = Plan {}
+    add(mut plan, "index.html")
+    let listed: Vec<str> = []
+    for wall in walls { for studio in wall.studios {
+        let slug = studio.slug
+        if !segment(slug) {
+            errors.push("Invalid studio name ${slug}")
+            continue
+        }
+        listed.push(slug.clone())
+        let dir = "web_${slug}"
+        add(mut plan, "${dir}/index.html")
+        if studio.tier == "core" {
+            plan.core += 1
+            let cover = "covers/${slug}.webp"
+            if !gallery.contains("src=\"${cover}\"") { errors.push("Gallery missing ${cover}") }
+            add(mut plan, cover)
+        } else { plan.lab += 1 }
+    } }
+    if listed.is_empty() { errors.push("The catalog has no studios") }
+    let links: Vec<str> = []
+    for href in attributes(gallery, "href") {
+        if href.starts_with("web_") && href.ends_with("/") {
+            links.push(href[4u64..href.len() - 1].clone())
+        }
+    }
+    bm_catalog.compare("gallery studio", links, listed, mut errors)
+    let actual: Vec<str> = []
+    for entry in std.sys.Fs.list("docs")? {
+        if entry.kind is .Dir && entry.name.starts_with("web_") && std.sys.Fs.exists("docs/${entry.name}/index.html")? {
+            actual.push(entry.name[4u64..entry.name.len()].clone())
+        }
+    }
+    bm_catalog.compare("studio", listed, actual, mut errors)
+    if !errors.is_empty() { return plan }
+    for slug in listed {
+        let dir = "web_${slug}"
+        let html = std.sys.Fs.read_text("docs/${dir}/index.html")?
+        for path in references(dir, html, mut errors) { add(mut plan, path) }
+        // Older studios select a worker at runtime. Include secondary modules
+        // and modules shared across directories without parsing JavaScript.
+        let workers: Vec<str> = []
+        for file in std.sys.Fs.list("docs/${dir}")? {
+            if file.kind is .File && file.name.ends_with(".wasm") && segment(file.name) {
+                workers.push("${dir}/${file.name}")
+            }
+        }
+        workers.sort()
+        for path in workers { add(mut plan, path) }
+    }
+    for path in plan.paths {
+        if !std.sys.Fs.exists("docs/${path}")? { errors.push("Missing docs/${path}") }
+    }
+    plan
+}

@@ -1,6 +1,6 @@
 # Package catalog
 
-437 libraries and 12 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+437 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -609,7 +609,7 @@
 
 ## Integration and tools
 
-15 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+16 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -628,6 +628,7 @@
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
 | [`bm_visual_craft_cli`](tools/bm_visual_craft_cli/) | Tool | Check shader names and art-study scores from the command line |
 | [`bm_catalog`](tools/bm_catalog/) | Tool | Builds the catalog, README tables and gallery, and picks packages to test |
+| [`bm_pages_check`](tools/bm_pages_check/) | Tool | Check published studio pages and assets against the current checkout |
 | [`bm_storybook_codegen`](tools/bm_storybook_codegen/) | Tool | Build or check the Storybook catalog |
 | [`bm_docgen_cli`](tools/bm_docgen_cli/) | Tool | Build or check the API reference |
 | [`bm_wgsl_codegen`](tools/bm_wgsl_codegen/) | Tool | Compile WGSL to Metal, SPIR-V and HLSL |

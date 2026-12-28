@@ -1,0 +1,97 @@
+namespace bm_pages_check
+
+test "a gallery link checks the directory index a visitor gets" {
+    assert request("index.html").url == ORIGIN
+    assert request("web_example/index.html").url == "${ORIGIN}web_example/"
+    assert request("web_example/worker.wasm").url == "${ORIGIN}web_example/worker.wasm"
+    assert request("web_example/worker.wasm").max_response_bytes == LIMIT
+    assert request("index.html").timeout.total_ms == 20_000
+}
+
+test "references cover the shared loader, cross-studio modules and multiline manifests" {
+    let errors: Vec<str> = []
+    let markup = r#"<link href="../shared/surface.css?v=1">
+<canvas data-blood='../web_layers/layers.wasm' data-files="
+ ../fonts/Mono.woff2
+ ./data/terrain.i16 " data-optional-files="map.bin"></canvas>
+<script data-src="no.js" src="../shared/blood_surface.js"></script>
+<a href="https://example.org/external.js">outside</a>"#
+    let paths = references("web_trails", markup, mut errors)
+    assert errors.is_empty()
+    assert paths.len() == 6
+    assert paths.contains("web_layers/layers.wasm")
+    assert paths.contains("shared/surface.css")
+    assert paths.contains("shared/blood_surface.js")
+    assert paths.contains("fonts/Mono.woff2")
+    assert paths.contains("web_trails/data/terrain.i16")
+    assert paths.contains("web_trails/map.bin")
+}
+
+test "malformed or external data paths never become requests" {
+    for path in ["../../x", "../x/../y", "/etc/passwd", "https://example.org/a", "//example.org/a", "a\\b", "%2e%2e/file", "?", ".git/config"] {
+        assert resolve("web_a", path).is_empty()
+    }
+    let errors: Vec<str> = []
+    let paths = references("web_a", "<canvas data-blood=\"../bad.js\" data-files=\"../../x\"></canvas>", mut errors)
+    assert errors.len() == 2 && paths.is_empty()
+}
+
+test "shared assets are fetched just once" {
+    let plan = Plan {}
+    add(mut plan, resolve("web_a", "../web_b/shared.wasm"))
+    add(mut plan, resolve("web_b", "./shared.wasm"))
+    assert plan.paths.len() == 1 && plan.paths[0] == "web_b/shared.wasm"
+}
+
+test "local preflight catches empty files and fake binary artifacts" {
+    assert local_issue("a.js", []).contains("empty")
+    assert local_issue("a.wasm", [0u8, 97, 115, 109, 1, 0, 0, 0]).is_empty()
+    assert !local_issue("b.wasm", [0u8, 97, 115, 109]).is_empty()
+    assert !local_issue("c.webp", std.bytes.of_str("<!doctype html>")).is_empty()
+    assert local_issue("d.webp", std.bytes.of_str("RIFF....WEBP")).is_empty()
+}
+
+test "the MIME check tolerates parameters but rejects an HTML fallback" {
+    assert accepts("a.js", "application/javascript; charset=utf-8")
+    assert accepts("a.mjs", "text/javascript")
+    assert accepts("a.wasm", "APPLICATION/WASM")
+    assert !accepts("a.wasm", "application/octet-stream")
+    assert !accepts("a.wasm", "text/html; charset=utf-8")
+    assert !accepts("d.json", "text/html")
+    assert !accepts("a.css", "")
+}
+
+test "the batch reports stale bytes, fake successes and redirects against the correct files" {
+    provide { http.Client.Stub(.empty()) } {
+        let html = http.ClientHeaders.new()
+        html.set("Content-Type", "text/html")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bloodmagic/" }, 200, html.clone(), std.bytes.of_str("old")))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bloodmagic/x.wasm" }, 200, move html, std.bytes.of_str("html")))
+        http.ClientStubCtrl.on_get("/bloodmagic/y.js", 302, "")
+        let report = Report {}
+        batch(["index.html", "x.wasm", "y.js"], [std.bytes.of_str("new"), std.bytes.of_str("html"), std.bytes.of_str("y")], true, mut report)
+        assert report.errors.len() == 3 && report.matched == 0 && report.retry.is_empty()
+        assert report.errors[0].contains("index.html") && report.errors[0].contains("byte 0")
+        assert report.errors[1].contains("text/html")
+        assert report.errors[2].contains("302")
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "transient failures get one more attempt while good and missing files do not" {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("content-type", "text/html; charset=utf-8")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bloodmagic/" }, 200, move headers, std.bytes.of_str("ok")))
+        http.ClientStubCtrl.on_get("/bloodmagic/busy", 503, "busy")
+        http.ClientStubCtrl.on_get("/bloodmagic/gone", 404, "not found")
+        let report = Report {}
+        batch(["busy", "index.html", "gone"], [std.bytes.of_str("a"), std.bytes.of_str("ok"), std.bytes.of_str("b")], true, mut report)
+        assert report.retry.len() == 1 && report.retry[0] == "busy"
+        assert report.errors.len() == 1 && report.errors[0].contains("404")
+        assert report.matched == 1 && report.bytes == 2
+        batch(["busy"], [std.bytes.of_str("a")], false, mut report)
+        assert report.errors.len() == 2 && report.errors[1].contains("503")
+        assert report.retry.len() == 1 && http.ClientStubCtrl.request_count() == 4
+    }
+}
