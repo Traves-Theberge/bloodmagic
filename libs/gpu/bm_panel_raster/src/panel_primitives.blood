@@ -3791,3 +3791,512 @@ pub fn pack_crosshair_reticle_buffers(
         reticle_count: reticles.len().to_u32(),
     })
 }
+
+pub const MAX_SEGMENTED_RINGS_PER_PANEL: u64 = 256u64
+pub const PACKED_SEGMENTED_RING_BYTES: u64 = 64u64
+pub const MAX_RING_SEGMENTS: u32 = 64u32
+
+pub const RING_FLAG_USE_MASK: u32 = 1u32
+pub const RING_FLAG_THRESHOLD: u32 = 2u32
+pub const RING_FLAG_BRUSHED_RIM: u32 = 4u32
+pub const RING_FLAG_CLOCKWISE: u32 = 8u32
+pub const RING_FLAG_CLIP: u32 = 16u32
+pub const RING_ALL_FLAGS: u32 = 31u32
+
+pub const MAX_DATA_LEGENDS_PER_PANEL: u64 = 256u64
+pub const PACKED_DATA_LEGEND_BYTES: u64 = 64u64
+pub const MAX_LEGEND_SWATCHES: u32 = 8u32
+pub const LEGEND_ACTIVE_NONE: u32 = 255u32
+
+pub const LEGEND_FLAG_VERTICAL: u32 = 1u32
+pub const LEGEND_FLAG_SEPARATORS: u32 = 2u32
+pub const LEGEND_FLAG_TICKS: u32 = 4u32
+pub const LEGEND_FLAG_HIGHLIGHT: u32 = 8u32
+pub const LEGEND_FLAG_BACKDROP: u32 = 16u32
+pub const LEGEND_FLAG_CLIP: u32 = 32u32
+pub const LEGEND_ALL_FLAGS: u32 = 63u32
+
+@derive(Copy, Eq, Show)
+pub enum PanelRingLegendError {
+    InvalidPanelSize,
+    InvalidScissor,
+    OutOfBoundsRecord,
+    InvalidRecordValue,
+    InvalidLegendIndex,
+    TooManyRings,
+    TooManyLegends,
+}
+
+pub fn PanelRingLegendError.code(err: PanelRingLegendError) -> str {
+    match err {
+        .InvalidPanelSize => "invalid_panel_size",
+        .InvalidScissor => "invalid_scissor",
+        .OutOfBoundsRecord => "out_of_bounds_record",
+        .InvalidRecordValue => "invalid_record_value",
+        .InvalidLegendIndex => "invalid_legend_index",
+        .TooManyRings => "too_many_rings",
+        .TooManyLegends => "too_many_legends",
+    }
+}
+
+priv fn rl_map_prim_err(err: PanelPrimitiveError) -> PanelRingLegendError {
+    match err {
+        .InvalidPanelSize => .InvalidPanelSize,
+        .InvalidScissor => .InvalidScissor,
+        .OutOfBoundsRecord => .OutOfBoundsRecord,
+        _ => .InvalidRecordValue,
+    }
+}
+
+priv fn rl_validate_logical_dims(logical_w: u32, logical_h: u32) -> Result<(), PanelRingLegendError> {
+    match prim_validate_logical_dims(logical_w, logical_h) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(rl_map_prim_err(e)),
+    }
+}
+
+priv fn rl_validate_packed_clip(clip_x: u32, clip_y: u32) -> Result<(), PanelRingLegendError> {
+    match prim_validate_packed_clip(clip_x, clip_y) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(rl_map_prim_err(e)),
+    }
+}
+
+priv fn rl_clamp_q16(v: f32) -> u32 {
+    let clamped = if !(v >= 0.0f32) { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    (clamped * 65535.0f32 + 0.5f32).to_u32() & 0xFFFFu32
+}
+
+pub fn pack_ring_thresholds(warn_ratio: f32, crit_ratio: f32) -> u32 {
+    rl_clamp_q16(warn_ratio) | (rl_clamp_q16(crit_ratio) << 16u32)
+}
+
+@derive(Copy)
+pub struct UiSegmentedRing {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub outer_radius: f32,
+    pub inner_radius: f32,
+    pub start_angle_rad: f32,
+    pub gap_angle_rad: f32,
+    pub segment_count: u32,
+    pub filled_count: u32,
+    pub active_mask_lo: u32,
+    pub active_mask_hi: u32,
+    pub thresholds_packed: u32,
+    pub fill_rgba: u32,
+    pub track_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+}
+
+pub fn UiSegmentedRing.new(
+    center_x: f32,
+    center_y: f32,
+    outer_radius: f32,
+    inner_radius: f32,
+    start_angle_rad: f32,
+    gap_angle_rad: f32,
+    segment_count: u32,
+    filled_count: u32,
+) -> UiSegmentedRing {
+    UiSegmentedRing {
+        center_x: center_x,
+        center_y: center_y,
+        outer_radius: outer_radius,
+        inner_radius: inner_radius,
+        start_angle_rad: start_angle_rad,
+        gap_angle_rad: gap_angle_rad,
+        segment_count: segment_count,
+        filled_count: filled_count,
+        active_mask_lo: 0u32,
+        active_mask_hi: 0u32,
+        thresholds_packed: 0u32,
+        fill_rgba: 0u32,
+        track_rgba: 0u32,
+        flags: RING_FLAG_THRESHOLD | RING_FLAG_BRUSHED_RIM | RING_FLAG_CLOCKWISE,
+        clip_x: 0u32,
+        clip_y: 0u32,
+    }
+}
+
+pub fn UiSegmentedRing.with_active_mask(r: UiSegmentedRing, mask_lo: u32, mask_hi: u32) -> UiSegmentedRing {
+    UiSegmentedRing {
+        center_x: r.center_x,
+        center_y: r.center_y,
+        outer_radius: r.outer_radius,
+        inner_radius: r.inner_radius,
+        start_angle_rad: r.start_angle_rad,
+        gap_angle_rad: r.gap_angle_rad,
+        segment_count: r.segment_count,
+        filled_count: r.filled_count,
+        active_mask_lo: mask_lo,
+        active_mask_hi: mask_hi,
+        thresholds_packed: r.thresholds_packed,
+        fill_rgba: r.fill_rgba,
+        track_rgba: r.track_rgba,
+        flags: r.flags | RING_FLAG_USE_MASK,
+        clip_x: r.clip_x,
+        clip_y: r.clip_y,
+    }
+}
+
+pub fn UiSegmentedRing.with_thresholds(r: UiSegmentedRing, warn_ratio: f32, crit_ratio: f32) -> UiSegmentedRing {
+    UiSegmentedRing {
+        center_x: r.center_x,
+        center_y: r.center_y,
+        outer_radius: r.outer_radius,
+        inner_radius: r.inner_radius,
+        start_angle_rad: r.start_angle_rad,
+        gap_angle_rad: r.gap_angle_rad,
+        segment_count: r.segment_count,
+        filled_count: r.filled_count,
+        active_mask_lo: r.active_mask_lo,
+        active_mask_hi: r.active_mask_hi,
+        thresholds_packed: pack_ring_thresholds(warn_ratio, crit_ratio),
+        fill_rgba: r.fill_rgba,
+        track_rgba: r.track_rgba,
+        flags: r.flags | RING_FLAG_THRESHOLD,
+        clip_x: r.clip_x,
+        clip_y: r.clip_y,
+    }
+}
+
+pub fn UiSegmentedRing.with_colors(r: UiSegmentedRing, fill_rgba: u32, track_rgba: u32) -> UiSegmentedRing {
+    UiSegmentedRing {
+        center_x: r.center_x,
+        center_y: r.center_y,
+        outer_radius: r.outer_radius,
+        inner_radius: r.inner_radius,
+        start_angle_rad: r.start_angle_rad,
+        gap_angle_rad: r.gap_angle_rad,
+        segment_count: r.segment_count,
+        filled_count: r.filled_count,
+        active_mask_lo: r.active_mask_lo,
+        active_mask_hi: r.active_mask_hi,
+        thresholds_packed: r.thresholds_packed,
+        fill_rgba: fill_rgba,
+        track_rgba: track_rgba,
+        flags: r.flags,
+        clip_x: r.clip_x,
+        clip_y: r.clip_y,
+    }
+}
+
+pub fn UiSegmentedRing.with_clip(r: UiSegmentedRing, x: f32, y: f32, w: f32, h: f32) -> UiSegmentedRing {
+    UiSegmentedRing {
+        center_x: r.center_x,
+        center_y: r.center_y,
+        outer_radius: r.outer_radius,
+        inner_radius: r.inner_radius,
+        start_angle_rad: r.start_angle_rad,
+        gap_angle_rad: r.gap_angle_rad,
+        segment_count: r.segment_count,
+        filled_count: r.filled_count,
+        active_mask_lo: r.active_mask_lo,
+        active_mask_hi: r.active_mask_hi,
+        thresholds_packed: r.thresholds_packed,
+        fill_rgba: r.fill_rgba,
+        track_rgba: r.track_rgba,
+        flags: r.flags | RING_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+    }
+}
+
+pub struct PackedSegmentedRingBuffers {
+    pub ring_bytes: std.bytes.Bytes,
+    pub ring_count: u32,
+}
+
+pub fn validate_segmented_ring(
+    r: UiSegmentedRing,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), PanelRingLegendError> {
+    rl_validate_logical_dims(logical_w, logical_h)?
+    let warn_q = r.thresholds_packed & 0xFFFFu32
+    let crit_q = (r.thresholds_packed >> 16u32) & 0xFFFFu32
+    if !prim_finite_f32(r.center_x) || !prim_finite_f32(r.center_y)
+        || !prim_finite_f32(r.outer_radius) || !prim_finite_f32(r.inner_radius)
+        || !prim_finite_f32(r.start_angle_rad) || !prim_finite_f32(r.gap_angle_rad)
+        || r.outer_radius <= 0.0f32
+        || r.inner_radius < 0.0f32
+        || r.inner_radius >= r.outer_radius
+        || r.segment_count == 0u32
+        || r.segment_count > MAX_RING_SEGMENTS
+        || r.filled_count > r.segment_count
+        || r.gap_angle_rad < 0.0f32
+        || r.gap_angle_rad.to_f64() * r.segment_count.to_f64() >= 6.283185307179586f64
+        || (r.thresholds_packed != 0u32 && warn_q > crit_q)
+        || r.flags > RING_ALL_FLAGS
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (r.flags & RING_FLAG_CLIP) != 0u32 {
+        rl_validate_packed_clip(r.clip_x, r.clip_y)?
+    }
+    let pad = r.outer_radius.to_f64() + 2.0f64
+    if !prim_overlaps_panel(
+        r.center_x.to_f64() - pad,
+        r.center_y.to_f64() - pad,
+        r.center_x.to_f64() + pad,
+        r.center_y.to_f64() + pad,
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+pub fn pack_segmented_ring_buffers(
+    rings: [UiSegmentedRing],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PackedSegmentedRingBuffers, PanelRingLegendError> {
+    rl_validate_logical_dims(logical_w, logical_h)?
+    if rings.len() > MAX_SEGMENTED_RINGS_PER_PANEL {
+        return .Err(.TooManyRings)
+    }
+    let ring_bytes = std.bytes.Bytes.with_capacity(rings.len() * PACKED_SEGMENTED_RING_BYTES)
+    for i in 0u64..rings.len() {
+        let r = rings[i]
+        validate_segmented_ring(r, logical_w, logical_h)?
+        prim_push_f32_le(mut ring_bytes, r.center_x)
+        prim_push_f32_le(mut ring_bytes, r.center_y)
+        prim_push_f32_le(mut ring_bytes, r.outer_radius)
+        prim_push_f32_le(mut ring_bytes, r.inner_radius)
+        prim_push_f32_le(mut ring_bytes, r.start_angle_rad)
+        prim_push_f32_le(mut ring_bytes, r.gap_angle_rad)
+        prim_push_u32_le(mut ring_bytes, r.segment_count)
+        prim_push_u32_le(mut ring_bytes, r.filled_count)
+        prim_push_u32_le(mut ring_bytes, r.active_mask_lo)
+        prim_push_u32_le(mut ring_bytes, r.active_mask_hi)
+        prim_push_u32_le(mut ring_bytes, r.thresholds_packed)
+        prim_push_u32_le(mut ring_bytes, r.fill_rgba)
+        prim_push_u32_le(mut ring_bytes, r.track_rgba)
+        prim_push_u32_le(mut ring_bytes, r.flags)
+        prim_push_u32_le(mut ring_bytes, r.clip_x)
+        prim_push_u32_le(mut ring_bytes, r.clip_y)
+    }
+    .Ok(PackedSegmentedRingBuffers {
+        ring_bytes: move ring_bytes,
+        ring_count: rings.len().to_u32(),
+    })
+}
+
+pub fn pack_legend_meta(swatch_count: u32, active_index: u32, pill_radius_q4: u32, gap_q4: u32) -> u32 {
+    (swatch_count & 0xFFu32)
+        | ((active_index & 0xFFu32) << 8u32)
+        | ((pill_radius_q4 & 0xFFu32) << 16u32)
+        | ((gap_q4 & 0xFFu32) << 24u32)
+}
+
+@derive(Copy)
+pub struct UiDataLegend {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub swatch_0: u32,
+    pub swatch_1: u32,
+    pub swatch_2: u32,
+    pub swatch_3: u32,
+    pub swatch_4: u32,
+    pub swatch_5: u32,
+    pub swatch_6: u32,
+    pub swatch_7: u32,
+    pub meta: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+}
+
+pub fn UiDataLegend.new(
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    swatch_count: u32,
+    active_index: u32,
+    swatch_0: u32,
+    swatch_1: u32,
+    swatch_2: u32,
+    swatch_3: u32,
+    swatch_4: u32,
+    swatch_5: u32,
+    swatch_6: u32,
+    swatch_7: u32,
+) -> UiDataLegend {
+    UiDataLegend {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        swatch_0: swatch_0,
+        swatch_1: swatch_1,
+        swatch_2: swatch_2,
+        swatch_3: swatch_3,
+        swatch_4: swatch_4,
+        swatch_5: swatch_5,
+        swatch_6: swatch_6,
+        swatch_7: swatch_7,
+        meta: pack_legend_meta(swatch_count, active_index, 0u32, 0u32),
+        flags: LEGEND_FLAG_SEPARATORS | LEGEND_FLAG_TICKS | LEGEND_FLAG_HIGHLIGHT | LEGEND_FLAG_BACKDROP,
+        clip_x: 0u32,
+        clip_y: 0u32,
+    }
+}
+
+pub fn UiDataLegend.swatch_count(l: UiDataLegend) -> u32 {
+    l.meta & 0xFFu32
+}
+
+pub fn UiDataLegend.active_index(l: UiDataLegend) -> u32 {
+    (l.meta >> 8u32) & 0xFFu32
+}
+
+pub fn UiDataLegend.with_active(l: UiDataLegend, active_index: u32) -> UiDataLegend {
+    let next_meta = (l.meta & 0xFFFF00FFu32) | ((active_index & 0xFFu32) << 8u32)
+    UiDataLegend {
+        rect_x: l.rect_x,
+        rect_y: l.rect_y,
+        rect_w: l.rect_w,
+        rect_h: l.rect_h,
+        swatch_0: l.swatch_0,
+        swatch_1: l.swatch_1,
+        swatch_2: l.swatch_2,
+        swatch_3: l.swatch_3,
+        swatch_4: l.swatch_4,
+        swatch_5: l.swatch_5,
+        swatch_6: l.swatch_6,
+        swatch_7: l.swatch_7,
+        meta: next_meta,
+        flags: l.flags | LEGEND_FLAG_HIGHLIGHT,
+        clip_x: l.clip_x,
+        clip_y: l.clip_y,
+    }
+}
+
+pub fn UiDataLegend.with_vertical(l: UiDataLegend) -> UiDataLegend {
+    UiDataLegend {
+        rect_x: l.rect_x,
+        rect_y: l.rect_y,
+        rect_w: l.rect_w,
+        rect_h: l.rect_h,
+        swatch_0: l.swatch_0,
+        swatch_1: l.swatch_1,
+        swatch_2: l.swatch_2,
+        swatch_3: l.swatch_3,
+        swatch_4: l.swatch_4,
+        swatch_5: l.swatch_5,
+        swatch_6: l.swatch_6,
+        swatch_7: l.swatch_7,
+        meta: l.meta,
+        flags: l.flags | LEGEND_FLAG_VERTICAL,
+        clip_x: l.clip_x,
+        clip_y: l.clip_y,
+    }
+}
+
+pub fn UiDataLegend.with_clip(l: UiDataLegend, x: f32, y: f32, w: f32, h: f32) -> UiDataLegend {
+    UiDataLegend {
+        rect_x: l.rect_x,
+        rect_y: l.rect_y,
+        rect_w: l.rect_w,
+        rect_h: l.rect_h,
+        swatch_0: l.swatch_0,
+        swatch_1: l.swatch_1,
+        swatch_2: l.swatch_2,
+        swatch_3: l.swatch_3,
+        swatch_4: l.swatch_4,
+        swatch_5: l.swatch_5,
+        swatch_6: l.swatch_6,
+        swatch_7: l.swatch_7,
+        meta: l.meta,
+        flags: l.flags | LEGEND_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+    }
+}
+
+pub struct PackedDataLegendBuffers {
+    pub legend_bytes: std.bytes.Bytes,
+    pub legend_count: u32,
+}
+
+pub fn validate_data_legend(
+    l: UiDataLegend,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), PanelRingLegendError> {
+    rl_validate_logical_dims(logical_w, logical_h)?
+    if !prim_finite_f32(l.rect_x) || !prim_finite_f32(l.rect_y)
+        || !prim_finite_f32(l.rect_w) || !prim_finite_f32(l.rect_h)
+        || l.rect_w <= 0.0f32 || l.rect_h <= 0.0f32
+        || l.flags > LEGEND_ALL_FLAGS
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    let count = l.meta & 0xFFu32
+    if count == 0u32 || count > MAX_LEGEND_SWATCHES {
+        return .Err(.InvalidRecordValue)
+    }
+    let active_idx = (l.meta >> 8u32) & 0xFFu32
+    if active_idx != LEGEND_ACTIVE_NONE && active_idx >= count {
+        return .Err(.InvalidLegendIndex)
+    }
+    if (l.flags & LEGEND_FLAG_CLIP) != 0u32 {
+        rl_validate_packed_clip(l.clip_x, l.clip_y)?
+    }
+    let pad = 2.0f64
+    if !prim_overlaps_panel(
+        l.rect_x.to_f64() - pad,
+        l.rect_y.to_f64() - pad,
+        l.rect_x.to_f64() + l.rect_w.to_f64() + pad,
+        l.rect_y.to_f64() + l.rect_h.to_f64() + pad,
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+pub fn pack_data_legend_buffers(
+    legends: [UiDataLegend],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PackedDataLegendBuffers, PanelRingLegendError> {
+    rl_validate_logical_dims(logical_w, logical_h)?
+    if legends.len() > MAX_DATA_LEGENDS_PER_PANEL {
+        return .Err(.TooManyLegends)
+    }
+    let legend_bytes = std.bytes.Bytes.with_capacity(legends.len() * PACKED_DATA_LEGEND_BYTES)
+    for i in 0u64..legends.len() {
+        let l = legends[i]
+        validate_data_legend(l, logical_w, logical_h)?
+        prim_push_f32_le(mut legend_bytes, l.rect_x)
+        prim_push_f32_le(mut legend_bytes, l.rect_y)
+        prim_push_f32_le(mut legend_bytes, l.rect_w)
+        prim_push_f32_le(mut legend_bytes, l.rect_h)
+        prim_push_u32_le(mut legend_bytes, l.swatch_0)
+        prim_push_u32_le(mut legend_bytes, l.swatch_1)
+        prim_push_u32_le(mut legend_bytes, l.swatch_2)
+        prim_push_u32_le(mut legend_bytes, l.swatch_3)
+        prim_push_u32_le(mut legend_bytes, l.swatch_4)
+        prim_push_u32_le(mut legend_bytes, l.swatch_5)
+        prim_push_u32_le(mut legend_bytes, l.swatch_6)
+        prim_push_u32_le(mut legend_bytes, l.swatch_7)
+        prim_push_u32_le(mut legend_bytes, l.meta)
+        prim_push_u32_le(mut legend_bytes, l.flags)
+        prim_push_u32_le(mut legend_bytes, l.clip_x)
+        prim_push_u32_le(mut legend_bytes, l.clip_y)
+    }
+    .Ok(PackedDataLegendBuffers {
+        legend_bytes: move legend_bytes,
+        legend_count: legends.len().to_u32(),
+    })
+}
