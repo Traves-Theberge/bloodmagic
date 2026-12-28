@@ -84,7 +84,7 @@ Need live sockets, cameras, MIDI or databases? Those adapters live in the compan
 ## Live studios
 
 <!-- studios:begin (generated from catalog/ by bm_catalog) -->
-39 core studios. Each one opens in the browser.
+40 core studios. Each one opens in the browser.
 
 | | Studios |
 | --- | --- |
