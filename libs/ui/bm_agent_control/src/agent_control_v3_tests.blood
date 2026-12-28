@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT
+namespace bm_agent_control
+
+priv fn ac3t_hex64(ch: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for _i in 0u64..64u64 {
+        out.push_byte(ch)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn ac3t_must_str(bs: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push_byte(bs[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn ac3t_expect_err(res: Result<AgentControlV3Report, AgentControlV3Error>, expected: AgentControlV3Error) {
+    assert match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn ac3t_controls() -> Vec<AgentControlV3ControlSpec> {
+    [
+        AgentControlV3ControlSpec { control_id: "stage.gain", min_value: 0.0f64, max_value: 1.0f64, required_scope: "stage:write", allow_mutating: true },
+        AgentControlV3ControlSpec { control_id: "stage.mute", min_value: 0.0f64, max_value: 1.0f64, required_scope: "stage:write", allow_mutating: true },
+        AgentControlV3ControlSpec { control_id: "status.read", min_value: 0.0f64, max_value: 100.0f64, required_scope: "stage:read", allow_mutating: false },
+    ]
+}
+
+priv fn ac3t_scopes() -> Vec<str> {
+    ["stage:read", "stage:write"]
+}
+
+priv fn ac3t_clean_batches() -> Vec<AgentControlV3Batch> {
+    let d0 = ac3t_hex64(48u8)
+    let d1 = ac3t_hex64(97u8)
+    let d2 = ac3t_hex64(98u8)
+    [
+        AgentControlV3Batch {
+            batch_id: "batch-1",
+            has_rollback_checkpoint: true,
+            checkpoint_digest_sha256: d2,
+            state_digest_before_sha256: d0.clone(),
+            state_digest_after_sha256: d1.clone(),
+            rollback_applied: false,
+        },
+        AgentControlV3Batch {
+            batch_id: "batch-rb",
+            has_rollback_checkpoint: true,
+            checkpoint_digest_sha256: d1.clone(),
+            state_digest_before_sha256: d1.clone(),
+            state_digest_after_sha256: d1,
+            rollback_applied: true,
+        },
+    ]
+}
+
+priv fn ac3t_clean_steps(v0: f64) -> Vec<AgentControlV3Step> {
+    [
+        AgentControlV3Step { seq: 1u64, idempotency_key: "k-1", batch_id: "batch-1", control_id: "stage.gain", required_scope: "stage:write", mutating: true, payload_bytes: 128u64, value: v0, outcome: .Applied },
+        AgentControlV3Step { seq: 2u64, idempotency_key: "k-2", batch_id: "batch-1", control_id: "status.read", required_scope: "stage:read", mutating: false, payload_bytes: 64u64, value: 12.0f64, outcome: .Applied },
+        AgentControlV3Step { seq: 3u64, idempotency_key: "k-3", batch_id: "batch-rb", control_id: "stage.mute", required_scope: "stage:write", mutating: true, payload_bytes: 96u64, value: 1.0f64, outcome: .RolledBack },
+    ]
+}
+
+test "agent_control v3 1: clean macro replay and atomic rollback pass" {
+    let lim = AgentControlV3Limits.default()
+    let rep = match audit_agent_control_v3("clean-macro", ac3t_controls(), ac3t_scopes(), ac3t_clean_batches(), ac3t_clean_steps(0.5f64), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert rep.passed
+    assert rep.replay.replay_ok
+    assert rep.replay.step_count == 3u64
+    assert rep.replay.mutating_step_count == 2u64
+    assert rep.replay.total_payload_bytes == 288u64
+    assert rep.replay.step_budget_ok
+    assert rep.replay.payload_budget_ok
+    assert rep.replay.seq_monotonic_violation_count == 0u64
+    assert rep.replay.duplicate_idempotency_key_count == 0u64
+    assert rep.rollback.rollback_ok
+    assert rep.rollback.batch_count == 2u64
+    assert rep.rollback.mutating_batch_count == 2u64
+    assert rep.rollback.failed_batch_count == 1u64
+    assert rep.rollback.missing_rollback_checkpoint_count == 0u64
+    assert rep.rollback.partial_state_step_count == 0u64
+    assert rep.rollback.state_drift_batch_count == 0u64
+    assert rep.guard.guard_ok
+    assert rep.guard.out_of_scope_auth_count == 0u64
+    assert rep.guard.unknown_control_count == 0u64
+    assert rep.guard.non_finite_value_count == 0u64
+    assert rep.guard.value_bounds_violation_count == 0u64
+    assert ac3_is_valid_sha256_hex(rep.digest_sha256)
+}
+
+test "agent_control v3 2: detects replay, rollback, partial drift, auth, unknown control, and bounds violations" {
+    let lim = AgentControlV3Limits.default()
+    lim.max_steps = 5u64
+    lim.max_step_payload_bytes = 256u64
+    lim.max_total_payload_bytes = 400u64
+
+    let d0 = ac3t_hex64(48u8)
+    let d1 = ac3t_hex64(97u8)
+    let nan = 0.0f64 / 0.0f64
+    let batches = [
+        AgentControlV3Batch {
+            batch_id: "b-miss",
+            has_rollback_checkpoint: false,
+            checkpoint_digest_sha256: "",
+            state_digest_before_sha256: d0.clone(),
+            state_digest_after_sha256: d1.clone(),
+            rollback_applied: false,
+        },
+        AgentControlV3Batch {
+            batch_id: "b-drift",
+            has_rollback_checkpoint: true,
+            checkpoint_digest_sha256: "bad-ckpt",
+            state_digest_before_sha256: d0.clone(),
+            state_digest_after_sha256: d1.clone(),
+            rollback_applied: false,
+        },
+    ]
+    let steps = [
+        AgentControlV3Step { seq: 10u64, idempotency_key: "dup-k", batch_id: "b-miss", control_id: "stage.gain", required_scope: "stage:write", mutating: true, payload_bytes: 300u64, value: 0.5f64, outcome: .Applied },
+        AgentControlV3Step { seq: 10u64, idempotency_key: "dup-k", batch_id: "b-drift", control_id: "stage.gain", required_scope: "admin:root", mutating: true, payload_bytes: 120u64, value: 2.5f64, outcome: .Applied },
+        AgentControlV3Step { seq: 9u64, idempotency_key: "k-3", batch_id: "b-drift", control_id: "stage.unknown", required_scope: "stage:read", mutating: true, payload_bytes: 10u64, value: nan, outcome: .Failed },
+        AgentControlV3Step { seq: 12u64, idempotency_key: "k-4", batch_id: "b-orphan", control_id: "status.read", required_scope: "stage:write", mutating: true, payload_bytes: 10u64, value: 10.0f64, outcome: .Applied },
+        AgentControlV3Step { seq: 13u64, idempotency_key: "k-5", batch_id: "b-orphan", control_id: "stage.mute", required_scope: "stage:read", mutating: true, payload_bytes: 10u64, value: 0.0f64, outcome: .Applied },
+        AgentControlV3Step { seq: 14u64, idempotency_key: "k-6", batch_id: "b-orphan", control_id: "stage.mute", required_scope: "stage:write", mutating: false, payload_bytes: 10u64, value: 0.0f64, outcome: .Applied },
+    ]
+    let rep = match audit_agent_control_v3("defect-macro", ac3t_controls(), ac3t_scopes(), batches, steps, lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert !rep.passed
+    assert !rep.replay.replay_ok
+    assert !rep.replay.step_budget_ok
+    assert !rep.replay.payload_budget_ok
+    assert rep.replay.seq_monotonic_violation_count == 2u64
+    assert rep.replay.duplicate_idempotency_key_count == 1u64
+    assert !rep.rollback.rollback_ok
+    assert rep.rollback.missing_rollback_checkpoint_count == 2u64
+    assert rep.rollback.invalid_checkpoint_digest_count == 1u64
+    assert rep.rollback.partial_state_step_count == 1u64
+    assert rep.rollback.state_drift_batch_count == 1u64
+    assert !rep.guard.guard_ok
+    assert rep.guard.out_of_scope_auth_count == 3u64
+    assert rep.guard.unknown_control_count == 1u64
+    assert rep.guard.non_finite_value_count == 1u64
+    assert rep.guard.value_bounds_violation_count == 1u64
+}
+
+test "agent_control v3 3: rejects invalid limits, empty inputs, host paths, control bytes, schema mismatch, and bad digests" {
+    let lim = AgentControlV3Limits.default()
+    let ctrls = ac3t_controls()
+    let scopes = ac3t_scopes()
+    let batches = ac3t_clean_batches()
+    let steps = ac3t_clean_steps(0.25f64)
+
+    ac3t_expect_err(audit_agent_control_v3("empty", ctrls, scopes, batches, [], lim), .EmptyInput)
+    ac3t_expect_err(audit_agent_control_v3("", ctrls, scopes, batches, steps, lim), .InvalidLabel)
+    ac3t_expect_err(audit_agent_control_v3("/Users/alice/macro.json", ctrls, scopes, batches, steps, lim), .HostPathForbidden)
+    ac3t_expect_err(audit_agent_control_v3("file:///etc/passwd", ctrls, scopes, batches, steps, lim), .HostPathForbidden)
+    ac3t_expect_err(audit_agent_control_v3("C:\\Temp\\macro.json", ctrls, scopes, batches, steps, lim), .HostPathForbidden)
+    ac3t_expect_err(audit_agent_control_v3(ac3t_must_str([97u8, 0x00u8, 98u8]), ctrls, scopes, batches, steps, lim), .ControlByte)
+    ac3t_expect_err(audit_agent_control_v3(ac3t_must_str([97u8, 0x7fu8, 98u8]), ctrls, scopes, batches, steps, lim), .ControlByte)
+    ac3t_expect_err(audit_agent_control_v3(ac3t_must_str([97u8, 0xc2u8, 0x85u8, 98u8]), ctrls, scopes, batches, steps, lim), .ControlByte)
+
+    let bad_lim = AgentControlV3Limits.default()
+    bad_lim.max_total_payload_bytes = 64u64
+    bad_lim.max_step_payload_bytes = 128u64
+    ac3t_expect_err(audit_agent_control_v3("bad-lim", ctrls, scopes, batches, steps, bad_lim), .InvalidLimits)
+
+    let bad_step = ac3t_clean_steps(0.25f64)
+    bad_step[0u64].idempotency_key = "/etc/shadow"
+    ac3t_expect_err(audit_agent_control_v3("bad-step", ctrls, scopes, batches, bad_step, lim), .HostPathForbidden)
+
+    let bad_dig = match audit_agent_control_v3("ok", ctrls, scopes, batches, steps, lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_dig.digest_sha256 = "not-a-sha256"
+    assert match render_agent_control_v3_receipt_json(bad_dig) { .Err(.InvalidDigest) => true, _ => false }
+
+    let bad_schema = match audit_agent_control_v3("ok", ctrls, scopes, batches, steps, lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_schema.schema = "bm.agent_control.audit.v2"
+    assert match render_agent_control_v3_receipt_json(bad_schema) { .Err(.SchemaMismatch) => true, _ => false }
+
+    let bad_lbl = match audit_agent_control_v3("ok", ctrls, scopes, batches, steps, lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    bad_lbl.label = "~/secret"
+    assert match render_agent_control_v3_receipt_json(bad_lbl) { .Err(.HostPathForbidden) => true, _ => false }
+}
+
+test "agent_control v3 4: strict JSON escaping and 2x byte-exact determinism with -0.0 normalization" {
+    let lim = AgentControlV3Limits.default()
+    let esc_label = ac3t_must_str([
+        113u8, 34u8, 92u8,
+        0xe2u8, 0x80u8, 0xa8u8,
+        0xe2u8, 0x80u8, 0xa9u8,
+        122u8,
+    ])
+    let r1 = match audit_agent_control_v3(esc_label, ac3t_controls(), ac3t_scopes(), ac3t_clean_batches(), ac3t_clean_steps(0.0f64), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let r2 = match audit_agent_control_v3(esc_label, ac3t_controls(), ac3t_scopes(), ac3t_clean_batches(), ac3t_clean_steps(-0.0f64), lim) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert r1.digest_sha256 == r2.digest_sha256
+    assert r1.digest_fnv1a64 == r2.digest_fnv1a64
+    let j1 = match render_agent_control_v3_receipt_json(r1) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let j2 = match render_agent_control_v3_receipt_json(r2) { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert j1 == j2
+    assert j1.contains("\"label\":\"q\\\"\\\\\\u2028\\u2029z\"")
+    assert j1.contains("\"schema\":\"bm.agent_control.audit.v3\"")
+
+    let buf = std.bytes.Bytes.new()
+    let raw = ac3t_must_str([1u8, 8u8, 9u8, 10u8, 12u8, 13u8, 127u8, 0xc2u8, 0x85u8, 0xe2u8, 0x80u8, 0xa8u8, 0xe2u8, 0x80u8, 0xa9u8])
+    ac3_push_json_str_strict(mut buf, raw)
+    let escaped = try { buf.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+    assert escaped == "\"\\u0001\\b\\t\\n\\f\\r\\u007f\\u0085\\u2028\\u2029\""
+}
