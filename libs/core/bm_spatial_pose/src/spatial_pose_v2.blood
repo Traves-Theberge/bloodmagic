@@ -1,0 +1,1278 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_pose
+
+pub const POSE_V2_SCHEMA_VERSION: str = "bm.spatial_pose.audit.v2"
+pub const DEFAULT_V2_MAX_CAMERAS: u64 = 128u64
+pub const DEFAULT_V2_MAX_TRACKS: u64 = 4096u64
+pub const DEFAULT_V2_MAX_OBSERVATIONS: u64 = 65536u64
+pub const DEFAULT_V2_MAX_LABEL_BYTES: u64 = 128u64
+pub const DEFAULT_V2_MAX_REPROJ_PX: f64 = 2.0f64
+pub const DEFAULT_V2_MIN_INLIER_RATIO: f64 = 0.85f64
+pub const DEFAULT_V2_MIN_BASELINE_M: f64 = 1.0e-3f64
+pub const DEFAULT_V2_MIN_PARALLAX_RAD: f64 = 0.017453292519943295f64
+pub const DEFAULT_V2_MIN_VISIBLE_TRACKS: u64 = 1u64
+pub const DEFAULT_V2_MIN_VIEWS_PER_TRACK: u64 = 2u64
+pub const MAX_V2_OBSERVATIONS_HARD: u64 = 262144u64
+pub const MAX_V2_LABEL_BYTES_HARD: u64 = 1024u64
+pub const MAX_V2_BASELINE_PAIRS_HARD: u64 = 8128u64
+
+priv const PV2_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const PV2_FNV64_PRIME: u64 = 0x100000001b3u64
+priv const PV2_PI_F64: f64 = 3.14159265358979323846f64
+
+@derive(Copy, Eq, Show)
+pub enum SpatialPoseV2Error {
+    EmptyInput,
+    LimitExceeded,
+    InvalidLimits,
+    NonFiniteInput,
+    InvalidIntrinsics,
+    InvalidRotation,
+    DuplicateCameraId,
+    DuplicateTrackId,
+    UnknownCameraIndex,
+    UnknownTrackIndex,
+    DuplicateObservation,
+    BehindCamera,
+    InvalidLabel,
+    ControlByte,
+    HostPathForbidden,
+    InvalidDigest,
+}
+
+pub fn SpatialPoseV2Error.label(err: SpatialPoseV2Error) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .LimitExceeded => "limit_exceeded",
+        .InvalidLimits => "invalid_limits",
+        .NonFiniteInput => "non_finite_input",
+        .InvalidIntrinsics => "invalid_intrinsics",
+        .InvalidRotation => "invalid_rotation",
+        .DuplicateCameraId => "duplicate_camera_id",
+        .DuplicateTrackId => "duplicate_track_id",
+        .UnknownCameraIndex => "unknown_camera_index",
+        .UnknownTrackIndex => "unknown_track_index",
+        .DuplicateObservation => "duplicate_observation",
+        .BehindCamera => "behind_camera",
+        .InvalidLabel => "invalid_label",
+        .ControlByte => "control_byte",
+        .HostPathForbidden => "host_path_forbidden",
+        .InvalidDigest => "invalid_digest",
+    }
+}
+
+pub fn SpatialPoseV2Error.from_pose_error(err: SpatialPoseError) -> SpatialPoseV2Error {
+    match err {
+        .NonFiniteInput => .NonFiniteInput,
+        .InvalidIntrinsics => .InvalidIntrinsics,
+        .InvalidDimensions => .InvalidIntrinsics,
+        .DimensionsTooLarge => .LimitExceeded,
+        .InvalidRotation => .InvalidRotation,
+        .InvalidPose => .InvalidRotation,
+        .BehindCamera => .BehindCamera,
+        .DegenerateGeometry => .InvalidIntrinsics,
+        .InvalidRig => .InvalidLimits,
+        .EmptyInput => .EmptyInput,
+        .LimitExceeded => .LimitExceeded,
+    }
+}
+
+pub struct PoseV2Limits {
+    pub max_cameras: u64,
+    pub max_tracks: u64,
+    pub max_observations: u64,
+    pub max_label_bytes: u64,
+    pub max_reproj_px: f64,
+    pub min_inlier_ratio: f64,
+    pub min_baseline_m: f64,
+    pub min_parallax_rad: f64,
+    pub min_visible_tracks_per_camera: u64,
+    pub min_views_per_track: u64,
+}
+
+pub fn PoseV2Limits.default() -> PoseV2Limits {
+    PoseV2Limits {
+        max_cameras: DEFAULT_V2_MAX_CAMERAS,
+        max_tracks: DEFAULT_V2_MAX_TRACKS,
+        max_observations: DEFAULT_V2_MAX_OBSERVATIONS,
+        max_label_bytes: DEFAULT_V2_MAX_LABEL_BYTES,
+        max_reproj_px: DEFAULT_V2_MAX_REPROJ_PX,
+        min_inlier_ratio: DEFAULT_V2_MIN_INLIER_RATIO,
+        min_baseline_m: DEFAULT_V2_MIN_BASELINE_M,
+        min_parallax_rad: DEFAULT_V2_MIN_PARALLAX_RAD,
+        min_visible_tracks_per_camera: DEFAULT_V2_MIN_VISIBLE_TRACKS,
+        min_views_per_track: DEFAULT_V2_MIN_VIEWS_PER_TRACK,
+    }
+}
+
+pub fn PoseV2Limits.validate(limits: PoseV2Limits) -> Result<(), SpatialPoseV2Error> {
+    if limits.max_cameras == 0u64 || limits.max_cameras > DEFAULT_V2_MAX_CAMERAS {
+        return .Err(.InvalidLimits)
+    }
+    if limits.max_tracks == 0u64 || limits.max_tracks > MAX_AUDIT_POINTS {
+        return .Err(.InvalidLimits)
+    }
+    if limits.max_observations == 0u64 || limits.max_observations > MAX_V2_OBSERVATIONS_HARD {
+        return .Err(.InvalidLimits)
+    }
+    if limits.max_label_bytes == 0u64 || limits.max_label_bytes > MAX_V2_LABEL_BYTES_HARD {
+        return .Err(.InvalidLimits)
+    }
+    if limits.min_views_per_track == 0u64 {
+        return .Err(.InvalidLimits)
+    }
+    if !std.f64.is_finite(limits.max_reproj_px)
+        || !std.f64.is_finite(limits.min_inlier_ratio)
+        || !std.f64.is_finite(limits.min_baseline_m)
+        || !std.f64.is_finite(limits.min_parallax_rad)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    if limits.max_reproj_px <= 0.0f64
+        || limits.min_inlier_ratio < 0.0f64
+        || limits.min_inlier_ratio > 1.0f64
+        || limits.min_baseline_m < 0.0f64
+        || limits.min_parallax_rad < 0.0f64
+        || limits.min_parallax_rad > PV2_PI_F64
+    {
+        return .Err(.InvalidLimits)
+    }
+    .Ok(())
+}
+
+pub struct PoseV2Camera {
+    pub camera_id: str,
+    pub pose: SE3Pose,
+    pub intrinsics: PinholeIntrinsics,
+    pub near: f64,
+    pub far: f64,
+}
+
+pub fn PoseV2Camera.new(
+    camera_id: str,
+    pose: SE3Pose,
+    intrinsics: PinholeIntrinsics,
+    near: f64,
+    far: f64,
+) -> Result<PoseV2Camera, SpatialPoseV2Error> {
+    pv2_validate_label(camera_id, MAX_V2_LABEL_BYTES_HARD)?
+    let fv = match FrustumView.new(pose, intrinsics, near, far) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(SpatialPoseV2Error.from_pose_error(e)),
+    }
+    .Ok(PoseV2Camera {
+        camera_id: camera_id.clone(),
+        pose: pv2_copy_pose(fv.pose),
+        intrinsics: fv.intrinsics,
+        near: fv.near,
+        far: fv.far,
+    })
+}
+
+pub struct PoseV2Track {
+    pub track_id: str,
+    pub point_world: Vec3,
+}
+
+pub fn PoseV2Track.new(
+    track_id: str,
+    point_world: Vec3,
+) -> Result<PoseV2Track, SpatialPoseV2Error> {
+    pv2_validate_label(track_id, MAX_V2_LABEL_BYTES_HARD)?
+    if !Vec3.is_finite(point_world) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(PoseV2Track { track_id: track_id.clone(), point_world: point_world })
+}
+
+@derive(Copy)
+pub struct PoseV2Observation {
+    pub camera_index: u64,
+    pub track_index: u64,
+    pub observed: Pixel,
+}
+
+pub fn PoseV2Observation.new(
+    camera_index: u64,
+    track_index: u64,
+    observed: Pixel,
+) -> Result<PoseV2Observation, SpatialPoseV2Error> {
+    if !Pixel.is_finite(observed) {
+        return .Err(.NonFiniteInput)
+    }
+    .Ok(PoseV2Observation {
+        camera_index: camera_index,
+        track_index: track_index,
+        observed: observed,
+    })
+}
+
+pub struct CameraReprojAudit {
+    pub camera_index: u64,
+    pub camera_id: str,
+    pub observation_count: u64,
+    pub inlier_count: u64,
+    pub outlier_count: u64,
+    pub rms_reproj_px: f64,
+    pub max_reproj_px: f64,
+    pub inlier_ratio: f64,
+    pub outlier_flagged: bool,
+    pub visible_track_count: u64,
+    pub dead_camera: bool,
+}
+
+@derive(Copy)
+pub struct BaselinePairAudit {
+    pub camera_a: u64,
+    pub camera_b: u64,
+    pub baseline_m: f64,
+    pub optical_axis_angle_rad: f64,
+    pub min_shared_ray_angle_rad: f64,
+    pub shared_track_count: u64,
+    pub colocated: bool,
+    pub near_parallel: bool,
+    pub degenerate: bool,
+}
+
+pub struct FrustumCoverageSummaryV2 {
+    pub camera_count: u64,
+    pub track_count: u64,
+    pub min_visible_tracks_per_camera: u64,
+    pub max_visible_tracks_per_camera: u64,
+    pub mean_visible_tracks_per_camera: f64,
+    pub dead_camera_count: u64,
+    pub covered_tracks: u64,
+    pub multi_view_tracks: u64,
+    pub track_coverage_ratio: f64,
+    pub multi_view_ratio: f64,
+    pub camera_visible_counts: Vec<u64>,
+    pub track_visible_counts: Vec<u64>,
+}
+
+pub struct MultiViewPoseV2Report {
+    pub schema: str,
+    pub label: str,
+    pub camera_count: u64,
+    pub track_count: u64,
+    pub observation_count: u64,
+    pub overall_rms_reproj_px: f64,
+    pub overall_max_reproj_px: f64,
+    pub overall_inlier_ratio: f64,
+    pub outlier_camera_count: u64,
+    pub degenerate_pair_count: u64,
+    pub colocated_pair_count: u64,
+    pub near_parallel_pair_count: u64,
+    pub dead_camera_count: u64,
+    pub passed: bool,
+    pub camera_audits: Vec<CameraReprojAudit>,
+    pub baseline_pairs: Vec<BaselinePairAudit>,
+    pub coverage: FrustumCoverageSummaryV2,
+    pub digest_sha256: str,
+    pub digest_fnv1a64: u64,
+}
+
+priv fn pv2_norm_f64(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn pv2_copy_mat3(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m01, m02: m.m02,
+        m10: m.m10, m11: m.m11, m12: m.m12,
+        m20: m.m20, m21: m.m21, m22: m.m22,
+    }
+}
+
+priv fn pv2_copy_pose(p: SE3Pose) -> SE3Pose {
+    SE3Pose { rot_wc: pv2_copy_mat3(p.rot_wc), trans_wc: p.trans_wc }
+}
+
+priv fn pv2_bytes_to_str(b: std.bytes.Bytes) -> Result<str, SpatialPoseV2Error> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidLabel)
+    }
+}
+
+priv fn pv2_is_ctrl(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+priv fn pv2_is_c1_ctrl(s: str, i: u64) -> bool {
+    i + 1u64 < s.len() && s.byte(i) == 0xc2u8 && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8
+}
+
+priv fn pv2_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn pv2_is_path_boundary(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8
+        || b == 40u8 || b == 91u8 || b == 123u8 || b == 61u8 || b == 58u8 || b == 44u8 || b == 59u8
+}
+
+priv fn pv2_is_path_stop(b: u8) -> bool {
+    b < 32u8 || b == 127u8 || b == 32u8 || b == 34u8 || b == 39u8
+        || b == 41u8 || b == 93u8 || b == 125u8 || b == 44u8 || b == 59u8
+}
+
+priv fn pv2_match_prefix_at(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if pos > s.len() || plen > s.len() - pos {
+        return false
+    }
+    for k in 0u64..plen {
+        if s.byte(pos + k) != prefix.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pv2_match_prefix_ci(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if pos > s.len() || plen > s.len() - pos {
+        return false
+    }
+    for k in 0u64..plen {
+        let a = s.byte(pos + k)
+        let b = prefix.byte(k)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pv2_has_host_path(s: str) -> bool {
+    let n = s.len()
+    for pos in 0u64..n {
+        if pos > 0u64 && !pv2_is_path_boundary(s.byte(pos - 1u64)) {
+            continue
+        }
+        if pv2_match_prefix_at(s, pos, "/Users/")
+            || pv2_match_prefix_at(s, pos, "/home/")
+            || pv2_match_prefix_at(s, pos, "/tmp/")
+            || pv2_match_prefix_at(s, pos, "/var/")
+            || pv2_match_prefix_at(s, pos, "/private/")
+            || pv2_match_prefix_at(s, pos, "/etc/")
+            || pv2_match_prefix_at(s, pos, "/opt/")
+            || pv2_match_prefix_at(s, pos, "/root/")
+            || pv2_match_prefix_at(s, pos, "/Volumes/")
+            || pv2_match_prefix_at(s, pos, "~/")
+            || pv2_match_prefix_ci(s, pos, "file://")
+        {
+            return true
+        }
+        if pos + 3u64 < n && pv2_is_ascii_alpha(s.byte(pos)) && s.byte(pos + 1u64) == 58u8 {
+            let sep = s.byte(pos + 2u64)
+            let next = s.byte(pos + 3u64)
+            if (sep == 92u8 || sep == 47u8) && !pv2_is_path_stop(next) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pv2_validate_label(s: str, max_bytes: u64) -> Result<(), SpatialPoseV2Error> {
+    let n = s.len()
+    if n == 0u64 {
+        return .Err(.InvalidLabel)
+    }
+    if n > max_bytes {
+        return .Err(.LimitExceeded)
+    }
+    for i in 0u64..n {
+        if pv2_is_c1_ctrl(s, i) || pv2_is_ctrl(s.byte(i)) {
+            return .Err(.ControlByte)
+        }
+    }
+    if pv2_has_host_path(s) {
+        return .Err(.HostPathForbidden)
+    }
+    .Ok(())
+}
+
+priv fn pv2_is_lower_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pv2_sift_down_u64(mut arr: Vec<u64>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if arr[swap_idx] < arr[left] {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && arr[swap_idx] < arr[right] {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn pv2_sort_u64(mut arr: Vec<u64>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        pv2_sift_down_u64(mut arr, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end_excl]
+        arr[end_excl] = tmp
+        pv2_sift_down_u64(mut arr, 0u64, end_excl)
+    }
+}
+
+priv fn pv2_str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn pv2_str_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pv2_sift_down_str(mut arr: Vec<str>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if pv2_str_lt(arr[swap_idx], arr[left]) {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && pv2_str_lt(arr[swap_idx], arr[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root].clone()
+        arr[root] = arr[swap_idx].clone()
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn pv2_has_duplicate_str(mut items: Vec<str>) -> bool {
+    let n = items.len()
+    if n < 2u64 {
+        return false
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        pv2_sift_down_str(mut items, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = items[0u64].clone()
+        items[0u64] = items[end_excl].clone()
+        items[end_excl] = tmp
+        pv2_sift_down_str(mut items, 0u64, end_excl)
+    }
+    for k in 1u64..n {
+        if pv2_str_eq(items[k], items[k - 1u64]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pv2_angle_between_unit(a: Vec3, b: Vec3) -> f64 {
+    let sin_v = Vec3.length(Vec3.cross(a, b))
+    let cos_v = Vec3.dot(a, b)
+    pv2_norm_f64(std.f64.atan2(sin_v, cos_v))
+}
+
+priv fn pv2_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn pv2_push_f64_be(mut buf: Vec<u8>, v: f64) {
+    pv2_push_u64_be(mut buf, pv2_norm_f64(v).to_bits())
+}
+
+priv fn pv2_push_lp_str(mut buf: Vec<u8>, s: str) {
+    pv2_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+@overflow(wrap)
+priv fn pv2_fnv1a64_bytes(data: [u8]) -> u64 {
+    let h = PV2_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= PV2_FNV64_PRIME
+    }
+    h
+}
+
+priv fn pv2_u64_to_hex16(v: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(8u64)
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        raw.push(((v >> shift) & 0xffu64).to_u8())
+    }
+    std.enc.hex_str(raw)
+}
+
+priv fn pv2_push_json_str_strict(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22u8)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if pv2_is_c1_ctrl(s, i) {
+            out.push_str("\\u00")
+            out.push_hex(s.byte(i + 1u64).to_u64(), 2u64, .Lower)
+            i += 2u64
+            continue
+        }
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0au8 {
+            out.push_str("\\n")
+        } else if b == 0x0du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if pv2_is_ctrl(b) {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(0x22u8)
+}
+
+priv fn pv2_push_frac6_trimmed(mut out: std.bytes.Bytes, frac: u64) {
+    if frac == 0u64 {
+        return
+    }
+    let digits: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let tmp = frac
+    let i = 6u64
+    while i > 0u64 {
+        i -= 1u64
+        digits[i] = 0x30u8 + (tmp % 10u64).to_u8()
+        tmp /= 10u64
+    }
+    let end = 6u64
+    while end > 0u64 && digits[end - 1u64] == 0x30u8 {
+        end -= 1u64
+    }
+    if end > 0u64 {
+        out.push_byte(0x2eu8)
+        for k in 0u64..end {
+            out.push_byte(digits[k])
+        }
+    }
+}
+
+priv fn pv2_push_f64_json(mut out: std.bytes.Bytes, val: f64) -> Result<(), SpatialPoseV2Error> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteInput)
+    }
+    let v = pv2_norm_f64(val)
+    if v == 0.0f64 {
+        out.push_byte(0x30u8)
+        return .Ok(())
+    }
+    let ax = std.f64.abs(v)
+    if ax < 1.0e-12f64 {
+        out.push_byte(0x30u8)
+        return .Ok(())
+    }
+    if v < 0.0f64 {
+        out.push_byte(0x2du8)
+    }
+    if ax >= 1.0e-6f64 && ax <= 9.0e12f64 {
+        let scaled = std.f64.round(ax * 1000000.0f64).to_u64()
+        out.push_u64(scaled / 1000000u64)
+        pv2_push_frac6_trimmed(mut out, scaled % 1000000u64)
+        return .Ok(())
+    }
+    let exp = 0i64
+    let m = ax
+    while m >= 10.0f64 && exp < 400i64 {
+        m /= 10.0f64
+        exp += 1i64
+    }
+    while m < 1.0f64 && exp > -400i64 {
+        m *= 10.0f64
+        exp -= 1i64
+    }
+    let scaled_m = std.f64.round(m * 1000000.0f64).to_u64()
+    if scaled_m >= 10000000u64 {
+        scaled_m /= 10u64
+        exp += 1i64
+    }
+    out.push_u64(scaled_m / 1000000u64)
+    pv2_push_frac6_trimmed(mut out, scaled_m % 1000000u64)
+    if exp >= 0i64 {
+        out.push_str("e+")
+        out.push_u64(exp.to_u64())
+    } else {
+        out.push_str("e-")
+        out.push_u64((-exp).to_u64())
+    }
+    .Ok(())
+}
+
+priv fn pv2_canonical_report_bytes(
+    label: str,
+    camera_count: u64,
+    track_count: u64,
+    observation_count: u64,
+    overall_rms_reproj_px: f64,
+    overall_max_reproj_px: f64,
+    overall_inlier_ratio: f64,
+    outlier_camera_count: u64,
+    degenerate_pair_count: u64,
+    colocated_pair_count: u64,
+    near_parallel_pair_count: u64,
+    dead_camera_count: u64,
+    passed: bool,
+    camera_audits: [CameraReprojAudit],
+    baseline_pairs: [BaselinePairAudit],
+    coverage: FrustumCoverageSummaryV2,
+) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    pv2_push_lp_str(mut buf, POSE_V2_SCHEMA_VERSION)
+    pv2_push_lp_str(mut buf, label)
+    pv2_push_u64_be(mut buf, camera_count)
+    pv2_push_u64_be(mut buf, track_count)
+    pv2_push_u64_be(mut buf, observation_count)
+    pv2_push_f64_be(mut buf, overall_rms_reproj_px)
+    pv2_push_f64_be(mut buf, overall_max_reproj_px)
+    pv2_push_f64_be(mut buf, overall_inlier_ratio)
+    pv2_push_u64_be(mut buf, outlier_camera_count)
+    pv2_push_u64_be(mut buf, degenerate_pair_count)
+    pv2_push_u64_be(mut buf, colocated_pair_count)
+    pv2_push_u64_be(mut buf, near_parallel_pair_count)
+    pv2_push_u64_be(mut buf, dead_camera_count)
+    buf.push(if passed { 1u8 } else { 0u8 })
+    pv2_push_u64_be(mut buf, camera_audits.len())
+    for i in 0u64..camera_audits.len() {
+        let ca = camera_audits[i]
+        pv2_push_u64_be(mut buf, ca.camera_index)
+        pv2_push_lp_str(mut buf, ca.camera_id)
+        pv2_push_u64_be(mut buf, ca.observation_count)
+        pv2_push_u64_be(mut buf, ca.inlier_count)
+        pv2_push_u64_be(mut buf, ca.outlier_count)
+        pv2_push_f64_be(mut buf, ca.rms_reproj_px)
+        pv2_push_f64_be(mut buf, ca.max_reproj_px)
+        pv2_push_f64_be(mut buf, ca.inlier_ratio)
+        buf.push(if ca.outlier_flagged { 1u8 } else { 0u8 })
+        pv2_push_u64_be(mut buf, ca.visible_track_count)
+        buf.push(if ca.dead_camera { 1u8 } else { 0u8 })
+    }
+    pv2_push_u64_be(mut buf, baseline_pairs.len())
+    for i in 0u64..baseline_pairs.len() {
+        let bp = baseline_pairs[i]
+        pv2_push_u64_be(mut buf, bp.camera_a)
+        pv2_push_u64_be(mut buf, bp.camera_b)
+        pv2_push_f64_be(mut buf, bp.baseline_m)
+        pv2_push_f64_be(mut buf, bp.optical_axis_angle_rad)
+        pv2_push_f64_be(mut buf, bp.min_shared_ray_angle_rad)
+        pv2_push_u64_be(mut buf, bp.shared_track_count)
+        buf.push(if bp.colocated { 1u8 } else { 0u8 })
+        buf.push(if bp.near_parallel { 1u8 } else { 0u8 })
+        buf.push(if bp.degenerate { 1u8 } else { 0u8 })
+    }
+    pv2_push_u64_be(mut buf, coverage.camera_count)
+    pv2_push_u64_be(mut buf, coverage.track_count)
+    pv2_push_u64_be(mut buf, coverage.min_visible_tracks_per_camera)
+    pv2_push_u64_be(mut buf, coverage.max_visible_tracks_per_camera)
+    pv2_push_f64_be(mut buf, coverage.mean_visible_tracks_per_camera)
+    pv2_push_u64_be(mut buf, coverage.dead_camera_count)
+    pv2_push_u64_be(mut buf, coverage.covered_tracks)
+    pv2_push_u64_be(mut buf, coverage.multi_view_tracks)
+    pv2_push_f64_be(mut buf, coverage.track_coverage_ratio)
+    pv2_push_f64_be(mut buf, coverage.multi_view_ratio)
+    pv2_push_u64_be(mut buf, coverage.camera_visible_counts.len())
+    for i in 0u64..coverage.camera_visible_counts.len() {
+        pv2_push_u64_be(mut buf, coverage.camera_visible_counts[i])
+    }
+    pv2_push_u64_be(mut buf, coverage.track_visible_counts.len())
+    for i in 0u64..coverage.track_visible_counts.len() {
+        pv2_push_u64_be(mut buf, coverage.track_visible_counts[i])
+    }
+    move buf
+}
+
+priv fn pv2_validate_inputs(
+    label: str,
+    cameras: [PoseV2Camera],
+    tracks: [PoseV2Track],
+    observations: [PoseV2Observation],
+    limits: PoseV2Limits,
+) -> Result<(Vec<FrustumView>, Vec<Vec3>), SpatialPoseV2Error> {
+    PoseV2Limits.validate(limits)?
+    pv2_validate_label(label, limits.max_label_bytes)?
+    let cam_count = cameras.len()
+    let trk_count = tracks.len()
+    let obs_count = observations.len()
+    if cam_count == 0u64 || trk_count == 0u64 || obs_count == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if cam_count > limits.max_cameras || trk_count > limits.max_tracks || obs_count > limits.max_observations {
+        return .Err(.LimitExceeded)
+    }
+    let views: Vec<FrustumView> = Vec.with_capacity<FrustumView>(cam_count)
+    let cam_ids: Vec<str> = Vec.with_capacity<str>(cam_count)
+    for ci in 0u64..cam_count {
+        pv2_validate_label(cameras[ci].camera_id, limits.max_label_bytes)?
+        let fv = match FrustumView.new(
+            cameras[ci].pose,
+            cameras[ci].intrinsics,
+            cameras[ci].near,
+            cameras[ci].far,
+        ) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(SpatialPoseV2Error.from_pose_error(e)),
+        }
+        views.push(fv)
+        cam_ids.push(cameras[ci].camera_id.clone())
+    }
+    if pv2_has_duplicate_str(mut cam_ids) {
+        return .Err(.DuplicateCameraId)
+    }
+    let points: Vec<Vec3> = Vec.with_capacity<Vec3>(trk_count)
+    let trk_ids: Vec<str> = Vec.with_capacity<str>(trk_count)
+    for ti in 0u64..trk_count {
+        pv2_validate_label(tracks[ti].track_id, limits.max_label_bytes)?
+        if !Vec3.is_finite(tracks[ti].point_world) {
+            return .Err(.NonFiniteInput)
+        }
+        points.push(tracks[ti].point_world)
+        trk_ids.push(tracks[ti].track_id.clone())
+    }
+    if pv2_has_duplicate_str(mut trk_ids) {
+        return .Err(.DuplicateTrackId)
+    }
+    let obs_keys: Vec<u64> = Vec.with_capacity<u64>(obs_count)
+    for oi in 0u64..obs_count {
+        let obs = observations[oi]
+        if obs.camera_index >= cam_count {
+            return .Err(.UnknownCameraIndex)
+        }
+        if obs.track_index >= trk_count {
+            return .Err(.UnknownTrackIndex)
+        }
+        if !Pixel.is_finite(obs.observed) {
+            return .Err(.NonFiniteInput)
+        }
+        obs_keys.push((obs.camera_index << 32u64) | obs.track_index)
+    }
+    pv2_sort_u64(mut obs_keys)
+    for oi in 1u64..obs_count {
+        if obs_keys[oi] == obs_keys[oi - 1u64] {
+            return .Err(.DuplicateObservation)
+        }
+    }
+    .Ok((move views, move points))
+}
+
+pub fn audit_multiview_pose_v2(
+    label: str,
+    cameras: Vec<PoseV2Camera>,
+    tracks: Vec<PoseV2Track>,
+    observations: Vec<PoseV2Observation>,
+    limits: PoseV2Limits,
+) -> Result<MultiViewPoseV2Report, SpatialPoseV2Error> {
+    let (views, points) = pv2_validate_inputs(label, cameras, tracks, observations, limits)?
+    let cam_count = cameras.len()
+    let trk_count = tracks.len()
+    let obs_count = observations.len()
+
+    let cam_obs_count: Vec<u64> = Vec.with_capacity<u64>(cam_count)
+    let cam_inlier_count: Vec<u64> = Vec.with_capacity<u64>(cam_count)
+    let cam_err_sq_sum: Vec<f64> = Vec.with_capacity<f64>(cam_count)
+    let cam_max_err: Vec<f64> = Vec.with_capacity<f64>(cam_count)
+    let cam_vis_count: Vec<u64> = Vec.with_capacity<u64>(cam_count)
+    let cam_centers: Vec<Vec3> = Vec.with_capacity<Vec3>(cam_count)
+    let cam_forwards: Vec<Vec3> = Vec.with_capacity<Vec3>(cam_count)
+    for ci in 0u64..cam_count {
+        cam_obs_count.push(0u64)
+        cam_inlier_count.push(0u64)
+        cam_err_sq_sum.push(0.0f64)
+        cam_max_err.push(0.0f64)
+        cam_vis_count.push(0u64)
+        cam_centers.push(SE3Pose.camera_center_world(views[ci].pose))
+        let r = views[ci].pose.rot_wc
+        let fwd = match Vec3.normalize(Vec3.new(r.m20, r.m21, r.m22)) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(SpatialPoseV2Error.from_pose_error(e)),
+        }
+        cam_forwards.push(fwd)
+    }
+
+    let total_err_sq = 0.0f64
+    let overall_max_err = 0.0f64
+    let total_inliers = 0u64
+    for oi in 0u64..obs_count {
+        let obs = observations[oi]
+        let ci = obs.camera_index
+        let ti = obs.track_index
+        let err = match reprojection_error_px(views[ci].pose, views[ci].intrinsics, points[ti], obs.observed) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(SpatialPoseV2Error.from_pose_error(e)),
+        }
+        let err_sq = err * err
+        if !std.f64.is_finite(err_sq) {
+            return .Err(.NonFiniteInput)
+        }
+        cam_obs_count[ci] = cam_obs_count[ci] + 1u64
+        cam_err_sq_sum[ci] = cam_err_sq_sum[ci] + err_sq
+        total_err_sq = total_err_sq + err_sq
+        if err > cam_max_err[ci] {
+            cam_max_err[ci] = err
+        }
+        if err > overall_max_err {
+            overall_max_err = err
+        }
+        if err <= limits.max_reproj_px {
+            cam_inlier_count[ci] = cam_inlier_count[ci] + 1u64
+            total_inliers = total_inliers + 1u64
+        }
+    }
+    if !std.f64.is_finite(total_err_sq) {
+        return .Err(.NonFiniteInput)
+    }
+
+    let trk_vis_count: Vec<u64> = Vec.with_capacity<u64>(trk_count)
+    let covered_tracks = 0u64
+    let multi_view_tracks = 0u64
+    for ti in 0u64..trk_count {
+        let p = points[ti]
+        let hits = 0u64
+        for ci in 0u64..cam_count {
+            if FrustumView.contains_point(views[ci], p) {
+                hits = hits + 1u64
+                cam_vis_count[ci] = cam_vis_count[ci] + 1u64
+            }
+        }
+        trk_vis_count.push(hits)
+        if hits > 0u64 {
+            covered_tracks = covered_tracks + 1u64
+        }
+        if hits >= limits.min_views_per_track {
+            multi_view_tracks = multi_view_tracks + 1u64
+        }
+    }
+
+    let min_vis_cam = cam_vis_count[0u64]
+    let max_vis_cam = cam_vis_count[0u64]
+    let total_vis_cam = 0u64
+    let dead_camera_count = 0u64
+    let outlier_camera_count = 0u64
+    let camera_audits: Vec<CameraReprojAudit> = Vec.with_capacity<CameraReprojAudit>(cam_count)
+    for ci in 0u64..cam_count {
+        let n_obs = cam_obs_count[ci]
+        let n_inl = cam_inlier_count[ci]
+        let rms = if n_obs > 0u64 {
+            pv2_norm_f64(std.f64.sqrt(cam_err_sq_sum[ci] / n_obs.to_f64()))
+        } else {
+            0.0f64
+        }
+        let max_px = pv2_norm_f64(cam_max_err[ci])
+        let ratio = if n_obs > 0u64 {
+            pv2_norm_f64(n_inl.to_f64() / n_obs.to_f64())
+        } else {
+            0.0f64
+        }
+        let outlier_flagged = n_obs > 0u64 && (max_px > limits.max_reproj_px || ratio < limits.min_inlier_ratio)
+        if outlier_flagged {
+            outlier_camera_count = outlier_camera_count + 1u64
+        }
+        let vis = cam_vis_count[ci]
+        let dead = vis == 0u64 || vis < limits.min_visible_tracks_per_camera
+        if dead {
+            dead_camera_count = dead_camera_count + 1u64
+        }
+        if vis < min_vis_cam {
+            min_vis_cam = vis
+        }
+        if vis > max_vis_cam {
+            max_vis_cam = vis
+        }
+        total_vis_cam = total_vis_cam + vis
+        camera_audits.push(CameraReprojAudit {
+            camera_index: ci,
+            camera_id: cameras[ci].camera_id.clone(),
+            observation_count: n_obs,
+            inlier_count: n_inl,
+            outlier_count: n_obs - n_inl,
+            rms_reproj_px: rms,
+            max_reproj_px: max_px,
+            inlier_ratio: ratio,
+            outlier_flagged: outlier_flagged,
+            visible_track_count: vis,
+            dead_camera: dead,
+        })
+    }
+
+    let baseline_pairs: Vec<BaselinePairAudit> = []
+    let degenerate_pair_count = 0u64
+    let colocated_pair_count = 0u64
+    let near_parallel_pair_count = 0u64
+    for a in 0u64..cam_count {
+        for b in (a + 1u64)..cam_count {
+            let ca = cam_centers[a]
+            let cb = cam_centers[b]
+            let baseline_m = pv2_norm_f64(Vec3.length(Vec3.sub(cb, ca)))
+            let optical_angle = pv2_angle_between_unit(cam_forwards[a], cam_forwards[b])
+            let shared = 0u64
+            let min_ray_angle = PV2_PI_F64
+            for ti in 0u64..trk_count {
+                let p = points[ti]
+                if FrustumView.contains_point(views[a], p) && FrustumView.contains_point(views[b], p) {
+                    shared = shared + 1u64
+                    let da_res = Vec3.normalize(Vec3.sub(p, ca))
+                    let db_res = Vec3.normalize(Vec3.sub(p, cb))
+                    let ang = match (da_res, db_res) {
+                        (.Ok(da), .Ok(db)) => pv2_angle_between_unit(da, db),
+                        _ => 0.0f64,
+                    }
+                    if ang < min_ray_angle {
+                        min_ray_angle = ang
+                    }
+                }
+            }
+            let min_shared = if shared > 0u64 { pv2_norm_f64(min_ray_angle) } else { 0.0f64 }
+            let colocated = baseline_m < limits.min_baseline_m
+            let near_parallel = shared > 0u64 && min_shared < limits.min_parallax_rad
+            let degenerate = colocated || near_parallel
+            if colocated {
+                colocated_pair_count = colocated_pair_count + 1u64
+            }
+            if near_parallel {
+                near_parallel_pair_count = near_parallel_pair_count + 1u64
+            }
+            if degenerate {
+                degenerate_pair_count = degenerate_pair_count + 1u64
+            }
+            baseline_pairs.push(BaselinePairAudit {
+                camera_a: a,
+                camera_b: b,
+                baseline_m: baseline_m,
+                optical_axis_angle_rad: optical_angle,
+                min_shared_ray_angle_rad: min_shared,
+                shared_track_count: shared,
+                colocated: colocated,
+                near_parallel: near_parallel,
+                degenerate: degenerate,
+            })
+        }
+    }
+
+    let overall_rms = pv2_norm_f64(std.f64.sqrt(total_err_sq / obs_count.to_f64()))
+    let overall_max = pv2_norm_f64(overall_max_err)
+    let overall_inlier_ratio = pv2_norm_f64(total_inliers.to_f64() / obs_count.to_f64())
+    let mean_vis_cam = pv2_norm_f64(total_vis_cam.to_f64() / cam_count.to_f64())
+    let cov_ratio = pv2_norm_f64(covered_tracks.to_f64() / trk_count.to_f64())
+    let mv_ratio = pv2_norm_f64(multi_view_tracks.to_f64() / trk_count.to_f64())
+    let passed = outlier_camera_count == 0u64
+        && degenerate_pair_count == 0u64
+        && dead_camera_count == 0u64
+        && overall_max <= limits.max_reproj_px
+        && overall_inlier_ratio >= limits.min_inlier_ratio
+
+    let coverage = FrustumCoverageSummaryV2 {
+        camera_count: cam_count,
+        track_count: trk_count,
+        min_visible_tracks_per_camera: min_vis_cam,
+        max_visible_tracks_per_camera: max_vis_cam,
+        mean_visible_tracks_per_camera: mean_vis_cam,
+        dead_camera_count: dead_camera_count,
+        covered_tracks: covered_tracks,
+        multi_view_tracks: multi_view_tracks,
+        track_coverage_ratio: cov_ratio,
+        multi_view_ratio: mv_ratio,
+        camera_visible_counts: move cam_vis_count,
+        track_visible_counts: move trk_vis_count,
+    }
+    let canon = pv2_canonical_report_bytes(
+        label,
+        cam_count,
+        trk_count,
+        obs_count,
+        overall_rms,
+        overall_max,
+        overall_inlier_ratio,
+        outlier_camera_count,
+        degenerate_pair_count,
+        colocated_pair_count,
+        near_parallel_pair_count,
+        dead_camera_count,
+        passed,
+        camera_audits,
+        baseline_pairs,
+        coverage,
+    )
+    let digest_sha256 = std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(canon)))
+    let digest_fnv1a64 = pv2_fnv1a64_bytes(canon)
+
+    .Ok(MultiViewPoseV2Report {
+        schema: POSE_V2_SCHEMA_VERSION,
+        label: label.clone(),
+        camera_count: cam_count,
+        track_count: trk_count,
+        observation_count: obs_count,
+        overall_rms_reproj_px: overall_rms,
+        overall_max_reproj_px: overall_max,
+        overall_inlier_ratio: overall_inlier_ratio,
+        outlier_camera_count: outlier_camera_count,
+        degenerate_pair_count: degenerate_pair_count,
+        colocated_pair_count: colocated_pair_count,
+        near_parallel_pair_count: near_parallel_pair_count,
+        dead_camera_count: dead_camera_count,
+        passed: passed,
+        camera_audits: move camera_audits,
+        baseline_pairs: move baseline_pairs,
+        coverage: move coverage,
+        digest_sha256: digest_sha256,
+        digest_fnv1a64: digest_fnv1a64,
+    })
+}
+
+priv fn pv2_validate_report_for_json(report: MultiViewPoseV2Report) -> Result<(), SpatialPoseV2Error> {
+    if !pv2_str_eq(report.schema, POSE_V2_SCHEMA_VERSION) {
+        return .Err(.InvalidLabel)
+    }
+    if !pv2_is_lower_hex64(report.digest_sha256) {
+        return .Err(.InvalidDigest)
+    }
+    pv2_validate_label(report.label, MAX_V2_LABEL_BYTES_HARD)?
+    if report.camera_audits.len() > DEFAULT_V2_MAX_CAMERAS
+        || report.baseline_pairs.len() > MAX_V2_BASELINE_PAIRS_HARD
+        || report.coverage.camera_visible_counts.len() > DEFAULT_V2_MAX_CAMERAS
+        || report.coverage.track_visible_counts.len() > MAX_AUDIT_POINTS
+    {
+        return .Err(.LimitExceeded)
+    }
+    if !std.f64.is_finite(report.overall_rms_reproj_px)
+        || !std.f64.is_finite(report.overall_max_reproj_px)
+        || !std.f64.is_finite(report.overall_inlier_ratio)
+        || !std.f64.is_finite(report.coverage.mean_visible_tracks_per_camera)
+        || !std.f64.is_finite(report.coverage.track_coverage_ratio)
+        || !std.f64.is_finite(report.coverage.multi_view_ratio)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    for i in 0u64..report.camera_audits.len() {
+        let ca = report.camera_audits[i]
+        pv2_validate_label(ca.camera_id, MAX_V2_LABEL_BYTES_HARD)?
+        if !std.f64.is_finite(ca.rms_reproj_px)
+            || !std.f64.is_finite(ca.max_reproj_px)
+            || !std.f64.is_finite(ca.inlier_ratio)
+        {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    for i in 0u64..report.baseline_pairs.len() {
+        let bp = report.baseline_pairs[i]
+        if !std.f64.is_finite(bp.baseline_m)
+            || !std.f64.is_finite(bp.optical_axis_angle_rad)
+            || !std.f64.is_finite(bp.min_shared_ray_angle_rad)
+        {
+            return .Err(.NonFiniteInput)
+        }
+    }
+    .Ok(())
+}
+
+pub fn render_pose_v2_receipt_json(report: MultiViewPoseV2Report) -> Result<str, SpatialPoseV2Error> {
+    pv2_validate_report_for_json(report)?
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":")
+    pv2_push_json_str_strict(mut out, report.schema)
+    out.push_str(",\"label\":")
+    pv2_push_json_str_strict(mut out, report.label)
+    out.push_str(",\"digest_sha256\":")
+    pv2_push_json_str_strict(mut out, report.digest_sha256)
+    out.push_str(",\"digest_fnv1a64\":")
+    pv2_push_json_str_strict(mut out, pv2_u64_to_hex16(report.digest_fnv1a64))
+    out.push_str(",\"passed\":")
+    out.push_str(if report.passed { "true" } else { "false" })
+    out.push_str(",\"camera_count\":")
+    out.push_u64(report.camera_count)
+    out.push_str(",\"track_count\":")
+    out.push_u64(report.track_count)
+    out.push_str(",\"observation_count\":")
+    out.push_u64(report.observation_count)
+    out.push_str(",\"overall_rms_reproj_px\":")
+    pv2_push_f64_json(mut out, report.overall_rms_reproj_px)?
+    out.push_str(",\"overall_max_reproj_px\":")
+    pv2_push_f64_json(mut out, report.overall_max_reproj_px)?
+    out.push_str(",\"overall_inlier_ratio\":")
+    pv2_push_f64_json(mut out, report.overall_inlier_ratio)?
+    out.push_str(",\"outlier_camera_count\":")
+    out.push_u64(report.outlier_camera_count)
+    out.push_str(",\"degenerate_pair_count\":")
+    out.push_u64(report.degenerate_pair_count)
+    out.push_str(",\"colocated_pair_count\":")
+    out.push_u64(report.colocated_pair_count)
+    out.push_str(",\"near_parallel_pair_count\":")
+    out.push_u64(report.near_parallel_pair_count)
+    out.push_str(",\"dead_camera_count\":")
+    out.push_u64(report.dead_camera_count)
+    out.push_str(",\"cameras\":[")
+    for i in 0u64..report.camera_audits.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        let ca = report.camera_audits[i]
+        out.push_str("{\"camera_index\":")
+        out.push_u64(ca.camera_index)
+        out.push_str(",\"camera_id\":")
+        pv2_push_json_str_strict(mut out, ca.camera_id)
+        out.push_str(",\"observation_count\":")
+        out.push_u64(ca.observation_count)
+        out.push_str(",\"inlier_count\":")
+        out.push_u64(ca.inlier_count)
+        out.push_str(",\"outlier_count\":")
+        out.push_u64(ca.outlier_count)
+        out.push_str(",\"rms_reproj_px\":")
+        pv2_push_f64_json(mut out, ca.rms_reproj_px)?
+        out.push_str(",\"max_reproj_px\":")
+        pv2_push_f64_json(mut out, ca.max_reproj_px)?
+        out.push_str(",\"inlier_ratio\":")
+        pv2_push_f64_json(mut out, ca.inlier_ratio)?
+        out.push_str(",\"outlier_flagged\":")
+        out.push_str(if ca.outlier_flagged { "true" } else { "false" })
+        out.push_str(",\"visible_track_count\":")
+        out.push_u64(ca.visible_track_count)
+        out.push_str(",\"dead_camera\":")
+        out.push_str(if ca.dead_camera { "true" } else { "false" })
+        out.push_byte(0x7du8)
+    }
+    out.push_str("],\"baseline_pairs\":[")
+    for i in 0u64..report.baseline_pairs.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        let bp = report.baseline_pairs[i]
+        out.push_str("{\"camera_a\":")
+        out.push_u64(bp.camera_a)
+        out.push_str(",\"camera_b\":")
+        out.push_u64(bp.camera_b)
+        out.push_str(",\"baseline_m\":")
+        pv2_push_f64_json(mut out, bp.baseline_m)?
+        out.push_str(",\"optical_axis_angle_rad\":")
+        pv2_push_f64_json(mut out, bp.optical_axis_angle_rad)?
+        out.push_str(",\"min_shared_ray_angle_rad\":")
+        pv2_push_f64_json(mut out, bp.min_shared_ray_angle_rad)?
+        out.push_str(",\"shared_track_count\":")
+        out.push_u64(bp.shared_track_count)
+        out.push_str(",\"colocated\":")
+        out.push_str(if bp.colocated { "true" } else { "false" })
+        out.push_str(",\"near_parallel\":")
+        out.push_str(if bp.near_parallel { "true" } else { "false" })
+        out.push_str(",\"degenerate\":")
+        out.push_str(if bp.degenerate { "true" } else { "false" })
+        out.push_byte(0x7du8)
+    }
+    out.push_str("],\"coverage\":{\"camera_count\":")
+    out.push_u64(report.coverage.camera_count)
+    out.push_str(",\"track_count\":")
+    out.push_u64(report.coverage.track_count)
+    out.push_str(",\"min_visible_tracks_per_camera\":")
+    out.push_u64(report.coverage.min_visible_tracks_per_camera)
+    out.push_str(",\"max_visible_tracks_per_camera\":")
+    out.push_u64(report.coverage.max_visible_tracks_per_camera)
+    out.push_str(",\"mean_visible_tracks_per_camera\":")
+    pv2_push_f64_json(mut out, report.coverage.mean_visible_tracks_per_camera)?
+    out.push_str(",\"dead_camera_count\":")
+    out.push_u64(report.coverage.dead_camera_count)
+    out.push_str(",\"covered_tracks\":")
+    out.push_u64(report.coverage.covered_tracks)
+    out.push_str(",\"multi_view_tracks\":")
+    out.push_u64(report.coverage.multi_view_tracks)
+    out.push_str(",\"track_coverage_ratio\":")
+    pv2_push_f64_json(mut out, report.coverage.track_coverage_ratio)?
+    out.push_str(",\"multi_view_ratio\":")
+    pv2_push_f64_json(mut out, report.coverage.multi_view_ratio)?
+    out.push_str(",\"camera_visible_counts\":[")
+    for i in 0u64..report.coverage.camera_visible_counts.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        out.push_u64(report.coverage.camera_visible_counts[i])
+    }
+    out.push_str("],\"track_visible_counts\":[")
+    for i in 0u64..report.coverage.track_visible_counts.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        out.push_u64(report.coverage.track_visible_counts[i])
+    }
+    out.push_str("]}}")
+    pv2_bytes_to_str(out)
+}

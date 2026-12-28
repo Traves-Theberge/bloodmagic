@@ -1,0 +1,112 @@
+namespace bm_survey_pair
+
+/// Metadata provided by the operator. A scene ID is reserved for an
+/// identified Sentinel TCI asset. Leave it empty for a local file.
+pub struct Label {
+    pub date:str
+    pub unit:u32=0
+    pub scene:str=""
+}
+
+/// The exact slice needed from one file in the original input order.
+/// Keep the ticket with an asynchronous read. A replacement window
+/// invalidates replies belonging to the previous comparison.
+@derive(Copy,Eq,Show)
+pub struct BlockRequest {
+    pub index:u64
+    pub span:bm_geotiff.Span
+    priv window:u64
+    priv block:u64
+}
+
+struct IndexedFile {
+    header:bm_geotiff.Raster
+    prefix:Vec<u8>
+}
+
+struct WindowRead {
+    plan:Registration
+    reader:Option<bm_geotiff.Reader>=.None
+    transfer:u64=0
+    budget:u64
+}
+
+/// A set of GeoTIFF directories and at most one active comparison.
+/// Retain only header bytes, the registered series and one source window.
+/// The caller owns open files, request cancellation and version checks.
+pub struct RasterSet {
+    priv files:Vec<IndexedFile>=[]
+    priv read:Option<WindowRead>=.None
+    priv generation:u64=0
+}
+
+pub fn RasterSet.new() -> RasterSet {RasterSet {}}
+
+pub fn RasterSet.count(s:RasterSet) -> u64 {s.files.len()}
+
+/// Add the beginning of a file with its exact length. The supplied prefix
+/// must include colour tables, directories, offsets and any mask metadata.
+pub fn RasterSet.add(mut s:RasterSet,move prefix:Vec<u8>,length:u64) -> Source fails {bm_geotiff.Issue} {
+    if s.read is .Some(_) || s.count()>=32 || prefix.len()>4194304 {fail bm_geotiff.Issue.Size}
+    if length==0 {fail bm_geotiff.Issue.Bounds}
+    let header=bm_geotiff.raster(prefix,length)?
+    let info=Source.from_raster(header)
+    s.files.push(IndexedFile {header:move header,prefix:move prefix})
+    info
+}
+
+pub fn RasterSet.source(s:RasterSet,i:u64) -> Option<Source> {
+    if i>=s.count() {return .None}
+    .Some(Source.from_raster(s.files[i].header))
+}
+
+/// Pick the most detailed overview that fits. Level zero is also eligible
+/// for small files. A large untiled source can have no preview.
+pub fn RasterSet.preview(s:RasterSet,i:u64,limit:u64=1048576) -> Option<bm_geotiff.Reader> {
+    if i>=s.count() || limit==0 || limit>8388608 {return .None}
+    let file=s.files[i]
+    let n=0u64
+    let level=0u64
+    let w=bm_geotiff.Window {x:0,y:0,width:0,height:0}
+    for k in 0u64..file.header.count() {
+        let shape=file.header.shape(k)?
+        if shape.height==0 || shape.width>limit/shape.height {continue}
+        let area=shape.width*shape.height
+        if area>n {
+            n=area
+            level=k
+            w.width=shape.width
+            w.height=shape.height
+        }
+    }
+    if n==0 {return .None}
+    let .Ok(reader)=try file.header.reader(file.prefix,w,level) else {return .None}
+    if reader.bytes()>16777216 {return .None}
+    .Some(move reader)
+}
+
+/// Drop in-progress windows, keeping the directories for the next crop.
+pub fn RasterSet.cancel(mut s:RasterSet) {s.read=.None}
+
+/// Check all dates, units, reference grids and footprints before requesting
+/// blocks. An invalid replacement leaves the current read unchanged.
+pub fn RasterSet.start(mut s:RasterSet,labels:[Label],base:u64,x:u64,y:u64,n:u64,
+                       confirm:bool=false,epoch:Option<f64>=.None,budget:u64=201326592) fails {Issue} {
+    if labels.len!=s.count() {fail Issue.Count}
+    let inputs:Vec<Survey>=[]
+    for i in 0u64..s.count() {
+        let item=labels[i]
+        if item.scene!="" && Scene.for_id(item.scene) is .None {fail Issue.Source}
+        inputs.push(Survey {source:Source.from_raster(s.files[i].header),date:item.date.clone(),
+                            unit:item.unit,id:item.scene.clone()})
+    }
+    let plan=Registration.plan(move inputs,base,x,y,n,confirm,epoch)?
+    s.generation=s.generation.wrapping_add(1)
+    s.read=.Some(WindowRead {plan:move plan,budget})
+}
+
+/// Number of fully registered dates in the pending comparison.
+pub fn RasterSet.received(s:RasterSet) -> u64 {
+    if s.read is .Some(r) {return r.plan.received()}
+    0
+}

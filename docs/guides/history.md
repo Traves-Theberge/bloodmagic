@@ -161,6 +161,33 @@ To recognise a public Sentinel-2 colour scene, pass its full URL to `Scene.for_u
 
 For remote data, call `raster(prefix, length)`, then `reader(prefix, job.window)`. Each `Reader.next()` gives a byte offset and length. Read exactly that span, verify the response against the same object version and pass its start and bytes to `Reader.accept`. `Reader.finish` yields the same pixels as a local read. Bound each request to the advertised span. One window can use at most 8,388,608 pixels, 65,536 blocks, 64 MiB per block and 256 MiB of block work.
 
+### Reuse a set of directory prefixes
+
+[RasterSet](../api/bm_survey_pair.html) keeps the directories across crops and opens one full-resolution source window at a time. Use this path for a local file picker, a range-capable object store or a native host with its own cache. The caller keeps the file handles. Load the first 64 KiB of each file, or the full file if smaller. If a directory needs more bytes, extend the prefix up to 4 MiB. Pass the exact file size to `add`. Keep the labels and input handles in the same order.
+
+```blood
+fn index_pair(move first:Vec<u8>,length_a:u64,move second:Vec<u8>,length_b:u64)
+        -> bm_survey_pair.RasterSet fails {bm_geotiff.Issue} {
+    let index=bm_survey_pair.RasterSet.new()
+    let _=index.add(move first,length_a)?
+    let _=index.add(move second,length_b)?
+    move index
+}
+
+fn start_crop(mut index:bm_survey_pair.RasterSet,x:u64,y:u64,side:u64)
+        fails {bm_survey_pair.Issue} {
+    let labels=[bm_survey_pair.Label {date:"2024-02"},bm_survey_pair.Label {date:"2024-09-16"}]
+    index.start(labels,0,x,y,side)?
+}
+```
+
+- `source(i)` gives the size, coordinate system and reference eligibility. `preview(i)` offers a small overview for positioning if one fits. All measured samples come from level zero.
+- Call `index.next()` after starting the crop and again after accepting each block. It processes any data already in memory. For a returned request, read `request.span.length` bytes from `request.span.start` in the original file at `request.index`. Keep the request alongside the bytes and call `index.accept(request,bytes)`. Verify the length and object version at the transport boundary.
+- When `next()` returns `None`, call `index.finish()` to get the checked series. Every date needs common coverage with the reference survey. The default budget allows 64 MiB of sample blocks per date and 192 MiB for the series.
+- A valid replacement crop or `cancel()` invalidates pending requests. Cancel outstanding transfers in the host as well. A short block can be retried on the same request. A failed result cannot replace the visible series.
+
+`bm_history_view.lake_powell()` returns the three scene IDs, dates and addresses in the [Lake Powell example](#try-an-external-archive). Let the user review the sources before reading them. Supply their IDs as `Label.scene` and set the series title to `Lake Powell`. For the documented window, **Play tour** compares the three dates and marks a bank along row 495. Other windows retain the general survey tour.
+
 ### Register dated plans
 
 [`bm_plan_history`](../api/bm_plan_history.html) accepts plain or gzipped [Blueprint Studio exports](blueprints.md#export-and-reopen). Use a common project origin and axes, calibrate every sheet and check the floor names across files. The last argument to `plan` records this confirmation. The library cannot infer it from two unrelated drawings.
@@ -240,6 +267,12 @@ Route board events as for `Station` above. This example uses targets 200 through
 - **Play tour** or **T** starts the walkthrough. The dome visits the 26 surveys after the baseline. The Sentinel tour compares strict and standard coverage. A local series uses its own pair and probe. Space pauses, Left and Right step, and Escape restores the prior view. Use `widget.end_tour(false)` to keep the current view.
 - Outside a tour, **1**, **2** and **3** select Wipe, Change or B alone. **P** switches between orbit and plan on terrain, or toggles snow labels on classified imagery. **C** toggles contours, **R** toggles the section line and **Q** switches the scene mask. **I** opens measurements on small screens.
 - Drag across the row profile or use the arrow keys on the map to move the probe. Shift increases the step to ten samples. Tab to a threshold or divider to adjust it with arrows. Brackets move B through time. Hold Shift to move A. Date playback requires three or more observations.
+
+### Restore a shared view
+
+The workbenches also accept links from the hosted examples. Parse the query with `bm_history_view.Address.parse(text)`. Its `example` field selects the dome, Sentinel, Cascade or the local import panel. Load that dataset first, then call `widget.model.restore_link(address)` before drawing. Use `widget.model.query()` to copy the resulting selection. For example, [this camera link](../web_history_studio/?mode=2&a=2025-07-24&b=2025-10-09&tag=CAM-202&separate=1) retains the tag across two construction stages.
+
+A shared link stores the comparison, sample or placement, view and applicable display controls. Orbit and magnification stay with the local viewer. An imported survey or plan always yields `?mode=3`. It keeps its files, locations, labels, dates and external addresses private.
 
 ### Export the active comparison
 

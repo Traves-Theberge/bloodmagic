@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_pose
+
+priv fn pv2t_approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn pv2t_contains(haystack: str, needle: str) -> bool {
+    let h = haystack.len()
+    let n = needle.len()
+    if n == 0u64 {
+        return true
+    }
+    if n > h {
+        return false
+    }
+    for i in 0u64..(h - n + 1u64) {
+        let matched = true
+        for j in 0u64..n {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pv2t_k() -> PinholeIntrinsics {
+    match PinholeIntrinsics.new(500.0f64, 500.0f64, 320.0f64, 240.0f64, 640u64, 480u64) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            PinholeIntrinsics { fx: 1.0f64, fy: 1.0f64, cx: 0.0f64, cy: 0.0f64, width: 1u64, height: 1u64 }
+        }
+    }
+}
+
+priv fn pv2t_look_at(eye: Vec3, target: Vec3) -> SE3Pose {
+    match SE3Pose.look_at(eye, target, Vec3.new(0.0f64, 1.0f64, 0.0f64)) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            SE3Pose.identity()
+        }
+    }
+}
+
+priv fn pv2t_cam(id: str, eye: Vec3, target: Vec3, k: PinholeIntrinsics) -> PoseV2Camera {
+    match PoseV2Camera.new(id, pv2t_look_at(eye, target), k, 0.1f64, 50.0f64) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            PoseV2Camera {
+                camera_id: "fallback",
+                pose: SE3Pose.identity(),
+                intrinsics: k,
+                near: 0.1f64,
+                far: 50.0f64,
+            }
+        }
+    }
+}
+
+priv fn pv2t_proj(cam: PoseV2Camera, pt: Vec3) -> Pixel {
+    match SE3Pose.project(cam.pose, cam.intrinsics, pt) {
+        .Ok(px) => px,
+        .Err(_) => {
+            assert false
+            Pixel.new(0.0f64, 0.0f64)
+        }
+    }
+}
+
+priv fn pv2t_build_clean_rig() -> (Vec<PoseV2Camera>, Vec<PoseV2Track>, Vec<PoseV2Observation>) {
+    let k = pv2t_k()
+    let c0 = pv2t_cam("cam-0", Vec3.new(-2.0f64, 0.5f64, 4.0f64), Vec3.zero(), k)
+    let c1 = pv2t_cam("cam-1", Vec3.new(0.0f64, 0.8f64, 4.5f64), Vec3.zero(), k)
+    let c2 = pv2t_cam("cam-2", Vec3.new(2.0f64, 0.5f64, 4.0f64), Vec3.zero(), k)
+    let p0 = Vec3.zero()
+    let p1 = Vec3.new(0.4f64, -0.3f64, -0.2f64)
+    let obs: Vec<PoseV2Observation> = [
+        PoseV2Observation { camera_index: 0u64, track_index: 0u64, observed: pv2t_proj(c0, p0) },
+        PoseV2Observation { camera_index: 0u64, track_index: 1u64, observed: pv2t_proj(c0, p1) },
+        PoseV2Observation { camera_index: 1u64, track_index: 0u64, observed: pv2t_proj(c1, p0) },
+        PoseV2Observation { camera_index: 1u64, track_index: 1u64, observed: pv2t_proj(c1, p1) },
+        PoseV2Observation { camera_index: 2u64, track_index: 0u64, observed: pv2t_proj(c2, p0) },
+        PoseV2Observation { camera_index: 2u64, track_index: 1u64, observed: pv2t_proj(c2, p1) },
+    ]
+    let cams: Vec<PoseV2Camera> = [move c0, move c1, move c2]
+    let tracks: Vec<PoseV2Track> = [
+        PoseV2Track { track_id: "trk-0", point_world: p0 },
+        PoseV2Track { track_id: "trk-1", point_world: p1 },
+    ]
+    (move cams, move tracks, move obs)
+}
+
+test "1. Clean multi-view rig passes reprojection, baseline, and coverage audit" {
+    let (cams, tracks, obs) = pv2t_build_clean_rig()
+    let report = match audit_multiview_pose_v2("clean-rig", cams, tracks, obs, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert report.passed
+    assert report.camera_count == 3u64
+    assert report.track_count == 2u64
+    assert report.observation_count == 6u64
+    assert report.outlier_camera_count == 0u64
+    assert report.degenerate_pair_count == 0u64
+    assert report.dead_camera_count == 0u64
+    assert report.overall_rms_reproj_px < 1.0e-8f64
+    assert report.overall_max_reproj_px < 1.0e-8f64
+    assert pv2t_approx(report.overall_inlier_ratio, 1.0f64, 1.0e-12f64)
+    assert report.baseline_pairs.len() == 3u64
+    assert report.coverage.min_visible_tracks_per_camera == 2u64
+    assert report.coverage.max_visible_tracks_per_camera == 2u64
+    assert pv2t_approx(report.coverage.mean_visible_tracks_per_camera, 2.0f64, 1.0e-12f64)
+    assert pv2t_approx(report.coverage.track_coverage_ratio, 1.0f64, 1.0e-12f64)
+    assert pv2t_approx(report.coverage.multi_view_ratio, 1.0f64, 1.0e-12f64)
+    assert report.digest_sha256.len() == 64u64
+}
+
+test "2. Outlier reprojection flags camera and fails overall audit" {
+    let k = pv2t_k()
+    let c0 = pv2t_cam("cam-0", Vec3.new(-2.0f64, 0.0f64, 4.0f64), Vec3.zero(), k)
+    let c1 = pv2t_cam("cam-1", Vec3.new(2.0f64, 0.0f64, 4.0f64), Vec3.zero(), k)
+    let p0 = Vec3.zero()
+    let p1 = Vec3.new(0.2f64, 0.3f64, 0.0f64)
+    let px1_bad = pv2t_proj(c1, p1)
+    let obs: Vec<PoseV2Observation> = [
+        PoseV2Observation { camera_index: 0u64, track_index: 0u64, observed: pv2t_proj(c0, p0) },
+        PoseV2Observation { camera_index: 0u64, track_index: 1u64, observed: pv2t_proj(c0, p1) },
+        PoseV2Observation { camera_index: 1u64, track_index: 0u64, observed: pv2t_proj(c1, p0) },
+        PoseV2Observation {
+            camera_index: 1u64,
+            track_index: 1u64,
+            observed: Pixel.new(px1_bad.x + 3.0f64, px1_bad.y + 4.0f64),
+        },
+    ]
+    let cams: Vec<PoseV2Camera> = [move c0, move c1]
+    let tracks: Vec<PoseV2Track> = [
+        PoseV2Track { track_id: "trk-0", point_world: p0 },
+        PoseV2Track { track_id: "trk-1", point_world: p1 },
+    ]
+    let report = match audit_multiview_pose_v2("outlier-rig", cams, tracks, obs, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !report.passed
+    assert report.outlier_camera_count == 1u64
+    assert !report.camera_audits[0].outlier_flagged
+    assert report.camera_audits[1].outlier_flagged
+    assert report.camera_audits[1].inlier_count == 1u64
+    assert report.camera_audits[1].outlier_count == 1u64
+    assert pv2t_approx(report.camera_audits[1].inlier_ratio, 0.5f64, 1.0e-12f64)
+    assert pv2t_approx(report.camera_audits[1].max_reproj_px, 5.0f64, 1.0e-10f64)
+    assert pv2t_approx(report.camera_audits[1].rms_reproj_px, std.f64.sqrt(12.5f64), 1.0e-10f64)
+}
+
+test "3. Degenerate baseline (co-located and near-parallel) and dead camera detection" {
+    let k = pv2t_k()
+    let c0 = pv2t_cam("cam-0", Vec3.new(0.0f64, 0.0f64, 5.0f64), Vec3.zero(), k)
+    let c1 = pv2t_cam("cam-1", Vec3.new(0.0001f64, 0.0f64, 5.0f64), Vec3.zero(), k)
+    let c2 = pv2t_cam("cam-2", Vec3.new(0.01f64, 0.0f64, 5.0f64), Vec3.zero(), k)
+    let c3 = pv2t_cam("cam-dead", Vec3.new(0.0f64, 0.0f64, 10.0f64), Vec3.new(0.0f64, 0.0f64, 20.0f64), k)
+    let p0 = Vec3.zero()
+    let obs: Vec<PoseV2Observation> = [
+        PoseV2Observation { camera_index: 0u64, track_index: 0u64, observed: pv2t_proj(c0, p0) },
+        PoseV2Observation { camera_index: 1u64, track_index: 0u64, observed: pv2t_proj(c1, p0) },
+        PoseV2Observation { camera_index: 2u64, track_index: 0u64, observed: pv2t_proj(c2, p0) },
+    ]
+    let cams: Vec<PoseV2Camera> = [move c0, move c1, move c2, move c3]
+    let tracks: Vec<PoseV2Track> = [PoseV2Track { track_id: "trk-0", point_world: p0 }]
+    let report = match audit_multiview_pose_v2("degen-rig", cams, tracks, obs, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !report.passed
+    assert report.colocated_pair_count == 1u64
+    assert report.near_parallel_pair_count == 3u64
+    assert report.degenerate_pair_count == 3u64
+    assert report.dead_camera_count == 1u64
+    assert report.coverage.dead_camera_count == 1u64
+    assert report.coverage.min_visible_tracks_per_camera == 0u64
+    assert report.coverage.max_visible_tracks_per_camera == 1u64
+    assert pv2t_approx(report.coverage.mean_visible_tracks_per_camera, 0.75f64, 1.0e-12f64)
+    assert report.camera_audits[3].dead_camera
+    assert !report.camera_audits[3].outlier_flagged
+    assert report.baseline_pairs[0].colocated
+    assert report.baseline_pairs[0].near_parallel
+    assert !report.baseline_pairs[1].colocated
+    assert report.baseline_pairs[1].near_parallel
+}
+
+test "4. Fail-closed limits, duplicate checks, JSON escaping, and redaction rejections" {
+    let k = pv2t_k()
+    let c0 = pv2t_cam("cam-0", Vec3.new(-2.0f64, 0.0f64, 4.0f64), Vec3.zero(), k)
+    let c1 = pv2t_cam("cam-0", Vec3.new(2.0f64, 0.0f64, 4.0f64), Vec3.zero(), k)
+    let p0 = Vec3.zero()
+    let obs_dup_cam: Vec<PoseV2Observation> = [
+        PoseV2Observation { camera_index: 0u64, track_index: 0u64, observed: pv2t_proj(c0, p0) },
+    ]
+    let cams_dup: Vec<PoseV2Camera> = [move c0, move c1]
+    let trks_dup: Vec<PoseV2Track> = [PoseV2Track { track_id: "t0", point_world: p0 }]
+    assert match audit_multiview_pose_v2("dup", cams_dup, trks_dup, obs_dup_cam, PoseV2Limits.default()) {
+        .Err(.DuplicateCameraId) => true,
+        _ => false,
+    }
+
+    let (cams_lim, tracks_lim, obs_lim) = pv2t_build_clean_rig()
+    let tight = PoseV2Limits.default()
+    tight.max_cameras = 2u64
+    assert match audit_multiview_pose_v2("lim", cams_lim, tracks_lim, obs_lim, tight) {
+        .Err(.LimitExceeded) => true,
+        _ => false,
+    }
+
+    assert match PoseV2Camera.new("/Users/alice/cam.json", SE3Pose.identity(), k, 0.1f64, 10.0f64) {
+        .Err(.HostPathForbidden) => true,
+        _ => false,
+    }
+    assert match PoseV2Track.new("bad\nctrl", p0) {
+        .Err(.ControlByte) => true,
+        _ => false,
+    }
+
+    let (cams_dup_obs, tracks_dup_obs, _) = pv2t_build_clean_rig()
+    let dup_obs: Vec<PoseV2Observation> = [
+        PoseV2Observation { camera_index: 0u64, track_index: 0u64, observed: Pixel.new(320.0f64, 240.0f64) },
+        PoseV2Observation { camera_index: 0u64, track_index: 0u64, observed: Pixel.new(321.0f64, 240.0f64) },
+    ]
+    assert match audit_multiview_pose_v2("dup-obs", cams_dup_obs, tracks_dup_obs, dup_obs, PoseV2Limits.default()) {
+        .Err(.DuplicateObservation) => true,
+        _ => false,
+    }
+
+    let (cams_esc, tracks_esc, obs_esc) = pv2t_build_clean_rig()
+    let rep_esc = match audit_multiview_pose_v2("rig-\"q\"\\v2", cams_esc, tracks_esc, obs_esc, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let json_esc = match render_pose_v2_receipt_json(rep_esc) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert pv2t_contains(json_esc, "\"label\":\"rig-\\\"q\\\"\\\\v2\"")
+
+    let (cams_bad_d, tracks_bad_d, obs_bad_d) = pv2t_build_clean_rig()
+    let rep_bad_d = match audit_multiview_pose_v2("ok", cams_bad_d, tracks_bad_d, obs_bad_d, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    rep_bad_d.digest_sha256 = "not-a-digest"
+    assert match render_pose_v2_receipt_json(rep_bad_d) {
+        .Err(.InvalidDigest) => true,
+        _ => false,
+    }
+
+    let (cams_bad_p, tracks_bad_p, obs_bad_p) = pv2t_build_clean_rig()
+    let rep_bad_p = match audit_multiview_pose_v2("ok", cams_bad_p, tracks_bad_p, obs_bad_p, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    rep_bad_p.label = "file:///etc/passwd"
+    assert match render_pose_v2_receipt_json(rep_bad_p) {
+        .Err(.HostPathForbidden) => true,
+        _ => false,
+    }
+
+    let (cams_bad_c, tracks_bad_c, obs_bad_c) = pv2t_build_clean_rig()
+    let rep_bad_c = match audit_multiview_pose_v2("ok", cams_bad_c, tracks_bad_c, obs_bad_c, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    rep_bad_c.label = "bad\tlabel"
+    assert match render_pose_v2_receipt_json(rep_bad_c) {
+        .Err(.ControlByte) => true,
+        _ => false,
+    }
+}
+
+test "5. 2x byte-exact JSON receipt determinism and digest agreement" {
+    let (cams_a, tracks_a, obs_a) = pv2t_build_clean_rig()
+    let (cams_b, tracks_b, obs_b) = pv2t_build_clean_rig()
+    let rep_a = match audit_multiview_pose_v2("det-rig", cams_a, tracks_a, obs_a, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rep_b = match audit_multiview_pose_v2("det-rig", cams_b, tracks_b, obs_b, PoseV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert pv2_str_eq(rep_a.digest_sha256, rep_b.digest_sha256)
+    assert rep_a.digest_fnv1a64 == rep_b.digest_fnv1a64
+    let json_a = match render_pose_v2_receipt_json(rep_a) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let json_b = match render_pose_v2_receipt_json(rep_b) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert json_a.len() == json_b.len()
+    assert pv2_str_eq(json_a, json_b)
+    assert pv2t_contains(json_a, "\"schema\":\"bm.spatial_pose.audit.v2\"")
+    assert pv2t_contains(json_a, "\"digest_sha256\":\"")
+    assert pv2t_contains(json_a, "\"digest_fnv1a64\":\"")
+}
