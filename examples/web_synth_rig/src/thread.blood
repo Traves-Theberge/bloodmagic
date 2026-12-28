@@ -1,0 +1,126 @@
+namespace web_synth_rig
+
+// The two messages between the page and the copy of this module that plays on
+// the audio thread. The page sends controls and notes; the thread sends back
+// what it played, so the drawing and the file still come from the real signal.
+
+const HUSH: u32 = 1
+const SNAP: u32 = 2
+/// Flags, the instrument and the four controls.
+const HEAD: u64 = 40u64
+/// Peak, loudness, and three numbers for every voice.
+const REPORT: u64 = 200u64
+/// Samples the thread keeps for a page that is slow to ask, about 85 ms.
+const HELD: u64 = 4096u64
+
+/// The instrument as it runs on the audio thread, without a page.
+pub struct Speaker {
+    pub rig: Rig
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    priv held: u64
+}
+
+pub fn Speaker.new() -> Speaker {
+    Speaker { rig: Rig.new(presets()[0].patch.clone()), left: flat(HELD), right: flat(HELD), held: 0u64 }
+}
+
+fn put_f32(mut out: [u8], at: u64, v: f32) { std.bytes.store_u32_le_slice(mut out,at,std.f32.to_bits(v)) }
+fn get_f32(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data,at)) }
+
+/// Write what has changed since the last message. Zero when nothing has.
+pub fn Studio.tell(mut s: Studio, mut out: [u8]) -> u64 {
+    if !s.remote || out.len<HEAD { return 0u64 }
+    if !(s.retuned || s.snapped || s.hushed) && s.rig.queue.is_empty() { return 0u64 }
+    let d = s.dials()
+    std.bytes.store_u32_le_slice(mut out,0u64,(if s.hushed { HUSH } else { 0u32 })|(if s.snapped { SNAP } else { 0u32 }))
+    std.bytes.store_u32_le_slice(mut out,4u64,d.tab.to_u32())
+    for pair in [(8u64,d.bright),(16u64,d.shape),(24u64,d.space),(32u64,d.length)] {
+        std.bytes.store_u64_le_slice(mut out,pair.0,std.f64.to_bits(pair.1))
+    }
+    s.retuned = false
+    s.snapped = false
+    s.hushed = false
+    HEAD+s.rig.queue.pack(mut out[HEAD..])
+}
+
+/// Take a message from the page. False for bytes `tell` did not write.
+pub fn Speaker.apply(mut p: Speaker, data: [u8]) -> bool {
+    if data.len<HEAD { return false }
+    let flags = std.bytes.load_u32_le(data,0u64)
+    let tab = std.bytes.load_u32_le(data,4u64).to_u64()
+    if tab>=5u64 || flags>3u32 { return false }
+    if flags&HUSH!=0u32 { p.rig.hush() }
+    let read = [0.0f64;4]
+    for i in 0u64..4u64 { read[i] = std.f64.from_bits(std.bytes.load_u64_le(data,8u64+8u64*i)) }
+    let d = Dials { tab, bright: read[0], shape: read[1], space: read[2], length: read[3] }
+    p.rig.synth.patch = d.patch()
+    if flags&SNAP!=0u32 { p.rig.synth.snap_controls() }
+    p.rig.queue.unpack(data[HEAD..])
+}
+
+/// Play one block that starts at `time` on the audio clock. Nothing here allocates.
+@budget(max_heap_allocs: 0)
+pub fn Speaker.render(mut p: Speaker, time: f64, mut planes: [f32]) {
+    p.rig.mix(time,mut planes)
+    let n = planes.len/2u64
+    for i in 0u64..n {
+        if p.held>=HELD { break }
+        p.left[p.held] = planes[i]
+        p.right[p.held] = planes[n+i]
+        p.held += 1u64
+    }
+}
+
+/// Write what was played since the last report.
+@budget(max_heap_allocs: 0)
+pub fn Speaker.report(mut p: Speaker, mut out: [u8]) -> u64 {
+    let n = p.held
+    if n==0u64 || out.len<REPORT+8u64*n { return 0u64 }
+    put_f32(mut out,0u64,p.rig.peak)
+    put_f32(mut out,4u64,p.rig.level)
+    for i in 0u64..VOICES {
+        let look = p.rig.looks[i]
+        let at = 8u64+12u64*i
+        put_f32(mut out,at,look.note)
+        put_f32(mut out,at+4u64,look.amp)
+        std.bytes.store_u32_le_slice(mut out,at+8u64,(if look.playing { 1u32 } else { 0u32 })|(if look.fading { 2u32 } else { 0u32 }))
+    }
+    for i in 0u64..n {
+        put_f32(mut out,REPORT+4u64*i,p.left[i])
+        put_f32(mut out,REPORT+4u64*(n+i),p.right[i])
+    }
+    p.held = 0u64
+    REPORT+8u64*n
+}
+
+/// Take a report from the thread. `latency` is the time from a sample being
+/// played there to being heard, as the browser gives it.
+pub fn Studio.hear(mut s: Studio, latency: f64, data: [u8]) {
+    if !s.remote || data.len<REPORT || (data.len-REPORT)%8u64!=0u64 { return }
+    s.rig.peak = get_f32(data,0u64)
+    s.rig.level = get_f32(data,4u64)
+    for i in 0u64..VOICES {
+        let at = 8u64+12u64*i
+        let flags = std.bytes.load_u32_le(data,at+8u64)
+        s.rig.looks[i] = bm_synth_dsp.VoiceLook { playing: flags&1u32!=0u32, note: get_f32(data,at), amp: get_f32(data,at+4u64), fading: flags&2u32!=0u32 }
+    }
+    let n = (data.len-REPORT)/8u64
+    for i in 0u64..n { s.rig.record(get_f32(data,REPORT+4u64*i),get_f32(data,REPORT+4u64*(n+i))) }
+    s.rig.note_ahead(latency)
+    s.dirty = true
+}
+
+/// The thread is ready (1), or could not start (0) or stopped (2). Without it
+/// the page plays its own copy of the instrument through `mix`.
+pub fn Studio.thread_event(mut s: Studio, kind: u32) {
+    s.remote = kind==1u32
+    s.retuned = true
+    s.snapped = true
+    if kind==2u32 {
+        // The notes that were sounding went with the thread.
+        s.all_off()
+        for i in 0u64..VOICES { s.rig.looks[i] = s.rig.synth.voice_look(i) }
+    }
+    s.dirty = true
+}

@@ -84,6 +84,14 @@ pub struct Studio {
     name: str
     dirty: bool
     speak: bool
+    /// True while a copy of the instrument plays on the audio thread.
+    pub remote: bool
+    /// What that copy has not been told yet, besides the notes in the queue.
+    retuned: bool
+    snapped: bool
+    hushed: bool
+    /// The host reports key releases, so a typed note lasts as long as its key.
+    releases: bool
 }
 
 fn flat(n: u64) -> Vec<f32> {
@@ -108,9 +116,11 @@ pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Stu
         spectrum: Vec.filled(TONES,0.0f64)
         hand: .Idle, primary: .None, fingers: [], down: bm_folio.pt(0.0,0.0), at: bm_folio.pt(0.0,0.0), moved: false, touch: false
         focus: .None, hover: .None, file: .None, name: "synth.wav", dirty: true, speak: false
+        remote: false, retuned: true, snapped: true, hushed: false, releases: false
     }
     bm_synth_dsp.fill_hann_window(mut s.window[..])
     s.tune()
+    s.snap()
     .Some(move s)
 }
 
@@ -135,32 +145,51 @@ pub fn Studio.base(s: Studio) -> u64 {
     std.num.min(96u64,std.num.max(12u64,std.num.max(0i64,n).to_u64()))
 }
 
+/// Where the four controls stand, and the instrument they belong to. Both
+/// copies of the module make their patch from this, so they cannot differ.
+@derive(Copy)
+struct Dials { tab: u64, bright: f64, shape: f64, space: f64, length: f64 }
+
+fn Studio.dials(s: Studio) -> Dials { Dials { tab: s.tab, bright: s.bright, shape: s.shape, space: s.space, length: s.length } }
+
 /// Cutoff in Hz for the brightness control, counted in octaves.
-pub fn Studio.cutoff(s: Studio) -> f64 {
-    let p = s.preset()
+fn Dials.cutoff(d: Dials, p: Preset) -> f64 {
     let dark = p.dark.to_f64()
-    let up = p.bright.to_f64()/dark
-    dark*std.f64.pow(up,bm_folio.clamp(s.bright))
+    dark*std.f64.pow(p.bright.to_f64()/dark,bm_folio.clamp(d.bright))
 }
 
-pub fn Studio.release(s: Studio) -> f64 { 0.05*std.f64.pow(50.0,bm_folio.clamp(s.length)) }
+fn Dials.release(d: Dials) -> f64 { 0.05*std.f64.pow(50.0,bm_folio.clamp(d.length)) }
 
-/// Put the four controls into the patch the synthesizer is playing.
-fn Studio.tune(mut s: Studio) {
-    let p = s.preset()
+fn Dials.patch(d: Dials) -> bm_synth_dsp.SynthPatch {
+    let p = presets()[d.tab].clone()
     let patch = p.patch.clone()
-    patch.cutoff_hz = s.cutoff().to_f32()
-    patch.adsr.release_s = s.release().to_f32()
-    let shape = bm_folio.clamp(s.shape).to_f32()
+    patch.cutoff_hz = d.cutoff(p).to_f32()
+    patch.adsr.release_s = d.release().to_f32()
+    let shape = bm_folio.clamp(d.shape).to_f32()
     match p.patch.waveform {
         bm_synth_dsp.Waveform.Square => { patch.pulse_width = 0.5f32-0.42f32*shape }
         bm_synth_dsp.Waveform.SuperSaw => { patch.detune = 0.15f32+3.0f32*shape }
         _ => { patch.resonance = 0.05f32+0.80f32*shape }
     }
-    let space = bm_folio.clamp(s.space).to_f32()
+    let space = bm_folio.clamp(d.space).to_f32()
     patch.reverb_mix = 0.05f32+0.60f32*space
     patch.delay_mix = p.patch.delay_mix*(0.3f32+1.7f32*space)
-    s.rig.synth.patch = patch
+    move patch
+}
+
+pub fn Studio.cutoff(s: Studio) -> f64 { s.dials().cutoff(s.preset()) }
+pub fn Studio.release(s: Studio) -> f64 { s.dials().release() }
+
+/// Put the four controls into the patch the synthesizer is playing.
+fn Studio.tune(mut s: Studio) {
+    s.rig.synth.patch = s.dials().patch()
+    s.retuned = true
+}
+
+/// Take the controls to where they stand at once, without a slide.
+fn Studio.snap(mut s: Studio) {
+    s.rig.synth.snap_controls()
+    s.snapped = true
 }
 
 /// A fresh instrument: nothing slides from the sound before it.
@@ -170,7 +199,7 @@ fn Studio.open(mut s: Studio, tab: u64) {
     s.tab = tab
     s.shift = 0i64
     s.tune()
-    s.rig.synth.snap_controls()
+    s.snap()
     s.dirty = true
     s.speak = true
 }
@@ -191,8 +220,8 @@ pub fn Studio.note_on(mut s: Studio, note: u64, velocity: f64 = 0.86) {
     s.speak = true
 }
 
-/// A key on the typing keyboard. The browser reports no release for it, so
-/// the note is given a length and its end is placed on the audio clock.
+/// A key on the typing keyboard of a host that reports no releases: the note
+/// is given a length and its end is placed on the audio clock.
 pub fn Studio.strike(mut s: Studio, note: u64, velocity: f64 = 0.86) {
     if note>=128u64 { return }
     if !s.sound { s.start_sound() }
@@ -221,6 +250,7 @@ pub fn Studio.note_off(mut s: Studio, note: u64) {
 pub fn Studio.all_off(mut s: Studio) {
     for i in 0u64..128u64 { s.down_notes[i] = false; s.latched[i] = false }
     s.rig.hush()
+    s.hushed = true
     s.hand = .Idle
     s.fingers = []
     s.dirty = true
