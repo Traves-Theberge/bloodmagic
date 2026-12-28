@@ -5836,4 +5836,171 @@ fragment float4 panel_vu_meter_bridge_fs(
     }
     return panel_finish_color(col, params);
 }
+
+struct UiBezierWire {
+    float p0x;
+    float p0y;
+    float p1x;
+    float p1y;
+    float p2x;
+    float p2y;
+    float p3x;
+    float p3y;
+    float thickness;
+    float glow_radius;
+    float pulse_phase;
+    float pulse_width;
+    uint core_rgba;
+    uint glow_rgba;
+    uint pulse_rgba;
+    uint flags;
+    float clip_x;
+    float clip_y;
+    float clip_w;
+    float clip_h;
+};
+
+static_assert(sizeof(UiBezierWire) == 80, "UiBezierWire size mismatch");
+
+constant uint BEZIER_WIRE_FLAG_PULSE = 1u;
+constant uint BEZIER_WIRE_FLAG_CLIP = 2u;
+constant uint BEZIER_WIRE_FLAG_ROUND_CAP = 4u;
+
+vertex PanelBoxOut panel_bezier_wire_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiBezierWire* wires [[buffer(1)]]
+) {
+    UiBezierWire w = wires[i];
+    float2 p0 = float2(w.p0x, w.p0y);
+    float2 p1 = float2(w.p1x, w.p1y);
+    float2 p2 = float2(w.p2x, w.p2y);
+    float2 p3 = float2(w.p3x, w.p3y);
+    float pulse_pad = (w.flags & BEZIER_WIRE_FLAG_PULSE) != 0u
+        ? max(w.thickness * 2.0f, 4.0f)
+        : 0.0f;
+    float pad = max(w.thickness * 0.5f + w.glow_radius, pulse_pad) + 3.0f;
+    float2 lo = min(min(p0, p1), min(p2, p3)) - float2(pad);
+    float2 hi = max(max(p0, p1), max(p2, p3)) + float2(pad);
+    float2 pt = mix(lo, hi, panel_corner(v));
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_bezier_wire_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiBezierWire* wires [[buffer(1)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiBezierWire w = wires[in.idx];
+    bool clipped = (w.flags & BEZIER_WIRE_FLAG_CLIP) != 0u
+        && (in.pt.x < w.clip_x
+            || in.pt.y < w.clip_y
+            || in.pt.x > w.clip_x + w.clip_w
+            || in.pt.y > w.clip_y + w.clip_h);
+    float2 p0 = float2(w.p0x, w.p0y);
+    float2 p1 = float2(w.p1x, w.p1y);
+    float2 p2 = float2(w.p2x, w.p2y);
+    float2 p3 = float2(w.p3x, w.p3y);
+
+    float best_t = 0.0f;
+    float best_d2 = 1e12f;
+    float2 prev = p0;
+    const uint SEGS = 24u;
+    const float INV_SEGS = 1.0f / float(SEGS);
+    for (uint seg = 1u; seg <= SEGS; seg = seg + 1u) {
+        float t1 = float(seg) * INV_SEGS;
+        float2 cur = panel_eval_cubic(p0, p1, p2, p3, t1);
+        float2 seg_v = cur - prev;
+        float u = clamp(dot(in.pt - prev, seg_v) / max(dot(seg_v, seg_v), 1e-8f), 0.0f, 1.0f);
+        float2 diff = in.pt - (prev + seg_v * u);
+        float d2 = dot(diff, diff);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_t = (float(seg - 1u) + u) * INV_SEGS;
+        }
+        prev = cur;
+    }
+
+    float t = best_t;
+    for (uint nr = 0u; nr < 3u; nr = nr + 1u) {
+        float2 pos_c = panel_eval_cubic(p0, p1, p2, p3, t);
+        float2 vel = panel_eval_cubic_deriv(p0, p1, p2, p3, t);
+        t = clamp(t - dot(pos_c - in.pt, vel) / (dot(vel, vel) + 1e-5f), 0.0f, 1.0f);
+    }
+    float2 closest = panel_eval_cubic(p0, p1, p2, p3, t);
+    float d = length(in.pt - closest);
+    // Compute derivative-based AA before discarding clipped fragments.
+    float aa = max(fwidth(d), 0.75f / max(frame.scale, 1.0f));
+    if (clipped || w.thickness <= 0.0f) {
+        discard_fragment();
+    }
+
+    float half_w = w.thickness * 0.5f;
+    float sd_core = d - half_w;
+    if ((w.flags & BEZIER_WIRE_FLAG_ROUND_CAP) == 0u && (t <= 0.0f || t >= 1.0f)) {
+        float2 end_p = (t <= 0.0f) ? p0 : p3;
+        float2 tang = panel_eval_cubic_deriv(p0, p1, p2, p3, t);
+        float tlen2 = dot(tang, tang);
+        if (tlen2 > 1e-8f) {
+            float2 ut = tang * rsqrt(tlen2);
+            float2 rel = in.pt - end_p;
+            float proj = dot(rel, ut);
+            float outward = (t <= 0.0f) ? -proj : proj;
+            if (outward > 0.0f) {
+                float perp = abs(rel.x * (-ut.y) + rel.y * ut.x);
+                sd_core = max(perp - half_w, outward);
+            }
+        }
+    }
+
+    float4 col = float4(0.0f);
+    float outer = max(d - half_w, 0.0f);
+    if (w.glow_radius > 0.0f && w.glow_rgba != 0u) {
+        float4 glow_col = panel_unpack_rgba8(w.glow_rgba);
+        float inv_var = 4.0f / max(w.glow_radius * w.glow_radius, 0.25f);
+        float fade = 1.0f - smoothstep(w.glow_radius * 0.85f, w.glow_radius, outer);
+        float glow_cov = exp(-outer * outer * inv_var) * fade;
+        if (glow_cov > 0.002f) {
+            float ga = glow_col.w * glow_cov;
+            col = panel_blend_over(col, float4(glow_col.xyz * ga, ga));
+        }
+    }
+
+    if (w.core_rgba != 0u) {
+        float4 core_col = panel_unpack_rgba8(w.core_rgba);
+        float core_cov = clamp((0.5f * aa - sd_core) / aa, 0.0f, 1.0f);
+        if (core_cov > 0.0f) {
+            float ca = core_col.w * core_cov;
+            col = panel_blend_over(col, float4(core_col.xyz * ca, ca));
+        }
+    }
+
+    if ((w.flags & BEZIER_WIRE_FLAG_PULSE) != 0u && w.pulse_width > 0.0f && w.pulse_rgba != 0u) {
+        float4 pulse_col = panel_unpack_rgba8(w.pulse_rgba);
+        float sigma = max(w.pulse_width * 0.5f, 1e-3f);
+        float dt = abs(t - w.pulse_phase);
+        float wire_gauss = exp(-(dt * dt) / (2.0f * sigma * sigma));
+        float on_wire = clamp((0.5f * aa - sd_core) / aa, 0.0f, 1.0f);
+        float2 pulse_pt = panel_eval_cubic(p0, p1, p2, p3, w.pulse_phase);
+        float dp = length(in.pt - pulse_pt);
+        float dot_r = max(w.thickness * 1.4f, 2.5f);
+        float dot_gauss = exp(-(dp * dp) / max(dot_r * dot_r * 0.5f, 1.0f));
+        float p_cov = clamp(max(wire_gauss * on_wire * 0.85f, dot_gauss), 0.0f, 1.0f);
+        if (p_cov > 0.002f) {
+            float pa = pulse_col.w * p_cov;
+            col = panel_blend_over(col, float4(pulse_col.xyz * pa, pa));
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
 """
