@@ -1,0 +1,123 @@
+namespace bm_history_view
+
+fn project_name(name:str) -> bool {
+    let n=name.lower()
+    n.ends_with(".json") || n.ends_with(".json.gz")
+}
+
+fn basename(path:str) -> str {
+    let name=""
+    for p in path.split("?") {
+        for piece in p.split("/") {name=piece.clone()}
+        break
+    }
+    name
+}
+
+/// Select local files without opening them. Projects are read only after
+/// the caller confirms that their axes, origin and floor names agree.
+pub fn Intake.local(batch:u32,files:[LocalFile]) -> Intake fails {ImportIssue} {
+    if batch==0 {fail ImportIssue.Sequence}
+    if files.len()<2 || files.len()>32 {fail ImportIssue.Survey(.Count)}
+    let plans=project_name(files[0].name)
+    let s=Intake {batch,plans,phase:if plans {.Ready} else {.Headers}}
+    let remaining=bm_plan_history.BUDGET
+    for f in files {
+        if f.name.len>4096 || f.name=="" || f.bytes==0 || f.bytes>9007199254740991 {fail ImportIssue.File}
+        if project_name(f.name)!=plans {fail ImportIssue.Mix}
+        if plans {
+            if f.bytes>remaining {fail ImportIssue.Plans(.Size)}
+            remaining-=f.bytes
+        }
+        s.files.push(SourceFile {name:basename(f.name),size:f.bytes})
+    }
+    move s
+}
+
+/// Inspect a list supplied explicitly by the operator. No network request
+/// occurs here. The host must use the address verbatim, with redirects
+/// disabled, no credentials and no referrer.
+pub fn Intake.remote(batch:u32,text:str) -> Intake fails {ImportIssue} {
+    if batch==0 {fail ImportIssue.Sequence}
+    if text.len>131136 {fail ImportIssue.Http(.Address)}
+    let s=Intake {batch,phase:.Headers}
+    for line in text.split("\n") {
+        let address=line.trim()
+        if address=="" {continue}
+        if s.count()>=32 {fail ImportIssue.Survey(.Count)}
+        let result=try bm_survey_pair.RangeFile.open(address)
+        if result is .Err(e) {fail ImportIssue.Http(e)}
+        let .Ok(r)=move result else {fail ImportIssue.File}
+        let scene=bm_survey_pair.Scene.for_url(address)
+        let name=if scene is .Some(item) {item.id.clone()} else {basename(address)}
+        s.files.push(SourceFile {name:move name,size:0,remote:.Some(move r),scene:move scene})
+    }
+    if s.count()<2 {fail ImportIssue.Survey(.Count)}
+    move s
+}
+
+/// One crop in zero-based sample coordinates. Set the side to the largest
+/// supported square and centre it when changing reference grids.
+pub fn Intake.centre(s:Intake,mut d:Draft,i:u64) -> bool {
+    let .Some(f)=s.source(i) else {return false}
+    let n=f.limit(s.count())
+    if n<2 {return false}
+    d.base=i
+    d.n=n
+    d.x=(f.width-n)/2
+    d.y=(f.height-n)/2
+    true
+}
+
+fn SourceFile.hint(f:SourceFile) -> str {
+    if f.scene is .Some(item) {return item.date.clone()}
+    bm_survey_pair.date_hint(f.name)
+}
+
+fn Intake.powell(s:Intake) -> bool {
+    if s.count()!=3 {return false}
+    let seen=0u32
+    for file in s.files {
+        let .Some(scene)=file.scene else {return false}
+        for k in 0u64..3 {
+            if POWELL_IDS[k]==scene.id {seen=seen | (1u32<<k.to_u32())}
+        }
+    }
+    seen==7
+}
+
+/// Suggest dates only from unambiguous filenames or a known Sentinel
+/// address. Prefer the earliest suitable reference grid.
+pub fn Intake.draft(s:Intake) -> Draft fails {ImportIssue} {
+    if s.phase==.Headers || s.phase==.Failed {fail ImportIssue.Sequence}
+    let d=Draft {}
+    let earliest=""
+    for i in 0u64..s.count() {
+        let date=s.files[i].hint()
+        let unit=0u32
+        if s.source(i) is .Some(f) {
+            if f.kind==.Surface {unit=f.info.unit}
+            if (d.n==0 || (date!="" && (earliest=="" || date<earliest))) && s.centre(mut d,i) {
+                earliest=date.clone()
+            }
+        }
+        d.dates.push(Capture {date:move date,unit})
+    }
+    if s.plans {return move d}
+    if d.n==0 {fail ImportIssue.Survey(.Reference)}
+    if s.powell() && s.source(d.base) is .Some(f) && f.width==10980 && f.height==10980 && d.n>=1024 {
+        d.title="Lake Powell"
+        d.x=2048
+        d.y=5120
+        d.n=1024
+    }
+    move d
+}
+
+pub fn Intake.confirmation(s:Intake) -> bool {
+    if s.plans {return true}
+    for i in 0u64..s.raster.count() {
+        if s.source(i) is .Some(f) && f.kind==.Surface && f.info.vertical==0 {return true}
+    }
+    false
+}

@@ -1,0 +1,130 @@
+namespace bm_history_view
+
+/// Abandon work but keep an established directory index. For a partial
+/// set of headers the selection must be reopened.
+pub fn Intake.cancel(mut s:Intake) {
+    s.todo=.None
+    s.pending=.None
+    s.overview=.None
+    s.prefix=[]
+    s.raster.cancel()
+    s.revisions=.None
+    s.result=.None
+    s.phase=if s.plans || (s.phase!=.Headers && s.phase!=.Failed && s.raster.count()==s.count()) {.Ready} else {.Failed}
+}
+
+/// Read a small overview without changing the measurement grid. A source
+/// with no suitable overview can still be cropped by pixel coordinates.
+pub fn Intake.preview(mut s:Intake,index:u64) -> bool {
+    if s.plans || index>=s.count() || (s.phase!=.Ready && s.phase!=.Preview) {return false}
+    s.cancel()
+    s.chart=.None
+    s.preview_index=index
+    s.overview=s.raster.preview(index)
+    if s.overview is .None {return false}
+    s.phase=.Preview
+    true
+}
+
+pub fn Intake.image(mut s:Intake) -> Option<bm_geotiff.Pixels> {std.mem.replace(mut s.chart,.None)}
+
+fn Intake.job(mut s:Intake,index:u64,span:bm_geotiff.Span) -> Job {
+    s.serial=s.serial.wrapping_add(1)
+    let token=(s.batch.to_u64()<<32u64) | s.serial.to_u64()
+    Job {token,index,span}
+}
+
+fn Intake.next_header(mut s:Intake) -> Option<Job> fails {ImportIssue} {
+    let index=s.raster.count()
+    if index==s.count() {s.phase=.Ready;return .None}
+    let size=s.files[index].size
+    let start=s.prefix.len()
+    // Contiguous prefixes of 64 KiB, 256 KiB, 1 MiB and 4 MiB.
+    let end=if start==0 {65536u64} else {start*4}
+    if end>4194304 {end=4194304}
+    if size!=0 && end>size {end=size}
+    if end<=start {fail ImportIssue.Raster(.Bounds)}
+    .Some(s.job(index,bm_geotiff.Span {start,length:end-start}))
+}
+
+fn Intake.next_preview(mut s:Intake) -> Option<Job> fails {ImportIssue} {
+    let .Some(r)=std.mem.replace(mut s.overview,.None) else {fail ImportIssue.Sequence}
+    let i=s.preview_index
+    while r.next() is .Some(span) {
+        let .Some(cached)=s.raster.cached(i,span) else {
+            let .Some(run)=r.contiguous(16777216) else {fail ImportIssue.Raster(.Size)}
+            let count=s.raster.indexed_bytes(i)
+            let start=if run.start<count {count} else {run.start}
+            let length=run.start+run.length-start
+            s.overview=.Some(move r)
+            return .Some(s.job(i,bm_geotiff.Span {start,length}))
+        }
+        if (try r.accept(span.start,cached)) is .Err(e) {fail ImportIssue.Raster(e)}
+    }
+    let result=try r.finish()
+    if result is .Err(e) {fail ImportIssue.Raster(e)}
+    let .Ok(pixels)=move result else {fail ImportIssue.Sequence}
+    s.chart=.Some(move pixels)
+    s.phase=.Ready
+    .None
+}
+
+fn Intake.next_project(mut s:Intake) -> Option<Job> fails {ImportIssue} {
+    let .Some(r)=std.mem.replace(mut s.revisions,.None) else {fail ImportIssue.Sequence}
+    if r.next() is .Some(i) {
+        s.revisions=.Some(move r)
+        let length=s.files[i].size
+        return .Some(s.job(i,bm_geotiff.Span {start:0,length}))
+    }
+    let result=try r.finish()
+    if result is .Err(e) {fail ImportIssue.Plans(e)}
+    let .Ok(h)=move result else {fail ImportIssue.Sequence}
+    s.phase=.Complete
+    s.result=.Some(.Plans(move h))
+    .None
+}
+
+fn Intake.next_tile(mut s:Intake) -> Option<Job> fails {ImportIssue} {
+    let next=try s.raster.next()
+    if next is .Err(e) {fail ImportIssue.Read(e)}
+    if next is .Ok(.Some(p)) {
+        s.pending=.Some(p)
+        return .Some(s.job(p.index,p.span))
+    }
+    let result=try s.raster.finish()
+    if result is .Err(e) {fail ImportIssue.Survey(e)}
+    let .Ok(data)=move result else {fail ImportIssue.Sequence}
+    if s.title!="" {data.title=s.title.clone()}
+    if s.credit!="" {data.credit=data.attribution(s.credit)}
+    s.phase=.Complete
+    s.result=.Some(.Survey(move data))
+    .None
+}
+
+fn Intake.advance(mut s:Intake) -> Option<Job> fails {ImportIssue} {
+    if s.todo is .Some(_) {return s.todo}
+    if s.phase==.Headers {return s.next_header()?}
+    if s.phase==.Preview {return s.next_preview()?}
+    if s.phase!=.Measuring {return .None}
+    if s.plans {return s.next_project()?}
+    s.next_tile()?
+}
+
+/// Resolve available data and return the next missing span. Repeating
+/// next() before a reply gives the same token. None means no I/O remains.
+pub fn Intake.next(mut s:Intake) -> Option<Transfer> fails {ImportIssue} {
+    let outcome=try s.advance()
+    if outcome is .Err(e) {s.cancel();fail e}
+    let .Ok(.Some(p))=outcome else {return .None}
+    s.todo=.Some(p)
+    let address=if s.files[p.index].remote is .Some(r) {r.address()} else {""}
+    .Some(Transfer {token:p.token,index:p.index,span:p.span,address:move address})
+}
+
+/// Consume a checked comparison. The source directories remain available
+/// for other windows or dates after this call.
+pub fn Intake.take(mut s:Intake) -> Option<Payload> {
+    if s.phase!=.Complete {return .None}
+    s.phase=.Ready
+    std.mem.replace(mut s.result,.None)
+}

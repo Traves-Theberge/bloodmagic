@@ -15,6 +15,37 @@ For instrument readings at a fixed station, open [Field Signals](./signals.md). 
 
 Links to the examples remember the pair, projection, comparison, divider and selection. A local study keeps its files, dates, field coordinates and equipment tags out of the link. Choose **+ Local** to edit the window or clear the selection. Switching to an example releases the imported series.
 
+## Run the desktop studio
+
+The [History studio](../api/bm_history_studio.html) owns the file selection, menus and exports. [History view](../api/bm_history_view.html) supplies the workbenches, so a standalone application can put them in a different layout. Run these commands at the repository root.
+
+```sh
+blood run history_studio.main
+blood run history_studio.main -- --query '?mode=2&tag=CAM-202&separate=1' --tour
+blood run history_studio.main -- --query '?mode=1&band=snow' --plate snow.png
+blood run history_studio.main -- --powell --window 2048 5120 1024 --pdf powell.pdf
+```
+
+**Play tour** or **T** starts a walkthrough. Space pauses the tour, the arrow keys change stops and Escape restores your comparison. Use **Help** or **?** to adjust date playback. The three intervals leave the narrated tour timing unchanged. **O** opens local files and **E** opens Export. Use **+ Local** to edit an accepted crop. A failed or cancelled replacement keeps the last accepted comparison available.
+
+The examples load only the requested dataset. The desktop host uses the three fonts and the sample files under `docs`. Use `--assets path` to point to another copy. On macOS the file dialogs use the system picker. You can pass `--open` once per file on the command line. Only `--powell` or a deliberate **Read headers** action requests remote imagery. The native transport uses the system HTTPS client at `/usr/bin/curl` with header reporting (7.84 or newer). It omits credentials and refuses redirects. The local reader seeks to the required file ranges and checks the file version before and after each read.
+
+Try a round trip with real elevations. The file names carry their acquisition dates, so opening them in reverse order still compares February 2005 to July 2007.
+
+```sh
+dates='?mode=0&a=2005-02-21&b=2007-07-05'
+blood run history_studio.main -- --query "$dates" --earlier dome-2005-02-21.tif
+blood run history_studio.main -- --query "$dates" --later dome-2007-07-05.tif
+blood run history_studio.main -- --open dome-2007-07-05.tif --open dome-2005-02-21.tif --report pair.json
+blood run history_studio.main -- --open dome-2007-07-05.tif --open dome-2005-02-21.tif --window 96 110 250 --png crop.png
+```
+
+The full pair has 732,954 m² in common and about 27.78 million m³ of net gain. A new local study initially centres its probe, so the point readings can differ. A file name with an ambiguous date leaves the date for you to fill in. Only pass `--confirm-alignment` after checking the shared datum for untagged heights or verifying the common origin, axes and floor names of Blueprint revisions.
+
+- **Screen** uses `--png` with optional `--width` and `--height`. **Plate** uses `--plate` for a 3840 × 2160 PNG or `--pdf` for a 16 × 9 inch print.
+- **Data** uses `--report` for JSON, `--timeline` or `--section` for CSV, and `--change` for the difference GeoTIFF. For plans, the section table lists placement changes. `--earlier` and `--later` export registered GeoTIFFs or editable projects for the simulated build.
+- **Checks** use `--smoke` for a headless native window and `--profile` for CSV timings of input and painting. The profile reports per-frame allocations and process peak RSS separately. It checks that sixty idle ticks leave the pixels alone. The timer excludes window presentation, disk reads and the pixel checksum.
+
 ## Measure elevation change
 
 The [dome](../web_history_studio/?mode=0&view=change) is a 960 m square in NAD83 / UTM zone 10N (EPSG 26910). Heights are metres in NAVD88 (EPSG 5703). Orange marks a rise from A to B, blue a fall. The threshold controls the coloured area. Net volume integrates the entire signed difference, including small changes inside the band.
@@ -188,6 +219,59 @@ fn start_crop(mut index:bm_survey_pair.RasterSet,x:u64,y:u64,side:u64)
 
 `bm_history_view.lake_powell()` returns the three scene IDs, dates and addresses in the [Lake Powell example](#try-an-external-archive). Let the user review the sources before reading them. Supply their IDs as `Label.scene` and set the series title to `Lake Powell`. For the documented window, **Play tour** compares the three dates and marks a bank along row 495. Other windows retain the general survey tour.
 
+### Drive a file picker and preview
+
+[`bm_history_view.Intake`](../api/bm_history_view.html) owns one selection of GeoTIFFs or Blueprint revisions. Your host keeps the files and supplies slices on request. The example assumes two USGS flights exported from the included dome study. For large files, replace the two in-memory slices with reads at the requested offsets.
+
+```blood
+fn prepare(first_bytes:u64,second_bytes:u64) -> bm_history_view.Intake
+        fails {bm_history_view.ImportIssue} {
+    let files=[
+        bm_history_view.LocalFile {name:"flight-2005-02-21.tif",bytes:first_bytes},
+        bm_history_view.LocalFile {name:"flight-2007-07-05.tif",bytes:second_bytes}
+    ]
+    bm_history_view.Intake.local(1,files)?
+}
+
+fn serve(mut job:bm_history_view.Intake,first:[u8],second:[u8])
+        fails {bm_history_view.ImportIssue} {
+    while job.next()? is .Some(request) {
+        let lo=request.span.start
+        let hi=lo+request.span.length
+        let bytes=if request.index==0 {first} else {second}
+        if hi>bytes.len() {fail bm_history_view.ImportIssue.File}
+        let _=job.reply(request.token,bytes[lo..hi])?
+    }
+}
+
+fn flight_window(first:[u8],second:[u8]) -> Option<bm_history_view.Payload>
+        fails {bm_history_view.ImportIssue} {
+    let job=prepare(first.len(),second.len())?
+    serve(mut job,first,second)?
+    let crop=job.draft()?
+    crop.x=100
+    crop.y=100
+    crop.n=256
+    job.start(crop)?
+    serve(mut job,first,second)?
+    job.take()
+}
+```
+
+Use a new nonzero batch number for every file selection. Keep the input files in their original order. The returned study sorts the dates. Use the following steps to put an editor between the two calls to `serve`.
+
+1. Show `job.name(i)` and `crop.dates[i]` together. The operator can correct ambiguous dates and supply missing height units. If `job.confirmation()` is true, ask them to verify the datum or the project frame before setting `crop.confirmed`.
+2. For rasters, call `job.locator(crop.base)` to get the positioning chart. If `job.preview(crop.base)` returns true, service the new requests and pass the pixels from `job.image()` to `locator.install`. The chart works with a grid outline when the source has no suitable overview. Changing the grid with `job.centre(mut crop,i)` resets the window. Create a fresh locator for that source.
+3. Call `locator.panel(mut board,panel,crop,id)` with a unique nonzero target ID. On a drag over this target call `locator.place(mut crop,point)` with a canvas pixel. `locator.resize(mut crop,n)` resizes around the centre. `locator.limit()` is the maximum side. The window remains in source pixels even if the preview dimensions are rounded.
+4. Call `job.start(crop)` when ready and service the pending reads. Replace the active view only when `job.take()` returns a complete `.Survey(series)` or `.Plans(history)`. Retain the intake and the approved draft to try another window. `job.cancel()` stops pending work. A late `reply` returns false. Also cancel the transfer in your host.
+
+For public Cloud Optimized GeoTIFFs, use `Intake.remote(batch,text)` with an operator-approved list of HTTPS addresses. Use one URL per line. This constructor does no I/O. Avoid putting private file paths or URLs in a query string or report.
+
+- Read the exact interval at `request.address` using a single HTTP range. Disable credentials, redirects and referrers. Enforce the requested byte limit while streaming the body. A zero length requests an uncached HEAD with no body.
+- Supply the token, response bytes and [`RangeHeaders`](../api/bm_survey_pair.html) to `reply`. Copy the status, Content-Range, Content-Length, ETag, Last-Modified, Cache-Control and Content-Encoding fields. Set `cors` only for a cross-origin response filtered by the browser. Use empty strings for hidden fields. An incomplete object must expose a stable ETag or Last-Modified.
+- The exact public Sentinel TCI assets have an additional check for hidden ranges. An initial partial response waits for a HEAD request to the same address. Both replies must advertise immutable caching and the same modification time. The response lengths must agree with the requested interval and total object size.
+- Headers grow from 64 KiB to at most 4 MiB per file. An overview uses up to 1,048,576 pixels and 16 MiB of data. Neighbouring overview blocks can share one request. The host still verifies one version for the whole study.
+
 ### Register dated plans
 
 [`bm_plan_history`](../api/bm_plan_history.html) accepts plain or gzipped [Blueprint Studio exports](blueprints.md#export-and-reopen). Use a common project origin and axes, calibrate every sheet and check the floor names across files. The last argument to `plan` records this confirmation. The library cannot infer it from two unrelated drawings.
@@ -329,7 +413,7 @@ Run the following from the repository root. The source cache should live outside
 node scripts/build_history_dome.mjs "$HOME/.cache/bloodmagic/surveys"
 node scripts/build_history_satellite.mjs "$HOME/.cache/bloodmagic/surveys"
 blood run bm_wasm_build.main -- atlas_time
-blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_blueprint_view bm_relief --timeout 180
+blood test bm_map_time bm_geotiff bm_survey_pair bm_blueprint bm_plan_history bm_history_view bm_history_studio history_studio bm_blueprint_view bm_relief --timeout 180
 node --test scripts/check_history_studio.mjs
 python3 -m http.server 8080 --directory docs --bind 127.0.0.1
 ```

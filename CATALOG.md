@@ -1,6 +1,6 @@
 # Package catalog
 
-443 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+446 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-85 packages in `libs/ui`: components, editors, charts and complete workspaces.
+86 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -392,6 +392,7 @@
 | [`bm_point_view`](libs/ui/bm_point_view/) | App | Point-cloud drawing and picking |
 | [`bm_workspace`](libs/ui/bm_workspace/) | App | Shared native and browser project editor for plans, flights, recordings, trails and tunnel sections |
 | [`bm_field_studies`](libs/ui/bm_field_studies/) | App | Shared views for the Field Studies app |
+| [`bm_history_studio`](libs/ui/bm_history_studio/) | App | Survey imports, guided comparisons and exports for native and browser hosts |
 | [`bm_field_recorder`](libs/ui/bm_field_recorder/) | Experimental | Survey playback and recorder controls |
 | [`bm_field_signals`](libs/ui/bm_field_signals/) | App | Radar, terrain, gauge and interval views |
 | [`bm_riser`](libs/ui/bm_riser/) | App | Building network risers and isolation studies |
@@ -404,7 +405,7 @@
 
 ## Graphics
 
-74 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+76 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -418,6 +419,8 @@
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
 | [`bm_tube`](libs/gpu/bm_tube/) | Experimental | Walls of picture tubes, and the light they throw, for shaders |
+| [`bm_fracture`](libs/gpu/bm_fracture/) | Experimental | A shell broken into plates that lift off and return, for shaders |
+| [`bm_corridor`](libs/gpu/bm_corridor/) | Experimental | A ribbed corridor that bends out of sight and tightens, for shaders |
 | [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |

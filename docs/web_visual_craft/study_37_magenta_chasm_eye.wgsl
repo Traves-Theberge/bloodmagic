@@ -3,7 +3,7 @@
 // cliff. The beds of the cliff bend round it as lids, and an eclipse stands far behind them. When the
 // lids shut, an edge of dark comes down the canyon toward us, and slits open along the joints of the
 // walls. Noise comes from cloud-volume.wgsl, the rock from layered-rock.wgsl and the shadow march
-// from shadow-march.wgsl. study_37_bake.wgsl draws the rock once, before the first frame. Twenty-eight second loop.
+// from shadow-march.wgsl. study_37_bake.wgsl draws the rock once, over the first frames. Twenty-eight second loop.
 
 struct StageUniforms {
   u0: vec4<f32>, // time_s, width, height, dpr
