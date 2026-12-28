@@ -260,22 +260,18 @@ const SHOWCASES = [
   {
     id: "optics_glass",
     cmdId: 10,
-    name: "Optics Glass",
-    primitive: "bm_optics",
-    wasmSize: "13.6 KB",
-    wasmBytes: "13,892 B",
-    gpuMs: "0.35 ms",
-    wgslLines: "bm_optics.wgsl (36 KB)",
+    name: "Lens Bench",
+    primitive: "bm_lens + bm_gpu_plan",
+    wasmSize: "1.1 MB",
+    wasmBytes: "1.1 MB",
+    wgslLines: "A lens cut open, and its picture",
+    summary: "A lens cut open, and its picture",
+    metrics: [["Lenses", "Four prescriptions"], ["Export", "Picture"]],
+    preview: "./covers/optics_glass.webp",
     href: "./web_optics_glass/",
-    tagline: "Single-source WGSL liquid-glass refraction, chromatic dispersion & specular caustics compiled via bnaga to Metal, SPIR-V, HLSL & WebGPU.",
-    guarantees: "caps: [] · 0 WASM imports · 4 KB BSS slab",
-    code: `// bm_optics — single-source WGSL -> Metal/SPIR-V/HLSL/WebGPU liquid glass
-@export("step_optics")
-pub fn step_optics(dt_s: f32) -> u32 {
-    // Updates refractive IOR, dispersion, Fresnel rim & lens spring trajectory
-    // 13.6 KB freestanding Blood WASM, 0 imports, identical shader on all GPUs
-    step_optics_impl(dt_s)
-}`
+    tagline: "Move the glass of a real photographic lens and watch the rays, the focus and the photograph follow.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test lens_bench`
   },
   {
     id: "code_canvas",
