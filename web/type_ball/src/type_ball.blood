@@ -1,0 +1,652 @@
+namespace type_ball
+
+// State, input and pacing. The browser host only passes events in and pixels out.
+
+pub struct Photo {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+pub struct Studio {
+    pub w: u64
+    pub h: u64
+    pub density: f64
+    pub board: bm_surface.Board
+    pub lay: Layout
+    font: Vec<u8>
+    pub ball: Ball
+    pub screen: Screen
+    pub machine: Machine
+    pub by: Match
+    /// Characters the interface faces lack, with their ink.
+    pub rare: Vec<(u32, Vec<u8>)>
+    /// Column and slot of everything on the line, and the column that is struck next.
+    pub line: Vec<(u64, u64)>
+    pub carriage: u64
+    /// How far the paper still has to move, in columns.
+    pub slip: f64
+    /// Everything typed that a terminal can show, without spaces.
+    pub text: Vec<u8>
+    pub struck: u64
+    /// Width of a cell in CSS pixels, and how much slower than the machine a stroke is.
+    pub size: f64
+    pub slow: f64
+    /// Errors of the three ways to match, and how many of them are known.
+    pub errors: [f64; 3]
+    pub gauged: u64
+    pub photo: Option<Photo>
+    pub grip: Spot
+    pub focus: Option<Spot>
+    pub hover: Option<bm_folio.Point>
+    /// The letter under the pointer.
+    pub probe: Option<u64>
+    pub info: bool
+    pub link: str
+    pub dirty: bool
+    fresh: bool
+    /// The opening strike is under way, slower than the others.
+    shy: bool
+    /// Seconds until the opening strike, or below zero.
+    opening: f64
+    spin: (f64, f64)
+    seen: Pose
+    save: Save
+    last: f64
+    press: Spot
+    grab: (f64, f64)
+    moved: bool
+    /// The part outside the stage that moves with a stroke was drawn last frame.
+    lively: u32
+    turn: bool
+}
+
+@derive(Copy, Eq)
+enum Save { Nothing, Picture, Text }
+
+pub const MODES: [str; 3] = ["Shape", "Shade", "Typed"]
+priv const WAYS: [Match; 3] = [.Shape, .Shade, .Typed]
+/// Struck once after a pause, for whoever does not know that this types.
+priv const FIRST: u32 = 38u32
+
+/// Height of a capital as a share of the type size in this face.
+pub const CAP: f64 = 0.73
+/// Letters stand this far above the middle of their row, to leave room for tails, in mm.
+pub const LIFT: f64 = 0.43
+
+/// Ink of every slot, as it prints.
+priv fn masks(font: [u8]) -> Option<Vec<Vec<u8>>> {
+    let k = SIDE.to_f64() / SPAN.to_f64()
+    let px = LETTER / CAP * k
+    let .Ok(raster) = try bm_font.TextRasterizer.from_bytes(font) else { return .None }
+    let .Ok(pack) = try bm_font.AtlasPacker.new(2048u32, 2048u32, 2u32) else { return .None }
+    let codes: Vec<u32> = []
+    for i in 0u64..COUNT { codes.push(code(i)) }
+    let .Ok(atlas) = try pack.pack_codepoints(mut raster, px.to_f32(), codes) else { return .None }
+    let base = (SIDE.to_f64() * 0.5 + (0.5 * LETTER - LIFT) * k + 0.5).to_i32()
+    let out: Vec<Vec<u8>> = []
+    for g in atlas.glyphs {
+        let m: Vec<u8> = Vec.filled(SIDE * SIDE, 0u8)
+        let left = ((SIDE.to_f32() - g.x_advance) * 0.5f32 + 0.5f32).to_i32() + g.bearing_x
+        for y in 0u32..g.height { for x in 0u32..g.width {
+            let i = left + x.to_i32()
+            let j = base - g.bearing_y + y.to_i32()
+            if i < 0i32 || j < 0i32 || i >= SIDE.to_i32() || j >= SIDE.to_i32() { continue }
+            m[j.to_u64() * SIDE + i.to_u64()] = atlas.pixels[((g.y + y) * atlas.width + g.x + x).to_u64()]
+        } }
+        out.push(move m)
+    }
+    .Some(move out)
+}
+
+/// files are the display, body and mono fonts.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len != 3u64 { return .None }
+    let .Some(canvas) = bm_folio.Canvas.new(w, h) else { return .None }
+    let .Ok(fonts) = try bm_folio.Type.load(files[0], files[1], files[2]) else { return .None }
+    let .Some(ink) = masks(files[2]) else { return .None }
+    let rare: Vec<(u32, Vec<u8>)> = []
+    for i in 0u64..COUNT { if code(i) > 126u32 { rare.push((code(i), ink[i].clone())) } }
+    let ball = Ball.new(ink)
+    let lay = layout(w, h, density)
+    let size = if lay.wide && !lay.low { 5.0 } else { 3.0 }
+    let .Some(screen) = Screen.new(files[2], lay.shot.w, lay.shot.h, cell_of(size, density)) else { return .None }
+    let none = Spot { id: 0u32, index: 0u64 }
+    let machine = Machine.new()
+    let s = Studio {
+        w, h, density, seen: machine.pose,
+        board: bm_surface.Board.new(move canvas, move fonts, density),
+        lay, font: files[2].clone(), ball: move ball, screen: move screen, machine: move machine, by: .Shape, rare: move rare,
+        line: [], carriage: 0u64, slip: 0.0, text: [], struck: 0u64, size, slow: 8.0, errors: [0.0; 3], gauged: 0u64,
+        photo: .None, grip: none, focus: .None, hover: .None, probe: .None, info: false, link: "", dirty: true, fresh: true,
+        shy: false, opening: 1.4, spin: (0.0, 0.0), save: .Nothing, last: -1.0, press: none, grab: (0.0, 0.0), moved: false, lively: 0u32, turn: false,
+    }
+    s.frame_ball()
+    .Some(move s)
+}
+
+priv fn cell_of(size: f64, density: f64) -> u64 { std.num.max((size * density + 0.5).to_u64(), 3u64) }
+
+/// Size and place of the ball on the stage.
+priv fn Studio.frame_ball(mut s: Studio) {
+    let p = s.lay.shot
+    let (w, h) = (p.w.to_f64(), p.h.to_f64())
+    let outer = (R + RELIEF).to_f64()
+    let unit = std.f64.sqrt(FAR * FAR - outer * outer) / outer
+    s.screen.strike = (0.5 * w, (if s.lay.wide { 0.47 } else { 0.57 }) * h, std.f64.min(0.70 * h, 0.58 * w) * unit)
+    s.screen.home = (s.screen.strike.0, 0.52 * h, s.screen.strike.2)
+    s.screen.apart = s.lay.wide
+    if s.lay.wide {
+        // All of the ball, against the right side and clear of the title.
+        let r = std.f64.min(0.57 * h, 0.40 * w)
+        s.screen.home = (w - 1.05 * r, 0.45 * h, r * unit)
+    }
+    s.machine.stand(if s.lay.wide { WIDE_TILT } else { HOME_TILT })
+    s.screen.approach(s.machine.reach)
+    let (lw, lh) = s.lay.label()
+    let k = s.density
+    let (cw, ch) = (s.screen.sorts.w.to_f64(), s.screen.sorts.h.to_f64())
+    s.screen.hole = Span { x0: 0u64, y0: 0u64, x1: std.num.min((lw * k / cw + 1.0).to_u64(), s.screen.cols), y1: std.num.min((lh * k / ch + 1.0).to_u64(), s.screen.rows) }
+}
+
+priv fn Studio.rescreen(mut s: Studio) {
+    let p = s.lay.shot
+    if Screen.new(s.font, p.w, p.h, cell_of(s.size, s.density)) is .Some(n) { s.screen = move n }
+    s.frame_ball()
+    s.gauged = 0u64
+    s.dirty = true
+    s.fresh = true
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if w < 160u64 || h < 160u64 || !s.board.resize(w, h, density) { return false }
+    s.w = w
+    s.h = h
+    s.density = density
+    s.lay = layout(w, h, density)
+    s.grip = Spot { id: 0u32, index: 0u64 }
+    s.hover = .None
+    s.probe = .None
+    s.rescreen()
+    true
+}
+
+pub fn Studio.mode(s: Studio) -> u64 { match s.by { .Shape => 0u64, .Shade => 1u64, .Typed => 2u64 } }
+
+// Typing.
+
+/// Strike a slot. A long queue is worked off faster.
+pub fn Studio.strike(mut s: Studio, slot: u64) {
+    if s.machine.queue.len() < 400u64 { s.machine.queue.push(slot) }
+}
+
+/// Type one character, if the ball has it.
+pub fn Studio.enter(mut s: Studio, cp: u32) -> bool {
+    if cp == 32u32 {
+        s.machine.queue.push(SPACE)
+        return true
+    }
+    let .Some(i) = slot_of(cp) else { return false }
+    s.strike(i)
+    true
+}
+
+/// Keys that move the paper wait in the same queue.
+pub const SPACE: u64 = 100u64
+pub const BACK: u64 = 101u64
+pub const RETURN: u64 = 102u64
+
+/// How much slower than the machine the next stroke is shown.
+pub fn Studio.pace(s: Studio) -> f64 {
+    if s.shy { return std.f64.max(s.slow, 14.0) }
+    std.f64.max(s.slow / (1.0 + 0.45 * std.num.max(s.machine.queue.len(), 1u64).to_f64() - 0.45), 1.0)
+}
+
+/// Ink on the paper.
+priv fn Studio.print(mut s: Studio, slot: u64) {
+    s.line.push((s.carriage, slot))
+    if s.line.len() > 600u64 { let _ = try s.line.remove(0u64) }
+    let cp = code(slot)
+    if cp < 127u32 {
+        s.text.push(cp.to_u8())
+        if s.text.len() > 4000u64 { let _ = try s.text.remove(0u64) }
+    }
+    s.carriage += 1u64
+    s.slip = 1.0
+    s.struck += 1u64
+    s.gauged = 0u64
+}
+
+/// Handle spaces and the like at the front of the queue.
+priv fn Studio.feed(mut s: Studio) {
+    while s.machine.live >= COUNT && s.machine.queue.len() > 0u64 && s.machine.queue[0] >= COUNT {
+        let .Some(what) = s.machine.next() else { return }
+        if what == SPACE {
+            s.carriage += 1u64
+            s.slip = 1.0
+        } else if what == BACK && s.carriage > 0u64 {
+            s.carriage -= 1u64
+            s.slip = -1.0
+        } else if what == RETURN {
+            s.carriage = 0u64
+            s.slip = 0.0
+            s.line.clear()
+        }
+        s.dirty = true
+    }
+}
+
+// Pacing.
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool, mut out: [u8]) -> bool {
+    let raw = if s.last < 0.0 { 0.016 } else { seconds - s.last }
+    let dt = std.f64.clamp(raw, 0.001, 0.05)
+    s.last = seconds
+    if s.opening >= 0.0 {
+        s.opening -= dt
+        if s.opening < 0.0 || reduced {
+            s.opening = -1.0
+            let _ = s.enter(FIRST)
+            s.shy = true
+        }
+    }
+    s.feed()
+    if reduced {
+        while s.machine.next() is .Some(slot) {
+            s.machine.hold(slot)
+            s.print(slot)
+            s.feed()
+            s.dirty = true
+        }
+        s.slip = 0.0
+        s.spin = (0.0, 0.0)
+        if s.machine.live < COUNT { s.machine.hold(s.machine.live) }
+    }
+    let was = s.machine.live
+    if s.machine.advance(dt, STROKE * s.pace()) is .Some(slot) {
+        s.print(slot)
+        s.dirty = true
+    }
+    if s.machine.live >= COUNT && s.machine.queue.len() == 0u64 { s.shy = false }
+    if s.machine.live != was { s.dirty = true }
+    let sliding = s.slip != 0.0
+    if sliding {
+        s.slip *= std.f64.exp(-dt / (0.10 * STROKE * s.pace()))
+        if std.f64.abs(s.slip) < 0.01 { s.slip = 0.0 }
+    }
+    s.coast(dt)
+    let pose = s.held()
+    s.screen.approach(s.machine.reach)
+    let moving = (pose != s.seen || s.fresh && s.screen.taken == 0u32) && !reduced
+    if pose != s.seen { s.screen.taken = 0u32 }
+    s.seen = pose
+    let more = s.screen.taken < THIRDS
+    let gauge = !more && !s.machine.busy() && s.gauged < 3u64 && s.grip.id == 0u32
+    let lively = s.machine.live < COUNT || sliding || s.lively > 0u32
+    if !more && !s.dirty && !s.fresh && !lively && !gauge && s.save == .Nothing { return false }
+    s.present(mut out, reduced, more, moving, gauge)
+    true
+}
+
+/// Where the ball is, with what the hand did.
+pub fn Studio.held(s: Studio) -> Pose {
+    let p = s.machine.pose
+    if s.machine.live < COUNT { return p }
+    Pose { turn: p.turn + s.machine.free.0, tilt: std.f64.clamp(p.tilt + s.machine.free.1, -1.1, 1.4), far: p.far }
+}
+
+/// The ball runs on after a push.
+priv fn Studio.coast(mut s: Studio, dt: f64) {
+    if s.grip.id == STAGE || s.machine.live < COUNT { return }
+    let (a, b) = s.spin
+    if std.f64.abs(a) + std.f64.abs(b) < 0.02 { return }
+    s.machine.free = (s.machine.free.0 + a * dt, std.f64.clamp(s.machine.free.1 + b * dt, -1.2, 1.2))
+    let k = std.f64.exp(-2.6 * dt)
+    s.spin = (a * k, b * k)
+}
+
+priv fn Studio.present(mut s: Studio, mut out: [u8], reduced: bool, more: bool, moving: bool, gauge: bool) {
+    let p = s.lay.shot
+    if more {
+        let live = if s.machine.at >= 0.12 || s.machine.live >= COUNT { s.machine.marked() } else { COUNT }
+        if moving { s.screen.sketch(s.ball, s.seen, live) } else { s.screen.expose(s.ball, s.seen, live) }
+        if reduced { while s.screen.taken < THIRDS { s.screen.expose(s.ball, s.seen, live) } }
+    } else if gauge {
+        // One of the three in a frame.
+        s.errors[s.gauged] = s.screen.miss(WAYS[s.gauged], s.text)
+        s.gauged += 1u64
+        if s.gauged == 3u64 { s.dirty = true }
+    }
+    if (more || s.dirty) && s.screen.whole() { s.screen.choose(s.by, s.text) }
+    if s.save != .Nothing { s.deliver() }
+    if s.dirty || s.fresh {
+        s.paint()
+        s.blit(mut out)
+        if s.fresh {
+            s.cover(mut out, s.lay.stage)
+            s.screen.forget()
+        } else {
+            let (lw, lh) = s.lay.label()
+            s.cover(mut out, s.lay.stage.inset(0.0, 0.0, lw, lh))
+        }
+    } else {
+        if s.machine.live < COUNT || s.slip != 0.0 || s.lively > 0u32 {
+            // The paper and the graph take turns.
+            s.turn = !s.turn
+            if s.turn {
+                s.paint_paper(s.lay)
+                s.cover(mut out, s.lay.paper)
+            } else {
+                s.paint_motion(s.lay)
+                s.cover(mut out, s.lay.motion)
+            }
+        }
+        s.patch(mut out, 0u64, 0u64, std.num.min(s.w, 1024u64), 1u64)
+    }
+    s.lively = if s.machine.live < COUNT || s.slip != 0.0 { 2u32 } else if s.lively > 0u32 { s.lively - 1u32 } else { 0u32 }
+    let _ = s.screen.stamp(mut out, s.w, p.x, p.y)
+    if s.info { s.cover(mut out, s.lay.drawer) }
+    s.dirty = false
+    s.fresh = false
+}
+
+priv fn Studio.deliver(mut s: Studio) {
+    if s.save == .Text {
+        s.photo = .Some(Photo { name: "type-ball.ans", data: s.screen.ansi() })
+    } else {
+        let p = s.lay.shot
+        let clean: Vec<u8> = Vec.with_capacity<u8>(p.w * p.h * 4u64)
+        for _ in 0u64..p.w * p.h { for v in [6u8, 8u8, 9u8, 255u8] { clean.push(v) } }
+        s.screen.forget()
+        let _ = s.screen.stamp(mut clean[..], p.w, 0u64, 0u64)
+        s.fresh = true
+        let picture = image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: move clean }
+        let done = try image.png.encode(picture)
+        if done is .Ok(data) { s.photo = .Some(Photo { name: "type-ball.png", data: data.clone() }) }
+    }
+    s.save = .Nothing
+}
+
+// Input.
+
+priv fn spot_of(t: Option<bm_surface.Target>) -> Spot {
+    if t is .Some(v) { Spot { id: v.id, index: v.index } } else { Spot { id: 0u32, index: 0u64 } }
+}
+
+/// The letter at a point of the output.
+pub fn Studio.under(s: Studio, x: f64, y: f64) -> Option<u64> {
+    let p = s.lay.shot
+    let u = (x - p.x.to_f64() - s.screen.cx) / s.screen.focal
+    let v = -(y - p.y.to_f64() - s.screen.cy) / s.screen.focal
+    pick(View.new(s.held(), COUNT, s.screen.reach), u.to_f32(), v.to_f32())
+}
+
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64) {
+    let at = bm_folio.pt(x, y)
+    let hit = s.board.hit(at)
+    if phase == 0u32 || phase == 4u32 {
+        let old = if s.hover is .Some(p) { spot_of(s.board.hit(p)) } else { spot_of(.None) }
+        let now = if phase == 0u32 { spot_of(hit) } else { spot_of(.None) }
+        s.hover = if phase == 0u32 { .Some(at) } else { .None }
+        if old != now { s.dirty = true }
+        let near: Option<u64> = if s.grip.id != 0u32 { .None } else if now.id == SORT { .Some(now.index) } else if now.id == STAGE && s.machine.live >= COUNT { s.under(x, y) } else { .None }
+        if near != s.probe {
+            s.probe = near
+            s.dirty = true
+        }
+        if s.grip.id != 0u32 { s.drag(x, y) }
+        return
+    }
+    if phase == 1u32 {
+        let .Some(t) = hit else { return }
+        if s.focus.is_some() {
+            s.focus = .None
+            s.dirty = true
+        }
+        s.press = spot_of(hit)
+        s.grab = (x, y)
+        s.moved = false
+        if t.id == STAGE {
+            s.grip = s.press
+            s.spin = (0.0, 0.0)
+        } else if t.id == DIAL {
+            s.grip = s.press
+            s.drag(x, y)
+        }
+        return
+    }
+    let was = s.grip
+    s.grip = Spot { id: 0u32, index: 0u64 }
+    if was.id == STAGE {
+        if phase == 2u32 && !s.moved { if s.under(x, y) is .Some(i) {
+            s.wake()
+            s.strike(i)
+        } }
+        s.dirty = true
+    } else if was.id == DIAL { s.dirty = true }
+    else if phase == 2u32 && spot_of(hit) == s.press { s.act(s.press) }
+}
+
+/// A person takes over from the opening strike.
+priv fn Studio.wake(mut s: Studio) {
+    if s.opening >= 0.0 { s.opening = -1.0 }
+    s.shy = false
+}
+
+priv fn Studio.drag(mut s: Studio, x: f64, y: f64) {
+    let dx = (x - s.grab.0) / s.density
+    let dy = (y - s.grab.1) / s.density
+    if s.grip.id == STAGE {
+        if std.f64.abs(dx) + std.f64.abs(dy) > 3.0 && !s.moved {
+            s.moved = true
+            s.wake()
+        }
+        if !s.moved || s.machine.live < COUNT { return }
+        // The ball follows the hand.
+        let k = s.density * FAR / s.screen.focal / R.to_f64() * 0.86
+        s.push(dx * k, dy * k)
+        s.spin = (std.f64.clamp(0.5 * s.spin.0 + 0.5 * dx * k * 60.0, -9.0, 9.0), std.f64.clamp(0.5 * s.spin.1 + 0.5 * dy * k * 60.0, -5.0, 5.0))
+        s.grab = (x, y)
+        return
+    }
+    for t in s.board.targets() { if t.id == DIAL && t.index == s.grip.index { s.slide(t.index, t.fraction(bm_folio.pt(x, y))) } }
+}
+
+priv fn Studio.push(mut s: Studio, turn: f64, tilt: f64) {
+    s.machine.free = (s.machine.free.0 + turn, std.f64.clamp(s.machine.free.1 + tilt, -1.2, 1.2))
+}
+
+/// Set a dial from its place on the track.
+pub fn Studio.slide(mut s: Studio, dial: u64, share: f64) {
+    let t = std.f64.clamp(share, 0.0, 1.0)
+    s.dirty = true
+    if dial == SIZE {
+        let n = std.f64.floor(3.0 + 13.0 * t + 0.5)
+        if n != s.size {
+            s.size = n
+            s.rescreen()
+        }
+    } else { s.slow = std.f64.floor(std.f64.pow(32.0, 1.0 - t) + 0.5) }
+}
+
+pub fn Studio.share(s: Studio, dial: u64) -> f64 {
+    if dial == SIZE { (s.size - 3.0) / 13.0 } else { 1.0 - std.f64.ln(s.slow) / std.f64.ln(32.0) }
+}
+
+pub fn Studio.act(mut s: Studio, on: Spot) {
+    s.dirty = true
+    if on.id == HOME { s.link = "../" }
+    else if on.id == MODE { if on.index < 3u64 { s.by = WAYS[on.index] } }
+    else if on.id == INFO { s.open_info(!s.info) }
+    else if on.id == CLOSE { s.open_info(false) }
+    else if on.id == EXPORT { s.save = .Text }
+    else if on.id == PICTURE { s.save = .Picture }
+    else if on.id == SORT {
+        s.wake()
+        s.strike(on.index)
+    }
+}
+
+priv fn Studio.open_info(mut s: Studio, open: bool) {
+    s.info = open
+    s.focus = if s.focus.is_none() { .None } else { .Some(Spot { id: if open { CLOSE } else { INFO }, index: 0u64 }) }
+    s.dirty = true
+    s.fresh = true
+}
+
+/// The wheel turns the ball.
+pub fn Studio.wheel_by(mut s: Studio, by: f64) { if s.machine.live >= COUNT { s.push(-by * 0.002, 0.0) } }
+
+pub fn Studio.key(mut s: Studio, name: str) {
+    let on = if s.focus is .Some(f) { f } else { Spot { id: STAGE, index: 0u64 } }
+    let control = on.id != STAGE
+    if name == "Escape" {
+        if s.info { s.open_info(false) } else {
+            s.focus = .None
+            s.dirty = true
+        }
+    }
+    else if name == "Enter" || name == " " && control {
+        if control { s.act(on) } else {
+            s.wake()
+            s.machine.queue.push(RETURN)
+        }
+    }
+    else if name == "Backspace" {
+        s.wake()
+        s.machine.queue.push(BACK)
+    }
+    else if name.starts_with("Arrow") { s.nudge(on, name) }
+    else {
+        let count = 0u64
+        for _ in name.chars() { count += 1u64 }
+        // Names of other keys are longer words. Committed text can be several characters.
+        if count != 1u64 && !name.contains(" ") && KEYS.contains(name) { return }
+        s.wake()
+        for c in name.chars() { let _ = s.enter(c) }
+    }
+}
+
+/// Names a browser gives to keys that do not type.
+priv const KEYS: str = "Shift Control Alt AltGraph Meta CapsLock Fn FnLock Home End PageUp PageDown Delete Insert Dead Process Unidentified ContextMenu F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 NumLock ScrollLock Pause PrintScreen Compose Clear Help"
+
+/// Arrows change the focused control, or turn the ball.
+priv fn Studio.nudge(mut s: Studio, on: Spot, name: str) {
+    let dx = if name == "ArrowRight" { 1i64 } else if name == "ArrowLeft" { -1i64 } else { 0i64 }
+    let dy = if name == "ArrowDown" { 1i64 } else if name == "ArrowUp" { -1i64 } else { 0i64 }
+    s.dirty = true
+    if on.id == DIAL {
+        if on.index == SIZE { s.slide(SIZE, s.share(SIZE) + (dx - dy).to_f64() / 13.0) }
+        else {
+            let n = std.f64.clamp(s.slow - (dx - dy).to_f64(), 1.0, 32.0)
+            s.slow = n
+        }
+    } else if on.id == SORT {
+        // Rows of the chart run through lower case and then upper case.
+        let col = (on.index % 11u64).to_i64()
+        let row = (on.index / COLUMNS + (if on.index % COLUMNS >= 11u64 { ROWS } else { 0u64 })).to_i64()
+        let c = ((col + dx + 11i64) % 11i64).to_u64()
+        let r = std.num.clamp(row + dy, 0i64, 7i64).to_u64()
+        let to = r % ROWS * COLUMNS + (if r >= ROWS { 11u64 } else { 0u64 }) + c
+        s.focus = .Some(Spot { id: SORT, index: to })
+        s.probe = .Some(to)
+    } else if s.machine.live >= COUNT { s.push(-dx.to_f64() * 0.12, dy.to_f64() * 0.10) }
+}
+
+/// Move the keyboard focus. False lets the page take the Tab key.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let order: Vec<Spot> = []
+    if s.info { order.push(Spot { id: CLOSE, index: 0u64 }) }
+    else {
+        for id in [HOME, MODE, PICTURE, INFO, EXPORT, STAGE, SORT, DIAL] {
+            // The chart is one stop. Arrows move inside it.
+            for i in 0u64..(if id == SORT { 1u64 } else { 3u64 }) { for t in s.board.targets() { if t.id == id && t.index == i { order.push(Spot { id, index: i }) } } }
+        }
+    }
+    let n = order.len()
+    let at = n
+    if s.focus is .Some(f) { for i in 0u64..n { if order[i].id == f.id && (order[i].index == f.index || f.id == SORT) { at = i } } }
+    let next = if at == n { if back { n - 1u64 } else { 0u64 } } else if back { if at == 0u64 { n } else { at - 1u64 } } else { at + 1u64 }
+    s.dirty = true
+    s.focus = if next < n { .Some(order[next]) } else { .None }
+    s.probe = if next < n && order[next].id == SORT { .Some(order[next].index) } else { .None }
+    next < n
+}
+
+/// Shared links: ?type=text&match=shade&size=8&speed=4
+pub fn Studio.route(mut s: Studio, query: str) {
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        let pair = part.split("=")
+        if pair.len() != 2u64 { continue }
+        if pair[0] == "match" { s.by = if pair[1] == "shade" { .Shade } else if pair[1] == "typed" { .Typed } else { .Shape } }
+        if pair[0] == "type" {
+            s.opening = -1.0
+            let words = ""
+            std.enc.push_percent_decode_form_lossy(mut words, pair[1])
+            for c in words.chars() { if s.machine.queue.len() < 200u64 { let _ = s.enter(c) } }
+        }
+        let v = try std.num.parse_f64(pair[1])
+        if v is .Ok(x) {
+            if !std.f64.is_finite(x) { continue }
+            if pair[0] == "size" { s.slide(SIZE, (x - 3.0) / 13.0) }
+            if pair[0] == "speed" { s.slow = std.f64.clamp(std.f64.floor(x + 0.5), 1.0, 32.0) }
+        }
+    }
+}
+
+// Words.
+
+pub fn whole(v: f64) -> str { "${(v + 0.5).to_u64()}" }
+
+pub fn tenths(v: f64) -> str {
+    let n = (v * 10.0 + 0.5).to_u64()
+    "${n / 10u64}.${n % 10u64}"
+}
+
+/// An angle in signed degrees.
+pub fn degrees(v: f64) -> str {
+    let d = v * 180.0 / std.f64.PI
+    if std.f64.abs(d) < 0.05 { "0.0°" } else { "${if d < 0.0 { "−" } else { "+" }}${tenths(std.f64.abs(d))}°" }
+}
+
+pub fn speed(slow: f64) -> str { if slow <= 1.05 { "FULL" } else { "1/${whole(slow)}" } }
+
+/// One character as text.
+pub fn letter(cp: u32) -> str {
+    let one: [u8; 1] = [cp.to_u8()]
+    std.text.from_utf8_lossy(one)
+}
+
+/// What a listener hears for a character.
+pub fn spoken(cp: u32) -> str {
+    if cp == 189u32 { "one half" } else if cp == 188u32 { "one quarter" } else if cp == 162u32 { "cent" } else if cp >= 65u32 && cp <= 90u32 { "capital ${letter(cp)}" } else { letter(cp) }
+}
+
+priv fn Studio.focus_name(s: Studio) -> str {
+    let .Some(f) = s.focus else { return "" }
+    if f.id == HOME { "BloodMagic gallery, button. " }
+    else if f.id == MODE { "${MODES[f.index]} matching, ${f.index + 1u64} of 3. " }
+    else if f.id == INFO { "About, button. " }
+    else if f.id == PICTURE { "Save a picture, button. " }
+    else if f.id == EXPORT { "Export as coloured text, button. " }
+    else if f.id == CLOSE { "Close, button. The notes on this ball are open. " }
+    else if f.id == STAGE { "Ball. Arrows turn it. " }
+    else if f.id == SORT { "${spoken(code(f.index))}. Enter strikes it. " }
+    else if f.id == DIAL { if f.index == SIZE { "Type size ${whole(s.size)} pixels. " } else { "Speed ${if s.slow <= 1.0 { "full" } else { "one ${whole(s.slow)}th" }}. " } }
+    else { "" }
+}
+
+pub fn Studio.caption(s: Studio) -> str {
+    // Only the end of a line is read, once the ball is at home.
+    if s.machine.busy() { return s.focus_name() }
+    let words = ""
+    let from = if s.line.len() > 40u64 { s.line.len() - 40u64 } else { 0u64 }
+    let col = if from < s.line.len() { s.line[from].0 } else { 0u64 }
+    for i in from..s.line.len() {
+        let (at, slot) = s.line[i]
+        if at > col { words = "${words} " }
+        let cp = code(slot)
+        words = "${words}${if cp < 127u32 { letter(cp) } else { spoken(cp) }}"
+        col = at + 1u64
+    }
+    "${s.focus_name()}${if words == "" { "Typing element with 88 characters." } else { "Typed: ${words}" }}"
+}

@@ -1,0 +1,134 @@
+namespace web_terrain_audio
+
+// The two messages between the page and the copy of this module that plays on
+// the audio thread. The page sends laps and notes; the thread sends back the
+// samples it played and how loud every note is.
+
+const HUSH: u32 = 1
+const WEST: u32 = 2
+const EAST: u32 = 4
+/// Flags and the edge setting, then up to two laps, then the notes.
+const HEAD: u64 = 12u64
+const CYCLE: u64 = 8192u64
+/// Peak, and three numbers for every voice.
+const REPORT: u64 = 124u64
+/// Samples the thread keeps for a page that is slow to ask, about 85 ms.
+const HELD: u64 = 4096u64
+
+/// The instrument as it runs on the audio thread, without a page.
+pub struct Speaker {
+    pub choir: Choir
+    priv cycle: Vec<f32>
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    priv held: u64
+}
+
+pub fn Speaker.new() -> Speaker {
+    Speaker { choir: Choir.new(), cycle: Vec.filled(bm_synth_dsp.TABLE,0.0f32)
+        left: Vec.filled(HELD,0.0f32), right: Vec.filled(HELD,0.0f32), held: 0u64 }
+}
+
+fn put_f32(mut out: [u8], at: u64, v: f32) { std.bytes.store_u32_le_slice(mut out,at,std.f32.to_bits(v)) }
+fn get_f32(data: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data,at)) }
+
+/// Write what has changed since the last message. Zero when nothing has.
+pub fn Studio.tell(mut s: Studio, mut out: [u8]) -> u64 {
+    if !s.remote || out.len<HEAD+2u64*CYCLE { return 0u64 }
+    if !(s.hushed || s.west_new || s.east_new) && s.choir.queue.is_empty() { return 0u64 }
+    let flags = (if s.hushed { HUSH } else { 0u32 })|(if s.west_new { WEST } else { 0u32 })|(if s.east_new { EAST } else { 0u32 })
+    std.bytes.store_u32_le_slice(mut out,0u64,flags)
+    std.bytes.store_u64_le_slice(mut out,4u64,std.f64.to_bits(s.ridge))
+    let at = HEAD
+    if s.west_new { for i in 0u64..bm_synth_dsp.TABLE { put_f32(mut out,at+4u64*i,s.west[i]) }; at += CYCLE }
+    if s.east_new { for i in 0u64..bm_synth_dsp.TABLE { put_f32(mut out,at+4u64*i,s.east[i]) }; at += CYCLE }
+    s.hushed = false
+    s.west_new = false
+    s.east_new = false
+    at+s.choir.queue.pack(mut out[at..])
+}
+
+/// Take a message from the page. False for bytes `tell` did not write.
+pub fn Speaker.apply(mut p: Speaker, data: [u8]) -> bool {
+    if data.len<HEAD { return false }
+    let flags = std.bytes.load_u32_le(data,0u64)
+    let ridge = std.f64.from_bits(std.bytes.load_u64_le(data,4u64))
+    if flags>7u32 || !(ridge>=0.0 && ridge<=1.0) { return false }
+    let at = HEAD
+    for ear in [WEST,EAST] {
+        if flags&ear==0u32 { continue }
+        if data.len<at+CYCLE { return false }
+        for i in 0u64..bm_synth_dsp.TABLE { p.cycle[i] = get_f32(data,at+4u64*i) }
+        // The first lap has nothing to fade from.
+        if p.choir.blocks==0u64 { p.choir.west.settle(); p.choir.east.settle() }
+        let _ = if ear==WEST { p.choir.west.shape(p.cycle,ridge) } else { p.choir.east.shape(p.cycle,ridge) }
+        if p.choir.blocks==0u64 { p.choir.west.settle(); p.choir.east.settle() }
+        at += CYCLE
+    }
+    if flags&HUSH!=0u32 { p.choir.hush() }
+    p.choir.queue.unpack(data[at..])
+}
+
+/// Play one block that starts at `time` on the audio clock. Nothing here allocates.
+@budget(max_heap_allocs: 0)
+pub fn Speaker.render(mut p: Speaker, time: f64, mut planes: [f32]) {
+    p.choir.mix(time,mut planes)
+    let n = planes.len/2u64
+    for i in 0u64..n {
+        if p.held>=HELD { break }
+        p.left[p.held] = planes[i]
+        p.right[p.held] = planes[n+i]
+        p.held += 1u64
+    }
+}
+
+/// Write what was played since the last report.
+@budget(max_heap_allocs: 0)
+pub fn Speaker.report(mut p: Speaker, mut out: [u8]) -> u64 {
+    let n = p.held
+    if n==0u64 || out.len<REPORT+8u64*n { return 0u64 }
+    put_f32(mut out,0u64,p.choir.peak)
+    for i in 0u64..VOICES {
+        let v = p.choir.voices[i]
+        let at = 4u64+12u64*i
+        std.bytes.store_u32_le_slice(mut out,at,v.note.to_u32())
+        put_f32(mut out,at+4u64,v.loud.value)
+        std.bytes.store_u32_le_slice(mut out,at+8u64,(if v.live { 1u32 } else { 0u32 })|(if v.held { 2u32 } else { 0u32 }))
+    }
+    for i in 0u64..n {
+        put_f32(mut out,REPORT+4u64*i,p.left[i])
+        put_f32(mut out,REPORT+4u64*(n+i),p.right[i])
+    }
+    p.held = 0u64
+    REPORT+8u64*n
+}
+
+/// Take a report from the thread. `latency` is the time from a sample being
+/// played there to being heard, as the browser gives it.
+pub fn Studio.hear(mut s: Studio, latency: f64, data: [u8]) {
+    if !s.remote || data.len<REPORT || (data.len-REPORT)%8u64!=0u64 { return }
+    s.choir.peak = get_f32(data,0u64)
+    for i in 0u64..VOICES {
+        let at = 4u64+12u64*i
+        let flags = std.bytes.load_u32_le(data,at+8u64)
+        s.choir.show(i,std.bytes.load_u32_le(data,at).to_u64()%128u64,get_f32(data,at+4u64),flags&1u32!=0u32,flags&2u32!=0u32)
+    }
+    let n = (data.len-REPORT)/8u64
+    for i in 0u64..n { s.choir.tape.push(get_f32(data,REPORT+4u64*i),get_f32(data,REPORT+4u64*(n+i))) }
+    s.choir.west.pass(n)
+    s.choir.east.pass(n)
+    if std.f64.is_finite(latency) && latency>=0.0 { s.choir.ahead = latency }
+}
+
+/// The thread is ready (1), or could not start (0) or stopped (2). Without it
+/// the page plays its own copy of the instrument through `mix`.
+pub fn Studio.thread_event(mut s: Studio, kind: u32) {
+    s.remote = kind==1u32
+    s.west_new = s.remote
+    s.east_new = s.remote
+    if kind==2u32 {
+        // The notes that were sounding went with the thread.
+        s.all_off()
+        for i in 0u64..VOICES { s.choir.voices[i].live = false }
+    }
+}

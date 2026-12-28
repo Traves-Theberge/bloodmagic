@@ -1,0 +1,203 @@
+namespace bm_synth_dsp
+
+// One cycle of any shape, played at any pitch. The cycle is split into its
+// harmonics once, and kept as a set of copies that each stop an octave lower,
+// so a high note never folds harmonics back into the range that is heard.
+
+/// Samples in the cycle a `WaveTable` is given.
+pub const TABLE: u64 = 2048u64
+/// Copies kept. Copy 0 has every harmonic; the last is a sine.
+pub const TABLE_LEVELS: u64 = 11u64
+priv const HALF: u64 = 1024u64
+priv const BANK: u64 = 22528u64
+
+pub struct WaveTable {
+    /// Two sets of copies. The idle one is filled, then faded to.
+    priv bank: Vec<f32>
+    /// Where the newest set starts; the other one is being faded from.
+    priv newest: u64
+    priv blend: f32
+    priv step: f32
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv keep_re: Vec<f32>
+    priv keep_im: Vec<f32>
+    priv cosine: Vec<f32>
+    priv sine: Vec<f32>
+}
+
+/// `fade` is the number of samples a new cycle takes to replace the old one.
+pub fn WaveTable.new(fade: u64 = 1024u64) -> WaveTable {
+    let cosine: Vec<f32> = Vec.with_capacity(HALF)
+    let sine: Vec<f32> = Vec.with_capacity(HALF)
+    for i in 0u64..HALF {
+        let a = -6.283185307179586*i.to_f64()/TABLE.to_f64()
+        cosine.push(std.f64.cos(a).to_f32())
+        sine.push(std.f64.sin(a).to_f32())
+    }
+    WaveTable {
+        bank: Vec.filled(2u64*BANK,0.0f32), newest: 0u64
+        blend: 1.0f32, step: 1.0f32/max_u64(fade,1u64).to_f32()
+        re: Vec.filled(TABLE,0.0f32), im: Vec.filled(TABLE,0.0f32)
+        keep_re: Vec.filled(TABLE,0.0f32), keep_im: Vec.filled(TABLE,0.0f32)
+        cosine, sine
+    }
+}
+
+/// Forward transform with the angles worked out beforehand.
+priv fn turn(mut re: [f32], mut im: [f32], cosine: [f32], sine: [f32]) {
+    let n = re.len
+    let j = 0u64
+    for i in 1u64..n {
+        let bit = n>>1u64
+        while (j&bit)!=0u64 { j = j^bit; bit = bit>>1u64 }
+        j = j^bit
+        if i<j {
+            let a = re[i]
+            let b = im[i]
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let half = 1u64
+    while half<n {
+        let hop = n/(half*2u64)
+        let base = 0u64
+        while base<n {
+            for k in 0u64..half {
+                let c = cosine[k*hop]
+                let s = sine[k*hop]
+                let p = base+k
+                let q = p+half
+                let x = c*re[q]-s*im[q]
+                let y = c*im[q]+s*re[q]
+                re[q] = re[p]-x
+                im[q] = im[p]-y
+                re[p] += x
+                im[p] += y
+            }
+            base += half*2u64
+        }
+        half *= 2u64
+    }
+}
+
+/// True while the last cycle is still fading in.
+pub fn WaveTable.busy(t: WaveTable) -> bool { t.blend<1.0f32 }
+
+/// Give the table a new cycle of `TABLE` samples. `slope` runs from 0, the
+/// shape itself, to 1, how steeply it rises; between them the high harmonics
+/// come up gradually. The mean is taken out and the loudness made even, so a
+/// flat shape is silent and others play at the same level, unless a lone
+/// spike would then reach past 0.8.
+/// Returns false, and changes nothing, while an earlier cycle is fading in.
+/// Nothing is allocated.
+@budget(max_heap_allocs: 0)
+pub fn WaveTable.shape(mut t: WaveTable, cycle: [f32], slope: f64 = 0.0) -> bool {
+    if cycle.len!=TABLE || t.busy() { return false }
+    for i in 0u64..TABLE {
+        t.re[i] = finite_or(cycle[i],0.0f32)
+        t.im[i] = 0.0f32
+    }
+    turn(mut t.re[..],mut t.im[..],t.cosine,t.sine)
+    let e = std.f64.clamp(if std.f64.is_finite(slope) { slope } else { 0.0 },0.0,1.0)
+    // A slope of 1 turns every harmonic by a quarter and scales it by its number.
+    let c = std.f64.cos(e*1.5707963267948966).to_f32()
+    let s = std.f64.sin(e*1.5707963267948966).to_f32()
+    let power = 0.0
+    for k in 1u64..HALF {
+        let g = std.f64.pow(k.to_f64(),e).to_f32()
+        let x = t.re[k]*g
+        let y = t.im[k]*g
+        let a = x*c-y*s
+        let b = x*s+y*c
+        t.keep_re[k] = a
+        t.keep_im[k] = b
+        t.keep_re[TABLE-k] = a
+        t.keep_im[TABLE-k] = -b
+        power += 2.0*(a*a+b*b).to_f64()
+    }
+    // An RMS of a quarter leaves room for the peaks of a rough shape.
+    let rms = std.f64.sqrt(power)/TABLE.to_f64()
+    let gain = if rms>1.0e-6 { (0.25/rms/TABLE.to_f64()).to_f32() } else { 0.0f32 }
+    let scale = gain
+    t.newest = BANK-t.newest
+    for level in 0u64..TABLE_LEVELS {
+        let top = HALF>>level
+        for i in 0u64..TABLE { t.re[i] = 0.0f32; t.im[i] = 0.0f32 }
+        for k in 1u64..HALF {
+            if k>=top && k>1u64 { break }
+            t.re[k] = t.keep_re[k]
+            t.im[k] = t.keep_im[k]
+            t.re[TABLE-k] = t.keep_re[TABLE-k]
+            t.im[TABLE-k] = t.keep_im[TABLE-k]
+        }
+        // Swapping the two parts turns the forward transform into its inverse.
+        turn(mut t.im[..],mut t.re[..],t.cosine,t.sine)
+        if level==0u64 {
+            let peak = 0.0f32
+            for i in 0u64..TABLE { peak = max_f32(peak,std.f32.abs(t.re[i])*gain) }
+            // A lone spike is held to 0.8, rather than cut flat further on.
+            if peak>0.8f32 { scale = gain*0.8f32/peak }
+        }
+        let from = t.newest+level*TABLE
+        for i in 0u64..TABLE { t.bank[from+i] = t.re[i]*scale }
+    }
+    t.blend = 0.0f32
+    true
+}
+
+/// The copy to use for a note: the fullest one whose harmonics all stay below
+/// half the sample rate.
+pub fn WaveTable.level_for(hz: f64, sample_rate: f64) -> u64 {
+    if !(hz>0.0 && sample_rate>0.0) { return TABLE_LEVELS-1u64 }
+    let level = 0u64
+    while level+1u64<TABLE_LEVELS && ((HALF>>level)-1u64).to_f64()*hz>=sample_rate*0.5 { level += 1u64 }
+    level
+}
+
+@inline(always)
+priv fn read(bank: [f32], from: u64, i: u64, f: f32) -> f32 {
+    let m = TABLE-1u64
+    let a = bank[from+((i+m)&m)]
+    let b = bank[from+i]
+    let c = bank[from+((i+1u64)&m)]
+    let d = bank[from+((i+2u64)&m)]
+    b+0.5f32*f*(c-a+f*(2.0f32*a-5.0f32*b+4.0f32*c-d+f*(3.0f32*(b-c)+d-a)))
+}
+
+/// The cycle at `phase`, from 0 up to 1.
+@inline(always)
+pub fn WaveTable.at(t: WaveTable, level: u64, phase: f64) -> f32 {
+    let p = (phase-std.f64.floor(phase))*TABLE.to_f64()
+    let i = p.to_u64()&(TABLE-1u64)
+    let f = (p-std.f64.floor(p)).to_f32()
+    let from = level*TABLE
+    let b = read(t.bank,t.newest+from,i,f)
+    if t.blend>=1.0f32 { return b }
+    let a = read(t.bank,BANK-t.newest+from,i,f)
+    a+(b-a)*t.blend
+}
+
+/// Move the fade on by one sample.
+@inline(always)
+pub fn WaveTable.next(mut t: WaveTable) {
+    if t.blend<1.0f32 { t.blend = min_f32(1.0f32,t.blend+t.step) }
+}
+
+/// Move the fade on by `n` samples, for a copy that is drawn and not heard.
+pub fn WaveTable.pass(mut t: WaveTable, n: u64) { t.blend = min_f32(1.0f32,t.blend+t.step*n.to_f32()) }
+
+/// Finish the fade at once, for a page that is not playing.
+pub fn WaveTable.settle(mut t: WaveTable) { t.blend = 1.0f32 }
+
+/// How strong harmonic `k` of the newest cycle is, on the same scale as `at`.
+pub fn WaveTable.harmonic(t: WaveTable, k: u64) -> f32 {
+    if k==0u64 || k>=HALF { return 0.0f32 }
+    let power = 0.0f32
+    for i in 1u64..HALF { power += t.keep_re[i]*t.keep_re[i]+t.keep_im[i]*t.keep_im[i] }
+    if power<=0.0f32 { return 0.0f32 }
+    0.35355339f32*std.f32.sqrt((t.keep_re[k]*t.keep_re[k]+t.keep_im[k]*t.keep_im[k])/power)
+}

@@ -1,0 +1,174 @@
+namespace web_terrain_audio
+
+// Browser ABI for docs/shared/blood_surface.js. Handles reject stale or
+// mismatched calls. Sound is filled by the host's own clock through `mix`.
+struct Files { items: Vec<Vec<u8>> }
+
+@export("files")
+pub fn files() -> u64 { std.hot.box_new(Files { items: [] }) }
+
+@export("append")
+pub fn append(id: u64, data: [u8]) -> bool {
+    std.hot.try_with_box_mut<Files,()>(id) { f => f.items.push(data.to_vec()) }.is_some()
+}
+
+@export("start")
+pub fn start(id: u64, w: u32, h: u32, density: f64, query: [u8]) -> u64 {
+    let .Some(f) = std.hot.try_box_into_inner<Files>(id) else { return 0u64 }
+    if w<160u32 || h<160u32 || !(density>0.0) { return 0u64 }
+    let .Some(app) = Studio.load(f.items,w.to_u64(),h.to_u64(),density) else { return 0u64 }
+    app.route(std.text.from_utf8_lossy(query))
+    std.hot.box_new(move app)
+}
+
+@export("resize")
+pub fn resize(id: u64, w: u32, h: u32, density: f64) -> bool {
+    std.hot.try_with_box_mut<Studio,bool>(id) { s => s.resize(w.to_u64(),h.to_u64(),density) }.unwrap_or(false)
+}
+
+@export("route")
+pub fn route(id: u64, text: [u8]) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.route(std.text.from_utf8_lossy(text)) }
+}
+
+/// The host sends every pointer to `contact` when both are exported.
+@export("pointer")
+pub fn pointer(id: u64, phase: u32, x: f64, y: f64, shift: bool, contact: u32, touch: bool) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.contact(phase,x,y,1u32,touch) }
+}
+
+/// Extra fingers, so a chord can be held by touch. The host sends every
+/// pointer here when this is exported.
+@export("contact")
+pub fn contact(id: u64, phase: u32, x: f64, y: f64, shift: bool, finger: u32, touch: bool) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.contact(phase,x,y,finger,touch) }
+}
+
+@export("key")
+pub fn key(id: u64, text: [u8], committed: bool, shift: bool) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.key(std.text.from_utf8_lossy(text),shift) }
+}
+
+@export("tab")
+pub fn tab(id: u64, back: bool) -> bool {
+    std.hot.try_with_box_mut<Studio,bool>(id) { s => s.tab(back) }.unwrap_or(false)
+}
+
+/// `clock` is the host's audio clock, or a negative number while it is silent.
+@export("frame")
+pub fn frame(id: u64, seconds: f64, reduced: bool, mut pixels: [u8], clock: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Studio>(id) else { return false }
+    let ok = pixels.len==s.pixels().len && s.frame(seconds,reduced,clock)
+    if ok { let _ = std.slice.copy_bytes(mut pixels,s.pixels()) }
+    std.hot.box_put(id,move s)
+    ok
+}
+
+@export("announce")
+pub fn announce(id: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box_mut<Studio,str>(id) { s => s.announcement() }.unwrap_or("")
+    if text.len()<=out.len { std.slice.copy_bytes(mut out,std.bytes.of_str(text)).to_u32() } else { 0u32 }
+}
+
+/// 0 while the page is silent, or a number that changes when sound starts.
+@export("audio")
+pub fn audio(id: u64) -> i32 {
+    std.hot.try_with_box_mut<Studio,i32>(id) { s => s.stream_id().to_i32() }.unwrap_or(0i32)
+}
+
+@export("audio_fail")
+pub fn audio_fail(id: u64) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.silence() }
+}
+
+/// Fill one block of sound, `delay` seconds after the clock of the last frame.
+@export("mix")
+pub fn mix(id: u64, delay: f64, mut planes: [f32]) -> bool {
+    let .Some(s) = std.hot.try_box_take<Studio>(id) else { return false }
+    s.mix(delay,mut planes)
+    std.hot.box_put(id,move s)
+    true
+}
+
+// The audio thread's half of the browser ABI. The host makes the first four
+// calls there, on a second copy of this module, and the rest on the page.
+
+@export("audio_start")
+pub fn audio_start(rate: f64) -> u64 { if rate==RATE { std.hot.box_new(Speaker.new()) } else { 0u64 } }
+
+@export("audio_apply")
+pub fn audio_apply(id: u64, data: [u8]) -> bool {
+    std.hot.try_with_box_mut<Speaker,bool>(id) { p => p.apply(data) }.unwrap_or(false)
+}
+
+@export("audio_render")
+pub fn audio_render(id: u64, time: f64, mut planes: [f32]) -> bool {
+    let .Some(p) = std.hot.try_box_take<Speaker>(id) else { return false }
+    p.render(time,mut planes)
+    std.hot.box_put(id,move p)
+    true
+}
+
+@export("audio_report")
+pub fn audio_report(id: u64, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Speaker>(id) else { return 0u32 }
+    let n = p.report(mut out)
+    std.hot.box_put(id,move p)
+    n.to_u32()
+}
+
+/// Write the next message for the thread, or nothing.
+@export("audio_events")
+pub fn audio_events(id: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Studio>(id) else { return 0u32 }
+    let n = s.tell(mut out)
+    std.hot.box_put(id,move s)
+    n.to_u32()
+}
+
+@export("audio_played")
+pub fn audio_played(id: u64, latency: f64, data: [u8]) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.hear(latency,data) }
+}
+
+/// 0 the thread could not start, 1 it is ready, 2 it stopped. The text says why.
+@export("audio_event")
+pub fn audio_event(id: u64, kind: u32, text: [u8]) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.thread_event(kind) }
+}
+
+@export("key_up")
+pub fn key_up(id: u64, text: [u8]) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.key_up(std.text.from_utf8_lossy(text)) }
+}
+
+/// A page in the background does not play on.
+@export("hidden")
+pub fn hidden(id: u64) {
+    let _ = std.hot.try_with_box_mut<Studio,()>(id) { s => s.silence() }
+}
+
+/// Bytes of a finished export, or zero.
+@export("size")
+pub fn size(id: u64) -> u32 {
+    std.hot.try_with_box_mut<Studio,u32>(id) { s => if s.file is .Some(f) { f.len().to_u32() } else { 0u32 } }.unwrap_or(0u32)
+}
+
+@export("take")
+pub fn take(id: u64, mut name: [u8], mut data: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Studio>(id) else { return 0u32 }
+    let label = s.name.clone()
+    let n = 0u32
+    if s.file is .Some(bytes) {
+        if !bytes.is_empty() && data.len==bytes.len() && name.len>=label.len() {
+            let _ = std.slice.copy_bytes(mut data,bytes)
+            n = std.slice.copy_bytes(mut name,std.bytes.of_str(label)).to_u32()
+        }
+    }
+    if n>0u32 { s.file = .None }
+    std.hot.box_put(id,move s)
+    n
+}
+
+@export("stop")
+pub fn stop(id: u64) -> bool { std.hot.try_box_drop<Studio>(id) }

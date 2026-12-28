@@ -1,0 +1,341 @@
+namespace web_terrain_audio
+
+// The tests drive the same value the browser drives, over the real ground.
+
+priv fn open(w: u64 = 1440u64, h: u64 = 900u64) -> Option<Studio> needs { std.sys.Fs } {
+    let files: Vec<Vec<u8>> = []
+    for path in ["docs/fonts/IBMPlexSansCondensed-SemiBold.woff2","docs/fonts/Inter-Medium.woff2","docs/fonts/JetBrainsMono-Regular.woff2"
+        ,"docs/web_field_studies/data/helens.i16","docs/web_map_studio/data/globe/height.i16.gz"] {
+        let data = try { std.sys.Fs.read(path)? } catch { _ => { return .None } }
+        files.push(move data)
+    }
+    Studio.load(files,w,h,1.0)
+}
+
+priv fn middle(s: Studio, id: u32, index: u64) -> bm_folio.Point {
+    for t in s.board.targets() { if t.id==id && t.index==index { return t.area.at(0.5,0.5) } }
+    bm_folio.pt(-1.0,-1.0)
+}
+
+/// Frames of a sixtieth of a second, with the sound the host asks for.
+priv fn run(mut s: Studio, from: u64, n: u64, mut out: Vec<f32>) {
+    let planes = Vec.filled(1600u64,0.0f32)
+    for i in from..from+n {
+        let time = (i+1u64).to_f64()/60.0
+        let _ = s.frame(time,false,time)
+        if !s.sound { continue }
+        s.mix(0.0,mut planes[..])
+        for k in 0u64..800u64 { out.push(planes[k]) }
+    }
+}
+
+/// How far the light of a place spreads about its mean, of 255.
+fn light_spread(l: Land) -> f64 {
+    let n = l.light.len().to_f64()
+    let sum = 0.0
+    let square = 0.0
+    for v in l.light { sum += v.to_f64(); square += v.to_f64()*v.to_f64() }
+    std.f64.sqrt(square/n-sum/n*sum/n)
+}
+
+test "a plain is lit with nearly as much contrast as a mountain" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        let crater = light_spread(s.land)
+        assert crater>70.0 && relief_gain(s.land.raised)==1.0
+        for i in 1u64..4u64 { s.open(i); assert light_spread(s.land)>0.8*crater }
+    }
+}
+
+test "every place loads with its real heights" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        // The survey's own lowest and highest ground, to a metre.
+        assert std.f64.abs(s.land.low-1178.0)<1.5 && std.f64.abs(s.land.high-2533.0)<1.5
+        assert std.f64.abs(s.land.least-1178.0)<1.5 && std.f64.abs(s.land.most-2533.0)<1.5
+        // Middle of the first square is the 151st sample each way.
+        assert std.f64.abs(s.land.height(0.5,0.5)-short(s.survey,150u64*301u64+150u64)*0.1)<0.5
+        s.open(1u64)
+        assert s.land.high>5500.0 && s.land.low<100.0
+        s.open(2u64)
+        assert s.land.high>3000.0 && s.land.low< -5000.0
+        // The panel names samples, which stay below the real 4,207 m summit.
+        assert s.land.most>2900.0 && s.land.most<4207.0 && s.land.most<=s.land.high+1.0
+        // Most of the floor round Hawaii lies more than four kilometres down.
+        let deep = 0u64
+        for z in s.land.metres { if z< -4000.0f32 { deep += 1u64 } }
+        assert deep>SIDE*SIDE/2u64
+        s.open(3u64)
+        assert s.land.high<500.0 && s.land.low< -4000.0
+        for v in s.land.raised { assert v>=0.0f32 && v<0.5f32 }
+    }
+}
+
+test "the page opens silent, and play starts a chord that stays" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        let out: Vec<f32> = []
+        run(mut s,0u64,2u64,mut out)
+        assert !s.sound && s.stream_id()==0u64 && out.is_empty()
+        let p = middle(s,PLAY,0u64)
+        s.contact(1u32,p.x,p.y)
+        s.contact(2u32,p.x,p.y)
+        assert s.sound && s.stream_id()>0u64
+        run(mut s,2u64,120u64,mut out)
+        let loud = 0.0f32
+        for v in out { assert std.f32.is_finite(v); loud = std.f32.max(loud,std.f32.abs(v)) }
+        assert loud>0.1f32 && loud<0.8f32
+        let held = 0u64
+        for v in s.choir.voices { if v.held { held += 1u64 } }
+        assert held==4u64
+        // Stop lets it die away, and then asks for no more sound.
+        s.contact(1u32,p.x,p.y)
+        s.contact(2u32,p.x,p.y)
+        run(mut s,122u64,150u64,mut out)
+        assert !s.sound && s.stream_id()==0u64
+        assert std.f32.abs(out[out.len()-1u64])<0.002f32
+    }
+}
+
+/// Largest change of slope from one sample to the next, which a click makes.
+priv fn roughest(v: [f32]) -> f32 {
+    let most = 0.0f32
+    for i in 2u64..v.len { most = std.f32.max(most,std.f32.abs(v[i]-2.0f32*v[i-1u64]+v[i-2u64])) }
+    most
+}
+
+test "dragging the loop over the ground makes no clicks" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        s.put(DRIFT,0.0)
+        let still: Vec<f32> = []
+        s.toggle_sound()
+        run(mut s,0u64,90u64,mut still)
+        let moving: Vec<f32> = []
+        let p = middle(s,MAP,0u64)
+        s.contact(1u32,p.x,p.y)
+        for i in 0u64..60u64 {
+            s.contact(0u32,p.x+140.0*std.f64.sin(i.to_f64()*0.21),p.y+60.0*std.f64.sin(i.to_f64()*0.13))
+            run(mut s,90u64+i,1u64,mut moving)
+        }
+        s.contact(2u32,p.x,p.y)
+        // The ground it crosses may be rougher, but not many times rougher.
+        assert roughest(moving)<3.0f32*roughest(still[4800u64..])
+    }
+}
+
+test "a note repeats at its own pitch and is made of the lap" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        s.put(DRIFT,0.0)
+        s.put(RIDGE,0.0)
+        s.choir.room.mix = 0.0f32
+        s.key_up("")
+        s.note_on(57u64)
+        let out: Vec<f32> = []
+        run(mut s,0u64,60u64,mut out)
+        // The left ear hears 220 Hz and three parts in ten thousand, so half a
+        // second in, the note must still be the lap read at exactly that pitch.
+        let level = bm_synth_dsp.WaveTable.level_for(220.0,48000.0)
+        let both = 0.0
+        let heard = 0.0
+        let lap = 0.0
+        for i in 24000u64..28800u64 {
+            let a = out[i].to_f64()
+            let b = s.choir.west.at(level,i.to_f64()*220.0*1.0003/48000.0).to_f64()
+            both += a*b
+            heard += a*a
+            lap += b*b
+        }
+        assert heard>1.0 && both/std.f64.sqrt(heard*lap)>0.9999
+        // With no edge the sound follows the height of the ground.
+        let high = 0u64
+        let low = 0u64
+        for i in 0u64..DRAWN { if s.lap[i]>s.lap[high] { high = i }; if s.lap[i]<s.lap[low] { low = i } }
+        let top = s.choir.east.at(0u64,high.to_f64()/DRAWN.to_f64())
+        let bottom = s.choir.east.at(0u64,low.to_f64()/DRAWN.to_f64())
+        for i in 0u64..64u64 { let v = s.choir.east.at(0u64,i.to_f64()/64.0); assert v<top+0.02f32 && v>bottom-0.02f32 }
+    }
+}
+
+test "the loop goes where it is put and stays on the ground" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        let _ = s.frame(0.0,false,-1.0)
+        let view = s.camera(s.layout().stage)
+        // Press the picture of a known place, and the loop is centred there.
+        let h = (s.land.height(0.36,0.62)-s.land.low)*s.land.rise
+        let q = view.project(-0.14f32,0.12f32,h.to_f32())
+        s.contact(1u32,q.x.to_f64(),q.y.to_f64())
+        assert std.f64.abs(s.loop_at.x-0.36)<0.01 && std.f64.abs(s.loop_at.y-0.62)<0.01
+        s.contact(2u32,q.x.to_f64(),q.y.to_f64())
+        for step in 0u64..90u64 { s.key("ArrowRight",true) }
+        s.put(SIZE,1.0)
+        for i in 0u64..64u64 {
+            let (u,v) = s.ring().at(i.to_f64()/64.0,s.land.width,1.015)
+            assert u>=0.0 && u<=1.0 && v>=0.0 && v<=1.0
+        }
+    }
+}
+
+test "every ring keeps its own height, and a released note sinks to nothing" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        s.key_up("")
+        for key in ["a","d","g"] { s.key(key) }
+        let out: Vec<f32> = []
+        run(mut s,0u64,60u64,mut out)
+        let b = s.typed_base()
+        assert s.shelves[b]>0.0 && s.shelves[b+4u64]-s.shelves[b]>0.06 && s.shelves[b+7u64]-s.shelves[b+4u64]>0.06
+        assert s.lowest()==b
+        let before = shown(voice_of(s,b+4u64))
+        s.key_up("d")
+        run(mut s,60u64,30u64,mut out)
+        let during = shown(voice_of(s,b+4u64))
+        assert during<before-0.2 && during>0.0
+        run(mut s,90u64,240u64,mut out)
+        assert voice_of(s,b+4u64)==0.0 && s.shelves[b+4u64]==0.0
+        // The one above has moved down to stand next to the lowest.
+        assert s.shelves[b+7u64]-s.shelves[b]<0.071
+    }
+}
+
+priv fn voice_of(s: Studio, note: u64) -> f64 {
+    for v in s.choir.voices { if v.live && v.note==note { return v.loud.value.to_f64() } }
+    0.0
+}
+
+test "the points run as much slower as the page says" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        s.key_up("")
+        s.note_on(60u64)
+        let out: Vec<f32> = []
+        run(mut s,0u64,241u64,mut out)
+        // Four seconds of middle C are 1046.5 laps heard and 4.186 shown.
+        let t = s.point_of(60u64)
+        assert std.f64.abs(t-0.186)<0.02
+        // Under the pointer they stand still.
+        s.held_at = .Some(0.25)
+        assert s.point_of(60u64)==0.25
+    }
+}
+
+/// One frame of the page and the thread, with messages both ways.
+priv fn step_pair(mut s: Studio, mut p: Speaker, frame: u64, mut wire: [u8], mut planes: [f32]) -> bool {
+    let time = (frame+1u64).to_f64()/60.0
+    let _ = s.frame(time,false,time)
+    let n = s.tell(mut wire)
+    if n>0u64 && !p.apply(wire[0u64..n]) { return false }
+    p.render(time,mut planes)
+    let m = p.report(mut wire)
+    s.hear(0.012,wire[0u64..m])
+    true
+}
+
+test "the page and the audio thread stay in step with a page that plays for itself" {
+    provide { std.sys.Host } {
+        let .Some(own) = open(480u64,400u64) else { assert false; return }
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        let p = Speaker.new()
+        s.thread_event(1u32)
+        let wire = Vec.filled(65536u64,0u8)
+        let there = Vec.filled(1600u64,0.0f32)
+        let here = Vec.filled(1600u64,0.0f32)
+        for frame in 0u64..150u64 {
+            for pair in [(1u64,"Play"),(30u64,"a"),(41u64,"g"),(60u64,"3"),(80u64,"c"),(96u64,"Escape"),(110u64,"j")] {
+                if pair.0==frame { own.key(pair.1); s.key(pair.1) }
+            }
+            if frame>=10u64 && frame<50u64 {
+                let v = (frame-10u64).to_f64()/40.0
+                for id in [SIZE,STRETCH,TURN,RIDGE] { own.put(id,v); s.put(id,v) }
+            }
+            assert step_pair(mut s,mut p,frame,mut wire[..],mut there[..])
+            let time = (frame+1u64).to_f64()/60.0
+            let _ = own.frame(time,false,time)
+            own.mix(0.0,mut here[..])
+            for i in 0u64..1600u64 { assert std.f32.abs(here[i]-there[i])<0.00001f32 }
+            for i in 0u64..VOICES {
+                let a = own.choir.voices[i]
+                let b = s.choir.voices[i]
+                assert a.live==b.live && a.held==b.held && a.note==b.note && a.loud.value==b.loud.value
+            }
+        }
+        assert own.choir.peak>0.01f32 && own.choir.tape.filled==s.choir.tape.filled
+        assert !p.apply(wire[0u64..5u64])
+        s.thread_event(2u32)
+        assert !s.remote && s.tell(mut wire[..])==0u64 && s.lowest()==s.base()
+        s.key("d")
+        s.mix(0.0,mut here[..])
+        assert s.choir.peak>0.0f32
+    }
+}
+
+test "every control is reached by the keyboard and answers to it" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        let _ = s.frame(0.0,false,-1.0)
+        let seen = 0u64
+        while s.tab(false) {
+            seen += 1u64
+            let _ = s.frame(0.1*seen.to_f64(),true,-1.0)
+            assert s.announcement()!=""
+            let (id,_) = stops()[s.focus.unwrap_or(0u64)]
+            if is_slider(id) {
+                let before = (s.loop_at.radius,s.loop_at.narrow,s.loop_at.turn,s.ridge,s.drift)
+                s.key("ArrowRight",true)
+                let after = (s.loop_at.radius,s.loop_at.narrow,s.loop_at.turn,s.ridge,s.drift)
+                assert before.0!=after.0 || before.1!=after.1 || before.2!=after.2 || before.3!=after.3 || before.4!=after.4
+            }
+        }
+        // Export waits until there is something to export.
+        assert seen==stops().len-1u64
+        s.key("Hawaii")
+        assert s.place==2u64 && s.announcement().contains("HAWAII")
+        for size in [(390u64,844u64),(320u64,560u64),(844u64,390u64),(1024u64,768u64),(1920u64,1080u64)] {
+            assert s.resize(size.0,size.1,1.0) && s.frame(9.0,true,-1.0)
+            for t in s.board.targets() {
+                assert t.area.x>=-0.5 && t.area.x+t.area.w<=size.0.to_f64()+0.5 && t.area.y+t.area.h<=size.1.to_f64()+0.5
+            }
+        }
+    }
+}
+
+test "a note over the chord ends with its key, and one of the chord is let go by playing it" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        s.key_up("")
+        s.toggle_sound()
+        let c = s.typed_base()
+        assert s.staying() && s.latched[c] && s.latched[c+4u64]
+        s.key("g")
+        s.key_up("g")
+        assert !s.latched[c+7u64] && !s.down_notes[c+7u64]
+        s.key("a")
+        assert !s.latched[c] && s.down_notes[c]
+        s.key_up("a")
+        assert !s.down_notes[c] && s.latched[c+4u64]
+        // The button lets go of what is left, and only then turns hold on.
+        s.key("c")
+        assert !s.staying()
+        s.key("c")
+        s.key("g")
+        s.key_up("g")
+        assert s.hold && s.latched[c+7u64]
+        s.key("g")
+        s.key_up("g")
+        assert !s.latched[c+7u64]
+    }
+}
+
+test "what was played comes back as a sound file" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(480u64,400u64) else { assert false; return }
+        let out: Vec<f32> = []
+        s.toggle_sound()
+        run(mut s,0u64,12u64,mut out)
+        s.key("Export")
+        let .Some(file) = s.file else { assert false; return }
+        assert bm_synth_dsp.is_valid_wav_header(file[..],9600u64,48000u32) && s.name=="terrain-audio.wav"
+    }
+}

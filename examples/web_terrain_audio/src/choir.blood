@@ -1,0 +1,146 @@
+namespace web_terrain_audio
+
+// The instrument: one lap of the ground, read at the pitch of every note held.
+// The left ear reads a slightly smaller loop than the right.
+
+const RATE: f64 = 48000.0
+const VOICES: u64 = 10u64
+/// Seconds kept for the file.
+const KEPT: u64 = 8u64
+
+@derive(Copy)
+pub struct Voice {
+    pub note: u64
+    pub loud: bm_synth_dsp.Smooth
+    pub level: u64
+    priv left: f64
+    priv right: f64
+    priv step: f64
+    priv pan: f32
+    pub held: bool
+    pub live: bool
+}
+
+pub struct Choir {
+    pub voices: Vec<Voice>
+    pub queue: bm_synth_dsp.PlayQueue
+    pub west: bm_synth_dsp.WaveTable
+    pub east: bm_synth_dsp.WaveTable
+    pub room: bm_synth_dsp.FdnReverb4
+    pub tape: bm_synth_dsp.Tape
+    pub peak: f32
+    pub ahead: f64
+    pub blocks: u64
+}
+
+pub fn Choir.new() -> Choir {
+    let quiet = Voice { note: 0u64, loud: bm_synth_dsp.Smooth.new(0.0f32,18.0f32,48000.0f32), level: 0u64
+        left: 0.0, right: 0.0, step: 0.0, pan: 0.0f32, held: false, live: false }
+    Choir {
+        voices: Vec.filled(VOICES,quiet), queue: bm_synth_dsp.PlayQueue.new(128u64)
+        west: bm_synth_dsp.WaveTable.new(2048u64), east: bm_synth_dsp.WaveTable.new(2048u64)
+        room: bm_synth_dsp.FdnReverb4.new(48000.0f32,0.82f32,0.34f32,0.28f32)
+        tape: bm_synth_dsp.Tape.new(KEPT*48000u64), peak: 0.0f32, ahead: 0.0, blocks: 0u64
+    }
+}
+
+fn hertz(note: u64) -> f64 { 440.0*std.f64.pow(2.0,(note.to_f64()-69.0)/12.0) }
+
+/// Show a voice as the audio thread reports it.
+fn Choir.show(mut c: Choir, i: u64, note: u64, loud: f32, live: bool, held: bool) {
+    let v = c.voices[i]
+    v.note = note
+    v.level = bm_synth_dsp.WaveTable.level_for(hertz(note),RATE)
+    v.loud.value = loud
+    v.live = live
+    v.held = held
+    c.voices[i] = v
+}
+
+fn Choir.start(mut c: Choir, note: u64, velocity: f32, pan: f32) {
+    // The same note again, a free voice, or the quietest one.
+    let pick = 0u64
+    let least = 1.0e9f32
+    for i in 0u64..VOICES {
+        let v = c.voices[i]
+        if v.live && v.note==note { pick = i; break }
+        let weight = if v.live { v.loud.value+(if v.held { 1.0f32 } else { 0.0f32 }) } else { -1.0f32 }
+        if weight<least { least = weight; pick = i }
+    }
+    let v = c.voices[pick]
+    if !v.live { v.left = 0.0; v.right = 0.0; v.loud.snap(0.0f32) }
+    let hz = hertz(note)
+    v.note = note
+    v.step = hz/RATE
+    v.level = bm_synth_dsp.WaveTable.level_for(hz,RATE)
+    v.pan = pan
+    v.held = true
+    v.live = true
+    v.loud.set_time(18.0f32,48000.0f32)
+    // Low notes need more level to sound as loud as high ones.
+    let lean = std.f64.clamp(std.f64.pow(220.0/hz,0.35),0.5,1.5).to_f32()
+    v.loud.aim(velocity*lean)
+    c.voices[pick] = v
+}
+
+fn Choir.release(mut c: Choir, note: u64) {
+    for i in 0u64..VOICES {
+        if c.voices[i].live && c.voices[i].note==note {
+            c.voices[i].held = false
+            c.voices[i].loud.set_time(280.0f32,48000.0f32)
+            c.voices[i].loud.aim(0.0f32)
+        }
+    }
+}
+
+pub fn Choir.hush(mut c: Choir) {
+    c.queue.clear()
+    for i in 0u64..VOICES { if c.voices[i].live { c.release(c.voices[i].note) } }
+}
+
+/// Fill one block, the left channel and then the right. `start` is the time of
+/// its first sample on the audio clock. Nothing here allocates.
+@budget(max_heap_allocs: 0)
+pub fn Choir.mix(mut c: Choir, start: f64, mut planes: [f32]) {
+    let n = planes.len/2u64
+    let peak = 0.0f32
+    let limit = bm_synth_dsp.SoftLimiter { drive: 1.0f32, ceiling: 0.95f32 }
+    for i in 0u64..n {
+        let now = start+i.to_f64()/RATE
+        while c.queue.front() is .Some(e) {
+            if e.at>now { break }
+            let _ = c.queue.pop()
+            let note = e.note.to_u64()
+            match e.kind {
+                bm_synth_dsp.PlayKind.NoteOn => c.start(note,e.velocity,e.pan)
+                bm_synth_dsp.PlayKind.NoteOff => c.release(note)
+                bm_synth_dsp.PlayKind.AllOff => { for k in 0u64..VOICES { if c.voices[k].live { c.release(c.voices[k].note) } } }
+            }
+        }
+        let l = 0.0f32
+        let r = 0.0f32
+        for k in 0u64..VOICES {
+            if !c.voices[k].live { continue }
+            let v = c.voices[k]
+            let g = v.loud.next()
+            if !v.held && g<0.00002f32 { v.live = false }
+            l += c.west.at(v.level,v.left)*g*(1.0f32-0.5f32*v.pan)
+            r += c.east.at(v.level,v.right)*g*(1.0f32+0.5f32*v.pan)
+            // Three parts in ten thousand apart, so the two ears drift slowly.
+            v.left += v.step*1.0003
+            v.right += v.step*0.9997
+            if v.left>=1.0 { v.left -= 1.0 }
+            if v.right>=1.0 { v.right -= 1.0 }
+            c.voices[k] = v
+        }
+        c.west.next()
+        c.east.next()
+        let s = limit.process_stereo(c.room.process(bm_synth_dsp.StereoSample.new(l*0.26f32,r*0.26f32)))
+        planes[i] = s.l
+        planes[n+i] = s.r
+        c.tape.push(s.l,s.r)
+        peak = std.f32.max(peak,std.f32.max(std.f32.abs(s.l),std.f32.abs(s.r)))
+    }
+    c.peak = peak
+    c.blocks += 1u64
+}
