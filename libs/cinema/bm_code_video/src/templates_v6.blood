@@ -1,0 +1,842 @@
+// SPDX-License-Identifier: MIT
+namespace bm_code_video
+
+/// Minimum tempo in BPM accepted by beat-snap and `BroadcastLowerThird`.
+pub const MIN_BPM: f64 = 20.0f64
+/// Maximum tempo in BPM accepted by beat-snap and `BroadcastLowerThird`.
+pub const MAX_BPM: f64 = 300.0f64
+/// Maximum subdivision per beat accepted by beat-snap helpers.
+pub const MAX_BEAT_SUBDIV: u32 = 16u32
+/// Maximum beat markers returned by `beat_markers`.
+pub const MAX_BEAT_MARKERS: u64 = 1024u64
+/// Maximum cues allowed in a single `CaptionTrack`.
+pub const MAX_CAPTION_CUES: u64 = 256u64
+/// Maximum UTF-8 byte length allowed for a single caption cue.
+pub const MAX_CAPTION_CUE_CHARS: u64 = 160u64
+/// Maximum lines allowed inside a single caption cue.
+pub const MAX_CAPTION_LINES: u64 = 3u64
+/// Maximum cue timestamp in milliseconds (`99:59:59.999`).
+pub const MAX_CAPTION_MS: u64 = 359_999_999u64
+
+/// Fail-closed error categories returned by caption export and beat-snap helpers.
+@derive(Copy, Eq, Show)
+pub enum CaptionError {
+    InvalidFps,
+    InvalidBpm,
+    InvalidSubdiv,
+    NegativeTimestamp,
+    InvertedTimestamp,
+    OverlappingCue,
+    TimestampOverflow,
+    EmptyText,
+    ControlChar,
+    ArrowInjection,
+    BlankLineInjection,
+    CueTooLong,
+    TooManyCues,
+    TooManyLines,
+    TooManyMarkers,
+    EncodingError,
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn CaptionError.as_str(err: CaptionError) -> str {
+    match err {
+        .InvalidFps => "invalid_fps",
+        .InvalidBpm => "invalid_bpm",
+        .InvalidSubdiv => "invalid_subdiv",
+        .NegativeTimestamp => "negative_timestamp",
+        .InvertedTimestamp => "inverted_timestamp",
+        .OverlappingCue => "overlapping_cue",
+        .TimestampOverflow => "timestamp_overflow",
+        .EmptyText => "empty_text",
+        .ControlChar => "control_char",
+        .ArrowInjection => "arrow_injection",
+        .BlankLineInjection => "blank_line_injection",
+        .CueTooLong => "cue_too_long",
+        .TooManyCues => "too_many_cues",
+        .TooManyLines => "too_many_lines",
+        .TooManyMarkers => "too_many_markers",
+        .EncodingError => "encoding_error",
+    }
+}
+
+/// Frame-accurate closed-caption cue spanning `[start_frame, end_frame)`.
+pub struct CaptionCue {
+    pub start_frame: i64,
+    pub end_frame: i64,
+    pub text: str,
+}
+
+/// Constructs a `CaptionCue` without mutating input fields.
+pub fn CaptionCue.new(start_frame: i64, end_frame: i64, text: str) -> CaptionCue {
+    CaptionCue { start_frame: start_frame, end_frame: end_frame, text: text.clone() }
+}
+
+/// Deterministic frame-accurate closed-caption timeline.
+pub struct CaptionTrack {
+    pub fps: f64,
+    pub cues: Vec<CaptionCue>,
+}
+
+priv fn validate_fps_f64(fps: f64) -> Result<bool, CaptionError> {
+    if !std.f64.is_finite(fps) || fps < MIN_FPS.to_f64() || fps > MAX_FPS.to_f64() {
+        return .Err(.InvalidFps)
+    }
+    .Ok(true)
+}
+
+priv fn validate_bpm_f64(bpm: f64) -> Result<bool, CaptionError> {
+    if !std.f64.is_finite(bpm) || bpm < MIN_BPM || bpm > MAX_BPM {
+        return .Err(.InvalidBpm)
+    }
+    .Ok(true)
+}
+
+priv fn validate_subdiv(subdiv: u32) -> Result<bool, CaptionError> {
+    if subdiv == 0u32 || subdiv > MAX_BEAT_SUBDIV {
+        return .Err(.InvalidSubdiv)
+    }
+    .Ok(true)
+}
+
+priv fn frame_to_ms_checked(frame: i64, fps: f64) -> Result<u64, CaptionError> {
+    if frame < 0i64 {
+        return .Err(.NegativeTimestamp)
+    }
+    let _ = validate_fps_f64(fps)?
+    let ms_f = std.f64.round(frame.to_f64() * 1000.0f64 / fps)
+    if !std.f64.is_finite(ms_f) || ms_f < 0.0f64 || ms_f > MAX_CAPTION_MS.to_f64() {
+        return .Err(.TimestampOverflow)
+    }
+    .Ok(ms_f.to_u64())
+}
+
+/// Validates caption text against control chars, cue-framing injection, and bounds.
+pub fn validate_caption_text(text: str) -> Result<bool, CaptionError> {
+    let n = text.len()
+    if n == 0u64 {
+        return .Err(.EmptyText)
+    }
+    if n > MAX_CAPTION_CUE_CHARS {
+        return .Err(.CueTooLong)
+    }
+    let lines = 1u64
+    let non_space = false
+    let line_has_content = false
+    let prev_nl = false
+    for i in 0u64..n {
+        let b = text.byte(i)
+        if b == 10u8 {
+            if i == 0u64 || i + 1u64 == n || prev_nl || !line_has_content {
+                return .Err(.BlankLineInjection)
+            }
+            lines += 1u64
+            if lines > MAX_CAPTION_LINES {
+                return .Err(.TooManyLines)
+            }
+            prev_nl = true
+            line_has_content = false
+        } else if b < 32u8 || b == 127u8 {
+            return .Err(.ControlChar)
+        } else {
+            prev_nl = false
+            if b != 32u8 {
+                non_space = true
+                line_has_content = true
+            }
+        }
+        if b == 45u8 && i + 2u64 < n && text.byte(i + 1u64) == 45u8 && text.byte(i + 2u64) == 62u8 {
+            return .Err(.ArrowInjection)
+        }
+    }
+    if !non_space || !line_has_content {
+        return .Err(.EmptyText)
+    }
+    .Ok(true)
+}
+
+/// Creates a validated empty `CaptionTrack` bound to `fps`.
+pub fn CaptionTrack.new(fps: f64) -> Result<CaptionTrack, CaptionError> {
+    let _ = validate_fps_f64(fps)?
+    .Ok(CaptionTrack { fps: fps, cues: [] })
+}
+
+/// Validates and appends `cue` in monotonic non-overlapping frame order.
+pub fn CaptionTrack.add_cue(mut track: CaptionTrack, cue: CaptionCue) -> Result<bool, CaptionError> {
+    let _ = validate_fps_f64(track.fps)?
+    if track.cues.len() >= MAX_CAPTION_CUES {
+        return .Err(.TooManyCues)
+    }
+    if cue.start_frame < 0i64 || cue.end_frame < 0i64 {
+        return .Err(.NegativeTimestamp)
+    }
+    if cue.end_frame <= cue.start_frame {
+        return .Err(.InvertedTimestamp)
+    }
+    let start_ms = frame_to_ms_checked(cue.start_frame, track.fps)?
+    let end_ms = frame_to_ms_checked(cue.end_frame, track.fps)?
+    if end_ms <= start_ms {
+        return .Err(.InvertedTimestamp)
+    }
+    let _ = validate_caption_text(cue.text)?
+    if track.cues.len() > 0u64 {
+        let prev = track.cues[track.cues.len() - 1u64]
+        let prev_end_ms = frame_to_ms_checked(prev.end_frame, track.fps)?
+        if cue.start_frame < prev.end_frame || start_ms < prev_end_ms {
+            return .Err(.OverlappingCue)
+        }
+    }
+    track.cues.push(CaptionCue {
+        start_frame: cue.start_frame,
+        end_frame: cue.end_frame,
+        text: cue.text.clone(),
+    })
+    .Ok(true)
+}
+
+/// Builds a validated `CaptionTrack` from `fps` and an ordered cue list.
+pub fn CaptionTrack.from_cues(fps: f64, cues: Vec<CaptionCue>) -> Result<CaptionTrack, CaptionError> {
+    let track = CaptionTrack.new(fps)?
+    for i in 0u64..cues.len() {
+        let _ = CaptionTrack.add_cue(mut track, cues[i])?
+    }
+    .Ok(track)
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn push_three_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+priv fn push_caption_timestamp(mut out: std.bytes.Bytes, total_ms: u64, ms_sep: u8) {
+    let ms = total_ms % 1000u64
+    let total_s = total_ms / 1000u64
+    let s = total_s % 60u64
+    let total_m = total_s / 60u64
+    let m = total_m % 60u64
+    let hr = total_m / 60u64
+    push_two_digits(mut out, hr)
+    out.push_byte(58u8)
+    push_two_digits(mut out, m)
+    out.push_byte(58u8)
+    push_two_digits(mut out, s)
+    out.push_byte(ms_sep)
+    push_three_digits(mut out, ms)
+}
+
+priv fn push_vtt_escaped_text(mut out: std.bytes.Bytes, text: str) {
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn revalidate_track(track: CaptionTrack) -> Result<bool, CaptionError> {
+    let _ = validate_fps_f64(track.fps)?
+    if track.cues.len() > MAX_CAPTION_CUES {
+        return .Err(.TooManyCues)
+    }
+    let prev_end_f = 0i64
+    let prev_end_ms = 0u64
+    for i in 0u64..track.cues.len() {
+        let cue = track.cues[i]
+        if cue.start_frame < 0i64 || cue.end_frame < 0i64 {
+            return .Err(.NegativeTimestamp)
+        }
+        if cue.end_frame <= cue.start_frame {
+            return .Err(.InvertedTimestamp)
+        }
+        let s_ms = frame_to_ms_checked(cue.start_frame, track.fps)?
+        let e_ms = frame_to_ms_checked(cue.end_frame, track.fps)?
+        if e_ms <= s_ms {
+            return .Err(.InvertedTimestamp)
+        }
+        let _ = validate_caption_text(cue.text)?
+        if i > 0u64 && (cue.start_frame < prev_end_f || s_ms < prev_end_ms) {
+            return .Err(.OverlappingCue)
+        }
+        prev_end_f = cue.end_frame
+        prev_end_ms = e_ms
+    }
+    .Ok(true)
+}
+
+/// Exports `track` as a validated SubRip (`.srt`) closed-caption document.
+pub fn export_srt(track: CaptionTrack) -> Result<str, CaptionError> {
+    let _ = revalidate_track(track)?
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..track.cues.len() {
+        let cue = track.cues[i]
+        let s_ms = frame_to_ms_checked(cue.start_frame, track.fps)?
+        let e_ms = frame_to_ms_checked(cue.end_frame, track.fps)?
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        out.push_u64(i + 1u64)
+        out.push_byte(10u8)
+        push_caption_timestamp(mut out, s_ms, 44u8)
+        out.push_str(" --> ")
+        push_caption_timestamp(mut out, e_ms, 44u8)
+        out.push_byte(10u8)
+        out.push_str(cue.text)
+        out.push_byte(10u8)
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.EncodingError)
+    }
+}
+
+/// Exports `track` as a validated WebVTT (`.vtt`) closed-caption document.
+pub fn export_vtt(track: CaptionTrack) -> Result<str, CaptionError> {
+    let _ = revalidate_track(track)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("WEBVTT\n")
+    for i in 0u64..track.cues.len() {
+        let cue = track.cues[i]
+        let s_ms = frame_to_ms_checked(cue.start_frame, track.fps)?
+        let e_ms = frame_to_ms_checked(cue.end_frame, track.fps)?
+        out.push_byte(10u8)
+        out.push_str("cue-")
+        out.push_u64(i + 1u64)
+        out.push_byte(10u8)
+        push_caption_timestamp(mut out, s_ms, 46u8)
+        out.push_str(" --> ")
+        push_caption_timestamp(mut out, e_ms, 46u8)
+        out.push_byte(10u8)
+        push_vtt_escaped_text(mut out, cue.text)
+        out.push_byte(10u8)
+    }
+    try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.EncodingError)
+    }
+}
+
+/// Snaps a non-negative frame index to the nearest beat subdivision tick.
+pub fn snap_frame_to_beat(frame: i64, fps: f64, bpm: f64, subdiv: u32) -> Result<u64, CaptionError> {
+    if frame < 0i64 {
+        return .Err(.NegativeTimestamp)
+    }
+    let _ = validate_fps_f64(fps)?
+    let _ = validate_bpm_f64(bpm)?
+    let _ = validate_subdiv(subdiv)?
+    let fpt = (fps * 60.0f64) / (bpm * subdiv.to_f64())
+    let tick = std.f64.round(frame.to_f64() / fpt)
+    let snapped = std.f64.round(tick * fpt)
+    let max_frame_f = (MAX_CAPTION_MS.to_f64() * fps) / 1000.0f64
+    if !std.f64.is_finite(snapped) || snapped < 0.0f64 || snapped > max_frame_f {
+        return .Err(.TimestampOverflow)
+    }
+    .Ok(snapped.to_u64())
+}
+
+/// Generates strictly increasing frame indices for beat ticks in `[0, total_frames)`.
+pub fn beat_markers(total_frames: u64, fps: f64, bpm: f64, subdiv: u32) -> Result<Vec<u64>, CaptionError> {
+    if total_frames == 0u64 {
+        return .Err(.InvertedTimestamp)
+    }
+    let _ = validate_fps_f64(fps)?
+    let _ = validate_bpm_f64(bpm)?
+    let _ = validate_subdiv(subdiv)?
+    let fpt = (fps * 60.0f64) / (bpm * subdiv.to_f64())
+    let markers: Vec<u64> = []
+    let k = 0u64
+    while true {
+        let pos_f = std.f64.round(k.to_f64() * fpt)
+        if !std.f64.is_finite(pos_f) || pos_f < 0.0f64 {
+            return .Err(.TimestampOverflow)
+        }
+        let pos = pos_f.to_u64()
+        if pos >= total_frames {
+            break
+        }
+        if markers.len() == 0u64 || pos > markers[markers.len() - 1u64] {
+            if markers.len() >= MAX_BEAT_MARKERS {
+                return .Err(.TooManyMarkers)
+            }
+            markers.push(pos)
+        }
+        k += 1u64
+    }
+    .Ok(markers)
+}
+
+priv fn push_str_slice(s: str, start: u64, end_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..end_idx {
+        out.push_byte(s.byte(i))
+    }
+    bytes_to_str_fallback(out, "")
+}
+
+priv fn wrap_caption_lines(caption: str, max_w: f64, cap_h: f64, tracking: f64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = caption.len()
+    if n == 0u64 {
+        return lines
+    }
+    let seg_start = 0u64
+    for i in 0u64..(n + 1u64) {
+        let at_break = i == n || caption.byte(i) == 10u8
+        if at_break {
+            let cur = ""
+            let pos = seg_start
+            while pos < i {
+                while pos < i && caption.byte(pos) == 32u8 {
+                    pos += 1u64
+                }
+                if pos >= i {
+                    break
+                }
+                let w_end = pos
+                while w_end < i && caption.byte(w_end) != 32u8 {
+                    w_end += 1u64
+                }
+                let word = push_str_slice(caption, pos, w_end)
+                if cur.len() == 0u64 {
+                    cur = word
+                } else {
+                    let cand = concat_str(concat_str(cur, " "), word)
+                    if measure_vector_text(cand, cap_h, tracking) <= max_w {
+                        cur = cand
+                    } else {
+                        if lines.len() < MAX_CAPTION_LINES {
+                            lines.push(cur)
+                        }
+                        cur = word
+                    }
+                }
+                pos = w_end
+            }
+            if cur.len() > 0u64 {
+                if lines.len() < MAX_CAPTION_LINES {
+                    lines.push(cur)
+                } else {
+                    let last = lines.len() - 1u64
+                    lines[last] = concat_str(concat_str(lines[last], " "), cur)
+                }
+            }
+            seg_start = i + 1u64
+        }
+    }
+    lines
+}
+
+priv fn is_alert_badge(badge: str) -> bool {
+    badge == "ALERT" || badge == "WARN" || badge == "CRIT"
+}
+
+priv fn format_timecode_ms(local_ms: u64, fps: u32) -> str {
+    let f = if fps == 0u32 { 30u64 } else { fps.to_u64() }
+    let frame_num = std.f64.round((local_ms.to_f64() * f.to_f64()) / 1000.0f64).to_u64()
+    let ff = frame_num % f
+    let total_s = (frame_num / f) % 3600u64
+    let ss = total_s % 60u64
+    let mm = total_s / 60u64
+    let out = std.bytes.Bytes.new()
+    push_two_digits(mut out, mm)
+    out.push_byte(58u8)
+    push_two_digits(mut out, ss)
+    out.push_byte(58u8)
+    push_two_digits(mut out, ff)
+    bytes_to_str_fallback(out, "00:00:00")
+}
+
+priv fn format_bpm_label(bpm: f64) -> str {
+    let rounded = std.f64.round(bpm).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_u64(rounded)
+    out.push_str(" BPM")
+    bytes_to_str_fallback(out, "120 BPM")
+}
+
+priv fn format_frame_counter(frame_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("FR ")
+    if frame_idx < 1000u64 { out.push_byte(48u8) }
+    if frame_idx < 100u64 { out.push_byte(48u8) }
+    if frame_idx < 10u64 { out.push_byte(48u8) }
+    out.push_u64(frame_idx)
+    bytes_to_str_fallback(out, "FR 0000")
+}
+
+priv fn preflight_v6_template(
+    shot: Shot,
+    idx: i64,
+    base_scale: u32,
+    safe_w: u32,
+    mut findings: Vec<PreflightFinding>,
+) {
+    match shot.template {
+        .BroadcastLowerThird { badge, headline, meta, caption, bpm, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "broadcast lower third text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            let bpm_f = bpm.to_f64()
+            if badge.len() == 0u64 || badge.len() > 16u64
+                || headline.len() == 0u64 || headline.len() > 80u64
+                || meta.len() > 96u64
+                || !std.f64.is_finite(bpm_f) || bpm_f < MIN_BPM || bpm_f > MAX_BPM
+            {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "broadcast lower third requires bounded badge/headline/meta and finite bpm in 20..300",
+                })
+            }
+            if caption.len() > 0u64 {
+                match validate_caption_text(caption) {
+                    .Ok(_) => {},
+                    .Err(_) => {
+                        findings.push(PreflightFinding {
+                            kind: .InvalidBarValue,
+                            shot_index: idx,
+                            message: "broadcast lower third caption failed sanitization",
+                        })
+                    },
+                }
+            }
+            if text_pixel_width(badge, base_scale) > safe_w / 2u32
+                || text_pixel_width(headline, base_scale) > safe_w
+                || text_pixel_width(meta, base_scale) > safe_w
+            {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "broadcast lower third text overflows 5% TV safe area",
+                })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn emit_v6_template_bloodshot(tmpl: ShotTemplate, mut out: std.bytes.Bytes) {
+    match tmpl {
+        .BroadcastLowerThird { badge, headline, meta, caption, bpm, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.broadcast_lower_third(\"")
+            push_source_escaped(mut out, badge)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, headline)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, meta)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, caption)
+            out.push_str("\", ")
+            out.push_u64(std.f64.round(bpm.to_f64()).to_u64())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        _ => {},
+    }
+}
+
+priv struct LowerThirdMeta {
+    badge: str,
+    headline: str,
+    meta: str,
+    caption: str,
+    bpm: f64,
+    local_ms: u64,
+    duration_ms: u64,
+    frame_idx: u64,
+    fps: u32,
+}
+
+priv fn render_broadcast_lower_third(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    info: LowerThirdMeta,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let is_alert = is_alert_badge(info.badge)
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(9u8, 11u8, 14u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+    let card_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.056f64) } else { Rgb8.white() }
+    let card_bot = if is_dark { pi_face() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+    let safe_r = mxf + swf
+    let safe_b = (h - my).to_f64()
+
+    let bpm_safe = if std.f64.is_finite(info.bpm) && info.bpm >= MIN_BPM && info.bpm <= MAX_BPM { info.bpm } else { 120.0f64 }
+    let beats_pos = (info.local_ms.to_f64() * bpm_safe) / 60000.0f64
+    let beat_phase = frac01(beats_pos)
+    let beat_pulse = std.f64.exp(-5.0f64 * beat_phase)
+    let active_beat_step = (std.f64.floor(beats_pos).to_u64()) % 4u64
+    let total_beats = (info.duration_ms.to_f64() * bpm_safe) / 60000.0f64
+    let safe_beats = if total_beats < 1.0f64 { 1.0f64 } else { total_beats }
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, if is_alert { accent_rgb } else { text_rgb }, if is_alert { 0.34f64 } else { 0.22f64 })
+
+    let inset_x = 16.0f64 * px_scale
+    let content_l = mxf + inset_x
+    let content_r = safe_r - inset_x
+    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+
+    let top_y = myf + 8.0f64 * px_scale
+    let top_cap = hf * 0.017f64
+    let tally_sz = 10.0f64 * px_scale
+    draw_aa_disc(mut rgb, w, h, content_l + tally_sz * 0.5f64, top_y + top_cap * 0.5f64, tally_sz * (0.95f64 + 0.55f64 * beat_pulse), accent_rgb, 0.22f64 + 0.30f64 * beat_pulse)
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, top_y + (top_cap - tally_sz) * 0.5f64, tally_sz, tally_sz, 2.0f64 * px_scale, accent_rgb, 0.96f64)
+    draw_vector_text(mut rgb, w, h, content_l + tally_sz + 12.0f64 * px_scale, top_y, "CH-01 // BROADCAST GRAPHICS", top_cap, 0.048f64, 0.12f64, text_rgb, 0.90f64, false)
+    draw_vector_text(mut rgb, w, h, content_l + tally_sz + 12.0f64 * px_scale, top_y + top_cap + 7.0f64 * px_scale, format_frame_counter(info.frame_idx), hf * 0.014f64, 0.044f64, 0.12f64, muted, 0.80f64, false)
+
+    let tc_txt = format_timecode_ms(info.local_ms, info.fps)
+    let bpm_txt = format_bpm_label(bpm_safe)
+    let tc_w = measure_vector_text(tc_txt, top_cap, 0.10f64)
+    let tc_pad_x = 14.0f64 * px_scale
+    let tc_pad_y = 6.0f64 * px_scale
+    let tc_bw = tc_w + tc_pad_x * 2.0f64
+    let tc_bh = top_cap + tc_pad_y * 2.0f64
+    let tc_bx = content_r - tc_bw
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, tc_bx, top_y - 3.0f64 * px_scale, tc_bw, tc_bh, 3.0f64 * px_scale, card_top, card_bot, 0.94f64, rule_c, 0.84f64)
+    draw_vector_text(mut rgb, w, h, tc_bx + tc_pad_x, top_y + tc_pad_y - 3.0f64 * px_scale, tc_txt, top_cap, 0.052f64, 0.10f64, text_rgb, 0.96f64, false)
+
+    let bpm_w = measure_vector_text(bpm_txt, top_cap, 0.10f64)
+    let bpm_bw = bpm_w + tc_pad_x * 2.0f64 + 22.0f64 * px_scale
+    let bpm_bx = tc_bx - bpm_bw - 12.0f64 * px_scale
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, bpm_bx, top_y - 3.0f64 * px_scale, bpm_bw, tc_bh, 3.0f64 * px_scale, accent_rgb, accent_rgb, 0.12f64 + 0.14f64 * beat_pulse, accent_rgb, 0.62f64 + 0.30f64 * beat_pulse)
+    let bdot_cx = bpm_bx + tc_pad_x + 4.0f64 * px_scale
+    let bdot_cy = top_y - 3.0f64 * px_scale + tc_bh * 0.5f64
+    draw_aa_disc(mut rgb, w, h, bdot_cx, bdot_cy, 4.0f64 * px_scale * (1.2f64 + 0.9f64 * beat_pulse), accent_rgb, 0.25f64 + 0.35f64 * beat_pulse)
+    draw_aa_disc(mut rgb, w, h, bdot_cx, bdot_cy, 4.0f64 * px_scale, accent_rgb, 0.98f64)
+    draw_vector_text(mut rgb, w, h, bdot_cx + 15.0f64 * px_scale, top_y + tc_pad_y - 3.0f64 * px_scale, bpm_txt, top_cap, 0.050f64, 0.10f64, accent_rgb, 0.98f64, false)
+
+    let head_rule_y = top_y + tc_bh + 12.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, head_rule_y, rule_c, 0.78f64, hairline)
+
+    let has_caption = info.caption.len() > 0u64
+    let cap_font_h = hf * 0.023f64
+    let cap_line_gap = 10.0f64 * px_scale
+    let cap_pad_x = 38.0f64 * px_scale
+    let cap_pad_y = 14.0f64 * px_scale
+    let cap_max_box_w = content_w * 0.90f64
+    let wrapped_lines: Vec<str> = if has_caption {
+        wrap_caption_lines(info.caption, cap_max_box_w - cap_pad_x * 2.0f64, cap_font_h, 0.055f64)
+    } else {
+        []
+    }
+    let cap_rail_h = 4.0f64 * hairline
+    let cap_box_h = if wrapped_lines.len() > 0u64 {
+        let nl = wrapped_lines.len().to_f64()
+        cap_pad_y * 2.0f64 + nl * cap_font_h + (nl - 1.0f64) * cap_line_gap + cap_rail_h
+    } else {
+        0.0f64
+    }
+    let cap_y = safe_b - 12.0f64 * px_scale - cap_box_h
+
+    let stage_t = head_rule_y + 20.0f64 * px_scale
+    let card_h = 186.0f64 * px_scale
+    let gap_above_cap = if has_caption { 20.0f64 * px_scale } else { 0.0f64 }
+    let card_b = if has_caption { cap_y - gap_above_cap } else { safe_b - 22.0f64 * px_scale }
+    let card_t = card_b - card_h
+
+    let ruler_y = stage_t + (card_t - stage_t) * 0.50f64
+    let ruler_h = 48.0f64 * px_scale
+    if card_t - stage_t > 92.0f64 * px_scale {
+        let beat_total_u = std.f64.ceil(safe_beats).to_u64()
+        let max_ticks = if beat_total_u > 32u64 { 32u64 } else { beat_total_u }
+        draw_hairline_h(mut rgb, w, h, content_l, content_r, ruler_y, rule_c, 0.55f64, hairline)
+        draw_vector_text(mut rgb, w, h, content_l, ruler_y - ruler_h * 0.5f64 - hf * 0.015f64 - 8.0f64 * px_scale, "BEAT-SNAP TIMELINE // 5% SAFE AREA", hf * 0.014f64, 0.044f64, 0.12f64, muted, 0.72f64, false)
+        draw_vector_text_right(mut rgb, w, h, content_r, ruler_y - ruler_h * 0.5f64 - hf * 0.015f64 - 8.0f64 * px_scale, if is_alert { "ALERT OVERRIDE" } else { "LOCKED TO GRID" }, hf * 0.014f64, 0.046f64, 0.12f64, accent_rgb, 0.88f64, false)
+        for ti in 0u64..(max_ticks * 2u64 + 1u64) {
+            let tf = ti.to_f64() / (safe_beats * 2.0f64)
+            if tf <= 1.001f64 {
+                let tx = content_l + content_w * clamp01(tf)
+                let whole = (ti % 2u64) == 0u64
+                let major = (ti % 8u64) == 0u64
+                let th = if major { ruler_h } else if whole { ruler_h * 0.54f64 } else { ruler_h * 0.24f64 }
+                let passed = tf <= p_clamped + 0.001f64
+                let tc = if passed { accent_rgb } else { rule_c }
+                let ta = if passed { if major { 0.94f64 } else if whole { 0.64f64 } else { 0.36f64 } } else { if major { 0.62f64 } else if whole { 0.38f64 } else { 0.20f64 } }
+                draw_hairline_v(mut rgb, w, h, tx, ruler_y - th * 0.5f64, ruler_y + th * 0.5f64, tc, ta, if major { 2.0f64 * hairline } else { hairline })
+            }
+        }
+        let cursor_x = content_l + content_w * p_clamped
+        draw_aa_segment_glow(mut rgb, w, h, cursor_x, ruler_y - ruler_h * 0.62f64, cursor_x, ruler_y + ruler_h * 0.62f64, 6.0f64 * px_scale, accent_rgb, 0.25f64 + 0.22f64 * beat_pulse)
+        draw_hairline_v(mut rgb, w, h, cursor_x, ruler_y - ruler_h * 0.62f64, ruler_y + ruler_h * 0.62f64, Rgb8.white(), 0.96f64, 2.0f64 * hairline)
+        draw_aa_disc(mut rgb, w, h, cursor_x, ruler_y, 5.0f64 * px_scale, accent_rgb, 0.98f64)
+        draw_aa_disc(mut rgb, w, h, cursor_x, ruler_y, 2.3f64 * px_scale, Rgb8.white(), 1.0f64)
+    }
+
+    let enter_t = ease_out_cubic(clamp01(p_clamped / 0.24f64))
+    let card_a = clamp01(0.28f64 + enter_t * 0.90f64)
+    let card_w = content_w * 0.90f64
+    let slide_x = (1.0f64 - enter_t) * 76.0f64 * px_scale
+    let card_l = content_l + slide_x
+    let card_r = card_l + card_w
+    let rad = 4.0f64 * px_scale
+    let border_c = if is_alert { Rgb8.lerp(rule_c, accent_rgb, 0.72f64) } else { Rgb8.lerp(rule_c, accent_rgb, 0.34f64) }
+    let bar_w = 8.0f64 * px_scale
+
+    if enter_t < 0.98f64 {
+        let trail_w = slide_x + 4.0f64 * px_scale
+        fill_rounded_rect_aa(mut rgb, w, h, content_l, card_t + card_h * 0.14f64, 3.0f64 * hairline, card_h * 0.72f64, 0.0f64, accent_rgb, 0.55f64 * (1.0f64 - enter_t))
+        fill_rounded_rect_aa(mut rgb, w, h, content_l, card_b + 4.0f64 * px_scale, trail_w, 2.5f64 * hairline, 0.0f64, accent_rgb, 0.65f64 * (1.0f64 - enter_t))
+    }
+    if card_a > 0.01f64 {
+        fill_rounded_rect_aa(mut rgb, w, h, card_l, card_t + 8.0f64 * px_scale, card_w, card_h, rad, Rgb8.new(2u8, 4u8, 7u8), (if is_dark { 0.48f64 } else { 0.14f64 }) * card_a)
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, card_l, card_t, card_w, card_h, rad, card_top, card_bot, 0.97f64 * card_a, border_c, 0.92f64 * card_a)
+        fill_rounded_rect_aa(mut rgb, w, h, card_l, card_t, card_w, 2.5f64 * hairline, 0.0f64, accent_rgb, (if is_alert { 0.98f64 } else { 0.78f64 }) * card_a)
+        fill_rounded_rect_aa(mut rgb, w, h, card_l, card_t, bar_w, card_h, 0.0f64, accent_rgb, 0.99f64 * card_a)
+        if enter_t < 0.98f64 {
+            draw_aa_segment_glow(mut rgb, w, h, card_l + bar_w * 0.5f64, card_t, card_l + bar_w * 0.5f64, card_b, 16.0f64 * px_scale, accent_rgb, 0.48f64 * (1.0f64 - enter_t))
+        }
+        if is_alert {
+            for si in 0u64..5u64 {
+                let sx = card_r - (20.0f64 + si.to_f64() * 14.0f64) * px_scale
+                draw_aa_segment(mut rgb, w, h, sx, card_t + 4.0f64 * px_scale, sx - 8.0f64 * px_scale, card_t + 14.0f64 * px_scale, 2.0f64 * px_scale, accent_rgb, 0.72f64 * card_a)
+            }
+        }
+
+        let inner_l = card_l + bar_w + 26.0f64 * px_scale
+        let inner_r = card_r - 28.0f64 * px_scale
+        let inner_w = if inner_r > inner_l { inner_r - inner_l } else { 1.0f64 }
+
+        let row1_y = card_t + 20.0f64 * px_scale
+        let b_cap = hf * 0.017f64
+        let b_tw = measure_vector_text(info.badge, b_cap, 0.12f64)
+        let b_px = 14.0f64 * px_scale
+        let b_py = 6.0f64 * px_scale
+        let b_dot_r = 4.0f64 * px_scale
+        let b_gap = 12.0f64 * px_scale
+        let b_w = b_px * 2.0f64 + b_dot_r * 2.0f64 + b_gap + b_tw
+        let b_h = b_cap + b_py * 2.0f64
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, inner_l, row1_y, b_w, b_h, 3.0f64 * px_scale, accent_rgb, accent_rgb, (0.16f64 + 0.14f64 * beat_pulse) * card_a, accent_rgb, 0.86f64 * card_a)
+        let led_cx = inner_l + b_px + b_dot_r
+        let led_cy = row1_y + b_h * 0.5f64
+        draw_aa_disc(mut rgb, w, h, led_cx, led_cy, b_dot_r * (1.5f64 + 0.8f64 * beat_pulse), accent_rgb, (0.28f64 + 0.30f64 * beat_pulse) * card_a)
+        draw_aa_disc(mut rgb, w, h, led_cx, led_cy, b_dot_r, accent_rgb, 0.99f64 * card_a)
+        draw_vector_text(mut rgb, w, h, led_cx + b_dot_r + b_gap, row1_y + b_py, info.badge, b_cap, 0.056f64, 0.12f64, accent_rgb, 0.99f64 * card_a, false)
+
+        let step_w = 24.0f64 * px_scale
+        let step_h = 16.0f64 * px_scale
+        let step_gap = 6.0f64 * px_scale
+        let group_w = step_w * 4.0f64 + step_gap * 3.0f64
+        let step_x0 = inner_r - group_w
+        let step_y = row1_y + (b_h - step_h) * 0.5f64
+        draw_vector_text_right(mut rgb, w, h, step_x0 - 12.0f64 * px_scale, row1_y + b_py, "BEAT", hf * 0.014f64, 0.046f64, 0.12f64, muted, 0.82f64 * card_a, false)
+        for bi in 0u64..4u64 {
+            let bx = step_x0 + bi.to_f64() * (step_w + step_gap)
+            let is_cur = bi == active_beat_step
+            let fill_c = if is_cur { accent_rgb } else { track_bg }
+            let fill_a = if is_cur { (0.68f64 + 0.32f64 * beat_pulse) * card_a } else { 0.92f64 * card_a }
+            let bd_c = if is_cur { accent_rgb } else { rule_c }
+            fill_rounded_rect_vgrad_aa(mut rgb, w, h, bx, step_y, step_w, step_h, 2.0f64 * px_scale, fill_c, fill_c, fill_a, bd_c, 0.88f64 * card_a)
+            if is_cur {
+                fill_rounded_rect_aa(mut rgb, w, h, bx + 4.0f64 * px_scale, step_y + 3.0f64 * px_scale, step_w - 8.0f64 * px_scale, 3.0f64 * hairline, 0.0f64, Rgb8.white(), 0.78f64 * card_a)
+            }
+        }
+
+        let hl_y = row1_y + b_h + 18.0f64 * px_scale
+        let hl_cap = fit_vector_cap_h(info.headline, inner_w, hf * 0.044f64, hf * 0.022f64, 0.05f64)
+        draw_vector_text(mut rgb, w, h, inner_l, hl_y, info.headline, hl_cap, 0.060f64, 0.05f64, text_rgb, 1.0f64 * card_a, is_dark)
+
+        let rule_y = card_b - 52.0f64 * px_scale
+        let rule_h = 5.0f64 * hairline
+        fill_rounded_rect_aa(mut rgb, w, h, inner_l, rule_y, inner_w, rule_h, 0.0f64, track_bg, 0.94f64 * card_a)
+        let rule_fw = inner_w * p_clamped
+        if rule_fw > 1.5f64 {
+            fill_rounded_rect_vgrad_aa(mut rgb, w, h, inner_l, rule_y, rule_fw, rule_h, 0.0f64, pi_ok(), accent_rgb, 0.96f64 * card_a, accent_rgb, 0.0f64)
+            fill_rounded_rect_aa(mut rgb, w, h, inner_l + rule_fw - 3.0f64 * hairline, rule_y - 3.0f64 * px_scale, 3.0f64 * hairline, rule_h + 6.0f64 * px_scale, 0.0f64, Rgb8.white(), 0.95f64 * card_a)
+        }
+        let rule_ticks = std.f64.ceil(safe_beats).to_u64()
+        let max_rt = if rule_ticks > 24u64 { 24u64 } else { rule_ticks }
+        for rti in 1u64..max_rt {
+            let rtf = rti.to_f64() / safe_beats
+            if rtf < 0.99f64 {
+                let rtx = inner_l + inner_w * rtf
+                draw_hairline_v(mut rgb, w, h, rtx, rule_y - 3.0f64 * px_scale, rule_y + rule_h + 3.0f64 * px_scale, if rtf <= p_clamped { Rgb8.white() } else { rule_c }, 0.72f64 * card_a, hairline)
+            }
+        }
+
+        let meta_y = rule_y + rule_h + 15.0f64 * px_scale
+        let meta_cap = fit_vector_cap_h(info.meta, inner_w * 0.76f64, hf * 0.019f64, hf * 0.013f64, 0.09f64)
+        draw_vector_text(mut rgb, w, h, inner_l, meta_y, info.meta, meta_cap, 0.048f64, 0.09f64, muted, 0.94f64 * card_a, false)
+        draw_vector_text_right(mut rgb, w, h, inner_r, meta_y, format_pct_u64(p_clamped), meta_cap, 0.050f64, 0.08f64, accent_rgb, 0.96f64 * card_a, false)
+    }
+
+    if wrapped_lines.len() > 0u64 {
+        let max_lw = 0.0f64
+        for li in 0u64..wrapped_lines.len() {
+            let lw = measure_vector_text(wrapped_lines[li], cap_font_h, 0.055f64)
+            if lw > max_lw { max_lw = lw }
+        }
+        let box_w = max_lw + cap_pad_x * 2.0f64
+        if box_w > cap_max_box_w { box_w = cap_max_box_w }
+        if box_w < content_w * 0.48f64 { box_w = content_w * 0.48f64 }
+        let box_x = (w.to_f64() - box_w) * 0.5f64
+        let cap_bg = if is_dark { Rgb8.new(7u8, 9u8, 12u8) } else { Rgb8.new(18u8, 22u8, 28u8) }
+        let cap_fg = Rgb8.new(243u8, 242u8, 235u8)
+        let cap_bd = Rgb8.lerp(pi_rule(), accent_rgb, 0.45f64)
+
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, box_x, cap_y, box_w, cap_box_h, 4.0f64 * px_scale, cap_bg, cap_bg, 0.94f64, cap_bd, 0.88f64)
+        fill_rounded_rect_aa(mut rgb, w, h, box_x, cap_y, 3.0f64 * px_scale, cap_box_h - cap_rail_h, 0.0f64, accent_rgb, 0.90f64)
+        fill_rounded_rect_aa(mut rgb, w, h, box_x + box_w - 3.0f64 * px_scale, cap_y, 3.0f64 * px_scale, cap_box_h - cap_rail_h, 0.0f64, accent_rgb, 0.90f64)
+
+        for li in 0u64..wrapped_lines.len() {
+            let ly = cap_y + cap_pad_y + li.to_f64() * (cap_font_h + cap_line_gap)
+            let line_cap = fit_vector_cap_h(wrapped_lines[li], box_w - cap_pad_x * 2.0f64, cap_font_h, hf * 0.015f64, 0.055f64)
+            draw_vector_text_centered(mut rgb, w, h, w.to_f64() * 0.5f64, ly, wrapped_lines[li], line_cap, 0.054f64, 0.055f64, cap_fg, 0.99f64, true)
+        }
+
+        let rail_y = cap_y + cap_box_h - cap_rail_h
+        fill_rounded_rect_aa(mut rgb, w, h, box_x, rail_y, box_w, cap_rail_h, 0.0f64, track_bg, 0.96f64)
+        let rfw = box_w * p_clamped
+        if rfw > 1.5f64 {
+            fill_rounded_rect_vgrad_aa(mut rgb, w, h, box_x, rail_y, rfw, cap_rail_h, 0.0f64, pi_ok(), accent_rgb, 0.98f64, accent_rgb, 0.0f64)
+            fill_rounded_rect_aa(mut rgb, w, h, box_x + rfw - 2.5f64 * hairline, rail_y - 2.0f64 * px_scale, 2.5f64 * hairline, cap_rail_h + 4.0f64 * px_scale, 0.0f64, Rgb8.white(), 0.95f64)
+        }
+        let ct_n = std.f64.ceil(safe_beats).to_u64()
+        let max_ct = if ct_n > 24u64 { 24u64 } else { ct_n }
+        for cti in 1u64..max_ct {
+            let ctf = cti.to_f64() / safe_beats
+            if ctf < 0.99f64 {
+                draw_hairline_v(mut rgb, w, h, box_x + box_w * ctf, rail_y - 2.0f64 * px_scale, rail_y + cap_rail_h, Rgb8.white(), if ctf <= p_clamped { 0.85f64 } else { 0.30f64 }, hairline)
+            }
+        }
+    }
+}
