@@ -1,0 +1,159 @@
+namespace bm_galaxy_view
+
+fn verify_seed(seed:u32,star:u64,planets:u64,links:u64,route:[u32],total:f64) {
+    let g=Spiral.generate(seed)
+    assert g.catalog.len()==COUNT
+    for h in g.relays {assert g.hub(h.star_index.to_u64())==.Some(h.id.to_u64())}
+    let .Some(p)=g.plan() else {assert false;return}
+    assert g.relays.len()==30 && g.hub(star)==.Some(20)
+    assert g.relays[20].star_index.to_u64()==star && g.relays[20].name=="Vale"
+    assert p.links.len()==links && p.hops.len()==route.len
+    for i in 0u64..route.len {assert route[i]==p.hops[i]}
+    assert std.f64.abs((p.length() ?? 0.0)-total)<0.0004
+    let .Some(body)=g.system(star) else {assert false;return}
+    assert body.planets.len()==planets
+    for b in body.planets {
+        let o=bm_exoplanets.Ellipse {au:b.orbit_au.to_f64(),e:b.eccentricity.to_f64()}
+        let .Some(first)=o.at_phase(0.0) else {assert false;return}
+        let .Some(far)=o.at_phase(0.5) else {assert false;return}
+        assert std.f64.abs(first.0-o.au*(1.0-o.e))<1.0e-6
+        assert std.f64.abs(far.0+o.au*(1.0+o.e))<1.0e-6
+        assert b.temp_k>0.0f32 && b.period_years>0.0f32
+    }
+    assert g.system(COUNT).is_none()
+    let .Some(s)=g.system_file(star) else {assert false;return}
+    let .Ok(decoded)=try std.json.decode<SystemFile>(s) else {assert false;return}
+    assert decoded.planets.len()==planets && decoded.seed==seed.to_u64() && decoded.index==star
+    let .Ok(net)=try std.json.decode<RelayFile>(g.graph_json(p)) else {assert false;return}
+    assert net.links.len()==links && net.route.len()==route.len && net.hubs[20].name=="Vale"
+    assert g.route_csv(p).starts_with("id,name,x_kly,y_kly,z_kly,leg_kly,total_kly\r\n20,Vale,")
+    if seed==1337 {assert decoded.spectral=="G" && decoded.sector=="Vela Marches"}
+}
+
+test "the original disk, generated systems and Atlas files agree across three seeds" {
+    verify_seed(1337,61083,8,65,[20u32,7,2,0,8,29],81.596214)
+    verify_seed(494,18095,7,67,[20u32,7,2,5,13,21,29],88.197678)
+    verify_seed(4099,109847,9,68,[20u32,7,2,0,8,29],81.91213)
+}
+
+fn compare_routes(seed:u32,starts:[u64],limits:[f64]) {
+    let g=Spiral.generate(seed)
+    let n=g.relays.len()
+    assert g.plan(n,0).is_none() && g.plan(0,n).is_none() && g.plan(0,1,0.0).is_none()
+    for limit in limits {
+        let costs=Vec.filled(n*n,1.0e9f64)
+        for i in 0u64..n {
+            for j in 0u64..n {
+                let length=distance(g.relays[i].pos,g.relays[j].pos)
+                if length<=limit {costs[i*n+j]=std.f64.ceil(length*1000.0)}
+            }
+        }
+        for k in 0u64..n {
+            for i in 0u64..n {
+                for j in 0u64..n {
+                    let d=costs[i*n+k]+costs[k*n+j]
+                    if d<costs[i*n+j] {costs[i*n+j]=d}
+                }
+            }
+        }
+        for start in starts {
+            for j in 0u64..n {
+                let .Some(p)=g.plan(start,j,limit) else {assert false;return}
+                let expected=costs[start*n+j]
+                if expected>=1.0e9 {assert p.hops.is_empty() && p.length().is_none();continue}
+                assert p.hops[0]==start.to_u32() && p.hops[p.hops.len()-1]==j.to_u32()
+                let last=0.0f64
+                let cost=0.0f64
+                for x in p.totals {
+                    assert x>=last && x-last<=limit
+                    cost+=std.f64.ceil((x-last)*1000.0)
+                    last=x
+                }
+                assert std.f64.abs(cost-expected)<=1.0
+            }
+        }
+    }
+}
+
+test "A* has the independent all pairs cost at each jump limit and never bridges gaps" {
+    compare_routes(1337,[20u64],[8.0f64,14.0,18.8,21.0,32.0])
+    compare_routes(494,[0u64,8,19,29],[8.0f64,15.0,21.0,33.0])
+}
+
+test "all 120000 star records repeat for the same seed" {
+    let g=Spiral.generate()
+    let second=bm_map_galaxy.GalaxyCatalog.generate(g.catalog.config)
+    for i in 0u64..COUNT {
+        let a=g.catalog.star(i)
+        let b=second.star(i)
+        assert std.f32.is_finite(a.x+a.y+a.z+a.temp_k+a.luminosity+a.extinction)
+        assert a.x==b.x && a.y==b.y && a.z==b.z && a.temp_k==b.temp_k && a.luminosity==b.luminosity && a.extinction==b.extinction
+    }
+    let other=Spiral.generate(4099)
+    assert g.catalog.star(0).x!=other.catalog.star(0).x
+    let repeat=Spiral.generate(1337)
+    assert g.system_file(61083)==repeat.system_file(61083)
+}
+
+test "sector boundaries are equidistant, closest to their pair and inside the disk" {
+    let s=bm_map_galaxy.SectorMap.default_galaxy()
+    let edges=0u64
+    for i in 0u64..s.seeds.len() {
+        for j in i+1..s.seeds.len() {
+            let .Some((a,b))=bisector(s,i,j) else {continue}
+            edges+=1
+            for p in [a,b,a.mix(b,0.5)] {
+                assert sq(p.x)+sq(p.y)<2601.001
+                let centre=s.seeds[i].center
+                let d=sq(p.x-centre.x.to_f64())+sq(p.y-centre.y.to_f64())
+                for k in 0u64..s.seeds.len() {
+                    let v=s.seeds[k].center
+                    let next=sq(p.x-v.x.to_f64())+sq(p.y-v.y.to_f64())
+                    assert next>=d-1.0e-6
+                    if k==j {assert std.f64.abs(d-next)<1.0e-6}
+                }
+            }
+        }
+    }
+    assert edges>=12
+}
+
+test "projection, star picking and pointer anchored zoom agree" {
+    let d=Disk.new()
+    let box=bm_folio.rect(0.0,50.0,960.0,660.0)
+    let cam=Camera {}
+    let a=d.spiral.relays[20]
+    let p=cam.lens(box,50.0).xyz(a.pos)
+    assert d.pick(box,cam,p)==.Some(a.star_index.to_u64())
+    cam.zoom_at(p,box,2.7,50.0)
+    let q=cam.lens(box,50.0).xyz(a.pos)
+    assert p.distance(q)<1.0e-8
+    assert d.pick(box,cam,p)==.Some(a.star_index.to_u64())
+    assert d.pick(box,cam,bm_folio.pt(-1.0,50.0)).is_none()
+}
+
+test "atmospheric spans cover the source disk under tilt, zoom and pan" {
+    let skipped=0u64
+    for pitch in [6.0f64,24.0,63.0,90.0] {
+        for zoom in [0.35f64,1.0,6.0,50.0] {
+            for yaw in [-179.9f64,-74.0,0.0,81.0] {
+                let v=Camera {yaw,pitch,zoom,pan_x:0.11,pan_y: -0.09}.lens(bm_folio.rect(0.0,0.0,179.0,103.0),50.0)
+                for j in 0u64..103 {
+                    let y=j.to_f64()+0.5-v.center.y
+                    if y*v.c/(v.focal*v.unit)+v.s<0.03 {continue}
+                    let row=v.slice(0.5-v.center.x,y,0.0)
+                    let (a,b)=row.window(179)
+                    assert a<=b && b<=179
+                    for i in 0u64..179 {
+                        if i>=a && i<b {continue}
+                        let x=row.x+i.to_f64()*row.dx-383.5
+                        let z=row.z+i.to_f64()*row.dz-383.5
+                        assert sq(x)+sq(z)>sq(384.0)
+                        skipped+=1
+                    }
+                }
+            }
+        }
+    }
+    assert skipped>1000
+}

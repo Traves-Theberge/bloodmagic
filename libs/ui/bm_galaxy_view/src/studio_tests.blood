@@ -1,0 +1,184 @@
+namespace bm_galaxy_view
+
+fn harness(query:str="",last:u32=3,width:u64=904,height:u64=640) -> Option<Studio> needs {std.sys.Fs} {
+    let files:Vec<Vec<u8>>=[]
+    for i in 0u32..last+1 {
+        let .Ok(bytes)=try std.sys.Fs.read("docs/${asset(i)}") else {return .None}
+        files.push(move bytes)
+    }
+    Studio.open(files,width,height,1.0,query)
+}
+
+fn press(mut s:Studio,name:str) -> bool {
+    s.command(bm_surface.Key {name:name.clone()})
+}
+
+fn probe_target(s:Studio,id:u32,index:u64=0) -> Option<bm_surface.Target> {
+    for a in s.board.targets() {
+        if a.id==id && a.index==index {return .Some(a)}
+    }
+    .None
+}
+
+fn tap(mut s:Studio,id:u32,index:u64=0) -> bool {
+    let .Some(h)=probe_target(s,id,index) else {return false}
+    let p=h.area.at(0.5,0.5)
+    let e=bm_surface.Pointer {phase:1,x:p.x,y:p.y}
+    s.point(e)
+    e.phase=2
+    s.point(e)
+    true
+}
+
+fn sample()->Vec<u8> needs {std.sys.Fs} {
+    let .Ok(data)=try std.sys.Fs.read("docs/${asset(3)}") else {return []}
+    move data
+}
+
+test "the disk opens without optional data, late loads keep the named planet and failures can be retried" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness("",2) else {assert false;return}
+        assert s.ready() && s.deferred()==0 && s.view.star==61083 && s.view.host==bm_exoplanets.MAX_ROWS
+        assert s.paint(bm_surface.Tick {}) && !s.paint(bm_surface.Tick {})
+        assert press(mut s,"2") && !s.ready() && s.deferred()==8
+        assert press(mut s,"1") && s.deferred()==0
+        s.route_to("?view=planets&host=TRAPPIST-1&planet=3&size=1")
+        assert s.deferred()==8 && s.query()==""
+        assert s.paint(bm_surface.Tick {}) && !s.supply(3,[]) && s.deferred()==0
+        assert !s.ready() && s.export(.System).is_none()
+        assert s.paint(bm_surface.Tick {}) && probe_target(s,IMPORT).is_some()
+        assert probe_target(s,RESET).is_none() && probe_target(s,SPIN).is_none()
+        assert tap(mut s,RETRY) && s.deferred()==8
+        let data=sample()
+        assert s.supply(3,data) && !s.supply(3,data) && s.ready() && s.deferred()==0
+        assert s.orrery.bodies.len()==7 && s.orrery.bodies[s.view.planet].name=="TRAPPIST-1 e"
+        assert s.paint(bm_surface.Tick {}) && s.announcement().contains("Size comparison")
+        let link=s.query()
+        assert link.contains("host=TRAPPIST-1") && link.contains("size=1") && link.contains("planet=3")
+        let crc=std.hash.crc32(s.pixels())
+        s.route_to(link)
+        assert s.paint(bm_surface.Tick {}) && std.hash.crc32(s.pixels())==crc
+        assert tap(mut s,PHASE,3) && s.view.planet==1
+        assert press(mut s,"Escape") && !s.view.inspect
+        assert press(mut s,"Escape") && s.view.mode==.Catalog
+        assert s.census.hosts.len()==254 && s.census.planets==427
+        assert s.census.near("TRAPPIST-1",s.archive.data)==.Some(s.view.host)
+    }
+}
+
+test "archive selection, exact compact planet search and coordinate switches preserve data" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness("?view=catalog&range=2&min=2") else {assert false;return}
+        assert s.census.planets==862 && s.census.hosts.len()==339
+        s.route_to("?view=catalog&range=5&year=2017&log=1")
+        assert s.census.hosts.len()==2659 && s.census.planets==3590
+        let .Some(file)=s.export(.Catalog) else {assert false;return}
+        let catalog=bm_exoplanets.Catalog.open(file.data)?
+        assert catalog.systems.len()==2659 && catalog.planets==3590
+        for h in catalog.systems {for p in h.planets {assert p.year<=2017 && p.year>0}}
+        s.activate(FRAME,1)
+        assert s.view.equatorial && s.census.planets==3590
+        s.route_to("?view=catalog&range=0&year=2005")
+        assert press(mut s,"/") && s.typing()
+        assert s.command(bm_surface.Key {name:"trappist1e",committed:true})
+        assert s.search.results.len()==1 && s.search.results[0].planet==.Some(3)
+        assert press(mut s,"Enter") && s.view.mode==.System && s.orrery.bodies[3].name=="TRAPPIST-1 e"
+        assert s.view.year==0 && s.view.range==1 && s.view.planet==3
+        let .Some(f)=s.export(.System) else {assert false;return}
+        let host=std.json.decode<bm_exoplanets.System>(std.text.from_utf8_slice(f.data)?)?
+        assert host.planets.len()==7 && host.name=="TRAPPIST-1"
+        assert s.export(.Relays).is_none()
+        assert press(mut s,"1") && s.export(.Catalog).is_none()
+        assert press(mut s,"/") && s.command(bm_surface.Key {name:"#42995",committed:true})
+        assert press(mut s,"Enter") && s.view.star==42995
+    }
+}
+
+const USER_ROWS:str="hostname,pl_name,sy_dist,glon,glat,disc_year,discoverymethod,pl_orbper,pl_orbsmax,pl_orbeccen,pl_rade\nUser,User b,85,17,21,2001,Transit,10,0.4,0.2,3.7\nUser,User c,85,17,21,2021,Imaging,18,4,0.15,\nUser,User d,85,17,21,2022,Transit,30,6,,\n"
+test "local replacement is atomic, has no public address and leaves sample and private data independent" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness("?view=catalog") else {assert false;return}
+        let source=s.ticket()
+        s.activate(IMPORT,0)
+        assert source!=s.ticket() && s.request_file()==bm_exoplanets.MAX_BYTES && s.request_file()==0
+        assert s.receive(std.bytes.of_str(USER_ROWS),0)
+        assert s.archive.local && s.census.planets==3 && s.query()=="" && s.deferred()==0
+        assert s.announcement().contains("1 host. 3 planets.")
+        s.share()
+        assert s.destination()==""
+        s.view.year=2010
+        s.survey()
+        assert s.announcement().contains("1 host. 1 planet.")
+        s.view.minimum=2
+        s.survey()
+        assert s.census.hosts.is_empty() && s.census.planets==0
+        s.view.year=0
+        s.view.method=1
+        s.survey()
+        assert s.census.hosts.len()==1 && s.census.planets==2
+        assert !s.receive([],1) && s.note.contains("16 MiB")
+        assert !s.receive(std.bytes.of_str("garbage"),0) && s.note.contains("hostname")
+        assert s.archive.data.planets==3 && s.census.planets==2
+        s.activate(UNLOAD,0)
+        assert !s.archive.local && s.archive.data.planets==6460
+        assert !s.query().contains("User")
+        s.activate(UNLOAD,0)
+        assert s.archive.local && s.census.planets==3 && s.open_system()
+        assert s.orrery.animated && s.orrery.gaps && s.orrery.bodies[1].projected
+        let a=Trace.on(s.orrery,s.board.bounds(),s.view)
+        s.view.elapsed=2.0
+        let b=Trace.on(s.orrery,s.board.bounds(),s.view)
+        for i in 0u64..3 {
+            let planet=s.orrery.bodies[i]
+            let .Some(x)=a.position(planet,i) else {assert false;return}
+            let .Some(y)=b.position(planet,i) else {assert false;return}
+            assert (x.0==y.0 && x.1==y.1)==(i>0)
+        }
+    }
+}
+
+test "invalid shared fields are bounded and a camera including pan and layer edits round trips" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness("?seed=4294967296&star=120000&a=45&b=-2&limit=0&zoom=NaN&tilt=0&x=1e308",2) else {assert false;return}
+        assert s.view.star==61083 && s.view.start==20 && s.view.end==29 && s.view.limit==21.0
+        assert s.view.disk.zoom==1.0 && s.view.disk.pitch==29.0 && s.view.disk.pan_x==0.0
+        s.route_to("?seed=494&star=18095&a=7&b=28&limit=19.5&zoom=1.37&tilt=68&yaw=-98.4&x=-0.31&y=0.25&layers=101010110")
+        let query=s.query()
+        assert query.contains("seed=494") && s.view.layers.sectors && !s.view.layers.names
+        assert s.plan.start==7 && s.plan.end==28 && s.plan.limit==19.5
+        s.route_to(query)
+        assert s.query()==query && s.view.star==18095
+        assert s.paint(bm_surface.Tick {})
+        let before=std.hash.crc32(s.pixels())
+        let hits=s.board.targets().len
+        assert s.plate(512).is_none()
+        let .Some(png)=s.export(.Image,960) else {assert false;return}
+        assert png.data.len()>1000 && png.data[0]==137
+        let .Some(pdf)=s.export(.Print,960) else {assert false;return}
+        assert pdf.data.len()>1000 && pdf.data[0]=='%'
+        assert s.board.targets().len==hits && s.query()==query && std.hash.crc32(s.pixels())==before
+    }
+}
+
+test "short links keep distant hosts and empty filters never share a stale name" {
+    provide {std.sys.Host} {
+        let .Some(s)=harness("?view=planets&host=Kepler-11&planet=2&days=8&tilt=60",2) else {assert false;return}
+        assert s.deferred()==8 && s.supply(3,sample())
+        assert s.view.mode==.System && s.view.range==4 && s.view.logarithmic
+        assert s.orrery.bodies[s.view.planet].name=="Kepler-11 d"
+        assert s.view.elapsed==8.0 && s.view.orbit.pitch==60.0
+        let q=s.query()
+        s.route_to(q)
+        assert q==s.query() && s.orrery.source=="Kepler-11"
+        s.route_to("?view=catalog&host=Kepler-11&range=4&year=1990")
+        assert !s.view.logarithmic && s.view.year==0 && s.query().contains("host=Kepler-11")
+        s.route_to("?view=planets&year=1200")
+        assert s.view.mode==.Catalog && s.census.hosts.is_empty()
+        let empty=s.query()
+        assert !empty.contains("host=") && empty.contains("year=1200")
+        s.route_to(empty)
+        assert s.census.hosts.is_empty()
+        s.route_to("?view=planets&host=Unknown")
+        assert s.view.mode==.Catalog && s.note.contains("Host missing")
+    }
+}

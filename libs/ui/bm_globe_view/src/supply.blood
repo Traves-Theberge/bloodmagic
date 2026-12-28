@@ -1,0 +1,116 @@
+namespace bm_globe_view
+
+/// Relative to docs in the repository. The web page supplies these files
+/// by position. Native callers can load the very same slots from disk.
+pub fn asset(slot:u32) -> str {
+    match slot {
+        0=>"fonts/IBMPlexSansCondensed-SemiBold.woff2",
+        1=>"fonts/Inter-Medium.woff2",
+        2=>"fonts/JetBrainsMono-Regular.woff2",
+        3=>"web_map_studio/data/globe/world.json",
+        4=>"web_map_studio/data/globe/overview.jpg",
+        5=>"web_map_studio/data/globe/height.i16.gz",
+        6=>"web_map_studio/data/globe/july.jpg",
+        7=>"web_map_studio/data/globe/relief.jpg",
+        8=>"web_map_studio/data/globe/night.jpg",
+        _=>""
+    }
+}
+
+fn layer_at(i:u64) -> Layer { match i {1=>.Relief,2=>.Night,_=>.Satellite} }
+
+const PREVIEW:u32=16
+const HEIGHT:u32=32
+const MOSAICS:u32=448
+const ALL:u32=496
+
+struct Layers {
+    plates:Option<Imagery>=.None
+    grid:Option<bm_globe.Elevation>=.None
+    spare:Vec<Option<Plate>>=[.None,.None,.None]
+    failed:u32=0
+    loaded:u32=0
+}
+
+// Only the active layer needs its detail immediately. Fetch a night
+// plate for the sunset after the satellite or relief plate has arrived.
+// Further zoom also resolves the sea shading on the natural-colour map.
+fn Layers.want(a:Layers,v:View) -> u32 {
+    let mask=HEIGHT
+    if a.plates.is_none() {
+        mask|=if a.failed&PREVIEW==0 {PREVIEW} else {MOSAICS}
+    } else {
+        let primary=64u32<<v.sky.layer.index().to_u32()
+        mask|=primary
+        if (a.loaded|a.failed)&primary!=0 {
+            if v.sky.daylight {mask|=256u32}
+            if v.sky.layer==.Satellite && v.zoom>=1.2 {mask|=128u32}
+        }
+    }
+    mask & (ALL^(a.loaded|a.failed))
+}
+
+fn Layers.enter(mut a:Layers,i:u64,move plate:Plate) {
+    let maps=std.mem.replace(mut a.plates,.None)
+    let .Some(next)=move maps else {
+        a.spare[i]=.Some(move plate)
+        if a.spare[0].is_none() || a.spare[1].is_none() || a.spare[2].is_none() {return}
+        let .Some(day)=std.mem.replace(mut a.spare[0],.None) else {return}
+        let .Some(relief)=std.mem.replace(mut a.spare[1],.None) else {return}
+        let .Some(night)=std.mem.replace(mut a.spare[2],.None) else {return}
+        a.plates=.Some(Imagery.from_plates(move day,move relief,move night))
+        a.failed&=ALL^PREVIEW
+        return
+    }
+    next.install(layer_at(i),move plate)
+    a.plates=.Some(move next)
+}
+
+fn Layers.accept(mut a:Layers,slot:u32,data:[u8]) -> bool {
+    if slot==4 {
+        let .Some(m)=Imagery.overview(data) else {return false}
+        // A caller can deliver a full plate before the overview.
+        // Promote each such plate rather than dropping it on arrival.
+        for i in 0u64..3 {
+            if std.mem.replace(mut a.spare[i],.None) is .Some(p) {m.install(layer_at(i),move p)}
+        }
+        a.plates=.Some(move m)
+        return true
+    }
+    if slot==5 {
+        let .Some(g)=bm_globe.Elevation.etopo(data) else {return false}
+        a.grid=.Some(move g)
+        return true
+    }
+    let .Some(plate)=Plate.jpeg(data) else {return false}
+    if plate.columns()!=if slot==8 {3600u64} else {5400u64} {return false}
+    a.enter((slot-6).to_u64(),move plate)
+    true
+}
+
+/// Bit i requests slot i from the page or local disk. A failed file is
+/// never requested in a loop. The overview stays available during retry.
+pub fn Studio.deferred(s:Studio) -> u32 {s.layers.want(s.current)}
+
+pub fn Studio.retry(mut s:Studio) {
+    s.layers.failed&=PREVIEW
+    s.dirty=true
+}
+
+pub fn Studio.supply(mut s:Studio,slot:u32,data:[u8]) -> bool {
+    if slot<4 || slot>8 {return false}
+    let bit=1u32<<slot
+    if (s.layers.loaded|s.layers.failed)&bit!=0 {return false}
+    if slot==4 && s.layers.plates.is_some() {return false}
+    s.dirty=true
+    if !s.layers.accept(slot,data) {s.layers.failed|=bit;return false}
+    s.layers.loaded|=bit
+    if slot==5 {
+        if s.layers.grid is .Some(g) {s.survey.measure(g)}
+    } else {s.chart.invalidate()}
+    true
+}
+
+pub fn Studio.ready(s:Studio) -> bool {s.layers.plates.is_some()}
+
+fn Layers.detail(a:Layers,l:Layer) -> bool { a.loaded & (64u32<<l.index().to_u32())!=0 }

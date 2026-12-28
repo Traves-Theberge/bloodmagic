@@ -1,0 +1,100 @@
+namespace bm_coast_data
+
+// A 60 m output cell is exactly 6 by 6 native RGB and near-infrared
+// samples or 3 by 3 shortwave and classification samples.
+fn reduce(signal:[f64],row:u64,x:u64,y:u64,k:u64,classes:bool)->u16 {
+    let start=(y*row+x)*k
+    if classes {
+        let flags=0u16
+        for j in 0u64..3 {
+            for i in 0u64..3 {
+                let v=signal[start+j*row+i]
+                let c=if v>=0.0 && v<=11.0 {v.to_u16()} else {0u16}
+                flags|=1u16<<c
+                if j==1 && i==1 {flags|=c<<12u16}
+            }
+        }
+        return flags
+    }
+    let sum=0u64
+    for j in 0u64..k {
+        for i in 0u64..k {
+            // GeoTIFF decoding already applied the C1 scale and offset.
+            // Recover the source integer before area averaging.
+            let dn=std.f64.round(signal[start+j*row+i]*10000.0+1000.0)
+            if !(dn>=1.0 && dn<=65535.0) {return 0u16}
+            sum+=dn.to_u64()
+        }
+    }
+    ((sum+k*k/2)/(k*k)).to_u16()
+}
+
+fn band(cache:str,name:str,hash:str)->Vec<u8> needs {std.sys.Fs,std.sys.Stdio} fails {Rejected,std.sys.IoError} {
+    let raw=std.sys.Fs.read("${cache}/kauai-${name}.tif")?
+    if digest(raw)!=hash {fail Rejected {why:"${name} differs from the reference COG."}}
+    let .Ok(r)=try bm_geotiff.raster(raw) else {fail Rejected {why:"Cannot read ${name}."}}
+    let t=r.reference.transform
+    std.sys.Stdio.eprintln("${name} EPSG ${r.reference.epsg} · origin ${t.origin.x},${t.origin.y} · step ${t.column.x},${t.row.y} · plane ${r.elevation()} · offset ${r.reference.offset} · scale ${r.reference.scale}")
+    let classes=name=="SCL"
+    let step=if classes || name=="B11" {20u64} else {10u64}
+    let k=60/step
+    let offset=if classes {0.0} else {-0.1}
+    let scale=if classes {1.0} else {0.0001}
+    if r.reference.epsg!=32604 || t.origin.x!=399960.0 || t.origin.y!=2500020.0 ||
+       t.column.x!=step.to_f64() || t.row.y!= -step.to_f64() || t.row.x!=0.0 || t.column.y!=0.0 ||
+       !r.elevation() || r.reference.offset!=offset || r.reference.scale!=scale {
+        fail Rejected {why:"Check ${name} transform or calibration."}
+    }
+    let g=bm_coast.kauai()
+    let x0=(g.west-t.origin.x).to_u64()/step
+    let y0=(t.origin.y-g.north).to_u64()/step
+    let data:Vec<u16>=Vec.with_capacity(g.width*g.height)
+    let missing=0u64
+    let y=0u64
+    while y<g.height {
+        let rows=if g.height-y<160 {g.height-y} else {160u64}
+        let w=bm_geotiff.Window {x:x0,y:y0+y*k,width:g.width*k,height:rows*k}
+        let .Ok(p)=try r.read(raw,w) else {fail Rejected {why:"Cannot decode ${name} near row ${y}."}}
+        for j in 0u64..rows {
+            for i in 0u64..g.width {
+                let n=reduce(p.heights,w.width,i,j,k,classes)
+                if n==0 {missing+=1}
+                data.push(n)
+            }
+        }
+        y+=rows
+    }
+    let result=bm_coast.predict(data,g.width)
+    std.sys.Stdio.eprintln("${name} · ${missing} empty cells · ${digest(result)}")
+    move result
+}
+
+fn optics(cache:str,destination:str) needs {std.sys.Stdio,std.sys.Fs} fails {Rejected,std.sys.IoError} {
+    let g=bm_coast.kauai()
+    let n=g.width*g.height
+    let data=std.bytes.Bytes.with_capacity(n*12)
+    let rows=[
+        ("B04","80bfa85fbce23c81bf38fb7610289119d984bc9d35a1ab7af16e3ec0e4a4f4a9"),
+        ("B03","50501c3664ef7ab1582f92af17b56c7d6da0c40a5ffbaaed777983ec24728d3e"),
+        ("B02","75770994c85441db14f19d92975f94d443a52a6501b2f650fb788181de643a39"),
+        ("B08","c2b788f5e7716eb48bf6d23a9c646c8b844d9cb7b9ef67a3e0ca6f782862dbb0"),
+        ("B11","a65912df58cd9a22bf168909bbbf69b565273268dd8adde4a94bff692f3a84d7"),
+        ("SCL","a5b298d450b0d95d3099652951e18b6728d300dedf3bb3035cd160f5fe387aad")
+    ]
+    for (name,hash) in rows {
+        let part=band(cache,name,hash)?
+        if part.len()!=n*2 {fail Rejected {why:"Bad band length."}}
+        for byte in part {data.push_byte(byte)}
+    }
+    let planes=data.into_vec()
+    let compressed=std.compress.gzip.compress_level(planes,9u8)
+    let .Ok(s)=try bm_coast.Optical.kauai_scene(compressed) else {fail Rejected {why:"Failed optical round trip."}}
+    let clear=0u64
+    let indexed=0u64
+    for i in 0u64..n {
+        if bm_coast.clear(s.flags[i]) {clear+=1}
+        if s.land_ndvi(i).is_some() {indexed+=1}
+    }
+    std.sys.Stdio.eprintln("Kauai Sentinel-2 · ${clear} clear · ${indexed} land NDVI · ${compressed.len()} bytes · ${digest(planes)}")
+    std.sys.Fs.write_atomic("${destination}/kauai-optical.gz",compressed)?
+}
