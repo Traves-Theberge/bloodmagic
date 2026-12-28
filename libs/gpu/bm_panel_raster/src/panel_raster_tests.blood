@@ -1005,3 +1005,172 @@ test "15. PanelOverlayExtBatch integrates UiWaveform and UiMatrixGrid with Panel
     assert packed.layer_order[5u64] == OVERLAY_LAYER_SPARKLINES
     assert packed.layer_order[6u64] == OVERLAY_LAYER_GLYPHS
 }
+
+test "16. UiHistogram compilation, packing, bounds/NaN/threshold/clip/cap validation, and MSL export" {
+    assert PACKED_HISTOGRAM_BYTES == 64u64
+    assert PACKED_HISTOGRAM_BIN_BYTES == 8u64
+    assert MSL_PANEL_RASTER_LIB.contains("panel_histogram_vs")
+    assert MSL_PANEL_RASTER_LIB.contains("panel_histogram_fs")
+    assert MSL_PANEL_RASTER_LIB.contains("sizeof(UiHistogram) == 64")
+
+    let bar_col = bm_ui_draw.pack_rgba8(40u8, 200u8, 220u8, 255u8)
+    let warn_col = bm_ui_draw.pack_rgba8(245u8, 175u8, 32u8, 255u8)
+    let crit_col = bm_ui_draw.pack_rgba8(245u8, 56u8, 56u8, 255u8)
+    let peak_col = bm_ui_draw.pack_rgba8(240u8, 248u8, 255u8, 255u8)
+    let bins: [HistogramBin] = [
+        HistogramBin { value: 0.25f32, peak: 0.45f32 },
+        HistogramBin { value: 0.65f32, peak: 0.80f32 },
+        HistogramBin { value: 0.92f32, peak: 0.96f32 },
+    ]
+    let flags = HISTOGRAM_FLAG_PEAK_HOLD | HISTOGRAM_FLAG_THRESHOLD_SHIFT | HISTOGRAM_FLAG_BASELINE
+    let h = match compile_histogram(
+        bins, 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.5f32, 0.8f32,
+        bar_col, warn_col, crit_col, peak_col, flags, 0u32, 0u32, 64u32, 64u32,
+    ) {
+        .Ok(v) => UiHistogram.with_clip(v, 8.0f32, 8.0f32, 44.0f32, 48.0f32),
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let packed = match pack_histogram_buffers([h], bins, 64u32, 64u32) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert packed.histogram_bytes.len() == 64u64
+    assert packed.bin_bytes.len() == 24u64
+    assert packed.histogram_count == 1u32
+    assert packed.bin_count == 3u32
+    assert read_f32_le(packed.histogram_bytes, 16u64) == 2.0f32
+    assert read_f32_le(packed.histogram_bytes, 20u64) == 0.5f32
+    assert read_f32_le(packed.histogram_bytes, 24u64) == 0.8f32
+    assert read_u32_le(packed.histogram_bytes, 32u64) == 3u32
+    assert read_u32_le(packed.histogram_bytes, 44u64) == crit_col
+    assert read_u32_le(packed.histogram_bytes, 48u64) == peak_col
+    assert read_u32_le(packed.histogram_bytes, 52u64) == HISTOGRAM_ALL_FLAGS
+    assert read_f32_le(packed.bin_bytes, 8u64) == 0.65f32
+    assert read_f32_le(packed.bin_bytes, 12u64) == 0.80f32
+
+    let nan_val = 0.0f32 / 0.0f32
+    assert match compile_histogram([], 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.5f32, 0.8f32, bar_col, warn_col, crit_col, peak_col, flags, 0u32, 0u32, 64u32, 64u32) {
+        .Err(.InvalidHistogram) => true,
+        _ => false,
+    }
+    assert match validate_histogram_bin(HistogramBin { value: nan_val, peak: 0.5f32 }) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match validate_histogram_bin(HistogramBin { value: 0.7f32, peak: 0.4f32 }) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match validate_histogram_bin(HistogramBin { value: -0.1f32, peak: 0.4f32 }) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match compile_histogram(bins, 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.9f32, 0.5f32, bar_col, warn_col, crit_col, peak_col, flags, 0u32, 0u32, 64u32, 64u32) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match compile_histogram(bins, 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.5f32, 0.8f32, bar_col, warn_col, crit_col, peak_col, HISTOGRAM_ALL_FLAGS + 1u32, 0u32, 0u32, 64u32, 64u32) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match compile_histogram(bins, 0u32, 200.0f32, 200.0f32, 20.0f32, 20.0f32, 1.0f32, 0.5f32, 0.8f32, bar_col, warn_col, crit_col, peak_col, flags, 0u32, 0u32, 64u32, 64u32) {
+        .Err(.OutOfBoundsRecord) => true,
+        _ => false,
+    }
+    assert match compile_histogram(bins, 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.5f32, 0.8f32, bar_col, warn_col, crit_col, peak_col, flags | HISTOGRAM_FLAG_CLIP, bm_ui_draw.pack_clip_axis(40.0f32, 10.0f32), 0u32, 64u32, 64u32) {
+        .Err(.InvalidScissor) => true,
+        _ => false,
+    }
+    assert match validate_histogram(UiHistogram { rect_x: 8.0f32, rect_y: 8.0f32, rect_w: 48.0f32, rect_h: 48.0f32, bar_gap: 2.0f32, warn_threshold: 0.5f32, crit_threshold: 0.8f32, bin_offset: 2u32, bin_count: 3u32, bar_rgba: bar_col, warn_rgba: warn_col, crit_rgba: crit_col, peak_rgba: peak_col, flags: flags, clip_x: 0u32, clip_y: 0u32 }, 3u64, 64u32, 64u32) {
+        .Err(.TooManyHistogramBins) => true,
+        _ => false,
+    }
+    let too_many_b: Vec<HistogramBin> = []
+    for i in 0u64..(MAX_HISTOGRAM_BINS + 1u64) {
+        too_many_b.push(HistogramBin { value: 0.2f32, peak: 0.3f32 })
+    }
+    assert match compile_histogram(too_many_b.view_of(), 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 0.0f32, 0.5f32, 0.8f32, bar_col, warn_col, crit_col, peak_col, flags, 0u32, 0u32, 64u32, 64u32) {
+        .Err(.TooManyHistogramBins) => true,
+        _ => false,
+    }
+    let too_many_h: Vec<UiHistogram> = []
+    for i in 0u64..(MAX_HISTOGRAMS_PER_PANEL + 1u64) {
+        too_many_h.push(h)
+    }
+    assert match pack_histogram_buffers(too_many_h.view_of(), bins, 64u32, 64u32) {
+        .Err(.TooManyHistograms) => true,
+        _ => false,
+    }
+}
+
+test "17. UiStatusBeacon packing, state/radius/NaN/clip/cap validation, and MSL export" {
+    assert PACKED_STATUS_BEACON_BYTES == 64u64
+    assert MSL_PANEL_RASTER_LIB.contains("panel_status_beacon_vs")
+    assert MSL_PANEL_RASTER_LIB.contains("panel_status_beacon_fs")
+    assert MSL_PANEL_RASTER_LIB.contains("sizeof(UiStatusBeacon) == 64")
+
+    let b = UiStatusBeacon.with_clip(
+        UiStatusBeacon.new(32.0f32, 32.0f32, 8.0f32, 13.0f32, 24.0f32, 0.25f32, BEACON_STATE_CRITICAL),
+        10.0f32, 10.0f32, 42.0f32, 44.0f32,
+    )
+    let packed = match pack_status_beacon_buffers([b], 64u32, 64u32) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert packed.beacon_bytes.len() == 64u64
+    assert packed.beacon_count == 1u32
+    assert read_f32_le(packed.beacon_bytes, 0u64) == 32.0f32
+    assert read_f32_le(packed.beacon_bytes, 8u64) == 8.0f32
+    assert read_f32_le(packed.beacon_bytes, 12u64) == 13.0f32
+    assert read_f32_le(packed.beacon_bytes, 16u64) == 24.0f32
+    assert read_f32_le(packed.beacon_bytes, 20u64) == 0.25f32
+    assert read_u32_le(packed.beacon_bytes, 24u64) == BEACON_STATE_CRITICAL
+    assert read_u32_le(packed.beacon_bytes, 40u64) == BEACON_ALL_FLAGS
+
+    let nan_val = 0.0f32 / 0.0f32
+    assert match validate_status_beacon(UiStatusBeacon.new(32.0f32, 32.0f32, 8.0f32, 13.0f32, 24.0f32, 0.0f32, BEACON_MAX_STATE + 1u32), 64u32, 64u32) {
+        .Err(.InvalidBeaconState) => true,
+        _ => false,
+    }
+    assert match validate_status_beacon(UiStatusBeacon.new(32.0f32, 32.0f32, 8.0f32, 13.0f32, 24.0f32, nan_val, BEACON_STATE_NOMINAL), 64u32, 64u32) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match validate_status_beacon(UiStatusBeacon.new(32.0f32, 32.0f32, 10.0f32, 8.0f32, 24.0f32, 0.0f32, BEACON_STATE_NOMINAL), 64u32, 64u32) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match validate_status_beacon(UiStatusBeacon.new(32.0f32, 32.0f32, 8.0f32, 14.0f32, 12.0f32, 0.0f32, BEACON_STATE_NOMINAL), 64u32, 64u32) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match validate_status_beacon(UiStatusBeacon { center_x: 32.0f32, center_y: 32.0f32, core_radius: 8.0f32, bezel_radius: 13.0f32, pulse_radius: 24.0f32, pulse_phase: 0.0f32, state: BEACON_STATE_NOMINAL, core_rgba: 0u32, bezel_rgba: 0u32, pulse_rgba: 0u32, flags: BEACON_ALL_FLAGS + 1u32, clip_x: 0u32, clip_y: 0u32, pad0: 0u32, pad1: 0u32, pad2: 0u32 }, 64u32, 64u32) {
+        .Err(.InvalidRecordValue) => true,
+        _ => false,
+    }
+    assert match validate_status_beacon(UiStatusBeacon.new(200.0f32, 200.0f32, 8.0f32, 12.0f32, 20.0f32, 0.0f32, BEACON_STATE_DEGRADED), 64u32, 64u32) {
+        .Err(.OutOfBoundsRecord) => true,
+        _ => false,
+    }
+    assert match validate_status_beacon(UiStatusBeacon.with_clip(b, 40.0f32, 10.0f32, -8.0f32, 20.0f32), 64u32, 64u32) {
+        .Err(.InvalidScissor) => true,
+        _ => false,
+    }
+    let too_many_b: Vec<UiStatusBeacon> = []
+    for i in 0u64..(MAX_STATUS_BEACONS_PER_PANEL + 1u64) {
+        too_many_b.push(b)
+    }
+    assert match pack_status_beacon_buffers(too_many_b.view_of(), 64u32, 64u32) {
+        .Err(.TooManyBeacons) => true,
+        _ => false,
+    }
+}

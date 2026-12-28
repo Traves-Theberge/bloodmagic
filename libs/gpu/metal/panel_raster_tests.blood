@@ -2202,3 +2202,342 @@ test "bm_panel_raster PanelOverlayExtBatch renders 7-layer z-order with UiMatrix
         ()
     }
 }
+
+priv fn pr_render_histogram_pass(
+    q: Queue,
+    target: Texture,
+    p_hist: RenderPipeline,
+    frame_buf: Buffer,
+    hist_buf: Buffer,
+    bin_buf: Buffer,
+    params_buf: Buffer,
+    hist_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_hist)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(16, hist_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(16, hist_buf, 0)?
+    enc.set_fragment_buffer(17, bin_buf, 0)?
+    enc.draw(.Triangle, 0, 6, hist_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiHistogram executes peak-hold, threshold tint shift, baseline, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let h_vs = lib.new_function("panel_histogram_vs")?
+        defer h_vs.close()
+        let h_fs = lib.new_function("panel_histogram_fs")?
+        defer h_fs.close()
+        let p_hist = dev.new_render_pipeline(h_vs, h_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_hist.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let bins: [bm_panel_raster.HistogramBin] = [
+            bm_panel_raster.HistogramBin { value: 0.25f32, peak: 0.60f32 },
+            bm_panel_raster.HistogramBin { value: 0.65f32, peak: 0.75f32 },
+            bm_panel_raster.HistogramBin { value: 0.94f32, peak: 0.98f32 },
+            bm_panel_raster.HistogramBin { value: 0.15f32, peak: 0.35f32 },
+        ]
+        let bar_col = bm_ui_draw.pack_rgba8(32u8, 200u8, 224u8, 255u8)
+        let warn_col = bm_ui_draw.pack_rgba8(245u8, 175u8, 32u8, 255u8)
+        let crit_col = bm_ui_draw.pack_rgba8(245u8, 48u8, 48u8, 255u8)
+        let peak_col = bm_ui_draw.pack_rgba8(255u8, 255u8, 255u8, 255u8)
+        let flags_on = bm_panel_raster.HISTOGRAM_FLAG_PEAK_HOLD
+            | bm_panel_raster.HISTOGRAM_FLAG_THRESHOLD_SHIFT
+            | bm_panel_raster.HISTOGRAM_FLAG_BASELINE
+        let h_on = match bm_panel_raster.compile_histogram(
+            bins, 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.5f32, 0.8f32,
+            bar_col, warn_col, crit_col, peak_col, flags_on, 0u32, 0u32, 64u32, 64u32,
+        ) {
+            .Ok(v) => bm_panel_raster.UiHistogram.with_clip(v, 8.0f32, 8.0f32, 44.0f32, 48.0f32),
+            .Err(_) => fail Error { message: "compile_histogram on failed" },
+        }
+        let h_plain = match bm_panel_raster.compile_histogram(
+            bins, 0u32, 8.0f32, 8.0f32, 48.0f32, 48.0f32, 2.0f32, 0.5f32, 0.8f32,
+            bar_col, warn_col, crit_col, peak_col, bm_panel_raster.HISTOGRAM_FLAG_BASELINE, 0u32, 0u32, 64u32, 64u32,
+        ) {
+            .Ok(v) => bm_panel_raster.UiHistogram.with_clip(v, 8.0f32, 8.0f32, 44.0f32, 48.0f32),
+            .Err(_) => fail Error { message: "compile_histogram plain failed" },
+        }
+        let packed_on = match bm_panel_raster.pack_histogram_buffers([h_on], bins, 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack_histogram_buffers on failed" },
+        }
+        let packed_plain = match bm_panel_raster.pack_histogram_buffers([h_plain], bins, 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack_histogram_buffers plain failed" },
+        }
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(13u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let fpacked = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, fpacked.frame_bytes)?
+        defer frame_buf.close()
+        let h_on_buf = pr_copy_bytes_to_buf(dev, packed_on.histogram_bytes)?
+        defer h_on_buf.close()
+        let h_plain_buf = pr_copy_bytes_to_buf(dev, packed_plain.histogram_bytes)?
+        defer h_plain_buf.close()
+        let bin_buf = pr_copy_bytes_to_buf(dev, packed_on.bin_bytes)?
+        defer bin_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        pr_render_histogram_pass(q, target_a, p_hist, frame_buf, h_on_buf, bin_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_histogram_pass(q, target_b, p_hist, frame_buf, h_on_buf, bin_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        let h_on_hash = pr_fnv1a_bytes(px_a)
+        assert h_on_hash == pr_fnv1a_bytes(px_b)
+        assert h_on_hash != 0u64
+
+        // Strict clip_x [8,52] and rect_y [8,56] zero exterior pixels.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 8u64 || x >= 52u64 || y < 8u64 || y >= 56u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // Gap between bin 0 ([9,19]) and bin 1 ([21,31]) is empty above baseline, lit along baseline y=55.
+        let p_gap_mid = (46u64 * 64u64 + 20u64) * 4u64
+        let p_gap_base = (55u64 * 64u64 + 20u64) * 4u64
+        assert px_a[p_gap_mid + 3u64] == 0u8
+        assert px_a[p_gap_base + 3u64] > 0u8
+        // Threshold tint contrast on tall bin 2 (x=38): low nominal cyan, mid amber warn, high red crit.
+        let p_lo = (48u64 * 64u64 + 38u64) * 4u64
+        let p_warn = (24u64 * 64u64 + 38u64) * 4u64
+        let p_crit = (13u64 * 64u64 + 38u64) * 4u64
+        assert px_a[p_lo + 2u64] > px_a[p_lo] && px_a[p_lo + 3u64] == 255u8
+        assert px_a[p_warn] > px_a[p_warn + 2u64] && px_a[p_warn + 1u64] > px_a[p_warn + 2u64]
+        assert px_a[p_crit] > px_a[p_crit + 1u64] && px_a[p_crit] > px_a[p_crit + 2u64]
+        // Peak-hold cap tick on bin 0 (x=14, peak=0.60 -> y=27.2) is bright white above empty bar space (y=36).
+        let p_peak0 = (27u64 * 64u64 + 14u64) * 4u64
+        let p_empty0 = (36u64 * 64u64 + 14u64) * 4u64
+        assert px_a[p_peak0] >= 240u8 && px_a[p_peak0 + 1u64] >= 240u8 && px_a[p_peak0 + 2u64] >= 240u8 && px_a[p_peak0 + 3u64] == 255u8
+        assert px_a[p_empty0 + 3u64] == 0u8
+
+        // Disabling peak-hold and threshold shift clears the peak tick and removes the red crit band.
+        pr_render_histogram_pass(q, target_b, p_hist, frame_buf, h_plain_buf, bin_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_b) != h_on_hash
+        assert px_b[p_peak0 + 3u64] == 0u8
+        assert px_b[p_crit + 2u64] > px_b[p_crit]
+        ()
+    }
+}
+
+priv fn pr_render_status_beacon_pass(
+    q: Queue,
+    target: Texture,
+    p_sb: RenderPipeline,
+    frame_buf: Buffer,
+    sb_buf: Buffer,
+    params_buf: Buffer,
+    sb_count: u64,
+    sx: u64,
+    sy: u64,
+    sw: u64,
+    sh: u64,
+) needs { MetalSys } fails { Error } {
+    let cb = q.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.render_encoder(
+        [ColorAttachment {
+            texture: target,
+            resolve_texture: .None,
+            load_op: .Clear,
+            store_op: .Store,
+            clear_r: 0.0,
+            clear_g: 0.0,
+            clear_b: 0.0,
+            clear_a: 0.0,
+        }],
+        .None,
+    )?
+    enc.set_cull_mode(.None)?
+    enc.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)?
+    enc.set_scissor(sx, sy, sw, sh)?
+    enc.set_pipeline(p_sb)?
+    enc.set_vertex_buffer(0, frame_buf, 0)?
+    enc.set_vertex_buffer(18, sb_buf, 0)?
+    enc.set_fragment_buffer(0, frame_buf, 0)?
+    enc.set_fragment_buffer(4, params_buf, 0)?
+    enc.set_fragment_buffer(18, sb_buf, 0)?
+    enc.draw(.Triangle, 0, 6, sb_count)?
+    enc.end()?
+    enc.close()
+    cb.commit()?
+    cb.wait()?
+}
+
+test "bm_panel_raster UiStatusBeacon executes state tints, bezel ring, pulse phase delta, scissor clip, and stays deterministic" {
+    provide { MetalSys } {
+        let dev = Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let lib = dev.new_library(bm_panel_raster.MSL_PANEL_RASTER_LIB)?
+        defer lib.close()
+        let b_vs = lib.new_function("panel_status_beacon_vs")?
+        defer b_vs.close()
+        let b_fs = lib.new_function("panel_status_beacon_fs")?
+        defer b_fs.close()
+        let p_sb = dev.new_render_pipeline(b_vs, b_fs, [.Rgba8Unorm], .None, 1, .PremultipliedAlpha, false)?
+        defer p_sb.close()
+
+        let target_a = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_a.close()
+        let target_b = dev.new_texture_2d_ex(64, 64, 1, 1, .Rgba8Unorm, pr_rt_usage(), .Shared)?
+        defer target_b.close()
+
+        let dl = bm_ui_draw.DrawList.new(64.0f32, 64.0f32, 1.0f32, 1.0f32)
+        let batch = match bm_panel_raster.compile_panel_batch(14u32, 64u32, 64u32, 1.0f32, bm_panel_raster.PanelScissor.full(64u32, 64u32), move dl) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "compile_panel_batch failed" },
+        }
+        let fpacked = match bm_panel_raster.pack_panel_buffers(batch) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack_panel_buffers failed" },
+        }
+        let frame_buf = pr_copy_bytes_to_buf(dev, fpacked.frame_bytes)?
+        defer frame_buf.close()
+        let params_buf = pr_copy_bytes_to_buf(dev, bm_panel_raster.pack_panel_render_params(false))?
+        defer params_buf.close()
+
+        let b0 = bm_panel_raster.UiStatusBeacon.with_clip(
+            bm_panel_raster.UiStatusBeacon.new(32.0f32, 32.0f32, 7.0f32, 12.0f32, 24.0f32, 0.1f32, bm_panel_raster.BEACON_STATE_NOMINAL),
+            10.0f32, 10.0f32, 42.0f32, 44.0f32,
+        )
+        let b1 = bm_panel_raster.UiStatusBeacon.with_clip(
+            bm_panel_raster.UiStatusBeacon.new(32.0f32, 32.0f32, 7.0f32, 12.0f32, 24.0f32, 0.6f32, bm_panel_raster.BEACON_STATE_NOMINAL),
+            10.0f32, 10.0f32, 42.0f32, 44.0f32,
+        )
+        let b_deg = bm_panel_raster.UiStatusBeacon.new(32.0f32, 32.0f32, 7.0f32, 12.0f32, 24.0f32, 0.5f32, bm_panel_raster.BEACON_STATE_DEGRADED)
+        let b_crit = bm_panel_raster.UiStatusBeacon.new(32.0f32, 32.0f32, 7.0f32, 12.0f32, 24.0f32, 0.5f32, bm_panel_raster.BEACON_STATE_CRITICAL)
+        let b_iso = bm_panel_raster.UiStatusBeacon.new(32.0f32, 32.0f32, 7.0f32, 12.0f32, 24.0f32, 0.5f32, bm_panel_raster.BEACON_STATE_ISOLATED)
+
+        let p0 = match bm_panel_raster.pack_status_beacon_buffers([b0], 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack b0 failed" },
+        }
+        let p1 = match bm_panel_raster.pack_status_beacon_buffers([b1], 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack b1 failed" },
+        }
+        let p_deg = match bm_panel_raster.pack_status_beacon_buffers([b_deg], 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack b_deg failed" },
+        }
+        let p_crit = match bm_panel_raster.pack_status_beacon_buffers([b_crit], 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack b_crit failed" },
+        }
+        let p_iso = match bm_panel_raster.pack_status_beacon_buffers([b_iso], 64u32, 64u32) {
+            .Ok(v) => v,
+            .Err(_) => fail Error { message: "pack b_iso failed" },
+        }
+        let sb0_buf = pr_copy_bytes_to_buf(dev, p0.beacon_bytes)?
+        defer sb0_buf.close()
+        let sb1_buf = pr_copy_bytes_to_buf(dev, p1.beacon_bytes)?
+        defer sb1_buf.close()
+        let sb_deg_buf = pr_copy_bytes_to_buf(dev, p_deg.beacon_bytes)?
+        defer sb_deg_buf.close()
+        let sb_crit_buf = pr_copy_bytes_to_buf(dev, p_crit.beacon_bytes)?
+        defer sb_crit_buf.close()
+        let sb_iso_buf = pr_copy_bytes_to_buf(dev, p_iso.beacon_bytes)?
+        defer sb_iso_buf.close()
+
+        pr_render_status_beacon_pass(q, target_a, p_sb, frame_buf, sb0_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        pr_render_status_beacon_pass(q, target_b, p_sb, frame_buf, sb0_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+
+        let px_a: [u8; 16384] = [0; 16384]
+        let px_b: [u8; 16384] = [0; 16384]
+        target_a.read(mut px_a)?
+        target_b.read(mut px_b)?
+        let h0 = pr_fnv1a_bytes(px_a)
+        assert h0 == pr_fnv1a_bytes(px_b)
+        assert h0 != 0u64
+
+        // Strict clip_x [10,52] and clip_y [10,54] zero exterior pixels.
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                if x < 10u64 || x >= 52u64 || y < 10u64 || y >= 54u64 {
+                    let o = (y * 64u64 + x) * 4u64
+                    assert px_a[o] == 0u8 && px_a[o + 1u64] == 0u8 && px_a[o + 2u64] == 0u8 && px_a[o + 3u64] == 0u8
+                }
+            }
+        }
+        // Nominal core is green, bezel ring at radius ~9.5 is opaque neutral gray.
+        let p_core = (32u64 * 64u64 + 32u64) * 4u64
+        let p_bez = (32u64 * 64u64 + 41u64) * 4u64
+        assert px_a[p_core + 1u64] > px_a[p_core] && px_a[p_core + 1u64] > px_a[p_core + 2u64] && px_a[p_core + 3u64] == 255u8
+        assert px_a[p_bez + 3u64] == 255u8 && px_a[p_bez] > 0u8
+
+        // Pulse phase advance moves the radial radar ring deterministically across [10,52]x[10,54] outside bezel.
+        pr_render_status_beacon_pass(q, target_b, p_sb, frame_buf, sb1_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        target_b.read(mut px_b)?
+        assert pr_fnv1a_bytes(px_b) != h0
+        assert pr_rgb_l1_delta(px_a, px_b, 46u64, 28u64, 52u64, 36u64) > 0u64
+
+        // Distinct core tints for DEGRADED (amber), CRITICAL (red), and ISOLATED (muted slate).
+        pr_render_status_beacon_pass(q, target_b, p_sb, frame_buf, sb_deg_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        target_b.read(mut px_b)?
+        assert px_b[p_core] > px_b[p_core + 2u64] && px_b[p_core + 1u64] > px_b[p_core + 2u64]
+
+        pr_render_status_beacon_pass(q, target_b, p_sb, frame_buf, sb_crit_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        target_b.read(mut px_b)?
+        assert px_b[p_core] > px_b[p_core + 1u64] && px_b[p_core] > px_b[p_core + 2u64]
+
+        pr_render_status_beacon_pass(q, target_b, p_sb, frame_buf, sb_iso_buf, params_buf, 1u64, 4u64, 4u64, 56u64, 56u64)?
+        target_b.read(mut px_b)?
+        assert px_b[p_core + 2u64] >= px_b[p_core] && px_b[p_core + 3u64] == 255u8
+        assert px_b[p_core + 1u64] < px_a[p_core + 1u64]
+        ()
+    }
+}

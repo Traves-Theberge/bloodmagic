@@ -2656,4 +2656,279 @@ fragment float4 panel_matrix_grid_fs(
     }
     return panel_finish_color(c, params);
 }
+
+struct UiHistogram {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float bar_gap;
+    float warn_threshold;
+    float crit_threshold;
+    uint bin_offset;
+    uint bin_count;
+    uint bar_rgba;
+    uint warn_rgba;
+    uint crit_rgba;
+    uint peak_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+struct UiStatusBeacon {
+    float center_x;
+    float center_y;
+    float core_radius;
+    float bezel_radius;
+    float pulse_radius;
+    float pulse_phase;
+    uint state;
+    uint core_rgba;
+    uint bezel_rgba;
+    uint pulse_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+static_assert(sizeof(UiHistogram) == 64, "UiHistogram size mismatch");
+static_assert(sizeof(UiStatusBeacon) == 64, "UiStatusBeacon size mismatch");
+
+constant uint HISTOGRAM_FLAG_PEAK_HOLD = 1u;
+constant uint HISTOGRAM_FLAG_THRESHOLD_SHIFT = 2u;
+constant uint HISTOGRAM_FLAG_BASELINE = 4u;
+constant uint HISTOGRAM_FLAG_CLIP = 8u;
+
+constant uint BEACON_STATE_NOMINAL = 0u;
+constant uint BEACON_STATE_DEGRADED = 1u;
+constant uint BEACON_STATE_CRITICAL = 2u;
+constant uint BEACON_STATE_ISOLATED = 3u;
+
+constant uint BEACON_FLAG_BEZEL = 1u;
+constant uint BEACON_FLAG_PULSE_RING = 2u;
+constant uint BEACON_FLAG_CLIP = 4u;
+
+static inline float4 panel_beacon_state_tint(uint state) {
+    if (state == BEACON_STATE_DEGRADED) {
+        return float4(0.96f, 0.68f, 0.12f, 1.0f);
+    }
+    if (state == BEACON_STATE_CRITICAL) {
+        return float4(0.96f, 0.22f, 0.22f, 1.0f);
+    }
+    if (state == BEACON_STATE_ISOLATED) {
+        return float4(0.42f, 0.48f, 0.56f, 1.0f);
+    }
+    return float4(0.14f, 0.88f, 0.48f, 1.0f);
+}
+
+vertex PanelBoxOut panel_histogram_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiHistogram* histograms [[buffer(16)]]
+) {
+    UiHistogram h = histograms[i];
+    float pad = 1.5f;
+    float2 lo = float2(h.rect_x - pad, h.rect_y - pad);
+    float2 sz = float2(h.rect_w + 2.0f * pad, h.rect_h + 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_histogram_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiHistogram* histograms [[buffer(16)]],
+    device const float2* bins [[buffer(17)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiHistogram h = histograms[in.idx];
+    if ((h.flags & HISTOGRAM_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, h.clip_x, h.clip_y)) {
+        discard_fragment();
+    }
+    if (h.bin_count == 0u || h.rect_w <= 0.0f || h.rect_h <= 0.0f) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float x_cov = clamp((in.pt.x - h.rect_x) / aa + 0.5f, 0.0f, 1.0f)
+        * clamp((h.rect_x + h.rect_w - in.pt.x) / aa + 0.5f, 0.0f, 1.0f);
+    if (x_cov <= 0.001f) {
+        discard_fragment();
+    }
+
+    float bar_bot = h.rect_y + h.rect_h;
+    float4 c = float4(0.0f);
+    if ((h.flags & HISTOGRAM_FLAG_BASELINE) != 0u) {
+        float base_hs = max(0.5f / sc, 0.5f);
+        float base_cy = bar_bot - base_hs;
+        float base_cov = clamp((base_hs + 0.5f * aa - abs(in.pt.y - base_cy)) / aa, 0.0f, 1.0f) * x_cov;
+        if (base_cov > 0.0f) {
+            float4 bsrc = h.peak_rgba != 0u ? panel_unpack_rgba8(h.peak_rgba) : panel_unpack_rgba8(h.bar_rgba);
+            c = (bsrc * 0.45f) * base_cov;
+        }
+    }
+
+    float pitch = h.rect_w / float(h.bin_count);
+    uint bin_idx = uint(clamp(floor((in.pt.x - h.rect_x) / max(pitch, 1e-4f)), 0.0f, float(h.bin_count - 1u)));
+    float gap = h.bin_count > 1u ? min(h.bar_gap, pitch * 0.45f) : 0.0f;
+    float bar_cx = h.rect_x + (float(bin_idx) + 0.5f) * pitch;
+    float bar_hs_x = max((pitch - gap) * 0.5f, 0.0f);
+    float bx_cov = clamp((bar_hs_x - abs(in.pt.x - bar_cx)) / aa + 0.5f, 0.0f, 1.0f) * x_cov;
+
+    if (bx_cov > 0.0f) {
+        float2 bin = clamp(bins[h.bin_offset + bin_idx], float2(0.0f), float2(1.0f));
+        float val = bin.x;
+        float peak = max(bin.y, val);
+        if (val > 0.0f) {
+            float bar_top = bar_bot - val * h.rect_h;
+            float by_cov = clamp((in.pt.y - bar_top) / aa + 0.5f, 0.0f, 1.0f)
+                * clamp((bar_bot - in.pt.y) / aa + 0.5f, 0.0f, 1.0f);
+            float bar_cov = bx_cov * by_cov;
+            if (bar_cov > 0.0f) {
+                float4 bcol = panel_unpack_rgba8(h.bar_rgba);
+                if ((h.flags & HISTOGRAM_FLAG_THRESHOLD_SHIFT) != 0u) {
+                    float y_norm = clamp((bar_bot - in.pt.y) / max(h.rect_h, 1e-4f), 0.0f, 1.0f);
+                    float aa_amp = aa / max(h.rect_h, 1.0f);
+                    float wt = clamp(h.warn_threshold, 0.0f, 1.0f);
+                    float ct = clamp(h.crit_threshold, wt, 1.0f);
+                    float warn_m = smoothstep(wt - aa_amp, wt + aa_amp, y_norm);
+                    float crit_m = smoothstep(ct - aa_amp, ct + aa_amp, y_norm);
+                    bcol = mix(bcol, panel_unpack_rgba8(h.warn_rgba), warn_m);
+                    bcol = mix(bcol, panel_unpack_rgba8(h.crit_rgba), crit_m);
+                }
+                float4 src = bcol * bar_cov;
+                c = src + c * (1.0f - src.w);
+            }
+        }
+        if ((h.flags & HISTOGRAM_FLAG_PEAK_HOLD) != 0u && peak > 0.0f && h.peak_rgba != 0u) {
+            float tick_hs = max(0.75f / sc, 0.75f);
+            float peak_y = max(bar_bot - peak * h.rect_h, h.rect_y + tick_hs);
+            float tick_cov = clamp((tick_hs + 0.5f * aa - abs(in.pt.y - peak_y)) / aa, 0.0f, 1.0f) * bx_cov;
+            if (tick_cov > 0.0f) {
+                float4 psrc = panel_unpack_rgba8(h.peak_rgba) * tick_cov;
+                c = psrc + c * (1.0f - psrc.w);
+            }
+        }
+    }
+
+    if (c.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(c, params);
+}
+
+vertex PanelBoxOut panel_status_beacon_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiStatusBeacon* beacons [[buffer(18)]]
+) {
+    UiStatusBeacon b = beacons[i];
+    float pad = b.pulse_radius + 1.5f;
+    float2 lo = float2(b.center_x - pad, b.center_y - pad);
+    float2 sz = float2(2.0f * pad, 2.0f * pad);
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_status_beacon_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiStatusBeacon* beacons [[buffer(18)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiStatusBeacon b = beacons[in.idx];
+    if ((b.flags & BEACON_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, b.clip_x, b.clip_y)) {
+        discard_fragment();
+    }
+    if (b.core_radius <= 0.0f || b.bezel_radius < b.core_radius || b.pulse_radius < b.bezel_radius) {
+        discard_fragment();
+    }
+    float sc = max(frame.scale, 1.0f);
+    float aa = 0.75f / sc;
+    float2 p = in.pt - float2(b.center_x, b.center_y);
+    float dist = length(p);
+    float4 c = float4(0.0f);
+
+    float4 state_tint = panel_beacon_state_tint(b.state);
+    float4 core_base = b.core_rgba != 0u ? panel_unpack_rgba8(b.core_rgba) : state_tint;
+    float4 bezel_base = b.bezel_rgba != 0u ? panel_unpack_rgba8(b.bezel_rgba) : float4(0.36f, 0.40f, 0.46f, 1.0f);
+    float4 pulse_base = b.pulse_rgba != 0u ? panel_unpack_rgba8(b.pulse_rgba) : state_tint;
+    float phase = b.pulse_phase - floor(b.pulse_phase);
+
+    if ((b.flags & BEACON_FLAG_PULSE_RING) != 0u && b.pulse_radius > b.bezel_radius) {
+        float span = b.pulse_radius - b.bezel_radius;
+        float outer_cov = clamp(0.5f - (dist - b.pulse_radius) * sc, 0.0f, 1.0f);
+        float beyond_bezel = clamp((dist - b.bezel_radius) * sc + 0.5f, 0.0f, 1.0f);
+        if (b.state == BEACON_STATE_ISOLATED) {
+            float ring_r = b.bezel_radius + span * 0.35f;
+            float ring_hw = max(0.75f / sc, span * 0.08f);
+            float ring_cov = clamp((ring_hw + 0.5f * aa - abs(dist - ring_r)) / aa, 0.0f, 1.0f);
+            float4 psrc = pulse_base * (0.22f * ring_cov * outer_cov * beyond_bezel);
+            c = psrc + c * (1.0f - psrc.w);
+        } else {
+            float ring_r = mix(b.bezel_radius, b.pulse_radius, phase);
+            float ring_hw = max(1.0f / sc, span * 0.12f);
+            float ring_cov = clamp((ring_hw + 0.5f * aa - abs(dist - ring_r)) / aa, 0.0f, 1.0f);
+            float trail = dist < ring_r
+                ? exp(-(ring_r - dist) / max(span * 0.35f, 1.0f)) * 0.30f
+                : 0.0f;
+            float strength = b.state == BEACON_STATE_NOMINAL
+                ? 0.75f
+                : (b.state == BEACON_STATE_DEGRADED ? 0.88f : 1.0f);
+            float fade = 1.0f - 0.65f * phase;
+            float p_alpha = clamp((ring_cov + trail) * strength * fade, 0.0f, 1.0f) * outer_cov * beyond_bezel;
+            float4 psrc = pulse_base * p_alpha;
+            c = psrc + c * (1.0f - psrc.w);
+        }
+    }
+
+    if ((b.flags & BEACON_FLAG_BEZEL) != 0u && b.bezel_radius > b.core_radius) {
+        float bez_outer = clamp(0.5f - (dist - b.bezel_radius) * sc, 0.0f, 1.0f);
+        float bez_inner = clamp((dist - b.core_radius) * sc + 0.5f, 0.0f, 1.0f);
+        float bez_cov = bez_outer * bez_inner;
+        if (bez_cov > 0.0f) {
+            float angle = atan2(p.y, p.x);
+            float sheen = 0.82f + 0.18f * cos(angle * 2.0f + 0.78539816f);
+            float brushed = 1.0f + 0.06f * sin(dist * 6.0f * sc);
+            float recess = smoothstep(0.0f, max(0.75f / sc, 0.5f), dist - b.core_radius);
+            float4 bcol = bezel_base;
+            bcol.xyz = clamp(bcol.xyz * sheen * brushed * mix(0.55f, 1.0f, recess), 0.0f, bcol.w);
+            float4 bsrc = bcol * bez_cov;
+            c = bsrc + c * (1.0f - bsrc.w);
+        }
+    }
+
+    float core_cov = clamp(0.5f - (dist - b.core_radius) * sc, 0.0f, 1.0f);
+    if (core_cov > 0.0f) {
+        float2 hl_p = p - float2(-0.32f, -0.32f) * b.core_radius;
+        float hl = exp(-dot(hl_p, hl_p) / max(b.core_radius * b.core_radius * 0.35f, 1e-4f)) * 0.24f;
+        float rim_shade = mix(1.0f, 0.72f, clamp(dist / max(b.core_radius, 1e-4f), 0.0f, 1.0f));
+        float pulse_mod = b.state == BEACON_STATE_CRITICAL
+            ? (0.88f + 0.12f * sin(phase * 6.2831853f))
+            : 1.0f;
+        float4 led = core_base;
+        led.xyz = clamp(led.xyz * rim_shade * pulse_mod + float3(led.w * hl), 0.0f, led.w);
+        float4 lsrc = led * core_cov;
+        c = lsrc + c * (1.0f - lsrc.w);
+    }
+
+    if (c.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(c, params);
+}
 """
