@@ -1,6 +1,6 @@
 # Package catalog
 
-441 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+440 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -619,7 +619,6 @@
 
 | Package | Tier | What it does |
 | --- | --- | --- |
-| [`bm_cabi`](libs/ffi/bm_cabi/) | App | C ABI v4 with ten live Metal widgets, used by the Rust crate |
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | Core | GPUI protocol v6: swapchain, panel table and event rings |
 | [`bm_plugin_wasm`](libs/ffi/bm_plugin_wasm/) | Experimental | Host contract for sandboxed WebAssembly plugins |
 
@@ -627,6 +626,7 @@
 
 | Package | Tier | What it does |
 | --- | --- | --- |
+| [`bm_cabi`](tools/bm_cabi/) | Tool | C ABI v4 with ten live Metal widgets, used by the Rust crate |
 | [`bm_cli_scaffold`](tools/bm_cli_scaffold/) | Tool | Generate a desktop, GPUI or web starter |
 | [`bm_starter_pack`](tools/bm_starter_pack/) | Tool | Build the downloadable starter archives |
 | [`bm_browser_check`](tools/bm_browser_check/) | Tool | Check shared browser views before shipping |
