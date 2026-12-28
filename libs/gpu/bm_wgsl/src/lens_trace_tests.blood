@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wgsl
+
+// Runs the lens tracer on Metal: 64 rays from the film out through a triplet, and the coating.
+priv const LENS_PROBE: str = """
+@group(0) @binding(0) var<uniform> u: array<vec4<f32>, 16>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+fn bm_lens_row(i: u32) -> vec4<f32> { return u[1u + i]; }
+
+@compute @workgroup_size(16, 16)
+fn lens_probe(@builtin(global_invocation_id) id: vec3<u32>) {
+  let x = (f32(id.x) + 0.5) / u[0].x;
+  let film = vec3<f32>(u[0].y, 34.0 * x - 6.0, 3.0 * x);
+  let mark = vec3<f32>(u[0].z, 34.0 * x - 6.0, 1.0 - 2.0 * x);
+  let r = bm_lens_out(film, normalize(mark - film), 0.45 + 0.2 * x, 7u, 0.0);
+  var v = 0.0;
+  switch id.y {
+    case 0u: { v = r.o.w; }
+    case 1u: { v = r.o.x; }
+    case 2u: { v = r.o.y; }
+    case 3u: { v = r.o.z; }
+    case 4u: { v = 100.0 * r.d.y; }
+    case 5u: { v = 100.0 * r.d.z; }
+    case 6u: { v = bm_lens_bare(x, 1.0, 1.62); }
+    case 7u: { v = bm_lens_bare(x, 1.62, 1.0); }
+    case 8u: { v = bm_lens_coat(x, 1.0, 1.62, 0.45 + 0.2 * x); }
+    default: { v = bm_lens_coat(x, 1.62, 1.0, 0.65 - 0.2 * x); }
+  }
+  out[id.y * u32(u[0].x) + id.x] = bitcast<u32>(v);
+}
+"""
+
+priv const LENS_COLUMNS: u64 = 64u64
+
+/// What the processor's tracer says about the same ray: passed, position, and direction times 100.
+priv fn lens_expected(l: bm_lens.Lens, mark: f64, x: f64) -> [f64; 6] {
+    let r = bm_lens.Ray.towards(l.end(), 34.0 * x - 6.0, 3.0 * x, mark, 34.0 * x - 6.0, 1.0 - 2.0 * x)
+    let end = l.train(0.45 + 0.2 * x).through(mut r)
+    [if end == .Through { 1.0 } else { 0.0 }, r.x, r.y, r.z, 100.0 * r.dy, 100.0 * r.dz]
+}
+
+test "the lens tracer compiles for every target and Metal agrees with the CPU" {
+    let targets = compile_wgsl_all_targets("lens_probe", "${bm_lens.WGSL_LENS_TRACE}${bm_lens.WGSL_LENS_COAT}${LENS_PROBE}")?
+    assert targets.spv_words[0u64] == SPIRV_MAGIC
+    let l = bm_lens.triplet()
+    let mark = l.end() - 40.0
+    provide { metal.MetalSys } {
+        let run = WgslCoreRunner.create_from_msl(LENS_COLUMNS, 10u64, "lens_probe", targets.metal_src)?
+        defer run.close()
+        let u = run.uniform_mut()
+        u[0u64] = LENS_COLUMNS.to_f32()
+        u[1u64] = l.end().to_f32()
+        u[2u64] = mark.to_f32()
+        let rows = l.rows()
+        assert rows.len() == 56u64
+        for i in 0u64..rows.len() { u[4u64 + i] = rows[i] }
+        let stats = bm_core.FrameStats.new()
+        let _ = run.dispatch(mut stats)?
+        let raw = run.staging_view()
+        let passed = 0u64
+        for col in 0u64..LENS_COLUMNS {
+            let got: Vec<f64> = []
+            for row in 0u64..10u64 {
+                let o = (row * LENS_COLUMNS + col) * 4u64
+                let bits = raw[o].to_u32() | (raw[o + 1u64].to_u32() << 8u32) | (raw[o + 2u64].to_u32() << 16u32) | (raw[o + 3u64].to_u32() << 24u32)
+                got.push(std.f32.from_bits(bits).to_f64())
+            }
+            let x = (col.to_f64() + 0.5) / LENS_COLUMNS.to_f64()
+            let want = lens_expected(l, mark, x)
+            assert got[0] == want[0]
+            if want[0] == 1.0 {
+                passed += 1u64
+                // Micrometres of position and a hundred-thousandth of a radian.
+                for k in 1u64..6u64 { assert std.f64.abs(got[k] - want[k]) < 0.003 }
+            }
+            assert std.f64.abs(got[6] - bm_lens.reflectance(x, 1.0, 1.62)) < 1e-4
+            assert std.f64.abs(got[7] - bm_lens.reflectance(x, 1.62, 1.0)) < 1e-4
+            assert std.f64.abs(got[8] - bm_lens.coated(x, 1.0, 1.62, 0.45 + 0.2 * x)) < 1e-4
+            assert std.f64.abs(got[9] - bm_lens.coated(x, 1.62, 1.0, 0.65 - 0.2 * x)) < 1e-4
+        }
+        // The fan covers both cases.
+        assert passed > 20u64 && passed < LENS_COLUMNS
+    }
+}
