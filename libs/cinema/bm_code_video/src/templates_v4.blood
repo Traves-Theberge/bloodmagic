@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: MIT
+namespace bm_code_video
+
+/// Required number of parallel telemetry lanes in a `TelemetryReel` shot.
+pub const TELEMETRY_LANES: u64 = 3u64
+/// Minimum total sample count across all 3 lanes in a `TelemetryReel` shot (2 per lane).
+pub const MIN_TELEMETRY_SAMPLES: u64 = 6u64
+/// Maximum total sample count across all 3 lanes in a `TelemetryReel` shot (32 per lane).
+pub const MAX_TELEMETRY_SAMPLES: u64 = 96u64
+/// Minimum discrete event step count in an `IncidentReplay` shot.
+pub const MIN_INCIDENT_STEPS: u64 = 3u64
+/// Maximum discrete event step count in an `IncidentReplay` shot.
+pub const MAX_INCIDENT_STEPS: u64 = 5u64
+
+priv fn pi_amber() -> Rgb8 { Rgb8.new(245u8, 190u8, 86u8) }
+
+priv fn status_pill_color(status: str, accent: Rgb8) -> Rgb8 {
+    if status == "NOMINAL" || status == "OK" || status == "PASS" || status == "LIVE" || status == "HEALTHY" {
+        return pi_ok()
+    }
+    if status == "WARN" || status == "DEGRADED" || status == "ELEVATED" {
+        return pi_amber()
+    }
+    if status == "CRIT" || status == "ALERT" || status == "FAIL" || status == "ERR" || status == "DOWN" {
+        return pi_signal()
+    }
+    accent
+}
+
+priv fn incident_severity_valid(severity: str) -> bool {
+    severity == "NOMINAL" || severity == "WARN" || severity == "CRIT"
+}
+
+priv fn incident_severity_color(severity: str) -> Rgb8 {
+    if severity == "NOMINAL" {
+        return pi_ok()
+    }
+    if severity == "WARN" {
+        return pi_amber()
+    }
+    pi_signal()
+}
+
+priv fn step_looks_resolved(step: str) -> bool {
+    step.contains("RESOLVED")
+        || step.contains("RECOVERED")
+        || step.contains("MITIGATED")
+        || step.contains("RESTORED")
+        || step.contains("CLOSED")
+}
+
+priv fn telemetry_lane_color(lane: u64, accent: Rgb8) -> Rgb8 {
+    match lane {
+        0u64 => pi_ok(),
+        1u64 => pi_amber(),
+        _ => if accent == pi_ok() || accent == pi_amber() { pi_signal() } else { accent },
+    }
+}
+
+priv fn format_step_counter(idx: u64, total: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("STEP ")
+    if idx < 10u64 { out.push_byte(48u8) }
+    out.push_u64(idx)
+    out.push_byte(47u8)
+    if total < 10u64 { out.push_byte(48u8) }
+    out.push_u64(total)
+    bytes_to_str_fallback(out, "STEP 01/01")
+}
+
+priv fn preflight_v4_template(
+    shot: Shot,
+    idx: i64,
+    base_scale: u32,
+    safe_w: u32,
+    mut findings: Vec<PreflightFinding>,
+) {
+    match shot.template {
+        .TelemetryReel { title, subtitle, status, labels, values, ratios, samples, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "telemetry reel text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            let bad_text = text_pixel_width(title, base_scale) > safe_w
+                || text_pixel_width(subtitle, base_scale) > safe_w
+                || text_pixel_width(status, base_scale) > safe_w / 2u32
+            let lane_w = safe_w / 2u32
+            for li in 0u64..labels.len() {
+                if text_pixel_width(labels[li], base_scale) > lane_w {
+                    bad_text = true
+                }
+            }
+            for vi in 0u64..values.len() {
+                if text_pixel_width(values[vi], base_scale) > lane_w {
+                    bad_text = true
+                }
+            }
+            if bad_text {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "telemetry reel text overflows 5% TV safe area",
+                })
+            }
+            if status.len() == 0u64 || status.len() > 16u64 {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "telemetry reel status pill must be 1..16 bytes",
+                })
+            }
+            if labels.len() != TELEMETRY_LANES
+                || values.len() != TELEMETRY_LANES
+                || ratios.len() != TELEMETRY_LANES
+            {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "telemetry reel requires exactly 3 aligned lane labels, values, and ratios",
+                })
+            }
+            let bad_ratio = false
+            for ri in 0u64..ratios.len() {
+                let rv = ratios[ri].to_f64()
+                if !std.f64.is_finite(rv) || rv < 0.0f64 || rv > 1.0f64 {
+                    bad_ratio = true
+                }
+            }
+            if bad_ratio {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "telemetry reel lane ratios must be finite values in 0.0..1.0",
+                })
+            }
+            let sn = samples.len()
+            let bad_sample = sn < MIN_TELEMETRY_SAMPLES
+                || sn > MAX_TELEMETRY_SAMPLES
+                || (sn % TELEMETRY_LANES) != 0u64
+            for si in 0u64..sn {
+                let sv = samples[si].to_f64()
+                if !std.f64.is_finite(sv) || sv < 0.0f64 {
+                    bad_sample = true
+                }
+            }
+            if bad_sample {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "telemetry reel samples must be 6..96 non-negative finite values divisible by 3",
+                })
+            }
+        },
+        .IncidentReplay { title, incident_id, severity, times, steps, accent_rgb: _, bg_rgb } => {
+            if wcag_contrast_ratio(shot.text_rgb, bg_rgb) < WCAG_MIN_CONTRAST {
+                findings.push(PreflightFinding {
+                    kind: .LowContrast,
+                    shot_index: idx,
+                    message: "incident replay text contrast ratio is below WCAG AA 4.5:1",
+                })
+            }
+            if !incident_severity_valid(severity) {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "incident replay severity must be NOMINAL, WARN, or CRIT",
+                })
+            }
+            if incident_id.len() == 0u64 {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "incident replay incident_id must be non-empty",
+                })
+            }
+            let stn = steps.len()
+            if stn < MIN_INCIDENT_STEPS || stn > MAX_INCIDENT_STEPS || times.len() != stn {
+                findings.push(PreflightFinding {
+                    kind: .InvalidBarValue,
+                    shot_index: idx,
+                    message: "incident replay requires 3..5 aligned timestamp/step entries",
+                })
+            }
+            let bad_text = text_pixel_width(title, base_scale) > safe_w
+                || text_pixel_width(incident_id, base_scale) > safe_w / 2u32
+            for ti in 0u64..times.len() {
+                if text_pixel_width(times[ti], base_scale) > safe_w / 3u32 {
+                    bad_text = true
+                }
+            }
+            for si in 0u64..stn {
+                if text_pixel_width(steps[si], base_scale) > safe_w {
+                    bad_text = true
+                }
+            }
+            if bad_text {
+                findings.push(PreflightFinding {
+                    kind: .UnsafeTitleArea,
+                    shot_index: idx,
+                    message: "incident replay text overflows 5% TV safe area",
+                })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn emit_v4_template_bloodshot(tmpl: ShotTemplate, mut out: std.bytes.Bytes) {
+    match tmpl {
+        .TelemetryReel { title, subtitle, status, labels, values: _, ratios: _, samples: _, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.telemetry_reel(\"")
+            push_source_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, subtitle)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, status)
+            out.push_str("\", ")
+            out.push_u64(labels.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        .IncidentReplay { title, incident_id, severity, times: _, steps, accent_rgb, bg_rgb } => {
+            out.push_str("            frame.clear_hex(\"")
+            push_rgb_hex(mut out, bg_rgb)
+            out.push_str("\")\n")
+            out.push_str("            frame.incident_replay(\"")
+            push_source_escaped(mut out, title)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, incident_id)
+            out.push_str("\", \"")
+            push_source_escaped(mut out, severity)
+            out.push_str("\", ")
+            out.push_u64(steps.len())
+            out.push_str("u64, \"")
+            push_rgb_hex(mut out, accent_rgb)
+            out.push_str("\")\n")
+        },
+        _ => {},
+    }
+}
+
+priv fn render_telemetry_reel(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    title: str,
+    subtitle: str,
+    status: str,
+    labels: Vec<str>,
+    values: Vec<str>,
+    ratios: Vec<f32>,
+    samples: Vec<f32>,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(9u8, 11u8, 14u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+    let card_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.042f64) } else { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64) }
+    let card_bot = if is_dark { pi_face() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+    let pill_c = status_pill_color(status, accent_rgb)
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, text_rgb, 0.20f64)
+
+    let inset_x = 14.0f64 * px_scale
+    let content_l = mxf + inset_x
+    let content_r = mxf + swf - inset_x
+    let content_w = if content_r > content_l { content_r - content_l } else { swf }
+
+    let top_bar_y = myf + 4.0f64 * px_scale
+    let top_bar_h = 3.5f64 * hairline
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, top_bar_y, content_w, top_bar_h, 0.0f64, track_bg, 0.92f64)
+    let top_fw = content_w * p_clamped
+    if top_fw > 1.0f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, top_bar_y, top_fw, top_bar_h, 0.0f64, pill_c, accent_rgb, 0.96f64, pill_c, 0.0f64)
+        fill_rounded_rect_aa(mut rgb, w, h, content_l + top_fw - 3.0f64 * hairline, top_bar_y, 3.0f64 * hairline, top_bar_h, 0.0f64, Rgb8.white(), 0.90f64)
+    }
+
+    let header_y = top_bar_y + top_bar_h + 14.0f64 * px_scale
+    let bar_w = 4.0f64 * px_scale
+    let title_cap = fit_vector_cap_h(title, content_w * 0.64f64, hf * 0.044f64, hf * 0.024f64, 0.06f64)
+    let sub_cap = fit_vector_cap_h(subtitle, content_w * 0.64f64, hf * 0.019f64, hf * 0.014f64, 0.13f64)
+    fill_rounded_rect_aa(mut rgb, w, h, content_l, header_y, bar_w, title_cap + sub_cap + 10.0f64 * px_scale, 0.0f64, accent_rgb, 0.96f64)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y, title, title_cap, 0.056f64, 0.06f64, text_rgb, 1.0f64, is_dark)
+    draw_vector_text(mut rgb, w, h, content_l + bar_w + 14.0f64 * px_scale, header_y + title_cap + 9.0f64 * px_scale, subtitle, sub_cap, 0.044f64, 0.13f64, muted, 0.88f64, false)
+
+    let p_cap = fit_vector_cap_h(status, content_w * 0.24f64, hf * 0.021f64, hf * 0.014f64, 0.11f64)
+    let p_tw = measure_vector_text(status, p_cap, 0.11f64)
+    let dot_r = 4.5f64 * px_scale
+    let p_pad_x = 14.0f64 * px_scale
+    let p_pad_y = 8.0f64 * px_scale
+    let p_gap = 10.0f64 * px_scale
+    let pill_w = p_pad_x * 2.0f64 + dot_r * 2.0f64 + p_gap + p_tw
+    let pill_h = p_cap + p_pad_y * 2.0f64
+    let pill_x = content_r - pill_w
+    let pill_y = header_y + (title_cap + sub_cap + 10.0f64 * px_scale - pill_h) * 0.5f64
+    let pill_rad = pill_h * 0.48f64
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, pill_x, pill_y, pill_w, pill_h, pill_rad, pill_c, pill_c, 0.14f64, pill_c, 0.72f64)
+    let dot_cx = pill_x + p_pad_x + dot_r
+    let dot_cy = pill_y + pill_h * 0.5f64
+    draw_aa_disc(mut rgb, w, h, dot_cx, dot_cy, dot_r * 1.45f64, pill_c, 0.24f64 + 0.18f64 * p_clamped)
+    draw_aa_disc(mut rgb, w, h, dot_cx, dot_cy, dot_r, pill_c, 0.98f64)
+    draw_vector_text(mut rgb, w, h, dot_cx + dot_r + p_gap, pill_y + p_pad_y, status, p_cap, 0.052f64, 0.11f64, pill_c, 0.98f64, false)
+
+    let sep_y = header_y + title_cap + sub_cap + 22.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, content_l, content_r, sep_y, rule_c, 0.88f64, hairline)
+
+    let footer_h = 54.0f64 * px_scale
+    let footer_b = (h - my).to_f64() - 8.0f64 * px_scale
+    let footer_y = footer_b - footer_h
+    let body_t = sep_y + 14.0f64 * px_scale
+    let body_b = footer_y - 14.0f64 * px_scale
+    let body_h = if body_b > body_t { body_b - body_t } else { 1.0f64 }
+    let lanes = if labels.len() < TELEMETRY_LANES { labels.len() } else { TELEMETRY_LANES }
+    let pts_per_lane = if lanes > 0u64 { samples.len() / TELEMETRY_LANES } else { 0u64 }
+    let lane_gap = 14.0f64 * px_scale
+    let lane_h = if lanes > 0u64 { (body_h - lane_gap * (lanes - 1u64).to_f64()) / lanes.to_f64() } else { body_h }
+    let rad = 3.0f64 * px_scale
+
+    let kpi_w = content_w * 0.27f64
+    let spark_w = content_w * 0.47f64
+
+    for li in 0u64..lanes {
+        let lane_c = telemetry_lane_color(li, accent_rgb)
+        let stagger = li.to_f64() * 0.08f64
+        let lp = clamp01((p_clamped - stagger) / (1.0f64 - stagger))
+        let reveal_u = clamp01(0.08f64 + 0.92f64 * lp)
+        let ly = body_t + li.to_f64() * (lane_h + lane_gap)
+        let slide = (1.0f64 - lp) * 10.0f64 * px_scale
+        let cy = ly + slide
+
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, cy, content_w, lane_h, rad, card_top, card_bot, 0.96f64, rule_c, 0.84f64)
+        fill_rounded_rect_aa(mut rgb, w, h, content_l, cy, 4.0f64 * px_scale, lane_h, 0.0f64, lane_c, 0.96f64)
+
+        let div1_x = content_l + kpi_w
+        let div2_x = div1_x + spark_w
+        draw_hairline_v(mut rgb, w, h, div1_x, cy + 16.0f64 * px_scale, cy + lane_h - 16.0f64 * px_scale, rule_c, 0.72f64, hairline)
+        draw_hairline_v(mut rgb, w, h, div2_x, cy + 16.0f64 * px_scale, cy + lane_h - 16.0f64 * px_scale, rule_c, 0.72f64, hairline)
+
+        let pad_x = 22.0f64 * px_scale
+        let k_inner_w = if kpi_w > pad_x * 2.0f64 { kpi_w - pad_x * 2.0f64 } else { kpi_w * 0.7f64 }
+        let lbl_raw = if li < labels.len() { labels[li] } else { "" }
+        let lbl_txt = concat_str(concat_str(format_two_digit_index(li + 1u64), " // "), lbl_raw)
+        let lbl_cap = fit_vector_cap_h(lbl_txt, k_inner_w, hf * 0.017f64, hf * 0.012f64, 0.11f64)
+        draw_vector_text(mut rgb, w, h, content_l + pad_x, cy + lane_h * 0.14f64, lbl_txt, lbl_cap, 0.046f64, 0.11f64, muted, 0.92f64, false)
+
+        let val_txt = if li < values.len() { values[li] } else { "" }
+        let val_cap = fit_vector_cap_h(val_txt, k_inner_w, lane_h * 0.28f64, hf * 0.022f64, 0.035f64)
+        draw_vector_text(mut rgb, w, h, content_l + pad_x, cy + lane_h * 0.34f64, val_txt, val_cap, 0.058f64, 0.035f64, text_rgb, 0.98f64, is_dark)
+
+        let target_r = if li < ratios.len() { clamp01(ratios[li].to_f64()) } else { 0.0f64 }
+        let anim_r = target_r * reveal_u
+        let mb_y = cy + lane_h * 0.77f64
+        let mb_h = 8.0f64 * px_scale
+        let pct_cap = hf * 0.014f64
+        draw_vector_text(mut rgb, w, h, content_l + pad_x, mb_y - pct_cap - 5.0f64 * px_scale, "LOAD", pct_cap, 0.042f64, 0.10f64, muted, 0.72f64, false)
+        draw_vector_text_right(mut rgb, w, h, div1_x - pad_x, mb_y - pct_cap - 5.0f64 * px_scale, format_pct_u64(anim_r), pct_cap, 0.046f64, 0.06f64, lane_c, 0.95f64, false)
+        fill_rounded_rect_aa(mut rgb, w, h, content_l + pad_x, mb_y, k_inner_w, mb_h, 0.0f64, track_bg, 0.96f64)
+        if anim_r > 0.005f64 {
+            fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l + pad_x, mb_y, k_inner_w * anim_r, mb_h, 0.0f64, Rgb8.lerp(lane_c, Rgb8.white(), 0.18f64), lane_c, 0.96f64, lane_c, 0.0f64)
+        }
+
+        let lane_pts: Vec<f32> = []
+        let lane_max = 0.0f64
+        let start_s = li * pts_per_lane
+        for pi in 0u64..pts_per_lane {
+            let sv = samples[start_s + pi]
+            lane_pts.push(sv)
+            let sf = sv.to_f64()
+            if sf > lane_max { lane_max = sf }
+        }
+        let norm_max = if lane_max > 1.0e-6f64 { lane_max * 1.12f64 } else { 1.0f64 }
+
+        let sp_pad_x = 22.0f64 * px_scale
+        let sp_l = div1_x + sp_pad_x
+        let sp_r = div2_x - sp_pad_x
+        let sp_w = if sp_r > sp_l { sp_r - sp_l } else { 1.0f64 }
+        let sp_t = cy + lane_h * 0.20f64
+        let sp_b = cy + lane_h * 0.84f64
+        let sp_h = if sp_b > sp_t { sp_b - sp_t } else { 1.0f64 }
+
+        draw_vector_text(mut rgb, w, h, sp_l, cy + 12.0f64 * px_scale, "TRACE", pct_cap, 0.042f64, 0.12f64, muted, 0.72f64, false)
+        draw_vector_text_right(mut rgb, w, h, sp_r, cy + 12.0f64 * px_scale, concat_str("PK ", format_metric_fixed1(lane_max)), pct_cap, 0.044f64, 0.08f64, lane_c, 0.88f64, false)
+
+        for gi in 0u32..3u32 {
+            let gy = sp_b - sp_h * (gi.to_f64() * 0.5f64)
+            draw_hairline_h(mut rgb, w, h, sp_l, sp_r, gy, rule_c, if gi == 0u32 { 0.85f64 } else { 0.42f64 }, hairline)
+        }
+        for vi in 1u32..4u32 {
+            let vx = sp_l + sp_w * (vi.to_f64() * 0.25f64)
+            draw_hairline_v(mut rgb, w, h, vx, sp_t, sp_b, rule_c, 0.30f64, hairline)
+        }
+
+        if lane_pts.len() >= 2u64 {
+            let reveal_x = sp_l + sp_w * reveal_u
+            let ix0 = clamp_i32_f64(std.f64.floor(sp_l), 0i32, w.to_i32())
+            let ix1 = clamp_i32_f64(std.f64.ceil(reveal_x), 0i32, w.to_i32())
+            let ib = clamp_i32_f64(std.f64.ceil(sp_b), 0i32, h.to_i32())
+            for xi in ix0..ix1 {
+                let fx = xi.to_f64() + 0.5f64
+                if fx < sp_l || fx > reveal_x {
+                    continue
+                }
+                let u = clamp01((fx - sp_l) / sp_w)
+                let cv = sample_catmull_rom(lane_pts, u)
+                let norm = clamp01(cv / norm_max)
+                let sy = sp_b - norm * sp_h
+                let iy_s = clamp_i32_f64(std.f64.floor(sy), 0i32, h.to_i32())
+                let col_h = if sp_b > sy { sp_b - sy } else { 1.0f64 }
+                for yi in iy_s..ib {
+                    let fy = yi.to_f64() + 0.5f64
+                    if fy > sp_b {
+                        continue
+                    }
+                    let inv_d = 1.0f64 - clamp01((fy - sy) / col_h)
+                    let top_cov = clamp01(fy - sy + 0.5f64)
+                    blend_pixel_rgb(mut rgb, w, h, xi, yi, lane_c, (0.03f64 + 0.24f64 * inv_d * inv_d) * top_cov)
+                }
+            }
+
+            let segs = 40u64
+            let px0 = sp_l
+            let py0 = sp_b - clamp01(sample_catmull_rom(lane_pts, 0.0f64) / norm_max) * sp_h
+            let sr = if 1.6f64 * px_scale < 1.0f64 { 1.0f64 } else { 1.6f64 * px_scale }
+            let line_hi = Rgb8.lerp(lane_c, Rgb8.white(), 0.22f64)
+            for si in 1u64..(segs + 1u64) {
+                let u = reveal_u * (si.to_f64() / segs.to_f64())
+                let sx = sp_l + sp_w * u
+                let sy = sp_b - clamp01(sample_catmull_rom(lane_pts, u) / norm_max) * sp_h
+                draw_aa_segment_glow(mut rgb, w, h, px0, py0, sx, sy, sr * 2.8f64, lane_c, 0.14f64)
+                draw_aa_segment(mut rgb, w, h, px0, py0, sx, sy, sr, line_hi, 0.98f64)
+                px0 = sx
+                py0 = sy
+            }
+            draw_glow_cursor(mut rgb, w, h, px0, py0, px_scale * 0.65f64, lane_c)
+        }
+
+        let eq_pad_x = 22.0f64 * px_scale
+        let eq_l = div2_x + eq_pad_x
+        let eq_r = content_r - eq_pad_x
+        let eq_w_in = if eq_r > eq_l { eq_r - eq_l } else { 1.0f64 }
+        let bar_count = 8u64
+        let slot_w = eq_w_in / bar_count.to_f64()
+        let b_w = slot_w * 0.64f64
+        draw_vector_text(mut rgb, w, h, eq_l, cy + 12.0f64 * px_scale, "HISTORY", pct_cap, 0.042f64, 0.12f64, muted, 0.72f64, false)
+        draw_vector_text_right(mut rgb, w, h, eq_r, cy + 12.0f64 * px_scale, format_pct_u64(reveal_u), pct_cap, 0.044f64, 0.06f64, lane_c, 0.90f64, false)
+
+        for bi in 0u64..bar_count {
+            let bu = if bar_count > 1u64 { bi.to_f64() / (bar_count - 1u64).to_f64() } else { 0.0f64 }
+            let bx = eq_l + bi.to_f64() * slot_w + (slot_w - b_w) * 0.5f64
+            fill_rounded_rect_aa(mut rgb, w, h, bx, sp_t, b_w, sp_h, 0.0f64, track_bg, 0.72f64)
+            let local = clamp01((reveal_u - bu * 0.78f64) / 0.22f64)
+            if lane_pts.len() >= 2u64 && local > 0.01f64 {
+                let sample_v = sample_catmull_rom(lane_pts, bu)
+                let bh = sp_h * clamp01(sample_v / norm_max) * local
+                if bh > 1.5f64 {
+                    fill_rounded_rect_vgrad_aa(mut rgb, w, h, bx, sp_b - bh, b_w, bh, 0.0f64, Rgb8.lerp(lane_c, Rgb8.white(), 0.16f64), Rgb8.lerp(lane_c, bg_rgb, 0.36f64), 0.94f64, lane_c, 0.0f64)
+                    fill_rounded_rect_aa(mut rgb, w, h, bx, sp_b - bh, b_w, 2.0f64 * hairline, 0.0f64, Rgb8.white(), 0.76f64)
+                }
+            }
+        }
+    }
+
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, content_l, footer_y, content_w, footer_h, rad, card_top, bg_rgb, 0.96f64, rule_c, 0.85f64)
+    let f_pad = 22.0f64 * px_scale
+    let f_lbl_cap = hf * 0.015f64
+    let f_lbl_w = 136.0f64 * px_scale
+    let f_pct_w = 64.0f64 * px_scale
+    let f_tl = content_l + f_pad + f_lbl_w
+    let f_tr = content_r - f_pad - f_pct_w
+    let f_tw = if f_tr > f_tl { f_tr - f_tl } else { 1.0f64 }
+    let f_bh = 8.0f64 * px_scale
+    let f_by = footer_y + (footer_h - f_bh) * 0.5f64
+    draw_vector_text(mut rgb, w, h, content_l + f_pad, footer_y + (footer_h - f_lbl_cap) * 0.5f64, "REEL PROGRESS", f_lbl_cap, 0.046f64, 0.11f64, muted, 0.88f64, false)
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, f_tl, f_by, f_tw, f_bh, 0.0f64, track_bg, track_bg, 0.96f64, rule_c, 0.74f64)
+    for ti in 1u32..4u32 {
+        let tx = f_tl + f_tw * (ti.to_f64() * 0.25f64)
+        draw_hairline_v(mut rgb, w, h, tx, f_by - 4.0f64 * px_scale, f_by + f_bh + 4.0f64 * px_scale, rule_c, 0.65f64, hairline)
+    }
+    let f_fw = f_tw * p_clamped
+    if f_fw > 1.5f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, f_tl, f_by, f_fw, f_bh, 0.0f64, pill_c, accent_rgb, 0.96f64, pill_c, 0.0f64)
+        fill_rounded_rect_aa(mut rgb, w, h, f_tl + f_fw - 2.5f64 * hairline, f_by - 3.0f64 * px_scale, 2.5f64 * hairline, f_bh + 6.0f64 * px_scale, 0.0f64, Rgb8.white(), 0.94f64)
+    }
+    draw_vector_text_right(mut rgb, w, h, content_r - f_pad, footer_y + (footer_h - f_lbl_cap) * 0.5f64, format_pct_u64(p_clamped), f_lbl_cap, 0.048f64, 0.06f64, text_rgb, 0.95f64, false)
+}
+
+priv fn render_incident_replay(
+    mut rgb: Vec<u8>,
+    w: u32,
+    h: u32,
+    mx: u32,
+    my: u32,
+    sw: u32,
+    sh: u32,
+    px_scale: f64,
+    hairline: f64,
+    p_clamped: f64,
+    text_rgb: Rgb8,
+    title: str,
+    incident_id: str,
+    severity: str,
+    times: Vec<str>,
+    steps: Vec<str>,
+    accent_rgb: Rgb8,
+    bg_rgb: Rgb8,
+) {
+    let _ = sh
+    let _ = accent_rgb
+    let is_dark = Rgb8.luminance(bg_rgb) < 0.25f64
+    let mxf = mx.to_f64()
+    let myf = my.to_f64()
+    let swf = sw.to_f64()
+    let hf = h.to_f64()
+    let muted = if is_dark { pi_muted() } else { Rgb8.lerp(text_rgb, bg_rgb, 0.36f64) }
+    let rule_c = if is_dark { pi_rule() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.22f64) }
+    let track_bg = if is_dark { Rgb8.new(9u8, 11u8, 14u8) } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.08f64) }
+    let card_top = if is_dark { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.042f64) } else { Rgb8.lerp(bg_rgb, Rgb8.white(), 0.72f64) }
+    let card_bot = if is_dark { pi_face() } else { Rgb8.lerp(bg_rgb, Rgb8.black(), 0.02f64) }
+    let sev_c = incident_severity_color(severity)
+    let stn = steps.len()
+    let active_f = if stn > 0u64 { p_clamped * stn.to_f64() } else { 0.0f64 }
+    let active_raw = std.f64.floor(active_f).to_u64()
+    let active_idx = if stn == 0u64 { 0u64 } else if active_raw >= stn { stn - 1u64 } else { active_raw }
+    let active_resolved = stn > 0u64 && step_looks_resolved(steps[active_idx])
+    let head_c = if active_resolved { pi_ok() } else { sev_c }
+
+    draw_pi_backdrop(mut rgb, w, h, bg_rgb, text_rgb)
+    draw_safe_corners(mut rgb, w, h, mx, my, text_rgb, 0.20f64)
+
+    let inset_x = 14.0f64 * px_scale
+    let card_l = mxf + inset_x
+    let card_r = mxf + swf - inset_x
+    let card_w = if card_r > card_l { card_r - card_l } else { swf }
+    let card_t = myf + 8.0f64 * px_scale
+    let card_b = (h - my).to_f64() - 8.0f64 * px_scale
+    let card_h = if card_b > card_t { card_b - card_t } else { 1.0f64 }
+    let rad = 3.0f64 * px_scale
+
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, card_l, card_t, card_w, card_h, rad, card_top, card_bot, 0.96f64, rule_c, 0.88f64)
+    fill_rounded_rect_aa(mut rgb, w, h, card_l, card_t, card_w, 3.0f64 * hairline, 0.0f64, head_c, 0.96f64)
+
+    let pad_x = 28.0f64 * px_scale
+    let inner_l = card_l + pad_x
+    let inner_r = card_r - pad_x
+    let inner_w = if inner_r > inner_l { inner_r - inner_l } else { card_w }
+
+    let header_y = card_t + 24.0f64 * px_scale
+    let title_cap = fit_vector_cap_h(title, inner_w * 0.62f64, hf * 0.043f64, hf * 0.024f64, 0.06f64)
+    let kicker = concat_str(incident_id, " // INCIDENT TIMELINE REPLAY")
+    let kick_cap = fit_vector_cap_h(kicker, inner_w * 0.62f64, hf * 0.018f64, hf * 0.012f64, 0.12f64)
+    fill_rounded_rect_aa(mut rgb, w, h, inner_l, header_y, 4.0f64 * px_scale, title_cap + kick_cap + 10.0f64 * px_scale, 0.0f64, head_c, 0.96f64)
+    draw_vector_text(mut rgb, w, h, inner_l + 18.0f64 * px_scale, header_y, title, title_cap, 0.056f64, 0.06f64, text_rgb, 1.0f64, is_dark)
+    draw_vector_text(mut rgb, w, h, inner_l + 18.0f64 * px_scale, header_y + title_cap + 9.0f64 * px_scale, kicker, kick_cap, 0.044f64, 0.12f64, muted, 0.88f64, false)
+
+    let badge_cap = hf * 0.021f64
+    let badge_tw = measure_vector_text(severity, badge_cap, 0.11f64)
+    let b_px = 14.0f64 * px_scale
+    let b_py = 7.0f64 * px_scale
+    let dot_r = 4.0f64 * px_scale
+    let badge_w = b_px * 2.0f64 + dot_r * 2.0f64 + 10.0f64 * px_scale + badge_tw
+    let badge_h = badge_cap + b_py * 2.0f64
+    let badge_x = inner_r - badge_w
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, badge_x, header_y, badge_w, badge_h, 2.0f64 * px_scale, sev_c, sev_c, 0.16f64, sev_c, 0.78f64)
+    draw_aa_disc(mut rgb, w, h, badge_x + b_px + dot_r, header_y + badge_h * 0.5f64, dot_r, sev_c, 0.98f64)
+    draw_vector_text(mut rgb, w, h, badge_x + b_px + dot_r * 2.0f64 + 10.0f64 * px_scale, header_y + b_py, severity, badge_cap, 0.052f64, 0.11f64, sev_c, 0.98f64, false)
+    let counter_txt = if stn > 0u64 { format_step_counter(active_idx + 1u64, stn) } else { "STEP 00/00" }
+    draw_vector_text_right(mut rgb, w, h, inner_r, header_y + badge_h + 7.0f64 * px_scale, counter_txt, hf * 0.015f64, 0.046f64, 0.10f64, muted, 0.88f64, false)
+
+    let sep_y = header_y + title_cap + kick_cap + 26.0f64 * px_scale
+    draw_hairline_h(mut rgb, w, h, inner_l, inner_r, sep_y, rule_c, 0.88f64, hairline)
+
+    let footer_h = 104.0f64 * px_scale
+    let footer_y = card_b - footer_h
+    draw_hairline_h(mut rgb, w, h, inner_l, inner_r, footer_y, rule_c, 0.88f64, hairline)
+
+    let steps_t = sep_y + 18.0f64 * px_scale
+    let steps_b = footer_y - 18.0f64 * px_scale
+    let steps_h = if steps_b > steps_t { steps_b - steps_t } else { 1.0f64 }
+
+    let time_col_w = 102.0f64 * px_scale
+    let spine_x = inner_l + time_col_w + 34.0f64 * px_scale
+    let row_x = spine_x + 34.0f64 * px_scale
+    let row_w = if inner_r > row_x { inner_r - row_x } else { 1.0f64 }
+
+    if stn > 0u64 {
+        let slot_h = steps_h / stn.to_f64()
+        let row_h = slot_h * 0.76f64
+        if stn >= 2u64 {
+            let first_cy = steps_t + slot_h * 0.5f64
+            let last_cy = steps_t + (stn - 1u64).to_f64() * slot_h + slot_h * 0.5f64
+            draw_hairline_v(mut rgb, w, h, spine_x, first_cy, last_cy, rule_c, 0.90f64, 2.0f64 * hairline)
+            let fill_cy = first_cy + (last_cy - first_cy) * p_clamped
+            if fill_cy > first_cy {
+                draw_hairline_v(mut rgb, w, h, spine_x, first_cy, fill_cy, head_c, 0.95f64, 2.5f64 * hairline)
+            }
+        }
+
+        for si in 0u64..stn {
+            let ry = steps_t + si.to_f64() * slot_h + (slot_h - row_h) * 0.5f64
+            let rcy = ry + row_h * 0.5f64
+            let st_txt = steps[si]
+            let tm_txt = if si < times.len() { times[si] } else { "" }
+            let is_res = step_looks_resolved(st_txt)
+            let step_c = if is_res { pi_ok() } else { sev_c }
+
+            if si < active_idx {
+                let done_c = if is_res { pi_ok() } else { Rgb8.lerp(sev_c, pi_ok(), 0.45f64) }
+                draw_aa_disc(mut rgb, w, h, spine_x, rcy, 8.0f64 * px_scale, done_c, 0.96f64)
+                draw_aa_disc(mut rgb, w, h, spine_x, rcy, 3.2f64 * px_scale, bg_rgb, 0.98f64)
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, row_x, ry, row_w, row_h, rad, card_top, bg_rgb, 0.72f64, rule_c, 0.74f64)
+                fill_rounded_rect_aa(mut rgb, w, h, row_x, ry, 3.0f64 * px_scale, row_h, 0.0f64, done_c, 0.80f64)
+                let tm_cap = fit_vector_cap_h(tm_txt, time_col_w, hf * 0.019f64, hf * 0.013f64, 0.08f64)
+                draw_vector_text_right(mut rgb, w, h, inner_l + time_col_w, rcy - tm_cap * 0.5f64, tm_txt, tm_cap, 0.046f64, 0.08f64, muted, 0.84f64, false)
+                let idx_cap = hf * 0.017f64
+                draw_vector_text(mut rgb, w, h, row_x + 20.0f64 * px_scale, rcy - idx_cap * 0.5f64, format_two_digit_index(si + 1u64), idx_cap, 0.048f64, 0.08f64, done_c, 0.90f64, false)
+                let st_cap = fit_vector_cap_h(st_txt, row_w - 170.0f64 * px_scale, hf * 0.022f64, hf * 0.013f64, 0.06f64)
+                draw_vector_text(mut rgb, w, h, row_x + 62.0f64 * px_scale, rcy - st_cap * 0.5f64, st_txt, st_cap, 0.050f64, 0.06f64, text_rgb, 0.82f64, false)
+                draw_vector_text_right(mut rgb, w, h, row_x + row_w - 20.0f64 * px_scale, rcy - idx_cap * 0.45f64, if is_res { "CLEAR" } else { "DONE" }, idx_cap * 0.90f64, 0.048f64, 0.11f64, done_c, 0.90f64, false)
+            } else if si == active_idx {
+                draw_aa_disc(mut rgb, w, h, spine_x, rcy, 15.0f64 * px_scale, step_c, 0.24f64)
+                draw_aa_disc(mut rgb, w, h, spine_x, rcy, 9.5f64 * px_scale, step_c, 0.98f64)
+                draw_aa_disc(mut rgb, w, h, spine_x, rcy, 4.0f64 * px_scale, Rgb8.white(), 1.0f64)
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, row_x, ry, row_w, row_h, rad, step_c, step_c, 0.14f64, step_c, 0.80f64)
+                fill_rounded_rect_aa(mut rgb, w, h, row_x, ry, 4.0f64 * px_scale, row_h, 0.0f64, step_c, 0.98f64)
+                let tm_cap = fit_vector_cap_h(tm_txt, time_col_w, hf * 0.020f64, hf * 0.013f64, 0.08f64)
+                draw_vector_text_right(mut rgb, w, h, inner_l + time_col_w, rcy - tm_cap * 0.5f64, tm_txt, tm_cap, 0.050f64, 0.08f64, step_c, 0.98f64, false)
+                let idx_cap = hf * 0.018f64
+                draw_vector_text(mut rgb, w, h, row_x + 20.0f64 * px_scale, rcy - idx_cap * 0.5f64, format_two_digit_index(si + 1u64), idx_cap, 0.050f64, 0.08f64, step_c, 0.98f64, false)
+                let st_cap = fit_vector_cap_h(st_txt, row_w - 186.0f64 * px_scale, hf * 0.024f64, hf * 0.014f64, 0.06f64)
+                draw_vector_text(mut rgb, w, h, row_x + 62.0f64 * px_scale, rcy - st_cap * 0.5f64, st_txt, st_cap, 0.054f64, 0.06f64, text_rgb, 1.0f64, is_dark)
+                let tag_lbl = if is_res { "CLEAR" } else { "ACTIVE" }
+                let tg_cap = hf * 0.015f64
+                let tg_w = measure_vector_text(tag_lbl, tg_cap, 0.11f64) + 20.0f64 * px_scale
+                let tg_h = tg_cap + 10.0f64 * px_scale
+                let tg_x = row_x + row_w - 18.0f64 * px_scale - tg_w
+                let tg_y = rcy - tg_h * 0.5f64
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, tg_x, tg_y, tg_w, tg_h, 2.0f64 * px_scale, step_c, step_c, 0.22f64, step_c, 0.85f64)
+                draw_vector_text_centered(mut rgb, w, h, tg_x + tg_w * 0.5f64, tg_y + 5.0f64 * px_scale, tag_lbl, tg_cap, 0.050f64, 0.11f64, step_c, 0.98f64, false)
+            } else {
+                draw_aa_disc(mut rgb, w, h, spine_x, rcy, 7.0f64 * px_scale, bg_rgb, 0.96f64)
+                draw_aa_ring(mut rgb, w, h, spine_x, rcy, 7.0f64 * px_scale, 1.3f64 * hairline, rule_c, 0.92f64)
+                fill_rounded_rect_vgrad_aa(mut rgb, w, h, row_x, ry, row_w, row_h, rad, track_bg, bg_rgb, 0.62f64, rule_c, 0.58f64)
+                let tm_cap = fit_vector_cap_h(tm_txt, time_col_w, hf * 0.018f64, hf * 0.012f64, 0.08f64)
+                draw_vector_text_right(mut rgb, w, h, inner_l + time_col_w, rcy - tm_cap * 0.5f64, tm_txt, tm_cap, 0.044f64, 0.08f64, muted, 0.48f64, false)
+                let idx_cap = hf * 0.017f64
+                draw_vector_text(mut rgb, w, h, row_x + 20.0f64 * px_scale, rcy - idx_cap * 0.5f64, format_two_digit_index(si + 1u64), idx_cap, 0.044f64, 0.08f64, muted, 0.46f64, false)
+                let st_cap = fit_vector_cap_h(st_txt, row_w - 170.0f64 * px_scale, hf * 0.022f64, hf * 0.013f64, 0.06f64)
+                draw_vector_text(mut rgb, w, h, row_x + 62.0f64 * px_scale, rcy - st_cap * 0.5f64, st_txt, st_cap, 0.046f64, 0.06f64, muted, 0.50f64, false)
+                draw_vector_text_right(mut rgb, w, h, row_x + row_w - 20.0f64 * px_scale, rcy - idx_cap * 0.45f64, "NEXT", idx_cap * 0.88f64, 0.042f64, 0.11f64, muted, 0.46f64, false)
+            }
+        }
+    }
+
+    // Animated scrub indicator rail and playhead.
+    let f_lbl_y = footer_y + 18.0f64 * px_scale
+    let f_cap = hf * 0.015f64
+    let rail_l = inner_l + 16.0f64 * px_scale
+    let rail_r = inner_r - 16.0f64 * px_scale
+    let rail_w = if rail_r > rail_l { rail_r - rail_l } else { 1.0f64 }
+    let rail_h = 10.0f64 * px_scale
+    let rail_y = footer_y + 48.0f64 * px_scale
+    let active_tm = if active_idx < times.len() { times[active_idx] } else { "00:00" }
+
+    draw_vector_text(mut rgb, w, h, rail_l, f_lbl_y, "SCRUB TIMELINE", f_cap, 0.046f64, 0.12f64, muted, 0.86f64, false)
+    draw_vector_text_centered(mut rgb, w, h, rail_l + rail_w * 0.5f64, f_lbl_y, concat_str("T ", active_tm), f_cap, 0.050f64, 0.09f64, head_c, 0.96f64, false)
+    draw_vector_text_right(mut rgb, w, h, rail_r, f_lbl_y, format_pct_u64(p_clamped), f_cap, 0.048f64, 0.06f64, text_rgb, 0.95f64, false)
+
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, rail_l, rail_y, rail_w, rail_h, 2.0f64 * px_scale, track_bg, track_bg, 0.98f64, rule_c, 0.82f64)
+    let fill_w = rail_w * p_clamped
+    if fill_w > 1.5f64 {
+        fill_rounded_rect_vgrad_aa(mut rgb, w, h, rail_l, rail_y, fill_w, rail_h, 2.0f64 * px_scale, Rgb8.lerp(head_c, Rgb8.white(), 0.18f64), head_c, 0.95f64, head_c, 0.0f64)
+    }
+
+    let t_cap = hf * 0.013f64
+    let tick_y = rail_y + rail_h + 12.0f64 * px_scale
+    for si in 0u64..stn {
+        let u = if stn > 1u64 { si.to_f64() / (stn - 1u64).to_f64() } else { 0.0f64 }
+        let tx = rail_l + rail_w * u
+        let passed = si <= active_idx
+        draw_hairline_v(mut rgb, w, h, tx, rail_y - 5.0f64 * px_scale, rail_y + rail_h + 5.0f64 * px_scale, if passed { head_c } else { rule_c }, 0.92f64, 1.8f64 * hairline)
+        let lbl_tm = if si < times.len() { times[si] } else { "" }
+        let t_col = if si == active_idx { text_rgb } else { muted }
+        let t_a = if si == active_idx { 0.96f64 } else { 0.68f64 }
+        if si == 0u64 {
+            draw_vector_text(mut rgb, w, h, tx, tick_y, lbl_tm, t_cap, 0.044f64, 0.06f64, t_col, t_a, false)
+        } else if si + 1u64 == stn {
+            draw_vector_text_right(mut rgb, w, h, tx, tick_y, lbl_tm, t_cap, 0.044f64, 0.06f64, t_col, t_a, false)
+        } else {
+            draw_vector_text_centered(mut rgb, w, h, tx, tick_y, lbl_tm, t_cap, 0.044f64, 0.06f64, t_col, t_a, false)
+        }
+    }
+
+    let ph_x = rail_l + rail_w * p_clamped
+    let ph_cy = rail_y + rail_h * 0.5f64
+    draw_vertical_glow_line(mut rgb, w, h, ph_x, rail_y - 12.0f64 * px_scale, rail_y + rail_h + 12.0f64 * px_scale, 12.0f64 * px_scale, head_c, 0.30f64)
+    let ph_w = 12.0f64 * px_scale
+    let ph_h = 26.0f64 * px_scale
+    fill_rounded_rect_vgrad_aa(mut rgb, w, h, ph_x - ph_w * 0.5f64, ph_cy - ph_h * 0.5f64, ph_w, ph_h, 3.0f64 * px_scale, Rgb8.white(), head_c, 0.98f64, bg_rgb, 0.95f64)
+    fill_rounded_rect_aa(mut rgb, w, h, ph_x - 1.2f64 * hairline, ph_cy - 6.0f64 * px_scale, 2.4f64 * hairline, 12.0f64 * px_scale, 0.0f64, bg_rgb, 0.92f64)
+}
