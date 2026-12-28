@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: MIT
+namespace bm_oath_proofs
+
+/// Canonical schema version for witness-bundle diff JSON reports.
+pub const WITNESS_DIFF_SCHEMA_VERSION: str = "bm.oath.receipt_witness_diff.v1"
+
+priv const DIFF_REDACTED_LABEL: str = "<redacted>"
+
+/// Primary classification for a multi-stage receipt witness comparison.
+@derive(Copy, Eq, Show)
+pub enum WitnessDiffKind {
+    Match,
+    SchemaMismatch,
+    HostPathForbidden,
+    InvalidLabel,
+    DuplicateStage,
+    LeafCountMismatch,
+    ChainLinkBreak,
+    StageMismatch,
+    RootMismatch,
+    BundleDigestMismatch,
+}
+
+/// Returns a stable snake_case identifier for `kind`.
+pub fn WitnessDiffKind.label(kind: WitnessDiffKind) -> str {
+    match kind {
+        .Match => "match",
+        .SchemaMismatch => "schema_mismatch",
+        .HostPathForbidden => "host_path_forbidden",
+        .InvalidLabel => "invalid_label",
+        .DuplicateStage => "duplicate_stage",
+        .LeafCountMismatch => "leaf_count_mismatch",
+        .ChainLinkBreak => "chain_link_break",
+        .StageMismatch => "stage_mismatch",
+        .RootMismatch => "root_mismatch",
+        .BundleDigestMismatch => "bundle_digest_mismatch",
+    }
+}
+
+/// Structured, path-redacted result of comparing two `ReceiptWitnessBundle` values.
+pub struct WitnessDiff {
+    pub schema_version: str,
+    pub matched: bool,
+    pub kind: WitnessDiffKind,
+    pub left_bundle_id: str,
+    pub right_bundle_id: str,
+    pub left_leaf_count: u64,
+    pub right_leaf_count: u64,
+    pub leaf_count_mismatch: bool,
+    pub first_stage_index: Option<u64>,
+    pub first_stage_name: str,
+    pub left_chain_break_index: Option<u64>,
+    pub right_chain_break_index: Option<u64>,
+    pub chain_link_break: bool,
+    pub leaf_digest_mismatch: bool,
+    pub head_chain_mismatch: bool,
+    pub root_mismatch: bool,
+    pub bundle_digest_mismatch: bool,
+    pub host_path_forbidden: bool,
+    pub diverging_field: str,
+}
+
+/// Returns `true` iff both bundles are valid and commit to identical stage witnesses and roots.
+pub fn WitnessDiff.is_match(d: WitnessDiff) -> bool {
+    d.matched
+}
+
+/// Returns `"ok"` when `d.matched` is `true`, otherwise `"mismatch"`.
+pub fn WitnessDiff.status(d: WitnessDiff) -> str {
+    if d.matched { "ok" } else { "mismatch" }
+}
+
+/// Compares two SHA-256 hex digests in constant time without short-circuiting format or byte checks.
+pub fn ct_eq_digest_hex(a: str, b: str) -> bool {
+    let va = is_valid_sha256_hex(a)
+    let vb = is_valid_sha256_hex(b)
+    let eq = ct_eq_str(a, b)
+    va && vb && eq
+}
+
+/// Compares two SHA-256 root/head/bundle hex digests in constant time.
+pub fn ct_eq_root_hex(a: str, b: str) -> bool {
+    ct_eq_digest_hex(a, b)
+}
+
+priv fn redact_label_if_path(s: str) -> (str, bool) {
+    if contains_host_path(s) {
+        (DIFF_REDACTED_LABEL, true)
+    } else {
+        (s.clone(), false)
+    }
+}
+
+priv fn str_cmp_bytes(a: str, b: str) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let min_l = if al < bl { al } else { bl }
+    for i in 0u64..min_l {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return -1i32
+        }
+        if ab > bb {
+            return 1i32
+        }
+    }
+    if al < bl {
+        -1i32
+    } else if al > bl {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn scan_bundle_chain(bundle: ReceiptWitnessBundle) -> (Option<u64>, str, bool, bool, bool) {
+    let n = bundle.claims.len()
+    let first_break: Option<u64> = .None
+    let host_path_seen = false
+    let invalid_label_seen = false
+    let prev_chain = GENESIS_CHAIN_DIGEST
+    let all_steps_ok = n > 0u64 && n <= MAX_WITNESS_STAGES
+    for i in 0u64..n {
+        let claim = clone_claim(bundle.claims[i])
+        let leaf_res = compute_leaf_digest(i, clone_claim(claim))
+        let leaf_valid = false
+        let exp_leaf = GENESIS_CHAIN_DIGEST
+        match leaf_res {
+            .Ok(h) => {
+                exp_leaf = h
+                leaf_valid = true
+            },
+            .Err(err) => {
+                all_steps_ok = false
+                match err {
+                    .HostPathForbidden { .. } => { host_path_seen = true },
+                    .InvalidLabel { .. } => { invalid_label_seen = true },
+                    _ => {},
+                }
+            },
+        }
+        let actual_leaf = if i < bundle.leaf_digests.len() { bundle.leaf_digests[i] } else { "" }
+        let leaf_eq = ct_eq_digest_hex(actual_leaf, exp_leaf)
+        let chain_valid = false
+        let exp_chain = GENESIS_CHAIN_DIGEST
+        if leaf_valid {
+            match compute_chain_step_digest(prev_chain, i, exp_leaf) {
+                .Ok(ch) => {
+                    exp_chain = ch
+                    chain_valid = true
+                },
+                .Err(_) => {
+                    all_steps_ok = false
+                },
+            }
+        }
+        let actual_chain = if i < bundle.chain_digests.len() { bundle.chain_digests[i] } else { "" }
+        let chain_eq = ct_eq_digest_hex(actual_chain, exp_chain)
+        let step_ok = leaf_valid && chain_valid && leaf_eq && chain_eq
+        if !step_ok {
+            all_steps_ok = false
+            match first_break {
+                .None => { first_break = .Some(i) },
+                .Some(_) => {},
+            }
+        }
+        if chain_valid {
+            prev_chain = exp_chain
+        } else {
+            prev_chain = GENESIS_CHAIN_DIGEST
+        }
+    }
+    let head_ok = all_steps_ok && ct_eq_root_hex(bundle.head_chain_digest, prev_chain)
+    (first_break, prev_chain, head_ok, host_path_seen, invalid_label_seen)
+}
+
+priv fn check_bundle_label_state(s: str, field: str) -> (bool, bool) {
+    match validate_label(s, field) {
+        .Ok(()) => (false, false),
+        .Err(.HostPathForbidden { .. }) => (true, false),
+        .Err(_) => (false, true),
+    }
+}
+
+priv fn recompute_bundle_root_and_digest(
+    bundle: ReceiptWitnessBundle,
+) -> (bool, bool) {
+    let n = bundle.claims.len()
+    let merkle_ok = false
+    let expected_root = GENESIS_CHAIN_DIGEST
+    if n > 0u64 && n <= MAX_WITNESS_STAGES && bundle.leaf_digests.len() == n {
+        match compute_merkle_root_and_proof(bundle.leaf_digests, 0u64, false) {
+            .Ok(pair) => {
+                expected_root = pair.0
+                merkle_ok = true
+            },
+            .Err(_) => {},
+        }
+    }
+    let root_ok = ct_eq_root_hex(bundle.merkle_root, expected_root) && merkle_ok
+    let expected_bundle = GENESIS_CHAIN_DIGEST
+    let bd_computed = false
+    match compute_bundle_digest(
+        bundle.schema_version,
+        bundle.hash_algorithm,
+        bundle.bundle_id,
+        bundle.stage_count,
+        bundle.head_chain_digest,
+        bundle.merkle_root,
+    ) {
+        .Ok(h) => {
+            expected_bundle = h
+            bd_computed = true
+        },
+        .Err(_) => {},
+    }
+    let bd_ok = ct_eq_root_hex(bundle.bundle_digest, expected_bundle) && bd_computed
+    (root_ok, bd_ok)
+}
+
+/// Diffs two receipt witness bundles without short-circuiting digest comparisons, localizing the first break or divergence.
+pub fn diff_witness_bundles(
+    left: ReceiptWitnessBundle,
+    right: ReceiptWitnessBundle,
+) -> WitnessDiff {
+    let schema_left_ok = ct_eq_str(left.schema_version, WITNESS_SCHEMA_VERSION)
+    let schema_right_ok = ct_eq_str(right.schema_version, WITNESS_SCHEMA_VERSION)
+    let schema_eq = ct_eq_str(left.schema_version, right.schema_version)
+    let algo_left_ok = ct_eq_str(left.hash_algorithm, WITNESS_HASH_ALGORITHM)
+    let algo_right_ok = ct_eq_str(right.hash_algorithm, WITNESS_HASH_ALGORITHM)
+    let algo_eq = ct_eq_str(left.hash_algorithm, right.hash_algorithm)
+    let schema_mismatch = !(schema_left_ok && schema_right_ok && schema_eq)
+    let algo_mismatch = !(algo_left_ok && algo_right_ok && algo_eq)
+
+    let l_id_lbl = check_bundle_label_state(left.bundle_id, "bundle_id")
+    let r_id_lbl = check_bundle_label_state(right.bundle_id, "bundle_id")
+    let l_id_red = redact_label_if_path(left.bundle_id)
+    let r_id_red = redact_label_if_path(right.bundle_id)
+    let host_path_seen = l_id_lbl.0 || r_id_lbl.0 || l_id_red.1 || r_id_red.1
+    let invalid_label_seen = l_id_lbl.1 || r_id_lbl.1
+
+    let left_n = left.claims.len()
+    let right_n = right.claims.len()
+    let left_count_ok = left_n > 0u64 && left_n <= MAX_WITNESS_STAGES
+        && left.stage_count == left_n
+        && left.leaf_digests.len() == left_n
+        && left.chain_digests.len() == left_n
+    let right_count_ok = right_n > 0u64 && right_n <= MAX_WITNESS_STAGES
+        && right.stage_count == right_n
+        && right.leaf_digests.len() == right_n
+        && right.chain_digests.len() == right_n
+    let leaf_count_mismatch = (left_n != right_n)
+        || (left.stage_count != right.stage_count)
+        || !left_count_ok
+        || !right_count_ok
+
+    let left_dup = match check_unique_stages(left.claims) {
+        .Ok(()) => false,
+        .Err(_) => true,
+    }
+    let right_dup = match check_unique_stages(right.claims) {
+        .Ok(()) => false,
+        .Err(_) => true,
+    }
+    let dup_seen = left_dup || right_dup
+
+    let l_scan = scan_bundle_chain(left)
+    let r_scan = scan_bundle_chain(right)
+    let left_break = l_scan.0
+    let right_break = r_scan.0
+    let left_head_ok = l_scan.2
+    let right_head_ok = r_scan.2
+    host_path_seen = host_path_seen || l_scan.3 || r_scan.3
+    invalid_label_seen = invalid_label_seen || l_scan.4 || r_scan.4
+
+    let min_n = if left_n < right_n { left_n } else { right_n }
+    let first_idx: Option<u64> = .None
+    let first_name = ""
+    let diverging_field = ""
+    let leaf_digest_mismatch = false
+    let stage_mismatch_seen = false
+
+    for i in 0u64..min_n {
+        let lc = left.claims[i]
+        let rc = right.claims[i]
+        let l_name_red = redact_label_if_path(lc.stage_name)
+        let r_name_red = redact_label_if_path(rc.stage_name)
+        let l_tag_red = redact_label_if_path(lc.schema_tag)
+        let r_tag_red = redact_label_if_path(rc.schema_tag)
+        host_path_seen = host_path_seen || l_name_red.1 || r_name_red.1 || l_tag_red.1 || r_tag_red.1
+
+        let name_eq = ct_eq_str(lc.stage_name, rc.stage_name)
+        let tag_eq = ct_eq_str(lc.schema_tag, rc.schema_tag)
+        let art_eq = ct_eq_digest_hex(lc.artifact_digest, rc.artifact_digest)
+        let pass_eq = lc.passed == rc.passed
+        let l_leaf = if i < left.leaf_digests.len() { left.leaf_digests[i] } else { "" }
+        let r_leaf = if i < right.leaf_digests.len() { right.leaf_digests[i] } else { "" }
+        let leaf_eq = ct_eq_digest_hex(l_leaf, r_leaf)
+        let l_chain = if i < left.chain_digests.len() { left.chain_digests[i] } else { "" }
+        let r_chain = if i < right.chain_digests.len() { right.chain_digests[i] } else { "" }
+        let chain_eq = ct_eq_digest_hex(l_chain, r_chain)
+
+        if !leaf_eq {
+            leaf_digest_mismatch = true
+        }
+        let all_eq = name_eq && tag_eq && art_eq && pass_eq && leaf_eq && chain_eq
+        if !all_eq {
+            stage_mismatch_seen = true
+            match first_idx {
+                .None => {
+                    first_idx = .Some(i)
+                    first_name = l_name_red.0
+                    diverging_field = if !name_eq {
+                        "stage_name"
+                    } else if !tag_eq {
+                        "schema_tag"
+                    } else if !art_eq {
+                        "artifact_digest"
+                    } else if !pass_eq {
+                        "passed"
+                    } else if !leaf_eq {
+                        "leaf_digest"
+                    } else {
+                        "chain_digest"
+                    }
+                },
+                .Some(_) => {},
+            }
+        }
+    }
+
+    if leaf_count_mismatch {
+        match first_idx {
+            .None => {
+                if left_n != right_n {
+                    first_idx = .Some(min_n)
+                    if min_n < left_n {
+                        first_name = redact_label_if_path(left.claims[min_n].stage_name).0
+                    } else if min_n < right_n {
+                        first_name = redact_label_if_path(right.claims[min_n].stage_name).0
+                    }
+                }
+                diverging_field = "leaf_count"
+            },
+            .Some(_) => {},
+        }
+    }
+
+    let l_roots = recompute_bundle_root_and_digest(left)
+    let r_roots = recompute_bundle_root_and_digest(right)
+    let head_eq = ct_eq_root_hex(left.head_chain_digest, right.head_chain_digest)
+    let root_eq = ct_eq_root_hex(left.merkle_root, right.merkle_root)
+    let bundle_eq = ct_eq_root_hex(left.bundle_digest, right.bundle_digest)
+    let head_chain_mismatch = !head_eq || !left_head_ok || !right_head_ok
+    let root_mismatch = !root_eq || !l_roots.0 || !r_roots.0
+    let bundle_digest_mismatch = !bundle_eq || !l_roots.1 || !r_roots.1
+
+    let any_chain_break = match left_break {
+        .Some(idx) => {
+            match first_idx {
+                .None => {
+                    first_idx = .Some(idx)
+                    if idx < left_n {
+                        first_name = redact_label_if_path(left.claims[idx].stage_name).0
+                    }
+                    diverging_field = "chain_digest"
+                },
+                .Some(_) => {},
+            }
+            true
+        },
+        .None => false,
+    }
+    let right_has_break = match right_break {
+        .Some(idx) => {
+            match first_idx {
+                .None => {
+                    first_idx = .Some(idx)
+                    if idx < right_n {
+                        first_name = redact_label_if_path(right.claims[idx].stage_name).0
+                    }
+                    diverging_field = "chain_digest"
+                },
+                .Some(_) => {},
+            }
+            true
+        },
+        .None => false,
+    }
+    let chain_link_break = any_chain_break || right_has_break || !left_head_ok || !right_head_ok
+
+    let kind: WitnessDiffKind = if schema_mismatch || algo_mismatch {
+        if diverging_field == "" {
+            diverging_field = if schema_mismatch { "schema_version" } else { "hash_algorithm" }
+        }
+        .SchemaMismatch
+    } else if host_path_seen {
+        if diverging_field == "" {
+            diverging_field = "host_path"
+        }
+        .HostPathForbidden
+    } else if invalid_label_seen {
+        if diverging_field == "" {
+            diverging_field = "label"
+        }
+        .InvalidLabel
+    } else if dup_seen {
+        if diverging_field == "" {
+            diverging_field = "stage_name"
+        }
+        .DuplicateStage
+    } else if leaf_count_mismatch {
+        .LeafCountMismatch
+    } else if chain_link_break {
+        if diverging_field == "" {
+            diverging_field = "head_chain_digest"
+        }
+        .ChainLinkBreak
+    } else if stage_mismatch_seen {
+        .StageMismatch
+    } else if head_chain_mismatch {
+        if diverging_field == "" {
+            diverging_field = "head_chain_digest"
+        }
+        .ChainLinkBreak
+    } else if root_mismatch {
+        if diverging_field == "" {
+            diverging_field = "merkle_root"
+        }
+        .RootMismatch
+    } else if bundle_digest_mismatch {
+        if diverging_field == "" {
+            diverging_field = "bundle_digest"
+        }
+        .BundleDigestMismatch
+    } else {
+        .Match
+    }
+
+    let matched = kind == .Match
+    WitnessDiff {
+        schema_version: WITNESS_DIFF_SCHEMA_VERSION,
+        matched,
+        kind,
+        left_bundle_id: l_id_red.0,
+        right_bundle_id: r_id_red.0,
+        left_leaf_count: left_n,
+        right_leaf_count: right_n,
+        leaf_count_mismatch,
+        first_stage_index: first_idx,
+        first_stage_name: first_name,
+        left_chain_break_index: left_break,
+        right_chain_break_index: right_break,
+        chain_link_break,
+        leaf_digest_mismatch,
+        head_chain_mismatch,
+        root_mismatch,
+        bundle_digest_mismatch,
+        host_path_forbidden: host_path_seen,
+        diverging_field,
+    }
+}
+
+priv fn sort_claims_canonical(claims: Vec<ReceiptStageClaim>) -> Vec<ReceiptStageClaim> {
+    let n = claims.len()
+    let out: Vec<ReceiptStageClaim> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(clone_claim(claims[i]))
+    }
+    let i = 1u64
+    while i < n {
+        let key = clone_claim(out[i])
+        let j = i
+        while j > 0u64 && str_cmp_bytes(out[j - 1u64].stage_name, key.stage_name) > 0i32 {
+            out[j] = clone_claim(out[j - 1u64])
+            j -= 1u64
+        }
+        out[j] = move key
+        i += 1u64
+    }
+    move out
+}
+
+/// Merges two valid, non-overlapping witness bundles into canonical stage-name order, failing closed on duplicates or broken chains.
+pub fn merge_witness_bundles(
+    merged_bundle_id: str,
+    left: ReceiptWitnessBundle,
+    right: ReceiptWitnessBundle,
+) -> Result<ReceiptWitnessBundle, WitnessError> {
+    match validate_label(merged_bundle_id, "bundle_id") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match check_witness_bundle(left) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match check_witness_bundle(right) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let ln = left.claims.len()
+    let rn = right.claims.len()
+    if ln > MAX_WITNESS_STAGES - rn {
+        return .Err(.TooManyStages { count: ln.wrapping_add(rn), max_stages: MAX_WITNESS_STAGES })
+    }
+    for i in 0u64..ln {
+        for j in 0u64..rn {
+            if ct_eq_str(left.claims[i].stage_name, right.claims[j].stage_name) {
+                return .Err(.DuplicateStage {
+                    stage_name: right.claims[j].stage_name.clone(),
+                    first_index: i,
+                    duplicate_index: ln + j,
+                })
+            }
+        }
+    }
+    let combined: Vec<ReceiptStageClaim> = Vec.with_capacity(ln + rn)
+    for i in 0u64..ln {
+        combined.push(clone_claim(left.claims[i]))
+    }
+    for j in 0u64..rn {
+        combined.push(clone_claim(right.claims[j]))
+    }
+    let sorted = sort_claims_canonical(combined)
+    build_witness_bundle(merged_bundle_id, sorted)
+}
+
+priv fn push_opt_u64_json(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(x) => out.push_u64(x),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn guard_no_host_path(s: str, field: str) -> Result<(), WitnessError> {
+    if contains_host_path(s) {
+        return .Err(.HostPathForbidden { field: field.clone() })
+    }
+    .Ok(())
+}
+
+/// Renders a deterministic, strictly escaped JSON report for `diff`, failing closed if any string field contains a host path.
+pub fn render_witness_diff_json(diff: WitnessDiff) -> Result<str, WitnessError> {
+    match guard_no_host_path(diff.schema_version, "schema_version") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match guard_no_host_path(diff.left_bundle_id, "left_bundle_id") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match guard_no_host_path(diff.right_bundle_id, "right_bundle_id") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match guard_no_host_path(diff.first_stage_name, "first_stage_name") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    match guard_no_host_path(diff.diverging_field, "diverging_field") {
+        .Ok(()) => {},
+        .Err(err) => return .Err(err),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    push_escaped_json_bytes(mut out, diff.schema_version)
+    out.push_str(",\"status\":")
+    push_escaped_json_bytes(mut out, diff.status())
+    out.push_str(",\"matched\":")
+    push_json_bool(mut out, diff.matched)
+    out.push_str(",\"kind\":")
+    push_escaped_json_bytes(mut out, WitnessDiffKind.label(diff.kind))
+    out.push_str(",\"left_bundle_id\":")
+    push_escaped_json_bytes(mut out, diff.left_bundle_id)
+    out.push_str(",\"right_bundle_id\":")
+    push_escaped_json_bytes(mut out, diff.right_bundle_id)
+    out.push_str(",\"left_leaf_count\":")
+    out.push_u64(diff.left_leaf_count)
+    out.push_str(",\"right_leaf_count\":")
+    out.push_u64(diff.right_leaf_count)
+    out.push_str(",\"leaf_count_mismatch\":")
+    push_json_bool(mut out, diff.leaf_count_mismatch)
+    out.push_str(",\"first_stage_index\":")
+    push_opt_u64_json(mut out, diff.first_stage_index)
+    out.push_str(",\"first_stage_name\":")
+    push_escaped_json_bytes(mut out, diff.first_stage_name)
+    out.push_str(",\"left_chain_break_index\":")
+    push_opt_u64_json(mut out, diff.left_chain_break_index)
+    out.push_str(",\"right_chain_break_index\":")
+    push_opt_u64_json(mut out, diff.right_chain_break_index)
+    out.push_str(",\"chain_link_break\":")
+    push_json_bool(mut out, diff.chain_link_break)
+    out.push_str(",\"leaf_digest_mismatch\":")
+    push_json_bool(mut out, diff.leaf_digest_mismatch)
+    out.push_str(",\"head_chain_mismatch\":")
+    push_json_bool(mut out, diff.head_chain_mismatch)
+    out.push_str(",\"root_mismatch\":")
+    push_json_bool(mut out, diff.root_mismatch)
+    out.push_str(",\"bundle_digest_mismatch\":")
+    push_json_bool(mut out, diff.bundle_digest_mismatch)
+    out.push_str(",\"host_path_forbidden\":")
+    push_json_bool(mut out, diff.host_path_forbidden)
+    out.push_str(",\"diverging_field\":")
+    push_escaped_json_bytes(mut out, diff.diverging_field)
+    out.push_str("}")
+    .Ok(bytes_to_str_lossy(out))
+}

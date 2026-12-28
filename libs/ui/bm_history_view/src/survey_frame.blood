@@ -1,0 +1,151 @@
+namespace bm_history_view
+
+/// Shared orthographic camera for height fields and image sample centres.
+@derive(Copy)
+pub struct SurveyFrame {
+    pub area:bm_folio.Rect
+    pub camera:bm_relief.Camera
+    pub side:u64
+    pub plan:bool
+    pub spacing:f64
+    pub gain:f64
+    pub datum:f64
+}
+
+@derive(Copy)
+struct Range {low:f32=3.4e38f32,high:f32= -3.4e38f32}
+
+@derive(Copy)
+struct Box3 {
+    left:f64
+    right:f64
+    top:f64
+    bottom:f64
+    low:f64
+    high:f64
+}
+
+// Conservative bounds of the union of every survey. Only an entry per
+// block is visited while orbiting. Playing a sequence never moves the
+// camera and a missing corner cannot shrink it on a single date.
+fn bounds_of(s:bm_survey_pair.Series) -> Vec<Box3> {
+    let boxes:Vec<Box3>=[]
+    if s.kind!=.Surface {return move boxes}
+    let n=s.grid.n
+    let m=(n-1).to_f64()
+    let cell=(n+23)/24
+    let cols=(n+cell-1)/cell
+    let limits=Vec.filled(cols*cols,Range {})
+    for f in s.frames {
+        for y in 0u64..n {
+            let offset=y/cell*cols
+            let row=y*n
+            for x in 0u64..cols {
+                let start=x*cell
+                let end=if start+cell>=n {n} else {start+cell}
+                let h=limits[offset+x]
+                for j in start..end {
+                    let z=f.z[row+j]
+                    if std.f32.is_finite(z) {
+                        if z<h.low {h.low=z}
+                        if z>h.high {h.high=z}
+                    }
+                }
+                limits[offset+x]=h
+            }
+        }
+    }
+    for i in 0u64..limits.len() {
+        let h=limits[i]
+        if h.high<h.low {continue}
+        let x=(i%cols)*cell
+        let y=(i/cols)*cell
+        boxes.push(Box3 {left:x.to_f64()/m-0.5,top:y.to_f64()/m-0.5,
+            right:std.f64.min(0.5,(x+cell-1).to_f64()/m-0.5),bottom:std.f64.min(0.5,(y+cell-1).to_f64()/m-0.5),
+            low:h.low.to_f64(),high:h.high.to_f64()})
+    }
+    move boxes
+}
+
+fn projected_height(m:Survey,axes:bm_strata.Plate,k:f64) -> (f64,f64) {
+    let dx=axes.down.x.to_f64()
+    let dy=axes.down.y.to_f64()
+    let dz=axes.down.z.to_f64()*k
+    let low=1.0e30f64
+    let high= -1.0e30f64
+    for box in m.bounds {
+        let lx=dx*box.left
+        let rx=dx*box.right
+        let ty=dy*box.top
+        let by=dy*box.bottom
+        let top=std.f64.min(lx,rx)+std.f64.min(ty,by)+dz*(box.high-m.scale.datum)
+        let bottom=std.f64.max(lx,rx)+std.f64.max(ty,by)+dz*(box.low-m.scale.datum)
+        low=std.f64.min(low,top)
+        high=std.f64.max(high,bottom)
+    }
+    if high<=low {return (-0.5,0.5)}
+    (low,high)
+}
+
+pub fn Survey.camera(m:Survey,area:bm_folio.Rect) -> Option<SurveyFrame> {
+    let g=m.series.grid
+    let p=m.pose
+    if !p.valid() || !usable(area) || g.n<2 || g.n>2048 || !(g.step>0.0) {return .None}
+    let flat=p.plan || m.series.kind==.Image
+    let axes=if flat {bm_strata.orbit(0.0f32,1.57079632679f32)} else {bm_strata.orbit(p.yaw.to_f32(),p.pitch.to_f32())}
+    let span=(g.n-1).to_f64()
+    let width=if flat {if m.series.kind==.Image {g.n.to_f64()/span} else {1.0}}
+        else {std.f64.abs(axes.right.x.to_f64())+std.f64.abs(axes.right.y.to_f64())}
+    let k=m.scale.gain/(span*g.step)
+    let vertical=if flat {(-width*0.5,width*0.5)} else {projected_height(m,axes,k)}
+    let size=p.zoom*std.f64.min(0.963*area.w/width,0.939*area.h/(vertical.1-vertical.0))
+    let cx=area.x+(0.5+p.dx)*area.w
+    let cy=area.y+(0.5+p.dy)*area.h-0.5*size*(vertical.0+vertical.1)
+    if !(size>0.0 && size<1e9 && std.f64.is_finite(cx+cy+k)) {return .None}
+    let camera=bm_relief.Camera {axes,x:cx.to_f32(),y:cy.to_f32(),scale:size.to_f32()}
+    .Some(SurveyFrame {area,camera,side:g.n,plan:flat,spacing:g.step,gain:m.scale.gain,datum:m.scale.datum})
+}
+
+pub fn SurveyFrame.project(f:SurveyFrame,x:u64,y:u64,z:f64) -> Option<bm_folio.Point> {
+    if f.side<2 || x>=f.side || y>=f.side || !std.f64.is_finite(z) {return .None}
+    let cells=(f.side-1).to_f64()
+    let h=if f.plan {0.0} else {(z-f.datum)*f.gain/(f.spacing*cells)}
+    if !std.f64.is_finite(h) {return .None}
+    let q=f.camera.project((x.to_f64()/cells-0.5).to_f32(),(y.to_f64()/cells-0.5).to_f32(),h.to_f32())
+    .Some(bm_folio.pt(q.x.to_f64(),q.y.to_f64()))
+}
+
+fn Survey.cut(m:Survey,r:bm_folio.Rect) -> f64 {
+    std.f64.round(r.x+r.w*bm_folio.clamp(m.divider))
+}
+
+fn sample_index(value:f64,max:f64) -> u64 {
+    std.f64.round(bm_folio.clamp(value+0.5)*max).to_u64()
+}
+
+/// Test only the date visible under a wipe. Plan view can select a gap to
+/// inspect its row or the same location on other dates.
+pub fn Survey.pick(mut m:Survey,f:SurveyFrame,p:bm_folio.Point) -> bool {
+    let a=f.area
+    if f.side!=m.series.grid.n || f.side<2 || !(f.camera.scale>0.0f32) ||
+        !(p.x>=a.x && p.y>=a.y && p.x<a.x+a.w && p.y<a.y+a.h) {return false}
+    let max=(f.side-1).to_f64()
+    let u=0.0
+    let v=0.0
+    if f.plan {
+        u=(p.x-f.camera.x.to_f64())/f.camera.scale.to_f64()
+        v=(p.y-f.camera.y.to_f64())/f.camera.scale.to_f64()
+        let extent=if m.series.kind==.Image {0.5+0.5/max} else {0.5000001}
+        if std.f64.abs(u)>extent || std.f64.abs(v)>extent {return false}
+    } else {
+        let prior=m.view==.Wipe && p.x<m.cut(f.area)
+        let hit:Option<bm_strata.Point>=.None
+        if prior {
+            if m.first is .Some(e) {hit=e.pick(f.camera,p.x.to_f32(),p.y.to_f32())}
+        } else if m.last is .Some(e) {hit=e.pick(f.camera,p.x.to_f32(),p.y.to_f32())}
+        let .Some(q)=hit else {return false}
+        u=q.x.to_f64()
+        v=q.y.to_f64()
+    }
+    m.select(sample_index(u,max),sample_index(v,max))
+}
