@@ -1,0 +1,182 @@
+namespace bm_coast_view
+
+// Each screen pixel names the source point seen through the camera. Two
+// 12.4 fixed-point coordinates cover a 4096-cell axis. The cell budget
+// means the top right corner of this address space is never a valid grid.
+// Reuse the same registration for picking and both sides of a comparison.
+const EMPTY:u32=0xffffffffu32
+const WALL:u32=0xfffeff00u32
+
+@derive(Copy,Eq)
+struct Geometry {
+    box:bm_folio.Rect
+    clip:bm_folio.Rect
+    cam:Camera
+    water:f64
+    step:u64
+}
+
+struct Registration {
+    key:Option<Geometry>=.None
+    pixels:Vec<u32>=[]
+    x:u64=0,y:u64=0
+    w:u64=0,h:u64=0
+    step:u64=1
+}
+
+fn Registration.cell(r:Registration,g:bm_coast.Grid,p:bm_folio.Point)->Option<u64> {
+    if !(p.x>=r.x.to_f64() && p.y>=r.y.to_f64()) {return .None}
+    let x=(p.x.to_u64()-r.x)/r.step
+    let y=(p.y.to_u64()-r.y)/r.step
+    if x>=r.w || y>=r.h {return .None}
+    let uv=r.pixels[y*r.w+x]
+    if uv>=WALL {return .None}
+    let i=((uv>>4u32)&4095u32).to_u64()
+    let j=(uv>>20u32).to_u64()
+    if i>=g.width || j>=g.height {return .None}
+    .Some(j*g.width+i)
+}
+
+@inline(always)
+fn address(g:bm_coast.Grid,x:f64,y:f64)->u32 {
+    let a=bm_folio.clamp(x*16.0,0.0,g.width.to_f64()*16.0-1.0).to_u32()
+    let b=bm_folio.clamp(y*16.0,0.0,g.height.to_f64()*16.0-1.0).to_u32()
+    (b<<16u32)|a
+}
+
+// Integer samples describe centres. Only interpolate across four valid
+// neighbours. A no-data cell keeps its hole, including at a tile edge.
+@inline(always)
+fn sample(z:bm_coast.Surface,x:f64,y:f64)->f64 {
+    let g=z.grid
+    let u=bm_folio.clamp(x-0.5,0.0,g.width.to_f64()-1.0)
+    let v=bm_folio.clamp(y-0.5,0.0,g.height.to_f64()-1.0)
+    let ix=u.to_u64()
+    let iy=v.to_u64()
+    let i=iy*g.width+ix
+    let r=if ix+1<g.width {i+1} else {i}
+    let b=if iy+1<g.height {g.width} else {0u64}
+    let a0=z.values[i].to_f64()
+    let a1=z.values[r].to_f64()
+    let b0=z.values[i+b].to_f64()
+    let b1=z.values[r+b].to_f64()
+    let fx=u-ix.to_f64()
+    let fy=v-iy.to_f64()
+    let top=a0+fx*(a1-a0)
+    let bottom=b0+fx*(b1-b0)
+    let h=top+fy*(bottom-top)
+    if std.f64.is_finite(h) {return h}
+    let nearest=if fx<0.5 {i} else {r}
+    z.values[if fy<0.5 {nearest} else {nearest+b}].to_f64()
+}
+
+@inline(always)
+fn span(start:f64,rate:f64,end:f64)->(f64,f64) {
+    if std.f64.abs(rate)<0.0000001 {
+        if start<0.0 || start>=end {return (1.0,0.0)}
+        return (-1.0e9,1.0e9)
+    }
+    let a= -start/rate
+    let b=(end-start)/rate
+    if rate>0.0 {(a,b)} else {(b,a)}
+}
+
+@inline(always)
+fn row(y:f64,limit:u64)->u64 {bm_folio.clamp(std.f64.ceil(y-0.5),0.0,limit.to_f64()).to_u64()}
+
+// An orthographic screen column intersects the DEM along a straight
+// horizontal transect. Trace that transect from front to back. The first
+// intersection at a pixel wins. This handles folds, silhouettes, cut edges
+// and the optional level water surface without a second picking mesh.
+fn Registration.trace(mut r:Registration,z:bm_coast.Surface,f:Frame,x:u64,u:f64) {
+    let ox=f.w*0.5+f.a*u
+    let oy=f.h*0.5-f.b*u
+    let (x0,x1)=span(ox,f.b,f.w)
+    let (y0,y1)=span(oy,f.a,f.h)
+    let far=std.f64.max(x0,y0)
+    let near=std.f64.min(x1,y1)
+    if near<=far {return}
+    let unit=f.scale/r.step.to_f64()
+    let zero=(f.cy-r.y.to_f64())/r.step.to_f64()
+    let zscale=unit*f.c*f.per_m
+    let ystep=unit*f.s
+    let px=ox+f.b*near
+    let py=oy+f.a*near
+    let prev=sample(z,px,py)
+    let good=std.f64.is_finite(prev)
+    let v0=near
+    let old=zero+near*ystep-(std.f64.max(prev,f.water)-f.datum)*zscale
+    let end=r.h
+    if good {
+        let bottom=zero+near*ystep-(f.bottom-f.datum)*zscale
+        let first=row(old,r.h)
+        let last=row(bottom,r.h)
+        let base=if x1<y1 {115.0} else {168.0}
+        let inv=1.0/std.f64.max(1.0,bottom-old)
+        for j in first..last {
+            let d=(j.to_f64()+0.5-old)*inv
+            let value=if j==first {248u32} else {(base*(1.0-d)+15.0).to_u32()}
+            r.pixels[j*r.w+x]=WALL|value
+        }
+        end=first
+    }
+    let step=if r.step>1 {std.f64.max(1.25,0.94/unit)} else {bm_folio.clamp(0.65/unit,0.44,1.0)}
+    let count=std.f64.max(1.0,std.f64.ceil((near-far)/step)).to_u64()
+    let dv=(near-far)/count.to_f64()
+    for index in 1u64..count+1 {
+        if end==0 {break}
+        let v=near-dv*index.to_f64()
+        let h=sample(z,ox+f.b*v,oy+f.a*v)
+        let valid=std.f64.is_finite(h)
+        let p=zero+v*ystep-(std.f64.max(h,f.water)-f.datum)*zscale
+        if valid && good && p<old && p<end.to_f64() && old>0.0 {
+            let first=row(p,end)
+            let last=row(old,end)
+            if last>first {
+                let inv=(v0-v)/(old-p)
+                for j in first..last {
+                    let dest=j*r.w+x
+                    if r.pixels[dest]!=EMPTY {continue}
+                    let q=v+(j.to_f64()+0.5-p)*inv
+                    r.pixels[dest]=address(z.grid,ox+q*f.b,oy+q*f.a)
+                }
+                if last==end {end=first}
+            }
+        }
+        good=valid
+        old=p
+        v0=v
+    }
+}
+
+fn Registration.prepare(mut r:Registration,geo:Geometry,f:Frame,z:bm_coast.Surface) {
+    if r.key==.Some(geo) {return}
+    r.key=.Some(geo)
+    r.step=geo.step
+    r.x=geo.clip.x.to_u64()
+    r.y=geo.clip.y.to_u64()
+    r.w=(geo.clip.w.to_u64()+r.step-1)/r.step
+    r.h=(geo.clip.h.to_u64()+r.step-1)/r.step
+    let n=r.w*r.h
+    if r.pixels.len()<n {r.pixels=Vec.filled(n,EMPTY)}
+    else {for i in 0u64..n {r.pixels[i]=EMPTY}}
+    let dx=r.step.to_f64()/f.scale
+    let u0=(r.x.to_f64()-f.cx)/f.scale+0.5*dx
+    if geo.cam.tilted && f.c>0.000001 {
+        for x in 0u64..r.w {r.trace(z,f,x,u0+x.to_f64()*dx)}
+        return
+    }
+    let v0=(r.y.to_f64()-f.cy)/f.scale+0.5*dx
+    for y in 0u64..r.h {
+        let v=v0+y.to_f64()*dx
+        let start=y*r.w
+        for x in 0u64..r.w {
+            let u=u0+x.to_f64()*dx
+            let a=f.w*0.5+f.a*u+f.b*v
+            let b=f.h*0.5-f.b*u+f.a*v
+            if a>=0.0 && b>=0.0 && a<f.w && b<f.h {
+                r.pixels[start+x]=address(z.grid,a,b)
+            }
+        }
+    }
+}

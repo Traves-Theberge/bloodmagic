@@ -9,10 +9,22 @@ const status = globalThis.document?.querySelector("[role=status]");
 const encoder = new TextEncoder();
 const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
 
-async function read(url, signal) {
-  const response = await fetch(url, { signal });
+// An optional 64-bit request packs two unsigned 32-bit words, offset
+// and length. A server may ignore Range and return the whole asset.
+async function read(url, signal, range = 0n) {
+  const start = Number(range >> 32n), count = Number(range & 0xffffffffn);
+  const span = count && `${start}-${start + count - 1}`;
+  // Keep partial responses out of the whole-file cache. Some development
+  // servers treat a browser's automatic If-Range as a 304 for the wrong slice.
+  const response = await fetch(url, count
+    ? { signal, cache: "no-store", headers: { Range: "bytes=" + span } }
+    : { signal });
   if (!response.ok) throw new Error(`${url} (${response.status})`);
-  return new Uint8Array(await response.arrayBuffer());
+  if (count && response.status !== 200 && (response.status !== 206 ||
+      !response.headers.get("Content-Range")?.startsWith("bytes " + span + "/"))) throw new Error("Unexpected byte range");
+  const data = new Uint8Array(await response.arrayBuffer());
+  if (count && response.status === 206 && data.length !== count) throw new Error("Incomplete byte range");
+  return data;
 }
 
 // A module may send a file over a one-shot, same-origin MessagePort.
@@ -382,7 +394,7 @@ async function run() {
     if (same) return;
     canvas.width = x;
     canvas.height = y;
-    const size = api.present ? 4096 : x * y * 4;
+    const size = api.present ? (api.read_spec ? 32768 : 4096) : x * y * 4;
     if (length !== size) {
       if (buffer) api.blood_free(buffer, length);
       length = size;
@@ -419,11 +431,12 @@ async function run() {
         const task = new AbortController();
         pending.set(i, task);
         const timer = setTimeout(() => task.abort(), 30000);
-        read(sources[i], task.signal).catch(() => empty).then(data => {
+        read(sources[i], task.signal, api.file_range?.(id, i)).catch(() => empty).then(data => {
           clearTimeout(timer);
           if (pending.get(i) !== task) return;
           pending.delete(i);
           send(data, (p, n) => api.supply(id, i, p, n));
+          if (api.read_spec) syncRead();
           syncFiles();
         });
       }
@@ -586,10 +599,87 @@ async function run() {
   const picker = document.querySelector("input[data-blood-file]");
   const live = document.querySelector("[data-blood-live]");
   let limit = api.file_limit?.() ?? 0;
+  // The module issues one cancellable slice at a time. Keep File handles in
+  // the browser until the module retires their batch. Never send local bytes
+  // to a URL. The host only asks for the interval specified by the module.
+  const batches = new Map();
+  let slice;
+  function choose(list) {
+    if (!list.length) return;
+    const files = Array.from(list);
+    const names = files.map(f => ({ name: f.name, bytes: f.size }));
+    const batch = send(encoder.encode(JSON.stringify(names)), (p, n) => api.select_files(id, p, n));
+    if (batch) batches.set(batch, files);
+    syncFiles();
+    syncRead();
+    focus();
+  }
+  function syncRead(cancel = false) {
+    for (const key of batches.keys()) if (!api.keep_files(id, key)) batches.delete(key);
+    const token = cancel ? 0n : api.read_spec(id, slice?.token ?? 0n, buffer, length);
+    if (token === slice?.token) return;
+    slice?.abort();
+    slice = undefined;
+    if (!token) return;
+    const data = bytes(buffer, length);
+    const spec = JSON.parse(new TextDecoder().decode(data.subarray(0, data.indexOf(0))));
+    const task = new AbortController();
+    slice = { token, abort: () => task.abort() };
+    readSlice(slice, spec, task);
+  }
+  async function readSlice(job, { batch, index, address, start, length: count }, task) {
+    const timer = setTimeout(job.abort, 30000);
+    let p, n = 0, info = empty;
+    try {
+      let body;
+      if (!address) {
+        body = batches.get(batch)[index].slice(start, start + count).stream();
+      } else {
+        const url = new URL(address);
+        if (url.protocol !== "https:" || url.username || url.password) return;
+        const r = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+          cache: "no-store", signal: task.signal, method: count ? "GET" : "HEAD",
+          headers: count ? { Range: `bytes=${start}-${start + count - 1}` } : {} });
+        const get = key => r.headers.get(key) ?? "";
+        info = encoder.encode(JSON.stringify({ status: r.status, cors: r.type === "cors", range: get("Content-Range"),
+          length: get("Content-Length"), etag: get("ETag"), modified: get("Last-Modified"),
+          cache: get("Cache-Control"), encoding: get("Content-Encoding") }));
+        if (!count || r.status !== 206 || +get("Content-Length") > count) return;
+        body = r.body;
+      }
+      p = alloc(count);
+      n = await readInto(body, p, count, task.signal);
+    } catch { info = empty; }
+    finally {
+      clearTimeout(timer);
+      job.abort();
+      const active = slice === job;
+      try {
+        if (active) {
+          slice = undefined;
+          send(info, (q, m) => api.read_reply(id, job.token, q, m, p || buffer, Math.max(0, n)));
+        }
+      } finally { if (p) api.blood_free(p, count); }
+      if (active) syncRead();
+    }
+  }
+  async function readInto(body, p, limit, signal) {
+    const reader = body.getReader();
+    let used = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw Error();
+      if (done) return used;
+      if (used + value.length > limit) return -1;
+      bytes(p + used, value.length).set(value);
+      used += value.length;
+    }
+  }
   // Optional bounded read. Blood chooses the URL, byte limit and request
   // lifetime. A replacement or a closed panel cancels the previous stream.
   let request;
-  function syncRequest() {
+  function syncRequest(cancel = false) {
+    if (api.read_spec) return syncRead(cancel);
     if (!api.get_id) return;
     const serial = api.get_id(id);
     if (serial === request?.serial) return;
@@ -614,15 +704,9 @@ async function run() {
         redirect: "error", cache: local ? "default" : "no-store", signal: controller.signal });
       if (reply.status !== 200) { status = reply.status; return; }
       if (+reply.headers.get("Content-Length") > limit) { status = 413; return; }
-      const reader = reply.body.getReader();
       p = alloc(limit);
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) { status = 200; break; }
-        if (used + value.length > limit) { status = 413; break; }
-        bytes(p + used, value.length).set(value);
-        used += value.length;
-      }
+      used = await readInto(reply.body, p, limit, controller.signal);
+      status = used < 0 ? 413 : 200;
     } catch { status = controller.signal.aborted ? 408 : 0; }
     finally {
       clearTimeout(timer);
@@ -689,16 +773,21 @@ async function run() {
   picker?.addEventListener("change", () => {
     const generation = selected;
     selected = undefined;
-    upload(picker.files[0], limit, generation);
+    if (api.select_files) choose(picker.files);
+    else upload(picker.files[0], limit, generation);
     picker.value = "";
   });
   picker?.addEventListener("cancel", () => {
     if (selected === api.file_id?.(id)) api.cancel_file?.(id);
     selected = undefined;
   });
-  if (picker && api.file_limit) {
+  if (picker && (api.select_files || api.file_limit)) {
     addEventListener("dragover", e => e.preventDefault());
-    addEventListener("drop", e => { e.preventDefault(); upload(e.dataTransfer.files[0], uploadLimit()); });
+    addEventListener("drop", e => {
+      e.preventDefault();
+      if (api.select_files) choose(e.dataTransfer.files);
+      else upload(e.dataTransfer.files[0], uploadLimit());
+    });
   }
   const input = document.querySelector("[data-blood-input]");
   const focus = () => (input && api.text_input?.(id) ? input : canvas).focus({ preventScroll: true });
@@ -930,6 +1019,7 @@ async function run() {
   }
   paint(performance.now());
   if (deferred.size) addEventListener("pageshow", () => syncFiles());
+  if (api.read_spec) addEventListener("pageshow", () => syncRead());
   if (api.hidden) document.addEventListener("visibilitychange", () => {
     if (document.hidden) { api.hidden(id); syncRequest(); syncDevices(); speaker?.relay(); sound(); }
   });
@@ -937,7 +1027,7 @@ async function run() {
     ++ticket;
     syncFiles(true);
     api.hidden?.(id);
-    syncRequest();
+    syncRequest(true);
     api.disconnect?.(id);
     for (const key of devices.keys()) release(key);
     if (!e.persisted && device) {

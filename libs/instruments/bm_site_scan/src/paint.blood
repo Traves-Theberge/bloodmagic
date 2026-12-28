@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: MIT
+namespace bm_site_scan
+
+// Points drawn as light. Every return adds to the pixels under it, by its strength and by how much of
+// the view it stands for, so a surface keeps its brightness from near and far. A coarse depth map
+// dims what lies behind nearer returns. `paint_wgsl` does the same on the GPU.
+
+/// A pinhole camera. `focal` is in pixels.
+@derive(Copy)
+pub struct View {
+    pub eye: Vec3
+    pub right: Vec3
+    pub up: Vec3
+    pub ahead: Vec3
+    pub focal: f32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn View.look(eye: Vec3, yaw: f32, pitch: f32, field: f32, width: u32, height: u32) -> View {
+    let (sy, cy) = std.f32.sin_cos(yaw)
+    let (sp, cp) = std.f32.sin_cos(pitch)
+    let (s, c) = std.f32.sin_cos(field * 0.5)
+    View { eye, right: vec3(cy, 0.0, -sy), up: vec3(-sy * sp, cp, -cy * sp), ahead: vec3(sy * cp, sp, cy * cp),
+        focal: height.to_f32() * 0.5 * c / s, width, height }
+}
+
+/// Pixel position and depth, or nothing behind the eye.
+pub fn View.project(v: View, p: Vec3) -> Option<(f32, f32, f32)> {
+    let d = p.sub(v.eye)
+    let z = d.dot(v.ahead)
+    if z < 0.05 { return .None }
+    let k = v.focal / z
+    .Some((v.width.to_f32() * 0.5 + d.dot(v.right) * k, v.height.to_f32() * 0.5 - d.dot(v.up) * k, z))
+}
+
+/// Direction through a pixel.
+pub fn View.through(v: View, x: f32, y: f32) -> Vec3 {
+    v.ahead.times(v.focal).add(v.right.times(x - v.width.to_f32() * 0.5)).add(v.up.times(v.height.to_f32() * 0.5 - y)).unit()
+}
+
+/// Side of a cell of the depth map, in pixels.
+pub const COARSE: u32 = 4u32
+/// Light that a return keeps when something nearer covers it.
+pub const HIDDEN: f32 = 0.07
+
+/// Buffers for drawing on the processor.
+pub struct Painter {
+    pub width: u32
+    pub height: u32
+    priv light: Vec<f32>
+    priv depth: Vec<f32>
+}
+
+pub fn Painter.new(width: u32, height: u32) -> Painter {
+    let p = Painter { width, height, light: Vec.filled(width.to_u64() * height.to_u64() * 3u64, 0.0f32), depth: [] }
+    p.depth = Vec.filled((width / COARSE + 1u32).to_u64() * (height / COARSE + 1u32).to_u64(), FAR)
+    move p
+}
+
+pub fn Painter.clear(mut p: Painter) {
+    std.slice.fill(mut p.light, 0.0f32)
+    std.slice.fill(mut p.depth, FAR)
+}
+
+/// Note the nearest return in each coarse cell. Do this for every sweep before `add`.
+pub fn Painter.cover(mut p: Painter, v: View, s: Sweep, look: Look = Look {}, every: u32 = 1u32) {
+    let wide = (p.width / COARSE + 1u32).to_u64()
+    for col in 0u32..s.raster.cols {
+        // Staggered from column to column, so that a thinned cloud is a lattice and not lines.
+        let row = col * 2u32 % every
+        while row < s.raster.rows {
+            let cell = s.cell(col, row)
+            if cell != 0u32 && (look.whole || (cell & RENEWED) == 0u32) && (if (cell & CHANGED) != 0u32 { look.changed } else { look.gain }) > 0.0 {
+                if v.project(s.point(col, row)) is .Some((x, y, z)) && x >= 0.0 && y >= 0.0 && x < p.width.to_f32() && y < p.height.to_f32() {
+                    let at = (y.to_u32() / COARSE).to_u64() * wide + (x.to_u32() / COARSE).to_u64()
+                    if z < p.depth[at] { p.depth[at] = z }
+                }
+            }
+            row += every
+        }
+    }
+}
+
+/// Note the points fired by hand in the depth map.
+pub fn Painter.cover_shots(mut p: Painter, v: View, s: Shots) {
+    let wide = (p.width / COARSE + 1u32).to_u64()
+    for q in s.points {
+        let .Some((x, y, z)) = v.project(q) else { continue }
+        if x < 0.0 || y < 0.0 || x >= p.width.to_f32() || y >= p.height.to_f32() { continue }
+        let at = (y.to_u32() / COARSE).to_u64() * wide + (x.to_u32() / COARSE).to_u64()
+        if z < p.depth[at] { p.depth[at] = z }
+    }
+}
+
+/// Brightness of a return on the page. Real light falls off faster and has no ceiling. This keeps the
+/// far end visible and the floor under the tripod from burning out.
+pub fn shown_light(code: u32) -> f32 {
+    let x = std.f32.exp2((code.to_f32() / STEPS - FLOOR) * 0.8)
+    x / (1.0 + 7.0 * x)
+}
+
+/// Add the light of a sweep.
+pub fn Painter.add(mut p: Painter, v: View, s: Sweep, look: Look = Look {}, every: u32 = 1u32) {
+    let shine = shine_table()
+    let step = s.raster.step()
+    let half = s.half()
+    for col in 0u32..s.raster.cols {
+        // Columns the beam has just left glow.
+        let fresh = if look.beam is .Some(at) && at >= col % half { 1.0 + 2.2 * std.f32.exp(-(at - col % half).to_f32() / 22.0) } else { 1.0 }
+        // Staggered from column to column, so that a thinned cloud is a lattice and not lines.
+        let row = col * 2u32 % every
+        while row < s.raster.rows {
+            let cell = s.cell(col, row)
+            let at = row
+            row += every
+            if cell == 0u32 || (!look.whole && (cell & RENEWED) != 0u32) { continue }
+            let gain = if (cell & CHANGED) != 0u32 { look.changed } else { look.gain }
+            if gain <= 0.0 { continue }
+            p.dot(v, s.point(col, at), cell, step * range_of(cell), gain * fresh * every.to_f32(), shine)
+        }
+    }
+}
+
+/// Add points fired by hand.
+pub fn Painter.add_shots(mut p: Painter, v: View, s: Shots, step: f32) {
+    let shine = shine_table()
+    for i in 0u64..s.points.len() { p.dot(v, s.points[i], s.cells[i], step * range_of(s.cells[i]), 1.0, shine) }
+}
+
+priv fn shine_table() -> Vec<f32> {
+    let shine = Vec.filled(256u64, 0.0f32)
+    for i in 0u32..256u32 { shine[i.to_u64()] = shown_light(i) }
+    move shine
+}
+
+/// One return. `apart` is the distance to its neighbour in metres.
+priv fn Painter.dot(mut p: Painter, v: View, at: Vec3, cell: u32, apart: f32, gain: f32, shine: [f32]) {
+    let .Some((x, y, z)) = v.project(at) else { return }
+    let (w, h) = (p.width.to_f32(), p.height.to_f32())
+    if x < 0.0 || y < 0.0 || x >= w || y >= h { return }
+    let near = p.depth[(y.to_u32() / COARSE).to_u64() * (p.width / COARSE + 1u32).to_u64() + (x.to_u32() / COARSE).to_u64()]
+    let spread = apart * v.focal / z
+    let e = gain * std.f32.clamp(spread * spread, 0.02, 3.0)
+    if z > near * 1.04 + 0.25 { e *= HIDDEN }
+    let code = code_of(cell)
+    let changed = (cell & CHANGED) != 0u32
+    let c = if changed { CHANGE } else { tint(code, (cell & MIRRORED) != 0u32) }
+    e *= if changed { std.f32.max(0.16, shine[code.to_u64()] * 1.5) } else { shine[code.to_u64()] }
+    // A small tent, so that points glide instead of jumping from pixel to pixel.
+    let r = std.f32.clamp(spread * 0.55, 1.0, 2.2)
+    let qx = x - 0.5
+    let qy = y - 0.5
+    let (x0, x1) = (std.f32.max(0.0, (qx - r).ceil()).to_u32(), std.f32.min(w - 1.0, std.f32.max(0.0, (qx + r).floor())).to_u32())
+    let (y0, y1) = (std.f32.max(0.0, (qy - r).ceil()).to_u32(), std.f32.min(h - 1.0, std.f32.max(0.0, (qy + r).floor())).to_u32())
+    let sum = 0.0f32
+    for yy in y0..y1 + 1u32 { for xx in x0..x1 + 1u32 { sum += std.f32.max(0.0, 1.0 - (xx.to_f32() - qx).abs() / r) * std.f32.max(0.0, 1.0 - (yy.to_f32() - qy).abs() / r) } }
+    if sum <= 0.0 { return }
+    for yy in y0..y1 + 1u32 {
+        let b = std.f32.max(0.0, 1.0 - (yy.to_f32() - qy).abs() / r) * e / sum
+        for xx in x0..x1 + 1u32 {
+            let a = std.f32.max(0.0, 1.0 - (xx.to_f32() - qx).abs() / r)
+            p.drop((yy.to_u64() * p.width.to_u64() + xx.to_u64()) * 3u64, c, a * b)
+        }
+    }
+}
+
+@inline(always)
+priv fn Painter.drop(mut p: Painter, at: u64, c: Vec3, e: f32) {
+    p.light[at] += c.x * e
+    p.light[at + 1u64] += c.y * e
+    p.light[at + 2u64] += c.z * e
+}
+
+const CHANGE: Vec3 = Vec3 { x: 1.0, y: 0.16, z: 0.035 }
+const WARM: Vec3 = Vec3 { x: 1.0, y: 0.95, z: 0.86 }
+const ICE: Vec3 = Vec3 { x: 0.22, y: 0.46, z: 0.62 }
+
+/// Strong returns are warm white and weak ones ice blue. In linear light.
+priv fn tint(code: u32, mirrored: bool) -> Vec3 {
+    let t = std.f32.smoothstep(70.0, 185.0, code.to_f32())
+    if mirrored { return ICE }
+    ICE.times(1.0 - t).add(WARM.times(t))
+}
+
+/// Screen the light over the pixels already in a canvas of `stride` pixels, at an offset. The page puts
+/// the GPU's picture over its lettering the same way.
+pub fn Painter.develop(p: Painter, exposure: f32, mut out: [u8], stride: u64, left: u64, top: u64, shades: [Shade] = []) {
+    let table = Vec.filled(4096u64, 0u8)
+    for i in 0u64..4096u64 {
+        let v = 1.0 - std.f32.exp(-(i.to_f32() / 4095.0) * 6.0)
+        table[i] = (std.f32.clamp(if v < 0.003_130_8 { v * 12.92 } else { 1.055 * std.f32.pow(v, 0.416_666_7) - 0.055 }, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8()
+    }
+    for y in 0u64..p.height.to_u64() {
+        for x in 0u64..p.width.to_u64() {
+            let from = (y * p.width.to_u64() + x) * 3u64
+            if p.light[from] + p.light[from + 1u64] + p.light[from + 2u64] <= 0.0 { continue }
+            let k = exposure * 682.5
+            for s in shades { k *= s.at(x.to_f32() + 0.5, y.to_f32() + 0.5) }
+            let to = ((top + y) * stride + left + x) * 4u64
+            for i in 0u64..3u64 {
+                let a = 255u32 - table[std.f32.min(p.light[from + i] * k, 4095.0).to_u64()].to_u32()
+                let b = 255u32 - out[to + i].to_u32()
+                out[to + i] = (255u32 - (a * b + 127u32) / 255u32).to_u8()
+            }
+        }
+    }
+}

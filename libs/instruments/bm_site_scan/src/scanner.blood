@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MIT
+namespace bm_site_scan
+
+// A phase-shift panoramic scanner of the 1550 nm tripod class. A mirror turns the beam in a vertical
+// circle while the head turns once by half a circle, so two upright fans sweep the room at a time.
+// Figures are those published for this class: up to 976 000 points a second, 360 by 300 degrees,
+// 0.3 mrad half-angle divergence, a 2.1 mm beam at the exit and 0.3 mm range noise at 10 m.
+
+pub const WAVELENGTH_NM: u32 = 1550u32
+pub const DIVERGENCE: f32 = 0.0003
+pub const EXIT_RADIUS: f32 = 0.00105
+pub const NOISE_AT_TEN: f32 = 0.0003
+/// Points a second the class offers, slowest first.
+pub const RATES: [u32; 4] = [122000u32, 244000u32, 488000u32, 976000u32]
+/// Closest and farthest range in metres.
+pub const NEAREST: f32 = 0.6
+pub const FARTHEST: f32 = 130.0
+
+/// Angular grid. The step is the same across and down.
+@derive(Copy, Eq)
+pub struct Raster { pub cols: u32, pub rows: u32 }
+
+/// A sixteenth of the class's finest grid: 0.14 degrees, 24 mm at 10 m.
+pub fn sixteenth() -> Raster { Raster { cols: 2560u32, rows: 1067u32 } }
+/// A coarser grid with the same field, for tests and slow machines.
+pub fn coarse(cols: u32) -> Raster { Raster { cols, rows: cols * 5u32 / 12u32 + 1u32 } }
+
+pub fn Raster.step(r: Raster) -> f32 { std.f32.TAU / r.cols.to_f32() }
+pub fn Raster.cells(r: Raster) -> u64 { r.cols.to_u64() * r.rows.to_u64() }
+
+/// The blind cone under the tripod is 60 degrees wide.
+const LOWEST: f32 = -1.047_197_6
+
+pub fn Raster.elevation(r: Raster, row: u32) -> f32 { LOWEST + r.step() * row.to_f32() }
+
+/// One answer to a pulse.
+@derive(Copy)
+pub struct Echo {
+    /// Metres along the beam, 0 when nothing came back.
+    pub range: f32
+    /// Light received relative to a white wall 10 m away.
+    pub strength: f32
+    /// The beam bounced off a pool on its way.
+    pub mirrored: bool
+    /// The beam straddled an edge and the range is a blend.
+    pub mixed: bool
+}
+
+pub fn nothing() -> Echo { Echo { range: 0.0, strength: 0.0, mirrored: false, mixed: false } }
+
+// A cell keeps range in half millimetres (18 bits), strength (8 bits) and marks (6 bits).
+pub const RANGE_UNIT: f32 = 0.0005
+pub const MIRRORED: u32 = 1u32 << 26u32
+pub const MIXED: u32 = 1u32 << 27u32
+/// Changed: this point is new, or the other sweep looked straight through it.
+pub const CHANGED: u32 = 1u32 << 28u32
+/// Changed because the other sweep heard nothing here.
+pub const SILENT: u32 = 1u32 << 29u32
+/// A newer sweep from the same place measured this again.
+pub const RENEWED: u32 = 1u32 << 30u32
+
+const STEPS: f32 = 19.0
+const FLOOR: f32 = 10.5
+/// The weakest light the receiver can use.
+pub const WEAKEST: f32 = 0.0009
+
+pub fn encode(e: Echo) -> u32 {
+    if e.range <= 0.0 { return 0u32 }
+    let r = std.num.min((e.range / RANGE_UNIT + 0.5).to_u32(), 262143u32)
+    let s = std.f32.clamp((std.f32.log2(std.f32.max(e.strength, 0.0001)) + FLOOR) * STEPS, 1.0, 255.0).to_u32()
+    r | (s << 18u32) | (if e.mirrored { MIRRORED } else { 0u32 }) | (if e.mixed { MIXED } else { 0u32 })
+}
+
+pub fn range_of(cell: u32) -> f32 { (cell & 262143u32).to_f32() * RANGE_UNIT }
+pub fn code_of(cell: u32) -> u32 { (cell >> 18u32) & 255u32 }
+pub fn strength_of(cell: u32) -> f32 { std.f32.exp2(code_of(cell).to_f32() / STEPS - FLOOR) }
+/// Standard deviation of the range at this strength, in metres.
+pub fn noise_of(strength: f32) -> f32 { NOISE_AT_TEN / std.f32.max(strength, WEAKEST).sqrt() }
+
+@overflow(wrap)
+priv fn mix(n: u32) -> u32 {
+    let h = n
+    h = (h ^ (h >> 16u32)) * 0x45d9f3bu32
+    h = (h ^ (h >> 16u32)) * 0x45d9f3bu32
+    h ^ (h >> 16u32)
+}
+
+@overflow(wrap)
+priv fn seeded(a: u32, b: u32) -> u32 { mix(a * 0x9e3779b1u32 ^ mix(b + 0x7f4a7c15u32)) }
+
+priv fn share(h: u32) -> f32 { (h >> 8u32).to_f32() / 16777216.0 }
+
+/// Close to a normal deviate: four uniform numbers summed.
+priv fn deviate(h: u32) -> f32 {
+    let a = mix(h ^ 0x1234567u32)
+    let b = mix(a ^ 0x89abcdeu32)
+    (share(h) + share(a) + share(b) + share(mix(b)) - 2.0) * 1.732_050_8
+}
+
+priv fn cell_noise(x: i32, y: i32) -> f32 { share(seeded((x + 1000000).to_u32(), (y + 1000000).to_u32())) }
+
+/// Smooth noise from 0 to 1 with a lattice of one unit.
+priv fn cloudy(x: f32, y: f32) -> f32 {
+    let fx = x.floor()
+    let fy = y.floor()
+    let u = x - fx
+    let v = y - fy
+    let i = fx.to_i32()
+    let j = fy.to_i32()
+    let s = u * u * (3.0 - 2.0 * u)
+    let t = v * v * (3.0 - 2.0 * v)
+    let a = cell_noise(i, j) + (cell_noise(i + 1, j) - cell_noise(i, j)) * s
+    let b = cell_noise(i, j + 1) + (cell_noise(i + 1, j + 1) - cell_noise(i, j + 1)) * s
+    a + (b - a) * t
+}
+
+/// Panels, joints and stains, in the solid's own frame.
+priv fn painted(m: Matter, s: Solid, l: Vec3) -> f32 {
+    if m.panel <= 0.0 && m.stain <= 0.0 { return m.albedo }
+    // Two coordinates on the face that was hit.
+    let (a, b) = if s.shape == .Block {
+        let x = s.size.x - l.x.abs()
+        let y = s.size.y - l.y.abs()
+        let z = s.size.z - l.z.abs()
+        if x <= y && x <= z { (l.z, l.y) } else if y <= z { (l.x, l.z) } else { (l.x, l.y) }
+    } else {
+        (std.f32.atan2(l.y, l.x) * s.size.y, l.z)
+    }
+    let k = m.albedo
+    if m.panel > 0.0 {
+        let p = a / m.panel
+        let q = b / (m.panel * 0.5)
+        let row = q.floor()
+        let u = std.f32.fract(p + 0.5 * std.f32.rem_euclid(row, 2.0))
+        let v = std.f32.fract(q)
+        let edge = std.f32.min(std.f32.min(u, 1.0 - u) * m.panel, std.f32.min(v, 1.0 - v) * m.panel * 0.5)
+        if edge < 0.035 { k *= 0.35 }
+        k *= 0.82 + 0.36 * cell_noise((p + 0.5 * std.f32.rem_euclid(row, 2.0)).floor().to_i32(), row.to_i32())
+    }
+    if m.stain > 0.0 {
+        let n = cloudy(a * 0.55 + 31.0, b * 0.16 + 7.0) * 0.6 + cloudy(a * 2.3, b * 1.1) * 0.4
+        k *= 1.0 - m.stain * std.f32.smoothstep(0.42, 0.72, n)
+    }
+    k
+}
+
+/// Follow one beam. `seed` makes its noise repeatable.
+priv fn trace(w: World, o: Vec3, d: Vec3) -> (f32, f32, bool) {
+    let .Some(h) = w.cast(o, d, FARTHEST) else { return (0.0, 0.0, false) }
+    let s = w.solids[h.solid.to_u64()]
+    let m = w.matters[s.matter.to_u64()]
+    let face = -h.normal.dot(d)
+    if !m.pool { return (h.range, received(m, s, h, face, h.range), false) }
+    // Still water: what is not mirrored goes in, and a trace of it scatters back.
+    let f = 1.0 - face
+    let mirror = 0.02 + 0.98 * f * f * f * f * f
+    let on = o.add(d.times(h.range))
+    let away = d.sub(h.normal.times(2.0 * d.dot(h.normal)))
+    if w.cast(on, away, FARTHEST - h.range) is .Some(g) {
+        let t = w.solids[g.solid.to_u64()]
+        let n = w.matters[t.matter.to_u64()]
+        if !n.pool {
+            let far = h.range + g.range
+            let back = received(n, t, g, -g.normal.dot(away), far) * mirror * mirror
+            if back > WEAKEST { return (far, back, true) }
+        }
+    }
+    (h.range, received(m, s, h, face, h.range), false)
+}
+
+/// Light that finds its way back, relative to a white wall 10 m away.
+priv fn received(m: Matter, s: Solid, h: Hit, face: f32, far: f32) -> f32 {
+    // Closer than 4 m the receiver's optics no longer gather more.
+    let r = 10.0 / std.f32.max(far, 4.0)
+    let f2 = face * face
+    let f8 = f2 * f2 * f2 * f2
+    (painted(m, s, h.local) * face + m.gloss * f8 * f8 * f8) * r * r
+}
+
+/// Fire once. The footprint grows with range, so a beam on an edge sees two surfaces and reports a
+/// range between them.
+pub fn fire(w: World, o: Vec3, d: Vec3, seed: u32) -> Echo {
+    let (range, strength, mirrored) = trace(w, o, d)
+    settle(w, o, d, Echo { range, strength, mirrored, mixed: false }, seed, true)
+}
+
+/// Turn what the middle of the beam met into what the scanner reports. With `edge`, look for a second
+/// surface inside the footprint.
+priv fn settle(w: World, o: Vec3, d: Vec3, first: Echo, seed: u32, edge: bool) -> Echo {
+    let h = seeded(seed, 77u32)
+    let e = first
+    if e.range < NEAREST { return nothing() }
+    if edge {
+        // One more ray inside the footprint, off to a random side.
+        let (s, c) = std.f32.sin_cos(share(h) * std.f32.TAU)
+        let up = if d.y.abs() > 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+        let x = d.cross(up).unit()
+        let y = x.cross(d)
+        let wide = DIVERGENCE + EXIT_RADIUS / e.range
+        let (r2, s2, _) = trace(w, o, d.add(x.times(c * wide)).add(y.times(s * wide)).unit())
+        if r2 >= NEAREST && (r2 - e.range).abs() > 0.05 {
+            let k = share(mix(h ^ 99u32))
+            let a = e.strength * k
+            let b = s2 * (1.0 - k)
+            if a + b > 0.0 {
+                e.range = (e.range * a + r2 * b) / (a + b)
+                e.strength = a + b
+                e.mixed = true
+            }
+        }
+    }
+    finish(e, h)
+}
+
+priv fn finish(e: Echo, h: u32) -> Echo {
+    let shown = e.strength * std.f32.max(0.05, 1.0 + 0.10 * deviate(mix(h ^ 5u32)))
+    if shown < WEAKEST { return nothing() }
+    let range = e.range + noise_of(e.strength) * deviate(mix(h ^ 6u32))
+    Echo { range: std.f32.max(NEAREST, range), strength: shown, mirrored: e.mirrored, mixed: e.mixed }
+}
+
+/// One sweep from one place, kept as the scanner's own angular grid.
+pub struct Sweep {
+    pub raster: Raster
+    pub station: Vec3
+    pub yaw: f32
+    pub serial: u32
+    /// Column by column, from the lowest row up.
+    pub cells: Vec<u32>
+    /// Columns measured so far, of half the grid. Each step fills two opposite columns.
+    pub done: u32 = 0u32
+    pub sent: u64 = 0u64
+    pub returned: u64 = 0u64
+    priv across: Vec<[f32; 2]>
+    priv up: Vec<[f32; 2]>
+}
+
+pub fn Sweep.new(raster: Raster, station: Vec3, yaw: f32, serial: u32) -> Sweep {
+    let across: Vec<[f32; 2]> = Vec.with_capacity(raster.cols.to_u64())
+    for c in 0u32..raster.cols {
+        let (s, k) = std.f32.sin_cos(yaw + raster.step() * c.to_f32())
+        across.push([s, k])
+    }
+    let up: Vec<[f32; 2]> = Vec.with_capacity(raster.rows.to_u64())
+    for r in 0u32..raster.rows {
+        let (s, k) = std.f32.sin_cos(raster.elevation(r))
+        up.push([s, k])
+    }
+    Sweep { raster, station, yaw, serial, cells: Vec.filled(raster.cells(), 0u32), across: move across, up: move up }
+}
+
+pub fn Sweep.half(s: Sweep) -> u32 { s.raster.cols / 2u32 }
+pub fn Sweep.complete(s: Sweep) -> bool { s.done >= s.half() }
+
+/// Unit direction of a cell. Column 0 looks along z at a yaw of zero.
+@inline(always)
+pub fn Sweep.towards(s: Sweep, col: u32, row: u32) -> Vec3 {
+    let a = s.across[col.to_u64()]
+    let e = s.up[row.to_u64()]
+    vec3(a[0] * e[1], e[0], a[1] * e[1])
+}
+
+pub fn Sweep.cell(s: Sweep, col: u32, row: u32) -> u32 { s.cells[col.to_u64() * s.raster.rows.to_u64() + row.to_u64()] }
+
+/// Where a cell's return lies. Meaningless for an empty cell.
+pub fn Sweep.point(s: Sweep, col: u32, row: u32) -> Vec3 { s.station.add(s.towards(col, row).times(range_of(s.cell(col, row)))) }
+
+/// Column and row that look at a place, with the distance, or nothing in the blind cone.
+pub fn Sweep.looks_at(s: Sweep, p: Vec3) -> Option<(u32, u32, f32)> {
+    let d = p.sub(s.station)
+    let r = d.length()
+    if r < 0.001 { return .None }
+    let step = s.raster.step()
+    let row = (std.f32.asin(std.f32.clamp(d.y / r, -1.0, 1.0)) - LOWEST) / step + 0.5
+    if row < 0.0 || row >= s.raster.rows.to_f32() { return .None }
+    let col = (std.f32.rem_euclid(std.f32.atan2(d.x, d.z) - s.yaw, std.f32.TAU) / step + 0.5).to_u32() % s.raster.cols
+    .Some((col, row.to_u32(), r))
+}
+
+/// Start again from the same tripod. The old cells stay until the beam passes them.
+pub fn Sweep.restart(mut s: Sweep, serial: u32) {
+    s.serial = serial
+    s.done = 0u32
+    s.sent = 0u64
+    s.returned = 0u64
+}
+
+/// Fill the next pair of columns. Returns the first of them, or nothing once the sweep is complete.
+pub fn Sweep.advance(mut s: Sweep, w: World) -> Option<u32> {
+    if s.complete() { return .None }
+    let col = s.done
+    let rows = s.raster.rows.to_u64()
+    let seen: Vec<Echo> = Vec.with_capacity(rows)
+    for c in [col, col + s.half()] {
+        let base = c.to_u64() * rows
+        seen.clear()
+        for r in 0u32..s.raster.rows {
+            let (range, strength, mirrored) = trace(w, s.station, s.towards(c, r))
+            seen.push(Echo { range, strength, mirrored, mixed: false })
+        }
+        for r in 0u64..rows {
+            // A footprint is an eighth of a step wide, so only a cell whose neighbour lies at another
+            // range can be on an edge.
+            let here = seen[r].range
+            let far = 0.05 + here * 0.02
+            let edge = (r > 0u64 && (seen[r - 1u64].range - here).abs() > far) || (r + 1u64 < rows && (seen[r + 1u64].range - here).abs() > far)
+                || (col > 0u32 && s.cells[base - rows + r] != 0u32 && (range_of(s.cells[base - rows + r]) - here).abs() > far)
+            let v = encode(settle(w, s.station, s.towards(c, r.to_u32()), seen[r], seeded((base + r).to_u32(), s.serial), edge))
+            s.cells[base + r] = v
+            if v != 0u32 { s.returned += 1u64 }
+        }
+        s.sent += rows
+    }
+    s.done += 1u32
+    .Some(col)
+}
