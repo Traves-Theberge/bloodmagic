@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wasm_fuel
+
+priv fn wf2t_contains(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wf2t_expect_err(res: Result<WasmFuelV2Report, WasmFuelV2Error>, expected: WasmFuelV2Error) {
+    assert match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn wf2t_clean_input(label: str) -> WasmFuelAuditInput {
+    let imports: Vec<WasmHostImportSpec> = [
+        WasmHostImportSpec { module_name: "wasi_snapshot_preview1", field_name: "fd_write" },
+        WasmHostImportSpec { module_name: "env", field_name: "arg_count" },
+    ]
+    let records: Vec<WasmFuelTraceRecord> = [
+        WasmFuelTraceRecord.new(.Control, 4u64, 4u64, 2u64, 1u32, false),
+        WasmFuelTraceRecord.new(.Call, 2u64, 6u64, 4u64, 1u32, false),
+        WasmFuelTraceRecord.new(.Memory, 3u64, 5u64, 5u64, 2u32, false),
+        WasmFuelTraceRecord.new(.Numeric, 10u64, 10u64, 6u64, 2u32, false),
+    ]
+    WasmFuelAuditInput {
+        label: label.clone(),
+        declared_min_pages: 1u32,
+        declared_max_pages: .Some(4u32),
+        peak_memory_pages: 2u32,
+        peak_stack_depth: 5u64,
+        peak_call_depth: 3u64,
+        fuel_consumed: 25u64,
+        exhausted: false,
+        trapped: false,
+        imports: move imports,
+        records: move records,
+    }
+}
+
+priv fn wf2t_clean_limits() -> WasmFuelV2Limits {
+    let lim = WasmFuelV2Limits.with_allowed_imports([
+        "env.arg_count",
+        "wasi_snapshot_preview1.fd_write",
+    ])
+    lim.fuel_cap = 100u64
+    lim.max_memory_pages = 4u32
+    lim.max_stack_depth = 16u64
+    lim.max_call_depth = 8u64
+    move lim
+}
+
+test "v2 1: clean module audit and profiled VM bridge pass with exact profiling" {
+    let rep = match audit_wasm_fuel_v2(wf2t_clean_input("clean-mod"), wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert rep.passed
+    assert !rep.trapped
+    assert !rep.exhausted
+    assert rep.control_count == 4u64
+    assert rep.control_fuel == 4u64
+    assert rep.call_count == 2u64
+    assert rep.call_fuel == 6u64
+    assert rep.memory_count == 3u64
+    assert rep.memory_fuel == 5u64
+    assert rep.numeric_count == 10u64
+    assert rep.numeric_fuel == 10u64
+    assert rep.trap_count == 0u64
+    assert rep.total_op_count == 19u64
+    assert rep.fuel_consumed == 25u64
+    assert rep.fuel_headroom == 75u64
+    assert rep.fuel_utilization_bps == 2500u64
+    assert rep.peak_stack_depth == 6u64
+    assert rep.peak_call_depth == 3u64
+    assert rep.peak_memory_pages == 2u32
+    assert rep.peak_memory_bytes == 2u64 * WASM_PAGE_SIZE
+    assert rep.memory_headroom_pages == 2u32
+    assert rep.import_count == 2u64
+    assert str_eq(rep.checked_imports[0u64], "env.arg_count")
+    assert str_eq(rep.checked_imports[1u64], "wasi_snapshot_preview1.fd_write")
+    assert rep.categories.len() == WASM_FUEL_V2_BUCKET_COUNT
+    assert rep.digest_sha256.len() == 64u64
+
+    let mb = WasmModuleBuilder.new()
+    let t_i_i = mb.add_type([.I32], [.I32])
+    mb.set_memory(1u32, .Some(2u32))
+    let cb = CodeBuilder.new()
+    cb.emit_local_get(0u32)
+    cb.emit_i32_const(5i32)
+    cb.emit_op(OP_I32_ADD)
+    mb.add_export_func("add5", mb.add_function(t_i_i, [], cb))
+    let wasm = mb.build_bytes()
+    let cfg = FuelConfig.default_config()
+    let parsed = match parse_wasm_module(wasm, cfg.max_pages) {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let vm = match WasmVm.from_bytes(wasm, cfg) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let prof = invoke_export_profiled(mut vm, "add5", [.I32(7i32)], 200u64, 32u64)
+    assert prof.report.ok
+    let bridged = match WasmFuelAuditInput.from_profiled_report("vm-add5", parsed, prof) {
+        .Ok(inp) => inp,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let vm_lim = WasmFuelV2Limits.default()
+    vm_lim.fuel_cap = 200u64
+    let vm_rep = match audit_wasm_fuel_v2(bridged, vm_lim) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert vm_rep.passed
+    assert vm_rep.fuel_consumed == prof.report.fuel_consumed
+    assert vm_rep.peak_memory_pages == 1u32
+    assert vm_rep.import_count == 0u64
+}
+
+test "v2 2: rejects fuel exhaustion, memory cap, stack/call caps, and invalid limits" {
+    let over_fuel = wf2t_clean_input("over-fuel")
+    over_fuel.fuel_consumed = 101u64
+    over_fuel.records[3u64].fuel_cost = 86u64
+    wf2t_expect_err(audit_wasm_fuel_v2(over_fuel, wf2t_clean_limits()), .FuelOverrun)
+
+    let exhausted = wf2t_clean_input("exhausted")
+    exhausted.exhausted = true
+    exhausted.trapped = true
+    wf2t_expect_err(audit_wasm_fuel_v2(exhausted, wf2t_clean_limits()), .FuelOverrun)
+
+    let mem_cap = wf2t_clean_input("mem-cap")
+    mem_cap.declared_max_pages = .Some(8u32)
+    wf2t_expect_err(audit_wasm_fuel_v2(mem_cap, wf2t_clean_limits()), .MemoryCapExceeded)
+
+    let mem_peak = wf2t_clean_input("mem-peak")
+    mem_peak.records[2u64].memory_pages = 5u32
+    wf2t_expect_err(audit_wasm_fuel_v2(mem_peak, wf2t_clean_limits()), .MemoryCapExceeded)
+
+    let stack_over = wf2t_clean_input("stack-over")
+    stack_over.records[3u64].stack_depth = 17u64
+    wf2t_expect_err(audit_wasm_fuel_v2(stack_over, wf2t_clean_limits()), .StackDepthExceeded)
+
+    let call_over = wf2t_clean_input("call-over")
+    call_over.peak_call_depth = 9u64
+    wf2t_expect_err(audit_wasm_fuel_v2(call_over, wf2t_clean_limits()), .CallDepthExceeded)
+
+    let bad_lim = wf2t_clean_limits()
+    bad_lim.fuel_cap = 0u64
+    wf2t_expect_err(audit_wasm_fuel_v2(wf2t_clean_input("bad-lim"), bad_lim), .InvalidLimits)
+
+    let bad_imp_lim = wf2t_clean_limits()
+    bad_imp_lim.max_imports = 1u64
+    wf2t_expect_err(audit_wasm_fuel_v2(wf2t_clean_input("too-many-imp"), bad_imp_lim), .LimitExceeded)
+
+    let bad_label_lim = wf2t_clean_limits()
+    bad_label_lim.max_label_bytes = 4u64
+    wf2t_expect_err(audit_wasm_fuel_v2(wf2t_clean_input("too-long"), bad_label_lim), .LimitExceeded)
+
+    let bad_sum = wf2t_clean_input("bad-sum")
+    bad_sum.fuel_consumed = 26u64
+    wf2t_expect_err(audit_wasm_fuel_v2(bad_sum, wf2t_clean_limits()), .InconsistentProfile)
+
+    let empty_recs = wf2t_clean_input("empty")
+    empty_recs.records = []
+    wf2t_expect_err(audit_wasm_fuel_v2(empty_recs, wf2t_clean_limits()), .EmptyInput)
+}
+
+test "v2 3: rejects disallowed host imports, host paths, control bytes, and bad digests" {
+    let default_lim = WasmFuelV2Limits.default()
+    wf2t_expect_err(audit_wasm_fuel_v2(wf2t_clean_input("no-allow"), default_lim), .DisallowedHostImport)
+
+    let bad_host = wf2t_clean_input("bad-host")
+    bad_host.imports.push(WasmHostImportSpec { module_name: "host", field_name: "exec" })
+    wf2t_expect_err(audit_wasm_fuel_v2(bad_host, wf2t_clean_limits()), .DisallowedHostImport)
+
+    assert match WasmHostImportSpec.new("/Users/alice/mod.wasm", "fn") {
+        .Err(.HostPathForbidden) => true,
+        _ => false,
+    }
+    assert match WasmHostImportSpec.new("env", "bad\nfield") {
+        .Err(.ControlByte) => true,
+        _ => false,
+    }
+
+    wf2t_expect_err(audit_wasm_fuel_v2(wf2t_clean_input("file:///etc/passwd"), wf2t_clean_limits()), .HostPathForbidden)
+    wf2t_expect_err(audit_wasm_fuel_v2(wf2t_clean_input("bad\tlabel"), wf2t_clean_limits()), .ControlByte)
+
+    let rep_bad_digest = match audit_wasm_fuel_v2(wf2t_clean_input("ok"), wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    rep_bad_digest.digest_sha256 = "not-a-sha256"
+    assert match render_wasm_fuel_v2_receipt_json(rep_bad_digest) {
+        .Err(.InvalidDigest) => true,
+        _ => false,
+    }
+
+    let rep_bad_path = match audit_wasm_fuel_v2(wf2t_clean_input("ok"), wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    rep_bad_path.label = "/Users/alice/secret.wasm"
+    assert match render_wasm_fuel_v2_receipt_json(rep_bad_path) {
+        .Err(.HostPathForbidden) => true,
+        _ => false,
+    }
+
+    let rep_bad_ctrl = match audit_wasm_fuel_v2(wf2t_clean_input("ok"), wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    rep_bad_ctrl.label = "bad\rlabel"
+    assert match render_wasm_fuel_v2_receipt_json(rep_bad_ctrl) {
+        .Err(.ControlByte) => true,
+        _ => false,
+    }
+}
+
+test "v2 4: strict JSON escaping and 2x byte-exact receipt determinism" {
+    let rep_esc = match audit_wasm_fuel_v2(wf2t_clean_input("mod-\"q\"\\v2"), wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let json_esc = match render_wasm_fuel_v2_receipt_json(rep_esc) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert wf2t_contains(json_esc, "\"label\":\"mod-\\\"q\\\"\\\\v2\"")
+    assert wf2t_contains(json_esc, "\"schema\":\"bm.wasm_fuel.audit.v2\"")
+    assert wf2t_contains(json_esc, "\"fuel_headroom\":75")
+    assert wf2t_contains(json_esc, "\"memory_headroom_pages\":2")
+
+    let inp_a = wf2t_clean_input("det-mod")
+    let inp_b = wf2t_clean_input("det-mod")
+    let rev_imports: Vec<WasmHostImportSpec> = [
+        WasmHostImportSpec { module_name: "env", field_name: "arg_count" },
+        WasmHostImportSpec { module_name: "wasi_snapshot_preview1", field_name: "fd_write" },
+    ]
+    inp_b.imports = move rev_imports
+
+    let rep_a = match audit_wasm_fuel_v2(inp_a, wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let rep_b = match audit_wasm_fuel_v2(inp_b, wf2t_clean_limits()) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert str_eq(rep_a.digest_sha256, rep_b.digest_sha256)
+    assert rep_a.digest_fnv1a64 == rep_b.digest_fnv1a64
+    let json_a = match render_wasm_fuel_v2_receipt_json(rep_a) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let json_b = match render_wasm_fuel_v2_receipt_json(rep_b) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert str_eq(json_a, json_b)
+    assert wf2t_contains(json_a, "\"digest_sha256\":")
+    assert wf2t_contains(json_a, "\"digest_fnv1a64\":")
+}

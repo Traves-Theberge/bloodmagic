@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wasm_fuel
+
+pub const WASM_FUEL_V2_SCHEMA_VERSION: str = "bm.wasm_fuel.audit.v2"
+pub const DEFAULT_V2_FUEL_CAP: u64 = 100000u64
+pub const DEFAULT_V2_MAX_MEMORY_PAGES: u32 = DEFAULT_MAX_PAGES
+pub const DEFAULT_V2_MAX_STACK_DEPTH: u64 = DEFAULT_MAX_STACK_DEPTH
+pub const DEFAULT_V2_MAX_CALL_DEPTH: u64 = DEFAULT_MAX_CALL_DEPTH
+pub const DEFAULT_V2_MAX_IMPORTS: u64 = 64u64
+pub const DEFAULT_V2_MAX_LABEL_BYTES: u64 = 128u64
+pub const DEFAULT_V2_MAX_TRACE_RECORDS: u64 = 4096u64
+pub const MAX_V2_LABEL_BYTES_HARD: u64 = 1024u64
+pub const MAX_V2_IMPORTS_HARD: u64 = 1024u64
+pub const MAX_V2_TRACE_RECORDS_HARD: u64 = 65536u64
+pub const WASM_FUEL_V2_BUCKET_COUNT: u64 = 5u64
+
+priv const WF2_MAX_U64: u64 = 0xffffffffffffffffu64
+priv const WF2_FNV64_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const WF2_FNV64_PRIME: u64 = 0x100000001b3u64
+
+@derive(Copy, Eq, Show)
+pub enum WasmFuelV2Error {
+    EmptyInput,
+    InvalidLimits,
+    LimitExceeded,
+    InvalidLabel,
+    ControlByte,
+    HostPathForbidden,
+    InvalidDigest,
+    FuelOverrun,
+    MemoryCapExceeded,
+    StackDepthExceeded,
+    CallDepthExceeded,
+    DisallowedHostImport,
+    InvalidNumericValue,
+    InconsistentProfile,
+}
+
+pub fn WasmFuelV2Error.label(err: WasmFuelV2Error) -> str {
+    match err {
+        .EmptyInput => "empty_input",
+        .InvalidLimits => "invalid_limits",
+        .LimitExceeded => "limit_exceeded",
+        .InvalidLabel => "invalid_label",
+        .ControlByte => "control_byte",
+        .HostPathForbidden => "host_path_forbidden",
+        .InvalidDigest => "invalid_digest",
+        .FuelOverrun => "fuel_overrun",
+        .MemoryCapExceeded => "memory_cap_exceeded",
+        .StackDepthExceeded => "stack_depth_exceeded",
+        .CallDepthExceeded => "call_depth_exceeded",
+        .DisallowedHostImport => "disallowed_host_import",
+        .InvalidNumericValue => "invalid_numeric_value",
+        .InconsistentProfile => "inconsistent_profile",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasmOpBucket {
+    Control,
+    Call,
+    Memory,
+    Numeric,
+    Trap,
+}
+
+pub fn WasmOpBucket.index(bucket: WasmOpBucket) -> u64 {
+    match bucket {
+        .Control => 0u64,
+        .Call => 1u64,
+        .Memory => 2u64,
+        .Numeric => 3u64,
+        .Trap => 4u64,
+    }
+}
+
+pub fn WasmOpBucket.from_index(idx: u64) -> Option<WasmOpBucket> {
+    match idx {
+        0u64 => .Some(.Control),
+        1u64 => .Some(.Call),
+        2u64 => .Some(.Memory),
+        3u64 => .Some(.Numeric),
+        4u64 => .Some(.Trap),
+        _ => .None,
+    }
+}
+
+pub fn WasmOpBucket.label(bucket: WasmOpBucket) -> str {
+    match bucket {
+        .Control => "control",
+        .Call => "call",
+        .Memory => "memory",
+        .Numeric => "numeric",
+        .Trap => "trap",
+    }
+}
+
+pub fn WasmOpBucket.from_fuel_category(cat: FuelCategory) -> WasmOpBucket {
+    match cat {
+        .Control => .Control,
+        .Call => .Call,
+        .Memory => .Memory,
+        .Variable | .Const | .IntAlu | .FloatAlu | .Convert => .Numeric,
+    }
+}
+
+pub struct WasmFuelV2Limits {
+    pub fuel_cap: u64,
+    pub max_memory_pages: u32,
+    pub max_stack_depth: u64,
+    pub max_call_depth: u64,
+    pub max_imports: u64,
+    pub max_label_bytes: u64,
+    pub max_trace_records: u64,
+    pub allowed_host_imports: Vec<str>,
+}
+
+pub fn WasmFuelV2Limits.default() -> WasmFuelV2Limits {
+    let allowed: Vec<str> = []
+    WasmFuelV2Limits {
+        fuel_cap: DEFAULT_V2_FUEL_CAP,
+        max_memory_pages: DEFAULT_V2_MAX_MEMORY_PAGES,
+        max_stack_depth: DEFAULT_V2_MAX_STACK_DEPTH,
+        max_call_depth: DEFAULT_V2_MAX_CALL_DEPTH,
+        max_imports: DEFAULT_V2_MAX_IMPORTS,
+        max_label_bytes: DEFAULT_V2_MAX_LABEL_BYTES,
+        max_trace_records: DEFAULT_V2_MAX_TRACE_RECORDS,
+        allowed_host_imports: move allowed,
+    }
+}
+
+pub fn WasmFuelV2Limits.with_allowed_imports(allowed: Vec<str>) -> WasmFuelV2Limits {
+    let lim = WasmFuelV2Limits.default()
+    let copied: Vec<str> = Vec.with_capacity(allowed.len())
+    for i in 0u64..allowed.len() {
+        copied.push(allowed[i].clone())
+    }
+    lim.allowed_host_imports = move copied
+    move lim
+}
+
+pub fn WasmFuelV2Limits.validate(limits: WasmFuelV2Limits) -> Result<(), WasmFuelV2Error> {
+    if limits.fuel_cap == 0u64
+        || limits.max_memory_pages > SPEC_MAX_PAGES
+        || limits.max_stack_depth == 0u64
+        || limits.max_call_depth == 0u64
+        || limits.max_imports > MAX_V2_IMPORTS_HARD
+        || limits.max_label_bytes == 0u64
+        || limits.max_label_bytes > MAX_V2_LABEL_BYTES_HARD
+        || limits.max_trace_records == 0u64
+        || limits.max_trace_records > MAX_V2_TRACE_RECORDS_HARD
+    {
+        return .Err(.InvalidLimits)
+    }
+    if limits.allowed_host_imports.len() > MAX_V2_IMPORTS_HARD {
+        return .Err(.LimitExceeded)
+    }
+    for i in 0u64..limits.allowed_host_imports.len() {
+        wf2_validate_label(limits.allowed_host_imports[i], limits.max_label_bytes)?
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct WasmFuelTraceRecord {
+    pub bucket: WasmOpBucket,
+    pub count: u64,
+    pub fuel_cost: u64,
+    pub stack_depth: u64,
+    pub memory_pages: u32,
+    pub trapped: bool,
+}
+
+pub fn WasmFuelTraceRecord.new(
+    bucket: WasmOpBucket,
+    count: u64,
+    fuel_cost: u64,
+    stack_depth: u64,
+    memory_pages: u32,
+    trapped: bool,
+) -> WasmFuelTraceRecord {
+    WasmFuelTraceRecord {
+        bucket: bucket,
+        count: count,
+        fuel_cost: fuel_cost,
+        stack_depth: stack_depth,
+        memory_pages: memory_pages,
+        trapped: trapped,
+    }
+}
+
+pub struct WasmHostImportSpec {
+    pub module_name: str,
+    pub field_name: str,
+}
+
+pub fn WasmHostImportSpec.new(
+    module_name: str,
+    field_name: str,
+) -> Result<WasmHostImportSpec, WasmFuelV2Error> {
+    wf2_validate_label(module_name, MAX_V2_LABEL_BYTES_HARD)?
+    wf2_validate_label(field_name, MAX_V2_LABEL_BYTES_HARD)?
+    .Ok(WasmHostImportSpec {
+        module_name: module_name.clone(),
+        field_name: field_name.clone(),
+    })
+}
+
+pub struct WasmFuelAuditInput {
+    pub label: str,
+    pub declared_min_pages: u32,
+    pub declared_max_pages: Option<u32>,
+    pub peak_memory_pages: u32,
+    pub peak_stack_depth: u64,
+    pub peak_call_depth: u64,
+    pub fuel_consumed: u64,
+    pub exhausted: bool,
+    pub trapped: bool,
+    pub imports: Vec<WasmHostImportSpec>,
+    pub records: Vec<WasmFuelTraceRecord>,
+}
+
+pub fn WasmFuelAuditInput.from_profiled_report(
+    label: str,
+    module: ParsedModule,
+    prof: ProfiledExecReport,
+) -> Result<WasmFuelAuditInput, WasmFuelV2Error> {
+    wf2_validate_label(label, MAX_V2_LABEL_BYTES_HARD)?
+    let rep = prof.report
+    if FuelProfile.total_category_cost(prof.profile) != rep.fuel_consumed {
+        return .Err(.InconsistentProfile)
+    }
+    let (decl_min, decl_max) = match module.memory {
+        .Some(m) => (m.min_pages, m.max_pages),
+        .None => (0u32, Option.Some(0u32)),
+    }
+    let imports: Vec<WasmHostImportSpec> = Vec.with_capacity(module.imports.len())
+    for i in 0u64..module.imports.len() {
+        let imp = module.imports[i]
+        imports.push(WasmHostImportSpec.new(imp.module_name, imp.field_name)?)
+    }
+    let b_counts: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let b_fuels: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    for ci in 0u64..FUEL_CATEGORY_COUNT {
+        let cat = match FuelCategory.from_index(ci) {
+            .Some(c) => c,
+            .None => return .Err(.InconsistentProfile),
+        }
+        let bidx = WasmOpBucket.index(WasmOpBucket.from_fuel_category(cat))
+        b_counts[bidx] = wf2_checked_add(b_counts[bidx], prof.profile.category_counts[ci])?
+        b_fuels[bidx] = wf2_checked_add(b_fuels[bidx], prof.profile.category_costs[ci])?
+    }
+    let (trapped, exhausted) = match rep.trap {
+        .Some(t) => {
+            b_counts[4u64] = wf2_checked_add(b_counts[4u64], 1u64)?
+            let is_oof = match t.kind {
+                .OutOfFuel => true,
+                _ => false,
+            }
+            (true, is_oof)
+        }
+        .None => (!rep.ok, false),
+    }
+    let records: Vec<WasmFuelTraceRecord> = []
+    for bi in 0u64..WASM_FUEL_V2_BUCKET_COUNT {
+        if b_counts[bi] > 0u64 || b_fuels[bi] > 0u64 {
+            let bucket = match WasmOpBucket.from_index(bi) {
+                .Some(b) => b,
+                .None => return .Err(.InconsistentProfile),
+            }
+            records.push(WasmFuelTraceRecord {
+                bucket: bucket,
+                count: b_counts[bi],
+                fuel_cost: b_fuels[bi],
+                stack_depth: rep.max_stack_depth_reached,
+                memory_pages: rep.memory_pages,
+                trapped: bi == 4u64 && trapped,
+            })
+        }
+    }
+    .Ok(WasmFuelAuditInput {
+        label: label.clone(),
+        declared_min_pages: decl_min,
+        declared_max_pages: decl_max,
+        peak_memory_pages: rep.memory_pages,
+        peak_stack_depth: rep.max_stack_depth_reached,
+        peak_call_depth: rep.max_call_depth_reached,
+        fuel_consumed: rep.fuel_consumed,
+        exhausted: exhausted,
+        trapped: trapped,
+        imports: move imports,
+        records: move records,
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct WasmCategoryCost {
+    pub bucket: WasmOpBucket,
+    pub op_count: u64,
+    pub fuel_cost: u64,
+    pub share_bps: u64,
+}
+
+pub struct WasmFuelV2Report {
+    pub schema: str,
+    pub label: str,
+    pub passed: bool,
+    pub control_count: u64,
+    pub control_fuel: u64,
+    pub call_count: u64,
+    pub call_fuel: u64,
+    pub memory_count: u64,
+    pub memory_fuel: u64,
+    pub numeric_count: u64,
+    pub numeric_fuel: u64,
+    pub trap_count: u64,
+    pub trap_fuel: u64,
+    pub total_op_count: u64,
+    pub fuel_consumed: u64,
+    pub fuel_cap: u64,
+    pub fuel_headroom: u64,
+    pub fuel_utilization_bps: u64,
+    pub peak_stack_depth: u64,
+    pub max_stack_depth: u64,
+    pub peak_call_depth: u64,
+    pub max_call_depth: u64,
+    pub declared_min_pages: u32,
+    pub peak_memory_pages: u32,
+    pub peak_memory_bytes: u64,
+    pub max_memory_pages: u32,
+    pub max_memory_bytes: u64,
+    pub memory_headroom_pages: u32,
+    pub import_count: u64,
+    pub checked_imports: Vec<str>,
+    pub categories: Vec<WasmCategoryCost>,
+    pub trapped: bool,
+    pub exhausted: bool,
+    pub digest_sha256: str,
+    pub digest_fnv1a64: u64,
+}
+
+priv fn wf2_checked_add(a: u64, b: u64) -> Result<u64, WasmFuelV2Error> {
+    if b > WF2_MAX_U64 - a {
+        return .Err(.InvalidNumericValue)
+    }
+    .Ok(a + b)
+}
+
+priv fn wf2_ratio_bps(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 || part == 0u64 {
+        return 0u64
+    }
+    if part >= whole {
+        return 10000u64
+    }
+    if part <= WF2_MAX_U64 / 10000u64 {
+        return (part * 10000u64) / whole
+    }
+    let d = whole / 10000u64
+    if d == 0u64 {
+        return 0u64
+    }
+    let v = part / d
+    if v > 10000u64 { 10000u64 } else { v }
+}
+
+priv fn wf2_is_ctrl(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+priv fn wf2_is_c1_ctrl(s: str, i: u64) -> bool {
+    i + 1u64 < s.len() && s.byte(i) == 0xc2u8 && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8
+}
+
+priv fn wf2_match_prefix_ci(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if pos > s.len() || plen > s.len() - pos {
+        return false
+    }
+    for k in 0u64..plen {
+        let a = s.byte(pos + k)
+        let b = prefix.byte(k)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wf2_has_host_path(s: str) -> bool {
+    let n = s.len()
+    for pos in 0u64..n {
+        if pos > 0u64 && !is_path_boundary(s.byte(pos - 1u64)) {
+            continue
+        }
+        if match_prefix_at(s, pos, "/Users/")
+            || match_prefix_at(s, pos, "/home/")
+            || match_prefix_at(s, pos, "/tmp/")
+            || match_prefix_at(s, pos, "/var/")
+            || match_prefix_at(s, pos, "/private/")
+            || match_prefix_at(s, pos, "/etc/")
+            || match_prefix_at(s, pos, "/opt/")
+            || match_prefix_at(s, pos, "/root/")
+            || match_prefix_at(s, pos, "/Volumes/")
+            || match_prefix_at(s, pos, "~/")
+            || wf2_match_prefix_ci(s, pos, "file://")
+        {
+            return true
+        }
+        if pos + 3u64 < n && is_ascii_alpha(s.byte(pos)) && s.byte(pos + 1u64) == 58u8 {
+            let sep = s.byte(pos + 2u64)
+            let next = s.byte(pos + 3u64)
+            if (sep == 92u8 || sep == 47u8) && !is_path_stop(next) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn wf2_validate_label(s: str, max_bytes: u64) -> Result<(), WasmFuelV2Error> {
+    let n = s.len()
+    if n == 0u64 {
+        return .Err(.InvalidLabel)
+    }
+    if n > max_bytes {
+        return .Err(.LimitExceeded)
+    }
+    for i in 0u64..n {
+        if wf2_is_c1_ctrl(s, i) || wf2_is_ctrl(s.byte(i)) {
+            return .Err(.ControlByte)
+        }
+    }
+    if wf2_has_host_path(s) {
+        return .Err(.HostPathForbidden)
+    }
+    .Ok(())
+}
+
+priv fn wf2_is_lower_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wf2_join_import(module_name: str, field_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(module_name.len() + 1u64 + field_name.len())
+    out.push_str(module_name)
+    out.push_byte(46u8)
+    out.push_str(field_name)
+    bytes_to_str_lossy(out)
+}
+
+priv fn wf2_str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+priv fn wf2_sift_down_str(mut arr: Vec<str>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl {
+            break
+        }
+        let swap_idx = root
+        if wf2_str_lt(arr[swap_idx], arr[left]) {
+            swap_idx = left
+        }
+        let right = left + 1u64
+        if right < end_excl && wf2_str_lt(arr[swap_idx], arr[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp = arr[root].clone()
+        arr[root] = arr[swap_idx].clone()
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn wf2_sort_str(mut arr: Vec<str>) {
+    let n = arr.len()
+    if n < 2u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        wf2_sift_down_str(mut arr, i, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64].clone()
+        arr[0u64] = arr[end_excl].clone()
+        arr[end_excl] = tmp
+        wf2_sift_down_str(mut arr, 0u64, end_excl)
+    }
+}
+
+priv fn wf2_is_import_allowed(name: str, allowlist: [str]) -> bool {
+    for i in 0u64..allowlist.len() {
+        if str_eq(name, allowlist[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wf2_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn wf2_push_lp_str(mut buf: Vec<u8>, s: str) {
+    wf2_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+@overflow(wrap)
+priv fn wf2_fnv1a64_bytes(data: [u8]) -> u64 {
+    let h = WF2_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= WF2_FNV64_PRIME
+    }
+    h
+}
+
+priv fn wf2_push_json_str_strict(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22u8)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if wf2_is_c1_ctrl(s, i) {
+            out.push_str("\\u00")
+            out.push_hex(s.byte(i + 1u64).to_u64(), 2u64, .Lower)
+            i += 2u64
+            continue
+        }
+        let b = s.byte(i)
+        if b == 0x22u8 {
+            out.push_str("\\\"")
+        } else if b == 0x5cu8 {
+            out.push_str("\\\\")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b == 0x0au8 {
+            out.push_str("\\n")
+        } else if b == 0x0du8 {
+            out.push_str("\\r")
+        } else if b == 0x09u8 {
+            out.push_str("\\t")
+        } else if wf2_is_ctrl(b) {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(0x22u8)
+}
+
+priv fn wf2_canonical_bytes(
+    label: str,
+    passed: bool,
+    categories: [WasmCategoryCost],
+    total_op_count: u64,
+    fuel_consumed: u64,
+    fuel_cap: u64,
+    fuel_headroom: u64,
+    fuel_utilization_bps: u64,
+    peak_stack_depth: u64,
+    max_stack_depth: u64,
+    peak_call_depth: u64,
+    max_call_depth: u64,
+    declared_min_pages: u32,
+    peak_memory_pages: u32,
+    peak_memory_bytes: u64,
+    max_memory_pages: u32,
+    max_memory_bytes: u64,
+    memory_headroom_pages: u32,
+    checked_imports: [str],
+    trapped: bool,
+    exhausted: bool,
+) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    wf2_push_lp_str(mut buf, WASM_FUEL_V2_SCHEMA_VERSION)
+    wf2_push_lp_str(mut buf, label)
+    buf.push(if passed { 1u8 } else { 0u8 })
+    wf2_push_u64_be(mut buf, categories.len())
+    for i in 0u64..categories.len() {
+        let c = categories[i]
+        wf2_push_lp_str(mut buf, WasmOpBucket.label(c.bucket))
+        wf2_push_u64_be(mut buf, c.op_count)
+        wf2_push_u64_be(mut buf, c.fuel_cost)
+        wf2_push_u64_be(mut buf, c.share_bps)
+    }
+    wf2_push_u64_be(mut buf, total_op_count)
+    wf2_push_u64_be(mut buf, fuel_consumed)
+    wf2_push_u64_be(mut buf, fuel_cap)
+    wf2_push_u64_be(mut buf, fuel_headroom)
+    wf2_push_u64_be(mut buf, fuel_utilization_bps)
+    wf2_push_u64_be(mut buf, peak_stack_depth)
+    wf2_push_u64_be(mut buf, max_stack_depth)
+    wf2_push_u64_be(mut buf, peak_call_depth)
+    wf2_push_u64_be(mut buf, max_call_depth)
+    wf2_push_u64_be(mut buf, declared_min_pages.to_u64())
+    wf2_push_u64_be(mut buf, peak_memory_pages.to_u64())
+    wf2_push_u64_be(mut buf, peak_memory_bytes)
+    wf2_push_u64_be(mut buf, max_memory_pages.to_u64())
+    wf2_push_u64_be(mut buf, max_memory_bytes)
+    wf2_push_u64_be(mut buf, memory_headroom_pages.to_u64())
+    wf2_push_u64_be(mut buf, checked_imports.len())
+    for i in 0u64..checked_imports.len() {
+        wf2_push_lp_str(mut buf, checked_imports[i])
+    }
+    buf.push(if trapped { 1u8 } else { 0u8 })
+    buf.push(if exhausted { 1u8 } else { 0u8 })
+    move buf
+}
+
+pub fn audit_wasm_fuel_v2(
+    input: WasmFuelAuditInput,
+    limits: WasmFuelV2Limits,
+) -> Result<WasmFuelV2Report, WasmFuelV2Error> {
+    WasmFuelV2Limits.validate(limits)?
+    wf2_validate_label(input.label, limits.max_label_bytes)?
+    if input.records.len() == 0u64 {
+        return .Err(.EmptyInput)
+    }
+    if input.records.len() > limits.max_trace_records || input.imports.len() > limits.max_imports {
+        return .Err(.LimitExceeded)
+    }
+    if input.declared_min_pages > SPEC_MAX_PAGES {
+        return .Err(.MemoryCapExceeded)
+    }
+    match input.declared_max_pages {
+        .Some(dm) => {
+            if dm < input.declared_min_pages {
+                return .Err(.InvalidNumericValue)
+            }
+            if dm > limits.max_memory_pages || dm > SPEC_MAX_PAGES {
+                return .Err(.MemoryCapExceeded)
+            }
+        }
+        .None => {}
+    }
+
+    let checked_imports: Vec<str> = Vec.with_capacity(input.imports.len())
+    for i in 0u64..input.imports.len() {
+        let imp = input.imports[i]
+        wf2_validate_label(imp.module_name, limits.max_label_bytes)?
+        wf2_validate_label(imp.field_name, limits.max_label_bytes)?
+        let qualified = wf2_join_import(imp.module_name, imp.field_name)
+        wf2_validate_label(qualified, limits.max_label_bytes)?
+        if !wf2_is_import_allowed(qualified, limits.allowed_host_imports) {
+            return .Err(.DisallowedHostImport)
+        }
+        checked_imports.push(qualified)
+    }
+    wf2_sort_str(mut checked_imports)
+
+    let b_counts: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let b_fuels: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let total_op_count = 0u64
+    let total_record_fuel = 0u64
+    let peak_stack_depth = input.peak_stack_depth
+    let peak_memory_pages = if input.peak_memory_pages > input.declared_min_pages {
+        input.peak_memory_pages
+    } else {
+        input.declared_min_pages
+    }
+    let trapped = input.trapped
+
+    for i in 0u64..input.records.len() {
+        let rec = input.records[i]
+        let bidx = WasmOpBucket.index(rec.bucket)
+        b_counts[bidx] = wf2_checked_add(b_counts[bidx], rec.count)?
+        b_fuels[bidx] = wf2_checked_add(b_fuels[bidx], rec.fuel_cost)?
+        total_op_count = wf2_checked_add(total_op_count, rec.count)?
+        total_record_fuel = wf2_checked_add(total_record_fuel, rec.fuel_cost)?
+        if rec.stack_depth > peak_stack_depth {
+            peak_stack_depth = rec.stack_depth
+        }
+        if rec.memory_pages > peak_memory_pages {
+            peak_memory_pages = rec.memory_pages
+        }
+        if rec.trapped {
+            trapped = true
+        }
+    }
+
+    if total_record_fuel != input.fuel_consumed {
+        return .Err(.InconsistentProfile)
+    }
+    if input.exhausted || input.fuel_consumed > limits.fuel_cap {
+        return .Err(.FuelOverrun)
+    }
+    if peak_memory_pages > limits.max_memory_pages {
+        return .Err(.MemoryCapExceeded)
+    }
+    match input.declared_max_pages {
+        .Some(dm) => {
+            if peak_memory_pages > dm {
+                return .Err(.MemoryCapExceeded)
+            }
+        }
+        .None => {}
+    }
+    if peak_stack_depth > limits.max_stack_depth {
+        return .Err(.StackDepthExceeded)
+    }
+    if input.peak_call_depth > limits.max_call_depth {
+        return .Err(.CallDepthExceeded)
+    }
+
+    let fuel_headroom = limits.fuel_cap - input.fuel_consumed
+    let fuel_utilization_bps = wf2_ratio_bps(input.fuel_consumed, limits.fuel_cap)
+    let peak_memory_bytes = peak_memory_pages.to_u64() * WASM_PAGE_SIZE
+    let max_memory_bytes = limits.max_memory_pages.to_u64() * WASM_PAGE_SIZE
+    let memory_headroom_pages = limits.max_memory_pages - peak_memory_pages
+
+    let categories: Vec<WasmCategoryCost> = Vec.with_capacity(WASM_FUEL_V2_BUCKET_COUNT)
+    for bi in 0u64..WASM_FUEL_V2_BUCKET_COUNT {
+        let bucket = match WasmOpBucket.from_index(bi) {
+            .Some(b) => b,
+            .None => return .Err(.InconsistentProfile),
+        }
+        categories.push(WasmCategoryCost {
+            bucket: bucket,
+            op_count: b_counts[bi],
+            fuel_cost: b_fuels[bi],
+            share_bps: wf2_ratio_bps(b_fuels[bi], input.fuel_consumed),
+        })
+    }
+
+    let passed = !trapped && b_counts[4u64] == 0u64
+    let canon = wf2_canonical_bytes(
+        input.label,
+        passed,
+        categories,
+        total_op_count,
+        input.fuel_consumed,
+        limits.fuel_cap,
+        fuel_headroom,
+        fuel_utilization_bps,
+        peak_stack_depth,
+        limits.max_stack_depth,
+        input.peak_call_depth,
+        limits.max_call_depth,
+        input.declared_min_pages,
+        peak_memory_pages,
+        peak_memory_bytes,
+        limits.max_memory_pages,
+        max_memory_bytes,
+        memory_headroom_pages,
+        checked_imports,
+        trapped,
+        false,
+    )
+    let digest_sha256 = std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(canon)))
+    let digest_fnv1a64 = wf2_fnv1a64_bytes(canon)
+
+    .Ok(WasmFuelV2Report {
+        schema: WASM_FUEL_V2_SCHEMA_VERSION,
+        label: input.label.clone(),
+        passed: passed,
+        control_count: b_counts[0u64],
+        control_fuel: b_fuels[0u64],
+        call_count: b_counts[1u64],
+        call_fuel: b_fuels[1u64],
+        memory_count: b_counts[2u64],
+        memory_fuel: b_fuels[2u64],
+        numeric_count: b_counts[3u64],
+        numeric_fuel: b_fuels[3u64],
+        trap_count: b_counts[4u64],
+        trap_fuel: b_fuels[4u64],
+        total_op_count: total_op_count,
+        fuel_consumed: input.fuel_consumed,
+        fuel_cap: limits.fuel_cap,
+        fuel_headroom: fuel_headroom,
+        fuel_utilization_bps: fuel_utilization_bps,
+        peak_stack_depth: peak_stack_depth,
+        max_stack_depth: limits.max_stack_depth,
+        peak_call_depth: input.peak_call_depth,
+        max_call_depth: limits.max_call_depth,
+        declared_min_pages: input.declared_min_pages,
+        peak_memory_pages: peak_memory_pages,
+        peak_memory_bytes: peak_memory_bytes,
+        max_memory_pages: limits.max_memory_pages,
+        max_memory_bytes: max_memory_bytes,
+        memory_headroom_pages: memory_headroom_pages,
+        import_count: checked_imports.len(),
+        checked_imports: move checked_imports,
+        categories: move categories,
+        trapped: trapped,
+        exhausted: false,
+        digest_sha256: digest_sha256,
+        digest_fnv1a64: digest_fnv1a64,
+    })
+}
+
+priv fn wf2_validate_report_for_json(report: WasmFuelV2Report) -> Result<(), WasmFuelV2Error> {
+    if !str_eq(report.schema, WASM_FUEL_V2_SCHEMA_VERSION) {
+        return .Err(.InvalidLabel)
+    }
+    if !wf2_is_lower_hex64(report.digest_sha256) {
+        return .Err(.InvalidDigest)
+    }
+    wf2_validate_label(report.label, MAX_V2_LABEL_BYTES_HARD)?
+    if report.checked_imports.len() > MAX_V2_IMPORTS_HARD {
+        return .Err(.LimitExceeded)
+    }
+    if report.categories.len() != WASM_FUEL_V2_BUCKET_COUNT {
+        return .Err(.InconsistentProfile)
+    }
+    if report.exhausted || report.fuel_consumed > report.fuel_cap {
+        return .Err(.FuelOverrun)
+    }
+    if report.peak_memory_pages > report.max_memory_pages {
+        return .Err(.MemoryCapExceeded)
+    }
+    if report.peak_stack_depth > report.max_stack_depth {
+        return .Err(.StackDepthExceeded)
+    }
+    if report.peak_call_depth > report.max_call_depth {
+        return .Err(.CallDepthExceeded)
+    }
+    for i in 0u64..report.checked_imports.len() {
+        wf2_validate_label(report.checked_imports[i], MAX_V2_LABEL_BYTES_HARD)?
+    }
+    .Ok(())
+}
+
+pub fn render_wasm_fuel_v2_receipt_json(report: WasmFuelV2Report) -> Result<str, WasmFuelV2Error> {
+    wf2_validate_report_for_json(report)?
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"schema\":")
+    wf2_push_json_str_strict(mut out, report.schema)
+    out.push_str(",\"label\":")
+    wf2_push_json_str_strict(mut out, report.label)
+    out.push_str(",\"digest_sha256\":")
+    wf2_push_json_str_strict(mut out, report.digest_sha256)
+    out.push_str(",\"digest_fnv1a64\":")
+    wf2_push_json_str_strict(mut out, u64_hex_lower(report.digest_fnv1a64))
+    out.push_str(",\"passed\":")
+    out.push_str(if report.passed { "true" } else { "false" })
+    out.push_str(",\"trapped\":")
+    out.push_str(if report.trapped { "true" } else { "false" })
+    out.push_str(",\"exhausted\":")
+    out.push_str(if report.exhausted { "true" } else { "false" })
+    out.push_str(",\"total_op_count\":")
+    push_u64_dec(mut out, report.total_op_count)
+    out.push_str(",\"fuel_consumed\":")
+    push_u64_dec(mut out, report.fuel_consumed)
+    out.push_str(",\"fuel_cap\":")
+    push_u64_dec(mut out, report.fuel_cap)
+    out.push_str(",\"fuel_headroom\":")
+    push_u64_dec(mut out, report.fuel_headroom)
+    out.push_str(",\"fuel_utilization_bps\":")
+    push_u64_dec(mut out, report.fuel_utilization_bps)
+    out.push_str(",\"peak_stack_depth\":")
+    push_u64_dec(mut out, report.peak_stack_depth)
+    out.push_str(",\"max_stack_depth\":")
+    push_u64_dec(mut out, report.max_stack_depth)
+    out.push_str(",\"peak_call_depth\":")
+    push_u64_dec(mut out, report.peak_call_depth)
+    out.push_str(",\"max_call_depth\":")
+    push_u64_dec(mut out, report.max_call_depth)
+    out.push_str(",\"declared_min_pages\":")
+    push_u64_dec(mut out, report.declared_min_pages.to_u64())
+    out.push_str(",\"peak_memory_pages\":")
+    push_u64_dec(mut out, report.peak_memory_pages.to_u64())
+    out.push_str(",\"peak_memory_bytes\":")
+    push_u64_dec(mut out, report.peak_memory_bytes)
+    out.push_str(",\"max_memory_pages\":")
+    push_u64_dec(mut out, report.max_memory_pages.to_u64())
+    out.push_str(",\"max_memory_bytes\":")
+    push_u64_dec(mut out, report.max_memory_bytes)
+    out.push_str(",\"memory_headroom_pages\":")
+    push_u64_dec(mut out, report.memory_headroom_pages.to_u64())
+    out.push_str(",\"import_count\":")
+    push_u64_dec(mut out, report.import_count)
+    out.push_str(",\"checked_imports\":[")
+    for i in 0u64..report.checked_imports.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        wf2_push_json_str_strict(mut out, report.checked_imports[i])
+    }
+    out.push_str("],\"categories\":[")
+    for i in 0u64..report.categories.len() {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        let c = report.categories[i]
+        out.push_str("{\"bucket\":")
+        wf2_push_json_str_strict(mut out, WasmOpBucket.label(c.bucket))
+        out.push_str(",\"op_count\":")
+        push_u64_dec(mut out, c.op_count)
+        out.push_str(",\"fuel_cost\":")
+        push_u64_dec(mut out, c.fuel_cost)
+        out.push_str(",\"share_bps\":")
+        push_u64_dec(mut out, c.share_bps)
+        out.push_byte(0x7du8)
+    }
+    out.push_str("]}")
+    .Ok(bytes_to_str_lossy(out))
+}
