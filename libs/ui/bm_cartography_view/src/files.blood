@@ -1,0 +1,175 @@
+namespace bm_cartography_view
+
+@derive(std.Json)
+pub struct LocalFile {
+    pub name:str
+    pub bytes:u64
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub token:u64
+    pub batch:u32
+    pub index:u64
+    pub address:str
+    pub start:u64
+    pub length:u64
+    pub whole:u64
+}
+
+@derive(Copy,Eq)
+enum Part {Prefix,Metadata,Feature,Leaf,Cell,Stored,Payload}
+
+struct Pending {
+    job:Request
+    part:Part
+    tile:bm_map_tiles.TileCoord
+}
+
+struct Reads {
+    serial:u32=0
+    key:u32=0
+    live:Option<bm_tile_source.Origin>=.None
+    replacement:Option<bm_tile_source.Origin>=.None
+    plan:Option<bm_tile_source.Origin>=.None
+    directory:Option<bm_tile_source.Directory>=.None
+    pending:Option<Pending>=.None
+    image:Option<Bitmap>=.None
+    visible:Vec<bm_map_tiles.TileCoord>=[]
+    next:u64=0
+    export:Option<Product>=.None
+    selected:bm_map_tiles.TileCoord=bm_map_tiles.TileCoord {x:0,y:0,z:0}
+    features:Vec<bm_cartography.Feature>=[]
+    visited:Option<bm_cartography.Frame>=.None
+}
+
+fn Reads.reset(mut r:Reads) {
+    r.pending=.None
+    r.image=.None
+    r.directory=.None
+    r.replacement=.None
+    r.plan=.None
+    r.export=.None
+    r.visited=.None
+    r.next=0
+    r.visible.clear()
+    r.features.clear()
+}
+
+fn Reads.batch(mut r:Reads)->u32 {
+    r.key=r.key.wrapping_add(1)
+    if r.key==0 {r.key=1}
+    r.key
+}
+
+fn request_for(serial:u32,origin:bm_tile_source.Origin,part:Part,c:bm_map_tiles.TileCoord,span:bm_map_tiles.ByteRange)->Pending {
+    let batch=origin.batch
+    let token=(batch.to_u64()<<32u64)|serial.to_u64()
+    let whole=if part==.Prefix && origin.address!="" {bm_tile_source.WHOLE_BYTES} else {0u64}
+    let job=Request {token,batch,index:origin.index,address:origin.address.clone(),
+        start:span.offset,length:span.length,whole}
+    Pending {job:move job,part,tile:c}
+}
+
+fn Reads.order(mut r:Reads,part:Part,span:bm_map_tiles.ByteRange,c:bm_map_tiles.TileCoord=bm_map_tiles.TileCoord {x:0,y:0,z:0}) {
+    r.serial=r.serial.wrapping_add(1)
+    if r.serial==0 {r.serial=1}
+    if part==.Feature {
+        if r.plan is .Some(a) {r.pending=.Some(request_for(r.serial,a,part,c,span))}
+    } else if part==.Prefix || part==.Metadata {
+        if r.replacement is .Some(a) {r.pending=.Some(request_for(r.serial,a,part,c,span))}
+    } else if r.live is .Some(a) {r.pending=.Some(request_for(r.serial,a,part,c,span))}
+}
+
+fn Reads.start(mut r:Reads) {
+    if r.replacement is .Some(a) {
+        let length=if a.size==0 {bm_tile_source.ROOT_BYTES} else {std.num.min(a.size,bm_tile_source.ROOT_BYTES)}
+        r.order(.Prefix,bm_map_tiles.ByteRange {offset:0,length})
+    } else if r.plan is .Some(a) {
+        let n=a.size
+        r.order(.Feature,bm_map_tiles.ByteRange {offset:0,length:n})
+    }
+}
+
+pub fn Studio.keep(s:Studio,batch:u32)->bool {
+    if s.reads.live is .Some(x) && x.batch==batch {return true}
+    if s.reads.replacement is .Some(x) && x.batch==batch {return true}
+    if s.reads.plan is .Some(x) && x.batch==batch {return true}
+    false
+}
+
+pub fn Studio.waiting(s:Studio,token:u64)->bool {s.reads.pending is .Some(x) && x.job.token==token}
+
+pub fn Studio.request(s:Studio)->Option<Request> {
+    let .Some(x)=s.reads.pending else {return .None}
+    let j=x.job
+    .Some(Request {token:j.token,batch:j.batch,index:j.index,address:j.address.clone(),start:j.start,length:j.length,whole:j.whole})
+}
+
+pub fn Studio.busy(s:Studio)->bool {s.reads.pending.is_some() || s.reads.image.is_some() || s.pending}
+
+pub fn Studio.file_error(mut s:Studio,note:str) {s.warn(note)}
+
+fn Studio.begin_file(mut s:Studio,plan:bool) {
+    if !plan && s.menu!=.Replace {
+        for sheet in s.sheets {if sheet.id==LOCAL {s.show(.Replace);return}}
+    }
+    s.opening=true
+    s.importing=plan
+}
+
+pub fn Studio.open_file(mut s:Studio)->bool {std.mem.replace(mut s.opening,false)}
+
+pub fn Studio.open_remote(mut s:Studio,url:str)->bool {
+    let id=s.reads.batch()
+    let .Ok(origin)=try bm_tile_source.Origin.remote(id,url.trim()) else {
+        s.warn("Use HTTPS or HTTP on localhost, without credentials or fragments.")
+        return false
+    }
+    s.reads.reset()
+    s.reads.replacement=.Some(move origin)
+    s.reads.start()
+    s.show(.None)
+    s.pending=false
+    s.deferred=""
+    s.note="Reading archive header…"
+    true
+}
+
+fn Studio.open_url(mut s:Studio) {
+    let url=s.input.clone()
+    let _=s.open_remote(url)
+}
+
+/// Adopt a local file or a group of two files. The archive and the plan
+/// are distinct jobs. Keep the previous source until metadata validates.
+pub fn Studio.local(mut s:Studio,files:[LocalFile])->u32 {
+    s.opening=false
+    if files.len<1 || files.len>2 {s.warn("Choose one PMTiles file and an optional GeoJSON plan.");return 0}
+    let id=s.reads.batch()
+    let a:Option<bm_tile_source.Origin>=.None
+    let p:Option<bm_tile_source.Origin>=.None
+    for i in 0u64..files.len {
+        let item=files[i]
+        let name=item.name.lower()
+        let .Ok(origin)=try bm_tile_source.Origin.local(id,i,item.bytes) else {s.warn("Choose a nonempty file.");return 0}
+        if name.ends_with(".geojson") || name.ends_with(".json") || (s.importing && files.len==1 && !name.ends_with(".pmtiles")) {
+            if p.is_some() || item.bytes>4194304 {s.warn("Choose one GeoJSON file up to 4 MiB.");return 0}
+            p=.Some(move origin)
+        } else {
+            if a.is_some() || item.bytes<127 {s.warn("Choose one valid PMTiles archive.");return 0}
+            a=.Some(move origin)
+        }
+    }
+    if s.tour.active() {s.end_tour(false)}
+    s.reads.reset()
+    s.importing=false
+    let replacing=a.is_some()
+    if replacing {s.pending=false;s.deferred="";s.ready_tour=false}
+    s.reads.replacement=move a
+    s.reads.plan=move p
+    s.reads.start()
+    s.show(.None)
+    s.note=if replacing {"Reading archive header…"} else {"Opening GeoJSON…"}
+    id
+}

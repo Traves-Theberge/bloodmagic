@@ -1,6 +1,6 @@
 # Package catalog
 
-456 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+460 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -291,7 +291,7 @@
 
 ## Interface
 
-90 packages in `libs/ui`: components, editors, charts and complete workspaces.
+91 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -386,6 +386,7 @@
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
 | [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_coast_view`](libs/ui/bm_coast_view/) | Experimental | Coastal relief, linked profiles and satellite comparisons in plan and 3D |
+| [`bm_cartography_view`](libs/ui/bm_cartography_view/) | Experimental | Interactive streets, regional survey plans, tile inspection and guided tours |
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
@@ -410,7 +411,7 @@
 
 ## Graphics
 
-77 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+78 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -461,6 +462,7 @@
 | [`bm_procedural_tex`](libs/gpu/bm_procedural_tex/) | Experimental | Procedural texture baker |
 | [`bm_looks`](libs/gpu/bm_looks/) | Experimental | HDR, ASCII, dither, CRT and LED looks |
 | [`bm_postfx`](libs/gpu/bm_postfx/) | Experimental | Bloom, tone mapping, grading and film effects |
+| [`bm_grade`](libs/gpu/bm_grade/) | Experimental | A colour grade from scene light to a film print, with its shader and CDL files |
 | [`bm_color_lut`](libs/gpu/bm_color_lut/) | Experimental | Color lookup tables and CDL grading |
 | [`bm_compositor_nodes`](libs/gpu/bm_compositor_nodes/) | Experimental | Node compositor with keying and mattes |
 | [`bm_video_surface`](libs/gpu/bm_video_surface/) | Core | Video color conversion and multiview |
@@ -567,13 +569,15 @@
 
 ## Maps
 
-28 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+30 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
 | [`bm_geo`](libs/maps/bm_geo/) | Core | Datums, projections, geoid heights and LAS records |
 | [`bm_exoplanets`](libs/maps/bm_exoplanets/) | Experimental | Import planet catalogs, transform sky coordinates and solve Kepler orbits |
 | [`bm_coast`](libs/maps/bm_coast/) | Experimental | Metric DEMs, survey sections and registered optical bands |
+| [`bm_tile_source`](libs/maps/bm_tile_source/) | Experimental | Bounded PMTiles reads, tile addresses, metadata and exact byte exports |
+| [`bm_cartography`](libs/maps/bm_cartography/) | Experimental | Vector and raster maps, walking routes, WGS 84 measurements and GeoJSON editing |
 | [`bm_globe`](libs/maps/bm_globe/) | Experimental | Rolled orthographic cameras, gazetteers, ETOPO heights and great-circle sections |
 | [`bm_map_tiles`](libs/maps/bm_map_tiles/) | Experimental | PMTiles archives, tile math and caching |
 | [`bm_map_vector`](libs/maps/bm_map_vector/) | Experimental | Vector tiles and street routing |

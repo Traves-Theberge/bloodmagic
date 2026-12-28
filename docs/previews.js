@@ -436,53 +436,6 @@ export function drawDiagram(ctx, id, width, height, c, t, modules = "", ready) {
     wing(42,0,18,24,10.2);
     edge([[27,4,0],[27,4,4],[33,4,4],[33,4,0]],accent,1.4);
     deck(outline,0,accent);
-  } else if (id === "film_render") {
-    pane(6, 8, 224, 92, "NLE TIMELINE");
-    const clips = [
-      ["V2", [[34, 58, accent], [108, 72, accent2], [186, 36, ok]]],
-      ["V1", [[26, 94, accent2], [126, 96, text]]],
-      ["FX", [[52, 66, ok], [134, 54, fault]]],
-      ["A1", [[26, 196, muted]]]
-    ];
-    clips.forEach(([tag, segs], r) => {
-      const y = 41 + r * 14;
-      label(tag, 12, y + 4, muted, 9);
-      rect(26, y, 196, 9, bg);
-      for (const [x, w, ink] of segs) rect(x, y + 1, w, 7, ink);
-    });
-    const ph = 26 + ((t * 34) % 196);
-    rect(ph, 36, 1.5, 60, accent);
-    rect(ph - 3, 34, 7, 4, accent);
-    pane(6, 106, 224, 60, "SPRING EASING");
-    const sp = [];
-    for (let i = 0; i <= 48; i++) {
-      const u = i / 48;
-      const v = 1 - Math.exp(-4.2 * u) * Math.cos(15 * u);
-      sp.push([16 + u * 202, 158 - v * 20]);
-    }
-    path([[16, 138], [218, 138]], ok + "88", 1);
-    path(sp, accent2, 1.6);
-    const su = (t * 0.45) % 1;
-    const sv = 1 - Math.exp(-4.2 * su) * Math.cos(15 * su);
-    rect(14 + su * 202, 156 - sv * 20, 5, 5, accent);
-    pane(238, 8, 156, 158, "SDF FRAME");
-    const cx = 316, cy = 96;
-    const shift = 16 * Math.sin(t * 1.1);
-    for (let k = 0; k < 6; k++) {
-      const r = 14 + k * 9;
-      ctx.beginPath();
-      for (let i = 0; i <= 48; i++) {
-        const a = (i / 48) * TAU;
-        const morph = 1 + 0.14 * Math.cos(4 * a + t) + 0.08 * Math.sin(2 * a - t * 1.4);
-        ctx.lineTo(cx + shift * 0.25 + Math.cos(a) * r * morph, cy + Math.sin(a) * r * 0.85 * morph);
-      }
-      ctx.closePath();
-      ctx.strokeStyle = k === 0 ? accent : (k === 2 ? ok : (k % 2 ? accent2 : muted));
-      ctx.lineWidth = k === 0 ? 1.8 : 1;
-      ctx.stroke();
-    }
-    panel(cx - 18 - shift * 0.35, cy - 12, 24, 24, bg + "aa", text);
-    label("SDF · 24 FPS", 250, 154, muted, 9);
   } else if (id === "audio_master") {
     pane(6, 8, 250, 82, "STEREO WAVEFORM");
     const px = 16 + ((t * 44) % 230);

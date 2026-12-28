@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+namespace grading_room
+
+// The studio: the cut, the grade under the hand, the stills and what the page is doing.
+
+const TAB: u32 = 1u32
+const EXPORT: u32 = 2u32
+const DIAL: u32 = 3u32
+const WHEEL: u32 = 4u32
+const KNOT: u32 = 5u32
+const CHANNEL: u32 = 6u32
+const PLAY: u32 = 7u32
+const SHOT: u32 = 8u32
+const TRIM: u32 = 9u32
+const TIME: u32 = 10u32
+const VERSION: u32 = 11u32
+const SPLIT: u32 = 12u32
+const AGAINST: u32 = 13u32
+const GRAB: u32 = 14u32
+const STILL: u32 = 15u32
+const PICTURE: u32 = 16u32
+const KEY_ON: u32 = 17u32
+const MATTE: u32 = 18u32
+const PRINT_ON: u32 = 19u32
+const RESET: u32 = 20u32
+const SCOPE: u32 = 21u32
+const SEND: u32 = 22u32
+const OPEN: u32 = 23u32
+const TAKE: u32 = 24u32
+const PICK: u32 = 25u32
+const PLAIN: u32 = 26u32
+
+const TABS: [str; 5] = ["Primary", "Curves", "Qualifier", "Film", "Stills"]
+/// The same names on a phone.
+const SHORT: [str; 5] = ["Wheels", "Curves", "Key", "Film", "Stills"]
+const LETTERS: [str; 4] = ["A", "B", "C", "D"]
+const SCOPES: [str; 3] = ["Waveform", "Parade", "Vectorscope"]
+
+/// What the other side of the split shows.
+@derive(Copy, Eq)
+enum Against { Plain, Version(u64), Still }
+
+/// Why the picture is being read back from the GPU.
+@derive(Copy, Eq)
+enum Capture { None, Picture, Still, Colour }
+
+/// A kept frame with the grade it had.
+struct Still { name: str, grade: bm_grade.Grade, pixels: Vec<u8> }
+
+const STILL_W: u64 = 956u64
+const STILL_H: u64 = 400u64
+const STILLS: u64 = 6u64
+
+pub struct Download { name: str, data: Vec<u8> }
+
+pub struct Studio {
+    priv board: bm_surface.Board
+    priv w: f64
+    priv h: f64
+    priv tab: u64 = 0u64
+    priv clips: Vec<Clip>
+    /// The playhead in frames of the cut.
+    priv head: f64 = 0.0
+    priv playing: bool = true
+    priv channel: u64 = 0u64
+    priv split: bool = false
+    priv wipe: f64 = 0.5
+    /// The whole picture without a grade or a print.
+    priv plain: bool = false
+    priv against: Against = .Plain
+    priv matte: bool = false
+    priv picking: bool = false
+    priv spot: [f64; 2] = [0.5, 0.5]
+    priv stills: Vec<Still> = []
+    /// The still in use, by index.
+    priv kept: u64 = 0u64
+    priv shown: u64 = 0u64
+    priv own: Option<Own> = .None
+    priv capture: Capture = .None
+    priv stage: Stage
+    priv soft: Soft
+    // Input
+    priv hover: Option<bm_folio.Point> = .None
+    priv held: Option<bm_surface.Target> = .None
+    priv last: bm_folio.Point
+    /// Part of a frame that a drag on an edge has moved but not yet trimmed.
+    priv spare: f64 = 0.0
+    priv focus: Option<(u32, u64)> = .None
+    priv spoken: str = ""
+    priv message: str = ""
+    priv dirty: bool = true
+    priv asking: bool = false
+    priv download: Option<Download> = .None
+    priv seconds: f64 = 0.0
+    priv quiet: bool = false
+}
+
+/// Fonts are the heading, body and mono files, in that order.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len < 3u64 { return .None }
+    let .Some(c) = bm_folio.Canvas.new(w, h) else { return .None }
+    let fonts = try { bm_folio.Type.from_files(files[0], files[1], files[2])? } catch { _ => return .None }
+    .Some(Studio { board: bm_surface.Board.new(move c, move fonts, density), w: w.to_f64() / density, h: h.to_f64() / density,
+        clips: cut(), stage: Stage {}, soft: Soft {}, last: bm_folio.pt(0.0, 0.0) })
+}
+
+fn Studio.frame_now(s: Studio) -> u64 { s.head.floor().to_u64() }
+
+/// Index of the shot under the playhead.
+fn Studio.now(s: Studio) -> u64 { place(s.clips, s.frame_now()).0 }
+
+fn Studio.grade(s: Studio) -> bm_grade.Grade { s.clips[s.now()].grade() }
+
+/// Change the grade under the playhead.
+fn Studio.regrade(mut s: Studio, g: bm_grade.Grade) {
+    let i = s.now()
+    let c = s.clips[i].at
+    s.clips[i].versions[c] = g
+    s.repaint()
+}
+
+/// The picture has to be graded again. What was gathered of the shot stays.
+fn Studio.repaint(mut s: Studio) {
+    s.stage.wake = 2u32
+    s.soft.stale = true
+    s.dirty = true
+}
+
+fn Studio.seek(mut s: Studio, frame: f64) {
+    let most = (length(s.clips) - 1u64).to_f64()
+    s.head = std.f64.clamp(frame, 0.0, most)
+    s.repaint()
+}
+
+fn Studio.play(mut s: Studio, on: bool) {
+    if s.playing == on { return }
+    s.playing = on
+    if !on { s.head = s.head.floor() }
+    s.spoken = if on { "Playing" } else { "Paused at ${s.timecode()}" }
+    s.repaint()
+}
+
+fn Studio.timecode(s: Studio) -> str { bm_film_timeline.frame_to_timecode(s.frame_now(), bm_film_timeline.FrameRate.fps_24()).format() }
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    let gap = std.f64.clamp(seconds - s.seconds, 0.0, 0.1)
+    s.seconds = seconds
+    if reduced != s.quiet {
+        s.quiet = reduced
+        // With reduced motion the film waits to be started.
+        if reduced { s.play(false) }
+    }
+    if s.stage.engine == .Running { s.stage.shown_after(gap * 1000.0) }
+    if s.playing && s.stage.engine == .Running && s.stage.shown {
+        let before = s.frame_now()
+        s.head += gap * RATE
+        let most = length(s.clips).to_f64()
+        if s.head >= most { s.head -= most }
+        if s.frame_now() != before { s.dirty = true }
+    }
+    if s.stage.engine == .Software && s.soft.stale { s.soften() }
+    if !s.dirty { return false }
+    s.dirty = false
+    s.paint()
+    true
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w, h, density) { return false }
+    s.w = w.to_f64() / s.board.density
+    s.h = h.to_f64() / s.board.density
+    s.hover = .None
+    s.held = .None
+    s.repaint()
+    true
+}
+
+/// Read a link: `shot` is 1 to 4, `frame` counts from the start of the cut and stops the film there,
+/// `panel` is 1 to 6, `split=1` compares, `engine=cpu` a page without WebGPU.
+pub fn Studio.route(mut s: Studio, query: str) {
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        let two = part.split("=")
+        if two.len() != 2u64 { continue }
+        if part == "engine=cpu" { s.fall_back("Drawn without WebGPU"); continue }
+        let number: Option<u64> = try std.num.parse_u64(two[1])
+        let .Some(n) = number else { continue }
+        match two[0] {
+            "shot" => { if n >= 1u64 && n <= 4u64 { s.play(false); s.seek((start_of(s.clips, n - 1u64) + s.clips[n - 1u64].frames / 2u64).to_f64()) } }
+            "frame" => { if n < length(s.clips) { s.play(false); s.seek(n.to_f64()) } }
+            "panel" => { if n >= 1u64 && n <= 6u64 { s.tab = n - 1u64 } }
+            "split" => s.split = n == 1u64,
+            _ => {}
+        }
+    }
+    s.spoken = ""
+}

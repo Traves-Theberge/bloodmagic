@@ -1,0 +1,194 @@
+namespace bm_cartography_view
+
+fn tile_side(c:bm_map_tiles.TileCoord)->u64 {std.num.min(4u64,1u64<<c.z.to_u64())}
+
+fn neighbor(c:bm_map_tiles.TileCoord,i:u64)->bm_map_tiles.TileCoord {
+    let n=tile_side(c)
+    let x=c.x.to_u64()
+    let y=c.y.to_u64()
+    bm_map_tiles.TileCoord {z:c.z,x:(x-x%n+i%n).to_u32(),y:(y-y%n+(i/n)%n).to_u32()}
+}
+
+fn intersection(h:bm_map_tiles.PMTilesHeader,c:bm_map_tiles.TileCoord)->Option<bm_geo.LonLat> {
+    if !c.is_valid() || c.z<h.min_zoom || c.z>h.max_zoom {return .None}
+    let b=bm_cartography.Bounds.coverage(h)
+    let n=(1u64<<c.z.to_u64()).to_f64()
+    let x=c.x.to_f64()/n
+    let y=c.y.to_f64()/n
+    let a=bm_folio.rect(b.left,b.top,b.right-b.left,b.bottom-b.top)
+    let box=bm_cartography.intersect(a,bm_folio.rect(x,y,1.0/n,1.0/n))
+    if box.w<=0.0 || box.h<=0.0 {return .None}
+    let centre=bm_cartography.centre(c)
+    if b.contains(centre) {return .Some(centre)}
+    let p=box.at(0.5,0.5)
+    let q=bm_cartography.Point {x:p.x,y:p.y}
+    .Some(q.lonlat())
+}
+
+fn Sheet.go(mut s:Sheet,c:bm_map_tiles.TileCoord)->bool {
+    let h=s.src.directory.index.header
+    let .Some(p)=intersection(h,c) else {return false}
+    s.v.camera.goto(h,p,c.z.to_f64()+0.42)
+    s.v.target=c
+    s.v.tile_lock=true
+    s.v.user_view=true
+    s.v.layer=0
+    s.mark=.None
+    true
+}
+
+fn diagram(mut d:bm_surface.Board,b:bm_folio.Panel,s:Sheet) {
+    let t=s.v.target
+    let side=tile_side(t)
+    let cells=side*side
+    let w=b.w/side.to_f64()
+    let h=b.h/side.to_f64()
+    let pos=[bm_folio.pt(0.0,0.0);16]
+    let colors=[0u32;16]
+    let selected=t.tile_id()%cells
+    for j in 0u64..cells {
+        let c=neighbor(t,j)
+        let i=c.tile_id()%cells
+        let x=(j%side).to_f64()*w
+        let y=(j/side).to_f64()*h
+        let r=b.box(x+1.0,y+1.0,w-2.0,h-2.0)
+        let enabled=intersection(s.header(),c).is_some()
+        if enabled {d.register(r,NEIGHBOR,j)}
+        let color=if i==selected {0x603423u32} else if !enabled {0x0f1417u32}
+            else if d.over(r) {0x33424cu32} else {0x182228u32}
+        d.c.fill(r,color)
+        pos[i]=bm_folio.pt(x+w*0.5,y+h*0.5)
+        colors[i]=color
+    }
+    for i in 1u64..cells {
+        let a=pos[i-1]
+        let q=pos[i]
+        d.c.line(b.pt(a.x,a.y),b.pt(q.x,q.y),0x69919f,1.5*b.scale,0.94)
+    }
+    for i in 0u64..cells {
+        let p=pos[i]
+        let bg=if i==selected {HOT} else {colors[i]}
+        let fg=if i==selected {DARK} else if bg==0x0f1417 {d.colors.dim} else {WHITE}
+        d.c.fill(b.box(p.x-10.0,p.y-8.0,20.0,16.0),bg)
+        d.text(b,p.x,p.y,"${i}",11.5,fg,.Mono,.Middle)
+    }
+}
+
+fn image_sample(r:bm_tile_source.Raster,v:View,p:bm_geo.LonLat)->Option<u32> {
+    let q=bm_cartography.project(p)
+    let t=v.target
+    let n=(1u64<<t.z.to_u64()).to_f64()
+    let u=q.x*n-t.x.to_f64()
+    let z=q.y*n-t.y.to_f64()
+    if u<0.0 || z<0.0 || u>1.0 || z>1.0 {return .None}
+    let x=std.num.min((u*r.w.to_f64()).to_u64(),r.w-1)
+    let y=std.num.min((z*r.h.to_f64()).to_u64(),r.h-1)
+    r.at(x,y)
+}
+
+fn sample_text(ink:u32,v:View)->str {
+    if v.options.terrarium {return "${fixed(bm_tile_source.terrarium(ink),1)} m"}
+    if v.options.spectral {
+        if bm_tile_source.ndvi(ink) is .Some(n) {return "NDVI  ${fixed(n,3)}"}
+        return "Masked  /  SCL ${ink&255u32}"
+    }
+    "RGB  ${(ink>>16u32)&255u32}   ${(ink>>8u32)&255u32}   ${ink&255u32}"
+}
+
+fn tile_body(mut d:bm_surface.Board,b:bm_folio.Panel,cell:bm_cartography.Cell,s:Sheet,y:f64,max_y:f64) {
+    let k=d.colors
+    let x=18.0
+    let w=b.w-2.0*x
+    match cell.content {
+        .Unavailable {issue}=>{
+            heading(mut d,b,x,y,"TILE STATUS","Retry",RETRY)
+            let _=d.prose(b,x,y+28.0,w,issue.message(),13.0,k.text)
+        },
+        .Drawing {paths}=>{
+            heading(mut d,b,x,y,"VECTOR LAYERS   /   ${paths.layers.len()}","All layers",LIST)
+            d.text(b,x,y+28.0,"${paths.shapes.len()} features  ·  ${paths.vertices.len()} vertices",12.0,ICE,.Mono,.Start,w)
+            let count=std.f64.max(0.0,(max_y-y-45.0)/25.0).to_u64()
+            for i in 0u64..std.num.min(paths.layers.len(),count) {
+                let j=(i+s.v.layer)%paths.layers.len()
+                let layer=paths.layers[j]
+                let cy=y+56.0+i.to_f64()*25.0
+                let r=b.box(x,cy-10.0,w,22.0)
+                if d.over(r) {d.c.fill(r,k.selected)}
+                d.register(r,LAYER,j)
+                d.text(b,x,cy,compact(layer.name,28),12.0,k.text,.Body,.Start,w*0.48)
+                let end=x+w
+                let total=layer.count()
+                let span=(w*0.29)*std.f64.sqrt(total.to_f64()/std.f64.max(1.0,paths.shapes.len().to_f64()))
+                d.c.fill(b.box(end-57.0-span,cy-2.0,span,4.0),if i==0 {HOT} else {k.cool})
+                d.text(b,end,cy,"${total}",12.0,WHITE,.Mono,.End)
+            }
+        },
+        .Image {raster}=>{
+            heading(mut d,b,x,y,"PIXEL SAMPLE","Details",LIST)
+            let point=if s.mark is .Some(m) {m.at} else {bm_cartography.centre(s.v.target)}
+            let dim="${raster.w} × ${raster.h} px"
+            d.pair(b,x,y+27.0,w,"Image",dim)
+            if image_sample(raster,s.v,point) is .Some(rgb) {
+                let text=sample_text(rgb,s.v)
+                d.text(b,x,y+59.0,text,18.0,ICE,.Mono,.Start,w-4.0)
+                if y+90.0<max_y {d.text(b,x,y+88.0,degrees(point),12.0,k.text)}
+                if y+139.0<max_y && (s.v.options.spectral || s.v.options.terrarium) {
+                    let hint=if s.v.options.spectral {"Dark cells mark masked samples. NDVI uses Sentinel-2 bands B08 and B04."} else {"Terrarium RGB stores a signed elevation. Height reference from archive metadata."}
+                    let _=d.prose(b,x,y+117.0,w,hint,12.5,k.dim)
+                }
+            }
+        }
+    }
+}
+
+
+fn inspector(mut d:bm_surface.Board,box:bm_folio.Panel,s:Sheet,base:Base) {
+    let b=side_panel(box,636.0)
+    panel(mut d,b)
+    let k=d.colors
+    let pad=18.0
+    let w=b.w-2.0*pad
+    let h=s.header()
+    let t=s.v.target
+    let fmt=bm_tile_source.format(h.tile_type)
+    let comp=bm_tile_source.codec(h.tile_compression)
+    let dir=if h.leaf_dirs_length==0 {"direct"} else {"leaves"}
+    heading(mut d,b,pad,27.0,"TILE INSPECTOR   /   XYZ","Go to",ADDRESS)
+    d.text(b,pad,64.0,bm_tile_source.xyz(t),30.0,WHITE,.Display,.Start,w-69.0)
+    d.text(b,b.w-pad,65.0,fmt,16.0,ICE,.Mono,.End)
+    d.text(b,pad,99.0,"ID ${t.tile_id()}",15.0,HOT)
+    d.text(b,b.w-pad,99.0,comp,12.0,k.dim,.Mono,.End)
+    d.rule(b,121.0)
+    heading(mut d,b,pad,145.0,"HILBERT ORDER","Coverage",COVERAGE)
+    diagram(mut d,b.inset(pad,165.0,w*0.51,139.0),s)
+    let drop=pad+w*0.51+12.0
+    let right=b.w-pad-drop
+    let can=t.z<h.max_zoom
+    d.button(b,drop,166.0,right,33.0,"Parent",PARENT,plain(t.z>h.min_zoom),0,12.5)
+    for i in 0u64..4 {
+        let text=["NW","NE","SW","SE"][i]
+        let x=drop+(i%2).to_f64()*(right+4.0)*0.5
+        d.button(b,x,206.0+35.0*(i/2).to_f64(),(right-4.0)*0.5,31.0,text,CHILD,plain(can),i,12.0)
+    }
+    d.text(b,drop,294.0,"Z${h.min_zoom} – ${h.max_zoom}",12.0,k.dim)
+    d.rule(b,324.0)
+    d.pair(b,pad,349.0,w,"Directory","${dir}  /  ${h.addressed_tiles_count} tiles")
+    if base.tiles.index(t) is .Some(i) {
+        let item=base.tiles.cells[i]
+        if item.span.length>0 {
+            let a=item.span.offset
+            let n=item.span.length
+            d.pair(b,pad,376.0,w,"Byte range","${a} – ${a+n-1}")
+            d.pair(b,pad,403.0,w,"Stored / raw","${bytes(n)} / ${bytes(item.length)}")
+        }
+        d.rule(b,428.0)
+        tile_body(mut d,b,item,s,453.0,b.h-66.0)
+    } else {
+        d.text(b,pad,383.0,"Reading tile…",13.0,ICE,.Body)
+    }
+    d.rule(b,b.h-64.0)
+    let third=(w-8.0)/3.0
+    d.button(b,pad,b.h-47.0,third,31.0,"Open map",OPEN,.Normal,0,12.0)
+    d.button(b,pad+third+4.0,b.h-47.0,third,31.0,"Layers",LAYERS,.Normal,0,12.0)
+    d.button(b,pad+2.0*third+8.0,b.h-47.0,third,31.0,"Metadata",LIST,.Normal,1,12.0)
+}

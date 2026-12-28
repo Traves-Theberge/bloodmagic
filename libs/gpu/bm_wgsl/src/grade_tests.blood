@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+namespace bm_wgsl
+
+// Runs the grade and the print on Metal and compares them with the processor's.
+priv const GRADE_PROBE: str = """
+@group(0) @binding(0) var<uniform> u: array<vec4<f32>, 16>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+// The curves are straight here. Their table is the same data on both sides.
+fn bm_grade_row(i: u32) -> vec4<f32> {
+  if (i >= 16u) { return vec4<f32>(f32(i - 16u) / 255.0); }
+  return u[1u + min(i, 14u)];
+}
+
+@compute @workgroup_size(16, 16)
+fn grade_probe(@builtin(global_invocation_id) id: vec3<u32>) {
+  let n = f32(id.x);
+  // Eight stops either side of mid grey, in many colours.
+  let light = 0.18 * exp2(vec3<f32>(n / 4.0 - 8.0) + 1.5 * sin(vec3<f32>(n * 0.7, n * 1.3 + 1.0, n * 2.1 + 2.0)));
+  let c = bm_grade_colour(light);
+  let e = max(bm_grade_from_log(c), vec3<f32>(0.0));
+  let p = bm_grade_print(bm_grade_negative(e));
+  let q = bm_grade_plain(e);
+  var v = 0.0;
+  if (id.y < 3u) { v = c[id.y]; } else if (id.y < 6u) { v = p[id.y - 3u]; } else if (id.y < 9u) { v = q[id.y - 6u]; }
+  else { v = bm_grade_matte(bm_grade_primary(light)); }
+  out[id.y * u32(u[0].x) + id.x] = bitcast<u32>(v);
+}
+"""
+
+test "the grade compiles for every target and Metal agrees with the CPU" {
+    let targets = compile_wgsl_all_targets("grade_probe", "${bm_grade.WGSL_GRADE}${GRADE_PROBE}")?
+    assert targets.spv_words[0u64] == SPIRV_MAGIC
+    let columns = 64u64
+    let g = bm_grade.Grade { exposure: 0.4, warmth: 0.3, tint: -0.2, saturation: 1.2 }
+    g.lift = bm_grade.Wheel { r: -0.02, g: 0.01, b: 0.06, all: 0.03 }
+    g.gamma = bm_grade.Wheel { r: 0.05, g: 0.0, b: -0.04, all: -0.1 }
+    g.gain = bm_grade.Wheel { r: 0.08, g: 0.02, b: -0.06, all: 0.05 }
+    g.key = bm_grade.Qualifier { on: true, hue: 0.1, width: 0.12, turn: 0.05, saturation: 1.4, stops: 0.5 }
+    g.print.red = 27.0
+    g.print.silver = 0.3
+    let table = g.tables()
+    let plain = g
+    plain.print.on = false
+    let bare = g
+    bare.key.on = false
+    provide { metal.MetalSys } {
+        let run = WgslCoreRunner.create_from_msl(columns, 10u64, "grade_probe", targets.metal_src)?
+        defer run.close()
+        let u = run.uniform_mut()
+        u[0u64] = columns.to_f32()
+        let rows = g.rows(table)
+        for i in 0u64..48u64 { u[4u64 + i] = rows[i] }
+        let stats = bm_core.FrameStats.new()
+        let _ = run.dispatch(mut stats)?
+        let raw = run.staging_view()
+        let keyed = 0u64
+        for col in 0u64..columns {
+            let n = col.to_f64()
+            let light: [f64; 3] = [0.0, 0.0, 0.0]
+            for k in 0u64..3u64 {
+                let a = [n * 0.7, n * 1.3 + 1.0, n * 2.1 + 2.0][k]
+                light[k] = 0.18 * std.f64.exp2(n / 4.0 - 8.0 + 1.5 * std.f64.sin(a))
+            }
+            let want: Vec<f64> = []
+            for v in g.colour(table, light) { want.push(v) }
+            for v in g.apply(table, light) { want.push(v) }
+            for v in plain.apply(table, light) { want.push(v) }
+            let matte = g.key.matte(bare.colour(table, light))
+            want.push(matte)
+            if matte > 0.5 { keyed += 1u64 }
+            for row in 0u64..10u64 {
+                let o = (row * columns + col) * 4u64
+                let bits = raw[o].to_u32() | (raw[o + 1u64].to_u32() << 8u32) | (raw[o + 2u64].to_u32() << 16u32) | (raw[o + 3u64].to_u32() << 24u32)
+                // Half a step of an 11-bit picture. The matte has steep edges.
+                assert std.f64.abs(std.f32.from_bits(bits).to_f64() - want[row]) < (if row == 9u64 { 0.002 } else { 0.00025 })
+            }
+        }
+        assert keyed > 3u64 && keyed < 40u64
+    }
+}
