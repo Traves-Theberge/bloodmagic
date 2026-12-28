@@ -39,9 +39,10 @@ fn stand(eye: bm_site_scan.Vec3, yaw: f32, pitch: f32, reach: f32) -> Stand {
 
 const VANTAGES: [str; 4] = ["Nave", "Machine", "Above", "Tripod"]
 
-fn vantage(i: u64, station: bm_site_scan.Vec3) -> Stand {
+/// `tall` turns the first view to the left, where a narrow picture would cut the nearest pier.
+fn vantage(i: u64, station: bm_site_scan.Vec3, tall: bool = false) -> Stand {
     match i {
-        0u64 => stand(bm_site_scan.vec3(1.2, 7.4, -5.6), -0.02, -0.035, 24.0),
+        0u64 => if tall { stand(bm_site_scan.vec3(1.2, 7.4, -5.6), -0.13, -0.05, 24.0) } else { stand(bm_site_scan.vec3(1.2, 7.4, -5.6), -0.02, -0.035, 24.0) },
         1u64 => stand(bm_site_scan.vec3(-7.5, 9.5, 33.0), 0.2, 0.17, 30.0),
         2u64 => stand(bm_site_scan.vec3(-34.0, 38.0, -20.0), 0.6, -0.42, 62.0),
         _ => stand(station, 0.0, 0.06, 0.05),
@@ -50,7 +51,7 @@ fn vantage(i: u64, station: bm_site_scan.Vec3) -> Stand {
 
 /// A place on the cloud chosen for a measurement.
 @derive(Copy)
-struct Mark { at: bm_site_scan.Vec3, sigma: f32 }
+struct Mark { at: bm_site_scan.Vec3, sigma: f32, mirrored: bool }
 
 pub struct Studio {
     board: bm_surface.Board
@@ -80,6 +81,12 @@ pub struct Studio {
     /// Columns of the first sweep still to compare with one taken from another place.
     washing: Option<u32> = .None
     again: bool = true
+    /// A link asked for sweeps that are done already: the beam runs as fast as the machine allows.
+    quick: bool = false
+    /// Sweeps still to come before the one the link asked for is finished.
+    ahead: u32 = 0u32
+    /// Column pairs a frame may measure while it does.
+    brisk: f64 = 8.0
     rate: u64 = 1u64
     owed: f64 = 0.0
     rest: f64 = 0.0
@@ -113,6 +120,8 @@ pub struct Studio {
     /// Labels on the stage, in its CSS pixels. The cloud leaves them alone.
     tags: Vec<bm_folio.Rect> = []
     file: Option<bm_surface.Download> = .None
+    /// The export is open: bytes of the thinned file and of the whole one.
+    choice: Option<(u64, u64)> = .None
     sound: bool = false
     hum: Hum
     // Drawing
@@ -122,14 +131,20 @@ pub struct Studio {
     moved: bool = true
 }
 
+/// Points a sweep may hold on this device. A narrow page is a phone, with a quarter of the points and so a
+/// quarter of the memory. It also starts at half the point rate, so that the sweep can be followed.
+fn budget(l: Layout) -> bm_site_scan.Raster { if l.below { bm_site_scan.coarse(1280u32) } else { bm_site_scan.sixteenth() } }
+
 /// Fonts are the heading, body and mono files, in that order.
-pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, raster: bm_site_scan.Raster = bm_site_scan.sixteenth()) -> Option<Studio> {
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, grid: Option<bm_site_scan.Raster> = .None) -> Option<Studio> {
     if files.len < 3u64 { return .None }
     let .Some(c) = bm_folio.Canvas.new(w, h) else { return .None }
     let .Ok(fonts) = try bm_folio.Type.from_files(files[0], files[1], files[2]) else { return .None }
-    let at = vantage(0u64, STATION)
+    let lay = Layout.of(w.to_f64() / density, h.to_f64() / density)
+    let at = vantage(0u64, STATION, lay.below)
+    let raster = if grid is .Some(r) { r } else { budget(lay) }
     let s = Studio {
-        board: bm_surface.Board.new(move c, move fonts, density), w, h, lay: Layout.of(w.to_f64() / density, h.to_f64() / density),
+        board: bm_surface.Board.new(move c, move fonts, density), w, h, lay, rate: if raster.cols < bm_site_scan.sixteenth().cols { 0u64 } else { 1u64 },
         world: hall(0u32), station: STATION, first: bm_site_scan.Sweep.new(raster, STATION, START, 1u32), latest: bm_site_scan.Sweep.new(raster, STATION, START, 2u32),
         kept: [], shots: bm_site_scan.Shots.new(bm_site_scan.SHOTS.to_u64()), space: bm_site_scan.Voxels.new(LOW, HIGH, CUBE), record: Record.new(),
         want: at, now: at, pointer: bm_folio.pt(0.0, 0.0), hum: Hum {}, gpu: Gpu.new(),
@@ -137,23 +152,27 @@ pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64, raster: bm_si
     .Some(move s)
 }
 
-/// Read a link: `tab`, `state` to start with that many sweeps done, and `engine=cpu`.
+/// Read a link: `tab`, `view`, `sweeps` to start after that many more, and `engine=cpu`.
 pub fn Studio.route(mut s: Studio, query: str) {
     for part in query.replace("?", "&").replace("#", "&").split("&") {
         let pair = part.split("=")
         if pair.len() != 2u64 { continue }
         match pair[0] {
             "tab" => { for i in 0u64..TABS.len() { if TABS[i].lower() == pair[1] { s.choose(i) } } }
+            "view" => { for i in 0u64..VANTAGES.len() { if VANTAGES[i].lower() == pair[1] { s.want = vantage(i, s.station, s.lay.below); s.now = s.want } } }
             "engine" => { if pair[1] == "cpu" { s.gpu.refuse() } }
             "sweeps" => {
                 let n = std.text.parse_u64(pair[1]) ?? 0u64
-                for _ in 0u64..std.num.min(n, STATES.to_u64()) { s.finish(); s.start() }
-                if n > 0u64 { s.finish(); s.gpu.all() }
+                s.ahead = std.num.min(n, STATES.to_u64()).to_u32()
+                s.quick = s.ahead > 0u32
             }
             _ => {}
         }
     }
 }
+
+/// Quarter-metre cubes in which the two sweeps disagree.
+pub fn Studio.changed_cubes(s: Studio) -> u64 { s.space.count }
 
 /// Whether both sweeps were taken from the same tripod.
 fn Studio.same_place(s: Studio) -> bool { s.latest.station.sub(s.first.station).length() < 0.001 }
@@ -230,6 +249,15 @@ fn Studio.settle(mut s: Studio) {
     s.rest = REST
     if !s.into_first && !s.same_place() { s.washing = .Some(0u32) } else { s.after() }
     s.state += 1u32
+    s.quick = s.ahead > 0u32
+    if s.quick {
+        // Each sweep from one tripod replaces the last, so those in between need not be measured.
+        let skip = s.ahead - 1u32
+        s.ahead = 0u32
+        s.state += skip
+        s.serial += skip
+        s.start()
+    }
     s.world = hall(s.state)
     s.dirty = true
 }
@@ -253,6 +281,12 @@ pub fn Studio.finish(mut s: Studio) {
     while s.washing.is_some() { s.wash(64u32) }
 }
 
+/// Finish the sweep under way and those a link asked for.
+pub fn Studio.complete(mut s: Studio) {
+    s.finish()
+    while s.quick { s.finish() }
+}
+
 fn Studio.wash(mut s: Studio, most: u32) {
     let .Some(from) = s.washing else { return }
     let half = s.first.half()
@@ -271,7 +305,9 @@ fn Studio.step(mut s: Studio, t: bm_surface.Tick) -> bool {
     if t.reduced != s.quiet { s.quiet = t.reduced; s.again = s.again && !t.reduced; s.dirty = true }
     if s.running {
         let pairs = bm_site_scan.RATES[s.rate].to_f64() * gap / (2.0 * s.first.raster.rows.to_f64())
-        s.owed = if s.quiet { BURST.to_f64() } else { std.f64.min(s.owed + pairs, BURST.to_f64()) }
+        // Between one and two frames of the screen, so that the page still answers.
+        if s.quick { s.brisk = if gap > 0.03 { std.f64.max(2.0, s.brisk * 0.7) } else { std.f64.min(64.0, s.brisk + 1.0) } }
+        s.owed = if s.quick { s.brisk } else if s.quiet { BURST.to_f64() } else { std.f64.min(s.owed + pairs, BURST.to_f64()) }
         let any = false
         while s.owed >= 1.0 {
             s.owed -= 1.0
@@ -382,10 +418,11 @@ fn Studio.choose(mut s: Studio, tab: u64) {
     s.tab = tab
     s.aiming = false
     s.blink = false
+    s.choice = .None
     if tab == AIM {
         let yaw = s.want.yaw
         s.want = Stand { pivot: s.station, yaw, pitch: 0.06, reach: 0.0 }
-    } else if was == AIM { s.want = vantage(0u64, s.station) }
+    } else if was == AIM { s.want = vantage(0u64, s.station, s.lay.below) }
     if tab != COMPARE { s.shown = .Both }
     s.moved = true
     s.dirty = true
@@ -397,7 +434,7 @@ fn Studio.hint(s: Studio) -> str {
         1u64 => "Hold on the dark to fire. At the edge the head turns. Shift and drag looks around."
         2u64 => if s.second { "Orange is where the two sweeps disagree." } else { "The second sweep starts by itself." }
         3u64 => "Tap two points to measure between them."
-        _ => "Drag to look around. Scroll or use the arrow keys to walk."
+        _ => "Drag to look around, scroll to walk, O for the view from above."
     }
 }
 
@@ -440,7 +477,7 @@ fn Studio.pick(s: Studio, at: bm_folio.Point) -> Option<Mark> {
         for col in 0u32..w.raster.cols {
             for row in 0u32..w.raster.rows {
                 let c = w.cell(col, row)
-                if c == 0u32 || (c & bm_site_scan.MIRRORED) != 0u32 { continue }
+                if c == 0u32 { continue }
                 let p = w.point(col, row)
                 let .Some((px, py, z)) = v.project(p) else { continue }
                 let (dx, dy) = (px - x, py - y)
@@ -449,7 +486,7 @@ fn Studio.pick(s: Studio, at: bm_folio.Point) -> Option<Mark> {
                 let cost = (dx * dx + dy * dy).sqrt() / reach + z * 0.05
                 if cost < best {
                     best = cost
-                    out = .Some(Mark { at: p, sigma: bm_site_scan.noise_of(bm_site_scan.strength_of(c)) + 0.00035 })
+                    out = .Some(Mark { at: p, sigma: bm_site_scan.noise_of(bm_site_scan.strength_of(c), bm_site_scan.range_of(c)) + 0.00035, mirrored: (c & bm_site_scan.MIRRORED) != 0u32 })
                 }
             }
         }

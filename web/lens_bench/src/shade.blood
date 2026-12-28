@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: MIT
+namespace lens_bench
+
+// Shaders of the bench. Lengths are millimetres: x runs along the axis towards the film, y up in
+// the plane of the cut and w out of it, towards the viewer. Everything with w > 0 is cut away.
+
+/// Shared by every pass: the rows that `Studio.rows` writes.
+const COMMON: str = """
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@group(0) @binding(1) var<storage, read> rows: array<vec4<f32>>;
+
+fn bm_lens_row(i: u32) -> vec4<f32> { return rows[16u + i]; }
+
+@vertex
+fn vs_quad(@builtin(vertex_index) i: u32) -> VsOut {
+  var out: VsOut;
+  let x = f32((i << 1u) & 2u);
+  let y = f32(i & 2u);
+  out.uv = vec2<f32>(x, 1.0 - y);
+  out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+  return out;
+}
+
+fn hash3(p: vec3<u32>) -> vec3<f32> {
+  var v = p * 1664525u + 1013904223u;
+  v.x = v.x + v.y * v.z; v.y = v.y + v.z * v.x; v.z = v.z + v.x * v.y;
+  v = v ^ (v >> vec3<u32>(16u));
+  v.x = v.x + v.y * v.z; v.y = v.y + v.z * v.x; v.z = v.z + v.x * v.y;
+  return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
+}
+
+fn inside(p: vec2<f32>, r: vec4<f32>) -> bool { return p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w; }
+"""
+
+/// The cut lens, traced for the viewer: glass, barrel, iris, bench and the screen in the film plane.
+const CUTAWAY: str = """
+@group(0) @binding(2) var past_glass: texture_2d<f32>;
+@group(0) @binding(3) var photo_there: texture_2d<f32>;
+@group(0) @binding(4) var smooth_there: sampler;
+
+const FAR: f32 = 1.0e9;
+const EPS: f32 = 0.002;
+const AIR: i32 = -1;
+
+struct Hit { t: f32, kind: i32, id: i32, n: vec3<f32> };
+// Kinds of surface.
+const NOTHING: i32 = 0;
+const FRONT: i32 = 1;
+const BACK: i32 = 2;
+const RIM: i32 = 3;
+const FLAT_FRONT: i32 = 4;
+const FLAT_BACK: i32 = 5;
+const CUT: i32 = 6;
+const TUBE: i32 = 7;
+const TUBE_CUT: i32 = 8;
+const BLADE: i32 = 9;
+const BED: i32 = 10;
+const SCREEN: i32 = 11;
+const TUBE_OUT: i32 = 12;
+const TUBE_SIDE: i32 = 13;
+const BLADE_CUT: i32 = 14;
+
+fn sag(c: f32, h: f32) -> f32 { return c * h * h / (1.0 + sqrt(max(1.0 - c * c * h * h, 0.0))); }
+
+fn take_hit(best: ptr<function, Hit>, t: f32, kind: i32, id: i32, n: vec3<f32>) {
+  if (t > EPS && t < (*best).t) { *best = Hit(t, kind, id, n); }
+}
+
+fn cap(best: ptr<function, Hit>, o: vec3<f32>, d: vec3<f32>, x: f32, c: f32, r: f32, kind: i32, id: i32) {
+  let p = vec3<f32>(o.x - x, o.y, o.z);
+  let f = c * dot(p, p) - 2.0 * p.x;
+  let g = d.x - c * dot(p, d);
+  let k = g * g - c * f;
+  if (k < 0.0) { return; }
+  let q = g + select(-1.0, 1.0, g >= 0.0) * sqrt(k);
+  var ts = vec2<f32>(FAR, FAR);
+  if (abs(q) > 1.0e-7) { ts.x = f / q; }
+  if (abs(c) > 1.0e-6) { ts.y = q / c; }
+  for (var i = 0; i < 2; i = i + 1) {
+    let t = ts[i];
+    if (t <= EPS || t >= (*best).t) { continue; }
+    let h = p + t * d;
+    if (h.z > 0.0 || dot(h.yz, h.yz) > r * r || 1.0 - c * h.x <= 0.0) { continue; }
+    *best = Hit(t, kind, id, vec3<f32>(1.0 - c * h.x, -c * h.y, -c * h.z));
+  }
+}
+
+// The barrel is also cut away behind the glass, where `keep` is the height that is left standing.
+fn washer(best: ptr<function, Hit>, o: vec3<f32>, d: vec3<f32>, x: f32, r0: f32, r1: f32, keep: f32, kind: i32, id: i32) {
+  if (r1 - r0 < 0.02 || abs(d.x) < 1.0e-6) { return; }
+  let t = (x - o.x) / d.x;
+  if (t <= EPS || t >= (*best).t) { return; }
+  let h = o.yz + t * d.yz;
+  let q = dot(h, h);
+  if (h.y > 0.0 || abs(h.x) < keep || q < r0 * r0 || q > r1 * r1) { return; }
+  *best = Hit(t, kind, id, vec3<f32>(1.0, 0.0, 0.0));
+}
+
+fn wall(best: ptr<function, Hit>, o: vec3<f32>, d: vec3<f32>, r: f32, x0: f32, x1: f32, keep: f32, kind: i32, id: i32) {
+  let a = dot(d.yz, d.yz);
+  if (a < 1.0e-9) { return; }
+  let b = dot(o.yz, d.yz);
+  let k = b * b - a * (dot(o.yz, o.yz) - r * r);
+  if (k < 0.0) { return; }
+  let s = sqrt(k);
+  for (var i = 0; i < 2; i = i + 1) {
+    let t = (-b + select(-s, s, i == 1)) / a;
+    if (t <= EPS || t >= (*best).t) { continue; }
+    let h = o + t * d;
+    if (h.z > 0.0 || abs(h.y) < keep || h.x < x0 || h.x > x1) { continue; }
+    *best = Hit(t, kind, id, vec3<f32>(0.0, h.y / r, h.z / r));
+  }
+}
+
+// The two long edges of that opening.
+fn ledge(best: ptr<function, Hit>, o: vec3<f32>, d: vec3<f32>, s: vec4<f32>, keep: f32, id: i32) {
+  if (abs(d.y) < 1.0e-6) { return; }
+  for (var i = 0; i < 2; i = i + 1) {
+    let y = select(-keep, keep, i == 1);
+    let t = (y - o.y) / d.y;
+    if (t <= EPS || t >= (*best).t) { continue; }
+    let h = o + t * d;
+    let q = h.z * h.z + y * y;
+    if (h.z > 0.0 || h.x < s.x || h.x > s.y || q < s.z * s.z || q > s.w * s.w) { continue; }
+    *best = Hit(t, TUBE_SIDE, id, vec3<f32>(0.0, 1.0, 0.0));
+  }
+}
+
+// Share of the barrel's radius that is open at the back.
+const OPEN: f32 = 0.70;
+
+fn saw(x: f32) -> f32 { return 2.0 * abs(fract(x) - 0.5); }
+
+// The turned contour: threads inside, a grip of grooves outside on the widest part.
+fn thread_at(x: f32) -> f32 { return 0.17 * saw(x / 0.55); }
+fn grip_at(x: f32, s: vec4<f32>) -> f32 {
+  let first = s.x + 1.6;
+  let last = s.y - 1.6;
+  if (s.w < rows[9].y - 0.01 || x < first || x > last) { return 0.0; }
+  let k = fract((x - first) / 1.7) * 1.7;
+  return select(0.0, 0.42, k > 0.55 && k < 1.35);
+}
+
+// Element rows: vertex, curvature and reach of the front and its rim depth; the same behind; the
+// rim's radius, joined to the one before, joined to the one after, state; index and stain.
+fn element(best: ptr<function, Hit>, o: vec3<f32>, d: vec3<f32>, i: i32) {
+  let at = 48u + 4u * u32(i);
+  let a = rows[at];
+  let b = rows[at + 1u];
+  let r = rows[at + 2u].x;
+  let x0 = min(a.x, a.x + a.w);
+  let x1 = max(b.x, b.x + b.w);
+  let mid = vec3<f32>(0.5 * (x0 + x1), 0.0, 0.0);
+  let q = o - mid;
+  let bound = 0.25 * (x1 - x0) * (x1 - x0) + r * r + 0.01;
+  let along = dot(q, d);
+  if (dot(q, q) - along * along > bound) { return; }
+  cap(best, o, d, a.x, a.y, a.z, FRONT, i);
+  cap(best, o, d, b.x, b.y, b.z, BACK, i);
+  washer(best, o, d, a.x + a.w, a.z, r, 0.0, FLAT_FRONT, i);
+  washer(best, o, d, b.x + b.w, b.z, r, 0.0, FLAT_BACK, i);
+  wall(best, o, d, r, a.x + a.w, b.x + b.w, 0.0, RIM, i);
+  if (abs(d.z) > 1.0e-7) {
+    let t = -o.z / d.z;
+    if (t > EPS && t < (*best).t) {
+      let h = o + t * d;
+      let y = abs(h.y);
+      if (y <= r && h.x >= a.x + sag(a.y, min(y, a.z)) && h.x <= b.x + sag(b.y, min(y, b.z))) {
+        *best = Hit(t, CUT, i, vec3<f32>(0.0, 0.0, 1.0));
+      }
+    }
+  }
+}
+
+fn world(o: vec3<f32>, d: vec3<f32>) -> Hit {
+  var best = Hit(FAR, NOTHING, 0, vec3<f32>(0.0));
+  let n = i32(rows[7].y);
+  for (var i = 0; i < n; i = i + 1) { element(&best, o, d, i); }
+  // Nothing of the barrel or the blades lies outside its widest cylinder.
+  let sq = dot(d.yz, d.yz);
+  let ob = dot(o.yz, d.yz);
+  let wide = rows[9].y + 0.01;
+  let shells = select(0u, u32(rows[7].z), ob * ob >= sq * (dot(o.yz, o.yz) - wide * wide));
+  let across = select(FAR, -o.z / d.z, abs(d.z) > 1.0e-7);
+  let hc = o + across * d;
+  for (var j = 0u; j < shells; j = j + 1u) {
+    let s = rows[80u + j];
+    let keep = OPEN * s.z;
+    wall(&best, o, d, s.z, s.x, s.y, keep, TUBE, i32(j));
+    wall(&best, o, d, s.w, s.x, s.y, keep, TUBE_OUT, i32(j));
+    ledge(&best, o, d, s, keep, i32(j));
+    if (across > EPS && across < best.t && hc.x >= s.x && hc.x <= s.y && abs(hc.y) >= s.z + thread_at(hc.x) && abs(hc.y) <= s.w - grip_at(hc.x, s)) {
+      best = Hit(across, TUBE_CUT, i32(j), vec3<f32>(0.0, 0.0, 1.0));
+    }
+    if (j == 0u) { washer(&best, o, d, s.x, s.z, s.w, keep, TUBE_OUT, 0); }
+    if (j + 1u == shells) { washer(&best, o, d, s.y, s.z, s.w, keep, TUBE_OUT, i32(j)); }
+    if (j > 0u) {
+      let p = rows[79u + j];
+      washer(&best, o, d, s.x, min(p.z, s.z), max(p.z, s.z), OPEN * min(p.z, s.z), TUBE, i32(j));
+      washer(&best, o, d, s.x, min(p.w, s.w), max(p.w, s.w), OPEN * min(p.z, s.z), TUBE_OUT, i32(j));
+    }
+  }
+  // Iris blades.
+  let iris = rows[8];
+  if (across > EPS && across < best.t && abs(hc.x - iris.x) < 0.28 && abs(hc.y) >= iris.y * bm_lens_blades(rows[7].w, select(3.14159265, 0.0, hc.y > 0.0)) && abs(hc.y) <= iris.z) {
+    best = Hit(across, BLADE_CUT, 0, vec3<f32>(0.0, 0.0, 1.0));
+  }
+  if (abs(d.x) > 1.0e-6) {
+    let t = (iris.x - o.x) / d.x;
+    if (t > EPS && t < best.t) {
+      let h = o + t * d;
+      let r = length(h.yz);
+      if (h.z <= 0.0 && r <= iris.z && r >= iris.y * bm_lens_blades(rows[7].w, atan2(h.z, h.y))) {
+        best = Hit(t, BLADE, 0, vec3<f32>(1.0, 0.0, 0.0));
+      }
+    }
+    let u = (iris.w - o.x) / d.x;
+    if (u > EPS && u < best.t) {
+      let h = o + u * d;
+      if (h.z <= 0.0 && h.z >= -rows[10].z && abs(h.y) <= rows[10].w) { best = Hit(u, SCREEN, 0, vec3<f32>(1.0, 0.0, 0.0)); }
+    }
+  }
+  if (d.z < -1.0e-6) {
+    let t = (-rows[9].x - o.z) / d.z;
+    if (t > EPS && t < best.t) { best = Hit(t, BED, 0, vec3<f32>(0.0, 0.0, 1.0)); }
+  }
+  return best;
+}
+
+fn box_light(d: vec3<f32>, c: vec3<f32>, u: vec3<f32>, v: vec3<f32>, soft: f32) -> f32 {
+  let k = dot(d, c);
+  if (k <= 0.02) { return 0.0; }
+  let a = abs(dot(d, normalize(u)) / k) / length(u);
+  let b = abs(dot(d, normalize(v)) / k) / length(v);
+  return (1.0 - smoothstep(1.0 - soft, 1.0 + soft, a)) * (1.0 - smoothstep(1.0 - soft, 1.0 + soft, b));
+}
+
+// Lamps of the studio around the bench: one broad overhead box, two long strips and black flags.
+fn lamps(d: vec3<f32>) -> vec3<f32> {
+  var l = vec3<f32>(0.010, 0.012, 0.014) * (0.6 + 0.4 * d.z);
+  l += vec3<f32>(5.6, 5.5, 5.2) * box_light(d, normalize(vec3<f32>(0.62, 0.95, 0.75)), vec3<f32>(0.62, -0.40, 0.0), vec3<f32>(0.10, 0.12, -0.22), 0.10);
+  l += vec3<f32>(3.0, 3.6, 4.1) * box_light(d, normalize(vec3<f32>(-0.75, 0.55, 0.42)), vec3<f32>(0.07, 0.10, 0.0), vec3<f32>(0.0, 0.10, 0.62), 0.18);
+  l += vec3<f32>(3.4, 3.1, 2.7) * box_light(d, normalize(vec3<f32>(0.15, -0.92, 0.40)), vec3<f32>(0.85, 0.0, 0.0), vec3<f32>(0.0, 0.03, 0.06), 0.25);
+  // A window above, whose slanted edges run across the polished cut.
+  let k = max(d.z, 0.05);
+  let q = vec2<f32>(d.x + 0.55 * d.y, d.y) / k;
+  let pane = smoothstep(-0.135, -0.130, q.x) * (1.0 - smoothstep(-0.122, -0.092, q.x)) + 0.7 * smoothstep(-0.150, -0.148, q.x) * (1.0 - smoothstep(-0.144, -0.142, q.x));
+  l += vec3<f32>(2.3, 2.5, 2.65) * pane * smoothstep(-1.6, -0.1, q.y) * step(0.05, d.z);
+  l += vec3<f32>(0.16, 0.18, 0.20) * smoothstep(0.2, 0.9, d.z);
+  return l;
+}
+
+fn tent(d: vec3<f32>) -> vec3<f32> {
+  let a = smoothstep(-0.25, 0.75, dot(d, normalize(vec3<f32>(-0.55, 0.62, 0.55))));
+  let b = smoothstep(0.35, 0.95, dot(d, normalize(vec3<f32>(0.80, -0.25, 0.50))));
+  return vec3<f32>(5.2, 5.2, 5.0) * a * a + vec3<f32>(3.2, 3.4, 3.6) * b;
+}
+
+// The same lamps seen by light that was thrown about inside the glass: broad and without edges, so
+// that it fills the rims and leaves no sparks beside the rays.
+fn haze(d: vec3<f32>) -> vec3<f32> {
+  let a = max(dot(d, normalize(vec3<f32>(0.42, 0.72, 0.55))), 0.0);
+  let b = max(dot(d, normalize(vec3<f32>(-0.75, 0.50, 0.42))), 0.0);
+  let c = max(dot(d, normalize(vec3<f32>(0.15, -0.90, 0.40))), 0.0);
+  return vec3<f32>(0.006, 0.007, 0.008) + vec3<f32>(1.15, 1.14, 1.08) * pow(a, 7.0) + vec3<f32>(0.50, 0.60, 0.68) * pow(b, 7.0) + vec3<f32>(0.34, 0.31, 0.27) * pow(c, 7.0);
+}
+
+fn bed(p: vec3<f32>) -> vec3<f32> {
+  // Matt black plate with a ruling every 10 mm. Lines fade as they get thinner than a pixel.
+  let w = 0.055 * max(length(p - rows[1].xyz) / 260.0, 0.6);
+  let g = abs(fract(p.xy * 0.1 + 0.5) - 0.5) * 10.0;
+  let line = max(1.0 - smoothstep(0.0, w, g.x), 1.0 - smoothstep(0.0, w, g.y));
+  let s = rows[9].zw;
+  // The two halves of the barrel lie dark on the plate. Light comes down through the glass between.
+  let high = rows[9].y;
+  let along = max(max(s.x - p.x, p.x - s.y), 0.0);
+  let bars = length(vec2<f32>(along, max(abs(abs(p.y) - 0.86 * high) - 0.14 * high, 0.0)));
+  let shade = 1.0 - 0.62 / (1.0 + bars * bars / 22.0);
+  let mid = length(vec2<f32>(along * 0.45, p.y)) / high;
+  let lit = exp(-1.9 * mid * mid);
+  let far = (p.xy - vec2<f32>(0.5 * (s.x + s.y) + 12.0, 4.0)) / vec2<f32>(74.0, 46.0);
+  let pool = exp(-dot(far, far));
+  let speck = hash3(vec3<u32>(bitcast<u32>(floor(p.x * 6.0)), bitcast<u32>(floor(p.y * 6.0)), 7u)).x;
+  let base = vec3<f32>(0.0150, 0.0163, 0.0178) * (0.88 + 0.24 * speck) + vec3<f32>(0.060, 0.064, 0.068) * line;
+  return (base * (1.0 + 0.8 * lit) + vec3<f32>(0.026, 0.036, 0.041) * lit + vec3<f32>(0.20, 0.23, 0.245) * line * lit) * pool * shade;
+}
+
+fn metal(h: Hit, p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  var n = h.n;
+  if (dot(n, d) > 0.0) { n = -n; }
+  let part = rows[80u + u32(min(h.id, i32(rows[7].z) - 1))];
+  if (h.kind == TUBE_CUT) {
+    // Aluminium, milled flat: an even satin with a broad soft light across it and bright broken edges.
+    let y = abs(p.y);
+    let inner = y - part.z - thread_at(p.x);
+    let outer = part.w - grip_at(p.x, part) - y;
+    let joint = min(p.x - part.x, part.y - p.x);
+    // The light falls off towards the ends of each part and towards the bore.
+    let sweep = exp(-pow((p.x - mix(part.x, part.y, 0.36)) / (0.42 * (part.y - part.x) + 1.0), 2.0)) * (0.55 + 0.45 * smoothstep(0.0, 2.2, inner));
+    let edge = smoothstep(0.17, 0.05, min(inner, outer));
+    let line = smoothstep(0.03, 0.08, joint);
+    return (vec3<f32>(0.034, 0.0365, 0.039) + vec3<f32>(0.100, 0.103, 0.104) * sweep) * line * (1.0 - 0.45 * smoothstep(0.55, 0.17, inner)) + vec3<f32>(0.27, 0.29, 0.30) * edge * line;
+  }
+  if (h.kind == TUBE_SIDE) { return vec3<f32>(0.040, 0.042, 0.045) + 0.05 * lamps(reflect(d, n)); }
+  if (h.kind == TUBE) {
+    // Black anodised threads against stray light. Each flank catches a little of the lamps.
+    let k = fract(p.x / 0.55);
+    let tilt = normalize(n + vec3<f32>(select(-0.75, 0.75, k > 0.5), 0.0, 0.0));
+    let deep = clamp(1.0 + 0.6 * p.z / (part.z + 1.0), 0.0, 1.0);
+    let side = max(dot(tilt, normalize(vec3<f32>(-0.45, 0.55, 0.70))), 0.0);
+    return (vec3<f32>(0.004, 0.0045, 0.005) + vec3<f32>(0.030, 0.033, 0.037) * side * side + 0.018 * lamps(reflect(d, tilt))) * deep;
+  }
+  // Outside: black satin, with a fine engraved scale on the front ring and one on the last.
+  let turn = atan2(-p.z, abs(p.y)) * 57.29578;
+  let satin = vec3<f32>(0.013, 0.014, 0.0155) * (0.4 + max(n.y, 0.0)) + 0.030 * lamps(reflect(d, n));
+  let u = p.x - part.x;
+  let mark = floor(turn / 2.5 + 0.5);
+  let long = select(0.9, 1.7, abs(fract(mark / 4.0)) < 0.01);
+  let ticks = step(abs(turn - 2.5 * mark) * part.w * 0.01745, 0.055) * step(0.35, u) * step(u, 0.35 + long) * step(2.0, mark);
+  let rim = smoothstep(0.10, 0.03, u) + smoothstep(0.10, 0.03, part.y - p.x);
+  let scored = select(0.0, ticks, h.id == 0 || h.id + 1 == i32(rows[7].z));
+  let groove = select(1.0, 0.35, grip_at(p.x, part) > 0.0);
+  return satin * groove + vec3<f32>(0.42, 0.43, 0.42) * scored + vec3<f32>(0.05) * rim;
+}
+
+// Nine thin steel leaves, blackened, each lying over the next.
+fn blade(h: Hit, p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  if (h.kind == BLADE_CUT) { return vec3<f32>(0.20, 0.21, 0.22); }
+  let count = max(rows[7].w, 3.0);
+  let r = length(p.yz);
+  // The edge of each leaf runs on from a side of the opening, straight out to the barrel.
+  let step_to = 6.2831853 / count;
+  let k = fract((atan2(p.z, p.y) - acos(min(rows[8].y * cos(0.5 * step_to) / r, 1.0))) / step_to - 0.5);
+  let away = k * step_to * r;
+  let lip = smoothstep(0.16, 0.05, away);
+  let shade = 0.30 + 0.70 * smoothstep(1.0, 0.45, k);
+  let n = normalize(vec3<f32>(-sign(d.x), 0.30 * (k - 0.5), 0.40));
+  return vec3<f32>(0.075, 0.079, 0.084) * shade + 0.05 * lamps(reflect(d, n)) * shade + vec3<f32>(0.30, 0.31, 0.32) * min(lip, 1.0);
+}
+
+fn screen(p: vec3<f32>) -> vec3<f32> {
+  // Ground glass. The lens throws the picture on it upside down.
+  let uv = vec2<f32>(0.5 + p.z / (2.0 * rows[10].z), 0.5 + p.y / (2.0 * rows[10].w));
+  let e = min(rows[10].w - abs(p.y), p.z + rows[10].z);
+  let border = 1.0 - smoothstep(0.35, 0.5, e);
+  return mix(textureSampleLevel(photo_there, smooth_there, uv, 0.0).rgb * 1.25 + vec3<f32>(0.006), vec3<f32>(0.10), border);
+}
+
+fn opaque(h: Hit, p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+  if (h.kind == BED) { return bed(p); }
+  if (h.kind == BLADE || h.kind == BLADE_CUT) { return blade(h, p, d); }
+  if (h.kind == SCREEN) { return screen(p); }
+  return metal(h, p, d);
+}
+
+fn glassy(kind: i32) -> bool { return kind == FRONT || kind == BACK || kind == CUT || kind == FLAT_FRONT || kind == FLAT_BACK || kind == RIM; }
+
+// The cut's edges are broken with a fine polished bevel, which catches the lamps.
+fn bevel(p: vec3<f32>, i: i32) -> vec3<f32> {
+  let at = 48u + 4u * u32(i);
+  let a = rows[at];
+  let b = rows[at + 1u];
+  let r = rows[at + 2u].x;
+  let y = abs(p.y);
+  let ya = min(y, a.z);
+  let yb = min(y, b.z);
+  // Distances to the two faces, along their normals.
+  let left = (p.x - a.x - sag(a.y, ya)) * sqrt(max(1.0 - a.y * a.y * ya * ya, 0.05));
+  let right = (b.x + sag(b.y, yb) - p.x) * sqrt(max(1.0 - b.y * b.y * yb * yb, 0.05));
+  let w = 0.16;
+  let up = select(0.35, 1.0, p.y > 0.0);
+  return vec3<f32>(0.95, 1.05, 1.08) * (0.55 * smoothstep(w, 0.3 * w, left) * (0.55 + 0.45 * up) + 0.34 * smoothstep(w, 0.3 * w, right) + 0.55 * up * smoothstep(w, 0.3 * w, r - y));
+}
+
+fn index_of(i: i32, wave: f32) -> f32 {
+  if (i < 0) { return 1.0; }
+  return bm_lens_index(rows[51u + 4u * u32(i)].xyz, wave);
+}
+
+// Follow light of one wavelength through the glass. `first` is the hit where the ray enters it.
+fn follow(origin: vec3<f32>, direction: vec3<f32>, first: Hit, wave: f32) -> vec3<f32> {
+  var o = origin;
+  var d = direction;
+  var h = first;
+  var cur = AIR;
+  var light = vec3<f32>(0.0);
+  var pass_on = vec3<f32>(1.0);
+  var thrown = 0;
+  for (var b = 0; b < 14; b = b + 1) {
+    let p = o + h.t * d;
+    if (h.kind == NOTHING) { light += pass_on * select(lamps(d), haze(d), thrown > 1); break; }
+    if (!glassy(h.kind)) { light += pass_on * opaque(h, p, d); break; }
+    let e = rows[50u + 4u * u32(h.id)];
+    if (cur >= 0) {
+      // Dense glass keeps a little violet, all glass a little red.
+      let stain = rows[51u + 4u * u32(cur)].w;
+      let keep = vec3<f32>(0.0052, 0.0016, 0.0022 + 0.010 * stain);
+      pass_on *= exp(-h.t * keep);
+    }
+    var n = h.n;
+    if (dot(n, d) > 0.0) { n = -n; }
+    var next = AIR;
+    if (cur < 0) { next = h.id; }
+    else if ((h.kind == BACK || h.kind == FLAT_BACK) && e.z > 0.5) { next = cur + 1; }
+    else if ((h.kind == FRONT || h.kind == FLAT_FRONT) && e.y > 0.5) { next = cur - 1; }
+    let n1 = index_of(cur, wave);
+    let n2 = index_of(next, wave);
+    let c = clamp(-dot(d, n), 0.0, 1.0);
+    var f = bm_lens_bare(c, n1, n2);
+    if (h.kind == RIM && cur >= 0 && next < 0) {
+      // The rim is ground, not polished: part of the light stops there and glows.
+      let lift = 0.5 + 0.5 * p.y / max(length(p.yz), 0.1);
+      light += pass_on * vec3<f32>(0.016, 0.019, 0.021) * lift;
+      pass_on *= 0.72;
+    }
+    if (b == 0 && h.kind == CUT) { light += bevel(p, h.id); }
+    let mirror = reflect(d, n);
+    let coated = (h.kind == FRONT || h.kind == BACK) && (cur < 0 || next < 0);
+    if (coated && f < 0.9) {
+      // Each surface has its layer made for another colour, so what is left over is straw,
+      // magenta or green, and shifts to shorter waves as the light slants.
+      let side = f32(h.id * 2 + select(0, 1, h.kind == BACK));
+      let made = 0.43 + 0.12 * (side - 3.0 * floor(side / 3.0));
+      f = bm_lens_coat(c, n1, n2, wave * 0.52 / made);
+      // A wide tent of light fills the coated faces with what the layer sends back.
+      light += pass_on * f * tent(mirror);
+    }
+    let q = bm_lens_refract(d, n, n1 / n2);
+    if (q.w < 0.5) { d = mirror; thrown = thrown + 1; }
+    else {
+      // The reflected part sees the lamps, or on the inside a dim echo of them.
+      light += pass_on * f * select(haze(mirror), lamps(mirror), cur < 0 && thrown == 0);
+      pass_on *= 1.0 - f;
+      d = q.xyz;
+      cur = next;
+    }
+    if (pass_on.g < 0.01) { break; }
+    o = p;
+    if (cur >= 0) {
+      var inner = Hit(FAR, NOTHING, 0, vec3<f32>(0.0));
+      element(&inner, o, d, cur);
+      h = inner;
+      if (h.kind == NOTHING) { break; }
+    } else { h = world(o, d); }
+  }
+  return light;
+}
+
+// The first frame after a change on a dense screen is half as wide and half as tall, packed into
+// the corner of the layer. This reads it at a pixel of the whole layer.
+fn packed(p: vec2<f32>) -> vec3<f32> {
+  let q = p * 0.5 - 0.5;
+  let a = vec2<i32>(floor(q));
+  let w = q - floor(q);
+  let most = vec2<i32>(textureDimensions(past_glass)) / 2 - 1;
+  let x0 = textureLoad(past_glass, clamp(a, vec2<i32>(0), most), 0).rgb;
+  let x1 = textureLoad(past_glass, clamp(a + vec2<i32>(1, 0), vec2<i32>(0), most), 0).rgb;
+  let y0 = textureLoad(past_glass, clamp(a + vec2<i32>(0, 1), vec2<i32>(0), most), 0).rgb;
+  let y1 = textureLoad(past_glass, clamp(a + vec2<i32>(1, 1), vec2<i32>(0), most), 0).rgb;
+  return mix(mix(x0, x1, w.x), mix(y0, y1, w.x), w.y);
+}
+
+@fragment
+fn fs_cutaway(in: VsOut) -> @location(0) vec4<f32> {
+  // Alpha counts the samples of a pixel. The first frame after a change takes one wavelength for
+  // all three colours. Later ones trace three, in one tile of eight by eight pixels out of four.
+  let at = vec2<i32>(in.pos.xy);
+  let frame = u32(1.0 / rows[11].y + 0.5) - 1u;
+  let quick = frame == 0u;
+  let dense = rows[0].z > 1.3;
+  var pos = in.pos.xy;
+  var past = vec4<f32>(0.0);
+  if (quick) {
+    if (dense) {
+      pos = floor(pos) * 2.0 + 1.0;
+      let size = vec2<f32>(textureDimensions(past_glass));
+      if (pos.x > size.x + 1.0 || pos.y > size.y + 1.0) { return vec4<f32>(0.0); }
+    }
+  } else if (frame == 1u && dense) { past = vec4<f32>(packed(pos), 0.5); }
+  else { past = textureLoad(past_glass, at, 0); }
+  if (!inside(pos, rows[5])) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+  if (!quick) {
+    let tile = vec2<u32>(at) / 8u;
+    if (((tile.x & 1u) + 2u * ((tile.x + tile.y) & 1u)) != (frame & 3u)) { return past; }
+  }
+  let seed = rows[11].x;
+  let j = fract(vec2<f32>(0.5, 0.5) + seed * vec2<f32>(0.7548777, 0.5698403)) - 0.5;
+  let v = rows[0];
+  let s = vec2<f32>(pos.x + j.x - v.x, v.y - pos.y - j.y) / (v.z * v.w);
+  let o = rows[1].xyz;
+  let d = normalize(s.x * rows[2].xyz + s.y * rows[3].xyz - rows[4].xyz);
+  let h = world(o, d);
+  var c = vec3<f32>(0.0);
+  if (glassy(h.kind)) {
+    let w = fract(seed * 0.618034) * 0.04;
+    c = follow(o, d, h, 0.525 + w);
+    if (!quick) {
+      c.r = follow(o, d, h, 0.595 + w).r;
+      c.b = follow(o, d, h, 0.450 + w).b;
+    }
+  } else if (h.kind != NOTHING) { c = opaque(h, o + h.t * d, d); }
+  c = clamp(c, vec3<f32>(0.0), vec3<f32>(24.0));
+  if (quick) { return vec4<f32>(c, 0.5); }
+  let count = select(past.a + 1.0, 1.0, past.a < 0.75);
+  return vec4<f32>(mix(past.rgb, c, 1.0 / count), count);
+}
+"""
+
+/// Puts the layers on the page and draws light as lines over them.
+const PAGE: str = """
+@group(0) @binding(2) var glass_now: texture_2d<f32>;
+@group(0) @binding(3) var photo_now: texture_2d<f32>;
+@group(0) @binding(4) var smooth_now: sampler;
+
+struct Two { @location(0) color: vec4<f32>, @location(1) glow: vec4<f32> };
+
+fn glass_at(p: vec2<f32>) -> vec3<f32> {
+  if (rows[11].y < 0.99 || rows[0].z <= 1.3) { return textureLoad(glass_now, vec2<i32>(p), 0).rgb; }
+  // The packed first frame.
+  return textureSampleLevel(glass_now, smooth_now, p * 0.5 / vec2<f32>(textureDimensions(glass_now)), 0.0).rgb;
+}
+
+@fragment
+fn fs_page(in: VsOut) -> Two {
+  let p = in.pos.xy;
+  let frame = rows[6];
+  var out: Two;
+  out.glow = vec4<f32>(0.0);
+  out.color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  if (inside(p, frame)) {
+    let uv = (p - frame.xy) / (frame.zw - frame.xy);
+    out.color = vec4<f32>(textureSampleLevel(photo_now, smooth_now, uv, 0.0).rgb, 1.0);
+  } else if (inside(p, rows[5]) && !inside(p, rows[12])) {
+    let c = glass_at(p);
+    out.color = vec4<f32>(c, 1.0);
+    out.glow = vec4<f32>(0.55 * smoothstep(0.9, 3.0, max(c.r, max(c.g, c.b))));
+  }
+  return out;
+}
+
+struct Line { ends: vec4<f32>, ink: vec4<f32>, more: vec4<f32> };
+@group(0) @binding(5) var<storage, read> lines: array<Line>;
+
+struct LineOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) across: f32,
+  @location(1) @interpolate(flat) half: f32,
+  @location(2) @interpolate(flat) ink: vec4<f32>,
+  @location(3) path: f32,
+  @location(4) @interpolate(flat) wave: f32,
+};
+
+// The pixel under a point of the cut.
+fn seen(p: vec2<f32>) -> vec2<f32> {
+  let v = rows[0];
+  let q = vec3<f32>(p, 0.02) - rows[1].xyz;
+  let k = v.z * v.w / -dot(q, rows[4].xyz);
+  return vec2<f32>(v.x + k * dot(q, rows[2].xyz), v.y - k * dot(q, rows[3].xyz));
+}
+
+@vertex
+fn vs_line(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> LineOut {
+  var out: LineOut;
+  out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+  if (n >= u32(rows[13].x)) { return out; }
+  let l = lines[n];
+  var a = l.ends.xy;
+  var b = l.ends.zw;
+  // more: optical path at the start, optical length, half width in pixels, kind.
+  if (l.more.w < 1.5) { a = seen(a); b = seen(b); }
+  let size = max(length(b - a), 0.001);
+  let u = (b - a) / size;
+  let side = vec2<f32>(-u.y, u.x);
+  let far = (i == 1u) || (i == 2u) || (i == 4u);
+  let left = (i == 2u) || (i == 4u) || (i == 5u);
+  let half = l.more.z + 0.75;
+  let p = select(a - u * 0.35, b + u * 0.35, far) + side * select(-half, half, left);
+  let page = vec2<f32>(rows[13].y, rows[13].z);
+  out.pos = vec4<f32>(p.x / page.x * 2.0 - 1.0, 1.0 - p.y / page.y * 2.0, 0.0, 1.0);
+  out.across = select(-half, half, left);
+  out.half = l.more.z;
+  out.ink = l.ink;
+  out.path = l.more.x + select(0.0, l.more.y, far);
+  out.wave = select(0.0, 1.0, l.more.w > 0.5 && l.more.w < 1.5);
+  return out;
+}
+
+@fragment
+fn fs_line(in: LineOut) -> Two {
+  let cover = clamp(in.half + 0.5 - abs(in.across), 0.0, 1.0);
+  var k = 1.0;
+  if (in.wave > 0.5) {
+    // Crests of equal optical path: the shape of a wavefront.
+    let f = abs(fract(in.path / rows[14].x - rows[14].y) - 0.5) * 2.0;
+    k = 0.72 + rows[14].z * smoothstep(0.90, 1.0, f);
+  }
+  var out: Two;
+  out.color = vec4<f32>(in.ink.rgb * cover * k, 0.0);
+  out.glow = vec4<f32>(in.ink.a * cover);
+  return out;
+}
+"""

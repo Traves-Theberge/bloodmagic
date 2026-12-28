@@ -4,8 +4,9 @@ namespace bm_dark_survey
 priv fn page(w: u64, h: u64, query: str = "engine=cpu", cols: u32 = 480u32) -> Studio needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let fonts: Vec<Vec<u8>> = []
     for name in ["IBMPlexSansCondensed-SemiBold", "Inter-Medium", "JetBrainsMono-Regular"] { fonts.push(std.sys.Fs.read("docs/fonts/${name}.woff2")?) }
-    let .Some(s) = Studio.load(fonts, w, h, 1.0, bm_site_scan.coarse(cols)) else { fail std.Malformed { at: 0u64 } }
+    let .Some(s) = Studio.load(fonts, w, h, 1.0, .Some(bm_site_scan.coarse(cols))) else { fail std.Malformed { at: 0u64 } }
     s.route(query)
+    while s.quick { s.finish() }
     move s
 }
 priv fn tick(mut s: Studio, seconds: f64, reduced: bool = false) { let _ = bm_surface.Surface.draw<Studio>(mut s, bm_surface.Tick { seconds, reduced }) }
@@ -25,12 +26,12 @@ test "left alone, a sweep finishes, waits and is followed by one that finds chan
     assert s.running && s.into_first
     s.rate = 2u64
     let t: f64 = 0.0
-    while s.running { t += 0.1; tick(mut s, t); assert t < 60.0 }
+    while s.running { t += 0.1; let _ = s.step(bm_surface.Tick { seconds: t }); assert t < 60.0 }
     assert s.first.complete() && s.regions.is_empty()
-    while !s.running { t += 0.1; tick(mut s, t); assert t < 90.0 }
+    while !s.running { t += 0.1; let _ = s.step(bm_surface.Tick { seconds: t }); assert t < 90.0 }
     assert s.second && s.serial == 2u32
     s.finish()
-    assert s.space.volume() > 5.0 && !s.regions.is_empty()
+    assert s.regions.len() > 0u64 && s.regions[0].missing
 }
 
 test "with reduced motion the page draws one sweep and rests" {
@@ -44,7 +45,9 @@ test "with reduced motion the page draws one sweep and rests" {
 test "every control can be reached with Tab, has a name, and Tab leaves in the end" {
     for (w, h) in [(1440u64, 900u64), (390u64, 844u64)] {
         for tab in TABS {
-            let s = provide { std.sys.Host } { page(w, h, "engine=cpu&sweeps=2&tab=${tab.lower()}")? }
+            // Only Compare has more controls with a second sweep.
+            let sweeps = if tab == "Compare" { 1u32 } else { 0u32 }
+            let s = provide { std.sys.Host } { page(w, h, "engine=cpu&sweeps=${sweeps}&tab=${tab.lower()}")? }
             tick(mut s, 0.0)
             let n = 0u64
             while s.tab_by(false) { n += 1u64; assert !s.spoken.is_empty(); assert n < 100u64 }
@@ -92,15 +95,51 @@ test "the tripod moves to floor it can stand on and the old sweep is kept in vie
     assert s.space.volume() > 0.0
 }
 
-test "the CSV has one row for every point on show that no newer sweep repeats" {
+test "a link starts with the beam running and ends where sweeping one by one does" {
+    let a = provide { std.sys.Host } { page(900u64, 700u64)? }
+    for _ in 0u32..3u32 { a.finish(); a.start() }
+    a.finish()
+    let b = provide { std.sys.Host } { page(900u64, 700u64)? }
+    b.route("sweeps=3")
+    assert b.running && b.into_first && b.first.done == 0u32
+    let t: f64 = 0.0
+    let frames = 0u32
+    while b.quick { t += 0.016; let _ = b.step(bm_surface.Tick { seconds: t }); frames += 1u32; assert frames < 1000u32 }
+    assert frames > 5u32 && !b.running
+    assert b.serial == a.serial && b.state == a.state && b.space.count == a.space.count && a.space.count > 0u64
+    assert b.first.cells == a.first.cells && b.latest.cells == a.latest.cells
+}
+
+test "the whole CSV has one row for every point on show that no newer sweep repeats" {
     let s = provide { std.sys.Host } { page(900u64, 700u64, "engine=cpu&sweeps=1")? }
-    let text = std.text.from_utf8_lossy(s.csv())
+    let text = std.text.from_utf8_lossy(s.csv(true))
     let lines = text.split("\r\n")
     assert lines[0] == "source,x,y,z,intensity,changed"
     let want = 0u64
     for w in [s.first, s.latest] { for c in w.cells { if c != 0u32 && (c & bm_site_scan.RENEWED) == 0u32 { want += 1u64 } } }
     assert lines.len() == want + 2u64
     assert lines[1].split(",").len() == 6u64
+}
+
+test "the export states the exact size first, and the thinned file keeps every change" {
+    let s = provide { std.sys.Host } { page(900u64, 700u64, "engine=cpu&sweeps=3&tab=aim")? }
+    tick(mut s, 0.0)
+    s.pointer(bm_surface.Pointer { phase: 1u32, x: 400.0, y: 400.0 })
+    for i in 1u32..4u32 { tick(mut s, i.to_f64() * 0.016) }
+    s.pointer(bm_surface.Pointer { phase: 2u32, x: 400.0, y: 400.0 })
+    s.act(EXPORT, 0u64)
+    assert s.file.is_none()
+    let (thin, whole) = s.choice ?? (0u64, 0u64)
+    assert s.csv(false).len() == thin && s.csv(true).len() == whole
+    assert thin * 5u64 < whole
+    let marked = [0u64, 0u64]
+    for i in 0u64..2u64 { for l in std.text.from_utf8_lossy(s.csv(i == 1u64)).split("\r\n") { if l.ends_with(",1") { marked[i] += 1u64 } } }
+    assert marked[0] == marked[1] && marked[0] > 0u64
+    tick(mut s, 0.1)
+    tap(mut s, middle(s, SAVE, 0u64))
+    assert s.choice.is_none()
+    let .Some(f) = s.file else { assert false; return }
+    assert f.data.len() == thin && f.name.contains("thinned")
 }
 
 test "the sound is silent at first, stays quiet and never clips" {
