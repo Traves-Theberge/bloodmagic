@@ -91,21 +91,7 @@ fn rot2(a: f32) -> mat2x2<f32> {
   return mat2x2<f32>(vec2<f32>(c, s), vec2<f32>(-s, c));
 }
 
-fn world_to_head(p: vec3<f32>, po: Pose) -> vec3<f32> {
-  var q = p - po.head_c;
-  let xz = rot2(-po.head_yaw) * q.xz;
-  q.x = xz.x;
-  q.z = xz.y;
-  let yz = rot2(-po.head_pitch) * q.yz;
-  q.y = yz.x;
-  q.z = yz.y;
-  let xy = rot2(-po.head_roll) * q.xy;
-  q.x = xy.x;
-  q.y = xy.y;
-  return q;
-}
-
-fn head_dir_to_world(d: vec3<f32>, po: Pose) -> vec3<f32> {
+fn turn_head(d: vec3<f32>, po: Pose) -> vec3<f32> {
   var q = d;
   let xy = rot2(po.head_roll) * q.xy;
   q.x = xy.x;
@@ -116,43 +102,50 @@ fn head_dir_to_world(d: vec3<f32>, po: Pose) -> vec3<f32> {
   let xz = rot2(po.head_yaw) * q.xz;
   q.x = xz.x;
   q.z = xz.y;
-  return bm_safe_norm(q);
-}
-
-fn head_pt_to_world(q_in: vec3<f32>, po: Pose) -> vec3<f32> {
-  var q = q_in;
-  let xy = rot2(po.head_roll) * q.xy;
-  q.x = xy.x;
-  q.y = xy.y;
-  let yz = rot2(po.head_pitch) * q.yz;
-  q.y = yz.x;
-  q.z = yz.y;
-  let xz = rot2(po.head_yaw) * q.xz;
-  q.x = xz.x;
-  q.z = xz.y;
-  return q + po.head_c;
-}
-
-fn world_to_kb(p: vec3<f32>, po: Pose) -> vec3<f32> {
-  var q = p - po.kb_c;
-  let xz = rot2(po.kb_yaw) * q.xz;
-  q.x = xz.x;
-  q.z = xz.y;
-  let yz = rot2(-po.kb_pitch) * q.yz;
-  q.y = yz.x;
-  q.z = yz.y;
   return q;
 }
 
-fn kb_pt_to_world(q_in: vec3<f32>, po: Pose) -> vec3<f32> {
-  var q = q_in;
+fn turn_kb(d: vec3<f32>, po: Pose) -> vec3<f32> {
+  var q = d;
   let yz = rot2(po.kb_pitch) * q.yz;
   q.y = yz.x;
   q.z = yz.y;
   let xz = rot2(-po.kb_yaw) * q.xz;
   q.x = xz.x;
   q.z = xz.y;
-  return q + po.kb_c;
+  return q;
+}
+
+// The head and keyboard turns, the same for every point of a frame.
+var<private> head_turn: mat3x3<f32>;
+var<private> kb_turn: mat3x3<f32>;
+
+fn set_turns(po: Pose) {
+  let x = vec3<f32>(1.0, 0.0, 0.0);
+  let y = vec3<f32>(0.0, 1.0, 0.0);
+  let z = vec3<f32>(0.0, 0.0, 1.0);
+  head_turn = mat3x3<f32>(turn_head(x, po), turn_head(y, po), turn_head(z, po));
+  kb_turn = mat3x3<f32>(turn_kb(x, po), turn_kb(y, po), turn_kb(z, po));
+}
+
+fn world_to_head(p: vec3<f32>, po: Pose) -> vec3<f32> {
+  return (p - po.head_c) * head_turn;
+}
+
+fn head_dir_to_world(d: vec3<f32>, po: Pose) -> vec3<f32> {
+  return bm_safe_norm(head_turn * d);
+}
+
+fn head_pt_to_world(q: vec3<f32>, po: Pose) -> vec3<f32> {
+  return head_turn * q + po.head_c;
+}
+
+fn world_to_kb(p: vec3<f32>, po: Pose) -> vec3<f32> {
+  return (p - po.kb_c) * kb_turn;
+}
+
+fn kb_pt_to_world(q: vec3<f32>, po: Pose) -> vec3<f32> {
+  return kb_turn * q + po.kb_c;
 }
 
 fn hmin(a: Hit, b: Hit) -> Hit {
@@ -209,7 +202,15 @@ fn sd_cyl_z(p: vec3<f32>, h: f32, r: f32) -> f32 {
   return min(max(d.x, d.y), 0.0) + length(max(d, vec2<f32>(0.0)));
 }
 
+// Nearest surface found so far. Parts that cannot be nearer are skipped, which leaves the picture the same.
+var<private> nearest: f32 = 1e5;
+
+fn beyond(p: vec3<f32>, low: vec3<f32>, high: vec3<f32>) -> bool {
+  return length(max(max(low - p, p - high), vec3<f32>(0.0))) > nearest;
+}
+
 fn sd_hose(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, sag: vec3<f32>, r: f32, freq: f32, amp: f32) -> f32 {
+  if (sd_cap(p, a, b, r) - length(sag) - amp > nearest) { return 1e5; }
   var dmin = 1e5;
   var prev = a;
   for (var i = 1; i <= 12; i = i + 1) {
@@ -403,8 +404,23 @@ fn map_keyboard_and_hands(p: vec3<f32>, po: Pose) -> Hit {
   return res;
 }
 
+fn map_cables(p: vec3<f32>, po: Pose, body: Hit) -> Hit {
+  var res = body;
+  // Grounded desk cables only — stray hanging tube across blue screen removed!
+  let c2 = sd_hose(p, vec3<f32>(-0.60, 0.58, -1.19), vec3<f32>(-0.62, 0.14, -0.68), vec3<f32>(-0.04, -0.10, 0.08), 0.012, 0.0, 0.0);
+  let c3 = sd_hose(p, vec3<f32>(-0.36, -0.49, 0.50), vec3<f32>(-0.62, -0.50, 0.06), vec3<f32>(-0.05, 0.01, -0.08), 0.011, 0.0, 0.0);
+  let c4 = sd_hose(p, vec3<f32>(0.18, -0.49, 0.56), vec3<f32>(0.54, -0.50, 0.18), vec3<f32>(0.06, 0.01, 0.05), 0.012, 0.0, 0.0);
+  let c5 = sd_hose(p, head_pt_to_world(vec3<f32>(0.26, -0.14, -0.04), po), vec3<f32>(0.24, 0.02, -0.04), vec3<f32>(0.06, -0.06, 0.05), 0.011, 0.0, 0.0);
+  res = hmin(res, Hit(min(c2, c3), MAT_OCHRE_CABLE));
+  res = hmin(res, Hit(min(c4, c5), MAT_DARK_CABLE));
+  res = hmin(res, Hit(sd_rbox(p - vec3<f32>(-0.60, 0.58, -1.19), vec3<f32>(0.032, 0.026, 0.032), 0.005), MAT_GUNMETAL));
+
+  return res;
+}
+
 fn map_body_and_cables(p: vec3<f32>, po: Pose) -> Hit {
   var res = Hit(1e5, MAT_ARMOR);
+  if (beyond(p, vec3<f32>(-0.62, -0.62, -0.40), vec3<f32>(0.62, 0.32, 0.86))) { return map_cables(p, po, res); }
 
   // Exact world-space wrist gimbal centers so mechanical arms connect seamlessly with zero gaps!
   let lw = kb_pt_to_world(vec3<f32>(-0.318, 0.092, -0.056), po);
@@ -500,16 +516,7 @@ fn map_body_and_cables(p: vec3<f32>, po: Pose) -> Hit {
   res = hmin(res, Hit(h2, MAT_COPPER_HOSE));
   res = hmin(res, Hit(min(h1, h3), MAT_DARK_HOSE));
 
-  // Grounded desk cables only — stray hanging tube across blue screen removed!
-  let c2 = sd_hose(p, vec3<f32>(-0.60, 0.58, -1.19), vec3<f32>(-0.62, 0.14, -0.68), vec3<f32>(-0.04, -0.10, 0.08), 0.012, 0.0, 0.0);
-  let c3 = sd_hose(p, vec3<f32>(-0.36, -0.49, 0.50), vec3<f32>(-0.62, -0.50, 0.06), vec3<f32>(-0.05, 0.01, -0.08), 0.011, 0.0, 0.0);
-  let c4 = sd_hose(p, vec3<f32>(0.18, -0.49, 0.56), vec3<f32>(0.54, -0.50, 0.18), vec3<f32>(0.06, 0.01, 0.05), 0.012, 0.0, 0.0);
-  let c5 = sd_hose(p, head_pt_to_world(vec3<f32>(0.26, -0.14, -0.04), po), vec3<f32>(0.24, 0.02, -0.04), vec3<f32>(0.06, -0.06, 0.05), 0.011, 0.0, 0.0);
-  res = hmin(res, Hit(min(c2, c3), MAT_OCHRE_CABLE));
-  res = hmin(res, Hit(min(c4, c5), MAT_DARK_CABLE));
-  res = hmin(res, Hit(sd_rbox(p - vec3<f32>(-0.60, 0.58, -1.19), vec3<f32>(0.032, 0.026, 0.032), 0.005), MAT_GUNMETAL));
-
-  return res;
+  return map_cables(p, po, res);
 }
 
 fn map_env(p: vec3<f32>, po: Pose) -> Hit {
@@ -546,11 +553,14 @@ fn map_env(p: vec3<f32>, po: Pose) -> Hit {
 }
 
 fn map_scene(p: vec3<f32>, po: Pose) -> Hit {
-  var h = map_head(p, po);
-  h = hmin(h, map_keyboard_and_hands(p, po));
-  h = hmin(h, map_body_and_cables(p, po));
-  h = hmin(h, map_env(p, po));
-  return h;
+  // The room is cheapest, so it sets the first bound.
+  let room = map_env(p, po);
+  nearest = room.d;
+  let head = map_head(p, po);
+  nearest = min(nearest, head.d);
+  let keys = map_keyboard_and_hands(p, po);
+  nearest = min(nearest, keys.d);
+  return hmin(hmin(hmin(head, keys), map_body_and_cables(p, po)), room);
 }
 
 fn calc_normal(p: vec3<f32>, po: Pose) -> vec3<f32> {
@@ -781,6 +791,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let aspect = res.x / res.y;
   let sp = vec2<f32>((in.uv.x - 0.5) * aspect, 0.5 - in.uv.y);
   let po = make_pose(u.u0.x * max(u.u1.x, 0.0));
+  set_turns(po);
   let intensity = clamp(u.u1.y, 0.2, 2.5);
 
   let ro = vec3<f32>(-0.16 + 0.026 * po.sway, 0.14 + 0.012 * po.breath, 2.42);

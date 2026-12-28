@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-439 libraries for UI, graphics, audio, maps and science.
+440 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -145,7 +145,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_audio_dsp_pro`](libs/audio/bm_audio_dsp_pro/) | EQ, compression, limiting and onset detection |
 | [`bm_audio_meter`](libs/audio/bm_audio_meter/) | Loudness, true peak and stereo metering |
 | [`bm_geo`](libs/maps/bm_geo/) | Datums, projections, geoid heights and LAS records |
-| [`bm_geotiff`](libs/maps/bm_geotiff/) | Elevation windows from GeoTIFF |
+| [`bm_geotiff`](libs/maps/bm_geotiff/) | GeoTIFF windows for heights, imagery and change bands |
 | [`bm_map_plans`](libs/maps/bm_map_plans/) | Calibrated plans, fixtures and sections |
 | [`bm_blueprint`](libs/maps/bm_blueprint/) | Registered drawings, storeys and equipment |
 | [`bm_map_signals`](libs/maps/bm_map_signals/) | Station series, LiDAR and radar geometry |
@@ -204,7 +204,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 360 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 439 libraries and 13 tools.
+The other 361 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 440 libraries and 13 tools.
 <!-- packages:end -->
 
 ## Native examples

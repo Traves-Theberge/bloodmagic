@@ -8,3 +8,16 @@ The unmodified file `rev271.wav` is [Audio from “The Big Empty” near Saturn]
 - Recorded data from the Radio and Plasma Wave Science instrument during the first Grand Finale dive on 26 April 2017, Rev 271. See [NASA’s explanation](https://science.nasa.gov/photojournal/the-sound-of-science-comparison-of-cassini-ring-crossings/).
 
 Umbra displays the elapsed time, amplitudes and frequencies of the distributed audio clip. They are not calibrated spacecraft time or electric field measurements. Blood resamples it for the 48 kHz engine and duplicates the mono channel. WAV exports may also be trimmed and gain-adjusted. Retain credit, a link to the license and a description of changes when redistributing the clip or an adaptation.
+
+## Web delivery
+
+`rev271.flac` is a lossless encoding of the same RPWS recording, courtesy of NASA and The University of Iowa, © 2017 The University of Iowa, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The linked original WAV is unchanged. The FLAC has the same 1,124,720 mono samples, original rate and bit depth. Only the container and encoding changed. The studio requests the compressed file when a listener selects Cassini or opens a Cassini link.
+
+To reproduce it from this directory with FLAC 1.5.0, use a new output path and compare the result.
+
+```sh
+flac -8 --verify --no-seektable --no-padding -o rebuilt.flac rev271.wav
+cmp rebuilt.flac rev271.flac
+```
+
+`blood test bm_umbra --timeout 180` compares the decoded audio sample by sample before resampling.

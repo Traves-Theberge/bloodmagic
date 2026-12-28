@@ -15,6 +15,9 @@ struct Image {
     sample:u64
     bytes:u64
     mask:bool
+    bands:u64=1
+    alpha:u64=0
+    tables:Option<Field>=.None
     nodata:f64
 }
 
@@ -33,24 +36,51 @@ pub fn Elevation.masked(t:Elevation) -> bool {t.mask is .Some(_)}
 
 fn nan() -> f64 {std.f64.from_bits(0x7ff8000000000000u64)}
 
-fn describe(d:Directory,raw:[u8],mask:bool) -> Image fails {Issue} {
+fn uniform(d:Directory,raw:[u8],code:u64,bands:u64,fallback:u64) -> u64 fails {Issue} {
+    let .Some(t)=d.field(code) else {return fallback}
+    if t.kind!=3 || (t.count!=1 && t.count!=bands) {fail Issue.Field}
+    let first=t.element(raw,0)
+    for i in 1u64..t.count {if t.element(raw,i)!=first {fail Issue.Band}}
+    first
+}
+
+fn describe(d:Directory,raw:[u8],mask:bool,allow_colour:bool=false) -> Image fails {Issue} {
     let width=d.uint(raw,256)?
     let height=d.uint(raw,257)?
     if width==0 || height==0 || width>2147483647 || height>2147483647 {fail Issue.Size}
-    let bits=d.uint(raw,258)?
-    let sample=d.uint(raw,339,1)?
+    let bands=d.uint(raw,277,1)?
+    if d.uint(raw,274,1)?!=1 || d.uint(raw,284,1)?!=1 {fail Issue.Band}
+    if bands!=1 && (mask || !allow_colour || (bands!=3 && bands!=4)) {fail Issue.Band}
+    let bits=if bands==1 {d.uint(raw,258)?} else {uniform(d,raw,258,bands,0)?}
+    let sample=if bands==1 {d.uint(raw,339,1)?} else {uniform(d,raw,339,bands,1)?}
     let codec=d.uint(raw,259,1)?
     let pred=d.uint(raw,317,1)?
-    if d.uint(raw,274,1)?!=1 || d.uint(raw,284,1)?!=1 || d.uint(raw,277,1)?!=1 {fail Issue.Band}
+    let photo=d.uint(raw,262,1)?
+    let alpha=0u64
+    let tables:Option<Field> = .None
     if mask {
         if bits!=1 || d.uint(raw,266,1)?!=1 || pred!=1 {fail Issue.Band}
+    } else if (d.uint(raw,254)? & 4u64)!=0 {fail Issue.Band}
+    else if bands>1 {
+        if bits!=8 || sample!=1 || (photo!=2 && !(codec==7 && photo==6)) {fail Issue.Band}
+        if bands==4 {
+            alpha=d.uint(raw,338)?
+            if alpha>2 {fail Issue.Band}
+        }
+        if codec==7 {
+            if bands!=3 || pred!=1 {fail Issue.Band}
+            if d.field(347) is .Some(t) {
+                if t.width!=1 || t.count<4 {fail Issue.Block}
+                tables=.Some(t)
+            }
+        }
     } else {
-        if d.uint(raw,262,1)?!=1 || (d.uint(raw,254)? & 4u64)!=0 {fail Issue.Band}
+        if photo!=1 {fail Issue.Band}
         if sample==3 {
             if bits!=32 && bits!=64 {fail Issue.Band}
         } else if (sample!=1 && sample!=2) || (bits!=8 && bits!=16 && bits!=32) {fail Issue.Band}
     }
-    if codec!=1 && codec!=5 && codec!=8 && codec!=32946 {fail Issue.Codec}
+    if codec!=1 && codec!=5 && codec!=8 && codec!=32946 && !(codec==7 && bands==3) {fail Issue.Codec}
     if pred!=1 && !(pred==2 && sample!=3) && !(pred==3 && sample==3) {fail Issue.Predictor}
     let tiled=d.field(324) is .Some(_)
     let .Some(offsets)=d.field(if tiled {324u64} else {273u64}) else {fail Issue.Block}
@@ -64,11 +94,11 @@ fn describe(d:Directory,raw:[u8],mask:bool) -> Image fails {Issue} {
     if offsets.count!=across*down || offsets.count!=lengths.count {fail Issue.Block}
     let nodata=nan()
     let tag=d.string(raw,42113)?
-    if tag!="" && tag.lower()!="nan" {
+    if bands==1 && tag!="" && tag.lower()!="nan" {
         nodata=try {std.num.parse_f64(tag)?} catch {_=>{fail Issue.Field}}
         if sample==3 && bits==32 {nodata=nodata.to_f32().to_f64()}
     }
-    Image {width,height,columns,rows,across,tiled,offsets,lengths,codec,predictor:pred,sample,bytes:bits/8,mask,nodata}
+    Image {width,height,columns,rows,across,tiled,offsets,lengths,codec,predictor:pred,sample,bytes:bits/8,mask,nodata,bands,alpha,tables}
 }
 
 fn children(d:Directory,raw:[u8],mut pending:Vec<u64>) fails {Issue} {
@@ -86,28 +116,6 @@ fn children(d:Directory,raw:[u8],mut pending:Vec<u64>) fails {Issue} {
 /// Validate the base directory, registration and block tables. Follow local
 /// directory offsets to find a matching mask without decoding any overviews.
 pub fn elevation(raw:[u8]) -> Elevation fails {Issue} {
-    let f=Format.parse(raw)?
-    let first=f.first(raw)
-    let d=f.directory(raw,first)?
-    if d.string(raw,270)?.starts_with("BloodMagic analysis | ") {fail Issue.Band}
-    let base=describe(d,raw,false)?
-    let info=reference(d,raw)?
-    let mask:Option<Image> = .None
-    let pending:Vec<u64> = []
-    children(d,raw,mut pending)?
-    let seen:Set<u64> = Set.new()
-    let _=seen.insert(first)
-    let i=0u64
-    while i<pending.len() {
-        let at=pending[i]
-        if !seen.insert(at) {fail Issue.Directory}
-        let item=f.directory(raw,at)?
-        children(item,raw,mut pending)?
-        if (item.uint(raw,254)? & 4u64)!=0 && item.uint(raw,256)?==base.width && item.uint(raw,257)?==base.height {
-            if mask is .Some(_) {fail Issue.Directory}
-            mask=.Some(describe(item,raw,true)?)
-        }
-        i+=1
-    }
-    Elevation {reference:info,base,mask,length:raw.len()}
+    let r=open_raster(raw,raw.len(),false)?
+    Elevation {reference:r.reference,base:r.base,mask:r.mask,length:r.length}
 }

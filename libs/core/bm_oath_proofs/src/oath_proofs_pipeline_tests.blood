@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MIT
+namespace bm_oath_proofs
+
+priv const PIPE_BUNDLE_ID: str = "release-pipeline-w25-w37"
+priv const PIPE_EXPECTED_HEAD_CHAIN: str = "df4f91f8c07a0b5a5e704382859d57835c2f36037f6da725d0ece38ab6475581"
+priv const PIPE_EXPECTED_MERKLE_ROOT: str = "d13b52bfee6a9d162400e654e6593f54cc3883cc0a8119209fa6c27c7689f8da"
+priv const PIPE_EXPECTED_BUNDLE_DIGEST: str = "ba37dac73c3996b115787524d9640c75aba3aa94153dc4ba02dde5cef48a33c7"
+
+priv fn pipe_must_claim(stage: str, schema: str, payload: str, passed: bool) -> ReceiptStageClaim {
+    let digest = digest_str_sha256_hex(payload)
+    match ReceiptStageClaim.new(stage, schema, digest, passed) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            ReceiptStageClaim {
+                stage_name: stage.clone(),
+                schema_tag: schema.clone(),
+                artifact_digest: GENESIS_CHAIN_DIGEST,
+                passed,
+            }
+        },
+    }
+}
+
+priv fn pipe_release_claims() -> Vec<ReceiptStageClaim> {
+    [
+        pipe_must_claim(
+            "wasm_fuel_gate",
+            "bm_wasm_fuel.trap_receipt.v1",
+            "{\"schema\":\"bm_wasm_fuel.trap_receipt.v1\",\"ok\":false,\"export\":\"step\",\"fuel_limit\":50000}",
+            true,
+        ),
+        pipe_must_claim(
+            "blueprint_rack_audit",
+            "bm.blueprint_audit.rack.v1",
+            "{\"schema\":\"bm.blueprint_audit.rack.v1\",\"rack\":\"core-42u\",\"errors\":0}",
+            true,
+        ),
+        pipe_must_claim(
+            "iso_blueprint_rack",
+            "bm.iso_blueprint.rack.v1",
+            "{\"schema\":\"bm.iso_blueprint.rack.v1\",\"rack\":\"core-42u\",\"units\":42}",
+            true,
+        ),
+        pipe_must_claim(
+            "patina_pbr_manifest",
+            "bm.patina_pbr.manifest.v1",
+            "{\"schema\":\"bm.patina_pbr.manifest.v1\",\"materials\":6,\"deterministic\":true}",
+            true,
+        ),
+        pipe_must_claim(
+            "gaussian_splat_audit",
+            "bm.gaussian_splat.audit.v1",
+            "{\"schema\":\"bm.gaussian_splat.audit.v1\",\"splats\":4096,\"within_budget\":true}",
+            true,
+        ),
+        pipe_must_claim(
+            "vsh_vfs_patch",
+            "bm.vsh.vfs_patch.v1",
+            "{\"schema\":\"bm.vsh.vfs_patch.v1\",\"entries\":3,\"readonly\":true}",
+            true,
+        ),
+    ]
+}
+
+priv fn pipe_flip_hex_char(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b0 = s.byte(0u64)
+    out.push_byte(if b0 == 0x30u8 { 0x31u8 } else { 0x30u8 })
+    for i in 1u64..s.len() {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn pipe_contains(haystack: str, needle: str) -> bool {
+    let hl = haystack.len()
+    let nl = needle.len()
+    if nl == 0u64 || hl < nl {
+        return false
+    }
+    let limit = hl - nl + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nl {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pipe_has_raw_control_or_del(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pipe_clone_strs(xs: Vec<str>) -> Vec<str> {
+    let n = xs.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(xs[i].clone())
+    }
+    move out
+}
+
+priv fn pipe_with_claim(
+    base: ReceiptWitnessBundle,
+    idx: u64,
+    replacement: ReceiptStageClaim,
+) -> ReceiptWitnessBundle {
+    let n = base.claims.len()
+    let claims: Vec<ReceiptStageClaim> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i == idx {
+            claims.push(ReceiptStageClaim {
+                stage_name: replacement.stage_name.clone(),
+                schema_tag: replacement.schema_tag.clone(),
+                artifact_digest: replacement.artifact_digest.clone(),
+                passed: replacement.passed,
+            })
+        } else {
+            claims.push(ReceiptStageClaim {
+                stage_name: base.claims[i].stage_name.clone(),
+                schema_tag: base.claims[i].schema_tag.clone(),
+                artifact_digest: base.claims[i].artifact_digest.clone(),
+                passed: base.claims[i].passed,
+            })
+        }
+    }
+    ReceiptWitnessBundle {
+        schema_version: base.schema_version.clone(),
+        hash_algorithm: base.hash_algorithm.clone(),
+        bundle_id: base.bundle_id.clone(),
+        stage_count: base.stage_count,
+        claims: move claims,
+        leaf_digests: pipe_clone_strs(base.leaf_digests),
+        chain_digests: pipe_clone_strs(base.chain_digests),
+        head_chain_digest: base.head_chain_digest.clone(),
+        merkle_root: base.merkle_root.clone(),
+        bundle_digest: base.bundle_digest.clone(),
+    }
+}
+
+priv fn pipe_expect_leaf_mismatch(bundle: ReceiptWitnessBundle, expected_index: u64) -> bool {
+    if verify_witness_bundle(bundle) {
+        return false
+    }
+    match check_witness_bundle(bundle) {
+        .Err(.DigestMismatch { field, index }) => field == "leaf_digest" && index == expected_index,
+        _ => false,
+    }
+}
+
+test "pipeline 1. 6-stage release witness builds and verifies deterministically" {
+    let b1 = match build_witness_bundle(PIPE_BUNDLE_ID, pipe_release_claims()) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    let b2 = match build_witness_bundle(PIPE_BUNDLE_ID, pipe_release_claims()) {
+        .Ok(b) => move b,
+        .Err(_) => { assert false; return },
+    }
+    assert b1.schema_version == WITNESS_SCHEMA_VERSION
+    assert b1.hash_algorithm == WITNESS_HASH_ALGORITHM
+    assert b1.stage_count == 6u64
+    assert b1.claims.len() == 6u64
+    assert b1.leaf_digests.len() == 6u64
+    assert b1.chain_digests.len() == 6u64
+    assert verify_witness_bundle(b1)
+    assert verify_witness_bundle(b2)
+    assert b1.head_chain_digest == b2.head_chain_digest
+    assert b1.merkle_root == b2.merkle_root
+    assert b1.bundle_digest == b2.bundle_digest
+    assert b1.head_chain_digest == PIPE_EXPECTED_HEAD_CHAIN
+    assert b1.merkle_root == PIPE_EXPECTED_MERKLE_ROOT
+    assert b1.bundle_digest == PIPE_EXPECTED_BUNDLE_DIGEST
+    assert b1.claims[0u64].schema_tag == "bm_wasm_fuel.trap_receipt.v1"
+    assert b1.claims[1u64].schema_tag == "bm.blueprint_audit.rack.v1"
+    assert b1.claims[2u64].schema_tag == "bm.iso_blueprint.rack.v1"
+    assert b1.claims[3u64].schema_tag == "bm.patina_pbr.manifest.v1"
+    assert b1.claims[4u64].schema_tag == "bm.gaussian_splat.audit.v1"
+    assert b1.claims[5u64].schema_tag == "bm.vsh.vfs_patch.v1"
+    assert render_witness_bundle_json(b1) == render_witness_bundle_json(b2)
+}
+
+test "pipeline 2. Merkle proofs verify stages 0..5 and reject cross-stage substitution" {
+    let b = match build_witness_bundle(PIPE_BUNDLE_ID, pipe_release_claims()) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    for i in 0u64..6u64 {
+        let proof = match build_merkle_inclusion(b, i) {
+            .Ok(p) => move p,
+            .Err(_) => { assert false; return },
+        }
+        assert proof.leaf_index == i
+        assert proof.leaf_count == 6u64
+        if i < 4u64 {
+            assert proof.steps.len() == 3u64
+        } else {
+            assert proof.steps.len() == 2u64
+        }
+        assert verify_merkle_inclusion(b.leaf_digests[i], proof, b.merkle_root)
+        for j in 0u64..6u64 {
+            if j != i {
+                assert !verify_merkle_inclusion(b.leaf_digests[j], proof, b.merkle_root)
+            }
+        }
+    }
+    assert match build_merkle_inclusion(b, 6u64) {
+        .Err(err) => WitnessError.label(err) == "stage_index_out_of_bounds",
+        .Ok(_) => false,
+    }
+}
+
+test "pipeline 3. tampering any stage schema, passed flag, or digest char fails closed" {
+    let base = match build_witness_bundle(PIPE_BUNDLE_ID, pipe_release_claims()) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    for i in 0u64..6u64 {
+        let orig = base.claims[i]
+        let bad_schema = ReceiptStageClaim {
+            stage_name: orig.stage_name.clone(),
+            schema_tag: "bm.tampered.schema.v1",
+            artifact_digest: orig.artifact_digest.clone(),
+            passed: orig.passed,
+        }
+        assert pipe_expect_leaf_mismatch(pipe_with_claim(base, i, bad_schema), i)
+
+        let bad_passed = ReceiptStageClaim {
+            stage_name: orig.stage_name.clone(),
+            schema_tag: orig.schema_tag.clone(),
+            artifact_digest: orig.artifact_digest.clone(),
+            passed: !orig.passed,
+        }
+        assert pipe_expect_leaf_mismatch(pipe_with_claim(base, i, bad_passed), i)
+
+        let bad_digest = ReceiptStageClaim {
+            stage_name: orig.stage_name.clone(),
+            schema_tag: orig.schema_tag.clone(),
+            artifact_digest: pipe_flip_hex_char(orig.artifact_digest),
+            passed: orig.passed,
+        }
+        assert pipe_expect_leaf_mismatch(pipe_with_claim(base, i, bad_digest), i)
+    }
+}
+
+test "pipeline 4. redacted JSON omits host paths and escapes control/DEL bytes" {
+    let base = match build_witness_bundle(PIPE_BUNDLE_ID, pipe_release_claims()) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let j = render_witness_bundle_json(base)
+    assert !pipe_has_raw_control_or_del(j)
+    assert pipe_contains(j, "\"verified\":true")
+    assert pipe_contains(j, "\"stage_count\":6")
+    assert pipe_contains(j, "\"schema_tag\":\"bm_wasm_fuel.trap_receipt.v1\"")
+    assert pipe_contains(j, "\"schema_tag\":\"bm.blueprint_audit.rack.v1\"")
+    assert pipe_contains(j, "\"schema_tag\":\"bm.iso_blueprint.rack.v1\"")
+    assert pipe_contains(j, "\"schema_tag\":\"bm.patina_pbr.manifest.v1\"")
+    assert pipe_contains(j, "\"schema_tag\":\"bm.gaussian_splat.audit.v1\"")
+    assert pipe_contains(j, "\"schema_tag\":\"bm.vsh.vfs_patch.v1\"")
+    assert !pipe_contains(j, "/Users/")
+    assert !pipe_contains(j, "/home/")
+    assert !pipe_contains(j, "C:\\")
+    assert !pipe_contains(j, "file:")
+    assert !pipe_contains(j, "~")
+
+    let tampered = ReceiptWitnessBundle {
+        schema_version: base.schema_version.clone(),
+        hash_algorithm: base.hash_algorithm.clone(),
+        bundle_id: "ctl\n\r\t\u{07}\u{1b}\u{7f}\"",
+        stage_count: 2u64,
+        claims: [
+            ReceiptStageClaim {
+                stage_name: "/Users/demo/out",
+                schema_tag: "C:\\work\\tag",
+                artifact_digest: GENESIS_CHAIN_DIGEST,
+                passed: true,
+            },
+            ReceiptStageClaim {
+                stage_name: "file:leak",
+                schema_tag: "~/secret",
+                artifact_digest: GENESIS_CHAIN_DIGEST,
+                passed: true,
+            },
+        ],
+        leaf_digests: [GENESIS_CHAIN_DIGEST, GENESIS_CHAIN_DIGEST],
+        chain_digests: [GENESIS_CHAIN_DIGEST, GENESIS_CHAIN_DIGEST],
+        head_chain_digest: GENESIS_CHAIN_DIGEST,
+        merkle_root: GENESIS_CHAIN_DIGEST,
+        bundle_digest: GENESIS_CHAIN_DIGEST,
+    }
+    let jt = render_witness_bundle_json(tampered)
+    assert !pipe_has_raw_control_or_del(jt)
+    assert pipe_contains(jt, "\"verified\":false")
+    assert pipe_contains(jt, "\"bundle_id\":\"ctl\\n\\r\\t\\u0007\\u001b\\u007f\\\"\"")
+    assert pipe_contains(jt, "\"stage_name\":\"<redacted>\"")
+    assert pipe_contains(jt, "\"schema_tag\":\"<redacted>\"")
+    assert !pipe_contains(jt, "/Users/")
+    assert !pipe_contains(jt, "demo")
+    assert !pipe_contains(jt, "C:\\")
+    assert !pipe_contains(jt, "work")
+    assert !pipe_contains(jt, "file:")
+    assert !pipe_contains(jt, "~/")
+    assert !pipe_contains(jt, "secret")
+}

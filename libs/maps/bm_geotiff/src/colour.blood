@@ -1,0 +1,103 @@
+namespace bm_geotiff
+
+fn straight(value:u8,a:u8) -> u8 {
+    if a==0 {return 0}
+    let n=(value.to_u64()*255+a.to_u64()/2)/a.to_u64()
+    smaller(255,n).to_u8()
+}
+
+fn paint(t:Image,tile:Tile,src:[u8],mut pixels:Pixels) {
+    let w=pixels.window
+    blit(t,tile,src,w,mut pixels.rgba)
+}
+
+fn blit(t:Image,tile:Tile,src:[u8],w:Window,mut rgba:[u8]) {
+    let x0=larger(tile.left,w.x)
+    let x1=smaller(tile.left+t.columns,w.x+w.width)
+    let y0=larger(tile.top,w.y)
+    let y1=smaller(tile.top+tile.rows,w.y+w.height)
+    let bands=if t.codec==7 {4u64} else {t.bands}
+    for y in y0..y1 {
+        let at=(y-tile.top)*tile.stride
+        let row=(y-w.y)*w.width
+        for x in x0..x1 {
+            let j=x-tile.left
+            let k=4*(row+(x-w.x))
+            if t.mask {
+                if (src[at+j/8].to_u64() & (128u64>>(j%8)))==0 {rgba[k+3]=0}
+                continue
+            }
+            let p=at+j*bands
+            let a=if t.alpha!=0 {src[p+3]} else {255u8}
+            rgba[k+3]=a
+            if t.alpha==1 && a!=255 {
+                for c in 0u64..3 {rgba[k+c]=straight(src[p+c],a)}
+            } else {
+                rgba[k]=src[p]
+                rgba[k+1]=src[p+1]
+                rgba[k+2]=src[p+2]
+            }
+        }
+    }
+}
+
+fn restore_rgb(mut data:[u8],tile:Tile,bands:u64) {
+    // Predictor 2 differences run along each channel.
+    for y in 0u64..tile.rows {
+        let start=y*tile.stride
+        for i in start+bands..start+tile.stride {
+            data[i]=data[i].wrapping_add(data[i-bands])
+        }
+    }
+}
+
+fn jpeg_block(bytes:[u8],columns:u64,rows:u64,mut out:Pixels,t:Image,tile:Tile) fails {Issue} {
+    let .Ok(im)=try image.jpeg_decode(bytes,image.Caps {max_pixels:columns*rows},8u32) else {fail Issue.Block}
+    if im.w.to_u64()!=columns || im.h.to_u64()!=rows || im.pixels.len()!=4*columns*rows {fail Issue.Block}
+    paint(t,tile,im.pixels,mut out)
+}
+
+fn jpeg_tables(tables:[u8],data:[u8]) -> Vec<u8> fails {Issue} {
+    let n=tables.len()
+    if n<4 || data.len()<4 || tables[0]!=255 || tables[1]!=216 ||
+        tables[n-2]!=255 || tables[n-1]!=217 || data[0]!=255 || data[1]!=216 {fail Issue.Block}
+    let bytes=Vec.filled(n+data.len()-4,0u8)
+    bytes.copy_from_slice(0,tables,0,n-2)
+    bytes.copy_from_slice(n-2,data,2,data.len()-2)
+    move bytes
+}
+
+fn copy_tile(t:Image,tile:Tile,r:Reference,src:[u8],mut out:Pixels) {
+    if !out.heights.is_empty() {
+        t.copy_block(src,r,out.window,tile.left,tile.top,tile.stride,mut out.heights,full)
+    } else {paint(t,tile,src,mut out)}
+}
+
+/// Supply the exact next range. A missing, short or undecodable block
+/// leaves the request pending. A caller may retry it on the same reader.
+pub fn Reader.accept(mut r:Reader,start:u64,raw:[u8]) fails {Issue} {
+    if r.at>=r.tiles.len() {fail Issue.Block}
+    let job=r.tiles[r.at]
+    if start!=job.span.start || raw.len()!=job.span.length {fail Issue.Bounds}
+    let t=r.level.data
+    if job.mask {
+        let .Some(m)=r.level.mask else {fail Issue.Block}
+        t=m
+    }
+    let size=job.rows*job.stride
+    if t.codec==7 {
+        if r.tables.is_empty() {
+            jpeg_block(raw,t.columns,job.rows,mut r.pixels,t,job)?
+        } else {
+            let combined=jpeg_tables(r.tables,raw)?
+            jpeg_block(combined,t.columns,job.rows,mut r.pixels,t,job)?
+        }
+    } else if t.codec==1 && t.predictor==1 {
+        if raw.len()!=size {fail Issue.Block}
+        copy_tile(t,job,r.reference,raw,mut r.pixels)
+    } else {
+        let data=t.restore(job,raw)?
+        copy_tile(t,job,r.reference,data,mut r.pixels)
+    }
+    r.at+=1
+}

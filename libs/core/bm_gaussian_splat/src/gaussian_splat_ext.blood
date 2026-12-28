@@ -1,0 +1,1040 @@
+// SPDX-License-Identifier: MIT
+namespace bm_gaussian_splat
+
+/// Canonical schema identifier emitted by `render_splat_audit_json`.
+pub const SPLAT_AUDIT_SCHEMA_VERSION: str = "bm.gaussian_splat.audit.v1"
+/// Packed f32 GPU footprint per splat: pos(3)+scale(3)+rot(4)+opacity(1)+sh_dc(3)+sh_1(9) = 23 floats.
+pub const GPU_BYTES_PER_SPLAT_F32: u64 = 92u64
+/// Maximum number of per-issue findings retained in a single `SplatAuditReport`.
+pub const MAX_AUDIT_FINDINGS: u64 = 256u64
+/// Default maximum allowed axis ratio (`max_axis / min_axis`) for non-degenerate splats.
+pub const DEFAULT_MAX_ANISOTROPY: f64 = 100.0f64
+/// Default minimum opacity matching the rasterizer alpha visibility cutoff margin.
+pub const DEFAULT_MIN_OPACITY: f64 = 0.005f64
+/// Default tolerance for `|norm(rot) - 1.0|`.
+pub const DEFAULT_QUAT_NORM_TOL: f64 = 1.0e-3f64
+/// Scale axes at or below this threshold are treated as degenerate.
+pub const DEGENERATE_SCALE_EPS: f64 = 1.0e-9f64
+
+priv const EXT_MIN_QUAT_NORM_EPS: f64 = 1.0e-12f64
+priv const EXT_U64_MAX: u64 = 0xffffffffffffffffu64
+priv const EXT_FNV64_OFFSET: u64 = 14695981039346656037u64
+priv const EXT_FNV64_PRIME: u64 = 1099511628211u64
+priv const EXT_REDACTED_PATH: str = "<redacted>"
+
+priv const EXT_B_BS: u8 = 8u8
+priv const EXT_B_TAB: u8 = 9u8
+priv const EXT_B_LF: u8 = 10u8
+priv const EXT_B_FF: u8 = 12u8
+priv const EXT_B_CR: u8 = 13u8
+priv const EXT_B_SPACE: u8 = 32u8
+priv const EXT_B_DQUOTE: u8 = 34u8
+priv const EXT_B_SQUOTE: u8 = 39u8
+priv const EXT_B_LPAREN: u8 = 40u8
+priv const EXT_B_RPAREN: u8 = 41u8
+priv const EXT_B_COMMA: u8 = 44u8
+priv const EXT_B_MINUS: u8 = 45u8
+priv const EXT_B_DOT: u8 = 46u8
+priv const EXT_B_SLASH: u8 = 47u8
+priv const EXT_B_ZERO: u8 = 48u8
+priv const EXT_B_COLON: u8 = 58u8
+priv const EXT_B_SEMI: u8 = 59u8
+priv const EXT_B_LT: u8 = 60u8
+priv const EXT_B_EQ: u8 = 61u8
+priv const EXT_B_GT: u8 = 62u8
+priv const EXT_B_UPPER_A: u8 = 65u8
+priv const EXT_B_UPPER_Z: u8 = 90u8
+priv const EXT_B_LBRACKET: u8 = 91u8
+priv const EXT_B_BACKSLASH: u8 = 92u8
+priv const EXT_B_RBRACKET: u8 = 93u8
+priv const EXT_B_LOWER_A: u8 = 97u8
+priv const EXT_B_LOWER_E: u8 = 101u8
+priv const EXT_B_LOWER_Z: u8 = 122u8
+priv const EXT_B_LBRACE: u8 = 123u8
+priv const EXT_B_RBRACE: u8 = 125u8
+priv const EXT_B_DEL: u8 = 127u8
+
+/// Machine-readable classification for a splat cloud audit finding.
+@derive(Copy, Eq, Show)
+pub enum SplatFindingCode {
+    SplatCountBudgetExceeded,
+    GpuMemoryBudgetExceeded,
+    NonFiniteField,
+    DegenerateScale,
+    DegenerateQuaternion,
+    NonUnitQuaternion,
+    HighAnisotropy,
+    OpacityOutOfRange,
+    LowOpacity,
+    ColorOutOfRange,
+}
+
+/// Returns a stable lowercase snake_case label for `code`.
+pub fn SplatFindingCode.label(code: SplatFindingCode) -> str {
+    match code {
+        .SplatCountBudgetExceeded => "splat_count_budget_exceeded",
+        .GpuMemoryBudgetExceeded => "gpu_memory_budget_exceeded",
+        .NonFiniteField => "non_finite_field",
+        .DegenerateScale => "degenerate_scale",
+        .DegenerateQuaternion => "degenerate_quaternion",
+        .NonUnitQuaternion => "non_unit_quaternion",
+        .HighAnisotropy => "high_anisotropy",
+        .OpacityOutOfRange => "opacity_out_of_range",
+        .LowOpacity => "low_opacity",
+        .ColorOutOfRange => "color_out_of_range",
+    }
+}
+
+priv fn finding_code_tag(code: SplatFindingCode) -> u8 {
+    match code {
+        .SplatCountBudgetExceeded => 1u8,
+        .GpuMemoryBudgetExceeded => 2u8,
+        .NonFiniteField => 3u8,
+        .DegenerateScale => 4u8,
+        .DegenerateQuaternion => 5u8,
+        .NonUnitQuaternion => 6u8,
+        .HighAnisotropy => 7u8,
+        .OpacityOutOfRange => 8u8,
+        .LowOpacity => 9u8,
+        .ColorOutOfRange => 10u8,
+    }
+}
+
+/// Single structured finding emitted by `audit_splat_cloud`.
+pub struct SplatAuditFinding {
+    pub code: SplatFindingCode,
+    pub has_splat_index: bool,
+    pub splat_index: u64,
+    pub measured: f64,
+    pub limit: f64,
+    pub message: str,
+}
+
+/// Quality and memory-budget thresholds governing `audit_splat_cloud`.
+@derive(Copy)
+pub struct SplatAuditPolicy {
+    pub max_splat_count: u64,
+    pub max_estimated_gpu_bytes: u64,
+    pub max_anisotropy: f64,
+    pub min_opacity: f64,
+    pub max_opacity: f64,
+    pub quat_norm_tol: f64,
+}
+
+/// Returns conservative default budgets and geometry quality thresholds.
+pub fn SplatAuditPolicy.default() -> SplatAuditPolicy {
+    SplatAuditPolicy {
+        max_splat_count: MAX_SPLATS,
+        max_estimated_gpu_bytes: MAX_SPLATS * GPU_BYTES_PER_SPLAT_F32,
+        max_anisotropy: DEFAULT_MAX_ANISOTROPY,
+        min_opacity: DEFAULT_MIN_OPACITY,
+        max_opacity: 1.0f64,
+        quat_norm_tol: DEFAULT_QUAT_NORM_TOL,
+    }
+}
+
+/// Structured verdict produced by `audit_splat_cloud` with deterministic digests.
+pub struct SplatAuditReport {
+    pub passed: bool,
+    pub splat_count: u64,
+    pub estimated_gpu_bytes: u64,
+    pub bytes_per_splat: u64,
+    pub gpu_bytes_overflow: bool,
+    pub degenerate_count: u64,
+    pub high_anisotropy_count: u64,
+    pub non_unit_quat_count: u64,
+    pub low_opacity_count: u64,
+    pub out_of_range_opacity_count: u64,
+    pub non_finite_count: u64,
+    pub out_of_range_color_count: u64,
+    pub max_anisotropy_seen: f64,
+    pub has_bounds: bool,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub finding_count: u64,
+    pub findings_truncated: bool,
+    pub findings: Vec<SplatAuditFinding>,
+    pub digest_sha256: str,
+    pub digest_fnv1a64: str,
+}
+
+/// Computes packed f32 GPU bytes for `splat_count` splats, returning `.None` on `u64` overflow.
+pub fn estimate_splat_gpu_bytes(splat_count: u64) -> Option<u64> {
+    if splat_count > EXT_U64_MAX / GPU_BYTES_PER_SPLAT_F32 {
+        return .None
+    }
+    .Some(splat_count * GPU_BYTES_PER_SPLAT_F32)
+}
+
+/// Validates that all policy thresholds are finite and within admissible physical bounds.
+pub fn validate_splat_audit_policy(policy: SplatAuditPolicy) -> Result<(), GaussianSplatError> {
+    if !std.f64.is_finite(policy.max_anisotropy)
+        || !std.f64.is_finite(policy.min_opacity)
+        || !std.f64.is_finite(policy.max_opacity)
+        || !std.f64.is_finite(policy.quat_norm_tol)
+    {
+        return .Err(.NonFiniteInput)
+    }
+    if policy.max_anisotropy < 1.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    if policy.min_opacity < 0.0f64 || policy.min_opacity > 1.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    if policy.max_opacity < 0.0f64 || policy.max_opacity > 1.0f64 || policy.min_opacity > policy.max_opacity {
+        return .Err(.InvalidGaussian)
+    }
+    if policy.quat_norm_tol < 0.0f64 || policy.quat_norm_tol > 1.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    .Ok(())
+}
+
+priv fn ext_gaussian_all_finite(g: Gaussian3D) -> bool {
+    Vec3.is_finite(g.pos)
+        && Vec3.is_finite(g.scale)
+        && Quat.is_finite(g.rot)
+        && std.f64.is_finite(g.opacity)
+        && Vec3.is_finite(g.color_rgb)
+        && Vec3.is_finite(g.sh_dc)
+        && Vec3.is_finite(g.sh_1x)
+        && Vec3.is_finite(g.sh_1y)
+        && Vec3.is_finite(g.sh_1z)
+}
+
+priv fn ext_copy_gaussian(g: Gaussian3D) -> Gaussian3D {
+    Gaussian3D {
+        pos: g.pos,
+        scale: g.scale,
+        rot: g.rot,
+        opacity: g.opacity,
+        color_rgb: g.color_rgb,
+        sh_dc: g.sh_dc,
+        sh_1x: g.sh_1x,
+        sh_1y: g.sh_1y,
+        sh_1z: g.sh_1z,
+    }
+}
+
+priv fn ext_min3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+priv fn ext_max3(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    if c > m { c } else { m }
+}
+
+priv fn ext_color_in_unit(c: Vec3) -> bool {
+    c.x >= 0.0f64 && c.x <= 1.0f64
+        && c.y >= 0.0f64 && c.y <= 1.0f64
+        && c.z >= 0.0f64 && c.z <= 1.0f64
+}
+
+priv fn ext_record_finding(
+    mut findings: Vec<SplatAuditFinding>,
+    mut total_count: u64,
+    mut truncated: bool,
+    code: SplatFindingCode,
+    has_idx: bool,
+    idx: u64,
+    measured: f64,
+    limit: f64,
+    message: str,
+) -> (u64, bool) {
+    total_count += 1u64
+    if findings.len() < MAX_AUDIT_FINDINGS {
+        let safe_m = if std.f64.is_finite(measured) { measured } else { 0.0f64 }
+        let safe_l = if std.f64.is_finite(limit) { limit } else { 0.0f64 }
+        findings.push(SplatAuditFinding {
+            code: code,
+            has_splat_index: has_idx,
+            splat_index: idx,
+            measured: safe_m,
+            limit: safe_l,
+            message: message.clone(),
+        })
+    } else {
+        truncated = true
+    }
+    (total_count, truncated)
+}
+
+priv fn ext_push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn ext_push_lp_str(mut buf: Vec<u8>, s: str) {
+    ext_push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn ext_push_canon_f64(mut buf: Vec<u8>, v: f64) {
+    if !std.f64.is_finite(v) {
+        if v < 0.0f64 {
+            buf.push(0u8)
+        } else if v > 0.0f64 {
+            buf.push(1u8)
+        } else {
+            buf.push(2u8)
+        }
+        return
+    }
+    buf.push(3u8)
+    let norm = if v == 0.0f64 { 0.0f64 } else { v }
+    ext_push_u64_be(mut buf, norm.to_bits())
+}
+
+priv fn ext_push_canon_vec3(mut buf: Vec<u8>, v: Vec3) {
+    ext_push_canon_f64(mut buf, v.x)
+    ext_push_canon_f64(mut buf, v.y)
+    ext_push_canon_f64(mut buf, v.z)
+}
+
+priv fn ext_push_canon_quat(mut buf: Vec<u8>, q: Quat) {
+    ext_push_canon_f64(mut buf, q.w)
+    ext_push_canon_f64(mut buf, q.x)
+    ext_push_canon_f64(mut buf, q.y)
+    ext_push_canon_f64(mut buf, q.z)
+}
+
+@overflow(wrap)
+priv fn ext_fnv1a64(data: [u8]) -> u64 {
+    let h = EXT_FNV64_OFFSET
+    for i in 0u64..data.len() {
+        h ^= data[i].to_u64()
+        h *= EXT_FNV64_PRIME
+    }
+    h
+}
+
+priv fn ext_u64_hex16(v: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    ext_push_u64_be(mut raw, v)
+    std.enc.hex_str(raw)
+}
+
+/// Audits `cloud` against quality invariants and memory/count budgets, returning deterministic SHA-256 and FNV-1a-64 digests.
+pub fn audit_splat_cloud(cloud: SplatScene, policy: SplatAuditPolicy) -> Result<SplatAuditReport, GaussianSplatError> {
+    validate_splat_audit_policy(policy)?
+
+    let splat_count = cloud.splats.len()
+    let (estimated_gpu_bytes, gpu_bytes_overflow) = match estimate_splat_gpu_bytes(splat_count) {
+        .Some(b) => (b, false),
+        .None => (EXT_U64_MAX, true),
+    }
+
+    let findings: Vec<SplatAuditFinding> = []
+    let finding_count = 0u64
+    let findings_truncated = false
+
+    if splat_count > policy.max_splat_count {
+        let res = ext_record_finding(
+            mut findings,
+            mut finding_count,
+            mut findings_truncated,
+            .SplatCountBudgetExceeded,
+            false,
+            0u64,
+            splat_count.to_f64(),
+            policy.max_splat_count.to_f64(),
+            "splat count exceeds policy budget",
+        )
+        finding_count = res.0
+        findings_truncated = res.1
+    }
+
+    if gpu_bytes_overflow || estimated_gpu_bytes > policy.max_estimated_gpu_bytes {
+        let res = ext_record_finding(
+            mut findings,
+            mut finding_count,
+            mut findings_truncated,
+            .GpuMemoryBudgetExceeded,
+            false,
+            0u64,
+            estimated_gpu_bytes.to_f64(),
+            policy.max_estimated_gpu_bytes.to_f64(),
+            "estimated GPU memory exceeds policy budget",
+        )
+        finding_count = res.0
+        findings_truncated = res.1
+    }
+
+    let degenerate_count = 0u64
+    let high_anisotropy_count = 0u64
+    let non_unit_quat_count = 0u64
+    let low_opacity_count = 0u64
+    let out_of_range_opacity_count = 0u64
+    let non_finite_count = 0u64
+    let out_of_range_color_count = 0u64
+    let max_anisotropy_seen = 0.0f64
+    let has_bounds = false
+    let min_x = 0.0f64
+    let min_y = 0.0f64
+    let min_z = 0.0f64
+    let max_x = 0.0f64
+    let max_y = 0.0f64
+    let max_z = 0.0f64
+
+    for i in 0u64..splat_count {
+        let g = cloud.splats[i]
+        let is_degenerate = false
+
+        if Vec3.is_finite(g.pos) {
+            if !has_bounds {
+                has_bounds = true
+                min_x = g.pos.x
+                min_y = g.pos.y
+                min_z = g.pos.z
+                max_x = g.pos.x
+                max_y = g.pos.y
+                max_z = g.pos.z
+            } else {
+                if g.pos.x < min_x { min_x = g.pos.x }
+                if g.pos.y < min_y { min_y = g.pos.y }
+                if g.pos.z < min_z { min_z = g.pos.z }
+                if g.pos.x > max_x { max_x = g.pos.x }
+                if g.pos.y > max_y { max_y = g.pos.y }
+                if g.pos.z > max_z { max_z = g.pos.z }
+            }
+        }
+
+        if !ext_gaussian_all_finite(g) {
+            non_finite_count += 1u64
+            let res = ext_record_finding(
+                mut findings,
+                mut finding_count,
+                mut findings_truncated,
+                .NonFiniteField,
+                true,
+                i,
+                0.0f64,
+                0.0f64,
+                "non-finite value in splat fields",
+            )
+            finding_count = res.0
+            findings_truncated = res.1
+            if !Vec3.is_finite(g.scale) || !Quat.is_finite(g.rot) {
+                is_degenerate = true
+            }
+        }
+
+        if Vec3.is_finite(g.scale) {
+            let smin = ext_min3(g.scale.x, g.scale.y, g.scale.z)
+            let smax = ext_max3(g.scale.x, g.scale.y, g.scale.z)
+            if smin <= DEGENERATE_SCALE_EPS {
+                is_degenerate = true
+                let res = ext_record_finding(
+                    mut findings,
+                    mut finding_count,
+                    mut findings_truncated,
+                    .DegenerateScale,
+                    true,
+                    i,
+                    smin,
+                    DEGENERATE_SCALE_EPS,
+                    "splat scale axis is non-positive or degenerate",
+                )
+                finding_count = res.0
+                findings_truncated = res.1
+            } else {
+                let ratio = smax / smin
+                if !std.f64.is_finite(ratio) {
+                    high_anisotropy_count += 1u64
+                    is_degenerate = true
+                    let res = ext_record_finding(
+                        mut findings,
+                        mut finding_count,
+                        mut findings_truncated,
+                        .HighAnisotropy,
+                        true,
+                        i,
+                        0.0f64,
+                        policy.max_anisotropy,
+                        "splat anisotropy ratio overflowed finite range",
+                    )
+                    finding_count = res.0
+                    findings_truncated = res.1
+                } else {
+                    if ratio > max_anisotropy_seen {
+                        max_anisotropy_seen = ratio
+                    }
+                    if ratio > policy.max_anisotropy {
+                        high_anisotropy_count += 1u64
+                        let res = ext_record_finding(
+                            mut findings,
+                            mut finding_count,
+                            mut findings_truncated,
+                            .HighAnisotropy,
+                            true,
+                            i,
+                            ratio,
+                            policy.max_anisotropy,
+                            "splat anisotropy ratio exceeds policy limit",
+                        )
+                        finding_count = res.0
+                        findings_truncated = res.1
+                    }
+                }
+            }
+        }
+
+        if Quat.is_finite(g.rot) {
+            let qnorm = Quat.norm(g.rot)
+            if !std.f64.is_finite(qnorm) || qnorm <= EXT_MIN_QUAT_NORM_EPS {
+                is_degenerate = true
+                non_unit_quat_count += 1u64
+                let res = ext_record_finding(
+                    mut findings,
+                    mut finding_count,
+                    mut findings_truncated,
+                    .DegenerateQuaternion,
+                    true,
+                    i,
+                    if std.f64.is_finite(qnorm) { qnorm } else { 0.0f64 },
+                    1.0f64,
+                    "splat quaternion norm is zero or non-finite",
+                )
+                finding_count = res.0
+                findings_truncated = res.1
+            } else if std.f64.abs(qnorm - 1.0f64) > policy.quat_norm_tol {
+                non_unit_quat_count += 1u64
+                let res = ext_record_finding(
+                    mut findings,
+                    mut finding_count,
+                    mut findings_truncated,
+                    .NonUnitQuaternion,
+                    true,
+                    i,
+                    qnorm,
+                    1.0f64,
+                    "splat quaternion deviates from unit length",
+                )
+                finding_count = res.0
+                findings_truncated = res.1
+            }
+        }
+
+        if std.f64.is_finite(g.opacity) {
+            if g.opacity < 0.0f64 || g.opacity > 1.0f64 || g.opacity > policy.max_opacity {
+                out_of_range_opacity_count += 1u64
+                let res = ext_record_finding(
+                    mut findings,
+                    mut finding_count,
+                    mut findings_truncated,
+                    .OpacityOutOfRange,
+                    true,
+                    i,
+                    g.opacity,
+                    policy.max_opacity,
+                    "splat opacity lies outside allowed range",
+                )
+                finding_count = res.0
+                findings_truncated = res.1
+            } else if g.opacity < policy.min_opacity {
+                low_opacity_count += 1u64
+                let res = ext_record_finding(
+                    mut findings,
+                    mut finding_count,
+                    mut findings_truncated,
+                    .LowOpacity,
+                    true,
+                    i,
+                    g.opacity,
+                    policy.min_opacity,
+                    "splat opacity lies below policy minimum",
+                )
+                finding_count = res.0
+                findings_truncated = res.1
+            }
+        }
+
+        if Vec3.is_finite(g.color_rgb) && !ext_color_in_unit(g.color_rgb) {
+            out_of_range_color_count += 1u64
+            let cmax = ext_max3(std.f64.abs(g.color_rgb.x), std.f64.abs(g.color_rgb.y), std.f64.abs(g.color_rgb.z))
+            let res = ext_record_finding(
+                mut findings,
+                mut finding_count,
+                mut findings_truncated,
+                .ColorOutOfRange,
+                true,
+                i,
+                cmax,
+                1.0f64,
+                "splat color_rgb channel lies outside [0, 1]",
+            )
+            finding_count = res.0
+            findings_truncated = res.1
+        }
+
+        if is_degenerate {
+            degenerate_count += 1u64
+        }
+    }
+
+    let bounds_min = Vec3.new(min_x, min_y, min_z)
+    let bounds_max = Vec3.new(max_x, max_y, max_z)
+    let passed = finding_count == 0u64
+
+    let preimage: Vec<u8> = []
+    ext_push_lp_str(mut preimage, SPLAT_AUDIT_SCHEMA_VERSION)
+    ext_push_u64_be(mut preimage, policy.max_splat_count)
+    ext_push_u64_be(mut preimage, policy.max_estimated_gpu_bytes)
+    ext_push_canon_f64(mut preimage, policy.max_anisotropy)
+    ext_push_canon_f64(mut preimage, policy.min_opacity)
+    ext_push_canon_f64(mut preimage, policy.max_opacity)
+    ext_push_canon_f64(mut preimage, policy.quat_norm_tol)
+    preimage.push(if passed { 1u8 } else { 0u8 })
+    ext_push_u64_be(mut preimage, splat_count)
+    ext_push_u64_be(mut preimage, estimated_gpu_bytes)
+    ext_push_u64_be(mut preimage, GPU_BYTES_PER_SPLAT_F32)
+    preimage.push(if gpu_bytes_overflow { 1u8 } else { 0u8 })
+    ext_push_u64_be(mut preimage, degenerate_count)
+    ext_push_u64_be(mut preimage, high_anisotropy_count)
+    ext_push_u64_be(mut preimage, non_unit_quat_count)
+    ext_push_u64_be(mut preimage, low_opacity_count)
+    ext_push_u64_be(mut preimage, out_of_range_opacity_count)
+    ext_push_u64_be(mut preimage, non_finite_count)
+    ext_push_u64_be(mut preimage, out_of_range_color_count)
+    ext_push_canon_f64(mut preimage, max_anisotropy_seen)
+    preimage.push(if has_bounds { 1u8 } else { 0u8 })
+    ext_push_canon_vec3(mut preimage, bounds_min)
+    ext_push_canon_vec3(mut preimage, bounds_max)
+    ext_push_u64_be(mut preimage, finding_count)
+    preimage.push(if findings_truncated { 1u8 } else { 0u8 })
+    for i in 0u64..splat_count {
+        let g = cloud.splats[i]
+        ext_push_canon_vec3(mut preimage, g.pos)
+        ext_push_canon_vec3(mut preimage, g.scale)
+        ext_push_canon_quat(mut preimage, g.rot)
+        ext_push_canon_f64(mut preimage, g.opacity)
+        ext_push_canon_vec3(mut preimage, g.color_rgb)
+        ext_push_canon_vec3(mut preimage, g.sh_dc)
+        ext_push_canon_vec3(mut preimage, g.sh_1x)
+        ext_push_canon_vec3(mut preimage, g.sh_1y)
+        ext_push_canon_vec3(mut preimage, g.sh_1z)
+    }
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        preimage.push(finding_code_tag(f.code))
+        preimage.push(if f.has_splat_index { 1u8 } else { 0u8 })
+        ext_push_u64_be(mut preimage, f.splat_index)
+        ext_push_canon_f64(mut preimage, f.measured)
+        ext_push_canon_f64(mut preimage, f.limit)
+        ext_push_lp_str(mut preimage, f.message)
+    }
+
+    let digest_sha256 = std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(preimage)))
+    let digest_fnv1a64 = ext_u64_hex16(ext_fnv1a64(preimage))
+
+    .Ok(SplatAuditReport {
+        passed: passed,
+        splat_count: splat_count,
+        estimated_gpu_bytes: estimated_gpu_bytes,
+        bytes_per_splat: GPU_BYTES_PER_SPLAT_F32,
+        gpu_bytes_overflow: gpu_bytes_overflow,
+        degenerate_count: degenerate_count,
+        high_anisotropy_count: high_anisotropy_count,
+        non_unit_quat_count: non_unit_quat_count,
+        low_opacity_count: low_opacity_count,
+        out_of_range_opacity_count: out_of_range_opacity_count,
+        non_finite_count: non_finite_count,
+        out_of_range_color_count: out_of_range_color_count,
+        max_anisotropy_seen: max_anisotropy_seen,
+        has_bounds: has_bounds,
+        bounds_min: bounds_min,
+        bounds_max: bounds_max,
+        finding_count: finding_count,
+        findings_truncated: findings_truncated,
+        findings: move findings,
+        digest_sha256: digest_sha256,
+        digest_fnv1a64: digest_fnv1a64,
+    })
+}
+
+/// Returns a new compacted `SplatScene` free of degenerate, transparent, non-finite, or high-anisotropy splats without mutating `cloud`.
+pub fn prune_splat_cloud(
+    cloud: SplatScene,
+    min_opacity: f64,
+    max_anisotropy: f64,
+) -> Result<SplatScene, GaussianSplatError> {
+    if !std.f64.is_finite(min_opacity) || !std.f64.is_finite(max_anisotropy) {
+        return .Err(.NonFiniteInput)
+    }
+    if min_opacity < 0.0f64 || min_opacity > 1.0f64 || max_anisotropy < 1.0f64 {
+        return .Err(.InvalidGaussian)
+    }
+    let n = cloud.splats.len()
+    let kept: Vec<Gaussian3D> = Vec.with_capacity<Gaussian3D>(n)
+    for i in 0u64..n {
+        let g = cloud.splats[i]
+        if !ext_gaussian_all_finite(g) {
+            continue
+        }
+        if g.opacity <= 0.0f64 || g.opacity < min_opacity || g.opacity > 1.0f64 {
+            continue
+        }
+        let smin = ext_min3(g.scale.x, g.scale.y, g.scale.z)
+        let smax = ext_max3(g.scale.x, g.scale.y, g.scale.z)
+        if smin <= DEGENERATE_SCALE_EPS {
+            continue
+        }
+        let ratio = smax / smin
+        if !std.f64.is_finite(ratio) || ratio > max_anisotropy {
+            continue
+        }
+        let qnorm = Quat.norm(g.rot)
+        if !std.f64.is_finite(qnorm) || qnorm <= EXT_MIN_QUAT_NORM_EPS {
+            continue
+        }
+        if kept.len() >= MAX_SPLATS {
+            return .Err(.TooManySplats)
+        }
+        kept.push(ext_copy_gaussian(g))
+    }
+    .Ok(SplatScene { splats: move kept })
+}
+
+priv fn ext_bytes_to_str(b: std.bytes.Bytes) -> Result<str, GaussianSplatError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidGaussian),
+    }
+}
+
+priv fn ext_is_ascii_alpha(b: u8) -> bool {
+    (b >= EXT_B_UPPER_A && b <= EXT_B_UPPER_Z) || (b >= EXT_B_LOWER_A && b <= EXT_B_LOWER_Z)
+}
+
+priv fn ext_ascii_lower(b: u8) -> u8 {
+    if b >= EXT_B_UPPER_A && b <= EXT_B_UPPER_Z { b + 32u8 } else { b }
+}
+
+priv fn ext_starts_with_ci(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() { return false }
+    for i in 0u64..lit.len() {
+        if ext_ascii_lower(s.byte(pos + i)) != ext_ascii_lower(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_is_path_delim(b: u8, allow_colon: bool) -> bool {
+    b <= EXT_B_SPACE
+        || b == EXT_B_DEL
+        || b == EXT_B_DQUOTE
+        || b == EXT_B_SQUOTE
+        || b == EXT_B_LPAREN
+        || b == EXT_B_RPAREN
+        || b == EXT_B_LBRACKET
+        || b == EXT_B_RBRACKET
+        || b == EXT_B_LBRACE
+        || b == EXT_B_RBRACE
+        || b == EXT_B_LT
+        || b == EXT_B_GT
+        || b == EXT_B_COMMA
+        || b == EXT_B_SEMI
+        || b == EXT_B_EQ
+        || (allow_colon && b == EXT_B_COLON)
+}
+
+priv fn ext_has_posix_host_prefix(s: str, pos: u64) -> bool {
+    if pos >= s.len() || s.byte(pos) != EXT_B_SLASH { return false }
+    if ext_starts_with_ci(s, pos, "/users/")
+        || ext_starts_with_ci(s, pos, "/home/")
+        || ext_starts_with_ci(s, pos, "/private/")
+        || ext_starts_with_ci(s, pos, "/tmp/")
+        || ext_starts_with_ci(s, pos, "/var/")
+        || ext_starts_with_ci(s, pos, "/etc/")
+        || ext_starts_with_ci(s, pos, "/opt/")
+        || ext_starts_with_ci(s, pos, "/root/")
+        || ext_starts_with_ci(s, pos, "/volumes/")
+        || ext_starts_with_ci(s, pos, "/system/")
+        || ext_starts_with_ci(s, pos, "/library/")
+        || ext_starts_with_ci(s, pos, "/applications/")
+    {
+        return true
+    }
+    let i = pos + 1u64
+    let seg_len = 0u64
+    while i < s.len() && !ext_is_path_delim(s.byte(i), false) {
+        if s.byte(i) == EXT_B_SLASH {
+            return seg_len > 0u64
+        }
+        seg_len += 1u64
+        i += 1u64
+    }
+    false
+}
+
+priv fn ext_path_span_end(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos > 0u64 && !ext_is_path_delim(s.byte(pos - 1u64), true) {
+        return pos
+    }
+    let matched = ext_starts_with_ci(s, pos, "file://")
+        || (pos + 2u64 < n
+            && ext_is_ascii_alpha(s.byte(pos))
+            && s.byte(pos + 1u64) == EXT_B_COLON
+            && (s.byte(pos + 2u64) == EXT_B_BACKSLASH || s.byte(pos + 2u64) == EXT_B_SLASH))
+        || (pos + 2u64 < n
+            && s.byte(pos) == EXT_B_BACKSLASH
+            && s.byte(pos + 1u64) == EXT_B_BACKSLASH
+            && !ext_is_path_delim(s.byte(pos + 2u64), false))
+        || ext_has_posix_host_prefix(s, pos)
+    if !matched { return pos }
+    let end = pos
+    while end < n && !ext_is_path_delim(s.byte(end), false) {
+        end += 1u64
+    }
+    end
+}
+
+priv fn ext_sanitize_host_paths(s: str) -> Result<str, GaussianSplatError> {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let end = ext_path_span_end(s, i)
+        if end > i {
+            out.push_str(EXT_REDACTED_PATH)
+            i = end
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    ext_bytes_to_str(out)
+}
+
+priv fn ext_push_u4_escape(mut out: std.bytes.Bytes, code: u8) {
+    out.push_str("\\u00")
+    out.push_hex(code.to_u64(), 2u64, .Lower)
+}
+
+priv fn ext_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(EXT_B_DQUOTE)
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == EXT_B_DQUOTE {
+            out.push_str("\\\"")
+        } else if b == EXT_B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if b == EXT_B_BS {
+            out.push_str("\\b")
+        } else if b == EXT_B_TAB {
+            out.push_str("\\t")
+        } else if b == EXT_B_LF {
+            out.push_str("\\n")
+        } else if b == EXT_B_FF {
+            out.push_str("\\f")
+        } else if b == EXT_B_CR {
+            out.push_str("\\r")
+        } else if b < EXT_B_SPACE || b == EXT_B_DEL {
+            ext_push_u4_escape(mut out, b)
+        } else if b == 0xc2u8 && i + 1u64 < n && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8 {
+            ext_push_u4_escape(mut out, s.byte(i + 1u64))
+            i += 1u64
+        } else if b == 0xe2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 && s.byte(i + 2u64) == 0xa8u8 {
+            out.push_str("\\u2028")
+            i += 2u64
+        } else if b == 0xe2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8 && s.byte(i + 2u64) == 0xa9u8 {
+            out.push_str("\\u2029")
+            i += 2u64
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(EXT_B_DQUOTE)
+}
+
+priv fn ext_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn ext_push_i64_dec(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(EXT_B_MINUS)
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn ext_push_frac_digits(mut out: std.bytes.Bytes, frac: u64, places: u64) {
+    let scale = 1u64
+    for _i in 1u64..places {
+        scale *= 10u64
+    }
+    let tmp = frac
+    let last_nonzero = 0u64
+    for idx in 0u64..places {
+        if (tmp % 10u64) != 0u64 {
+            last_nonzero = places - idx
+            break
+        }
+        tmp /= 10u64
+    }
+    if last_nonzero == 0u64 {
+        return
+    }
+    out.push_byte(EXT_B_DOT)
+    let rem = frac
+    let div = scale
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(EXT_B_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+}
+
+priv fn ext_push_f64_json(mut out: std.bytes.Bytes, val: f64) -> Result<(), GaussianSplatError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteInput)
+    }
+    let ax = std.f64.abs(val)
+    if ax == 0.0f64 {
+        out.push_byte(EXT_B_ZERO)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(EXT_B_MINUS)
+    }
+    if ax >= 1.0e9f64 || ax < 1.0e-5f64 {
+        let exp = 0i64
+        let mant = ax
+        while mant >= 10.0f64 && exp < 310i64 {
+            mant /= 10.0f64
+            exp += 1i64
+        }
+        while mant < 1.0f64 && exp > -325i64 {
+            mant *= 10.0f64
+            exp -= 1i64
+        }
+        if !std.f64.is_finite(mant) || mant < 0.0f64 || mant > 10.0f64 {
+            return .Err(.NonFiniteInput)
+        }
+        let scaled = std.f64.round(mant * 1.0e9f64).to_u64()
+        let whole = scaled / 1000000000u64
+        let frac = scaled % 1000000000u64
+        if whole >= 10u64 {
+            whole = 1u64
+            frac = 0u64
+            exp += 1i64
+        }
+        out.push_u64(whole)
+        ext_push_frac_digits(mut out, frac, 9u64)
+        out.push_byte(EXT_B_LOWER_E)
+        ext_push_i64_dec(mut out, exp)
+        return .Ok(())
+    }
+    let scaled = std.f64.round(ax * 1.0e9f64).to_u64()
+    let whole = scaled / 1000000000u64
+    let frac = scaled % 1000000000u64
+    out.push_u64(whole)
+    ext_push_frac_digits(mut out, frac, 9u64)
+    .Ok(())
+}
+
+priv fn ext_push_vec3_json(mut out: std.bytes.Bytes, v: Vec3) -> Result<(), GaussianSplatError> {
+    out.push_str("[")
+    ext_push_f64_json(mut out, v.x)?
+    out.push_str(",")
+    ext_push_f64_json(mut out, v.y)?
+    out.push_str(",")
+    ext_push_f64_json(mut out, v.z)?
+    out.push_str("]")
+    .Ok(())
+}
+
+/// Emits a strictly escaped, host-path-redacted deterministic JSON receipt for `report`, rejecting any non-finite float.
+pub fn render_splat_audit_json(
+    report: SplatAuditReport,
+    cloud_label: str,
+) -> Result<str, GaussianSplatError> {
+    let safe_label = ext_sanitize_host_paths(cloud_label)?
+    let out = std.bytes.Bytes.with_capacity(512u64 + report.findings.len() * 128u64)
+    out.push_str("{\"schema\":")
+    ext_push_json_str(mut out, SPLAT_AUDIT_SCHEMA_VERSION)
+    out.push_str(",\"cloud_label\":")
+    ext_push_json_str(mut out, safe_label)
+    out.push_str(",\"passed\":")
+    ext_push_bool(mut out, report.passed)
+    out.push_str(",\"splat_count\":")
+    out.push_u64(report.splat_count)
+    out.push_str(",\"estimated_gpu_bytes\":")
+    out.push_u64(report.estimated_gpu_bytes)
+    out.push_str(",\"bytes_per_splat\":")
+    out.push_u64(report.bytes_per_splat)
+    out.push_str(",\"gpu_bytes_overflow\":")
+    ext_push_bool(mut out, report.gpu_bytes_overflow)
+    out.push_str(",\"degenerate_count\":")
+    out.push_u64(report.degenerate_count)
+    out.push_str(",\"high_anisotropy_count\":")
+    out.push_u64(report.high_anisotropy_count)
+    out.push_str(",\"non_unit_quat_count\":")
+    out.push_u64(report.non_unit_quat_count)
+    out.push_str(",\"low_opacity_count\":")
+    out.push_u64(report.low_opacity_count)
+    out.push_str(",\"out_of_range_opacity_count\":")
+    out.push_u64(report.out_of_range_opacity_count)
+    out.push_str(",\"non_finite_count\":")
+    out.push_u64(report.non_finite_count)
+    out.push_str(",\"out_of_range_color_count\":")
+    out.push_u64(report.out_of_range_color_count)
+    out.push_str(",\"max_anisotropy_seen\":")
+    ext_push_f64_json(mut out, report.max_anisotropy_seen)?
+    out.push_str(",\"has_bounds\":")
+    ext_push_bool(mut out, report.has_bounds)
+    out.push_str(",\"bounds_min\":")
+    ext_push_vec3_json(mut out, report.bounds_min)?
+    out.push_str(",\"bounds_max\":")
+    ext_push_vec3_json(mut out, report.bounds_max)?
+    out.push_str(",\"finding_count\":")
+    out.push_u64(report.finding_count)
+    out.push_str(",\"findings_truncated\":")
+    ext_push_bool(mut out, report.findings_truncated)
+    out.push_str(",\"findings\":[")
+    for i in 0u64..report.findings.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let f = report.findings[i]
+        let safe_msg = ext_sanitize_host_paths(f.message)?
+        out.push_str("{\"code\":")
+        ext_push_json_str(mut out, SplatFindingCode.label(f.code))
+        out.push_str(",\"splat_index\":")
+        if f.has_splat_index {
+            out.push_u64(f.splat_index)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"measured\":")
+        ext_push_f64_json(mut out, f.measured)?
+        out.push_str(",\"limit\":")
+        ext_push_f64_json(mut out, f.limit)?
+        out.push_str(",\"message\":")
+        ext_push_json_str(mut out, safe_msg)
+        out.push_str("}")
+    }
+    out.push_str("],\"digest_sha256\":")
+    ext_push_json_str(mut out, report.digest_sha256)
+    out.push_str(",\"digest_fnv1a64\":")
+    ext_push_json_str(mut out, report.digest_fnv1a64)
+    out.push_str("}")
+    ext_bytes_to_str(out)
+}

@@ -1,0 +1,94 @@
+namespace bm_survey_pair
+
+/// Geometry and units for one dated raster. Tables and raw blocks stay
+/// with the caller, so each source can have a different storage backend.
+@derive(Copy)
+pub struct Source {
+    pub width:u64
+    pub height:u64
+    pub kind:Kind
+    pub info:bm_geotiff.Reference
+}
+
+pub fn Source.from_raster(t:bm_geotiff.Raster) -> Source {
+    Source {width:t.width(),height:t.height(),kind:if t.elevation() {.Surface} else {.Image},info:t.reference}
+}
+
+fn projected(epsg:u32) -> bool {
+    bm_geo.UtmZone.from_epsg(epsg).is_some() || bm_geo.UtmZone.from_nad83_epsg(epsg).is_some() ||
+        (epsg>=26901 && epsg<=26919)
+}
+
+fn Source.validate(s:Source) fails {Issue} {
+    if !projected(s.info.epsg) {fail Issue.Projection}
+    if s.width==0 || s.height==0 || s.width>2147483647 || s.height>2147483647 ||
+        !s.info.transform.valid() {fail Issue.Grid}
+}
+
+/// Largest square supported at the reference resolution for this many
+/// dates. Zero indicates an ineligible reference. A rotated source can
+/// still be measured against another north-up reference.
+pub fn Source.limit(s:Source,count:u64) -> u64 {
+    if count<2 || count>32 || !projected(s.info.epsg) {return 0}
+    let t=s.info.transform
+    let dx=t.column.x
+    if !t.valid() || !(dx>0.0) || t.row.x!=0.0 || t.column.y!=0.0 ||
+        std.f64.abs(dx+t.row.y)>1.0e-8*dx {return 0}
+    let n=std.f64.sqrt((SAMPLE_CAP/count).to_f64()).to_u64()
+    if n>1025 {n=1025}
+    if n>s.width {n=s.width}
+    if n>s.height {n=s.height}
+    if n<2 {0u64} else {n}
+}
+
+fn Source.grid(s:Source,count:u64,x:u64,y:u64,n:u64) -> Grid fails {Issue} {
+    s.validate()?
+    let limit=s.limit(count)
+    if limit==0 {fail Issue.Reference}
+    if n<2 || n>limit || x>s.width-n || y>s.height-n {fail Issue.Extent}
+    let t=s.info.transform
+    let step=t.column.x
+    let span=(n-1).to_f64()*step
+    if span<0.1 || span>10000000.0 {fail Issue.Extent}
+    let p=t.world(x.to_f64()+0.5,y.to_f64()+0.5)
+    let g=Grid {n,step,west:p.x,north:p.y,epsg:s.info.epsg}
+    if g.samples(count) is .None {fail Issue.Grid}
+    g
+}
+
+fn snap(x:f64) -> f64 {
+    let k=std.f64.floor(x+0.5)
+    if std.f64.abs(x-k)<1.0e-7 {k} else {x}
+}
+
+/// Read only source pixels needed at the target sample centres. Bound the
+/// inverse of all four corners and retain neighbours for interpolation.
+pub fn Source.window(s:Source,g:Grid) -> bm_geotiff.Window fails {Issue} {
+    s.validate()?
+    if s.info.epsg!=g.epsg {fail Issue.Projection}
+    if g.samples(2) is .None {fail Issue.Grid}
+    let t=s.info.transform
+    let span=(g.n-1).to_f64()*g.step
+    let left=s.width.to_f64()
+    let top=s.height.to_f64()
+    let right=0.0f64
+    let bottom=0.0f64
+    for x in [g.west,g.west+span] {
+        for y in [g.north,g.north-span] {
+            let .Some(p)=t.pixel(bm_geo.XY {x,y}) else {fail Issue.Grid}
+            left=std.f64.min(left,std.f64.floor(snap(p.x-0.5)))
+            top=std.f64.min(top,std.f64.floor(snap(p.y-0.5)))
+            right=std.f64.max(right,std.f64.ceil(snap(p.x+0.5)))
+            bottom=std.f64.max(bottom,std.f64.ceil(snap(p.y+0.5)))
+        }
+    }
+    left=std.f64.max(0.0,left)
+    top=std.f64.max(0.0,top)
+    right=std.f64.min(right,s.width.to_f64())
+    bottom=std.f64.min(bottom,s.height.to_f64())
+    if !(left<right && top<bottom) {fail Issue.NoOverlap}
+    let width=(right-left).to_u64()
+    let height=(bottom-top).to_u64()
+    if width*height>SAMPLE_CAP {fail Issue.Grid}
+    bm_geotiff.Window {x:left.to_u64(),y:top.to_u64(),width,height}
+}

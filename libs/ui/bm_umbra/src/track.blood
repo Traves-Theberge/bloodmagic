@@ -38,6 +38,7 @@ pub struct Track {
     priv meters: Vec<f32>
     priv pairs: Vec<f32>
     priv spectrum: Vec<f32>
+    priv ready: u64 = 0
     pub peak: f64
     pub strongest: u64
 }
@@ -46,8 +47,8 @@ pub fn Track.frames(t: Track) -> u64 {t.samples.len()/2}
 pub fn Track.duration(t: Track) -> f64 {t.frames().to_f64()/48000.0}
 pub fn Track.pcm(t: Track) -> [f32] {t.samples.view_of()}
 pub fn Track.waveform(t: Track) -> [f32] {t.pairs.view_of()}
-pub fn Track.columns(t: Track) -> u64 {t.spectrum.len()/BINS}
-pub fn Track.amplitudes(t: Track) -> [f32] {t.spectrum.view_of()}
+pub fn Track.columns(t: Track) -> u64 {if t.ready*BINS==t.spectrum.len() {t.ready} else {0}}
+pub fn Track.amplitudes(t: Track) -> [f32] {t.spectrum[0..t.columns()*BINS]}
 
 pub fn Track.meter(t: Track, frame: u64) -> Meter {
     let i=if frame>=t.frames() {t.meters.len()-6} else {frame/800*6}
@@ -56,17 +57,22 @@ pub fn Track.meter(t: Track, frame: u64) -> Meter {
             correlation:t.meters[i+4].to_f64(),transient:t.meters[i+5].to_f64()}}
 }
 
-/// Defer the FFT until a consumer opens the spectrum. Each cell retains
-/// the highest Hann-window amplitude over its entire time interval.
-pub fn Track.resolve(mut t: Track) -> bool {
-    if t.columns()>0 {return true}
+// Keep unfinished columns private. A tour can prepare the grid while
+// earlier views are playing. A direct seek completes only the missing bins.
+fn Track.prepare(mut t: Track, count:u64) -> bool {
+    if t.columns()!=0 {return true}
     let windows=(t.frames()+1023)/1024+1
     let cols=if windows>1536 {1536u64} else {windows}
-    let peaks: Vec<f32> = Vec.filled(cols*BINS,0.0f32)
-    if !bm_audio_dsp_pro.spectral_peaks(t.samples,cols.to_u32(),mut peaks) {return false}
-    t.spectrum=move peaks
+    if t.spectrum.is_empty() {t.spectrum=Vec.filled(cols*BINS,0.0f32)}
+    let end=if cols-t.ready>count {t.ready+count} else {cols}
+    if !bm_audio_dsp_pro.spectral_columns(t.samples,t.ready.to_u32(),end.to_u32(),mut t.spectrum) {return false}
+    t.ready=end
     true
 }
+
+/// Complete the FFT on demand. Each cell retains the highest Hann-window
+/// amplitude over its entire time interval.
+pub fn Track.resolve(mut t: Track) -> bool { t.prepare(1536) }
 
 pub fn Track.stereo(move pcm: Vec<f32>, source: Source, name: str) -> Track fails {AudioError} {
     let n=pcm.len()/2
@@ -104,13 +110,23 @@ pub fn Track.recording(move audio: bm_audio_io.AudioBuffer, source: Source, name
     if audio.samples.len()!=audio.frames*channels.to_u64() {fail AudioError.Data}
     let pcm: Vec<f32> = if audio.sample_rate==48000u32 {std.mem.replace(mut audio.samples,[])} else {
         let .Ok(sinc)=bm_audio_io.SincResampler.new(audio.sample_rate,48000u32,41u64,7.5) else {fail AudioError.Data}
-        let .Ok(result)=sinc.process_interleaved(audio.samples,channels) else {fail AudioError.Data}
-        result
+        if channels==1u16 {sinc.process_mono(audio.samples)}
+        else {
+            let .Ok(result)=sinc.process_interleaved(audio.samples,channels) else {fail AudioError.Data}
+            result
+        }
     }
     if channels==2u16 {return Track.stereo(move pcm,source,name)?}
-    let stereo: Vec<f32> = Vec.with_capacity(pcm.len()*2)
-    for sample in pcm {stereo.push(sample);stereo.push(sample)}
+    let stereo: Vec<f32> = Vec.filled(pcm.len()*2,0.0f32)
+    duplicate(pcm,mut stereo)
     Track.stereo(move stereo,source,name)?
+}
+
+fn duplicate(mono:[f32],mut stereo:[f32]) {
+    for i in 0u64..mono.len() {
+        stereo[i*2]=mono[i]
+        stereo[i*2+1]=mono[i]
+    }
 }
 
 pub fn Track.read(data: [u8], source: Source, name: str) -> Track fails {AudioError} {
