@@ -2,6 +2,12 @@
 
 [Open the studio](../web_field_studies/) or [find it in Storybook](../storybook/?story=bm_field_studies&view=studio). Both hosts use the same Blood code for layout, picking, animation, lettering, measurements, rasterization and file export. The native app can run offline with the files in this checkout.
 
+## Tour the four studies
+
+Choose **Play tour** or press **T**. Watch a camera feed become a circuit, see the Mount St. Helens earthquakes in section, compare the distance traveled by North Atlantic drifters and follow one package through the dependency graph. The eight stops run for about 24 seconds. The tour uses the live charts and leaves your selections in place.
+
+Use **Space** to pause or resume, **Left** and **Right** to step and **Escape** to return. With reduced motion each stop displays its final pose. The web studio fetches the NOAA tracks when you request Drift, play the tour or print all four sheets. If the archive is unavailable, the tour skips Drift. Open Drift and choose **Retry** to try the download again.
+
 ## Try a linked selection
 
 Choose **Both views** (or **Both** on a phone) to keep both projections open. Pick a record in either one and the other will follow. [Compare the building and circuit](../web_field_studies/?compare=1#riser) or [open the paired drifter charts](../web_field_studies/?compare=1#drift). In Drift, drag the map to move the meridian or scrub the distance chart to move time. **Inspect** opens the controls for the shared selection. Choose the name of either view to return to it.
@@ -52,7 +58,7 @@ blood build field_studies.main --release --opt 3 -o "$out/studies"
 Use `--assets path/to/docs` to read assets from another directory. The window writes uniquely named files to the current directory or an existing `--output-dir`. The window title and standard error report the destination. Command-line export writes to the exact path passed. The smoke check reads four frames back from an offscreen window. It changes study by keyboard, opens Folio by pointer and closes it with Escape. It checks the active view, the pixel count and that the image changes each time.
 
 ```sh
-blood build field_studies_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o "$out/studies.wasm"
+blood build field_studies_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o "$out/studies.wasm"
 install -m 644 "$out/studies.wasm" docs/web_field_studies/studies.wasm
 "$out/studies" --cover docs/web_field_studies/cover.png
 python3 -m http.server 8000 --directory docs

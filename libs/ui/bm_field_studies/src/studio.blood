@@ -44,6 +44,8 @@ pub struct Studio {
     priv print_error: bool
     priv download: Vec<u8>
     priv filename: str
+    priv guide: GuideHistory=GuideHistory {}
+    priv fleet: FleetStatus=.Ready
 }
 
 /// Paths relative to the documentation root in the order accepted by Studio.load.
@@ -63,12 +65,22 @@ pub fn asset_paths() -> Vec<str> {
 
 /// Decode the font faces, source drawings and field snapshots supplied by a host.
 pub fn Studio.load(assets: [Vec<u8>], width: u64, height: u64, density: f64 = 1.0) -> Option<Studio> {
+    Studio.from_assets(assets,width,height,density,false)
+}
+
+/// Web hosts may reserve the drifter slot with an empty buffer. All other
+/// assets have the same validation and order as Studio.load.
+pub fn Studio.open(assets:[Vec<u8>],width:u64,height:u64,density:f64=1.0) -> Option<Studio> {
+    Studio.from_assets(assets,width,height,density,assets.len>=9 && assets[6].is_empty())
+}
+
+fn Studio.from_assets(assets:[Vec<u8>],width:u64,height:u64,density:f64,deferred:bool) -> Option<Studio> {
     if assets.len<9u64 || !std.f64.is_finite(density) || density<=0.0 { return .None }
     let .Some(c) = bm_folio.Canvas.new(width,height) else { return .None }
     let .Some(station) = Station.read(assets[3]) else { return .None }
     let riser = station.initial()
     let .Some(loom) = Loom.read(assets[8]) else { return .None }
-    let .Some(drift) = Drift.read(assets[6],assets[7]) else { return .None }
+    let .Some(drift) = Drift.prepare(assets[6],assets[7],deferred) else { return .None }
     let .Some(swarm) = Swarm.read(assets[4],assets[5]) else { return .None }
     try {
         let fonts = bm_folio.Type.load(assets[0],assets[1],assets[2])?
@@ -77,7 +89,7 @@ pub fn Studio.load(assets: [Vec<u8>], width: u64, height: u64, density: f64 = 1.
             desk, station, riser, swarm, drift, loom, density, current: .Riser, reduced: false, paper: false,
             view: 0.0, still: false, second: false, paired: false, last: -1.0, dirty: true, drag: .None, inspect: false,
             sheet: false, carbon: false, proof: .None, printing: .None, print_error: false,
-            download: [], filename: ""
+            download: [], filename: "", fleet: if deferred { .Deferred } else { .Ready }
         })
     } catch {
         bm_font.FontError.EmptyInput | bm_font.FontError.InvalidFont(_) |
@@ -102,8 +114,10 @@ pub fn Studio.resize(mut s: Studio, width: u64, height: u64, density: f64 = 1.0)
 }
 
 pub fn Studio.show(mut s: Studio, id: Study) {
+    s.end_tour()
     s.loom.picker = .None
     s.current = id
+    if id==.Drift && s.fleet==.Failed {s.fleet=.Deferred}
     s.paired = false
     s.second = false
     s.view = 0.0
@@ -130,7 +144,11 @@ fn Studio.operate(mut s: Studio, act: Action, i: u64) {
 }
 
 pub fn Studio.perform(mut s: Studio, act: Action, index: u64 = 0u64) {
+    if act==.Tour {s.tour_command(index);return}
+    if s.guide.time.active() {return}
     s.dirty = true
+    if act==.Retry && s.fleet==.Failed {s.fleet=.Deferred;return}
+    if s.current==.Drift && s.fleet!=.Ready && act!=.Study && act!=.Close {return}
     if s.sheet {
         if s.printing.is_some() {
             if act==.Close || act==.Folio { s.printing=.None }
@@ -141,6 +159,7 @@ pub fn Studio.perform(mut s: Studio, act: Action, index: u64 = 0u64) {
             .Paper => { s.proof=.None; s.carbon = !s.carbon }
             .Folio | .Close => { s.sheet = false; s.proof=.None }
             .PNG | .PDF | .Book => {
+                if act==.Book && s.fleet==.Failed {s.fleet=.Deferred}
                 if s.download.is_empty() {
                     s.printing = .Some(PrintJob { action: act, page: 0u64, started: false, pdf: bm_folio.Book.new() })
                 }
@@ -158,6 +177,7 @@ pub fn Studio.perform(mut s: Studio, act: Action, index: u64 = 0u64) {
         .Paper => { s.paper = !s.paper }
         .Folio => { s.sheet = !s.sheet }
         .Close => {
+            if s.current==.Drift && s.fleet!=.Ready {s.show(.Riser);return}
             if s.loom.picker.is_some() { s.loom.picker=.None }
             else if s.inspect { s.inspect=false }
             else { s.paired=false }
@@ -188,6 +208,7 @@ pub fn Studio.text(mut s: Studio, value: str) {
 
 pub fn Studio.key(mut s: Studio, key: str) {
     s.drag = .None
+    if s.guide.time.active() {s.tour_key(key);return}
     if s.printing.is_some() {
         if key=="Escape" { s.perform(.Close) }
         return
@@ -204,6 +225,10 @@ pub fn Studio.key(mut s: Studio, key: str) {
             "a" | "A" => { s.perform(.Book); return }
             _ => {}
         }
+    }
+    if !s.sheet && (key=="t" || key=="T") {let _=s.play_tour();return}
+    if s.current==.Drift && s.fleet==.Failed && (key=="r" || key=="R" || key=="Enter") {
+        s.perform(.Retry);return
     }
     if key=="/" && s.current==.Loom { s.perform(.Origin); return }
     match key {
@@ -226,6 +251,7 @@ pub fn Studio.key(mut s: Studio, key: str) {
 }
 
 fn Studio.motion(mut s: Studio, drag: Drag, p: bm_folio.Point) {
+    if s.guide.time.active() || (s.current==.Drift && s.fleet!=.Ready) {return}
     if s.current==.Loom { return }
     if s.current==.Swarm && (drag.hit.action==.Orbit || drag.hit.action==.Pick) {
         if p.distance(drag.origin)>3.0 {
@@ -320,6 +346,13 @@ pub fn Studio.frame(mut s: Studio, now: f64) -> bool {
     if !std.f64.is_finite(now) { return false }
     let dt = if s.last<0.0 { 0.0 } else { bm_folio.clamp(now-s.last,0.0,0.1) }
     s.last = now
+    if s.guide.time.active() {return s.play_frame(now)}
+    if s.waiting() {
+        if !s.dirty {return false}
+        s.dirty=false
+        s.pending_page()
+        return true
+    }
     let instant = s.reduced || s.still
     let target = if s.second { 1.0 } else { 0.0 }
     if !s.paired && s.view!=target {
@@ -353,6 +386,7 @@ pub fn Studio.mode(s: Studio) -> u32 {
 
 /// Map a host query or fragment to the same study opened by the controls.
 pub fn Studio.route(mut s: Studio, url: str) {
+    s.end_tour()
     let parts = std.text.split(std.text.ascii_lower_str(url),"#")
     let name = ""
     let paired = false
@@ -366,6 +400,7 @@ pub fn Studio.route(mut s: Studio, url: str) {
     }
     if parts.len()>1u64 { name=parts[1].clone() }
     if name=="folio" || name=="4" {
+        if s.current==.Drift && s.fleet!=.Ready {s.show(.Riser)}
         s.loom.picker=.None
         s.sheet=true
         s.drag=.None
