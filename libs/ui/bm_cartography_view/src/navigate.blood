@@ -1,0 +1,214 @@
+namespace bm_cartography_view
+
+fn Studio.switch_page(mut s:Studio,page:u64,carry:bool=false) {
+    if page>2 || s.tour.active() {return}
+    s.dirty=true
+    s.focus=.None
+    s.menu=.None
+    s.note=""
+    s.deferred=""
+    s.ready_tour=false
+    let prior=s.page
+    let last=s.last
+    s.page=page
+    s.base.ready=false
+    if page==TILES && s.ready() {
+        if prior!=TILES {s.last=prior}
+        s.pending=false
+        s.wanted=s.sheets[s.current].id
+        s.sheets[s.current].v.tracing=false
+        if s.sheets[s.current].mark is .Some(m) {
+            let pos=m.at
+            let h=s.sheets[s.current].src.directory.index.header
+            let z=s.sheets[s.current].v.camera.tile_zoom(h)
+            if bm_cartography.address(pos,z) is .Some(c) {
+                s.sheets[s.current].v.target=c
+                s.sheets[s.current].v.tile_lock=true
+                s.sheets[s.current].v.layer=0
+            }
+        } else {s.sheets[s.current].follow()}
+        return
+    }
+    if page==TILES {s.choose(SEATTLE);return}
+    s.last=page
+    if prior==TILES && s.ready() && last==page && (carry || s.sheets[s.current].id==s.pages[page]) {
+        s.pages[page]=s.sheets[s.current].id
+        s.sheets[s.current].mark=.None
+        s.pending=false
+        s.wanted=s.sheets[s.current].id
+        return
+    }
+    let src=s.pages[page]
+    s.choose(src)
+}
+
+fn param(v:str,fallback:f64)->f64 {
+    if v.len>32 {return fallback}
+    let .Ok(n)=try std.num.parse_f64(v) else {return fallback}
+    if std.f64.is_finite(n) {n} else {fallback}
+}
+
+fn number(v:str,fallback:u64)->u64 {
+    let n:Option<u64>=try std.num.parse_u64(v)
+    n ?? fallback
+}
+
+fn decimal(x:f64)->str {
+    let q=fixed(std.f64.abs(x),6)
+    let n=q.len
+    while n>0 && q.byte(n-1)==48 {n-=1}
+    if n>0 && q.byte(n-1)==46 {n-=1}
+    let sign=if x< -0.0000005 {"-"} else {""}
+    "${sign}${q[0..n]}"
+}
+
+fn style_name(t:bm_cartography.Style)->str {
+    match t {.Graphite=>"graphite",.Paper=>"paper",.Carbon=>"carbon"}
+}
+
+fn option(o:bm_cartography.Options,i:u64)->bool {
+    match i {0=>o.places,1=>o.roads,2=>o.paths,3=>o.buildings,4=>o.limits,5=>o.grid,_=>o.relief}
+}
+
+fn set_option(mut o:bm_cartography.Options,i:u64,on:bool) {
+    match i {
+        0=>{o.places=on},1=>{o.roads=on},2=>{o.paths=on},3=>{o.buildings=on},
+        4=>{o.limits=on},5=>{o.grid=on},_=>{o.relief=on}
+    }
+}
+
+fn Sheet.apply(mut a:Sheet,q:str) {
+    let .Ok(args)=bm_http_codec.parse_query_string(q.split("#")[0]) else {return}
+    let pos=a.v.camera.at.lonlat()
+    let z=a.v.camera.zoom
+    let set=false
+    let target:Option<bm_map_tiles.TileCoord>=.None
+    for arg in args {
+        let v=arg.value
+        match arg.key {
+            "lon"=>{pos.lon=param(v,pos.lon);set=true},
+            "lat"=>{pos.lat=param(v,pos.lat);set=true},
+            "zoom"=>{z=param(v,z);set=true},
+            "style"|"theme"=>{a.v.options.style=match v {"carbon"=>.Carbon,"paper"=>.Paper,_=>.Graphite}},
+            "tile"|"xyz"=>{target=bm_tile_source.address(v)},
+            "progress"=>{a.v.progress=bm_folio.clamp(param(v,0.0))},
+            "feature"=>{let _=a.plan.select(number(v,0))},
+            "grid"=>{a.v.options.grid=v=="1"},
+            "layers"=>{
+                let n=number(v,128)
+                if n<128 {for i in 0u64..7 {set_option(mut a.v.options,i,n&(1u64<<i)!=0)}}
+            },_=>{}
+        }
+    }
+    if set && bm_cartography.Bounds.coverage(a.header()).contains(pos) {
+        a.goto(pos,z)
+        a.v.user_view=true
+        a.follow()
+    }
+    if target is .Some(c) {
+        if set && c.z==a.v.camera.tile_zoom(a.header()) && intersection(a.header(),c).is_some() {
+            a.v.target=c
+            a.v.tile_lock=true
+        } else {let _=a.go(c)}
+    }
+}
+
+fn Studio.apply_pending(mut s:Studio) {
+    if !s.ready() || s.pending {return}
+    if s.deferred!="" {
+        let text=std.mem.replace(mut s.deferred,"")
+        s.sheets[s.current].apply(text)
+        s.base.ready=false
+    }
+    if s.ready_tour {
+        s.ready_tour=false
+        let _=s.transport(bm_surface.TOUR_PLAY)
+    }
+}
+
+pub fn Studio.route_to(mut s:Studio,query:str) {
+    if query.len>4096 {return}
+    let .Ok(args)=bm_http_codec.parse_query_string(query.split("#")[0]) else {return}
+    if s.tour.active() {s.end_tour(false)}
+    let mode=s.page
+    let source=NONE
+    let play=false
+    for arg in args {
+        let v=arg.value
+        if arg.key=="mode" {mode=match v {"7"|"0"|"streets"=>STREETS,"8"|"1"|"region"=>REGION,"9"|"2"|"tiles"=>TILES,_=>mode}}
+        if arg.key=="tour" {play=v=="1"}
+        if arg.key=="embedded" {s.embedded=v=="1"}
+        if s.placement && arg.key=="source" && v=="local" {source=LOCAL}
+        if arg.key=="source" || arg.key=="dataset" {for i in 0u64..6 {if v==key(i) {source=i}}}
+    }
+    if s.placement && mode==REGION && source==NONE {source=WORLD}
+    if source==LOCAL && !s.ready() {
+        // The other tab is sending its own PMTiles file with the plan.
+        // Don't fetch a sample archive while awaiting the transfer.
+        s.page=mode
+        if mode!=TILES {s.last=mode}
+        s.wanted=LOCAL
+        s.pending=true
+        s.note="Waiting for the site archive…"
+        s.dirty=true
+        return
+    }
+    if source==NONE {s.switch_page(mode)}
+    else {
+        s.page=mode
+        if mode!=TILES {s.last=mode}
+        s.choose(source)
+    }
+    s.deferred=query.clone()
+    s.ready_tour=play
+    s.apply_pending()
+    s.dirty=true
+}
+
+/// Share only views of bundled data. Never put a local file, external
+/// URL, imported survey position or search input into browser history.
+pub fn Studio.query(s:Studio)->str {
+    if s.placement || !s.current_map() || s.tour.active() || s.held.is_some() {return ""}
+    let z=s.sheets[s.current]
+    if z.id==LOCAL || z.private_view {return ""}
+    let v=z.v
+    let cam=v.camera
+    let pos=cam.at.lonlat()
+    let args="?mode=${s.selected()}&source=${key(z.id)}&style=${style_name(v.options.style)}"
+    let bits=0u64
+    for i in 0u64..7 {if option(v.options,i) {bits|=1u64<<i}}
+    args.push("&layers=${bits}&lat=${decimal(pos.lat)}&lon=${decimal(pos.lon)}&zoom=${decimal(cam.zoom)}")
+    if s.page==TILES {args.push("&tile=${bm_tile_source.xyz(v.target)}")}
+    if z.plan.active>0 {args.push("&feature=${z.plan.active}")}
+    if !v.tracing && v.progress>0.0 {args.push("&progress=${decimal(v.progress)}")}
+    move args
+}
+
+
+// A placement link carries a single-use channel name, never a filename,
+// drawing, position or address. Accept only UUID-shaped tokens.
+fn plan_channel(query:str)->str {
+    let pieces=query.split("#")
+    if pieces.len()!=2 {return ""}
+    let tag=pieces[1]
+    if tag.len!=41 || !tag.starts_with("plan-") {return ""}
+    for i in 5u64..41 {
+        let b=tag.byte(i)
+        if i==13 || i==18 || i==23 || i==28 {
+            if b!=45 {return ""}
+        } else if !(b>=48 && b<=57 || b>=97 && b<=102) {return ""}
+    }
+    tag.clone()
+}
+
+pub fn Studio.take_channel(mut s:Studio)->str {std.mem.replace(mut s.channel,"")}
+
+
+/// Apply only camera, layer and tile parameters to an already-open
+/// local archive. Ignore any source name from a pasted link.
+pub fn Studio.apply_view(mut s:Studio,query:str) {
+    if query.len>4096 || !s.current_map() || s.tour.active() {return}
+    s.sheets[s.current].apply(query)
+    s.base.ready=false
+    s.dirty=true
+}

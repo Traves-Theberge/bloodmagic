@@ -6,8 +6,9 @@ export function openInAtlas(feature,archive,done){
     throw Error("This browser cannot connect the two tabs. "+hint);
   const id="plan-"+crypto.randomUUID(),channel=new BroadcastChannel(id);
   const local=archive instanceof File;
-  const url=new URL("./",import.meta.url);
+  const url=new URL("./cartography.html",import.meta.url);
   url.searchParams.set("mode",archive&&!local?7:8);
+  if(local)url.searchParams.set("source","local");
   url.hash=id;
   let sent=false;
   const stop=message=>{clearTimeout(timeout);channel.close();done(message);};
@@ -15,28 +16,14 @@ export function openInAtlas(feature,archive,done){
   channel.onmessage=({data})=>{
     if(data==="ready"&&!sent){
       sent=true;
-      try{channel.postMessage({feature,archive});}
+      try{
+        const files=[new File([JSON.stringify(feature)],"placement.geojson",{type:"application/geo+json"})];
+        if(local)files.push(archive);
+        channel.postMessage(files);
+      }
       catch{stop("This browser cannot transfer the map. "+hint);}
     }else if(data==="received"&&sent)stop("Opened the feature in a new Map Atlas tab.");
   };
   try{window.open(url.href,"_blank","noopener,noreferrer");}
   catch{stop("Allow a new tab. "+hint);}
-}
-
-export function takePlacement(){
-  const id=location.hash.slice(1);
-  if(!/^plan-[0-9a-f-]{36}$/.test(id)||!globalThis.BroadcastChannel)return null;
-  history.replaceState(history.state,"",location.pathname+location.search);
-  return new Promise(resolve=>{
-    const channel=new BroadcastChannel(id);
-    const finish=data=>{clearTimeout(timer);channel.close();resolve(data);};
-    const timer=setTimeout(()=>finish(null),4000);
-    channel.onmessage=({data})=>{
-      if(data?.feature?.type!=="Feature")return;
-      const {archive}=data;
-      if(archive!=null&&!(archive instanceof Blob||archive instanceof Uint8Array))return;
-      channel.postMessage("received");finish(data);
-    };
-    channel.postMessage("ready");
-  });
 }

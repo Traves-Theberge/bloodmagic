@@ -1,0 +1,139 @@
+namespace bm_cartography
+
+pub fn address(p:bm_geo.LonLat,z:u8)->Option<bm_map_tiles.TileCoord> {
+    if !valid(p) || z>26 {return .None}
+    let a=project(p)
+    let n=(1u64<<z.to_u64()).to_f64()
+    let x=bm_folio.clamp(a.x*n,0.0,n-1.0).to_u32()
+    let y=bm_folio.clamp(a.y*n,0.0,n-1.0).to_u32()
+    .Some(bm_map_tiles.TileCoord {x,y,z})
+}
+
+pub fn centre(c:bm_map_tiles.TileCoord)->bm_geo.LonLat {
+    let n=(1u64<<c.z.to_u64()).to_f64()
+    let a=Point {x:(c.x.to_f64()+0.5)/n,y:(c.y.to_f64()+0.5)/n}
+    a.lonlat()
+}
+
+fn pair_number(s:str)->Option<f64> {
+    let a=s.trim()
+    if a.len==0 || a.len>32 {return .None}
+    let start=if a.byte(0)==43 || a.byte(0)==45 {1u64} else {0u64}
+    let dots=0u64
+    let digits=0u64
+    for i in start..a.len {
+        let c=a.byte(i)
+        if c==46 {dots+=1} else if c<48 || c>57 {return .None} else {digits+=1}
+    }
+    if dots>1 || digits==0 {return .None}
+    let sign=if a.byte(0)==45 {-1.0} else {1.0}
+    let .Ok(v)=try std.num.parse_f64(a[start..a.len]) else {return .None}
+    .Some(v*sign)
+}
+
+/// Search boxes use latitude first. Geometry, archives and exports are
+/// always in GIS order.
+pub fn coordinate(text:str)->Option<bm_geo.LonLat> {
+    let s=text.trim()
+    if s.len==0 || s.len>96 {return .None}
+    let comma=s.contains(",")
+    for i in 1u64..s.len {
+        if s.byte(i)==44 || (!comma && (s.byte(i)==32 || s.byte(i)==9)) {
+            let lat=pair_number(s[0..i])?
+            let lon=pair_number(s[i+1..s.len])?
+            let p=ll(lon,lat)
+            if valid(p) {return .Some(p)}
+            return .None
+        }
+    }
+    .None
+}
+
+/// Up to six indexed results, prioritizing prefixes then shorter names.
+pub fn search(info:bm_tile_source.Details,text:str)->Vec<u64> {
+    let key=text.trim().lower()
+    let out:Vec<u64>=[]
+    let scores:Vec<u64>=[]
+    if key.len==0 || key.len>256 {return move out}
+    for i in 0u64..info.places.len() {
+        let name=info.places[i].name.lower()
+        if !name.contains(key) {continue}
+        let score=name.len+(if name.starts_with(key) {0u64} else {1024u64})
+        let j=out.len()
+        if j==6 && score>=scores[5] {continue}
+        if j<6 {scores.push(score);out.push(i)} else {j-=1}
+        while j>0 && scores[j-1]>score {
+            scores[j]=scores[j-1]
+            out[j]=out[j-1]
+            j-=1
+        }
+        scores[j]=score
+        out[j]=i
+    }
+    move out
+}
+
+pub fn segment(p:bm_folio.Point,a:bm_folio.Point,b:bm_folio.Point)->f64 {
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    let den=dx*dx+dy*dy
+    if den<=0.0 {return p.distance(a)}
+    let u=bm_folio.clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/den)
+    p.distance(a.mix(b,u))
+}
+
+fn inside(v:[bm_map_vector.Vertex],x:f64,y:f64)->bool {
+    let odd=false
+    let start=0u64
+    for i in 1u64..v.len+1 {
+        let close=i==v.len || v[i].start
+        let a=v[i-1]
+        let b=v[if close {start} else {i}]
+        let ax=a.x.to_f64()
+        let ay=a.y.to_f64()
+        let bx=b.x.to_f64()
+        let by=b.y.to_f64()
+        if (ay>y)!=(by>y) && x<ax+(bx-ax)*(y-ay)/(by-ay) {odd=!odd}
+        if close {start=i}
+    }
+    odd
+}
+
+/// Select visible geometry with a screen-space tolerance. Return an
+/// index into the same tile used for rendering and layer inspection.
+pub fn Lines.pick(s:Lines,p:bm_folio.Point,b:bm_folio.Rect,density:f64,o:Options)->Option<u64> {
+    if b.w<=0.0 || density<=0.0 || !b.has(p) {return .None}
+    let best=100.0f64
+    let result:Option<u64>=.None
+    for i in 0u64..s.shapes.len() {
+        let shape=s.shapes[i]
+        if !o.shows(shape.mark) {continue}
+        let unit=b.w/s.layers[shape.layer].extent.to_f64()
+        let k=unit/density
+        let x=(p.x-b.x)/unit
+        let y=(p.y-b.y)/unit
+        let pad=8.0/k
+        if x<shape.lo_x.to_f64()-pad || x>shape.hi_x.to_f64()+pad ||
+           y<shape.lo_y.to_f64()-pad || y>shape.hi_y.to_f64()+pad {continue}
+        let span=shape.feature.vertices
+        let v=s.vertices[span.start..span.end]
+        let score=if shape.feature.kind==.Polygon {
+            if !inside(v,x,y) {continue}
+            if shape.mark==.Building {14.0} else if shape.name!="" {15.0} else {16.0}
+        } else {
+            let d=8.0f64
+            let a=bm_folio.pt(x,y)
+            let last=a
+            for vert in v {
+                let q=bm_folio.pt(vert.x.to_f64(),vert.y.to_f64())
+                if shape.feature.kind==.Point {d=std.f64.min(d,a.distance(q)*k)}
+                else if !vert.start {d=std.f64.min(d,segment(a,last,q)*k)}
+                last=q
+            }
+            if d>=8.0 {continue}
+            d+(if shape.feature.kind==.Line {2.0} else {0.0})+(if shape.name=="" {3.0} else {0.0})
+        }
+        if score<best {best=score;result=.Some(i)}
+    }
+    result
+}

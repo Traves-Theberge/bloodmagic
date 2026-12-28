@@ -1,0 +1,146 @@
+namespace bm_cartography
+
+struct Reader {
+    rows:Vec<Feature>=[]
+    used:u64=0
+    seen:u64=0
+    walk:bool
+}
+
+fn clean(s:str,n:u64)->str {
+    let text=s.trim()
+    let i=std.num.min(n,text.len)
+    while i>0 && i<text.len && (text.byte(i)&192u8)==128u8 {i-=1}
+    let out=""
+    let start=0u64
+    for j in 0u64..i {
+        if text.byte(j)<32 {
+            out.push(text[start..j])
+            out.push(" ")
+            start=j+1
+        }
+    }
+    out.push(text[start..i])
+    move out
+}
+
+fn string_field(item:std.json.Cursor,key:str,n:u64)->str fails {std.json.Bad} {
+    if item.get_field(key)? is .Some(v) && v.kind()? == .Str {return clean(v.as_str()?,n)}
+    ""
+}
+
+fn Reader.point(mut r:Reader,cur:std.json.Cursor)->bm_geo.LonLat fails {std.json.Bad,Problem} {
+    if r.used>=POSITION_CAP {fail Problem.Sizing}
+    let item=cur
+    let .Some(x)=item.next_elem()? else {fail Problem.Coordinate}
+    let .Some(y)=item.next_elem()? else {fail Problem.Coordinate}
+    let p=ll(x.as_f64()?,y.as_f64()?)
+    if !valid(p) {fail Problem.Coordinate}
+    r.used+=1
+    p
+}
+
+fn Reader.line(mut r:Reader,cur:std.json.Cursor,ring:bool)->Vec<bm_geo.LonLat> fails {std.json.Bad,Problem} {
+    let coords=cur
+    let path:Vec<bm_geo.LonLat>=[]
+    loop {
+        let .Some(entry)=coords.next_elem()? else {break}
+        path.push(r.point(entry)?)
+        if ring && path.len()>RING_CAP+1 {fail Problem.Range}
+    }
+    if path.len()<2 {fail Problem.GeoJson}
+    if ring {
+        if path.len()<4 || !equal(path[0],path[path.len()-1]) {fail Problem.Ring}
+        let _=try path.pop()
+    }
+    move path
+}
+
+fn Reader.add(mut r:Reader,kind:Tool,cur:std.json.Cursor,name:str) fails {std.json.Bad,Problem} {
+    if r.rows.len()>=FEATURE_CAP {fail Problem.Sizing}
+    let title=if name=="" {"${kind.name()} ${r.rows.len()+1}"} else {name.clone()}
+    let f=Feature {kind,name:move title}
+    if kind==.Area {
+        let rings=cur
+        let .Some(outer)=rings.next_elem()? else {fail Problem.Ring}
+        f.points=r.line(outer,true)?
+        let n=f.points.len()
+        loop {
+            let .Some(h)=rings.next_elem()? else {break}
+            let hole=r.line(h,true)?
+            n+=hole.len()
+            if n>RING_CAP {fail Problem.Range}
+            f.holes.push(move hole)
+        }
+    } else if kind==.Pin {f.points.push(r.point(cur)?)} else {f.points=r.line(cur,false)?}
+    r.rows.push(move f)
+}
+
+fn Reader.geometry(mut r:Reader,g:std.json.Cursor,depth:u64,name:str) fails {std.json.Bad,Problem} {
+    if depth>8 || r.seen>=1024 {fail Problem.GeoJson}
+    r.seen+=1
+    if g.get_field("crs")? is .Some(crs) && crs.kind()?!=.Null {fail Problem.GeoJson}
+    let k=g.field("type")?.as_str()?
+    if k=="FeatureCollection" || k=="GeometryCollection" {
+        let src=g.field(if k=="FeatureCollection" {"features"} else {"geometries"})?
+        loop {
+            let .Some(child)=src.next_elem()? else {break}
+            r.geometry(child,depth+1,name)?
+        }
+        return
+    }
+    if k=="Feature" {
+        let shape=g.field("geometry")?
+        if g.get_field("properties")? is .Some(props) && props.kind()? == .Object {
+            let title=string_field(props,"name",128)?
+            if r.walk && string_field(props,"kind",16)?=="walk" &&
+                shape.field("type")?.as_str()?=="LineString" && props.get_field("stops")? is .Some(stops) {
+                if shape.get_field("crs")? is .Some(crs) && crs.kind()?!=.Null {fail Problem.GeoJson}
+                r.add(.Walk,stops,title)?
+                let j=r.rows.len()-1
+                let n=r.rows[j].points.len()
+                if n>STOP_CAP {fail Problem.Stops}
+                if props.get_field("labels")? is .Some(labels) && labels.kind()?!=.Null {
+                    let list=labels
+                    for _ in 0u64..n {
+                        let .Some(tag)=list.next_elem()? else {break}
+                        let label=if tag.kind()? == .Str {clean(tag.as_str()?,256)} else {""}
+                        r.rows[j].labels.push(move label)
+                    }
+                }
+                return
+            }
+            r.geometry(shape,depth+1,title)?
+        } else {r.geometry(shape,depth+1,name)?}
+        return
+    }
+    let kind:Tool=match k {
+        "Point"|"MultiPoint"=>.Pin,"LineString"|"MultiLineString"=>.Route,
+        "Polygon"|"MultiPolygon"=>.Area,_=>{fail Problem.GeoJson}
+    }
+    let coords=g.field("coordinates")?
+    if k.starts_with("Multi") {
+        loop {
+            let .Some(part)=coords.next_elem()? else {break}
+            r.add(kind,part,name)?
+        }
+    } else {r.add(kind,coords,name)?}
+}
+
+/// Read RFC 7946 longitude first. Preserve a saved walking route's
+/// editable stops when a network is present. Other readers see a line.
+pub fn read_geojson(raw:[u8],walk:bool=false)->Vec<Feature> fails {Problem} {
+    if raw.len>4194304 {fail .Sizing}
+    let r=Reader {walk}
+    try {
+        let s=std.json.Cursor.new(raw)
+        let .Some(root)=s.next_doc()? else {fail Problem.GeoJson}
+        if s.next_doc()? is .Some(_) {fail Problem.GeoJson}
+        r.geometry(root,0,"")?
+    } catch {
+        std.json.Bad {..}=>{fail Problem.GeoJson},
+        e=>{fail e}
+    }
+    if r.rows.is_empty() {fail .Empty}
+    move r.rows
+}

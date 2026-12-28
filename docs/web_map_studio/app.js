@@ -1,45 +1,38 @@
-import {Streets,Region,TileInspector} from "./map-sheet.js";
-import {SurveyControl} from "./control.js";
-import {FieldSurvey} from "./field.js";
 (() => {
   "use strict";
   const $=id=>document.getElementById(id);
-  let survey,control,wasm,chart;
-  const charts=new Map();
+  let survey,control,wasm,loading=false;
   const MAP_MODES=["topo", "normal", "satellite", "globe", "galaxy", "lidar", "control", "streets", "region", "tiles"];
   const state={mode:StudioUI.initialMode(MAP_MODES.length)};
   const surface=()=>state.mode<=2 && $("scene").selectedOptions[0]?.dataset.surface;
   const fieldActive=()=>state.mode===6||state.mode===5||(state.mode<=2&&!surface());
 
-  let inspection=null;
-  function activateChart(){
-    const View=state.mode===7?Streets:state.mode===8?Region:state.mode===9?TileInspector:null;
-    if(!wasm)return;
-    if(chart?.constructor!==View){
-      chart?.show(false);chart=null;
-      if(!View)return;
-      if(!charts.has(View))charts.set(View,new View(wasm));
-      chart=charts.get(View);
-    }
-    if(inspection&&chart instanceof TileInspector){
-      chart.accept(inspection);inspection=null;
-    }
-    chart.setMode?.(state.mode);
-    if(!chart.active||!chart.ready)chart.show(true);
+  function selectMode(external) {
+    document.querySelectorAll(".mode-btn").forEach(b=>{
+      b.disabled=!!(external && !external.values && Number(b.dataset.mode)<=1);
+      const selected=Number(b.dataset.mode)===state.mode;
+      b.classList.toggle("active",selected);
+      b.setAttribute("aria-pressed",String(selected));
+    });
   }
 
   function updateUI() {
     const external=$("scene").value==="local" && survey?.sources.local;
     if(external && !external.values && state.mode<=1)state.mode=2;
     if(external?.values && state.mode===2 && !external.overlay)state.mode=0;
-    document.querySelectorAll(".mode-btn").forEach((b) => {
-      b.disabled=!!(external && !external.values && Number(b.dataset.mode)<=1);
-      const selected=Number(b.dataset.mode) === state.mode;
-      b.classList.toggle("active", selected);
-      b.setAttribute("aria-pressed",String(selected));
-    });
+    selectMode(external);
     const field=fieldActive(),reference=state.mode===6,mapping=field&&!reference;
-    activateChart();
+    const maps=$("cartography");
+    maps.hidden=state.mode<7;
+    if(!maps.hidden) {
+      if(!maps.contentDocument?.body?.hasAttribute("data-ready")) {
+        const query=new URLSearchParams(location.search);
+        query.set("mode",state.mode);
+        query.set("embedded","1");
+        maps.src="cartography.html?"+query+location.hash;
+      } else maps.contentDocument.querySelector('button[data-mode="'+state.mode+'"]')?.click();
+    }
+    if(field && !loading && !wasm) boot();
     const page=surface(),frame=$("coast");
     frame.hidden=!page;
     if(page){
@@ -58,11 +51,19 @@ import {FieldSurvey} from "./field.js";
     if(control && control.active!==reference)control.show(reference);
   }
   function bindEvents(){
-    window.addEventListener("inspect-archive",e=>{
-      inspection=e.detail;state.mode=9;updateUI();
+    const maps=$("cartography");
+    maps.addEventListener("load",()=>{
+      const nav=maps.contentDocument?.querySelector("nav");
+      if(!nav)return;
+      const sync=()=>{
+        const current=nav.querySelector('[data-mode][aria-current="true"]');
+        if(current && !maps.hidden){state.mode=Number(current.dataset.mode);selectMode();}
+      };
+      new MutationObserver(sync).observe(nav,{subtree:true,attributes:true,attributeFilter:["aria-current"]});
+      sync();
     });
     $("scene").onchange=()=>{
-      if($("scene").value==="rim" && !survey?.sources.rim){
+      if(survey && $("scene").value==="rim" && !survey.sources.rim){
         $("scene").value=survey?.active?survey.sources.name:"island";
         survey?.sources.openRim(state.mode);
         return;
@@ -80,7 +81,7 @@ import {FieldSurvey} from "./field.js";
     });
     $("btn-reset").onclick=()=>{
       if(surface())$("coast").contentDocument?.querySelector('button[data-key="r"]')?.click();
-      else if(chart)chart.reset();
+      else if(state.mode>=7)$("cartography").contentDocument?.querySelector('button[data-key="r"]')?.click();
       else if(state.mode===6)control?.reset();
       else survey?.reset();
     };
@@ -95,36 +96,31 @@ import {FieldSurvey} from "./field.js";
   }
 
   async function boot(){
+    loading=true;
     try{
-      const [resp] = await Promise.all([fetch("map_atlas_studio.wasm?site=1"), StudioUI.loadFonts()]);
+      const [resp,{SurveyControl},{FieldSurvey}]=await Promise.all([
+        fetch("map_atlas_studio.wasm?site=1"),import("./control.js"),import("./field.js"),StudioUI.loadFonts()
+      ]);
       if(!resp.ok)throw Error("Missing Atlas module ("+resp.status+")");
       const mod=await WebAssembly.compile(await resp.arrayBuffer());
       wasm=(await WebAssembly.instantiate(mod,{})).exports;
-      bindEvents();
       survey=new FieldSurvey(wasm,mod,(scene,mode)=>{
         $("scene").value=scene;
         state.mode=mode;
         updateUI();
       });
       control=new SurveyControl(survey);
-      const fieldExport=$("export-btn").onclick;
-      $("export-btn").onclick=()=>chart?chart.exportDialog():fieldExport();
-      $("scene").disabled=false;
-      const scene=new URLSearchParams(location.search).get("scene");
-      if(state.mode<=2 && scene==="rim"){
+      if(state.mode<=2 && $("scene").value==="rim"){
         // Skip the regional archives on a direct link. Closing the loader
         // before it succeeds should still open a usable regional survey.
         $("data-dialog").addEventListener("close",updateUI,{once:true});
         survey.sources.openRim(state.mode);
-      } else {
-        if(Array.from($("scene").options).some(o=>o.dataset.surface && o.value===scene))$("scene").value=scene;
-        updateUI();
-      }
+      } else updateUI();
     }catch(err){
       $("atlas-error").textContent="Could not open the atlas. "+err.message;
       $("atlas-error").hidden=false;
       console.error(err);
-    }
+    }finally{loading=false;}
   }
 
   function bmSnapshot() {
@@ -136,23 +132,15 @@ import {FieldSurvey} from "./field.js";
       value: el.matches("input,select") ? el.value : (el.classList.contains("active") ? 1 : 0),
       active: el.classList.contains("active"),
     }));
-    const atlas=chart?.snapshot()??null;
     return {
       version: "1.0",
       app: "map_atlas_studio",
       mode: state.mode,
       route: MAP_MODES[state.mode] || String(state.mode),
-      seed: atlas?.seed??1337,
+      seed: 1337,
       wasmLoaded: Boolean(wasm),
       survey: state.mode===6 ? control?.snapshot() : fieldActive() ? survey?.snapshot() : null,
-      atlas,
-      telemetry: {
-        land: atlas?.land??"",
-        contours: atlas?.contours??"",
-        tile: state.mode===6?$("control-key").textContent:fieldActive()?$("tile-detail").textContent:atlas?.tile??"",
-        stars: atlas?.stars??"",
-        hops: atlas?.route?.length??"",
-      },
+      telemetry: {tile: state.mode===6?$("control-key").textContent:fieldActive()?$("tile-detail").textContent:""},
       controls,
     };
   }
@@ -209,5 +197,9 @@ import {FieldSurvey} from "./field.js";
     },
   };
 
-  boot();
+  const scene=new URLSearchParams(location.search).get("scene");
+  if(Array.from($("scene").options).some(o=>!o.hidden && o.value===scene))$("scene").value=scene;
+  $("scene").disabled=false;
+  bindEvents();
+  updateUI();
 })();

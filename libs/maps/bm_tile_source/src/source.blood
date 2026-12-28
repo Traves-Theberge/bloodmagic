@@ -1,0 +1,205 @@
+namespace bm_tile_source
+
+/// Limits apply independently to compressed blocks and decoded bytes.
+pub const ROOT_BYTES:u64=16384
+pub const META_BYTES:u64=4194304
+pub const LEAF_BYTES:u64=4194304
+pub const TILE_BYTES:u64=16777216
+pub const VECTOR_BYTES:u64=8388608
+pub const WHOLE_BYTES:u64=16777216
+pub const MAX_SIZE:u64=9007199254740991
+
+@derive(Copy,Eq,Show)
+pub enum Issue { Header, Format, Metadata, Directory, Size, Bounds, Payload, Changed, Transfer, Missing }
+
+pub fn Issue.message(i:Issue)->str {
+    match i {
+        .Header=>"Check the PMTiles v3 header, size and coverage.",
+        .Format=>"Unsupported tile or compression type.",
+        .Metadata=>"Check the archive metadata. Use a JSON object up to 4 MiB decoded.",
+        .Directory=>"The PMTiles directory is invalid or nested too deeply.",
+        .Size=>"The archive block exceeds the read limit.",
+        .Bounds=>"The requested bytes lie outside the source.",
+        .Payload=>"Cannot decode this tile.",
+        .Changed=>"The file changed during a read. Open it again.",
+        .Transfer=>"Could not read the requested range.",
+        .Missing=>"This tile has no stored content."
+    }
+}
+
+pub fn format(t:bm_map_tiles.TileType)->str {
+    match t {
+        .Mvt=>"MVT", .Png|.Elevation=>"PNG", .Jpeg=>"JPEG",
+        .Webp=>"WebP", .Avif=>"AVIF", .Mlt=>"MLT", _=>"Unknown"
+    }
+}
+
+pub fn suffix(t:bm_map_tiles.TileType)->str {
+    match t {.Jpeg=>"jpg",.Unknown=>"bin",_=>format(t).lower()}
+}
+
+pub fn codec(t:bm_map_tiles.Compression)->str {
+    match t {.None=>"None",.Gzip=>"gzip",.Zstd=>"Zstandard",.Brotli=>"Brotli",_=>"Unknown"}
+}
+
+/// Locate and validate the metadata separately. A range reader can
+/// construct the directory from the first 16 KiB of a much larger file.
+pub struct Directory {
+    pub index:bm_map_tiles.ArchiveIndex
+    pub length:u64
+}
+
+fn supported(t:bm_map_tiles.Compression)->bool {t==.None || t==.Gzip || t==.Zstd}
+
+pub fn Directory.open(prefix:[u8],size:u64)->Directory fails {Issue} {
+    if size<127 || size>MAX_SIZE || prefix.len>size {fail .Header}
+    let .Ok(index)=try bm_map_tiles.ArchiveIndex.open(prefix,size) else {fail .Header}
+    let h=index.header
+    if !supported(h.tile_compression) || !supported(h.internal_compression) || h.tile_type==.Unknown {fail .Format}
+    if h.metadata_length>META_BYTES {fail .Metadata}
+    if h.min_lat_e7>=h.max_lat_e7 || h.min_lon_e7>=h.max_lon_e7 {fail .Header}
+    Directory {index:move index,length:size}
+}
+
+pub fn Directory.metadata(d:Directory)->bm_map_tiles.ByteRange {
+    let h=d.index.header
+    bm_map_tiles.ByteRange {offset:h.metadata_offset,length:h.metadata_length}
+}
+
+/// A resolved tile includes both the archive interval and exactly the
+/// bytes within it. An image remains encoded after block decompression.
+pub struct Tile {
+    pub coord:bm_map_tiles.TileCoord
+    pub span:bm_map_tiles.ByteRange
+    pub kind:bm_map_tiles.TileType
+    pub compression:bm_map_tiles.Compression
+    pub stored:Vec<u8>
+}
+
+pub fn Tile.payload(t:Tile)->Vec<u8> fails {Issue} {
+    let limit=if t.kind==.Mvt {VECTOR_BYTES} else {TILE_BYTES}
+    let .Ok(bytes)=try bm_map_tiles.decode_block(t.stored,t.compression,limit) else {fail .Payload}
+    move bytes
+}
+
+struct Leaf {
+    span:bm_map_tiles.ByteRange
+    bytes:Vec<u8>
+}
+
+/// One archive, backed by an optional memory copy or a host that
+/// supplies the exact byte ranges returned by lookup. Keep a small
+/// bounded cache of recently used leaves for neighbouring cells.
+pub struct Source {
+    pub directory:Directory
+    pub metadata:Vec<u8>
+    pub info:Details
+    priv bytes:Vec<u8>=[]
+    priv leaves:Vec<Leaf>=[]
+    priv used:u64=0
+}
+
+pub fn Source.join(move d:Directory,stored:[u8])->Source fails {Issue} {
+    if stored.len!=d.metadata().length {fail .Metadata}
+    let raw:Vec<u8>=[]
+    if stored.len!=0 {
+        let .Ok(bytes)=try bm_map_tiles.decode_block(stored,d.index.header.internal_compression,META_BYTES) else {fail .Metadata}
+        raw=move bytes
+    }
+    let info=details(raw)?
+    Source {directory:move d,metadata:move raw,info:move info}
+}
+
+/// Open an in-memory PMTiles archive. Prefer Directory.open and
+/// Source.join for large, nonresident sources.
+pub fn Source.open(move data:Vec<u8>)->Source fails {Issue} {
+    let d=Directory.open(data,data.len())?
+    let r=d.metadata()
+    let s=if r.length==0 {Source.join(move d,[])?} else {Source.join(move d,data[r.offset..r.offset+r.length])?}
+    s.bytes=move data
+    move s
+}
+
+pub fn Source.resident(s:Source)->bool {s.bytes.len()!=0}
+pub fn Source.file(s:Source)->[u8] from {s} {s.bytes.view_of()}
+
+pub fn Source.remember(mut s:Source,span:bm_map_tiles.ByteRange,block:[u8]) fails {Issue} {
+    let h=s.directory.index.header
+    if span.offset<h.leaf_dirs_offset || span.length==0 || span.length>LEAF_BYTES ||
+       span.length!=block.len || !span.within(h.leaf_dirs_offset+h.leaf_dirs_length) {fail .Bounds}
+    for l in s.leaves {if l.span==span {return}}
+    while s.used+block.len>LEAF_BYTES || s.leaves.len()>=12 {
+        let .Ok(old)=try s.leaves.remove(0) else {fail .Directory}
+        s.used-=old.bytes.len()
+    }
+    s.leaves.push(Leaf {span,bytes:std.slice.to_vec(block)})
+    s.used+=block.len
+}
+
+fn Source.leaf(s:Source,span:bm_map_tiles.ByteRange)->Option<[u8]> from {s} {
+    if s.resident() && span.within(s.bytes.len()) {return .Some(s.bytes[span.offset..span.offset+span.length])}
+    for i in 0u64..s.leaves.len() {
+        if s.leaves[i].span==span {return .Some(s.leaves[i].bytes.view_of())}
+    }
+    .None
+}
+
+pub fn Source.locate(s:Source,c:bm_map_tiles.TileCoord)->bm_map_tiles.Lookup fails {Issue} {
+    let .Ok(root)=try s.directory.index.lookup(c) else {fail .Directory}
+    let next=root
+    for depth in 0u64..4 {
+        match next {
+            .Missing=>{return .Missing},
+            .Data {span}=>{
+                if span.length>TILE_BYTES {fail .Size}
+                return next
+            },
+            .Leaf {span}=>{
+                if depth==3 || span.length>LEAF_BYTES {fail .Directory}
+                let .Some(bytes)=s.leaf(span) else {return next}
+                let .Ok(child)=try s.directory.index.lookup_leaf(c,bytes) else {fail .Directory}
+                next=child
+            }
+        }
+    }
+    fail .Directory
+}
+
+pub fn Source.tile(s:Source,c:bm_map_tiles.TileCoord)->Tile fails {Issue} {
+    let .Data {span}=s.locate(c)? else {fail .Missing}
+    if !span.within(s.bytes.len()) {fail .Bounds}
+    let h=s.directory.index.header
+    let stored=std.slice.to_vec(s.bytes[span.offset..span.offset+span.length])
+    Tile {coord:c,span,kind:h.tile_type,compression:h.tile_compression,stored:move stored}
+}
+
+/// Accept exactly one previously requested block. This also rechecks
+/// the coordinate against the active directory after a host round trip.
+pub fn Source.accept(s:Source,c:bm_map_tiles.TileCoord,r:bm_map_tiles.ByteRange,bytes:[u8])->Tile fails {Issue} {
+    let .Data {span}=s.locate(c)? else {fail .Missing}
+    if r!=span || span.length!=bytes.len {fail .Bounds}
+    let h=s.directory.index.header
+    Tile {coord:c,span,kind:h.tile_type,compression:h.tile_compression,stored:std.slice.to_vec(bytes)}
+}
+
+
+/// Export the header and the original decoded metadata object together.
+/// Preserve application-specific fields that Details does not interpret.
+pub fn Source.report(s:Source)->Vec<u8> {
+    let h=s.directory.index.header
+    let out=r#"{"header":{"specVersion":"#
+    out.push("${h.spec_version},\"length\":${s.directory.length}")
+    out.push(",\"root\":[${h.root_dir_offset},${h.root_dir_length}],\"metadata\":[${h.metadata_offset},${h.metadata_length}]")
+    out.push(",\"leaves\":[${h.leaf_dirs_offset},${h.leaf_dirs_length}],\"tiles\":[${h.tile_data_offset},${h.tile_data_length}]")
+    out.push(",\"count\":${h.addressed_tiles_count},\"entries\":${h.tile_entries_count},\"contents\":${h.tile_contents_count}")
+    out.push(",\"clustered\":${h.clustered},\"minZoom\":${h.min_zoom},\"maxZoom\":${h.max_zoom}")
+    out.push(",\"centerZoom\":${h.center_zoom},\"type\":${h.tile_type.to_byte()},\"compression\":${h.tile_compression.to_byte()}")
+    out.push(",\"internalCompression\":${h.internal_compression.to_byte()}")
+    let b:Vec<f64>=[h.min_lon_e7.to_f64()/1.0e7,h.min_lat_e7.to_f64()/1.0e7,h.max_lon_e7.to_f64()/1.0e7,h.max_lat_e7.to_f64()/1.0e7]
+    let c:Vec<f64>=[h.center_lon_e7.to_f64()/1.0e7,h.center_lat_e7.to_f64()/1.0e7]
+    out.push(",\"bounds\":${std.json.encode(b)},\"center\":${std.json.encode(c)}},\"metadata\":")
+    if s.metadata.is_empty() {out.push("{}")} else if (try std.text.from_utf8_slice(s.metadata)) is .Ok(meta) {out.push(meta)}
+    else {out.push("null")}
+    out.push("}\n")
+    std.bytes.of_str(out)
+}

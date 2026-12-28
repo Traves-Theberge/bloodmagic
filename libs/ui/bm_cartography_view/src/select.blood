@@ -1,0 +1,142 @@
+namespace bm_cartography_view
+
+fn Sheet.pick(mut s:Sheet,base:Base,p:bm_geo.LonLat,f:bm_cartography.Frame,tiles:bool) {
+    let v=s.v
+    let .Some(c)=bm_cartography.address(p,v.camera.tile_zoom(s.header())) else {return}
+    let name="Map position"
+    let detail=bm_tile_source.xyz(c)
+    if base.tiles.index(c) is .Some(i) {
+        let cell=base.tiles.cells[i]
+        if cell.content is .Drawing {paths} {
+            if paths.pick(f.screen(p),f.tile(c),f.density,v.options) is .Some(j) {
+                let g=paths.shapes[j]
+                let layer=paths.layers[g.layer].name
+                name=if g.name!="" {g.name.clone()} else if g.category!="" {g.category.clone()} else {layer.clone()}
+                detail=if g.category=="" || g.category==layer {layer.clone()} else {"${layer}  ·  ${g.category}"}
+                if g.feature.id is .Some(id) {detail.push("  /  ${id}")}
+            }
+        }
+        if cell.content is .Image {raster} {
+            let probe=v
+            probe.target=c
+            if image_sample(raster,probe,p) is .Some(rgb) {name=sample_text(rgb,probe)}
+        }
+    }
+    s.v.target=c
+    s.v.tile_lock=tiles
+    s.v.layer=0
+    s.mark=.Some(Marker {at:p,name:move name,detail:move detail})
+}
+
+fn Sheet.find(mut s:Sheet,query:str,choice:u64)->str {
+    let hits=bm_cartography.search(s.src.info,query)
+    let point=bm_cartography.coordinate(query)
+    let name="Coordinate"
+    let detail="WGS 84"
+    if point.is_none() && choice<hits.len() {
+        let place=s.src.info.places[hits[choice]]
+        point=.Some(place.point)
+        name=place.name.clone()
+        detail=place.kind.clone()
+    }
+    let .Some(p)=point else {return "Try a place name or latitude, longitude."}
+    let h=s.src.directory.index.header
+    if !bm_cartography.Bounds.coverage(h).contains(p) {return "Choose a point within the archive."}
+    let z=std.f64.max(s.v.camera.zoom,h.max_zoom.to_f64()+0.7)
+    s.v.camera.goto(h,p,z)
+    s.v.user_view=true
+    s.follow()
+    s.mark=.Some(Marker {at:p,name:move name,detail:move detail})
+    ""
+}
+
+fn Sheet.near(s:Sheet,f:bm_cartography.Frame,p:bm_folio.Point,touch:bool)->u64 {
+    if s.plan.rows.is_empty() {return NONE}
+    let g=s.plan.rows[s.plan.active].feature
+    let best=f.density*(if touch {21.0} else {13.0})
+    let idx=NONE
+    for i in 0u64..g.points.len() {
+        let d=f.screen(g.points[i]).distance(p)
+        if d<best {best=d;idx=i}
+    }
+    idx
+}
+
+fn insertion(g:bm_cartography.Feature,r:bm_cartography.Metrics,f:bm_cartography.Frame,p:bm_folio.Point)->u64 {
+    let n=g.points.len()
+    if n<2 {return n}
+    let best=18.0*f.density
+    let index=n
+    if g.kind==.Walk {
+        let step=0u64
+        let end=if r.legs.is_empty() {0.0} else {r.legs[0]}
+        for i in 1u64..r.path.len() {
+            if r.cumulative[i-1]+0.000001>=end && step+1<r.legs.len() {step+=1;end+=r.legs[step]}
+            let d=bm_cartography.segment(p,f.screen(r.path[i-1]),f.screen(r.path[i]))
+            if d<best {best=d;index=step+1}
+        }
+        return index
+    }
+    let count=if g.closed() {n} else {n-1}
+    for i in 0u64..count {
+        let d=bm_cartography.segment(p,f.screen(g.points[i]),f.screen(g.points[(i+1)%n]))
+        if d<best {best=d;index=i+1}
+    }
+    index
+}
+
+fn Sheet.changed(mut a:Sheet) {
+    a.v.focus=NONE
+    a.v.first=0
+    a.v.leg=0
+    a.v.progress=0.0
+    a.v.tracing=false
+    a.mark=.None
+}
+
+fn Sheet.place(mut s:Sheet,p:bm_geo.LonLat,index:u64,replace:bool,label:str) fails {bm_cartography.Problem} {
+    if s.plan.rows.is_empty() {fail .Selection}
+    let n=s.plan.rows[s.plan.active].feature.points.len()
+    let at=if index==NONE {n} else {index}
+    s.plan.put(p,at,replace,label,s.graph)?
+    s.private_view=true
+    s.changed()
+    s.v.focus=if s.plan.rows[s.plan.active].feature.kind==.Pin {0u64} else {at}
+    if s.v.focus>=2 {s.v.first=s.v.focus-2}
+}
+
+fn Sheet.reveal(mut s:Sheet,i:u64) {
+    if s.plan.rows.is_empty() {return}
+    let g=s.plan.rows[s.plan.active].feature
+    if i>=g.points.len() {return}
+    s.v.focus=i
+    s.v.first=if i>1 {i-1} else {0u64}
+    s.mark=.None
+    s.v.tracing=false
+    s.v.user_view=true
+    let z=s.v.camera.zoom
+    s.v.camera.goto(s.src.directory.index.header,g.points[i],z)
+    s.follow()
+}
+
+fn Sheet.scrub(mut s:Sheet,t:f64) {
+    s.v.progress=bm_folio.clamp(t)
+    s.v.tracing=false
+    s.mark=.None
+}
+
+fn Sheet.step(mut s:Sheet,index:u64) {
+    if s.plan.rows.is_empty() {return}
+    let m=s.plan.rows[s.plan.active].metrics
+    if index>=m.steps.len() || m.metres<=0.0 {return}
+    let distance=0.0f64
+    for i in 0u64..index {distance+=m.steps[i].metres}
+    let p=m.steps[index].at
+    let t=distance/m.metres
+    s.scrub(t)
+    s.v.leg=index
+    s.v.user_view=true
+    let z=std.f64.max(s.v.camera.zoom,16.3)
+    s.v.camera.goto(s.src.directory.index.header,p,z)
+    s.follow()
+}

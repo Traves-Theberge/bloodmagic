@@ -207,16 +207,22 @@ async function run(browser){
       const [q]=await Promise.all([p.context().waitForEvent("page"),p.click("#siteAtlas")]);
       q.on("pageerror",e=>errors.push(e.message));
       try{
-        await q.waitForFunction(()=>{
-          const a=window.__bloodmagic?.snapshot().atlas;
-          return a?.ready&&a.plan?.kind==="area"&&!a.pending;
-        },null,{timeout:30000});
-        const a=await q.evaluate(()=>window.__bloodmagic.snapshot().atlas);
-        assert.equal(a.source,source);assert.equal(a.plan.basis,"WGS 84 tangent plane");
-        assert.equal(a.plan.points.length,4);
-        assert.ok(Math.abs(a.plan.area-960)<.01&&Math.abs(a.plan.metres-128)<.001);
-        assert.equal(new URL(q.url()).hash,"");assert.match(q.url(),/\?mode=[78]$/);
-        assert.equal(a.errors,0);
+        await q.setViewportSize({width:1440,height:900});
+        const ready=label=>q.waitForFunction(t=>document.querySelector("[data-blood-live]")?.textContent.includes(t),
+          label,{timeout:base.protocol==="https:"?60000:30000});
+        await ready("Imported one feature");
+        const u=new URL(q.url());
+        assert.equal(u.hash,"");assert.equal(u.search,source==="seattle"?"?mode=7":source==="world"?"?mode=8":"?mode=8&source=local");
+        await q.locator("canvas").focus();await q.keyboard.press("e");
+        await ready("EXPORT");
+        const [item]=await Promise.all([q.waitForEvent("download"),q.mouse.click(720,306)]);
+        assert.equal(item.suggestedFilename(),source+"-plan.geojson");
+        const f=JSON.parse(fs.readFileSync(await item.path(),"utf8")).features.at(-1);
+        assert.equal(f.properties.measurement,"WGS 84 tangent plane");
+        assert.equal(f.geometry.type,"Polygon");
+        const ring=f.geometry.coordinates[0];
+        assert.equal(ring.length,5);assert.deepEqual(ring[0],ring[4]);
+        assert.ok(Math.abs(f.properties.area_m2-960)<.01&&Math.abs(f.properties.metres-128)<.001);
       }finally{await q.close();}
     };
     await click("#site");await ready();
