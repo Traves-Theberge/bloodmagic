@@ -1,0 +1,277 @@
+namespace web_synth_rig
+
+/// Keyboard order. The keys of the instrument come last, as one stop.
+fn stops() -> [(u32,u64);13] {
+    [(TAB,0u64),(TAB,1u64),(TAB,2u64),(TAB,3u64),(TAB,4u64),(PLAY,0u64),(EXPORT,0u64)
+     ,(BRIGHT,0u64),(SHAPE,0u64),(SPACE,0u64),(LENGTH,0u64),(HOLD,0u64),(KEYS,0u64)]
+}
+
+fn Studio.focus_area(s: Studio, i: u64) -> Option<bm_folio.Rect> {
+    let (id,index) = stops()[i]
+    if id==KEYS { return .Some(s.layout().keys.bounds()) }
+    if id==EXPORT && !s.played { return .None }
+    for t in s.board.targets() { if t.id==id && t.index==index { return .Some(t.area) } }
+    .None
+}
+
+/// Returns false when focus leaves the page, so the browser moves on.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let n = stops().len
+    let next = if s.focus is .Some(i) { if back { if i==0u64 { n } else { i-1u64 } } else { i+1u64 } } else if back { n-1u64 } else { 0u64 }
+    while next<n && s.focus_area(next).is_none() { next = if back { if next==0u64 { n } else { next-1u64 } } else { next+1u64 } }
+    s.focus = if next<n { .Some(next) } else { .None }
+    s.dirty = true
+    s.speak = next<n
+    next<n
+}
+
+/// Phases: 0 move, 1 down, 2 up, 3 cancel, 4 leave.
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64, touch: bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let p = bm_folio.pt(x,y)
+    s.touch = touch
+    match phase {
+        0u32 => s.move_to(p)
+        1u32 => s.press(p)
+        2u32 => { s.move_to(p); s.let_go(true) }
+        3u32 => s.let_go(false)
+        _ => { if s.hand==.Idle { s.hover = .None; s.dirty = true } }
+    }
+}
+
+/// Several fingers at once. The first one down drives the whole page; the
+/// others play the keyboard, so a chord can be held by touch.
+pub fn Studio.contact(mut s: Studio, phase: u32, x: f64, y: f64, finger: u32, touch: bool = false) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let drives = match s.primary { .Some(id) => id==finger, .None => phase==1u32 }
+    if drives {
+        if phase==1u32 { s.primary = .Some(finger) }
+        if phase>=2u32 { s.primary = .None }
+        s.pointer(phase,x,y,touch)
+        return
+    }
+    if s.primary is .None { return }
+    s.touch = touch
+    let p = bm_folio.pt(x,y)
+    match phase {
+        1u32 => {
+            if s.fingers.len()>=8u64 { return }
+            let .Some(t) = s.board.hit(p) else { return }
+            if t.id!=KEYS { return }
+            s.fingers.push((finger,t.index))
+            s.note_on(t.index,velocity_at(t,p))
+            s.dirty = true
+        }
+        0u32 => {
+            let .Some(i) = s.finger_at(finger) else { return }
+            let .Some(t) = s.board.hit(p) else { return }
+            let note = s.fingers[i].1
+            if t.id!=KEYS || t.index==note { return }
+            s.note_off(note)
+            s.fingers[i] = (finger,t.index)
+            s.note_on(t.index,velocity_at(t,p))
+            s.dirty = true
+        }
+        _ => s.lift(finger)
+    }
+}
+
+fn Studio.finger_at(s: Studio, finger: u32) -> Option<u64> {
+    for i in 0u64..s.fingers.len() { if s.fingers[i].0==finger { return .Some(i) } }
+    .None
+}
+
+/// A finger leaves the glass: its note ends, the others play on.
+fn Studio.lift(mut s: Studio, finger: u32) {
+    let .Some(i) = s.finger_at(finger) else { return }
+    s.note_off(s.fingers[i].1)
+    let keep: Vec<(u32,u64)> = []
+    for j in 0u64..s.fingers.len() { if j!=i { keep.push(s.fingers[j]) } }
+    s.fingers = keep
+    s.dirty = true
+}
+
+fn Studio.press(mut s: Studio, p: bm_folio.Point) {
+    s.dirty = true
+    s.down = p
+    s.at = p
+    s.moved = false
+    s.focus = .None
+    s.hover = .Some(p)
+    let .Some(t) = s.board.hit(p) else { s.hand = .Pressing; return }
+    if t.id==KEYS {
+        s.hand = .Playing { note: t.index }
+        s.note_on(t.index,velocity_at(t,p))
+        return
+    }
+    if t.id==BRIGHT || t.id==SHAPE || t.id==SPACE || t.id==LENGTH {
+        s.hand = .Sliding { id: t.id }
+        s.put(t.id,t.fraction(p))
+        return
+    }
+    s.hand = .Pressing
+}
+
+/// A key pressed near its front edge sounds louder, as on a real keyboard.
+fn velocity_at(t: bm_surface.Target, p: bm_folio.Point) -> f64 {
+    if t.area.h<=0.0 { return 0.86 }
+    0.55+0.42*bm_folio.clamp((p.y-t.area.y)/t.area.h)
+}
+
+fn Studio.move_to(mut s: Studio, p: bm_folio.Point) {
+    if p.distance(s.down)/s.density>=(if s.touch { 6.0 } else { 3.0 }) { s.moved = true }
+    s.at = p
+    match s.hand {
+        .Idle => {
+            s.hover = .Some(p)
+            s.dirty = true
+        }
+        .Pressing => {}
+        .Sliding { id } => { for t in s.board.targets() { if t.id==id { s.put(id,t.fraction(p)); break } } }
+        .Playing { note } => {
+            // Sliding along the keyboard plays the keys it crosses.
+            let .Some(t) = s.board.hit(p) else { return }
+            if t.id!=KEYS || t.index==note { return }
+            s.note_off(note)
+            s.hand = .Playing { note: t.index }
+            s.note_on(t.index,velocity_at(t,p))
+        }
+    }
+}
+
+fn Studio.let_go(mut s: Studio, done: bool) {
+    let hand = s.hand
+    s.hand = .Idle
+    s.dirty = true
+    if hand is .Playing { note } { s.note_off(note) }
+    if s.touch { s.hover = .None }
+    if done && !s.moved && hand==.Pressing {
+        if s.board.hit(s.down) is .Some(t) { s.choose(t.id,t.index) }
+    }
+}
+
+/// Set one control from the place the pointer took on its track.
+fn Studio.put(mut s: Studio, id: u32, share: f64) {
+    let v = bm_folio.clamp(share)
+    match id {
+        BRIGHT => s.bright = v
+        SHAPE => s.shape = v
+        SPACE => s.space = v
+        _ => s.length = v
+    }
+    s.tune()
+    s.dirty = true
+    s.speak = true
+}
+
+fn Studio.nudge(mut s: Studio, id: u32, by: f64) {
+    let now = match id { BRIGHT => s.bright, SHAPE => s.shape, SPACE => s.space, _ => s.length }
+    s.put(id,now+by)
+}
+
+fn Studio.octave(mut s: Studio, by: i64) {
+    let want = s.shift+by
+    let note = s.preset().base.to_i64()+want*12i64
+    if note<12i64 || note+24i64>108i64 { return }
+    s.all_off()
+    s.shift = want
+    s.dirty = true
+    s.speak = true
+}
+
+fn Studio.choose(mut s: Studio, id: u32, index: u64) {
+    s.dirty = true
+    match id {
+        TAB => s.open(index)
+        PLAY => s.toggle_sound()
+        EXPORT => { if s.played { s.export() } }
+        HOLD => s.set_hold(!s.hold)
+        OCTAVE => s.octave(if index==0u64 { -1i64 } else { 1i64 })
+        _ => {}
+    }
+}
+
+/// The note a typing key plays, or 128 for none.
+fn Studio.typed_note(s: Studio, key: str) -> u64 {
+    let low = std.text.ascii_lower_str(key)
+    for pair in typing_keys() { if pair.0==low { return s.mapped()+pair.1 } }
+    128u64
+}
+
+pub fn Studio.key(mut s: Studio, key: str, shift: bool = false) {
+    let id = if s.focus is .Some(i) { stops()[i].0 } else { 0u32 }
+    let index = if s.focus is .Some(i) { stops()[i].1 } else { 0u64 }
+    s.dirty = true
+    let note = s.typed_note(key)
+    if note<128u64 { s.strike(note); return }
+    let along: f64 = match key { "ArrowRight" | "ArrowUp" => 1.0, "ArrowLeft" | "ArrowDown" => -1.0, _ => 0.0 }
+    if along!=0.0 {
+        if id==BRIGHT || id==SHAPE || id==SPACE || id==LENGTH { s.nudge(id,along*(if shift { 0.1 } else { 0.02 })); return }
+        s.octave(if along>0.0 { 1i64 } else { -1i64 })
+        return
+    }
+    match key {
+        "1" | "2" | "3" | "4" | "5" => s.choose(TAB,(key.byte(0u64)-49u8).to_u64())
+        "Keys" => s.choose(TAB,0u64)
+        "Bass" => s.choose(TAB,1u64)
+        "Pad" => s.choose(TAB,2u64)
+        "Bell" => s.choose(TAB,3u64)
+        "Pluck" => s.choose(TAB,4u64)
+        "Play" => s.toggle_sound()
+        "Export" => { if s.played { s.export() } }
+        "z" | "Z" => s.octave(-1i64)
+        "x" | "X" => s.octave(1i64)
+        "c" | "C" => s.set_hold(!s.hold)
+        " " => { if id==0u32 || id==KEYS || id==TRACE { s.toggle_sound() } else { s.choose(id,index) } }
+        "Enter" => { if id!=0u32 { s.choose(id,index) } }
+        "Escape" => { s.focus = .None; s.all_off() }
+        _ => {}
+    }
+}
+
+fn number(part: str, name: str) -> Option<f64> {
+    if !part.starts_with(name) { return .None }
+    let v = std.num.parse_f64(part.replace(name,"")) ?? std.f64.NAN
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// `?patch=pad&brightness=70&space=40` in the query or the fragment.
+pub fn Studio.route(mut s: Studio, text: str) {
+    let parts = text.replace("?","&").replace("#","&").split("&")
+    let names = ["keys","bass","pad","bell","pluck"]
+    for part in parts {
+        for i in 0u64..5u64 { if part=="patch=${names[i]}" { s.open(i) } }
+        if number(part,"brightness=") is .Some(v) { s.bright = bm_folio.clamp(v/100.0) }
+        if number(part,"shape=") is .Some(v) { s.shape = bm_folio.clamp(v/100.0) }
+        if number(part,"space=") is .Some(v) { s.space = bm_folio.clamp(v/100.0) }
+        if number(part,"release=") is .Some(v) { s.length = bm_folio.clamp(v/100.0) }
+    }
+    s.tune()
+    s.rig.synth.snap_controls()
+    s.speak = false
+    s.dirty = true
+}
+
+/// What the page tells a reader who cannot see it.
+pub fn Studio.announcement(mut s: Studio) -> str {
+    if !s.speak { return "" }
+    s.speak = false
+    let p = s.preset()
+    let voices = s.rig.sounding()
+    let heard = if voices.len()>0u64 { "${note_label(voices[0].0)}, ${whole(hertz(voices[0].0))} hertz, ${voices.len()} ${if voices.len()==1u64 { "voice" } else { "voices" }} sounding. " } else { "" }
+    let .Some(i) = s.focus else {
+        return "$heard${p.name}. ${if s.sound { "Playing" } else { "Silent" }}."
+    }
+    let (id,index) = stops()[i]
+    match id {
+        TAB => "${presets()[index].name}, ${presets()[index].line}.${if index==s.tab { " Chosen." } else { "" }}"
+        PLAY => if s.sound { "Stop the sound." } else { "Play. The page is silent until you press it." }
+        EXPORT => "Export the last ${whole(s.rig.taped_seconds())} seconds as a WAV file."
+        BRIGHT => "Brightness, cutoff ${hz(s.cutoff())}. $heard"
+        SHAPE => "Shape ${whole(s.shape*100.0)} percent. ${p.note}"
+        SPACE => "Space ${whole(s.space*100.0)} percent, delay and reverb."
+        LENGTH => "Release ${whole(s.release()*1000.0)} milliseconds."
+        HOLD => "Hold ${if s.hold { "on: notes stay until you press it again" } else { "off" }}."
+        _ => "Keyboard, ${note_label(s.mapped())} to ${note_label(s.mapped()+12u64)}. $heard"
+    }
+}

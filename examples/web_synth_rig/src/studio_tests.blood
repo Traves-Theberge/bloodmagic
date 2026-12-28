@@ -1,0 +1,332 @@
+namespace web_synth_rig
+
+// The tests drive the same value the browser drives.
+
+priv fn fonts() -> Option<[Vec<u8>;3]> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    for name in ["IBMPlexSansCondensed-SemiBold","Inter-Medium","JetBrainsMono-Regular"] {
+        let data = try { std.sys.Fs.read("docs/fonts/${name}.woff2")? } catch { _ => { return .None } }
+        out.push(move data)
+    }
+    .Some([out[0].clone(),out[1].clone(),out[2].clone()])
+}
+
+priv fn open(w: u64 = 1440u64, h: u64 = 900u64) -> Option<Studio> needs { std.sys.Fs } {
+    let .Some(f) = fonts() else { return .None }
+    Studio.load([f[0].clone(),f[1].clone(),f[2].clone()],w,h,1.0)
+}
+
+/// Run `n` frames, each a sixtieth of a second, filling sound as the host does.
+priv fn run(mut s: Studio, n: u64, blocks: u64 = 0u64) {
+    let planes = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 { planes.push(0.0f32) }
+    for i in 0u64..n {
+        let seconds = i.to_f64()/60.0
+        let _ = s.frame(seconds,false,seconds)
+        if s.sound {
+            for _ in 0u64..blocks { s.mix(0.008,mut planes[..]) }
+        }
+    }
+}
+
+priv fn middle(s: Studio, id: u32, index: u64) -> bm_folio.Point {
+    for t in s.board.targets() {
+        if t.id==id && t.index==index { return bm_folio.pt(t.area.x+t.area.w*0.5,t.area.y+t.area.h*0.5) }
+    }
+    bm_folio.pt(-1.0,-1.0)
+}
+
+priv fn click(mut s: Studio, p: bm_folio.Point) {
+    s.pointer(1u32,p.x,p.y)
+    s.pointer(2u32,p.x,p.y)
+}
+
+test "the page opens silent and stays silent until play" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        assert !s.sound && s.stream_id()==0u64 && !s.played
+        run(mut s,3u64)
+        assert !s.sound
+        // A block of sound while silent is still silence.
+        let planes = Vec.with_capacity(2048u64)
+        for _ in 0u64..2048u64 { planes.push(0.5f32) }
+        s.mix(0.0,mut planes[..])
+        for i in 0u64..2048u64 { assert planes[i]==0.0f32 }
+        click(mut s,middle(s,PLAY,0u64))
+        assert s.sound && s.stream_id()>0u64
+    }
+}
+
+test "a key sounds, and the trace is the signal that was played" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        click(mut s,middle(s,PLAY,0u64))
+        s.key("a")
+        run(mut s,2u64,2u64)
+        assert s.played && s.rig.frames>=4096u64
+        assert s.rig.peak>0.01f32
+        // The drawing reads the same samples.
+        let view = Vec.filled(1200u64,0.0f32)
+        s.rig.scope_into(mut view[..])
+        let loud = 0.0f32
+        for i in 0u64..view.len() { if std.f32.abs(view[i])>loud { loud = std.f32.abs(view[i]) } }
+        assert loud>0.01f32
+        // The note is let go of by itself, so the sound dies away.
+        run(mut s,90u64,2u64)
+        assert s.rig.sounding().len()==0u64
+    }
+}
+
+test "touching a key plays it and sliding across plays the next" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        click(mut s,middle(s,PLAY,0u64))
+        let base = s.base()
+        let first = middle(s,KEYS,base)
+        let second = middle(s,KEYS,base+2u64)
+        s.pointer(1u32,first.x,first.y)
+        assert s.down_notes[base]
+        s.pointer(0u32,second.x,second.y)
+        assert !s.down_notes[base] && s.down_notes[base+2u64]
+        s.pointer(2u32,second.x,second.y)
+        assert !s.down_notes[base+2u64]
+        run(mut s,2u64,2u64)
+        assert s.rig.peak>0.0f32
+    }
+}
+
+test "hold keeps a chord, and letting go of hold ends it" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        click(mut s,middle(s,PLAY,0u64))
+        click(mut s,middle(s,HOLD,0u64))
+        assert s.hold
+        s.key("a")
+        s.key("d")
+        run(mut s,4u64,2u64)
+        assert s.rig.sounding().len()==2u64
+        // The notes are held past the length of a struck note.
+        run(mut s,60u64,2u64)
+        assert s.rig.sounding().len()==2u64
+        click(mut s,middle(s,HOLD,0u64))
+        run(mut s,120u64,2u64)
+        assert s.rig.sounding().len()==0u64
+    }
+}
+
+test "the controls change the patch and keep their bounds" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        let dark = s.cutoff()
+        for t in s.board.targets() {
+            if t.id!=BRIGHT { continue }
+            s.pointer(1u32,t.area.x+t.area.w-1.0,t.area.y+t.area.h*0.5)
+            s.pointer(2u32,t.area.x+t.area.w-1.0,t.area.y+t.area.h*0.5)
+        }
+        assert s.cutoff()>dark*2.0
+        assert s.cutoff()<=presets()[0].bright.to_f64()+1.0
+        s.key("ArrowLeft")
+        s.nudge(LENGTH,-9.0)
+        assert s.length==0.0 && s.release()>=0.05
+        s.nudge(SPACE,9.0)
+        assert s.space==1.0
+        assert s.rig.synth.patch.reverb_mix<=0.7f32
+    }
+}
+
+test "every instrument plays and none of them clips" {
+    provide { std.sys.Host } {
+        let planes = Vec.with_capacity(4096u64)
+        for _ in 0u64..4096u64 { planes.push(0.0f32) }
+        for tab in 0u64..5u64 {
+            let .Some(s) = open() else { assert false; return }
+            run(mut s,1u64)
+            click(mut s,middle(s,PLAY,0u64))
+            s.open(tab)
+            assert s.tab==tab
+            // A chord of four notes, struck together.
+            for step in [0u64,4u64,7u64,11u64] { s.strike(s.mapped()+step) }
+            let loud = 0.0f32
+            for _ in 0u64..24u64 {
+                s.mix(0.0,mut planes[..])
+                for i in 0u64..4096u64 {
+                    assert std.f32.is_finite(planes[i])
+                    if std.f32.abs(planes[i])>loud { loud = std.f32.abs(planes[i]) }
+                }
+            }
+            assert loud>0.02f32 && loud<=1.0f32
+        }
+    }
+}
+
+test "changing instrument cuts the old sound without a step" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        click(mut s,middle(s,PLAY,0u64))
+        let planes = Vec.with_capacity(4096u64)
+        for _ in 0u64..4096u64 { planes.push(0.0f32) }
+        s.strike(s.mapped())
+        for _ in 0u64..3u64 { s.mix(0.0,mut planes[..]) }
+        let worst = 0.0f32
+        for i in 1u64..2048u64 {
+            let d = std.f32.abs(planes[i]-planes[i-1u64])
+            if d>worst { worst = d }
+        }
+        s.open(2u64)
+        s.mix(0.0,mut planes[..])
+        let after = 0.0f32
+        for i in 1u64..2048u64 {
+            let d = std.f32.abs(planes[i]-planes[i-1u64])
+            if d>after { after = d }
+        }
+        assert worst>0.0f32 && after<=worst*1.5f32
+    }
+}
+
+test "the page is reached by keyboard at every size, and says what it holds" {
+    provide { std.sys.Host } {
+        for size in [(1440u64,900u64),(390u64,844u64),(844u64,390u64),(320u64,568u64)] {
+            let .Some(s) = open(size.0,size.1) else { assert false; return }
+            run(mut s,2u64)
+            let seen = 0u64
+            while s.tab(false) {
+                seen += 1u64
+                let _ = s.frame(s.clock+0.1,false,0.0)
+                let .Some(i) = s.focus else { assert false; return }
+                assert s.focus_area(i).is_some()
+                assert s.announcement().len()>0u64
+                assert seen<40u64
+            }
+            // Play, the five instruments, four controls, hold and the keyboard.
+            assert seen>=11u64
+        }
+    }
+}
+
+test "a link opens an instrument with its controls set" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        s.route("?patch=bell&brightness=80&space=10&release=100")
+        assert s.tab==3u64
+        assert s.bright==0.8 && s.space==0.1 && s.length==1.0
+        s.route("?patch=nothing&brightness=nan")
+        assert s.tab==3u64 && s.bright==0.8
+        s.route("#patch=bass")
+        assert s.tab==1u64
+    }
+}
+
+test "export writes a WAV file of what was played" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        // Nothing played yet: the button is not offered.
+        s.key("Export")
+        assert s.file.is_none()
+        click(mut s,middle(s,PLAY,0u64))
+        s.strike(s.mapped())
+        run(mut s,6u64,2u64)
+        s.key("Export")
+        let .Some(file) = s.file else { assert false; return }
+        assert s.file_name()=="synth.wav"
+        assert bm_synth_dsp.is_valid_wav_header(file[..],s.rig.taped,48000u32)
+        assert file.len()>bm_synth_dsp.WAV_HEADER_BYTES
+    }
+}
+
+test "a hidden page stops playing" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        click(mut s,middle(s,PLAY,0u64))
+        s.strike(s.mapped())
+        run(mut s,2u64,2u64)
+        s.silence()
+        assert !s.sound && s.stream_id()==0u64
+        assert s.rig.queue.is_empty()
+        // Every voice has been let go of, so nothing is waiting to sound again.
+        for v in s.rig.sounding() { assert v.2 }
+        run(mut s,4u64)
+        assert s.rig.frames==s.rig.blocks*2048u64
+    }
+}
+
+test "every instrument starts on a C, so the typing keys match the drawn ones" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        for tab in 0u64..5u64 {
+            s.open(tab)
+            assert s.base()%12u64==0u64
+            assert s.mapped()==s.base()+12u64
+            // Every typed key is a key that is drawn.
+            for pair in typing_keys() {
+                let note = s.typed_note(pair.0)
+                assert note>=s.base() && note<=s.base()+24u64
+                assert typing_key_of(note.to_i64()-s.mapped().to_i64())!=""
+            }
+        }
+    }
+}
+
+/// One block of a struck note, for comparing two settings of a control.
+priv fn block_of(tab: u64, shape: f64) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let .Some(s) = open() else { return .None }
+    run(mut s,1u64)
+    click(mut s,middle(s,PLAY,0u64))
+    s.open(tab)
+    s.shape = shape
+    s.tune()
+    s.strike(s.base()+12u64)
+    let planes = Vec.filled(4096u64,0.0f32)
+    s.mix(0.008,mut planes[..])
+    .Some(move planes)
+}
+
+test "every instrument answers the shape control" {
+    provide { std.sys.Host } {
+        for tab in 0u64..5u64 {
+            let .Some(dark) = block_of(tab,0.0) else { assert false; return }
+            let .Some(wide) = block_of(tab,1.0) else { assert false; return }
+            let energy = 0.0f32
+            let diff = 0.0f32
+            for i in 0u64..4096u64 {
+                energy += std.f32.abs(dark[i])
+                diff += std.f32.abs(dark[i]-wide[i])
+            }
+            assert energy>1.0f32
+            assert diff>0.05f32*energy
+        }
+    }
+}
+
+test "two fingers hold two notes, and lifting one leaves the other" {
+    provide { std.sys.Host } {
+        let .Some(s) = open() else { assert false; return }
+        run(mut s,1u64)
+        click(mut s,middle(s,PLAY,0u64))
+        let base = s.base()
+        let low = middle(s,KEYS,base)
+        let high = middle(s,KEYS,base+4u64)
+        let top = middle(s,KEYS,base+7u64)
+        s.contact(1u32,low.x,low.y,1u32,true)
+        s.contact(1u32,high.x,high.y,2u32,true)
+        assert s.down_notes[base] && s.down_notes[base+4u64]
+        // The second finger slides up to its neighbour.
+        s.contact(0u32,top.x,top.y,2u32,true)
+        assert s.down_notes[base] && !s.down_notes[base+4u64] && s.down_notes[base+7u64]
+        run(mut s,8u64,2u64)
+        // Two voices are held; the one slid away from is still fading.
+        let held = 0u64
+        for v in s.rig.sounding() { if !v.2 { held += 1u64 } }
+        assert held==2u64
+        s.contact(2u32,top.x,top.y,2u32,true)
+        assert s.down_notes[base] && !s.down_notes[base+7u64]
+        s.contact(2u32,low.x,low.y,1u32,true)
+        assert !s.down_notes[base]
+    }
+}

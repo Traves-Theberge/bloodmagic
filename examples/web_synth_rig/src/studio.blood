@@ -1,0 +1,347 @@
+namespace web_synth_rig
+
+// The shared colours of `bm_surface.graphite`, as constants for the drawing.
+const GROUND: u32 = 0x060809
+const SOFT: u32 = 0x92A6B2
+const LEAF: u32 = 0xF2F2EB
+const RED: u32 = 0xFF843D
+const ICE: u32 = 0x98CBDD
+const METAL: u32 = 0x1A2025
+const EDGE: u32 = 0x2B353A
+
+const TAB: u32 = 20
+const PLAY: u32 = 48
+const EXPORT: u32 = 50
+const BRIGHT: u32 = 10
+const SHAPE: u32 = 11
+const SPACE: u32 = 12
+const LENGTH: u32 = 13
+const HOLD: u32 = 16
+const OCTAVE: u32 = 17
+const KEYS: u32 = 1
+const TRACE: u32 = 2
+
+/// Samples drawn in the trace, and samples read for the spectrum.
+const DRAWN: u64 = 1200u64
+const BINS: u64 = 1024u64
+const TONES: u64 = 25u64
+/// How long a note from the typing keyboard sounds, in seconds.
+const STRUCK: f64 = 0.55
+/// The shortest a note sounds, however quickly the key is let go of.
+const SHORTEST: f64 = 0.08
+
+@derive(Copy, Eq)
+enum Hand { Idle, Pressing, Sliding { id: u32 }, Playing { note: u64 } }
+
+/// Everything the page shows. The browser and the tests drive the same value.
+pub struct Studio {
+    board: bm_surface.Board
+    pub rig: Rig
+    density: f64
+    pub tab: u64
+    /// The four controls, each from 0 to 1.
+    pub bright: f64
+    pub shape: f64
+    pub space: f64
+    pub length: f64
+    /// Keys under a finger, and keys the latch is holding.
+    pub down_notes: Vec<bool>
+    pub latched: Vec<bool>
+    /// When each note was struck, on the audio clock.
+    struck_at: Vec<f64>
+    pub hold: bool
+    /// Octaves away from the instrument's own range.
+    pub shift: i64
+    pub sound: bool
+    /// Changes when the sound starts again, so the host empties its queue.
+    stream: u64
+    /// Set while the last notes die away before the sound is turned off.
+    closing: Option<f64>
+    pub played: bool
+    /// The audio clock as of the last frame, and the page clock.
+    audio: f64
+    clock: f64
+    begun: bool
+    still: bool
+    /// Samples of the trace, the window and the spectrum, kept between frames.
+    view: Vec<f32>
+    /// Window and working room for the spectrum.
+    window: Vec<f32>
+    real: Vec<f32>
+    imaginary: Vec<f32>
+    spectrum: Vec<f64>
+    hand: Hand
+    /// The pointer that drives the page, and the extra fingers on the keys.
+    primary: Option<u32>
+    fingers: Vec<(u32,u64)>
+    down: bm_folio.Point
+    at: bm_folio.Point
+    moved: bool
+    touch: bool
+    focus: Option<u64>
+    hover: Option<bm_folio.Point>
+    file: Option<Vec<u8>>
+    name: str
+    dirty: bool
+    speak: bool
+}
+
+fn flat(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len!=3 { return .None }
+    let .Some(page) = bm_folio.Canvas.new(w,h) else { return .None }
+    let fonts = try { bm_folio.Type.load(files[0],files[1],files[2])? } catch { _ => { return .None } }
+    let s = Studio {
+        board: bm_surface.Board.new(move page,move fonts,density), rig: Rig.new(presets()[0].patch.clone())
+        density: std.f64.max(0.25,density), tab: 0u64
+        bright: 0.5, shape: 0.35, space: 0.35, length: 0.35
+        down_notes: Vec.filled(128u64,false), latched: Vec.filled(128u64,false), struck_at: Vec.filled(128u64,0.0f64)
+        hold: false, shift: 0i64
+        sound: false, stream: 0u64, closing: .None, played: false
+        audio: 0.0, clock: 0.0, begun: false, still: false
+        view: flat(DRAWN), window: flat(BINS), real: flat(BINS), imaginary: flat(BINS)
+        spectrum: Vec.filled(TONES,0.0f64)
+        hand: .Idle, primary: .None, fingers: [], down: bm_folio.pt(0.0,0.0), at: bm_folio.pt(0.0,0.0), moved: false, touch: false
+        focus: .None, hover: .None, file: .None, name: "synth.wav", dirty: true, speak: false
+    }
+    bm_synth_dsp.fill_hann_window(mut s.window[..])
+    s.tune()
+    .Some(move s)
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w,h,density) { return false }
+    s.density = std.f64.max(0.25,density)
+    s.dirty = true
+    true
+}
+
+pub fn Studio.pixels(s: Studio) -> [u8] { s.board.c.pixels.view_of() }
+
+fn Studio.size(s: Studio) -> (f64,f64) { (s.board.c.width.to_f64()/s.density,s.board.c.height.to_f64()/s.density) }
+fn Studio.narrow(s: Studio) -> bool { s.size().0<720.0 }
+fn Studio.low(s: Studio) -> bool { !s.narrow() && s.size().1<560.0 }
+
+fn Studio.preset(s: Studio) -> Preset { presets()[s.tab].clone() }
+
+/// Lowest key drawn, after the octave shift.
+pub fn Studio.base(s: Studio) -> u64 {
+    let n = s.preset().base.to_i64()+s.shift*12i64
+    std.num.min(96u64,std.num.max(12u64,std.num.max(0i64,n).to_u64()))
+}
+
+/// Cutoff in Hz for the brightness control, counted in octaves.
+pub fn Studio.cutoff(s: Studio) -> f64 {
+    let p = s.preset()
+    let dark = p.dark.to_f64()
+    let up = p.bright.to_f64()/dark
+    dark*std.f64.pow(up,bm_folio.clamp(s.bright))
+}
+
+pub fn Studio.release(s: Studio) -> f64 { 0.05*std.f64.pow(50.0,bm_folio.clamp(s.length)) }
+
+/// Put the four controls into the patch the synthesizer is playing.
+fn Studio.tune(mut s: Studio) {
+    let p = s.preset()
+    let patch = p.patch.clone()
+    patch.cutoff_hz = s.cutoff().to_f32()
+    patch.adsr.release_s = s.release().to_f32()
+    let shape = bm_folio.clamp(s.shape).to_f32()
+    match p.patch.waveform {
+        bm_synth_dsp.Waveform.Square => { patch.pulse_width = 0.5f32-0.42f32*shape }
+        bm_synth_dsp.Waveform.SuperSaw => { patch.detune = 0.15f32+3.0f32*shape }
+        _ => { patch.resonance = 0.05f32+0.80f32*shape }
+    }
+    let space = bm_folio.clamp(s.space).to_f32()
+    patch.reverb_mix = 0.05f32+0.60f32*space
+    patch.delay_mix = p.patch.delay_mix*(0.3f32+1.7f32*space)
+    s.rig.synth.patch = patch
+}
+
+/// A fresh instrument: nothing slides from the sound before it.
+fn Studio.open(mut s: Studio, tab: u64) {
+    if tab>=5u64 || tab==s.tab { return }
+    s.all_off()
+    s.tab = tab
+    s.shift = 0i64
+    s.tune()
+    s.rig.synth.snap_controls()
+    s.dirty = true
+    s.speak = true
+}
+
+/// The time to put on a note pressed now.
+fn Studio.when(s: Studio) -> f64 { s.audio }
+
+pub fn Studio.note_on(mut s: Studio, note: u64, velocity: f64 = 0.86) {
+    if note>=128u64 || s.down_notes[note] { return }
+    s.down_notes[note] = true
+    if s.hold { s.latched[note] = true }
+    if !s.sound { s.start_sound() }
+    let pan = bm_folio.clamp((note.to_f64()-s.base().to_f64())/24.0)*1.2-0.6
+    s.struck_at[note] = s.when()
+    let _ = s.rig.queue.push(bm_synth_dsp.PlayEvent.note_on(s.when(),note.to_f32(),velocity.to_f32(),pan.to_f32()))
+    s.played = true
+    s.dirty = true
+    s.speak = true
+}
+
+/// A key on the typing keyboard. The browser reports no release for it, so
+/// the note is given a length and its end is placed on the audio clock.
+pub fn Studio.strike(mut s: Studio, note: u64, velocity: f64 = 0.86) {
+    if note>=128u64 { return }
+    if !s.sound { s.start_sound() }
+    let at = s.when()
+    s.struck_at[note] = at
+    let pan = bm_folio.clamp((note.to_f64()-s.base().to_f64())/24.0)*1.2-0.6
+    let _ = s.rig.queue.push(bm_synth_dsp.PlayEvent.note_on(at,note.to_f32(),velocity.to_f32(),pan.to_f32()))
+    if s.hold { s.latched[note] = true }
+    else { let _ = s.rig.queue.push(bm_synth_dsp.PlayEvent.note_off(at+STRUCK,note.to_f32())) }
+    s.played = true
+    s.dirty = true
+    s.speak = true
+}
+
+pub fn Studio.note_off(mut s: Studio, note: u64) {
+    if note>=128u64 || !s.down_notes[note] { return }
+    s.down_notes[note] = false
+    if s.latched[note] { return }
+    // A key let go of at once still sounds: the end is placed a moment later.
+    let at = std.f64.max(s.when(),s.struck_at[note]+SHORTEST)
+    let _ = s.rig.queue.push(bm_synth_dsp.PlayEvent.note_off(at,note.to_f32()))
+    s.dirty = true
+}
+
+/// Every note, held or latched, stops.
+pub fn Studio.all_off(mut s: Studio) {
+    for i in 0u64..128u64 { s.down_notes[i] = false; s.latched[i] = false }
+    s.rig.hush()
+    s.hand = .Idle
+    s.fingers = []
+    s.dirty = true
+}
+
+fn Studio.set_hold(mut s: Studio, on: bool) {
+    s.hold = on
+    s.dirty = true
+    s.speak = true
+    if on {
+        for i in 0u64..128u64 { if s.down_notes[i] { s.latched[i] = true } }
+        return
+    }
+    for i in 0u64..128u64 {
+        if s.latched[i] && !s.down_notes[i] {
+            let _ = s.rig.queue.push(bm_synth_dsp.PlayEvent.note_off(s.when(),i.to_f32()))
+        }
+        s.latched[i] = false
+    }
+}
+
+fn Studio.start_sound(mut s: Studio) {
+    s.closing = .None
+    if s.sound { return }
+    s.sound = true
+    s.stream += 1u64
+    s.dirty = true
+    s.speak = true
+}
+
+/// Let the notes fall away, then stop asking for sound.
+fn Studio.stop_sound(mut s: Studio) {
+    if !s.sound || s.closing.is_some() { return }
+    s.all_off()
+    s.closing = .Some(s.clock)
+    s.speak = true
+}
+
+pub fn Studio.toggle_sound(mut s: Studio) {
+    if s.sound && s.closing.is_none() { s.stop_sound() } else { s.start_sound() }
+}
+
+/// 0 while the page is silent, or a number that changes when it starts again.
+pub fn Studio.stream_id(s: Studio) -> u64 { if s.sound { s.stream } else { 0u64 } }
+
+pub fn Studio.silence(mut s: Studio) {
+    s.all_off()
+    s.sound = false
+    s.closing = .None
+    s.dirty = true
+}
+
+/// Fill one block of sound. Called from the audio clock, not from a frame.
+pub fn Studio.mix(mut s: Studio, delay: f64, mut planes: [f32]) {
+    let start = s.audio+std.f64.max(0.0,delay)
+    s.rig.note_ahead(delay)
+    s.rig.mix(start,mut planes)
+}
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool, audio: f64) -> bool {
+    if !std.f64.is_finite(seconds) { return false }
+    if std.f64.is_finite(audio) && audio>0.0 { s.audio = audio }
+    let dt = if s.begun { std.f64.clamp(seconds-s.clock,0.0,0.1) } else { 0.0 }
+    s.clock = seconds
+    s.begun = true
+    s.still = reduced
+    if s.closing is .Some(at) {
+        // The longest release, and the time the host keeps sound in hand.
+        if seconds-at>std.f64.max(1.2,s.release()+0.4) { s.sound = false; s.closing = .None; s.dirty = true }
+    }
+    s.read_signal()
+    if dt>0.0 && s.sound { s.dirty = true }
+    s.draw()
+    true
+}
+
+/// Take the newest samples and measure them. The trace and the spectrum are
+/// the signal itself, delayed only by the time the host holds it in hand.
+fn Studio.read_signal(mut s: Studio) {
+    s.rig.scope_into(mut s.view[..])
+    let from = s.view.len()-BINS
+    for i in 0u64..BINS {
+        s.real[i] = s.view[from+i]*s.window[i]
+        s.imaginary[i] = 0.0f32
+    }
+    if !bm_synth_dsp.fft_radix2_inplace(mut s.real[..],mut s.imaginary[..]) { return }
+    // A full-scale sine fills one bin to a quarter of the window length: the
+    // Hann window halves it, and the other half goes to the mirror bin.
+    let full = BINS.to_f64()*0.25
+    for t in 0u64..TONES {
+        let low = tone_hz(t.to_f64()-0.5)
+        let high = tone_hz(t.to_f64()+0.5)
+        let a = std.num.min(BINS/2u64-1u64,std.num.max(1u64,(low/46.875).to_u64()))
+        let b = std.num.min(BINS/2u64-1u64,std.num.max(a+1u64,(high/46.875).to_u64()))
+        let loud = 0.0f64
+        for k in a..=b {
+            let size = std.f64.hypot(s.real[k].to_f64(),s.imaginary[k].to_f64())
+            if size>loud { loud = size }
+        }
+        let db = 20.0*std.f64.log10(std.f64.max(1.0e-7,loud/full))
+        let v = bm_folio.clamp((db+72.0)/66.0)
+        // Reduced motion keeps the reading, and lets the bars arrive slowly.
+        let rise = if s.still { 0.12 } else { 1.0 }
+        let fall = if s.still { 0.06 } else { 0.18 }
+        s.spectrum[t] = if s.spectrum[t]>v { s.spectrum[t]*(1.0-fall)+v*fall } else { s.spectrum[t]*(1.0-rise)+v*rise }
+    }
+}
+
+/// Middle frequency of band `t`, from 55 Hz to about 14 kHz.
+fn tone_hz(t: f64) -> f64 { 55.0*std.f64.pow(2.0,t*8.0/(TONES-1u64).to_f64()) }
+
+pub fn Studio.export(mut s: Studio) {
+    if !s.played || s.rig.taped==0u64 {
+        s.file = .Some(s.board.c.png())
+        s.name = "synth.png"
+    } else {
+        s.file = .Some(s.rig.wav())
+        s.name = "synth.wav"
+    }
+    s.speak = true
+    s.dirty = true
+}
+
+pub fn Studio.file_name(s: Studio) -> str { s.name.clone() }

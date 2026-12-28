@@ -557,6 +557,38 @@ let frame = deck.lift(a, b, .Frame)`
     code: `blood --frozen test bm_water_fft`
   },
   {
+    id: "cad_geom",
+    cmdId: 92,
+    name: "Impeller",
+    primitive: "bm_nurbs_cad + bm_cad_constraints",
+    wasmSize: "1.0 MB",
+    wasmBytes: "1.0 MB",
+    wgslLines: "A wheel rebuilt from its sketch",
+    summary: "A wheel rebuilt from its sketch",
+    metrics: [["Sketch", "32 constraints"], ["Export", "STL · Picture"]],
+    preview: "./covers/cad_geom.webp",
+    href: "./web_cad_geom/",
+    tagline: "Drag a dimension and the compressor wheel follows. Judge its surface with zebra stripes and curvature, then weigh it.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test impeller`
+  },
+  {
+    id: "synth_rig",
+    cmdId: 93,
+    name: "Synth",
+    primitive: "bm_synth_dsp",
+    wasmSize: "848 KB",
+    wasmBytes: "848 KB",
+    wgslLines: "Five playable instruments",
+    summary: "Five playable instruments",
+    metrics: [["Voices", "16"], ["Export", "WAV"]],
+    preview: "./covers/synth_rig.webp",
+    href: "./web_synth_rig/",
+    tagline: "Play by keyboard, touch or pointer and watch the samples that went to the speakers. Save a take as a WAV file.",
+    guarantees: "Runs in the browser",
+    code: `blood --frozen test web_synth_rig`
+  },
+  {
     id: "robotics_slam",
     cmdId: 43,
     name: "Night Rounds",

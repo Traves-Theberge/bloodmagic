@@ -1,0 +1,197 @@
+namespace bm_synth_dsp
+
+// Pieces a live instrument needs: a control value that moves without a step,
+// and a queue of notes placed on the sample clock rather than on a block edge.
+
+priv const MIN_SMOOTH_MS: f32 = 0.05f32
+priv const MAX_SMOOTH_MS: f32 = 2000.0f32
+
+/// A control value that walks towards its target instead of jumping to it.
+/// One pole, so a step of `d` moves `d * coeff` in the first sample and is
+/// within 1 % of the target after about five times the stated time.
+@derive(Copy)
+pub struct Smooth {
+    pub value: f32
+    pub target: f32
+    pub coeff: f32
+}
+
+pub fn Smooth.new(value: f32, ms: f32, sample_rate: f32) -> Smooth {
+    let v = finite_or(value, 0.0f32)
+    Smooth { value: v, target: v, coeff: smooth_coeff(ms, sample_rate) }
+}
+
+priv fn smooth_coeff(ms: f32, sample_rate: f32) -> f32 {
+    let sr = sanitize_sample_rate(sample_rate)
+    let t = clamp_f32(ms, MIN_SMOOTH_MS, MAX_SMOOTH_MS) * 0.001f32 * sr
+    clamp_f32(1.0f32 - std.f32.exp(0.0f32 - 1.0f32 / max_f32(t, 1.0f32)), 1.0e-5f32, 1.0f32)
+}
+
+/// Change how long the value takes to arrive. The value itself stays.
+pub fn Smooth.set_time(mut s: Smooth, ms: f32, sample_rate: f32) {
+    s.coeff = smooth_coeff(ms, sample_rate)
+}
+
+/// Where the value is heading.
+pub fn Smooth.aim(mut s: Smooth, target: f32) {
+    s.target = finite_or(target, s.target)
+}
+
+/// Put the value there at once, for a fresh voice or a reset.
+pub fn Smooth.snap(mut s: Smooth, value: f32) {
+    let v = finite_or(value, s.value)
+    s.value = v
+    s.target = v
+}
+
+/// One sample of movement.
+pub fn Smooth.next(mut s: Smooth) -> f32 {
+    let next_v = s.value + (s.target - s.value) * s.coeff
+    s.value = flush_denormal(finite_or(next_v, s.target))
+    s.value
+}
+
+/// True once the value is within a millionth of the span of its target.
+pub fn Smooth.settled(s: Smooth) -> bool {
+    std.f32.abs(s.target - s.value) <= 1.0e-6f32 * max_f32(1.0f32, std.f32.abs(s.target))
+}
+
+@derive(Eq, Show, Copy)
+pub enum PlayKind {
+    NoteOn,
+    NoteOff,
+    AllOff,
+}
+
+/// A note placed at a time on the audio clock, in seconds.
+@derive(Copy)
+pub struct PlayEvent {
+    pub at: f64
+    pub kind: PlayKind
+    pub note: f32
+    pub velocity: f32
+    pub pan: f32
+}
+
+pub fn PlayEvent.note_on(at: f64, note: f32, velocity: f32, pan: f32) -> PlayEvent {
+    PlayEvent { at: at, kind: PlayKind.NoteOn, note: note, velocity: velocity, pan: pan }
+}
+
+pub fn PlayEvent.note_off(at: f64, note: f32) -> PlayEvent {
+    PlayEvent { at: at, kind: PlayKind.NoteOff, note: note, velocity: 0.0f32, pan: 0.0f32 }
+}
+
+pub fn PlayEvent.all_off(at: f64) -> PlayEvent {
+    PlayEvent { at: at, kind: PlayKind.AllOff, note: 0.0f32, velocity: 0.0f32, pan: 0.0f32 }
+}
+
+/// A ring of pending notes, ordered by time. The ring is allocated once, so
+/// reading it on the audio thread allocates nothing. A full ring drops the
+/// newest note and counts it rather than growing or blocking.
+pub struct PlayQueue {
+    priv items: Vec<PlayEvent>
+    priv head: u64
+    priv count: u64
+    pub dropped: u64
+}
+
+priv const MIN_QUEUE: u64 = 4u64
+priv const MAX_QUEUE: u64 = 4096u64
+
+pub fn PlayQueue.new(capacity: u64) -> PlayQueue {
+    let n = min_u64(max_u64(capacity, MIN_QUEUE), MAX_QUEUE)
+    let items: Vec<PlayEvent> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        items.push(PlayEvent.all_off(0.0f64))
+    }
+    PlayQueue { items: items, head: 0u64, count: 0u64, dropped: 0u64 }
+}
+
+pub fn PlayQueue.capacity(q: PlayQueue) -> u64 { q.items.len() }
+pub fn PlayQueue.len(q: PlayQueue) -> u64 { q.count }
+pub fn PlayQueue.is_empty(q: PlayQueue) -> bool { q.count == 0u64 }
+
+pub fn PlayQueue.clear(mut q: PlayQueue) {
+    q.head = 0u64
+    q.count = 0u64
+}
+
+/// Add a note, keeping the ring ordered by time. A note with a time before
+/// one already waiting is moved into its place, so the order a player hears
+/// does not depend on which frame delivered the note. Returns false when the
+/// ring is full or the time is not a number.
+pub fn PlayQueue.push(mut q: PlayQueue, event: PlayEvent) -> bool {
+    if !std.f64.is_finite(event.at) {
+        q.dropped = q.dropped + 1u64
+        return false
+    }
+    let cap = q.items.len()
+    if q.count >= cap {
+        q.dropped = q.dropped + 1u64
+        return false
+    }
+    let at = q.count
+    while at > 0u64 {
+        let prev = (q.head + at - 1u64) % cap
+        if q.items[prev].at <= event.at { break }
+        q.items[(q.head + at) % cap] = q.items[prev]
+        at = at - 1u64
+    }
+    q.items[(q.head + at) % cap] = event
+    q.count = q.count + 1u64
+    true
+}
+
+/// The next note due, without taking it.
+pub fn PlayQueue.front(q: PlayQueue) -> Option<PlayEvent> {
+    if q.count == 0u64 { return .None }
+    .Some(q.items[q.head % q.items.len()])
+}
+
+/// Take the next note due.
+pub fn PlayQueue.pop(mut q: PlayQueue) -> Option<PlayEvent> {
+    let .Some(e) = q.front() else { return .None }
+    q.head = (q.head + 1u64) % q.items.len()
+    q.count = q.count - 1u64
+    .Some(e)
+}
+
+/// Apply every note due at or before `until` seconds on the audio clock.
+/// Returns how many were applied.
+@budget(max_heap_allocs: 0)
+pub fn PlayQueue.apply_until(mut q: PlayQueue, mut synth: PolySynth, until: f64) -> u64 {
+    let used = 0u64
+    while q.front() is .Some(e) {
+        if e.at > until { break }
+        let _ = q.pop()
+        match e.kind {
+            PlayKind.NoteOn => { let _ = synth.note_on(e.note, e.velocity, e.pan) }
+            PlayKind.NoteOff => synth.note_off(e.note)
+            PlayKind.AllOff => synth.all_notes_off()
+        }
+        used = used + 1u64
+    }
+    used
+}
+
+/// Render one block and place each pending note on its own sample.
+/// `start` is the time of the first sample on the audio clock.
+/// Nothing is allocated, so this is safe to call from an audio callback.
+@budget(max_heap_allocs: 0)
+pub fn PolySynth.render_timed(
+    mut synth: PolySynth,
+    mut queue: PlayQueue,
+    start: f64,
+    mut out_l: [f32],
+    mut out_r: [f32],
+) {
+    let n = min_u64(out_l.len(), out_r.len())
+    let sr = sanitize_sample_rate(synth.sample_rate).to_f64()
+    let begin = if std.f64.is_finite(start) { start } else { 0.0f64 }
+    for i in 0u64..n {
+        let _ = queue.apply_until(mut synth, begin + i.to_f64() / sr)
+        let s = synth.render_sample()
+        out_l[i] = s.l
+        out_r[i] = s.r
+    }
+}

@@ -1,0 +1,140 @@
+namespace web_synth_rig
+
+// The instrument. The page holds one of these: the library's synthesizer, the
+// notes waiting for their moment, and two rings of what came out of it. The
+// drawing reads the same samples the speakers were given.
+
+const RATE: f32 = 48000.0f32
+const RATE64: f64 = 48000.0
+/// Samples of the mixed signal kept for the trace.
+const SCOPE: u64 = 4096u64
+/// Seconds kept for the file.
+const TAPE: u64 = 8u64
+const VOICES: u64 = 16u64
+
+pub struct Rig {
+    pub synth: bm_synth_dsp.PolySynth
+    pub queue: bm_synth_dsp.PlayQueue
+    /// The mixed signal, middle of the two channels.
+    priv scope: Vec<f32>
+    priv scope_at: u64
+    priv tape_l: Vec<f32>
+    priv tape_r: Vec<f32>
+    priv tape_at: u64
+    pub taped: u64
+    pub frames: u64
+    pub blocks: u64
+    /// Loudest sample and loudness of the last block.
+    pub peak: f32
+    pub level: f32
+    /// How far ahead of the speakers a block was filled, in seconds.
+    pub ahead: f64
+    pub ahead_low: f64
+    pub ahead_high: f64
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+pub fn Rig.new(patch: bm_synth_dsp.SynthPatch) -> Rig {
+    Rig {
+        synth: bm_synth_dsp.PolySynth.new(VOICES,RATE,patch)
+        queue: bm_synth_dsp.PlayQueue.new(256u64)
+        scope: zeros(SCOPE), scope_at: 0u64
+        tape_l: zeros(TAPE*48000u64), tape_r: zeros(TAPE*48000u64), tape_at: 0u64, taped: 0u64
+        frames: 0u64, blocks: 0u64, peak: 0.0f32, level: 0.0f32
+        ahead: 0.0, ahead_low: 0.0, ahead_high: 0.0
+    }
+}
+
+/// Stop every note at once and forget the notes that were waiting.
+pub fn Rig.hush(mut r: Rig) {
+    r.queue.clear()
+    r.synth.all_notes_off()
+}
+
+/// Fill one block: the left channel, then the right. `start` is the time of
+/// the first sample on the audio clock, so a note lands on its own sample
+/// rather than on the edge of the block. Nothing here allocates.
+@budget(max_heap_allocs: 0)
+pub fn Rig.mix(mut r: Rig, start: f64, mut planes: [f32]) {
+    let n = planes.len/2u64
+    if n==0u64 { return }
+    let peak = 0.0f32
+    let sum = 0.0f32
+    for i in 0u64..n {
+        let _ = r.queue.apply_until(mut r.synth,start+i.to_f64()/RATE64)
+        let s = r.synth.render_sample()
+        planes[i] = s.l
+        planes[n+i] = s.r
+        let mid = 0.5f32*(s.l+s.r)
+        r.scope[r.scope_at] = mid
+        r.scope_at = (r.scope_at+1u64)%SCOPE
+        r.tape_l[r.tape_at] = s.l
+        r.tape_r[r.tape_at] = s.r
+        r.tape_at = (r.tape_at+1u64)%r.tape_l.len()
+        if r.taped<r.tape_l.len() { r.taped += 1u64 }
+        let a = std.f32.max(std.f32.abs(s.l),std.f32.abs(s.r))
+        if a>peak { peak = a }
+        sum += mid*mid
+    }
+    r.peak = peak
+    r.level = std.f32.sqrt(sum/n.to_f32())
+    r.frames += n
+    r.blocks += 1u64
+}
+
+/// Note the distance between the sound being written and the sound being heard.
+pub fn Rig.note_ahead(mut r: Rig, ahead: f64) {
+    if !std.f64.is_finite(ahead) || ahead<0.0 { return }
+    r.ahead = ahead
+    if r.ahead_low==0.0 || ahead<r.ahead_low { r.ahead_low = ahead }
+    if ahead>r.ahead_high { r.ahead_high = ahead }
+}
+
+/// The newest samples of the trace, oldest first.
+pub fn Rig.scope_into(r: Rig, mut out: [f32]) {
+    let n = std.num.min(out.len,SCOPE)
+    let from = (r.scope_at+SCOPE-n)%SCOPE
+    for i in 0u64..n { out[i] = r.scope[(from+i)%SCOPE] }
+    for i in n..out.len { out[i] = 0.0f32 }
+}
+
+pub fn Rig.taped_seconds(r: Rig) -> f64 { r.taped.to_f64()/RATE64 }
+
+/// What was played, as a WAV file: the last few seconds, oldest first.
+pub fn Rig.wav(r: Rig) -> Vec<u8> {
+    let n = r.taped
+    let cap = r.tape_l.len()
+    let left: Vec<f32> = Vec.with_capacity(n)
+    let right: Vec<f32> = Vec.with_capacity(n)
+    let from = (r.tape_at+cap-n)%cap
+    for i in 0u64..n {
+        left.push(r.tape_l[(from+i)%cap])
+        right.push(r.tape_r[(from+i)%cap])
+    }
+    bm_synth_dsp.encode_wav_pcm16(left,right,48000u32)
+}
+
+/// Voices that are sounding, loudest first, as (note, amplitude, released).
+pub fn Rig.sounding(r: Rig) -> Vec<(u64,f32,bool)> {
+    let out: Vec<(u64,f32,bool)> = []
+    for i in 0u64..r.synth.voice_count() {
+        let look = r.synth.voice_look(i)
+        if !look.playing { continue }
+        out.push((std.f32.round(look.note).to_u64(),look.amp,look.fading))
+    }
+    for i in 1u64..out.len() {
+        let j = i
+        while j>0u64 && out[j].1>out[j-1u64].1 {
+            let keep = out[j-1u64]
+            out[j-1u64] = out[j]
+            out[j] = keep
+            j -= 1u64
+        }
+    }
+    out
+}

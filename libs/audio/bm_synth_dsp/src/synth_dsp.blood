@@ -706,6 +706,9 @@ pub struct SynthVoice {
     pub env_stage: u32
     pub env_value: f32
     pub env_rel_start: f32
+    /// Amplitude as it is heard: it follows the envelope instead of stepping
+    /// with it, so a stolen or retriggered voice cannot click.
+    pub amp: f32
     pub svf_ic1: f32
     pub svf_ic2: f32
 }
@@ -723,6 +726,7 @@ pub fn SynthVoice.idle() -> SynthVoice {
         env_stage: 0u32
         env_value: 0.0f32
         env_rel_start: 0.0f32
+        amp: 0.0f32
         svf_ic1: 0.0f32
         svf_ic2: 0.0f32
     }
@@ -754,6 +758,11 @@ pub struct PolySynth {
     pub patch: SynthPatch
     pub sample_rate: f32
     next_age: u64
+    /// Cutoff and master gain are smoothed, so moving a control while a note
+    /// is held is heard as a slide and not as a step.
+    cut: Smooth
+    gain: Smooth
+    amp_coeff: f32
     delay: PingPongDelay
     reverb: FdnReverb4
 }
@@ -778,6 +787,9 @@ pub fn PolySynth.new(voice_count: u64, sample_rate: f32, patch: SynthPatch) -> P
         patch: patch.clone()
         sample_rate: sr
         next_age: 1u64
+        cut: Smooth.new(patch.cutoff_hz, 12.0f32, sr)
+        gain: Smooth.new(patch.master_gain, 20.0f32, sr)
+        amp_coeff: smooth_coeff(1.5f32, sr)
         delay: delay
         reverb: reverb
     }
@@ -825,6 +837,37 @@ priv fn pick_voice_slot(synth: PolySynth, midi_note: f32) -> u64 {
         }
     }
     if steal_rel < n { steal_rel } else { oldest_idx }
+}
+
+/// Put the smoothed controls where the patch says, at once. Use it when a
+/// whole patch is replaced, where a slide between two sounds is not wanted.
+/// What one voice is doing, for a page that draws the sound it is making.
+@derive(Copy)
+pub struct VoiceLook {
+    pub playing: bool
+    pub note: f32
+    /// Amplitude as it is heard, after the envelope has been smoothed.
+    pub amp: f32
+    /// True once the key is up and the voice is fading.
+    pub fading: bool
+}
+
+pub fn PolySynth.voice_look(synth: PolySynth, index: u64) -> VoiceLook {
+    if index >= synth.voices.len() {
+        return VoiceLook { playing: false, note: 0.0f32, amp: 0.0f32, fading: false }
+    }
+    VoiceLook {
+        playing: synth.voices.active[index] != 0u32
+        note: synth.voices.note[index]
+        amp: synth.voices.amp[index]
+        fading: synth.voices.env_stage[index] == 4u32
+    }
+}
+
+pub fn PolySynth.snap_controls(mut synth: PolySynth) {
+    let sr = sanitize_sample_rate(synth.sample_rate)
+    synth.cut.snap(clamp_f32(synth.patch.cutoff_hz, 20.0f32, sr * 0.45f32))
+    synth.gain.snap(clamp_f32(synth.patch.master_gain, 0.0f32, 4.0f32))
 }
 
 pub fn PolySynth.note_on(mut synth: PolySynth, midi_note: f32, velocity: f32, pan: f32) -> u64 {
@@ -879,6 +922,10 @@ pub fn PolySynth.render_sample(mut synth: PolySynth) -> StereoSample {
     let n = synth.voices.len()
     let adsr = AdsrParams.sanitized(synth.patch.adsr)
     let lim = SoftLimiter { drive: synth.patch.limiter_drive, ceiling: synth.patch.limiter_ceiling }
+    synth.cut.aim(clamp_f32(synth.patch.cutoff_hz, 20.0f32, sr * 0.45f32))
+    synth.gain.aim(clamp_f32(synth.patch.master_gain, 0.0f32, 4.0f32))
+    let cutoff_now = synth.cut.next()
+    let mg = synth.gain.next()
 
     for i in 0u64..n {
         if synth.voices.active[i] == 0u32 {
@@ -893,8 +940,14 @@ pub fn PolySynth.render_sample(mut synth: PolySynth) -> StereoSample {
         synth.voices.env_stage[i] = adsr_stage_to_u32(env.stage)
         synth.voices.env_value[i] = env.value
         synth.voices.env_rel_start[i] = env.release_start
-        if !env.is_active() {
+        // A voice is released only once its amplitude has reached zero.
+        let want = if env.is_active() { env_out * synth.voices.velocity[i] } else { 0.0f32 }
+        let amp = synth.voices.amp[i]
+        amp = flush_denormal(amp + (want - amp) * synth.amp_coeff)
+        synth.voices.amp[i] = amp
+        if !env.is_active() && amp <= 1.0e-5f32 {
             synth.voices.active[i] = 0u32
+            synth.voices.amp[i] = 0.0f32
             continue
         }
 
@@ -921,7 +974,7 @@ pub fn PolySynth.render_sample(mut synth: PolySynth) -> StereoSample {
         synth.sub_phases[sb + 3u64] = osc.sub_phases[3u64]
 
         let raw_mono = 0.5f32 * (raw_st.l + raw_st.r)
-        let fc = clamp_f32(synth.patch.cutoff_hz + synth.patch.filter_env_hz * env_out, 20.0f32, sr * 0.45f32)
+        let fc = clamp_f32(cutoff_now + synth.patch.filter_env_hz * env_out, 20.0f32, sr * 0.45f32)
         let svf = ZdfSvf {
             ic1eq: synth.voices.svf_ic1[i]
             ic2eq: synth.voices.svf_ic2[i]
@@ -934,7 +987,7 @@ pub fn PolySynth.render_sample(mut synth: PolySynth) -> StereoSample {
         synth.voices.svf_ic2[i] = svf.ic2eq
 
         let spread_diff = (raw_st.l - raw_st.r) * 0.35f32
-        let gain = env_out * synth.voices.velocity[i]
+        let gain = amp
         let pan = clamp_f32(synth.voices.pan[i], -1.0f32, 1.0f32)
         let pl = std.f32.cos((pan + 1.0f32) * (PI_F32 * 0.25f32))
         let pr = std.f32.sin((pan + 1.0f32) * (PI_F32 * 0.25f32))
@@ -942,7 +995,6 @@ pub fn PolySynth.render_sample(mut synth: PolySynth) -> StereoSample {
         mix_r = mix_r + (filt_m - spread_diff) * gain * pr
     }
 
-    let mg = clamp_f32(synth.patch.master_gain, 0.0f32, 4.0f32)
     let dry = StereoSample.new(mix_l * mg, mix_r * mg)
     synth.delay.mix = clamp01(synth.patch.delay_mix)
     synth.delay.feedback = clamp_f32(synth.patch.delay_feedback, 0.0f32, 0.92f32)

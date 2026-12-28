@@ -1,0 +1,187 @@
+namespace bm_synth_dsp
+
+priv fn play_patch() -> SynthPatch {
+    SynthPatch {
+        waveform: Waveform.Saw
+        adsr: AdsrParams { attack_s: 0.004f32, decay_s: 0.12f32, sustain: 0.7f32, release_s: 0.2f32 }
+        cutoff_hz: 1800.0f32
+        filter_env_hz: 900.0f32
+        delay_mix: 0.0f32
+        reverb_mix: 0.0f32
+        master_gain: 0.3f32
+    }
+}
+
+priv fn block(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity(n)
+    for _ in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+/// The first `n` samples of a buffer.
+priv fn head(buf: Vec<f32>, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity(n)
+    for i in 0u64..min_u64(n, buf.len()) { out.push(buf[i]) }
+    out
+}
+
+/// Largest step between one sample and the next, left channel.
+priv fn worst_step(buf: Vec<f32>) -> f32 {
+    let worst = 0.0f32
+    for i in 1u64..buf.len() {
+        let d = std.f32.abs(buf[i] - buf[i - 1u64])
+        if d > worst { worst = d }
+    }
+    worst
+}
+
+test "a smoothed control arrives without a step and settles" {
+    let s = Smooth.new(100.0f32, 10.0f32, DEFAULT_SAMPLE_RATE)
+    s.aim(2100.0f32)
+    let first = s.next()
+    // One pole: the first step is a small part of the distance, never the whole.
+    assert first > 100.0f32 && first < 110.0f32
+    let last = first
+    for _ in 0u64..(48u64 * 50u64) {
+        let v = s.next()
+        assert v >= last && v <= 2100.0f32
+        last = v
+    }
+    // Five time constants is within a percent.
+    assert last > 2080.0f32
+    assert !s.settled()
+    s.snap(440.0f32)
+    assert s.settled() && s.next() == 440.0f32
+    s.aim(std.f32.NAN)
+    assert s.target == 440.0f32
+}
+
+test "the note queue keeps time order, reports drops and empties" {
+    let q = PlayQueue.new(4u64)
+    assert q.capacity() == 4u64 && q.is_empty()
+    assert q.push(PlayEvent.note_on(0.30f64, 60.0f32, 0.8f32, 0.0f32))
+    assert q.push(PlayEvent.note_on(0.10f64, 64.0f32, 0.8f32, 0.0f32))
+    assert q.push(PlayEvent.note_off(0.20f64, 64.0f32))
+    assert q.push(PlayEvent.all_off(0.05f64))
+    assert q.len() == 4u64
+    // A fifth note has nowhere to go and is counted.
+    assert !q.push(PlayEvent.note_on(0.4f64, 67.0f32, 0.8f32, 0.0f32))
+    assert !q.push(PlayEvent.note_on(std.f64.NAN, 67.0f32, 0.8f32, 0.0f32))
+    assert q.dropped == 2u64
+    let times = [0.05f64, 0.10f64, 0.20f64, 0.30f64]
+    for i in 0u64..4u64 {
+        let .Some(e) = q.pop() else { assert false; return }
+        assert e.at == times[i]
+    }
+    assert q.is_empty() && q.pop().is_none()
+}
+
+test "notes land on their own sample, not on the block edge" {
+    let synth = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, play_patch())
+    let q = PlayQueue.new(16u64)
+    let n = 512u64
+    let left = block(n)
+    let right = block(n)
+    // One note a quarter of the way into the block.
+    let at = 0.25f64 * n.to_f64() / DEFAULT_SAMPLE_RATE.to_f64()
+    assert q.push(PlayEvent.note_on(at, 69.0f32, 1.0f32, 0.0f32))
+    synth.render_timed(mut q, 0.0f64, mut left, mut right)
+    assert q.is_empty()
+    let silent = 0u64
+    for i in 0u64..n {
+        if std.f32.abs(left[i]) > 1.0e-6f32 { break }
+        silent = i + 1u64
+    }
+    // Silence up to the note, sound after it.
+    assert silent >= 126u64 && silent <= 130u64
+    assert synth.active_voice_count() == 1u64
+}
+
+test "moving the cutoff under a held note adds no step" {
+    let patch = play_patch()
+    let smoothed = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, patch.clone())
+    let stepped = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, patch.clone())
+    let n = 2048u64
+    let a_l = block(n)
+    let a_r = block(n)
+    let b_l = block(n)
+    let b_r = block(n)
+    let _ = smoothed.note_on(57.0f32, 1.0f32, 0.0f32)
+    let _ = stepped.note_on(57.0f32, 1.0f32, 0.0f32)
+    // Past the attack, where the envelope is no longer the loudest mover.
+    smoothed.render_block(mut a_l, mut a_r)
+    stepped.render_block(mut b_l, mut b_r)
+    // The same new cutoff, taken gradually and taken at once.
+    smoothed.patch.cutoff_hz = 7000.0f32
+    stepped.patch.cutoff_hz = 7000.0f32
+    stepped.snap_controls()
+    smoothed.render_block(mut a_l, mut a_r)
+    stepped.render_block(mut b_l, mut b_r)
+    // A brighter sound moves faster between samples, so compare the two ways
+    // of arriving at it over the moment of the change.
+    let slide = worst_step(head(a_l, 96u64))
+    let step = worst_step(head(b_l, 96u64))
+    assert step > slide * 2.0f32
+    // And crossing over is no rougher than the sound it arrives at.
+    smoothed.render_block(mut a_l, mut a_r)
+    assert slide <= worst_step(a_l) * 1.2f32
+}
+
+test "stealing a voice and releasing one leave no step behind" {
+    let synth = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, play_patch())
+    let n = 1024u64
+    let left = block(n)
+    let right = block(n)
+    for i in 0u64..8u64 {
+        let _ = synth.note_on(48.0f32 + i.to_f32() * 3.0f32, 1.0f32, 0.0f32)
+        synth.render_block(mut left, mut right)
+    }
+    let base = worst_step(left)
+    assert base > 0.0f32
+    // A ninth note has to take a voice that is sounding.
+    let _ = synth.note_on(84.0f32, 1.0f32, 0.0f32)
+    synth.render_block(mut left, mut right)
+    assert worst_step(left) <= base * 1.5f32
+    synth.all_notes_off()
+    synth.render_block(mut left, mut right)
+    assert worst_step(left) <= base * 1.5f32
+    // The tail runs out and every voice is free again.
+    for _ in 0u64..24u64 { synth.render_block(mut left, mut right) }
+    assert synth.active_voice_count() == 0u64
+    for i in 0u64..n { assert left[i] == 0.0f32 }
+}
+
+test "a voice tells the page what it is doing" {
+    let synth = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, play_patch())
+    let left = block(256u64)
+    let right = block(256u64)
+    assert !synth.voice_look(0u64).playing
+    assert !synth.voice_look(99u64).playing
+    let slot = synth.note_on(72.0f32, 1.0f32, 0.0f32)
+    synth.render_block(mut left, mut right)
+    let look = synth.voice_look(slot)
+    assert look.playing && look.note == 72.0f32 && look.amp > 0.0f32 && !look.fading
+    synth.note_off(72.0f32)
+    synth.render_block(mut left, mut right)
+    assert synth.voice_look(slot).fading
+}
+
+test "a block boundary is not audible" {
+    let synth = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, play_patch())
+    let _ = synth.note_on(64.0f32, 0.9f32, 0.0f32)
+    let whole = block(2048u64)
+    let right = block(2048u64)
+    synth.render_block(mut whole, mut right)
+    let halves = PolySynth.new(8u64, DEFAULT_SAMPLE_RATE, play_patch())
+    let _ = halves.note_on(64.0f32, 0.9f32, 0.0f32)
+    let first = block(1024u64)
+    let second = block(1024u64)
+    let r1 = block(1024u64)
+    let r2 = block(1024u64)
+    halves.render_block(mut first, mut r1)
+    halves.render_block(mut second, mut r2)
+    for i in 0u64..1024u64 {
+        assert whole[i] == first[i]
+        assert whole[1024u64 + i] == second[i]
+    }
+}
