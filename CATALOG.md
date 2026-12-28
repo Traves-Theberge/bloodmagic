@@ -156,7 +156,7 @@
 | [`bm_mesh_io`](libs/core/bm_mesh_io/) | Experimental | OBJ, STL, PLY and SVG import and export |
 | [`bm_granular_synth`](libs/core/bm_granular_synth/) | Experimental | Granular synthesis |
 | [`bm_pitch_time`](libs/core/bm_pitch_time/) | Experimental | Pitch shifting and time stretching |
-| [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Experimental | Compression, multiband dynamics and limiting |
+| [`bm_dynamics_master`](libs/core/bm_dynamics_master/) | Core | Compression, multiband dynamics and limiting |
 | [`bm_spatial_hrtf`](libs/core/bm_spatial_hrtf/) | Experimental | Binaural panning and ambisonics |
 
 ### Terminal graphics
