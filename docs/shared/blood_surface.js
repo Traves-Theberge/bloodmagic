@@ -49,7 +49,7 @@ const STAGE_METHODS = {
   context: ["configure"],
   made: ["createView", "getBindGroupLayout"],
   encoder: ["beginRenderPass", "beginComputePass"],
-  pass: ["setPipeline", "setBindGroup", "draw", "dispatchWorkgroups"],
+  pass: ["setPipeline", "setBindGroup", "setIndexBuffer", "draw", "drawIndexed", "dispatchWorkgroups"],
 };
 function createStage(sheet, api, id, bytes, send) {
   const UNAVAILABLE = 0, READY = 1, LOST = 2, BUILT = 3, ERROR = 4, SHOWN = 5, HIDDEN = 6;
