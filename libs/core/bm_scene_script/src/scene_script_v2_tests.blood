@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+namespace bm_scene_script
+
+priv fn v2_test_has_finding(audit: ContinuityAudit, shot_index: u64, kind: ContinuityFindingKind) -> bool {
+    for i in 0u64..audit.findings.len() {
+        let f = audit.findings[i]
+        if f.shot_index == shot_index && f.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v2_test_smooth_seq(label: str) -> Result<CameraSequence, ContinuityError> {
+    let shots: Vec<CameraShot> = [
+        CameraShot {
+            id: "establish",
+            start_frame: 0u64,
+            end_frame: 60u64,
+            start_eye: Vec3.new(0.0f64, 2.0f64, 10.0f64),
+            end_eye: Vec3.new(1.0f64, 2.0f64, 9.5f64),
+            start_target: Vec3.new(0.0f64, 0.5f64, 0.0f64),
+            end_target: Vec3.new(0.2f64, 0.5f64, 0.0f64),
+            fov_deg: 45.0f64,
+            cut_type: .Hard,
+            line_flip_motivated: false,
+        },
+        CameraShot {
+            id: "drift_in",
+            start_frame: 60u64,
+            end_frame: 120u64,
+            start_eye: Vec3.new(1.5f64, 2.1f64, 9.0f64),
+            end_eye: Vec3.new(2.0f64, 2.2f64, 8.0f64),
+            start_target: Vec3.new(0.3f64, 0.5f64, 0.0f64),
+            end_target: Vec3.new(0.4f64, 0.6f64, 0.0f64),
+            fov_deg: 50.0f64,
+            cut_type: .Dissolve,
+            line_flip_motivated: false,
+        },
+        CameraShot.static_shot(
+            "closeup",
+            120u64,
+            180u64,
+            Vec3.new(2.4f64, 2.2f64, 7.5f64),
+            Vec3.new(0.45f64, 0.6f64, 0.0f64),
+            55.0f64,
+            .MatchCut,
+            false,
+        ),
+    ]
+    CameraSequence.new(
+        label.clone(),
+        0.0f64,
+        Vec3.zero(),
+        Vec3.new(1.0f64, 0.0f64, 0.0f64),
+        move shots,
+    )
+}
+
+test "continuity audit passes smooth sequence and emits deterministic escaped JSON receipt" {
+    let .Ok(seq) = v2_test_smooth_seq("stage \"demo\" \\ cut") else { assert false; return }
+    let .Ok(audit) = audit_camera_cut_continuity(seq, ContinuityThresholds.default()) else { assert false; return }
+    assert audit.passed
+    assert audit.shot_count == 3u64
+    assert audit.total_frames == 180u64
+    assert audit.findings.len() == 0u64
+
+    let .Ok(j1) = render_continuity_audit_json(audit) else { assert false; return }
+    let .Ok(j2) = render_continuity_audit_json(audit) else { assert false; return }
+    assert j1 == j2
+    assert j1.contains("\"passed\":true")
+    assert j1.contains("stage \\\"demo\\\" \\\\ cut")
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(j1))
+    assert cur.field("schema")?.as_str()? == CONTINUITY_AUDIT_SCHEMA_VERSION
+    assert cur.field("sequence_label")?.as_str()? == "stage \"demo\" \\ cut"
+    assert cur.field("digest_sha256")?.as_str()?.len() == 64u64
+    assert cur.field("digest_fnv1a64")?.as_str()?.len() == 16u64
+
+    let .Ok(seq2) = v2_test_smooth_seq("stage other") else { assert false; return }
+    let .Ok(audit2) = audit_camera_cut_continuity(seq2, ContinuityThresholds.default()) else { assert false; return }
+    let .Ok(j_other) = render_continuity_audit_json(audit2) else { assert false; return }
+    let fnv1 = cur.field("digest_fnv1a64")?.as_str()?
+    let fnv2 = std.json.Cursor.new(std.bytes.of_str(j_other)).field("digest_fnv1a64")?.as_str()?
+    assert fnv1 != fnv2
+}
+
+test "continuity audit detects jump angle, FOV spike, target snap, ground penetration, and unmotivated line flip" {
+    let shots: Vec<CameraShot> = [
+        CameraShot.static_shot(
+            "s0",
+            0u64,
+            30u64,
+            Vec3.new(0.0f64, 2.0f64, 10.0f64),
+            Vec3.new(0.0f64, 0.5f64, 0.0f64),
+            45.0f64,
+            .Hard,
+            false,
+        ),
+        CameraShot.static_shot(
+            "s1_bad_cut",
+            30u64,
+            60u64,
+            Vec3.new(0.0f64, -0.2f64, -10.0f64),
+            Vec3.new(6.0f64, 0.5f64, 0.0f64),
+            85.0f64,
+            .Hard,
+            false,
+        ),
+        CameraShot.static_shot(
+            "s2_motivated_flip",
+            60u64,
+            90u64,
+            Vec3.new(0.0f64, 2.0f64, 10.0f64),
+            Vec3.new(6.0f64, 0.5f64, 0.0f64),
+            85.0f64,
+            .MatchCut,
+            true,
+        ),
+    ]
+    let .Ok(seq) = CameraSequence.new("violations", 0.0f64, Vec3.zero(), Vec3.new(1.0f64, 0.0f64, 0.0f64), move shots) else {
+        assert false
+        return
+    }
+    let .Ok(audit) = audit_camera_cut_continuity(seq, ContinuityThresholds.default()) else { assert false; return }
+    assert !audit.passed
+    assert v2_test_has_finding(audit, 1u64, .JumpAngle)
+    assert v2_test_has_finding(audit, 1u64, .FovSpike)
+    assert v2_test_has_finding(audit, 1u64, .TargetSnap)
+    assert v2_test_has_finding(audit, 1u64, .GroundPenetration)
+    assert v2_test_has_finding(audit, 1u64, .CrossingTheLine)
+    assert !v2_test_has_finding(audit, 2u64, .CrossingTheLine)
+    for i in 1u64..audit.findings.len() {
+        assert audit.findings[i - 1u64].shot_index <= audit.findings[i].shot_index
+    }
+}
+
+test "sequence validation refuses timeline gaps, overlaps, NaN/Inf, bounds, host paths, and control bytes" {
+    let gap_shots: Vec<CameraShot> = [
+        CameraShot.static_shot("a", 0u64, 20u64, Vec3.new(0.0f64, 2.0f64, 8.0f64), Vec3.zero(), 45.0f64, .Hard, false),
+        CameraShot.static_shot("b", 25u64, 40u64, Vec3.new(0.0f64, 2.0f64, 8.0f64), Vec3.zero(), 45.0f64, .Hard, false),
+    ]
+    assert match CameraSequence.new("gap", 0.0f64, Vec3.zero(), Vec3.new(1.0f64, 0.0f64, 0.0f64), move gap_shots) {
+        .Err(.TimelineGap) => true,
+        _ => false,
+    }
+
+    let overlap_shots: Vec<CameraShot> = [
+        CameraShot.static_shot("a", 0u64, 20u64, Vec3.new(0.0f64, 2.0f64, 8.0f64), Vec3.zero(), 45.0f64, .Hard, false),
+        CameraShot.static_shot("b", 15u64, 40u64, Vec3.new(0.0f64, 2.0f64, 8.0f64), Vec3.zero(), 45.0f64, .Hard, false),
+    ]
+    assert match CameraSequence.new("ov", 0.0f64, Vec3.zero(), Vec3.new(1.0f64, 0.0f64, 0.0f64), move overlap_shots) {
+        .Err(.TimelineOverlap) => true,
+        _ => false,
+    }
+
+    let nan_val = 0.0f64 / 0.0f64
+    let inf_val = 1.0f64 / 0.0f64
+    let nan_shots: Vec<CameraShot> = [
+        CameraShot.static_shot("a", 0u64, 20u64, Vec3.new(nan_val, 2.0f64, 8.0f64), Vec3.zero(), 45.0f64, .Hard, false),
+    ]
+    assert match CameraSequence.new("nan", 0.0f64, Vec3.zero(), Vec3.new(1.0f64, 0.0f64, 0.0f64), move nan_shots) {
+        .Err(.NonFiniteValue) => true,
+        _ => false,
+    }
+
+    let inf_shots: Vec<CameraShot> = [
+        CameraShot.static_shot("a", 0u64, 20u64, Vec3.new(0.0f64, 2.0f64, 8.0f64), Vec3.zero(), inf_val, .Hard, false),
+    ]
+    assert match CameraSequence.new("inf", 0.0f64, Vec3.zero(), Vec3.new(1.0f64, 0.0f64, 0.0f64), move inf_shots) {
+        .Err(.NonFiniteValue) => true,
+        _ => false,
+    }
+
+    let oob_shots: Vec<CameraShot> = [
+        CameraShot.static_shot("a", 0u64, 20u64, Vec3.new(MAX_CONTINUITY_COORD + 1.0f64, 2.0f64, 8.0f64), Vec3.zero(), 45.0f64, .Hard, false),
+    ]
+    assert match CameraSequence.new("oob", 0.0f64, Vec3.zero(), Vec3.new(1.0f64, 0.0f64, 0.0f64), move oob_shots) {
+        .Err(.OutOfBounds) => true,
+        _ => false,
+    }
+
+    assert match v2_test_smooth_seq("bad /tmp/shot.scn") {
+        .Err(.HostPathRejected) => true,
+        _ => false,
+    }
+    assert match v2_test_smooth_seq("bad C:\\data\\shot.scn") {
+        .Err(.HostPathRejected) => true,
+        _ => false,
+    }
+    assert match v2_test_smooth_seq("bad\nline") {
+        .Err(.ControlByteRejected) => true,
+        _ => false,
+    }
+    assert match v2_test_smooth_seq("bad\x7fdel") {
+        .Err(.ControlByteRejected) => true,
+        _ => false,
+    }
+
+    let .Ok(ok_seq) = v2_test_smooth_seq("ok") else { assert false; return }
+    let .Ok(ok_audit) = audit_camera_cut_continuity(ok_seq, ContinuityThresholds.default()) else { assert false; return }
+    let bad_path_audit = ContinuityAudit {
+        sequence_label: "/opt/local/file.scn",
+        ground_y: ok_audit.ground_y,
+        shot_count: ok_audit.shot_count,
+        start_frame: ok_audit.start_frame,
+        end_frame: ok_audit.end_frame,
+        total_frames: ok_audit.total_frames,
+        shots: ok_audit.shots,
+        findings: ok_audit.findings,
+        passed: ok_audit.passed,
+    }
+    assert match render_continuity_audit_json(bad_path_audit) {
+        .Err(.HostPathRejected) => true,
+        _ => false,
+    }
+
+    let .Ok(ok_seq2) = v2_test_smooth_seq("ok2") else { assert false; return }
+    let .Ok(ok_audit2) = audit_camera_cut_continuity(ok_seq2, ContinuityThresholds.default()) else { assert false; return }
+    let ctrl_audit = ContinuityAudit {
+        sequence_label: "line\tbreak",
+        ground_y: ok_audit2.ground_y,
+        shot_count: ok_audit2.shot_count,
+        start_frame: ok_audit2.start_frame,
+        end_frame: ok_audit2.end_frame,
+        total_frames: ok_audit2.total_frames,
+        shots: ok_audit2.shots,
+        findings: ok_audit2.findings,
+        passed: ok_audit2.passed,
+    }
+    assert match render_continuity_audit_json(ctrl_audit) {
+        .Err(.ControlByteRejected) => true,
+        _ => false,
+    }
+}
