@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+namespace grading_room
+
+priv fn open(w: u64, h: u64) -> Option<Studio> needs { std.sys.Fs } {
+    let files: Vec<Vec<u8>> = []
+    for name in ["IBMPlexSansCondensed-SemiBold", "Inter-Medium", "JetBrainsMono-Regular"] {
+        let data = try std.sys.Fs.read("docs/fonts/${name}.woff2")
+        if data is .Ok(d) { files.push(d.clone()) }
+    }
+    Studio.load(files, w, h, 1.0)
+}
+
+/// Bring the stage up, as the loader does.
+priv fn light_up(mut s: Studio) {
+    let _ = s.signal(1u32, "bgra8unorm")
+    let _ = s.plan_size(1.0)
+    let _ = s.take_plan()
+    let _ = s.signal(3u32, "")
+}
+
+priv fn target(s: Studio, id: u32, index: u64) -> bm_folio.Rect {
+    for t in s.board.targets() { if t.id == id && t.index == index { return t.area } }
+    bm_folio.rect(-10.0, -10.0, 0.0, 0.0)
+}
+
+/// Press at a share of a control, move and let go.
+priv fn pull(mut s: Studio, id: u32, index: u64, u: f64, v: f64, dx: f64, dy: f64) {
+    let r = target(s, id, index)
+    let (x, y) = (r.x + r.w * u, r.y + r.h * v)
+    s.pointer(1u32, x, y)
+    s.pointer(0u32, x + dx, y + dy)
+    s.pointer(2u32, x + dx, y + dy)
+}
+
+test "the shaders pass WebGPU's rules" {
+    let text = scene((480u32, 201u32), (480u32, 201u32), Vec.filled(4u64, 0u8)).text
+    let module = bnaga.lower(bnaga.wgsl.parse(text, bnaga.wgsl.Options {})?)?
+    let _ = bnaga.validate(module, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })?
+    assert HEAD + 2u64 * bm_grade.ROWS == ROWS && DOTS == 256u32 * 104u32 * 5u32
+}
+
+test "scopes put known colours where the scope library does" {
+    for c in [[0.0f64, 0.0, 0.0], [0.5f64, 0.5, 0.5], [1.0f64, 1.0, 1.0], [0.75f64, 0.0, 0.0], [0.75f64, 0.75, 0.0], [0.0f64, 0.0, 0.75], [0.62f64, 0.44, 0.33]] {
+        let (y, cb, cr) = bm_video_scopes.rgb_to_ycbcr_709(c[0].to_f32(), c[1].to_f32(), c[2].to_f32())
+        assert std.f64.abs(landing(0u64, 0.3, c).1 - y.to_f64()) < 1e-3 && landing(0u64, 0.3, c).0 == 0.3
+        let (u, v) = landing(4u64, 0.0, c)
+        assert std.f64.abs((u - 0.5) / 0.94 - cb.to_f64()) < 1e-3 && std.f64.abs((v - 0.5) / 0.94 - cr.to_f64()) < 1e-3
+        for k in 0u64..3u64 {
+            let (x, up) = landing(k + 1u64, 0.5, c)
+            assert up == c[k] && x > k.to_f64() / 3.0 && x < (k.to_f64() + 1.0) / 3.0
+        }
+    }
+}
+
+test "a wheel's handle stays where it is put, and pushes colour the way the vectorscope shows it" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        let _ = s.frame(0.0, true)
+        pull(mut s, WHEEL, 2u64, 0.5, 0.5, 20.0, -30.0)
+        let (x, y) = handle(s.grade().gain)
+        let half = target(s, WHEEL, 2u64).w * 0.5
+        assert std.f64.abs(x - 20.0 / half) < 1e-6 && std.f64.abs(y - 30.0 / half) < 1e-6
+        // Up is red. The luma of the push is zero.
+        let w = s.grade().gain
+        assert w.r > 0.0 && w.g < 0.0 && std.f64.abs(bm_grade.luma([w.r, w.g, w.b])) < 1e-9
+        s.key("r", false)
+        assert s.grade().gain == bm_grade.Wheel {}
+    }
+}
+
+test "one key shows the picture without its grade, and a saved picture keeps the grade" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        assert s.rows(0.0, 2.0)[8] == 2.0f32
+        s.against = .Version(1u64)
+        s.key("0", false)
+        let rows = s.rows(0.0, 2.0)
+        // Everything lies on the other side of the split, whose print is off.
+        assert rows[8] < 0.0f32 && rows[((HEAD + bm_grade.ROWS + 7u64) * 4u64)] == 0.0f32
+        s.capture = .Still
+        assert s.rows(0.0, 2.0)[8] == 2.0f32
+        s.capture = .None
+        s.key("s", false)
+        assert !s.plain && s.split
+    }
+}
+
+test "each shot carries its own versions" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        let _ = s.frame(0.0, true)
+        let before = s.clips[1].versions[0]
+        let _ = s.act(VERSION, 3u64)
+        s.set_dial(0u64, 0.75)
+        assert s.clips[0].grade().exposure == 2.0 && s.clips[0].versions[0].exposure != 2.0
+        s.key("ArrowDown", false)
+        assert s.now() == 1u64 && s.clips[1].versions[0] == before && s.clips[1].at == 0u64
+    }
+}
+
+test "trimming moves the cuts after it and keeps every shot long enough" {
+    let c = cut()
+    let whole = length(c)
+    assert place(c, 0u64) == (0u64, 0u64) && place(c, c[0].frames) == (1u64, 0u64) && place(c, whole + 50u64).0 == 3u64
+    c[0].trim(true, -20i64)
+    assert length(c) == whole - 20u64 && start_of(c, 1u64) == c[0].frames
+    c[0].trim(true, -1000i64)
+    assert c[0].frames == LEAST
+    let last = c[2].start + c[2].frames
+    c[2].trim(false, 1000i64)
+    assert c[2].frames == LEAST && c[2].start + c[2].frames == last
+    c[2].trim(false, -1000i64)
+    assert c[2].start == 0u64 && c[2].frames == last
+    c[2].trim(true, 9999i64)
+    assert c[2].start + c[2].frames == c[2].most
+}
+
+test "the wheels of the whole cut survive a file" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        s.set_dial(MASTER, 0.6)
+        s.turn_wheel(1u64, 0.3, -0.2)
+        s.send(1u64)
+        let .Some(d) = std.mem.replace(mut s.download, .None) else { assert false; return }
+        let want = s.clips[0].grade().cdl()
+        s.tab = 0u64
+        s.reset()
+        assert s.clips[0].grade().cdl() != want
+        assert s.take_file("all.ccc", d.data, 0u32)
+        let got = s.clips[0].grade().cdl()
+        for k in 0u64..3u64 {
+            assert std.f64.abs(got.slope[k] - want.slope[k]) < 2e-6 && std.f64.abs(got.offset[k] - want.offset[k]) < 2e-6 && std.f64.abs(got.power[k] - want.power[k]) < 2e-6
+        }
+        assert !s.take_file("not.ccc", std.bytes.of_str("hello"), 0u32) && !s.take_file("odd.png", [1u8, 2u8], 0u32)
+    }
+}
+
+test "the edit list has every shot with its times and its CDL" {
+    let c = cut()
+    let text = edl(c)
+    assert text.contains("TITLE: GRADING ROOM") && text.split("ASC_SOP").len() == 5u64 && text.split("ASC_SAT").len() == 5u64
+    // The second shot starts on the record side where the first one ends.
+    let at = bm_film_timeline.frame_to_timecode(c[0].frames, bm_film_timeline.FrameRate.fps_24()).format()
+    assert text.split("\n002 ")[1].split("\n")[0].contains(at)
+}
+
+test "somebody's picture joins the cut, and its bytes reach the stage" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        light_up(mut s)
+        let .Some(c) = bm_folio.Canvas.new(40u64, 30u64) else { assert false; return }
+        c.clear(0xff8000u32)
+        assert s.take_file("card.png", c.png(), 0u32)
+        assert s.clips.len() == 5u64 && s.now() == 4u64 && !s.playing
+        let .Some(o) = s.own else { assert false; return }
+        assert o.w == 40u64 && o.h == 30u64 && o.pixels[0] == 255u8 && o.pixels[1] == 128u8 && o.pixels[2] == 0u8
+        assert s.loan().len() == 40u64 * 30u64 * 4u64 + STILL_W * STILL_H * 4u64 && s.still_at() == 1200u64
+        // A taller picture than the frame leaves the sides empty.
+        light_up(mut s)
+        assert s.order_size() > 0u64
+        let rows = s.rows(1.0, 2.0)
+        assert rows[4] == -1.0f32 && rows[38] < 0.6f32 && rows[39] == 1.0f32
+        // The next one takes its place.
+        assert s.take_file("card.png", c.png(), 0u32) && s.clips.len() == 5u64
+    }
+}
+
+test "playing shows each finished frame, and a still frame gathers light and then rests" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        light_up(mut s)
+        for i in 0u64..40u64 {
+            let _ = s.frame(i.to_f64() / 60.0, false)
+            assert s.order_size() > 0u64
+            // The page is at most one frame behind, whatever the display's rate.
+            assert s.stage.film == s.frame_now() && s.stage.film - s.stage.held <= 1u64
+        }
+        assert s.stage.film >= 14u64
+        s.key(" ", false)
+        let frames = 0u64
+        while s.order_size() > 0u64 { frames += 1u64; assert frames < 200u64 }
+        assert frames >= ENOUGH.to_u64() - 4u64 && s.stage.held == s.frame_now()
+        if s.stage.picture is .Some(p) { assert p.plan.faults().is_empty() } else { assert false }
+        // A new grade wakes the page without tracing the shot again.
+        let turn = s.stage.turn
+        s.set_dial(0u64, 0.6)
+        assert s.order_size() > 0u64 && s.stage.turn == turn
+        assert s.signal(2u32, "lost") && s.stage.engine == .Waiting
+    }
+}
+
+test "a still keeps the frame and its grade, and a saved picture has the frame's shape" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        light_up(mut s)
+        s.set_dial(0u64, 0.6)
+        let g = s.grade()
+        let _ = s.act(GRAB, 0u64)
+        assert s.order_size() > 0u64 && s.stage.reading == .Still
+        let b = s.sheet()
+        let (w, h) = (b.w.to_u64(), b.h.to_u64())
+        s.pixels_back(w.to_u32(), h.to_u32(), Vec.filled(w * h * 4u64, 90u8))
+        assert s.stills.len() == 1u64 && s.stills[0].grade == g && s.stills[0].pixels.len() == STILL_W * STILL_H * 4u64
+        s.set_dial(0u64, 0.2)
+        let _ = s.act(TAKE, 0u64)
+        assert s.grade() == g
+        s.send(0u64)
+        assert s.sizes().1.0 == 1920u32 && s.sizes().0.0 == 1920u32
+    }
+}
+
+test "picking a colour turns the qualifier to it" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        s.qualify([0.55, 0.36, 0.30])
+        let q = s.grade().key
+        assert q.on && q.matte([0.55, 0.36, 0.30]) > 0.95 && q.matte([0.30, 0.36, 0.55]) == 0.0 && q.matte([0.4, 0.4, 0.4]) < 0.05
+    }
+}
+
+test "every control is within reach of the keyboard, on a phone too" {
+    provide { std.sys.Host } {
+        for (w, h, split) in [(1440u64, 900u64, true), (390u64, 844u64, true), (1440u64, 900u64, false), (390u64, 844u64, false)] { for panel in 0u64..6u64 {
+            let .Some(s) = open(w, h) else { assert false; return }
+            s.show_panel(panel)
+            s.split = split
+            let _ = s.frame(0.0, true)
+            let count = 0u64
+            while s.tab(false) {
+                count += 1u64
+                assert count < 60u64 && s.spoken.len > 0u64
+                let .Some((id, index)) = s.focus else { assert false; return }
+                let r = target(s, id, index)
+                assert r.w > 0.0 && r.x >= -1.0 && r.x + r.w <= w.to_f64() + 1.0 && r.y + r.h <= h.to_f64() + 1.0
+            }
+            // And every control that can be pressed can be reached.
+            let stops = s.stops()
+            for t in s.board.targets() {
+                let found = t.id == PICTURE
+                assert split || t.id != AGAINST
+                for f in stops { found = found || f == (t.id, t.index) }
+                assert found
+            }
+        } }
+    }
+}
+
+test "without WebGPU the chart is graded on the processor" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        let _ = s.signal(0u32, "")
+        assert s.frame(0.0, false)
+        assert s.soft.pixels.len() == SOFT_W * SOFT_H && !s.playing
+        // Greys rise from left to right.
+        let last = -1.0
+        for i in 0u64..12u64 {
+            let u = (0.06 + (i.to_f64() + 0.5) / 12.0 * (WIDE - 0.12)) / WIDE
+            let c = s.soft.pixels[(SOFT_H / 5u64) * SOFT_W + (u * SOFT_W.to_f64()).to_u64()]
+            assert c[1] > last
+            last = c[1]
+        }
+        s.set_dial(0u64, 0.9)
+        let _ = s.frame(0.1, false)
+        assert !s.soft.stale
+    }
+}
+
+test "nothing overlaps at common screen sizes" {
+    for (w, h) in [(1024.0f64, 640.0f64), (1280.0, 720.0), (1366.0, 768.0), (1440.0, 900.0), (1920.0, 1080.0), (2560.0, 1440.0), (390.0, 844.0), (844.0, 390.0), (360.0, 640.0)] {
+        let a = layout(w, h, 0u64)
+        assert a.picture.w > 200.0 && a.picture.x >= -0.01 && a.picture.y + a.picture.h <= a.strip.y + 0.01
+        assert a.tools.w >= 340.0 && a.tools.h >= 170.0 && a.tools.y + a.tools.h <= h + 0.01
+        for r in a.scopes { if r.w > 0.0 { assert r.w >= 100.0 && r.x + r.w <= w && (a.phone || r.x > a.tools.x + a.tools.w) } }
+    }
+}

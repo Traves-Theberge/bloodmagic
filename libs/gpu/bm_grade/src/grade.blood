@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+namespace bm_grade
+
+// One grade, in the order its parts work. Light comes in scene-linear with Rec. 709 primaries and
+// 0.18 for mid grey. Exposure and balance are gains on light. Wheels, curves and the qualifier work
+// on the ACEScct curve. The print is in print.blood.
+
+/// The ACEScct curve (S-2016-001), here on Rec. 709 primaries. Mid grey is 0.4136 and a stop is 1/17.52.
+pub const STOP: f64 = 1.0 / 17.52
+const TOE: f64 = 0.0078125
+const TOE_LOG: f64 = 0.155251141552511
+const TOE_SLOPE: f64 = 10.5402377416545
+const TOE_LIFT: f64 = 0.0729055341958355
+
+pub fn to_log(x: f64) -> f64 {
+    if x <= TOE { TOE_SLOPE * x + TOE_LIFT } else { (std.f64.log2(x) + 9.72) * STOP }
+}
+
+pub fn from_log(y: f64) -> f64 {
+    if y <= TOE_LOG { (y - TOE_LIFT) / TOE_SLOPE } else { std.f64.exp2(y * 17.52 - 9.72) }
+}
+
+pub fn luma(c: [f64; 3]) -> f64 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] }
+
+fn clamp01(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+/// Three channels of a wheel. `all` moves them together.
+@derive(Copy, Eq)
+pub struct Wheel { pub r: f64 = 0.0, pub g: f64 = 0.0, pub b: f64 = 0.0, pub all: f64 = 0.0 }
+
+fn Wheel.at(w: Wheel, k: u64) -> f64 { w.all + (if k == 0u64 { w.r } else if k == 1u64 { w.g } else { w.b }) }
+
+/// Slope, offset and power for each channel, then saturation: the ASC colour decision list.
+@derive(Copy, Eq)
+pub struct Cdl {
+    pub slope: [f64; 3] = [1.0, 1.0, 1.0]
+    pub offset: [f64; 3] = [0.0, 0.0, 0.0]
+    pub power: [f64; 3] = [1.0, 1.0, 1.0]
+    pub saturation: f64 = 1.0
+}
+
+pub fn Cdl.apply(c: Cdl, x: [f64; 3]) -> [f64; 3] {
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3u64 { v[k] = std.f64.pow(clamp01(x[k] * c.slope[k] + c.offset[k]), c.power[k]) }
+    let y = luma(v)
+    for k in 0u64..3u64 { v[k] = clamp01(y + c.saturation * (v[k] - y)) }
+    v
+}
+
+/// Chooses colours by hue, chroma and brightness, and changes only those.
+@derive(Copy, Eq)
+pub struct Qualifier {
+    pub on: bool = false
+    /// Middle of the hue range in turns, from red through green, and half its width.
+    pub hue: f64 = 0.08
+    pub width: f64 = 0.10
+    /// Least chroma, and the range of brightness on the log curve.
+    pub chroma: f64 = 0.03
+    pub low: f64 = 0.0
+    pub high: f64 = 1.0
+    pub soft: f64 = 0.35
+    /// What happens inside: turn the hue, scale the chroma, and stops of light.
+    pub turn: f64 = 0.0
+    pub saturation: f64 = 1.0
+    pub stops: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Grade {
+    /// Stops.
+    pub exposure: f64 = 0.0
+    /// Warmer above zero, and greener below or more magenta above. In stops between the channels.
+    pub warmth: f64 = 0.0
+    pub tint: f64 = 0.0
+    pub lift: Wheel = Wheel {}
+    pub gamma: Wheel = Wheel {}
+    pub gain: Wheel = Wheel {}
+    pub saturation: f64 = 1.0
+    /// All channels, then red, green and blue.
+    pub curves: [Curve; 4] = [Curve {}, Curve {}, Curve {}, Curve {}]
+    pub key: Qualifier = Qualifier {}
+    pub print: Print = Print {}
+}
+
+pub fn Grade.new() -> Grade { Grade {} }
+
+/// Gains of exposure and balance. Mid grey keeps its luma while the balance moves.
+pub fn Grade.gains(g: Grade) -> [f64; 3] {
+    let v = [std.f64.exp2(0.5 * g.warmth + 0.25 * g.tint), std.f64.exp2(-0.5 * g.tint), std.f64.exp2(-0.5 * g.warmth + 0.25 * g.tint)]
+    let k = std.f64.exp2(g.exposure) / luma(v)
+    [v[0] * k, v[1] * k, v[2] * k]
+}
+
+/// The wheels as a CDL, without loss: `y = (x gain + lift (1 - x)) ^ (1 / gamma)`.
+pub fn Grade.cdl(g: Grade) -> Cdl {
+    let c = Cdl { saturation: g.saturation }
+    for k in 0u64..3u64 {
+        let lift = 0.2 * g.lift.at(k)
+        c.slope[k] = std.f64.max(1.0 + 0.5 * g.gain.at(k) - lift, 0.0)
+        c.offset[k] = lift
+        c.power[k] = std.f64.exp2(-g.gamma.at(k))
+    }
+    c
+}
+
+/// Hue in turns and chroma of a colour on the log curve, from its Rec. 709 colour differences.
+fn hue_of(c: [f64; 3]) -> (f64, f64, f64) {
+    let y = luma(c)
+    let cb = (c[2] - y) / 1.8556
+    let cr = (c[0] - y) / 1.5748
+    let turn = std.f64.atan2(cb, cr) / std.f64.TAU
+    (turn, std.f64.hypot(cb, cr), y)
+}
+
+/// Red in the qualifier's own measure is a little below zero. This puts hue 0 on red.
+const RED: f64 = -0.0359
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 { let t = clamp01((x - a) / (b - a)); t * t * (3.0 - 2.0 * t) }
+
+/// How much of the qualifier applies to a colour on the log curve, from 0 to 1.
+pub fn Qualifier.matte(q: Qualifier, c: [f64; 3]) -> f64 {
+    if !q.on { return 0.0 }
+    let (turn, chroma, y) = hue_of(c)
+    // Turns run from red through blue here, and the control from red through green.
+    let away = RED - turn - q.hue
+    away = std.f64.abs(away - (away + 0.5).floor())
+    let edge = 0.004 + 0.12 * q.soft
+    let hue = if q.width >= 0.5 { 1.0 } else { 1.0 - smooth(q.width, q.width + edge, away) }
+    let much = smooth(q.chroma - 0.25 * edge, q.chroma + 0.25 * edge, chroma)
+    let bright = smooth(q.low - edge, q.low + 1e-4, y) * (1.0 - smooth(q.high - 1e-4, q.high + edge, y))
+    hue * much * bright
+}
+
+/// Choose a colour on the log curve and what is close to it.
+pub fn Qualifier.aim(mut q: Qualifier, c: [f64; 3]) {
+    let (turn, chroma, y) = hue_of(c)
+    let hue = RED - turn
+    q.on = true
+    q.hue = hue - hue.floor()
+    q.width = if chroma < 0.004 { 0.5 } else { 0.06 }
+    q.chroma = std.f64.min(0.45 * chroma, 0.2)
+    q.low = std.f64.max(y - 0.16, 0.0)
+    q.high = std.f64.min(y + 0.16, 1.0)
+}
+
+fn Qualifier.change(q: Qualifier, c: [f64; 3]) -> [f64; 3] {
+    let m = q.matte(c)
+    if m <= 0.0 { return c }
+    let y = luma(c)
+    let (cb, cr) = ((c[2] - y) / 1.8556, (c[0] - y) / 1.5748)
+    let a = -q.turn * std.f64.TAU
+    let (s, k) = (std.f64.sin(a), std.f64.cos(a))
+    let (u, v) = (q.saturation * (k * cb + s * cr), q.saturation * (k * cr - s * cb))
+    let lit = y + q.stops * STOP
+    let to = [lit + 1.5748 * v, lit - 0.1873242729 * u - 0.4681242729 * v, lit + 1.8556 * u]
+    [c[0] + m * (to[0] - c[0]), c[1] + m * (to[1] - c[1]), c[2] + m * (to[2] - c[2])]
+}
+
+/// The colour before the print, on the log curve.
+pub fn Grade.colour(g: Grade, t: Tables, light: [f64; 3]) -> [f64; 3] {
+    let k = g.gains()
+    let v = g.cdl().apply([to_log(light[0] * k[0]), to_log(light[1] * k[1]), to_log(light[2] * k[2])])
+    g.key.change([t.look(0u64, v[0]), t.look(1u64, v[1]), t.look(2u64, v[2])])
+}
+
+/// From scene light to light on the screen, without what needs neighbours: halation, grain and weave.
+pub fn Grade.apply(g: Grade, t: Tables, light: [f64; 3]) -> [f64; 3] {
+    let v = g.colour(t, light)
+    let e = [std.f64.max(from_log(v[0]), 0.0), std.f64.max(from_log(v[1]), 0.0), std.f64.max(from_log(v[2]), 0.0)]
+    if g.print.on { g.print.project(g.print.negative(e)) } else { [plain(e[0]), plain(e[1]), plain(e[2])] }
+}
+
+/// Without a print: light as it is, with a shoulder that reaches white 19 times above mid grey.
+fn plain(x: f64) -> f64 { clamp01(x * (1.0 + x / 36.0) / (1.0 + x) * 1.18) }
+
+/// Rows of four floats for the shader, in the order of `WGSL_GRADE`. 16 rows, then the curves.
+pub const ROWS: u64 = 272u64
+
+pub fn Grade.rows(g: Grade, t: Tables) -> Vec<f32> {
+    let k = g.gains()
+    let c = g.cdl()
+    let q = g.key
+    let p = g.print
+    let out: Vec<f32> = Vec.with_capacity(ROWS * 4u64)
+    let print = p.rows()
+    let head: [f64; 32] = [
+        k[0], k[1], k[2], c.saturation,
+        c.slope[0], c.slope[1], c.slope[2], 0.0,
+        c.offset[0], c.offset[1], c.offset[2], 0.0,
+        c.power[0], c.power[1], c.power[2], 0.0,
+        if q.on { 1.0 } else { 0.0 }, q.hue, q.width, q.soft,
+        q.chroma, q.low, q.high, 0.0,
+        std.f64.sin(-q.turn * std.f64.TAU), std.f64.cos(-q.turn * std.f64.TAU), q.saturation, q.stops * STOP,
+        if p.on { 1.0 } else { 0.0 }, p.halation, p.grain, p.weave,
+    ]
+    for v in head { out.push(v.to_f32()) }
+    for v in print { out.push(v.to_f32()) }
+    while out.len() < 64u64 { out.push(0.0f32) }
+    for i in 0u64..TABLE {
+        for k in 0u64..3u64 { out.push(t.values[k * TABLE + i].to_f32()) }
+        out.push(0.0f32)
+    }
+    move out
+}

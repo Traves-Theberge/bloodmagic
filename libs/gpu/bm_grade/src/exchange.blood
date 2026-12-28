@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT
+namespace bm_grade
+
+// What other programs read: the ASC CDL as XML and as edit-list notes, and the whole look as a cube.
+
+/// A CDL with the name of its shot.
+pub struct Correction { pub id: str, pub cdl: Cdl }
+
+fn six(x: f64) -> str {
+    let k = (x * 1000000.0).round()
+    let n = std.f64.abs(k).to_u64()
+    let part = "${n % 1000000u64}"
+    let zeros = ""
+    for _ in part.len()..6u64 { zeros.push("0") }
+    "${if k < 0.0 { "-" } else { "" }}${n / 1000000u64}.${zeros}${part}"
+}
+
+fn three(v: [f64; 3]) -> str { "${six(v[0])} ${six(v[1])} ${six(v[2])}" }
+
+/// An ASC ColorCorrectionCollection (`.ccc`). `note` says what else belongs to the grade.
+pub fn write_ccc(list: [Correction], note: str = "") -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ColorCorrectionCollection xmlns=\"urn:ASC:CDL:v1.2\">\n"
+    out.push("  <InputDescription>ACEScct curve on Rec. 709 primaries</InputDescription>\n")
+    if !note.is_empty() { out.push("  <Description>${escape(note)}</Description>\n") }
+    for c in list {
+        out.push("  <ColorCorrection id=\"${escape(c.id)}\">\n    <SOPNode>\n")
+        out.push("      <Slope>${three(c.cdl.slope)}</Slope>\n      <Offset>${three(c.cdl.offset)}</Offset>\n      <Power>${three(c.cdl.power)}</Power>\n")
+        out.push("    </SOPNode>\n    <SatNode>\n      <Saturation>${six(c.cdl.saturation)}</Saturation>\n    </SatNode>\n  </ColorCorrection>\n")
+    }
+    out.push("</ColorCorrectionCollection>\n")
+    out
+}
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+fn unescape(s: str) -> str { s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&") }
+
+/// The text of the first element called `name`.
+fn element(s: str, name: str) -> Option<str> {
+    let parts = s.split("<${name}>")
+    if parts.len() < 2u64 { return .None }
+    let ends = parts[1].split("</${name}>")
+    if ends.len() < 2u64 { return .None }
+    .Some(ends[0].trim().clone())
+}
+
+fn numbers(s: str) -> Option<[f64; 3]> {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let n = 0u64
+    for w in s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if w.is_empty() { continue }
+        let x = try { std.num.parse_f64(w)? } catch { _ => return .None }
+        if n >= 3u64 || !std.f64.is_finite(x) { return .None }
+        out[n] = x
+        n += 1u64
+    }
+    if n == 3u64 { .Some(out) } else { .None }
+}
+
+/// Every ColorCorrection of a `.cdl`, `.cc` or `.ccc` file. A part that is missing keeps its neutral value.
+/// None when the file holds none, or one with numbers the ASC does not allow.
+pub fn read_ccc(text: str) -> Option<Vec<Correction>> {
+    let out: Vec<Correction> = []
+    let parts = text.split("<ColorCorrection ")
+    for i in 1u64..parts.len() {
+        let one = parts[i].split("</ColorCorrection>")[0]
+        let named = one.split("id=\"")
+        let id = if named.len() > 1u64 { unescape(named[1].split("\"")[0]) } else { "" }
+        let c = Cdl {}
+        if element(one, "Slope") is .Some(s) { let .Some(v) = numbers(s) else { return .None }; c.slope = v }
+        if element(one, "Offset") is .Some(s) { let .Some(v) = numbers(s) else { return .None }; c.offset = v }
+        if element(one, "Power") is .Some(s) { let .Some(v) = numbers(s) else { return .None }; c.power = v }
+        if element(one, "Saturation") is .Some(s) { c.saturation = try { std.num.parse_f64(s)? } catch { _ => return .None } }
+        for k in 0u64..3u64 { if c.slope[k] < 0.0 || c.power[k] <= 0.0 { return .None } }
+        if !(c.saturation >= 0.0) { return .None }
+        out.push(Correction { id, cdl: c })
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// Set the wheels and the saturation from a CDL. The wheels hold any CDL exactly.
+pub fn Grade.take(mut g: Grade, c: Cdl) {
+    for k in 0u64..3u64 {
+        let lift = c.offset[k] / 0.2
+        let gain = (c.slope[k] + c.offset[k] - 1.0) / 0.5
+        let gamma = -std.f64.log2(c.power[k])
+        match k {
+            0u64 => { g.lift.r = lift; g.gain.r = gain; g.gamma.r = gamma }
+            1u64 => { g.lift.g = lift; g.gain.g = gain; g.gamma.g = gamma }
+            _ => { g.lift.b = lift; g.gain.b = gain; g.gamma.b = gamma }
+        }
+    }
+    for w in [0u64, 1u64, 2u64] {
+        let v = if w == 0u64 { g.lift } else if w == 1u64 { g.gamma } else { g.gain }
+        let mean = (v.r + v.g + v.b) / 3.0
+        let to = Wheel { r: v.r - mean, g: v.g - mean, b: v.b - mean, all: mean }
+        if w == 0u64 { g.lift = to } else if w == 1u64 { g.gamma = to } else { g.gain = to }
+    }
+    g.saturation = c.saturation
+}
+
+/// The two notes an edit list carries for a CDL.
+pub fn Cdl.edl(c: Cdl) -> str {
+    "* ASC_SOP (${three(c.slope)})(${three(c.offset)})(${three(c.power)})\n* ASC_SAT ${six(c.saturation)}\n"
+}
+
+/// sRGB code value of light on the screen.
+pub fn to_screen(x: f64) -> f64 { if x <= 0.0031308 { 12.92 * std.f64.max(x, 0.0) } else { 1.055 * std.f64.pow(std.f64.min(x, 1.0), 1.0 / 2.4) - 0.055 } }
+
+/// The whole look for other programs: the ACEScct curve in, sRGB code values out. Halation, grain and
+/// weave are not in it, because a cube sees one pixel at a time.
+pub fn Grade.cube(g: Grade, size: u64, title: str) -> bm_color_lut.Lut3D {
+    let t = g.tables()
+    let lut = bm_color_lut.Lut3D.new(size)
+    lut.title = title.clone()
+    let n = lut.size
+    let to = (n - 1u64).to_f64()
+    for b in 0u64..n { for y in 0u64..n { for r in 0u64..n {
+        let c = g.apply(t, [from_log(r.to_f64() / to), from_log(y.to_f64() / to), from_log(b.to_f64() / to)])
+        lut.set_rgb(r, y, b, color.Rgb.new(to_screen(c[0]).to_f32(), to_screen(c[1]).to_f32(), to_screen(c[2]).to_f32()))
+    } } }
+    move lut
+}

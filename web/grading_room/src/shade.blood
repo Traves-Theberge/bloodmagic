@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT
+namespace grading_room
+
+// From footage to screen. The passes follow the light: the shot gathers in the camera's frame, a
+// finished frame is held while the next one gathers, bright light spreads in the film's base, then
+// the grade, the negative with its grain, the printer and the print. The scopes read the result.
+
+const COMMON: str = """
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@group(0) @binding(1) var<storage, read> rows: array<vec4<f32>>;
+
+// Which of the two grades is in use. The second belongs to the other side of the split.
+var<private> side: u32 = 0u;
+fn bm_grade_row(i: u32) -> vec4<f32> { return rows[16u + side * 272u + i]; }
+
+@vertex
+fn vs_quad(@builtin(vertex_index) i: u32) -> VsOut {
+  var out: VsOut;
+  let x = f32((i << 1u) & 2u);
+  let y = f32(i & 2u);
+  out.uv = vec2<f32>(x, 1.0 - y);
+  out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+  return out;
+}
+
+fn hash3(p: vec3<u32>) -> vec3<f32> {
+  var v = p * 1664525u + 1013904223u;
+  v.x = v.x + v.y * v.z; v.y = v.y + v.z * v.x; v.z = v.z + v.x * v.y;
+  v = v ^ (v >> vec3<u32>(16u));
+  v.x = v.x + v.y * v.z; v.y = v.y + v.z * v.x; v.z = v.z + v.x * v.y;
+  return vec3<f32>(v & vec3<u32>(0xffffffu)) / 16777216.0;
+}
+"""
+
+const PIPE: str = """
+@group(0) @binding(2) var near_tex: texture_2d<f32>;
+@group(0) @binding(3) var wide_tex: texture_2d<f32>;
+@group(0) @binding(4) var flat_smp: sampler;
+@group(0) @binding(5) var<storage, read> loan: array<u32>;
+
+fn unpacked(v: u32) -> vec3<f32> {
+  let c = vec3<f32>(f32(v & 255u), f32((v >> 8u) & 255u), f32((v >> 16u) & 255u)) / 255.0;
+  return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+// A picture the page holds as bytes. `size` is its width and height, `start` its first texel.
+fn lent(uv: vec2<f32>, size: vec2<f32>, start: u32) -> vec3<f32> {
+  let p = clamp(uv * size - 0.5, vec2<f32>(0.0), size - 1.001);
+  let i = floor(p);
+  let k = p - i;
+  let w = u32(size.x);
+  let at = start + u32(i.y) * w + u32(i.x);
+  let right = select(0u, 1u, i.x + 1.0 < size.x);
+  let down = select(0u, w, i.y + 1.0 < size.y);
+  return mix(mix(unpacked(loan[at]), unpacked(loan[at + right]), k.x), mix(unpacked(loan[at + down]), unpacked(loan[at + down + right]), k.x), k.y);
+}
+
+@fragment
+fn fs_shot(in: VsOut) -> @location(0) vec4<f32> {
+  let at = vec2<i32>(in.pos.xy);
+  let size = rows[0].xy;
+  let shot = i32(rows[1].x);
+  let before = textureLoad(near_tex, at, 0).rgb;
+  if (rows[0].w <= 0.0) { return vec4<f32>(before, 1.0); }
+  var sum = vec3<f32>(0.0);
+  if (shot < 0) {
+    let at = (in.uv - 0.5) / rows[9].zw + 0.5;
+    if (all(abs(at - 0.5) <= vec2<f32>(0.5))) { sum = lent(at, rows[7].xy, u32(rows[1].y)); }
+  }
+  else {
+    let count = u32(rows[1].w);
+    let turn = hash3(vec3<u32>(vec2<u32>(at), 3u));
+    for (var i = 0u; i < count; i = i + 1u) {
+      let n = f32(u32(rows[0].z) * count + i + 1u);
+      let a = fract(vec4<f32>(turn, turn.x + turn.y) + n * vec4<f32>(0.7548777, 0.5698403, 0.8191725, 0.6710436));
+      let b = hash3(vec3<u32>(vec2<u32>(at), u32(n) + 17u));
+      let p = (in.pos.xy + a.zw - 0.5) / size;
+      let uv = vec2<f32>((p.x - 0.5) * size.x / size.y, 0.5 - p.y);
+      let time = rows[1].y + rows[1].z * fract(turn.z + n * 0.618034);
+      // Glass is dimmer towards the corners.
+      let fall = 1.0 - 0.20 * dot(uv, uv);
+      sum += held(shot_light(uv, shot, time, a, b) * fall, 90.0);
+    }
+    sum = sum / f32(count);
+  }
+  return vec4<f32>(mix(before, sum, rows[0].w), 1.0);
+}
+
+// `near_tex` is the frame that gathers, or the one before it while the film runs.
+@fragment
+fn fs_hold(in: VsOut) -> @location(0) vec4<f32> {
+  let at = vec2<i32>(in.pos.xy);
+  if (rows[2].w > 0.5) { return textureLoad(near_tex, at, 0); }
+  return textureLoad(wide_tex, at, 0);
+}
+@fragment
+fn fs_hold_last(in: VsOut) -> @location(0) vec4<f32> {
+  if (rows[2].w < 1.5) { discard; }
+  return textureLoad(near_tex, vec2<i32>(in.pos.xy), 0);
+}
+
+fn chosen(uv: vec2<f32>) -> u32 { return select(0u, 1u, uv.x > rows[2].x && rows[8].z < 0.5); }
+
+// Light bright enough to reach the back of the film and return.
+@fragment
+fn fs_spark(in: VsOut) -> @location(0) vec4<f32> {
+  side = chosen(in.uv);
+  var sum = vec3<f32>(0.0);
+  let px = 1.0 / rows[0].xy;
+  for (var i = 0; i < 4; i = i + 1) {
+    let off = (vec2<f32>(f32(i & 1), f32(i >> 1u)) * 2.0 - 1.0) * px;
+    let c = max(bm_grade_from_log(bm_grade_colour(textureSampleLevel(near_tex, flat_smp, in.uv + off, 0.0).rgb)), vec3<f32>(0.0));
+    let y = bm_grade_luma(c);
+    sum += min(c * smoothstep(0.35, 1.6, y), vec3<f32>(24.0));
+  }
+  return vec4<f32>(sum * 0.25, 1.0);
+}
+fn spread(uv: vec2<f32>, along: vec2<f32>) -> vec4<f32> {
+  var sum = vec3<f32>(0.0);
+  var all = 0.0;
+  for (var i = -9; i <= 9; i = i + 1) {
+    let k = f32(i) / 9.0;
+    // A tight core on long skirts.
+    let w = exp(-10.0 * k * k) + 0.16 * exp(-2.4 * k * k);
+    sum += w * textureSampleLevel(near_tex, flat_smp, uv + along * k, 0.0).rgb;
+    all += w;
+  }
+  return vec4<f32>(sum / all, 1.0);
+}
+@fragment
+fn fs_spread_x(in: VsOut) -> @location(0) vec4<f32> { return spread(in.uv, vec2<f32>(0.036 * rows[0].y / rows[0].x, 0.0)); }
+@fragment
+fn fs_spread_y(in: VsOut) -> @location(0) vec4<f32> { return spread(in.uv, vec2<f32>(0.0, 0.036)); }
+
+// Smooth noise about as fine as the grain of a small camera negative. Mean 0, deviation near 1.
+fn clump(p: vec2<f32>, layer: u32) -> f32 {
+  let i = floor(p);
+  let f = p - i;
+  let u = f * f * (3.0 - 2.0 * f);
+  let n = u32(rows[2].z);
+  let q = vec2<u32>(i + 64.0);
+  let a = hash3(vec3<u32>(q, n * 3u + layer)).x;
+  let b = hash3(vec3<u32>(q + vec2<u32>(1u, 0u), n * 3u + layer)).x;
+  let c = hash3(vec3<u32>(q + vec2<u32>(0u, 1u), n * 3u + layer)).x;
+  let d = hash3(vec3<u32>(q + vec2<u32>(1u, 1u), n * 3u + layer)).x;
+  return (mix(mix(a, b, u.x), mix(c, d, u.x), u.y) - 0.5) * 4.6;
+}
+fn grains(p: vec2<f32>) -> vec3<f32> {
+  let all = 0.62 * clump(p, 0u) + 0.62 * clump(p * 1.83 + 11.0, 1u);
+  let own = vec3<f32>(clump(p * 1.21 + 3.0, 2u), clump(p * 1.27 + 23.0, 2u), clump(p * 0.83 + 41.0, 2u));
+  return 0.80 * all + vec3<f32>(0.42, 0.36, 0.62) * own;
+}
+
+@fragment
+fn fs_grade(in: VsOut) -> @location(0) vec4<f32> {
+  side = chosen(in.uv);
+  let film = bm_grade_row(7u);
+  // The gate holds each frame in a slightly different place.
+  let n = u32(rows[2].z);
+  let jump = (hash3(vec3<u32>(n, 5u, 9u)).xy + hash3(vec3<u32>(n / 3u, 7u, 2u)).xy - 1.0) * vec2<f32>(0.0011, 0.0021) * film.w * film.x;
+  let uv = clamp((in.uv - 0.5) * (1.0 - 0.004 * film.w * film.x) + 0.5 + jump, vec2<f32>(0.0), vec2<f32>(1.0));
+  let light = textureSampleLevel(near_tex, flat_smp, uv, 0.0).rgb;
+  let c = bm_grade_colour(light);
+  let matte = bm_grade_matte(bm_grade_primary(light));
+  if (rows[2].y > 0.5 && side == 0u) { return vec4<f32>(vec3<f32>(matte * matte) + vec3<f32>(0.003), matte); }
+  var e = max(bm_grade_from_log(c), vec3<f32>(0.0));
+  if (film.x < 0.5) { return vec4<f32>(bm_grade_plain(e), matte); }
+  // Halation: light goes through the emulsion, bounces off the back and reaches the red layer first.
+  e += textureSampleLevel(wide_tex, flat_smp, uv, 0.0).rgb * vec3<f32>(0.42, 0.105, 0.016) * film.y;
+  let clear = bm_grade_row(9u).x;
+  var d = bm_grade_negative(e);
+  let g = grains(uv * vec2<f32>(rows[0].x / rows[0].y, 1.0) * 430.0);
+  d += g * film.z * 0.052 * sqrt(max(d - clear, vec3<f32>(0.0)) + 0.05);
+  return vec4<f32>(bm_grade_print(max(d, vec3<f32>(clear - 0.05))), matte);
+}
+
+// ---- Scopes: one point for each sample of the finished picture, added up.
+
+const GRID: vec2<u32> = vec2<u32>(256u, 104u);
+
+struct Dot { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) ink: vec3<f32>, @location(1) @interpolate(flat) box: vec4<f32> };
+
+fn coded(c: vec3<f32>) -> vec3<f32> { return select(1.055 * pow(max(c, vec3<f32>(1.0e-6)), vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308)); }
+
+@vertex
+fn vs_scope(@builtin(vertex_index) corner: u32, @builtin(instance_index) id: u32) -> Dot {
+  let kind = id / (GRID.x * GRID.y);
+  let i = id % (GRID.x * GRID.y);
+  let cell = vec2<u32>(i % GRID.x, i / GRID.x);
+  let uv = 0.5 + ((vec2<f32>(cell) + 0.5) / vec2<f32>(GRID) - 0.5) * rows[9].zw;
+  let size = vec2<f32>(textureDimensions(near_tex));
+  let c = coded(clamp(textureLoad(near_tex, vec2<i32>(uv * size), 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+  let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  // Three squares side by side: waveform, parade and vectorscope.
+  let across = (f32(cell.x) + 0.5) / f32(GRID.x);
+  var p = vec2<f32>(across, y);
+  var ink = vec3<f32>(0.50, 0.62, 0.60);
+  if (kind >= 1u && kind <= 3u) {
+    let k = kind - 1u;
+    p = vec2<f32>(1.0 + (f32(k) + 0.03 + 0.94 * across) / 3.0, select(select(c.z, c.y, k == 1u), c.x, k == 0u));
+    ink = select(select(vec3<f32>(0.28, 0.46, 1.0), vec3<f32>(0.22, 0.78, 0.38), k == 1u), vec3<f32>(1.0, 0.28, 0.20), k == 0u) * 0.95;
+  }
+  if (kind == 4u) {
+    let v = vec2<f32>((c.z - y) / 1.8556, (c.x - y) / 1.5748);
+    p = vec2<f32>(2.5, 0.5) + v * 0.94;
+    ink = mix(vec3<f32>(0.5), c / max(max(c.x, c.y), max(c.z, 0.05)), 0.6);
+  }
+  let layer = vec2<f32>(768.0, 256.0);
+  let q = vec2<f32>(p.x * 256.0, 6.0 + p.y * 244.0);
+  let o = vec2<f32>(f32((0x1cu >> corner) & 1u), f32((0x32u >> corner) & 1u)) * 1.5 - 0.75;
+  var out: Dot;
+  out.pos = vec4<f32>((q + o) / layer * 2.0 - 1.0, 0.0, 1.0);
+  out.ink = ink * select(0.115, 0.035, kind == 4u);
+  let left = f32(select(select(1u, 2u, kind == 4u), 0u, kind == 0u)) * 256.0;
+  out.box = vec4<f32>(left, left + 256.0, 0.0, 0.0);
+  return out;
+}
+@fragment
+fn fs_scope(in: Dot) -> @location(0) vec4<f32> {
+  if (in.pos.x < in.box.x || in.pos.x > in.box.y) { discard; }
+  return vec4<f32>(in.ink, 1.0);
+}
+
+// The colour under the pointer after wheels and curves, in the first pixel of the scopes' layer.
+@vertex
+fn vs_probe(@builtin(vertex_index) corner: u32) -> VsOut {
+  var out: VsOut;
+  let o = vec2<f32>(f32((0x1cu >> corner) & 1u), f32((0x32u >> corner) & 1u));
+  out.pos = vec4<f32>(o.x * 2.0 / 768.0 - 1.0, 1.0 - o.y * 2.0 / 256.0, 0.0, 1.0);
+  out.uv = rows[9].xy;
+  return out;
+}
+@fragment
+fn fs_probe(in: VsOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(bm_grade_primary(textureSampleLevel(near_tex, flat_smp, rows[9].xy, 0.0).rgb), 1.0);
+}
+
+// ---- The page: the picture, a still beside it, and the scopes in their places.
+
+fn within(p: vec2<f32>, r: vec4<f32>) -> bool { return p.x >= r.x && p.y >= r.y && p.x < r.z && p.y < r.w; }
+
+@fragment
+fn fs_page(in: VsOut) -> @location(0) vec4<f32> {
+  let p = in.pos.xy;
+  // The first pixel carries the colour under the pointer, before the qualifier, to the page.
+  if (p.x < 1.0 && p.y < 1.0 && rows[9].x >= 0.0) {
+    let c = clamp(textureLoad(wide_tex, vec2<i32>(0, 0), 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(c, 1.0);
+  }
+  let r = rows[3];
+  if (within(p, r)) {
+    let uv = (p - r.xy) / (r.zw - r.xy);
+    var c = textureSampleLevel(near_tex, flat_smp, uv, 0.0).rgb;
+    if (rows[8].z > 0.5 && uv.x > rows[2].x) { c = lent(uv, rows[8].xy, u32(rows[8].w)); }
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+  }
+  for (var i = 0u; i < 3u; i = i + 1u) {
+    let b = rows[4u + i];
+    if (within(p, b)) {
+      let uv = (p - b.xy) / (b.zw - b.xy);
+      let v = textureSampleLevel(wide_tex, flat_smp, vec2<f32>((f32(i) + clamp(uv.x, 0.003, 0.997)) / 3.0, max(uv.y, 0.012)), 0.0).rgb;
+      return vec4<f32>(1.0 - exp(-v * 1.25), 1.0);
+    }
+  }
+  return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+"""

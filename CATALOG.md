@@ -1,6 +1,6 @@
 # Package catalog
 
-458 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+459 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -411,7 +411,7 @@
 
 ## Graphics
 
-76 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+77 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -461,6 +461,7 @@
 | [`bm_procedural_tex`](libs/gpu/bm_procedural_tex/) | Experimental | Procedural texture baker |
 | [`bm_looks`](libs/gpu/bm_looks/) | Experimental | HDR, ASCII, dither, CRT and LED looks |
 | [`bm_postfx`](libs/gpu/bm_postfx/) | Experimental | Bloom, tone mapping, grading and film effects |
+| [`bm_grade`](libs/gpu/bm_grade/) | Experimental | A colour grade from scene light to a film print, with its shader and CDL files |
 | [`bm_color_lut`](libs/gpu/bm_color_lut/) | Experimental | Color lookup tables and CDL grading |
 | [`bm_compositor_nodes`](libs/gpu/bm_compositor_nodes/) | Experimental | Node compositor with keying and mattes |
 | [`bm_video_surface`](libs/gpu/bm_video_surface/) | Core | Video color conversion and multiview |
