@@ -1,0 +1,80 @@
+namespace umbra_wasm
+
+// The loader calls start once. A direct Cassini link waits for its WAV
+// before building a deck, avoiding the cost of synthesizing a 96 s score
+// it will never play. Hold the fonts and the most recent viewport meanwhile.
+struct Page {
+    studio:Option<bm_umbra.Studio>=.None
+    inputs:Vec<Vec<u8>>=[]
+    query:str=""
+    width:u64=0
+    height:u64=0
+    density:f64=1.0
+    hidden:bool=false
+}
+
+fn Page.build(mut page:Page) -> bool {
+    let .Ok(app)=try bm_umbra.Studio.load(page.inputs,page.width,page.height,page.density,page.query) else {return false}
+    page.inputs=[]
+    if page.hidden {app.hidden()}
+    page.studio=.Some(move app)
+    true
+}
+
+fn Page.cassini(page:Page) -> bool {
+    page.inputs.len()==4 && page.inputs[3].is_empty() && bm_umbra.Entry.parse(page.query).source==.Cassini
+}
+
+fn Page.receive(mut page:Page,data:[u8]) -> bool {
+    if !page.cassini() {return false}
+    if !data.is_empty() && data.len()<=bm_umbra.MAX_BYTES.to_u64() {
+        page.inputs[3]=data.to_vec()
+        if page.build() {return true}
+        page.inputs[3]=[]
+    }
+    page.query="?still=1"
+    if page.build() {
+        if std.mem.replace(mut page.studio,.None) is .Some(app) {
+            let _=app.reject("Cassini is unavailable. Choose it again to retry.")
+            page.studio=.Some(move app)
+        }
+    }
+    false
+}
+
+/// Keep the same typed handle while the page waits for its first recording.
+/// Return a successful take to put_studio before calling any other entry.
+pub fn take_studio(id:u64) -> Option<bm_umbra.Studio> {
+    let .Some(page)=std.hot.try_box_take<Page>(id) else {return .None}
+    if page.studio.is_none() {
+        std.hot.box_put(id,move page)
+        return .None
+    }
+    std.mem.replace(mut page.studio,.None)
+}
+
+pub fn put_studio(id:u64,move app:bm_umbra.Studio) {
+    std.hot.box_put(id,Page {studio:.Some(move app)})
+}
+
+@export("want_files")
+pub fn want_files(id:u64) -> u32 {
+    let .Some(page)=std.hot.try_box_take<Page>(id) else {return 0}
+    let mask=if page.studio is .Some(app) {app.want_files()} else if page.cassini() {8u32} else {0u32}
+    std.hot.box_put(id,move page)
+    mask
+}
+
+@export("supply")
+pub fn supply(id:u64,index:u32,data:[u8]) -> bool {
+    if index!=3u32 {return false}
+    let .Some(page)=std.hot.try_box_take<Page>(id) else {return false}
+    if std.mem.replace(mut page.studio,.None) is .Some(app) {
+        let accepted=app.supply(index,data)
+        put_studio(id,move app)
+        return accepted
+    }
+    let ok=page.receive(data)
+    std.hot.box_put(id,move page)
+    ok
+}
