@@ -5423,4 +5423,417 @@ fragment float4 panel_rotary_knob_fs(
     }
     return panel_finish_color(col, params);
 }
+
+struct UiSpectrumBars {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    uint band_offset;
+    uint band_count;
+    uint led_rows;
+    float band_gap;
+    float warn_threshold;
+    float clip_threshold;
+    uint low_rgba;
+    uint mid_rgba;
+    uint high_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+struct UiVuMeterBridge {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    float rms_l;
+    float rms_r;
+    float peak_l;
+    float peak_r;
+    float warn_threshold;
+    float clip_threshold;
+    uint low_rgba;
+    uint mid_rgba;
+    uint high_rgba;
+    uint flags;
+    uint clip_x;
+    uint clip_y;
+};
+
+static_assert(sizeof(UiSpectrumBars) == 64, "UiSpectrumBars size mismatch");
+static_assert(sizeof(UiVuMeterBridge) == 64, "UiVuMeterBridge size mismatch");
+
+constant uint SPECTRUM_FLAG_GRID = 1u;
+constant uint SPECTRUM_FLAG_PEAK_HOLD = 2u;
+constant uint SPECTRUM_FLAG_REFLECTION = 4u;
+constant uint SPECTRUM_FLAG_CONTINUOUS = 8u;
+constant uint SPECTRUM_FLAG_CLIP = 16u;
+
+constant uint VU_FLAG_VERTICAL = 1u;
+constant uint VU_FLAG_CLIP_L = 2u;
+constant uint VU_FLAG_CLIP_R = 4u;
+constant uint VU_FLAG_BALLISTIC_HOLD = 8u;
+constant uint VU_FLAG_GRID = 16u;
+constant uint VU_FLAG_CLIP = 32u;
+
+static inline float3 panel_meter_zone_rgb(
+    float u,
+    float warn_t,
+    float clip_t,
+    uint low_rgba,
+    uint mid_rgba,
+    uint high_rgba
+) {
+    float3 c_low = (low_rgba != 0u) ? panel_unpack_rgba8(low_rgba).xyz : float3(0.18f, 0.86f, 0.42f);
+    float3 c_mid = (mid_rgba != 0u) ? panel_unpack_rgba8(mid_rgba).xyz : float3(0.98f, 0.72f, 0.14f);
+    float3 c_high = (high_rgba != 0u) ? panel_unpack_rgba8(high_rgba).xyz : float3(0.96f, 0.24f, 0.20f);
+    float wt = clamp(warn_t, 0.05f, 0.98f);
+    float ct = clamp(max(clip_t, wt), wt, 1.0f);
+    float g2a = smoothstep(wt - 0.10f, wt + 0.04f, u);
+    float a2r = smoothstep(ct - 0.05f, min(ct + 0.04f, 1.02f), u);
+    return mix(mix(c_low, c_mid, g2a), c_high, a2r);
+}
+
+vertex PanelBoxOut panel_spectrum_bars_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiSpectrumBars* bars [[buffer(1)]]
+) {
+    UiSpectrumBars s = bars[i];
+    float2 pad = float2(2.0f, 2.0f);
+    float2 lo = float2(s.rect_x, s.rect_y) - pad;
+    float2 sz = float2(s.rect_w, s.rect_h) + 2.0f * pad;
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_spectrum_bars_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiSpectrumBars* bars [[buffer(1)]],
+    device const float2* bands [[buffer(2)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiSpectrumBars s = bars[in.idx];
+    if ((s.flags & SPECTRUM_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, s.clip_x, s.clip_y)) {
+        discard_fragment();
+    }
+    if (s.rect_w <= 0.0f || s.rect_h <= 0.0f || s.band_count == 0u || s.led_rows == 0u) {
+        discard_fragment();
+    }
+
+    float sc = max(frame.scale, 1.0f);
+    float aa = 1.0f / sc;
+    float2 lo = float2(s.rect_x, s.rect_y);
+    float2 sz = float2(s.rect_w, s.rect_h);
+    float2 center = lo + 0.5f * sz;
+    float2 p = in.pt - center;
+    float2 half_sz = 0.5f * sz;
+    float d_box = panel_rounded_box_sdf(p, half_sz, min(3.0f, 0.14f * min(sz.x, sz.y)));
+    float outer_cov = clamp((0.5f * aa - d_box) / aa, 0.0f, 1.0f);
+    if (outer_cov <= 0.001f) {
+        discard_fragment();
+    }
+
+    float4 col = float4(0.045f, 0.052f, 0.064f, 0.92f) * outer_cov;
+    float border_cov = clamp((0.75f + 0.5f * aa - abs(d_box + 0.5f)) / aa, 0.0f, 1.0f);
+    if (border_cov > 0.0f) {
+        float ba = 0.34f * border_cov * outer_cov;
+        col = panel_blend_over(col, float4(float3(0.32f, 0.38f, 0.46f) * ba, ba));
+    }
+
+    float pad_x = min(2.0f, sz.x * 0.05f);
+    float pad_y = min(2.0f, sz.y * 0.06f);
+    float inner_w = max(sz.x - 2.0f * pad_x, 1.0f);
+    float inner_h = max(sz.y - 2.0f * pad_y, 1.0f);
+    float2 local = in.pt - (lo + float2(pad_x, pad_y));
+    if (local.x >= -aa && local.x <= inner_w + aa && local.y >= -aa && local.y <= inner_h + aa) {
+        bool show_grid = (s.flags & SPECTRUM_FLAG_GRID) != 0u;
+        bool show_peak = (s.flags & SPECTRUM_FLAG_PEAK_HOLD) != 0u;
+        bool show_refl = (s.flags & SPECTRUM_FLAG_REFLECTION) != 0u;
+        bool continuous = (s.flags & SPECTRUM_FLAG_CONTINUOUS) != 0u;
+
+        float refl_h = show_refl ? inner_h * 0.22f : 0.0f;
+        float main_h = max(inner_h - refl_h - (show_refl ? 1.0f : 0.0f), 1.0f);
+        bool in_refl = show_refl && (local.y > main_h);
+
+        float u_norm = in_refl
+            ? clamp((local.y - main_h - (show_refl ? 1.0f : 0.0f)) / max(refl_h, 1.0f), 0.0f, 1.0f)
+            : clamp(1.0f - local.y / main_h, 0.0f, 1.0f);
+
+        float fc = clamp(local.x / inner_w, 0.0f, 0.999999f) * float(s.band_count);
+        uint bi = min(uint(fc), s.band_count - 1u);
+        float fx = fract(fc);
+        float gap_x = clamp(s.band_gap, 0.0f, 0.5f);
+        float hx = 0.5f * gap_x;
+        float pitch_x = inner_w / float(s.band_count);
+        float aa_x = aa / max(pitch_x, 0.5f);
+        float col_cov = clamp((min(fx - hx, (1.0f - hx) - fx) + 0.5f * aa_x) / max(aa_x, 1e-4f), 0.0f, 1.0f);
+
+        if (col_cov > 0.001f) {
+            float2 bp = bands[s.band_offset + bi];
+            float lvl = clamp(bp.x, 0.0f, 1.0f);
+            float pk = clamp(max(bp.y, lvl), lvl, 1.0f);
+
+            float rows_f = float(max(s.led_rows, 1u));
+            float row_idx = floor(clamp(u_norm, 0.0f, 0.999999f) * rows_f);
+            float fy = fract(clamp(u_norm, 0.0f, 0.999999f) * rows_f);
+            float u_cell = (row_idx + 0.5f) / rows_f;
+            float u_eval = continuous ? u_norm : u_cell;
+
+            float cell_cov = 1.0f;
+            if (!continuous) {
+                float gap_y = clamp(max(s.band_gap, 0.14f), 0.10f, 0.44f);
+                float hy = 0.5f * gap_y;
+                float pitch_y = main_h / rows_f;
+                float aa_y = aa / max(pitch_y, 0.5f);
+                cell_cov = clamp((min(fy - hy, (1.0f - hy) - fy) + 0.5f * aa_y) / max(aa_y, 1e-4f), 0.0f, 1.0f);
+            }
+
+            float3 zrgb = panel_meter_zone_rgb(u_eval, s.warn_threshold, s.clip_threshold, s.low_rgba, s.mid_rgba, s.high_rgba);
+            float lit = continuous
+                ? clamp((lvl - u_norm) / max(aa / main_h, 1e-4f) + 0.5f, 0.0f, 1.0f)
+                : ((lvl > 0.002f && u_cell <= lvl + (0.5f / rows_f) * 0.65f) ? 1.0f : 0.0f);
+
+            float cap_cov = 0.0f;
+            if (!in_refl && show_peak && pk > 0.01f) {
+                if (continuous) {
+                    float d_pk = abs(u_norm - pk) * main_h;
+                    cap_cov = clamp((1.05f + 0.5f * aa - d_pk) / aa, 0.0f, 1.0f);
+                } else {
+                    float pk_row = floor(clamp(pk - 1e-4f, 0.0f, 0.999999f) * rows_f);
+                    if (abs(row_idx - pk_row) < 0.25f) {
+                        cap_cov = 1.0f;
+                    }
+                }
+            }
+
+            float mask = col_cov * cell_cov * outer_cov;
+            if (in_refl) {
+                float fade = pow(clamp(1.0f - u_norm, 0.0f, 1.0f), 1.65f) * 0.38f;
+                float refl_a = lit * mask * fade;
+                if (refl_a > 0.001f) {
+                    col = panel_blend_over(col, float4(zrgb * refl_a, refl_a));
+                }
+            } else {
+                if (lit > 0.001f) {
+                    float sheen = 0.88f + 0.16f * (1.0f - abs(fx - 0.5f) * 2.0f);
+                    float ea = lit * mask * 0.96f;
+                    col = panel_blend_over(col, float4(clamp(zrgb * sheen, 0.0f, 1.0f) * ea, ea));
+                } else if (show_grid && !continuous) {
+                    float ga = mask * 0.18f;
+                    col = panel_blend_over(col, float4(zrgb * 0.38f * ga, ga));
+                }
+                if (cap_cov > 0.001f) {
+                    float3 cap_rgb = mix(zrgb, float3(1.0f, 0.97f, 0.92f), 0.55f);
+                    float ca = cap_cov * col_cov * (continuous ? 1.0f : cell_cov) * outer_cov * 0.98f;
+                    col = panel_blend_over(col, float4(cap_rgb * ca, ca));
+                }
+            }
+        }
+
+        if (show_refl) {
+            float d_sep = abs(local.y - main_h);
+            float sep_cov = clamp((0.55f + 0.5f * aa - d_sep) / aa, 0.0f, 1.0f);
+            if (sep_cov > 0.0f) {
+                float sa = 0.42f * sep_cov * outer_cov;
+                col = panel_blend_over(col, float4(float3(0.45f, 0.52f, 0.62f) * sa, sa));
+            }
+        }
+        if (show_grid && continuous && !in_refl) {
+            float gy = fract(u_norm * 4.0f);
+            float d_g = min(gy, 1.0f - gy) * (main_h * 0.25f);
+            float g_cov = clamp((0.45f + 0.5f * aa - d_g) / aa, 0.0f, 1.0f);
+            if (g_cov > 0.0f) {
+                float ga = 0.16f * g_cov * outer_cov;
+                col = panel_blend_over(col, float4(float3(0.75f, 0.80f, 0.88f) * ga, ga));
+            }
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
+
+vertex PanelBoxOut panel_vu_meter_bridge_vs(
+    uint v [[vertex_id]],
+    uint i [[instance_id]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiVuMeterBridge* meters [[buffer(1)]]
+) {
+    UiVuMeterBridge m = meters[i];
+    float2 pad = float2(2.0f, 2.0f);
+    float2 lo = float2(m.rect_x, m.rect_y) - pad;
+    float2 sz = float2(m.rect_w, m.rect_h) + 2.0f * pad;
+    float2 pt = lo + panel_corner(v) * sz;
+    PanelBoxOut out;
+    out.pos = panel_place(pt, frame);
+    out.pt = pt;
+    out.idx = i;
+    return out;
+}
+
+fragment float4 panel_vu_meter_bridge_fs(
+    PanelBoxOut in [[stage_in]],
+    constant UiFrame& frame [[buffer(0)]],
+    device const UiVuMeterBridge* meters [[buffer(1)]],
+    constant PanelRenderParams& params [[buffer(4)]]
+) {
+    UiVuMeterBridge m = meters[in.idx];
+    if ((m.flags & VU_FLAG_CLIP) != 0u && panel_clip_packed(in.pt, m.clip_x, m.clip_y)) {
+        discard_fragment();
+    }
+    if (m.rect_w <= 0.0f || m.rect_h <= 0.0f) {
+        discard_fragment();
+    }
+
+    float sc = max(frame.scale, 1.0f);
+    float aa = 1.0f / sc;
+    float2 lo = float2(m.rect_x, m.rect_y);
+    float2 sz = float2(m.rect_w, m.rect_h);
+    float2 center = lo + 0.5f * sz;
+    float2 p = in.pt - center;
+    float2 half_sz = 0.5f * sz;
+    float d_box = panel_rounded_box_sdf(p, half_sz, min(3.0f, 0.16f * min(sz.x, sz.y)));
+    float outer_cov = clamp((0.5f * aa - d_box) / aa, 0.0f, 1.0f);
+    if (outer_cov <= 0.001f) {
+        discard_fragment();
+    }
+
+    float4 col = float4(0.052f, 0.056f, 0.066f, 0.94f) * outer_cov;
+    float rim_cov = clamp((0.75f + 0.5f * aa - abs(d_box + 0.5f)) / aa, 0.0f, 1.0f);
+    if (rim_cov > 0.0f) {
+        float ra = 0.36f * rim_cov * outer_cov;
+        col = panel_blend_over(col, float4(float3(0.36f, 0.40f, 0.46f) * ra, ra));
+    }
+
+    bool vert = (m.flags & VU_FLAG_VERTICAL) != 0u;
+    bool show_hold = (m.flags & VU_FLAG_BALLISTIC_HOLD) != 0u;
+    bool show_grid = (m.flags & VU_FLAG_GRID) != 0u;
+
+    float pad_along = min(2.0f, (vert ? sz.y : sz.x) * 0.06f);
+    float pad_cross = min(2.0f, (vert ? sz.x : sz.y) * 0.08f);
+    float total_along = max((vert ? sz.y : sz.x) - 2.0f * pad_along, 2.0f);
+    float total_cross = max((vert ? sz.x : sz.y) - 2.0f * pad_cross, 2.0f);
+
+    float2 rel = in.pt - lo;
+    float pos_along = vert ? (sz.y - pad_along - rel.y) : (rel.x - pad_along);
+    float pos_cross = vert ? (rel.x - pad_cross) : (rel.y - pad_cross);
+
+    float clip_len = clamp(total_along * 0.11f, 3.0f, 8.0f);
+    float led_gap = 1.5f;
+    float bar_len = max(total_along - clip_len - led_gap, 1.0f);
+    float half_cross = 0.5f * total_cross;
+    float div_half = 0.75f;
+
+    if (pos_cross >= -aa && pos_cross <= total_cross + aa && pos_along >= -aa && pos_along <= total_along + aa) {
+        bool is_left = pos_cross < half_cross;
+        float lane_w = max(half_cross - div_half - 0.5f, 1.0f);
+        float lane_pos = is_left ? pos_cross : (pos_cross - half_cross - div_half - 0.5f);
+        float lane_center = 0.5f * lane_w;
+        float d_lane = abs(lane_pos - lane_center) - 0.5f * lane_w;
+        float lane_cov = clamp((0.5f * aa - d_lane) / aa, 0.0f, 1.0f);
+
+        float rms = clamp(is_left ? m.rms_l : m.rms_r, 0.0f, 1.0f);
+        float pk = clamp(max(is_left ? m.peak_l : m.peak_r, rms), rms, 1.0f);
+        bool clip_on = ((m.flags & (is_left ? VU_FLAG_CLIP_L : VU_FLAG_CLIP_R)) != 0u);
+
+        if (lane_cov > 0.001f && pos_along >= 0.0f && pos_along <= bar_len) {
+            float u = clamp(pos_along / bar_len, 0.0f, 1.0f);
+            float3 zrgb = panel_meter_zone_rgb(u, m.warn_threshold, m.clip_threshold, m.low_rgba, m.mid_rgba, m.high_rgba);
+
+            float bg_a = 0.16f * lane_cov * outer_cov;
+            col = panel_blend_over(col, float4(zrgb * 0.42f * bg_a, bg_a));
+
+            float bar_cov = clamp((rms * bar_len - pos_along + 0.5f * aa) / aa, 0.0f, 1.0f);
+            if (bar_cov > 0.001f) {
+                float cross_n = clamp((lane_pos - lane_center) / max(0.5f * lane_w, 0.5f), -1.0f, 1.0f);
+                float tube = 0.84f + 0.22f * (1.0f - cross_n * cross_n);
+                float ba = bar_cov * lane_cov * outer_cov * 0.96f;
+                col = panel_blend_over(col, float4(clamp(zrgb * tube, 0.0f, 1.0f) * ba, ba));
+            }
+
+            if (show_hold && pk > 0.01f) {
+                float pk_pos = pk * bar_len;
+                float d_pk = abs(pos_along - pk_pos);
+                float halo_cov = clamp((3.2f - d_pk) / 3.2f, 0.0f, 1.0f);
+                if (halo_cov > 0.0f) {
+                    float ha = 0.28f * halo_cov * halo_cov * lane_cov * outer_cov;
+                    col = panel_blend_over(col, float4(mix(zrgb, float3(1.0f, 0.95f, 0.85f), 0.45f) * ha, ha));
+                }
+                float needle_cov = clamp((1.05f + 0.5f * aa - d_pk) / aa, 0.0f, 1.0f);
+                if (needle_cov > 0.001f) {
+                    float3 nrgb = mix(zrgb, float3(1.0f, 0.96f, 0.88f), 0.65f);
+                    float na = needle_cov * lane_cov * outer_cov * 0.99f;
+                    col = panel_blend_over(col, float4(nrgb * na, na));
+                }
+            }
+        }
+
+        float led_start = bar_len + led_gap;
+        if (lane_cov > 0.001f && pos_along >= led_start - aa && pos_along <= led_start + clip_len + aa) {
+            float led_c = led_start + 0.5f * clip_len;
+            float d_led = panel_rounded_box_sdf(
+                float2(pos_along - led_c, lane_pos - lane_center),
+                float2(0.5f * clip_len, 0.42f * lane_w),
+                min(1.5f, 0.3f * min(clip_len, lane_w))
+            );
+            float led_cov = clamp((0.5f * aa - d_led) / aa, 0.0f, 1.0f);
+            float3 clip_rgb = (m.high_rgba != 0u) ? panel_unpack_rgba8(m.high_rgba).xyz : float3(1.0f, 0.18f, 0.14f);
+            if (clip_on) {
+                float glow = exp(-max(d_led, 0.0f) * 0.65f) * 0.52f;
+                float ga = glow * outer_cov;
+                col = panel_blend_over(col, float4(clip_rgb * ga, ga));
+                if (led_cov > 0.001f) {
+                    float3 hot = mix(clip_rgb, float3(1.0f, 0.90f, 0.86f), 0.42f);
+                    float la = led_cov * outer_cov * 0.99f;
+                    col = panel_blend_over(col, float4(hot * la, la));
+                }
+            } else if (led_cov > 0.001f) {
+                float la = led_cov * outer_cov * 0.90f;
+                col = panel_blend_over(col, float4((clip_rgb * 0.20f + float3(0.05f, 0.03f, 0.03f)) * la, la));
+            }
+        }
+
+        float d_div = abs(pos_cross - half_cross);
+        float div_cov = clamp((0.55f + 0.5f * aa - d_div) / aa, 0.0f, 1.0f);
+        if (div_cov > 0.0f) {
+            float da = 0.56f * div_cov * outer_cov;
+            col = panel_blend_over(col, float4(float3(0.56f, 0.60f, 0.66f) * da, da));
+        }
+
+        if (show_grid && pos_along >= 0.0f && pos_along <= bar_len) {
+            float u = clamp(pos_along / bar_len, 0.0f, 1.0f);
+            float t10 = fract(u * 10.0f);
+            float d_tick = min(t10, 1.0f - t10) * (bar_len * 0.10f);
+            bool major = (abs(u - m.warn_threshold) < 0.025f) || (abs(u - m.clip_threshold) < 0.025f);
+            float reach = major ? (total_cross * 0.5f) : (2.2f + div_half);
+            if (d_div <= reach) {
+                float tw = major ? 0.8f : 0.5f;
+                float tick_cov = clamp((tw + 0.5f * aa - d_tick) / aa, 0.0f, 1.0f);
+                if (tick_cov > 0.0f) {
+                    float3 trgb = major
+                        ? panel_meter_zone_rgb(u, m.warn_threshold, m.clip_threshold, m.low_rgba, m.mid_rgba, m.high_rgba)
+                        : float3(0.76f, 0.79f, 0.84f);
+                    float ta = (major ? 0.72f : 0.34f) * tick_cov * outer_cov;
+                    col = panel_blend_over(col, float4(trgb * ta, ta));
+                }
+            }
+        }
+    }
+
+    if (col.w <= 0.001f) {
+        discard_fragment();
+    }
+    return panel_finish_color(col, params);
+}
 """
