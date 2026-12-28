@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT
+namespace lens_bench
+
+priv fn open(w: u64, h: u64) -> Option<Studio> needs { std.sys.Fs } {
+    let files: Vec<Vec<u8>> = []
+    for name in ["IBMPlexSansCondensed-SemiBold", "Inter-Medium", "JetBrainsMono-Regular"] {
+        let data = try std.sys.Fs.read("docs/fonts/${name}.woff2")
+        if data is .Ok(d) { files.push(d.clone()) }
+    }
+    Studio.load(files, w, h, 1.0)
+}
+
+/// Middle of a control.
+priv fn spot(s: Studio, id: u32, index: u64) -> bm_folio.Point {
+    for t in s.board.targets() { if t.id == id && t.index == index { return bm_folio.pt(t.area.x + 0.5 * t.area.w, t.area.y + 0.5 * t.area.h) } }
+    bm_folio.pt(-1.0, -1.0)
+}
+
+/// Press on a control, move and let go.
+priv fn pull(mut s: Studio, id: u32, index: u64, dx: f64, dy: f64) {
+    let p = spot(s, id, index)
+    s.pointer(1u32, p.x, p.y)
+    s.pointer(0u32, p.x + dx, p.y + dy)
+    s.pointer(2u32, p.x + dx, p.y + dy)
+}
+
+test "the camera finds a point again, and the lens lies level" {
+    let v = View.over(bm_folio.rect(0.0, 44.0, 1000.0, 828.0), -15.0, 80.0, 15.0, -0.2, 0.4, 1.0)
+    for (x, y) in [(0.0f64, 0.0f64), (31.0, 9.0), (70.0, -12.0)] {
+        let (a, b) = v.touch(v.flat(x, y))
+        assert std.f64.abs(a - x) < 1e-9 && std.f64.abs(b - y) < 1e-9
+    }
+    assert std.f64.abs(v.flat(0.0, 0.0).y - v.flat(70.0, 0.0).y) < 0.5
+}
+
+test "dragging glass unfocuses the lens, and correction brings the picture back" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        s.open(1u64)
+        assert s.frame(0.0, true) && !s.frame(0.1, true)
+        let good = s.report.rms[0]
+        assert good < 0.006 && std.f64.abs(s.report.order.focal - 50.0) < 0.01
+        let film = s.l.end()
+        pull(mut s, GLASS, 2u64, 15.0, 0.0)
+        assert s.report.rms[0] > 20.0 * good && s.dial(2u64).0 > 0.55
+        // The film and the other glass stay where they are.
+        assert std.f64.abs(s.l.end() - film) < 1e-9
+        s.key("c", false)
+        for i in 0u64..60u64 { let _ = s.frame(0.2 + 0.016 * i.to_f64(), true) }
+        assert s.solver.is_none() && s.report.rms[0] < 4.0 * good
+        s.key("r", false)
+        assert std.f64.abs(s.report.rms[0] - good) < 1e-9
+    }
+}
+
+test "rims bend glass, blades stop down, and the film moves" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        let _ = s.frame(0.0, true)
+        let curve = s.l.surfaces[0].curve
+        pull(mut s, RIM, 0u64, 6.0, 0.0)
+        assert s.l.surfaces[0].curve > curve
+        let stop = s.report.order.stop_number()
+        let _ = s.frame(0.1, true)
+        pull(mut s, IRIS, 0u64, 0.0, 30.0)
+        assert s.report.order.stop_number() > 1.2 * stop
+        let _ = s.frame(0.2, true)
+        let film = s.l.film
+        pull(mut s, FILM, 0u64, 20.0, 0.0)
+        assert s.l.film > film
+    }
+}
+
+test "every control is within reach of the keyboard, on a phone too" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(390u64, 844u64) else { assert false; return }
+        let _ = s.frame(0.0, true)
+        let count = 0u64
+        while s.tab(false) {
+            count += 1u64
+            assert count < 60u64
+            assert s.spoken.len > 0u64
+            let .Some((id, index)) = s.focus else { assert false; return }
+            assert spot(s, id, index).x >= 0.0
+            let _ = s.frame(0.1, true)
+        }
+        // Four tabs, two buttons in the bar, six pieces of glass, the picture, five sliders, three buttons.
+        assert count == 21u64
+        s.focus = .Some((DIAL, 3u64))
+        let open = s.l.open
+        s.key("ArrowLeft", true)
+        assert s.l.open < open && s.spoken.contains("Iris, f/")
+    }
+}
+
+test "the stage's plan is sound, and it rests once nothing changes" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        assert !s.signal(1u32, "bgra8unorm")
+        assert s.plan_size(1.0) > 0u64
+        assert s.take_plan().contains("fs_photo")
+        let _ = s.signal(3u32, "")
+        assert s.stage.engine == .Running
+        let _ = s.frame(0.0, true)
+        let frames = 0u64
+        while s.order_size() > 0u64 {
+            if s.stage.picture is .Some(p) {
+                assert p.plan.faults().is_empty()
+                assert s.stage.rows.len() == ROWS * 16u64 && s.stage.pieces.len() <= PIECES * 48u64
+            }
+            let _ = s.take_order()
+            frames += 1u64
+            assert frames <= ENOUGH.to_u64() + 1u64
+        }
+        assert frames >= ENOUGH.to_u64()
+        // A change wakes it, and losing the device is survived.
+        s.key("ArrowRight", false)
+        assert s.order_size() > 0u64
+        assert s.signal(2u32, "lost")
+        assert s.stage.engine == .Waiting
+    }
+}
+
+test "without WebGPU the processor draws the picture" {
+    provide { std.sys.Host } {
+        let .Some(s) = open(1440u64, 900u64) else { assert false; return }
+        let _ = s.signal(0u32, "")
+        for i in 0u64..16u64 { assert s.frame(0.016 * i.to_f64(), true) }
+        let light = 0.0
+        for v in s.soft.sum { light += v / (SOFT_W * SOFT_H * 3u64).to_f64() }
+        // Four passes of a bright chart, through a lens that darkens towards its corners.
+        assert light > 0.3 && light < 2.6
+        // The middle of the page's picture is painted.
+        let at = ((44u64 + 60u64) * 1440u64 + 1300u64) * 4u64
+        assert s.board.c.pixels[at] > 40u8
+    }
+}
+
+test "the shaders pass WebGPU's rules" {
+    let text = scene(480u32, 320u32).text
+    let module = bnaga.lower(bnaga.wgsl.parse(text, bnaga.wgsl.Options {})?)?
+    let _ = bnaga.validate(module, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })?
+    for name in ["fs_photo", "fs_cutaway", "fs_page", "vs_line", "fs_line"] { assert text.contains("fn ${name}(") }
+}
+
+test "every control stays on the page at common screen sizes" {
+    for (w, h) in [(1024.0f64, 640.0f64), (1280.0, 720.0), (1366.0, 768.0), (1440.0, 900.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+        let a = layout(w, h)
+        assert a.dock.y + (if a.tight { 452.0 } else { 502.0 }) <= h - STATUS
+        assert a.photo.w >= 120.0 && a.photo.x >= a.stage.x + a.stage.w
+    }
+    // On its side, a phone keeps the picture beside the glass and leaves the sliders out.
+    let a = layout(844.0, 390.0)
+    assert !a.dials() && a.photo.x == a.stage.w && a.dock.y + 98.0 <= 390.0 && a.photo.y + a.photo.h <= a.dock.y
+    assert layout(390.0, 844.0).dials()
+}

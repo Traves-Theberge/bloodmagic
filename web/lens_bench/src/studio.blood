@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MIT
+namespace lens_bench
+
+// The studio: the lens on the bench, what is selected, and what was measured.
+
+const TAB: u32 = 1u32
+const SAVE: u32 = 2u32
+const DIAL: u32 = 3u32
+const RESET: u32 = 4u32
+const FOCUS: u32 = 5u32
+const CORRECT: u32 = 6u32
+const SUBJECT: u32 = 7u32
+const FIELD: u32 = 8u32
+const STAGE: u32 = 9u32
+const RIM: u32 = 10u32
+const IRIS: u32 = 11u32
+const FILM: u32 = 12u32
+const GLASS: u32 = 13u32
+
+const LENSES: [str; 4] = ["Double Gauss", "Triplet", "Fisheye", "Single"]
+/// The same names on a phone.
+const SHORT: [str; 4] = ["Gauss", "Triplet", "Fisheye", "Single"]
+const DIALS: [str; 5] = ["Front", "Back", "Position", "Iris", "Film"]
+/// Millimetres from the front glass to the subject.
+const DISTANCE: f64 = 3000.0
+/// Middle, halfway and the short side of the picture, as shares of the distance to a corner.
+const HEIGHTS: [f64; 3] = [0.0, 0.5, 0.86]
+/// Travel of the position slider to each side.
+const TRAVEL: f64 = 6.0
+
+fn lens(at: u64) -> bm_lens.Lens {
+    let l = match at { 0u64 => bm_lens.double_gauss(), 1u64 => bm_lens.triplet(), 2u64 => bm_lens.fisheye(), _ => bm_lens.singlet() }
+    l.focus(DISTANCE)
+    move l
+}
+
+struct Report {
+    order: bm_lens.Order
+    angle: f64
+    colour: f64
+    spots: Vec<Vec<bm_lens.Hit>>
+    rms: [f64; 3]
+    /// Share of light that reaches the last of the three spots.
+    edge: f64
+}
+
+pub struct Download { name: str, data: Vec<u8> }
+
+pub struct Studio {
+    priv board: bm_surface.Board
+    priv w: f64
+    priv h: f64
+    priv at: u64 = 0u64
+    priv l: bm_lens.Lens
+    priv home: bm_lens.Lens
+    /// First surface of the selected piece of glass.
+    priv chosen: u64
+    priv live: Option<bm_surface.Target> = .None
+    priv chart: bool = false
+    /// Film height whose light is shown in blue, and the place in the picture it was picked at.
+    priv field: f64 = 13.0
+    priv pick: [f64; 2] = [0.5, 0.5]
+    priv yaw: f64 = -0.20
+    priv pitch: f64 = 0.40
+    priv near: f64 = 1.0
+    priv solver: Option<bm_lens.Solver> = .None
+    priv report: Report
+    priv body: Body
+    priv view: View
+    priv light: Vec<Piece> = []
+    priv stage: Stage
+    priv soft: Soft
+    // Input
+    priv hover: Option<bm_folio.Point> = .None
+    priv held: Option<bm_surface.Target> = .None
+    priv last: bm_folio.Point
+    priv focus: Option<(u32, u64)> = .None
+    priv spoken: str = ""
+    priv message: str = ""
+    priv dirty: bool = true
+    priv saving: bool = false
+    priv download: Option<Download> = .None
+    priv seconds: f64 = 0.0
+    priv quiet: bool = false
+    priv phase: f64 = 0.0
+}
+
+fn measure(l: bm_lens.Lens) -> Report {
+    let b = l.bench(DISTANCE)
+    let points = bm_lens.pupils(4)
+    let spots: Vec<Vec<bm_lens.Hit>> = []
+    let rms: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3u64 {
+        let hits: Vec<bm_lens.Hit> = if b.spot(HEIGHTS[i] * l.frame) is .Some(s) { b.hits(s, points) } else { [] }
+        rms[i] = bm_lens.blur(hits).rms
+        spots.push(move hits)
+    }
+    let angle = 0.0
+    if b.spot(l.frame) is .Some(s) { angle = std.f64.abs(b.angle(s)) }
+    let edge = if b.spot(HEIGHTS[2] * l.frame) is .Some(s) { b.passed(s, bm_lens.pupils(3)) } else { 0.0 }
+    Report { order: b.order, angle, colour: l.colour_shift(), spots: move spots, rms, edge }
+}
+
+/// Fonts are the heading, body and mono files, in that order.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len < 3u64 { return .None }
+    let .Some(c) = bm_folio.Canvas.new(w, h) else { return .None }
+    let fonts = try { bm_folio.Type.from_files(files[0], files[1], files[2])? } catch { _ => return .None }
+    let l = lens(0u64)
+    let shape = body(l)
+    let (lw, lh) = (w.to_f64() / density, h.to_f64() / density)
+    let view = View.over(layout(lw, lh).stage, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0)
+    let s = Studio { board: bm_surface.Board.new(move c, move fonts, density), w: lw, h: lh, home: l.clone(), report: measure(l), l: move l, chosen: 0u64, body: move shape, view,
+        stage: Stage {}, soft: Soft {}, last: bm_folio.pt(0.0, 0.0) }
+    s.changed(true)
+    .Some(move s)
+}
+
+/// Follow a change of the lens or of the view. `cut` drops the picture that was gathered so far.
+fn Studio.changed(mut s: Studio, cut: bool = false) {
+    let a = layout(s.w, s.h)
+    s.body = body(s.l)
+    // The camera frames the lens as it was, so that glass moves and not the view.
+    let from = s.home.at(0u64) - (if a.phone { 9.0 } else { 15.0 })
+    let to = s.home.end() + (if a.phone { 4.0 } else { 7.0 })
+    s.view = View.over(a.stage, from, to, s.body.radius, s.yaw, s.pitch, s.near)
+    s.relight()
+    s.stage.fresh(cut)
+    if s.stage.engine == .Software { s.soft.fresh() }
+    s.dirty = true
+}
+
+/// The lens itself changed.
+fn Studio.reshaped(mut s: Studio, cut: bool = false) {
+    s.report = measure(s.l)
+    s.changed(cut)
+}
+
+fn Studio.relight(mut s: Studio) {
+    let out: Vec<Piece> = Vec.with_capacity(3000)
+    let b = s.l.bench(DISTANCE)
+    let a = layout(s.w, s.h)
+    let lead = 70.0
+    let many = if a.phone { 48u64 } else { 84u64 }
+    let axis = b.spot(0.0)
+    let side = b.spot(s.field)
+    if axis is .Some(p) { fan(mut out, b, p, many, lead, dimmed(WARM_INK, 0.036), 0.5, 0.0) }
+    if side is .Some(p) { fan(mut out, b, p, many, lead, dimmed(ICE_INK, 0.050), 0.5, 0.0) }
+    if axis is .Some(p) { fan(mut out, b, p, 7u64, lead, dimmed(WARM_INK, 0.55), 0.55, 0.05) }
+    if side is .Some(p) { fan(mut out, b, p, 7u64, lead, dimmed(ICE_INK, 0.55), 0.55, 0.05) }
+    for e in s.l.elements() {
+        if e.at == s.chosen { continue }
+        outline(mut out, s.l, e, [0.13, 0.145, 0.15], 0.5, 0.0)
+    }
+    for e in s.l.elements() { if e.at == s.chosen { outline(mut out, s.l, e, dimmed(HOT_INK, 1.25), 0.85, 0.10) } }
+    if a.loupe.w > 0.0 {
+        let near = if s.report.rms[0] > 0.12 { 4.8 } else { 1.6 }
+        if axis is .Some(p) { let _ = magnify(mut out, b, p, a.loupe, near) }
+    }
+    if out.len() > PIECES { out.truncate(PIECES) }
+    s.light = move out
+}
+
+fn Studio.reset(mut s: Studio) {
+    s.l = s.home.clone()
+    s.solver = .None
+    s.near = 1.0
+    s.yaw = -0.20
+    s.pitch = 0.40
+    s.reshaped()
+    s.spoken = "Lens reset"
+}
+
+pub fn Studio.open(mut s: Studio, at: u64) {
+    if at >= 4u64 { return }
+    s.at = at
+    s.l = lens(at)
+    s.home = s.l.clone()
+    s.solver = .None
+    s.chosen = if at == 0u64 { 0u64 } else if at == 1u64 { 2u64 } else { 0u64 }
+    s.field = if at == 1u64 { 10.0 } else if at == 2u64 { 14.0 } else { 13.0 }
+    s.message = ""
+    s.reshaped(true)
+    s.spoken = "${s.l.name}. ${s.l.source}. Focal length ${fixed(s.report.order.focal, 1)} millimetres, f ${fixed(s.report.order.stop_number(), 1)}."
+}
+
+/// A number with a fixed count of decimals.
+fn fixed(v: f64, places: u32) -> str {
+    let k: f64 = 1.0
+    for _ in 0u32..places { k *= 10.0 }
+    if !std.f64.is_finite(v) || std.f64.abs(v) > 1e12 { return "—" }
+    let n = (std.f64.abs(v) * k + 0.5).floor().to_u64()
+    let sign = if v < 0.0 && n > 0u64 { "−" } else { "" }
+    let scale = k.to_u64()
+    if places == 0u32 { return "${sign}${n}" }
+    let rest = "${n % scale}"
+    while rest.len < places.to_u64() { rest = "0${rest}" }
+    "${sign}${n / scale}.${rest}"
+}
+
+fn radius_text(curve: f64) -> str { if std.f64.abs(curve) < 2e-4 { "flat" } else { "R ${fixed(1.0 / curve, 1)}" } }
+
+/// Largest change of a curvature by its slider.
+fn Studio.swing(s: Studio, i: u64) -> f64 { std.f64.abs(s.home.surfaces[i].curve) * 0.45 + 0.006 }
+
+/// Value of a dial as a share of its range, and as text.
+fn Studio.dial(s: Studio, i: u64) -> (f64, str) {
+    if i < 2u64 {
+        let k = s.chosen + i
+        let c = s.l.surfaces[k].curve
+        return (0.5 + 0.5 * (c - s.home.surfaces[k].curve) / s.swing(k), radius_text(c))
+    }
+    if i == 2u64 {
+        let d = s.l.at(s.chosen) - s.home.at(s.chosen)
+        return (0.5 + 0.5 * d / TRAVEL, "${if d > 0.004 { "+" } else { "" }}${fixed(d, 2)} mm")
+    }
+    if i == 3u64 { return (s.l.open / s.l.surfaces[s.l.iris()].reach, "f/${fixed(s.report.order.stop_number(), 1)}") }
+    (0.5 + 0.5 * (s.l.end() - s.home.end()) / 2.0, "${if s.l.end() - s.home.end() > 0.0004 { "+" } else { "" }}${fixed(s.l.end() - s.home.end(), 3)}")
+}
+
+fn Studio.set_dial(mut s: Studio, i: u64, share: f64) {
+    let v = std.f64.clamp(share, 0.0, 1.0)
+    s.solver = .None
+    if i < 2u64 {
+        let k = s.chosen + i
+        s.l.bend(k, s.home.surfaces[k].curve + (2.0 * v - 1.0) * s.swing(k))
+    } else if i == 2u64 {
+        let want = s.home.at(s.chosen) + (2.0 * v - 1.0) * TRAVEL
+        let _ = s.l.shift(s.chosen, want - s.l.at(s.chosen))
+    } else if i == 3u64 {
+        let most = s.l.surfaces[s.l.iris()].reach
+        s.l.open = std.f64.clamp(v, 0.06, 1.0) * most
+    } else { s.l.film = std.f64.max(s.l.film + s.home.end() + (2.0 * v - 1.0) * 2.0 - s.l.end(), 2.0) }
+    s.reshaped()
+}
+
+fn Studio.refocus(mut s: Studio) {
+    s.l.focus(DISTANCE)
+    s.reshaped()
+    s.spoken = "Focused. Spot ${fixed(s.report.rms[0] * 1000.0, 1)} micrometres."
+}
+
+fn Studio.correct(mut s: Studio) {
+    if s.solver.is_some() { s.solver = .None; s.dirty = true; return }
+    s.solver = .Some(bm_lens.Solver.new(s.l, s.home.train(0.55).order().focal, DISTANCE))
+    s.dirty = true
+    s.spoken = "Correcting the lens"
+}
+
+/// One step of the correction in each frame.
+fn Studio.solve(mut s: Studio) {
+    let .Some(v) = std.mem.take(mut s.solver) else { return }
+    let more = v.step(mut s.l)
+    if more { s.solver = .Some(move v) } else { s.spoken = "Corrected. Spot ${fixed(s.report.rms[0] * 1000.0, 1)} micrometres." }
+    s.reshaped()
+}
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool) -> bool {
+    let gap = std.f64.clamp(seconds - s.seconds, 0.0, 0.1)
+    s.seconds = seconds
+    if reduced != s.quiet { s.quiet = reduced }
+    // Wavefronts travel at one crest in three seconds.
+    if !reduced { s.phase = std.f64.fract(s.phase + gap / 3.0) }
+    if s.stage.engine == .Running { s.stage.shown_after(gap * 1000.0) }
+    if s.solver.is_some() { s.solve() }
+    if s.stage.engine == .Software { s.soften() }
+    if !s.dirty { return false }
+    s.dirty = false
+    s.paint()
+    true
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if !s.board.resize(w, h, density) { return false }
+    s.w = w.to_f64() / s.board.density
+    s.h = h.to_f64() / s.board.density
+    s.hover = .None
+    s.held = .None
+    s.changed(true)
+    true
+}
+
+/// Read a link: `lens` is 1 to 4, `subject=chart` the test chart, `engine=cpu` a page without GPU.
+pub fn Studio.route(mut s: Studio, query: str) {
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        match part {
+            "lens=1" => s.open(0u64), "lens=2" => s.open(1u64), "lens=3" => s.open(2u64), "lens=4" => s.open(3u64),
+            "subject=chart" => { s.chart = true; s.stage.fresh(true) }
+            "engine=cpu" => s.fall_back("Drawn without WebGPU"),
+            _ => {}
+        }
+    }
+}
