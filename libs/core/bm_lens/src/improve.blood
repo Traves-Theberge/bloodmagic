@@ -9,6 +9,8 @@ pub struct Solver {
     /// The focal length to keep.
     pub focal: f64
     pub distance: f64
+    /// How far out the corner's chief ray may cross a surface, as a share of its radius.
+    priv rim: f64
     priv damp: f64 = 1.0
     /// Root mean square error after the last step.
     pub error: f64 = 0.0
@@ -16,10 +18,28 @@ pub struct Solver {
     pub idle: u64 = 0u64
 }
 
-pub fn Solver.new(l: Lens, focal: f64, distance: f64) -> Solver {
-    let s = Solver { focal, distance }
-    s.error = size_of(errors(l, focal, distance))
+/// `goal` is a lens as it should be. Its focal length is kept, and so is the light in its corners.
+pub fn Solver.new(l: Lens, goal: Lens, distance: f64) -> Solver {
+    let b = goal.bench(distance)
+    let rim = 0.0
+    for x in b.corner() { rim = std.f64.max(rim, x) }
+    let s = Solver { focal: b.order.focal, distance, rim }
+    s.error = size_of(s.errors(l))
     move s
+}
+
+/// How far out the chief ray of the picture's corner crosses each surface, as a share of the
+/// surface's radius. Large where no such ray gets through.
+fn Bench.corner(b: Bench) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let t = b.trains[1]
+    let start: Option<Ray> = if b.spot(b.half) is .Some(s) { b.aim(s, Pupil { y: 0.0, z: 0.0 }) } else { .None }
+    let (r, alive) = if start is .Some(c) { (c, true) } else { (Ray { x: 0.0, y: 0.0, z: 0.0, dx: 1.0, dy: 0.0, dz: 0.0 }, false) }
+    for f in t.faces {
+        alive = alive && f.cross(mut r, false) == .Through
+        out.push(if alive { std.f64.abs(r.y) / f.reach } else { 1.2 })
+    }
+    move out
 }
 
 /// Film heights that count, as shares of the half diagonal, with their weights.
@@ -27,45 +47,59 @@ const FIELDS: [(f64, f64); 3] = [(0.0, 1.0), (0.45, 0.7), (0.78, 0.45)]
 /// Half of the iris. The other half mirrors it.
 const POINTS: [(f64, f64); 7] = [(0.9, 0.0), (0.5, 0.0), (-0.5, 0.0), (-0.9, 0.0), (0.0, 0.9), (0.0, 0.5), (0.6, 0.6)]
 
+/// Where the ray through a point of the iris meets the film.
+fn Bench.strike(b: Bench, s: Spot, p: Pupil, wave: u64) -> Option<Ray> {
+    let .Some(r) = b.aim(s, p) else { return .None }
+    let q = r
+    if b.trains[wave].through(mut q, false) != .Through { return .None }
+    .Some(q.to(b.trains[1].film))
+}
+
 /// What is wrong with a lens: transverse errors from the chief ray in millimetres, then how far
-/// the focal length and the spaces are from what they should be.
-fn errors(l: Lens, focal: f64, distance: f64) -> Vec<f64> {
+/// the corner's light, the focal length and the spaces are from what they should be.
+fn Solver.errors(s: Solver, l: Lens) -> Vec<f64> {
     let out: Vec<f64> = Vec.with_capacity(140)
-    let b = l.bench(distance)
+    let b = l.bench(s.distance)
     let open = b.trains[1].faces[b.trains[1].iris].reach
-    let film = b.trains[1].film
     for (share, weight) in FIELDS {
         let spot = b.spot(share * l.frame)
-        let chief: Option<Ray> = if spot is .Some(s) { b.aim(s, Pupil { y: 0.0, z: 0.0 }) } else { .None }
         let middle = 0.0
-        if chief is .Some(c) {
-            let r = c
-            if b.trains[1].through(mut r, false) == .Through { middle = r.to(film).y }
-        }
+        if spot is .Some(p) { if b.strike(p, Pupil { y: 0.0, z: 0.0 }, 1) is .Some(q) { middle = q.y } }
         for (py, pz) in POINTS {
-            let start: Option<Ray> = if spot is .Some(s) { b.aim(s, Pupil { y: py * open, z: pz * open }) } else { .None }
             for w in 0u64..3u64 {
-                // A ray that fails counts as a large, steady error.
+                // Only a place in the field that sends no light at all has this large, steady error.
                 let e = (0.6f64, 0.6f64)
-                if start is .Some(c) {
-                    let r = c
-                    if b.trains[w].through(mut r, false) == .Through {
-                        let q = r.to(film)
-                        e = (q.y - middle, q.z)
+                let share = 1.0
+                // A ray that misses is judged by the next one further in, scaled up to its place.
+                for _ in 0u64..8u64 {
+                    if spot is .Some(p) {
+                        if b.strike(p, Pupil { y: py * open * share, z: pz * open * share }, w) is .Some(q) {
+                            e = ((q.y - middle) / share, q.z / share)
+                            break
+                        }
                     }
+                    share *= 0.8
                 }
-                out.push(weight * e.0)
-                out.push(weight * e.1)
+                out.push(weight * soft(e.0))
+                out.push(weight * soft(e.1))
             }
         }
     }
-    out.push((b.order.focal / focal - 1.0) * 6.0)
+    // The middle of the corner's light has to stay on the glass, or the corner goes dark.
+    for x in b.corner() { out.push(std.f64.max(x - s.rim, 0.0) * 4.0) }
+    out.push((b.order.focal / s.focal - 1.0) * 6.0)
     for i in 0u64..l.surfaces.len() - 1u64 {
         let least = if l.surfaces[i].glass.is_some() { 0.8 } else { 0.12 }
         out.push(std.f64.max(least - l.space(i), 0.0) * 2.0)
     }
     move out
 }
+
+/// Small errors as they are, large ones held below `MOST`. A ray close to total reflection lands
+/// very far away, and would otherwise be a wall that no step crosses.
+fn soft(x: f64) -> f64 { x / (1.0 + (x / MOST) * (x / MOST)).sqrt() }
+
+const MOST: f64 = 0.3
 
 fn size_of(e: [f64]) -> f64 {
     let sum = 0.0
@@ -127,14 +161,14 @@ fn cholesky(mut m: [f64], mut v: [f64], n: u64) -> bool {
 pub fn Solver.step(mut s: Solver, mut l: Lens) -> bool {
     let knobs = l.knobs()
     let n = knobs.len()
-    let now = errors(l, s.focal, s.distance)
+    let now = s.errors(l)
     let start = size_of(now)
     let slopes: Vec<Vec<f64>> = Vec.with_capacity(n)
     let h = 1e-5
     for k in knobs {
         let q = l.clone()
         q.turn(k, h)
-        let e = errors(q, s.focal, s.distance)
+        let e = s.errors(q)
         for i in 0u64..e.len() { e[i] = (e[i] - now[i]) / h }
         slopes.push(move e)
     }
@@ -159,7 +193,7 @@ pub fn Solver.step(mut s: Solver, mut l: Lens) -> bool {
             for x in v { most = std.f64.max(most, std.f64.abs(x)) }
             let part = if most > 0.5 { 0.5 / most } else { 1.0 }
             for i in 0u64..n { q.turn(knobs[i], v[i] * part) }
-            let error = size_of(errors(q, s.focal, s.distance))
+            let error = size_of(s.errors(q))
             if error < start && q.sound() {
                 s.idle = if error > start * 0.9985 { s.idle + 1u64 } else { 0u64 }
                 s.error = error
