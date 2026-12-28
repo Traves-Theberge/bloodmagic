@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT
+namespace bm_stream_md
+
+test "v2 1. LinkPolicy defaults to relative and anchor only, supports explicit https allowlist" {
+    let strict = LinkPolicy.default()
+    assert sanitize_url_with_policy("#sec-1", strict) == .Ok("#sec-1")
+    assert sanitize_url_with_policy("docs/guide.md", strict) == .Ok("docs/guide.md")
+    assert sanitize_url_with_policy("./page.html?a=1&b=2#top", strict) == .Ok("./page.html?a=1&b=2#top")
+    assert sanitize_url_with_policy("/docs/index.html", strict) == .Ok("/docs/index.html")
+    assert sanitize_url_with_policy("https://docs.example.invalid/ref", strict) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("http://docs.example.invalid/ref", strict) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("javascript:alert(1)", strict) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("vbscript:msgbox(1)", strict) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("data:text/html,hi", strict) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("file:///etc/passwd", strict) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("//evil.example.invalid/x", strict) == .Err(.ProtocolRelativeUrl)
+    assert sanitize_url_with_policy("a//b", strict) == .Err(.ProtocolRelativeUrl)
+    assert sanitize_url_with_policy("a/../b", strict) == .Err(.PathTraversal)
+    assert sanitize_url_with_policy("a/%2e%2e/b", strict) == .Err(.PathTraversal)
+    assert sanitize_url_with_policy("java\x00script:alert(1)", strict) == .Err(.ControlByte)
+    assert sanitize_url_with_policy("docs/a\x7fb", strict) == .Err(.ControlByte)
+    assert sanitize_url_with_policy("", strict) == .Err(.EmptyUrl)
+    assert sanitize_url_with_policy("/home/alice/secret", strict) == .Err(.HostPathForbidden)
+
+    let with_hosts = LinkPolicy.with_https_hosts(["Docs.Example.Invalid"])
+    assert sanitize_url_with_policy("https://docs.example.invalid/ok", with_hosts) == .Ok("https://docs.example.invalid/ok")
+    assert sanitize_url_with_policy("https://other.example.invalid/no", with_hosts) == .Err(.HostNotAllowed)
+    assert sanitize_url_with_policy("https://docs.example.invalid.evil/no", with_hosts) == .Err(.HostNotAllowed)
+    assert sanitize_url_with_policy("https://user@docs.example.invalid/no", with_hosts) == .Err(.UserinfoForbidden)
+    assert sanitize_url_with_policy("https://user%40docs.example.invalid/no", with_hosts) == .Err(.UserinfoForbidden)
+    assert sanitize_url_with_policy("http://docs.example.invalid/no", with_hosts) == .Err(.InvalidLinkScheme)
+    assert sanitize_url_with_policy("https://docs.example.invalid/a%00b", with_hosts) == .Err(.ControlByte)
+    assert StreamMdV2Error.label(.UserinfoForbidden) == "userinfo_forbidden"
+}
+
+test "v2 2. audit_and_sanitize_md_v2 happy path, deduped TOC, sanitized lang, and 2x JSON determinism" {
+    let blocks: Vec<MdBlock> = [
+        MdBlock.Heading { level: 1u8, text: "Guide" },
+        MdBlock.Heading { level: 2u8, text: "Guide" },
+        MdBlock.Paragraph {
+            text: "See [ref](docs/a.md), [top](#guide), [bad](javascript:alert(1)), and [ext](https://docs.example.invalid/x).",
+        },
+        MdBlock.CodeFence { lang: "Rust;bad", body: "let x = 1 < 2;\n", closed: true },
+        MdBlock.Table {
+            headers: ["Name", "Link"],
+            rows: [
+                ["a<b", "[ok](./x.md)"],
+                ["c&d", "[drop](//evil.example.invalid/p)"],
+            ],
+        },
+    ]
+    let policy = LinkPolicy.with_https_hosts(["docs.example.invalid"])
+    let limits = MdV2Limits.default()
+    let r1 = match audit_and_sanitize_md_v2(blocks, policy, limits) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    let blocks2: Vec<MdBlock> = [
+        MdBlock.Heading { level: 1u8, text: "Guide" },
+        MdBlock.Heading { level: 2u8, text: "Guide" },
+        MdBlock.Paragraph {
+            text: "See [ref](docs/a.md), [top](#guide), [bad](javascript:alert(1)), and [ext](https://docs.example.invalid/x).",
+        },
+        MdBlock.CodeFence { lang: "Rust;bad", body: "let x = 1 < 2;\n", closed: true },
+        MdBlock.Table {
+            headers: ["Name", "Link"],
+            rows: [
+                ["a<b", "[ok](./x.md)"],
+                ["c&d", "[drop](//evil.example.invalid/p)"],
+            ],
+        },
+    ]
+    let policy2 = LinkPolicy.with_https_hosts(["docs.example.invalid"])
+    let r2 = match audit_and_sanitize_md_v2(blocks2, policy2, limits) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+
+    assert r1.headings.len() == 2u64
+    assert r1.headings[0u64].slug == "guide"
+    assert r1.headings[1u64].slug == "guide-2"
+    assert r1.counts.code_fence_count == 1u64
+    assert r1.counts.code_langs_sanitized == 1u64
+    assert r1.counts.table_count == 1u64
+    assert r1.counts.table_rows_total == 2u64
+    assert r1.counts.links_accepted == 4u64
+    assert r1.counts.links_stripped == 2u64
+    assert r1.counts.unsafe_constructs_rejected == 3u64
+    assert r1.safe_html.contains("class=\"language-rustbad\"")
+    assert r1.safe_html.contains("let x = 1 &lt; 2;")
+    assert r1.safe_html.contains("<td>a&lt;b</td>")
+    assert r1.safe_html.contains("<td>c&amp;d</td>")
+    assert !r1.safe_html.contains("javascript:")
+    assert !r1.safe_html.contains("//evil.example.invalid")
+    assert r1.digest_sha256.len() == 64u64
+    assert r1.digest_sha256 == r2.digest_sha256
+    assert r1.digest_fnv1a64 == r2.digest_fnv1a64
+
+    let j1 = match render_md_v2_receipt_json(r1) { .Ok(j) => j, .Err(_) => { assert false; "" } }
+    let j2 = match render_md_v2_receipt_json(r2) { .Ok(j) => j, .Err(_) => { assert false; "" } }
+    assert j1 == j2
+    assert j1.contains("\"schema\":\"bm.stream_md.v2\"")
+    assert j1.contains("\"policy_allows_https\":true")
+    assert j1.contains("\"links_stripped\":2")
+}
+
+test "v2 3. script, oversized code fence, and oversized table fail closed" {
+    let policy = LinkPolicy.default()
+    let limits = MdV2Limits.default()
+
+    let script_blocks: Vec<MdBlock> = [MdBlock.Paragraph { text: "<script>alert(1)</script>" }]
+    assert match audit_and_sanitize_md_v2(script_blocks, policy, limits) {
+        .Err(.ForbiddenHtmlTag) => true,
+        _ => false,
+    }
+
+    let handler_blocks: Vec<MdBlock> = [MdBlock.Paragraph { text: "<img src=x onerror=alert(1)>" }]
+    assert match audit_and_sanitize_md_v2(handler_blocks, policy, limits) {
+        .Err(.ForbiddenEventHandler) => true,
+        _ => false,
+    }
+
+    let tight_code = MdV2Limits {
+        max_blocks: 16u64,
+        max_output_bytes: 4096u64,
+        max_code_bytes: 8u64,
+        max_lang_bytes: 16u64,
+        max_table_cols: 2u64,
+        max_table_rows: 1u64,
+        max_table_cell_bytes: 8u64,
+        max_headings: 8u64,
+    }
+    let big_code: Vec<MdBlock> = [MdBlock.CodeFence { lang: "rust", body: "123456789", closed: true }]
+    assert match audit_and_sanitize_md_v2(big_code, LinkPolicy.default(), tight_code) {
+        .Err(.CodeFenceTooLarge) => true,
+        _ => false,
+    }
+
+    let wide_table: Vec<MdBlock> = [MdBlock.Table { headers: ["a", "b", "c"], rows: [] }]
+    assert match audit_and_sanitize_md_v2(wide_table, LinkPolicy.default(), tight_code) {
+        .Err(.TableTooManyCols) => true,
+        _ => false,
+    }
+
+    let tall_table: Vec<MdBlock> = [MdBlock.Table { headers: ["a"], rows: [["1"], ["2"]] }]
+    assert match audit_and_sanitize_md_v2(tall_table, LinkPolicy.default(), tight_code) {
+        .Err(.TableTooManyRows) => true,
+        _ => false,
+    }
+
+    let big_cell: Vec<MdBlock> = [MdBlock.Table { headers: ["a"], rows: [["123456789"]] }]
+    assert match audit_and_sanitize_md_v2(big_cell, LinkPolicy.default(), tight_code) {
+        .Err(.TableCellTooLarge) => true,
+        _ => false,
+    }
+}
+
+test "v2 4. render_md_v2_receipt_json rejects host-path strings, control bytes, and bad digest" {
+    let host_blocks: Vec<MdBlock> = [MdBlock.Heading { level: 1u8, text: "Open /home/alice/secret.txt" }]
+    let host_rep = match audit_and_sanitize_md_v2(host_blocks, LinkPolicy.default(), MdV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert match render_md_v2_receipt_json(host_rep) {
+        .Err(.HostPathForbidden) => true,
+        _ => false,
+    }
+
+    let ctrl_blocks: Vec<MdBlock> = [MdBlock.Heading { level: 1u8, text: "Bad\x00Title" }]
+    let ctrl_rep = match audit_and_sanitize_md_v2(ctrl_blocks, LinkPolicy.default(), MdV2Limits.default()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert match render_md_v2_receipt_json(ctrl_rep) {
+        .Err(.ControlByte) => true,
+        _ => false,
+    }
+
+    let bad_digest = MdV2AuditReport {
+        safe_html: "<p>ok</p>",
+        headings: [],
+        counts: MdV2Counts {
+            block_count: 1u64,
+            heading_count: 0u64,
+            code_fence_count: 0u64,
+            table_count: 0u64,
+            table_rows_total: 0u64,
+            links_accepted: 0u64,
+            links_stripped: 0u64,
+            code_langs_sanitized: 0u64,
+            unsafe_constructs_rejected: 0u64,
+        },
+        policy_allows_https: false,
+        digest_sha256: "not-a-sha256",
+        digest_fnv1a64: 0u64,
+    }
+    assert match render_md_v2_receipt_json(bad_digest) {
+        .Err(.InvalidDigest) => true,
+        _ => false,
+    }
+}
