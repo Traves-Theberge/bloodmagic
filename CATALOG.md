@@ -1,6 +1,6 @@
 # Package catalog
 
-438 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+439 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -403,7 +403,7 @@
 
 ## Graphics
 
-71 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+72 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -413,6 +413,7 @@
 | [`bm_gpu`](libs/gpu/bm_gpu/) | Core | Reusable compute surfaces and staging buffers |
 | [`bm_platform_gpu`](libs/gpu/bm_platform_gpu/) | Experimental | Cross-platform backend contract and shader validation |
 | [`bm_wgsl`](libs/gpu/bm_wgsl/) | Experimental | Four core UI shaders from one WGSL source |
+| [`bm_gpu_plan`](libs/gpu/bm_gpu_plan/) | Experimental | WebGPU passes, buffers and HDR post processing described as data |
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |

@@ -149,6 +149,61 @@ function clampEvalSize(w, h) {
   return [dw, dh];
 }
 
+// Runs in the page. The studio opens a study, second and size from its link and exports a PNG on E.
+// These helpers drive that, read the PNG back and score it with the module's own pixel diff.
+async function installPageHelpers(study) {
+  const { instance } = await WebAssembly.instantiate(await (await fetch("./visual_craft.wasm")).arrayBuffer(), {});
+  const wasm = instance.exports;
+  wasm.__wasm_call_ctors?.();
+  const surface = document.querySelector("canvas[data-blood]");
+  const stage = document.querySelector("canvas[data-blood-gpu]");
+  let saved, serial = 0;
+  const click = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () { if (this.download && saved) saved(this.href); else click.call(this); };
+  const press = (key) => surface.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  const go = (rest) => new Promise((resolve) => {
+    addEventListener("hashchange", () => resolve(), { once: true });
+    location.hash = `study=${study}&${rest}&n=${++serial}`;
+  });
+  window.__readbackGpu = async (w, h, t) => {
+    const from = performance.now();
+    await go(`t=${t}&size=${w}x${h}`);
+    const url = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Export timed out")), 20000);
+      saved = (href) => { clearTimeout(timer); resolve(href); };
+      press("e");
+    });
+    saved = undefined;
+    const image = await createImageBitmap(await (await fetch(url)).blob());
+    const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0);
+    if (image.width !== w || image.height !== h) throw new Error(`Exported ${image.width} by ${image.height}, not ${w} by ${h}`);
+    return { w, h, ms: performance.now() - from, data: context.getImageData(0, 0, w, h).data };
+  };
+  window.__evalDiffRaw = (ref, ren, w, h) => {
+    const n = w * h * 4, at = (p) => new Uint8Array(wasm.memory.buffer, p, n);
+    at(wasm.vc_ref_ptr()).set(ref);
+    at(wasm.vc_fb_ptr()).set(ren);
+    const ok = wasm.vc_eval_diff(w, h);
+    return { ok, m: Array.from(new Float32Array(wasm.memory.buffer, wasm.vc_metrics_ptr(), 12)), hm: at(wasm.vc_diff_ptr()).slice() };
+  };
+  // The size of a study is the size its stage takes.
+  const sized = async (rest) => {
+    await go(rest);
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      if (stage.style.width && !stage.style.visibility) return [stage.width, stage.height];
+    }
+    return null;
+  };
+  const gpu = await sized("t=0");
+  if (!gpu) return { active: false };
+  await sized("t=0&res=hi");
+  await new Promise((r) => setTimeout(r, 1500));
+  const k = Math.min(0.75, 640 / Math.max(...gpu));
+  return { active: true, gpu, gpuHi: [stage.width, stage.height], evalSize: gpu.map((v) => v * k) };
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -401,7 +456,7 @@ async function main() {
 
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address();
-    const pageUrl = `http://127.0.0.1:${port}/web_visual_craft/?study=${opts.study}&capture=1&bare=1`;
+    const pageUrl = `http://127.0.0.1:${port}/web_visual_craft/?study=${opts.study}&t=0`;
 
     const chromeArgs = [
       "--headless=new",
@@ -452,13 +507,13 @@ async function main() {
     const deadline = Date.now() + 30000;
     let ready = false;
     while (Date.now() < deadline) {
-      ready = await cdp.evalJson("Boolean(window.__vcReady)");
+      ready = await cdp.evalJson("document.body?.dataset.ready !== undefined");
       if (ready) break;
       await new Promise((r) => setTimeout(r, 150));
     }
-    if (!ready) throw new Error("Timed out waiting for window.__vcReady");
+    if (!ready) throw new Error("Timed out waiting for the studio");
 
-    const meta = await cdp.evalJson("window.__gpuMeta()");
+    const meta = await cdp.evalJson(`(${installPageHelpers})(${opts.study})`);
     if (!meta?.active) {
       throw new Error(`Study ${opts.study} is not active on WebGPU HDR (adapter unavailable or shader failed to load)`);
     }

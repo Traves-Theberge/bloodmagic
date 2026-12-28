@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT
+namespace bm_gpu_plan
+
+// An HDR picture as a list of draws: scene passes into a half-float target, then bloom,
+// optional glare and an AgX composite from hdr-postfx.wgsl.
+
+const HDR: str = "rgba16float"
+const MASK: str = "r8unorm"
+const DEPTH: str = "depth24plus"
+const LEVELS: u64 = 5u64
+
+/// How a draw mixes with what is there. Colours are premultiplied unless noted.
+@derive(Copy, Eq)
+pub enum Blend {
+    Off,
+    /// Light added to light.
+    Add,
+    /// Over, colour and alpha.
+    Over,
+    /// Over, and alpha falls to what stays visible behind.
+    Cover,
+    /// Over, leaving alpha alone.
+    Tint,
+    /// Darken only.
+    Shade,
+    /// Over with straight alpha.
+    Straight,
+    /// Keep the larger value.
+    Peak,
+}
+
+@derive(Copy, Eq)
+pub enum Depth { Off, Ignore, Behind, Level, Write }
+
+/// Something a draw reads, at a binding slot.
+pub enum Read {
+    Uniforms(u32),
+    /// Smooth sampling, clamped or repeating. `Tile` also blends mip levels.
+    Clamp(u32),
+    Repeat(u32),
+    Tile(u32),
+    /// A named layer drawn earlier in this frame.
+    Layer { slot: u32, name: str },
+    /// The same layer as the previous frame left it.
+    Before { slot: u32, name: str },
+    /// Scene data by index, as a storage or uniform buffer.
+    Data { slot: u32, index: u64 },
+    /// One of the scene's own textures, all levels, by index.
+    Baked { slot: u32, index: u64 },
+    /// Four floats for a blur: the step of `x` and `y` texels of a named layer, then `reach`.
+    Step { slot: u32, name: str, x: f64, y: f64, reach: f64 },
+}
+
+pub struct Draw {
+    pub vs: str
+    pub fs: str
+    pub vertices: u32 = 3u32
+    pub copies: u32 = 1u32
+    pub blend: Blend = .Off
+    /// Mixing in the glow mask, when the pass has one.
+    pub glow: Blend = .Off
+    pub depth: Depth = .Off
+    pub coverage: bool = false
+    pub reads: Vec<Read> = [.Uniforms(0u32)]
+}
+
+pub struct Stage {
+    /// Empty for the picture itself.
+    pub name: str = ""
+    /// Share of the picture's size, or a fixed size when `width` is set.
+    pub scale: f64 = 1.0
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub samples: u32 = 1u32
+    pub glow: bool = false
+    pub clear: [f64; 4]
+    pub glow_clear: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub draws: Vec<Draw>
+}
+
+/// What a compute pass binds: one level of a scene texture, or scene data.
+pub enum Source {
+    Level { slot: u32, texture: u64, level: u32 },
+    Data { slot: u32, index: u64 },
+}
+
+/// One compute pass, run once before the first frame.
+pub struct Fill {
+    pub files: Vec<str>
+    pub entry: str
+    /// Workgroups in x, y and z.
+    pub groups: (u32, u32, u32)
+    pub reads: Vec<Source>
+}
+
+@derive(Copy)
+pub struct Look {
+    pub bloom: f32
+    pub threshold: f32
+    pub fringe: f32
+    pub exposure: f32
+    pub grain: f32
+    pub raster: f32 = 0.0f32
+    pub agx: f32 = 1.0f32
+    /// Tone curve in the units; the tens choose what may bloom.
+    pub curve: f32
+    pub glare: f32 = 0.0f32
+    pub glare_angle: f32 = 0.0f32
+}
+
+pub struct Scene {
+    pub label: str
+    pub files: Vec<str>
+    pub stages: Vec<Stage>
+    pub look: Look
+    pub data: Vec<Vec<u8>> = []
+    /// Textures the fills write.
+    pub textures: Vec<Texture> = []
+    pub fills: Vec<Fill> = []
+}
+
+pub struct Picture {
+    pub plan: Plan
+    pub uniforms: Ref
+    /// An 8-bit copy of the picture, filled by `capture`.
+    pub copy: Ref
+    /// Passes for even and odd frames. They differ only when a layer reads itself.
+    priv even: Vec<u64>
+    priv odd: Vec<u64>
+    priv show: u64
+    priv shot: u64
+}
+
+/// Passes that draw one frame, and with `capture` also fill the readable copy.
+pub fn Picture.run(p: Picture, frame: u64, capture: bool = false) -> Vec<u64> {
+    let out = if frame % 2u64 == 0u64 { p.even.clone() } else { p.odd.clone() }
+    out.push(p.show)
+    if capture { out.push(p.shot) }
+    move out
+}
+
+fn mix(color_from: str, color_to: str, alpha_from: str, alpha_to: str, op: str = "add") -> str {
+    ",\"blend\":{\"color\":{\"srcFactor\":\"${color_from}\",\"dstFactor\":\"${color_to}\",\"operation\":\"${op}\"},\"alpha\":{\"srcFactor\":\"${alpha_from}\",\"dstFactor\":\"${alpha_to}\",\"operation\":\"${op}\"}}"
+}
+
+fn target(format: str, blend: Blend) -> str {
+    let rest = "one-minus-src-alpha"
+    let how = match blend {
+        .Off => "",
+        .Add => mix("one", "one", "one", "one"),
+        .Over => mix("one", rest, "one", rest),
+        .Cover => mix("one", rest, "zero", rest),
+        .Tint => mix("one", rest, "zero", "one"),
+        .Shade => mix("zero", rest, "zero", rest),
+        .Straight => mix("src-alpha", rest, "one", rest),
+        .Peak => mix("one", "one", "one", "one", "max"),
+    }
+    "{\"format\":\"${format}\"${how}}"
+}
+
+fn depth_state(d: Depth) -> str {
+    let (compare, write) = match d {
+        .Off => return "",
+        .Ignore => ("always", false),
+        .Behind => ("less", false),
+        .Level => ("less-equal", false),
+        .Write => ("less", true),
+    }
+    ",\"depthStencil\":{\"format\":\"${DEPTH}\",\"depthWriteEnabled\":${write},\"depthCompare\":\"${compare}\"}"
+}
+
+fn color(view: str, clear: [f64; 4], resolve: str = "") -> str {
+    let into = if resolve.is_empty() { "" } else { ",\"resolveTarget\":${resolve}" }
+    let store = if resolve.is_empty() { "store" } else { "discard" }
+    "{\"view\":${view}${into},\"loadOp\":\"clear\",\"storeOp\":\"${store}\",\"clearValue\":{\"r\":${clear[0]},\"g\":${clear[1]},\"b\":${clear[2]},\"a\":${clear[3]}}}"
+}
+
+struct Layer { name: str, view: Ref, width: u32, height: u32 }
+
+struct Kit {
+    layers: Vec<Layer>
+    data: Vec<Ref>
+    baked: Vec<Ref>
+    uniforms: Ref
+    clamp: Ref
+    repeat: Ref
+    tile: Ref
+}
+
+fn Kit.view(k: Kit, name: str) -> Option<Ref> {
+    for l in k.layers { if l.name == name { return .Some(l.view) } }
+    .None
+}
+
+// A layer that reads itself has a second texture, marked with a prime, and the two take turns.
+fn Kit.find(k: Kit, name: str, turn: u64) -> Ref {
+    if turn == 1u64 { if k.view("${name}'") is .Some(v) { return v } }
+    k.view(name) ?? nowhere()
+}
+
+/// A reference to nothing. The plan lists it as a fault.
+fn nowhere() -> Ref { Ref { at: 9007199254740991u64 } }
+
+fn pick(list: [Ref], at: u64) -> Ref { if at < list.len { list[at] } else { nowhere() } }
+
+fn steps(s: Scene, name: str) -> bool {
+    for stage in s.stages {
+        if stage.name != name { continue }
+        for d in stage.draws { for r in d.reads { if r is .Before { .. } { return true } } }
+    }
+    false
+}
+
+fn half(n: u32) -> u32 { std.num.max(1u32, (n + 1u32) / 2u32) }
+
+fn share(n: u32, by: f64) -> u32 { std.num.max(1u32, (n.to_f64() * by + 0.5).floor().to_u32()) }
+
+fn Kit.size(k: Kit, name: str) -> (f64, f64) {
+    for l in k.layers { if l.name == name { return (l.width.to_f64(), l.height.to_f64()) } }
+    (1.0, 1.0)
+}
+
+/// Make the scene's textures, run its fills and return the views the draws read.
+fn bake(mut p: Plan, s: Scene, data: [Ref]) -> Vec<Ref> {
+    let textures: Vec<Ref> = []
+    let views: Vec<Ref> = []
+    for t in s.textures {
+        let made = p.texture(t.clone())
+        textures.push(made)
+        views.push(p.view(made))
+    }
+    let passes: Vec<Pass> = []
+    for f in s.fills {
+        let module = p.shader(s.label, f.files)
+        let pipeline = p.compute_pipeline(module, f.entry)
+        let binds: Vec<Bind> = []
+        for r in f.reads {
+            binds.push(match r {
+                .Level { slot, texture, level } => .Resource { slot, of: p.view(pick(textures, texture), level, 1u32) },
+                .Data { slot, index } => .Buffer { slot, of: pick(data, index) },
+            })
+        }
+        let group = p.bind(pipeline, binds)
+        let pass = Pass.compute()
+        let (x, y, z) = f.groups
+        pass.dispatch(pipeline, group, x, y, z)
+        passes.push(move pass)
+    }
+    if passes.len() > 0u64 { p.once(passes) }
+    move views
+}
+
+/// Turn a scene into a plan at one size. `format` is the canvas format the stage reported and
+/// `library` the folder of the shared shaders.
+pub fn Scene.plan(s: Scene, width: u32, height: u32, format: str, library: str) -> Picture {
+    let p = Plan.new(width, height)
+    p.configure(format)
+    let uniforms = p.buffer("uniforms", 64u64, BUFFER_UNIFORM | BUFFER_COPY)
+    let kit = Kit { layers: [], data: [], baked: [], uniforms, clamp: p.sampler(false), repeat: p.sampler(true), tile: p.sampler(true, true) }
+    for i in 0u64..s.data.len() {
+        kit.data.push(p.filled("${s.label} data ${i}", s.data[i].clone(), BUFFER_STORAGE | BUFFER_UNIFORM))
+    }
+    kit.baked = bake(mut p, s, kit.data)
+
+    let reads = TEXTURE_SAMPLE | TEXTURE_TARGET
+    for name in ["", "glow"] {
+        let store = if name.is_empty() { HDR } else { MASK }
+        let texture = p.texture(Texture { label: "picture ${name}", width, height, format: store.clone(), usage: reads })
+        kit.layers.push(Layer { name: name.clone(), view: p.view(texture), width, height })
+    }
+    let looped = false
+    for stage in s.stages {
+        if stage.name.is_empty() { continue }
+        let w = if stage.width > 0u32 { stage.width } else { share(width, stage.scale) }
+        let h = if stage.width > 0u32 { stage.height } else { share(height, stage.scale) }
+        let keeps = steps(s, stage.name)
+        looped = looped || keeps
+        for turn in 0u64..(if keeps { 2u64 } else { 1u64 }) {
+            let label = if turn == 0u64 { stage.name.clone() } else { "${stage.name}'" }
+            let texture = p.texture(Texture { label: label.clone(), width: w, height: h, format: HDR.clone(), usage: reads })
+            kit.layers.push(Layer { name: label, view: p.view(texture), width: w, height: h })
+        }
+    }
+
+    let module = p.shader(s.label, s.files)
+    let even: Vec<u64> = []
+    let odd: Vec<u64> = []
+    for turn in 0u64..(if looped { 2u64 } else { 1u64 }) {
+        for stage in s.stages {
+            let n = p.pass(scene_pass(mut p, s, stage, kit, module, turn, width, height))
+            if turn == 0u64 { even.push(n) } else { odd.push(n) }
+        }
+    }
+    if !looped { odd = even.clone() }
+    let post = finish(mut p, s.look, kit, width, height, format, library)
+    for n in post.common { even.push(n); odd.push(n) }
+    Picture { plan: move p, uniforms, copy: post.copy, even: move even, odd: move odd, show: post.show, shot: post.shot }
+}
+
+fn scene_pass(mut p: Plan, s: Scene, stage: Stage, kit: Kit, module: Ref, turn: u64, width: u32, height: u32) -> Pass {
+    let w = if stage.width > 0u32 { stage.width } else { share(width, stage.scale) }
+    let h = if stage.width > 0u32 { stage.height } else { share(height, stage.scale) }
+    let into = kit.find(stage.name, turn).json()
+    let smooth = stage.samples > 1u32
+    let deep = false
+    for d in stage.draws { deep = deep || d.depth != .Off }
+
+    let colors: Vec<str> = []
+    if smooth {
+        let many = p.texture(Texture { label: "${stage.name} samples", width: w, height: h, samples: stage.samples, format: HDR.clone(), usage: TEXTURE_TARGET })
+        colors.push(color(p.view(many).json(), stage.clear, into))
+    } else { colors.push(color(into, stage.clear)) }
+    if stage.glow {
+        let mask = kit.find("glow", 0u64).json()
+        if smooth {
+            let many = p.texture(Texture { label: "glow samples", width: w, height: h, samples: stage.samples, format: MASK.clone(), usage: TEXTURE_TARGET })
+            colors.push(color(p.view(many).json(), stage.glow_clear, mask))
+        } else { colors.push(color(mask, stage.glow_clear)) }
+    }
+    let below = ""
+    if deep {
+        let depth = p.texture(Texture { label: "${stage.name} depth", width: w, height: h, samples: stage.samples, format: DEPTH.clone(), usage: TEXTURE_TARGET })
+        below = ",\"depthStencilAttachment\":{\"view\":${p.view(depth).json()},\"depthClearValue\":1,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"discard\"}"
+    }
+    let pass = Pass.render("\"colorAttachments\":[${std.text.join(colors, ",")}]${below}")
+    for d in stage.draws {
+        let targets = target(HDR, d.blend)
+        if stage.glow { targets.push(",${target(MASK, d.glow)}") }
+        let samples = ",\"multisample\":{\"count\":${stage.samples},\"alphaToCoverageEnabled\":${d.coverage}}"
+        let pipeline = p.render_pipeline(module, d.vs, d.fs, targets, "${depth_state(d.depth)}${samples}")
+        let binds: Vec<Bind> = []
+        for r in d.reads {
+            binds.push(match r {
+                .Uniforms(slot) => .Buffer { slot, of: kit.uniforms },
+                .Clamp(slot) => .Resource { slot, of: kit.clamp },
+                .Repeat(slot) => .Resource { slot, of: kit.repeat },
+                .Tile(slot) => .Resource { slot, of: kit.tile },
+                .Layer { slot, name } => .Resource { slot, of: kit.find(name, turn) },
+                .Before { slot, name } => .Resource { slot, of: kit.find(name, 1u64 - turn) },
+                .Data { slot, index } => .Buffer { slot, of: pick(kit.data, index) },
+                .Baked { slot, index } => .Resource { slot, of: pick(kit.baked, index) },
+                .Step { slot, name, x, y, reach } => {
+                    let (tw, th) = kit.size(name)
+                    .Buffer { slot, of: p.filled("blur step", float_bytes([(x / tw).to_f32(), (y / th).to_f32(), reach.to_f32(), 0.0f32]), BUFFER_UNIFORM) }
+                },
+            })
+        }
+        pass.draw(pipeline, p.bind(pipeline, binds), d.vertices, d.copies)
+    }
+    move pass
+}
+
+struct Finish { common: Vec<u64>, show: u64, shot: u64, copy: Ref }
+
+fn post_layout(mut p: Plan) -> str {
+    let (layout, _) = p.shared_layout([.Sampler, .Image, .Image, .Uniform, .Uniform, .Image], STAGE_FRAGMENT)
+    layout.json()
+}
+
+/// What may bloom: 1 picks bright colour in the shader, 2 uses the glow mask, 4 also dims by it.
+fn Look.flags(l: Look) -> u32 {
+    if l.curve >= 9.5f32 { ((l.curve.to_f64() + 0.5) * 0.1).floor().to_u32() } else { 0u32 }
+}
+
+fn finish(mut p: Plan, look: Look, kit: Kit, width: u32, height: u32, format: str, library: str) -> Finish {
+    let layout = post_layout(mut p)
+    let module = p.shader("hdr post", ["${library}hdr-postfx.wgsl"])
+    let hdr = target(HDR, .Off)
+    let lit = target(HDR, .Add)
+    let pick = p.render_pipeline(module, "vs_quad", "fs_prefilter", hdr, "", layout)
+    let down = p.render_pipeline(module, "vs_quad", "fs_kawase_down", hdr, "", layout)
+    let up = p.render_pipeline(module, "vs_quad", "fs_kawase_up", lit, "", layout)
+    let streak = p.render_pipeline(module, "vs_quad", "fs_anamorphic_glare", lit, "", layout)
+    let on_screen = p.render_pipeline(module, "vs_quad", "fs_composite", target(format, .Off), "", layout)
+    let on_copy = p.render_pipeline(module, "vs_quad", "fs_composite", target("rgba8unorm", .Off), "", layout)
+
+    let none = p.texture(Texture { label: "none", width: 1u32, height: 1u32, format: HDR.clone(), usage: TEXTURE_SAMPLE })
+    let empty = p.view(none)
+    let sizes: Vec<(u32, u32)> = []
+    let views: Vec<Ref> = []
+    let w = half(width)
+    let h = half(height)
+    for i in 0u64..LEVELS {
+        let t = p.texture(Texture { label: "bloom ${i}", width: w, height: h, format: HDR.clone(), usage: TEXTURE_SAMPLE | TEXTURE_TARGET })
+        views.push(p.view(t))
+        sizes.push((w, h))
+        w = half(w)
+        h = half(h)
+    }
+    let copy = p.texture(Texture { label: "copy", width, height, format: "rgba8unorm", usage: TEXTURE_TARGET | TEXTURE_READ })
+
+    let flags = look.flags()
+    let picture = kit.find("", 0u64)
+    let glow = kit.find("glow", 0u64)
+    let common: Vec<u64> = []
+    let black: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let first = p.post_group(kit, pick, picture, empty, if (flags & 2u32) != 0u32 { glow } else { empty }, (width, height), 1.0f32, 1.0f32)
+    common.push(p.quad(pick, first, color(views[0].json(), black)))
+    for i in 0u64..LEVELS - 1u64 {
+        let group = p.post_group(kit, down, views[i], empty, empty, sizes[i], 1.0f32, 1.0f32)
+        common.push(p.quad(down, group, color(views[i + 1u64].json(), black)))
+    }
+    let weights = [0.68f32, 0.56f32, 0.44f32, 0.34f32]
+    for i in 0u64..LEVELS - 1u64 {
+        let from = LEVELS - 1u64 - i
+        let group = p.post_group(kit, up, views[from], empty, empty, sizes[from], 1.15f32, weights[i])
+        common.push(p.quad(up, group, onto(views[from - 1u64])))
+    }
+    if look.glare > 0.0f32 {
+        let group = p.post_group(kit, streak, views[1], empty, empty, sizes[1], 1.0f32, look.glare, look.glare_angle)
+        common.push(p.quad(streak, group, onto(views[0])))
+    }
+    let dims = (flags & 4u32) != 0u32 && (flags & 1u32) == 0u32
+    let last = p.post_group(kit, on_screen, picture, views[0], if dims { glow } else { empty }, (width, height), 1.0f32, 1.0f32)
+    let show = p.quad(on_screen, last, color("{\"$\":\"canvas\"}", black))
+    let shot = p.quad(on_copy, last, color(p.view(copy).json(), black))
+    Finish { common: move common, show, shot, copy }
+}
+
+fn onto(view: Ref) -> str { "{\"view\":${view.json()},\"loadOp\":\"load\",\"storeOp\":\"store\"}" }
+
+fn Plan.quad(mut p: Plan, pipeline: Ref, group: Ref, attachment: str) -> u64 {
+    let pass = Pass.render("\"colorAttachments\":[${attachment}]")
+    pass.draw(pipeline, group, 3u32, 1u32)
+    p.pass(pass)
+}
+
+fn Plan.post_group(mut p: Plan, kit: Kit, pipeline: Ref, from: Ref, bloom: Ref, mask: Ref, size: (u32, u32),
+              radius: f32, weight: f32, angle: f32 = 0.0f32) -> Ref {
+    let (w, h) = size
+    let step = p.filled("post step", float_bytes([1.0f32 / w.to_f32(), 1.0f32 / h.to_f32(), radius, weight, angle, 0.0f32, 0.0f32, 0.0f32]), BUFFER_UNIFORM)
+    p.bind(pipeline, [.Resource { slot: 0u32, of: kit.clamp }, .Resource { slot: 1u32, of: from },
+        .Resource { slot: 2u32, of: bloom }, .Buffer { slot: 3u32, of: kit.uniforms },
+        .Buffer { slot: 4u32, of: step }, .Resource { slot: 5u32, of: mask }])
+}
+
+/// The 64 bytes every scene and the post passes share.
+pub fn Look.uniforms(l: Look, seconds: f32, width: u32, height: u32, density: f32, a: f32, b: f32, c: f32, id: f32) -> Vec<u8> {
+    float_bytes([seconds, width.to_f32(), height.to_f32(), density, a, b, c, id,
+        l.bloom, l.threshold, l.fringe, l.exposure, l.grain, l.raster, l.agx, l.curve])
+}

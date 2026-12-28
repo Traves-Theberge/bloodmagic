@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT
+namespace bm_visual_craft
+
+// The studio around the studies: which one is shown, its dials, the clock, and what the page's
+// GPU stage has to build and run. Painting is in room_paint.blood, input in room_input.blood.
+
+const TAB: u32 = 1u32
+const SAVE: u32 = 2u32
+const ROW: u32 = 3u32
+const DIAL: u32 = 4u32
+const PLAY: u32 = 5u32
+const RESET: u32 = 6u32
+const LARGE: u32 = 7u32
+const LIST: u32 = 8u32
+const STEP: u32 = 9u32
+const PICTURE: u32 = 10u32
+
+const GROUPS: [str; 4] = ["Forms", "Elements", "Figures", "Signs"]
+
+/// A still opens here, where every study has something to show.
+const OPENING: f64 = 2.0
+/// Frames drawn after a change while paused, so that layers which read themselves settle.
+const SETTLE: u32 = 6u32
+/// Times a lost device is asked for again before the processor takes over.
+const RETRIES: u32 = 3u32
+
+/// What the page's GPU stage tells the module, in the loader's numbering.
+@derive(Copy, Eq)
+pub enum Signal { Unavailable, Ready, Lost, Built, Failed, Shown, Hidden }
+
+pub fn Signal.from(kind: u32) -> Option<Signal> {
+    match kind {
+        0u32 => .Some(.Unavailable), 1u32 => .Some(.Ready), 2u32 => .Some(.Lost), 3u32 => .Some(.Built),
+        4u32 => .Some(.Failed), 5u32 => .Some(.Shown), 6u32 => .Some(.Hidden), _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+enum Engine { Waiting, Building, Running, Software }
+
+pub struct Download { pub name: str, pub data: Vec<u8> }
+
+pub struct Room {
+    pub board: bm_surface.Board
+    pub download: Option<Download> = .None
+    priv entries: Vec<Entry>
+    priv at: u64 = 0u64
+    priv dials: Vec<[f64; 3]>
+    priv seconds: f64 = 0.0
+    priv last: f64 = -1.0
+    priv playing: bool = true
+    priv large: bool = false
+    /// Fixed picture size, for captures.
+    priv size: Option<(u32, u32)> = .None
+    priv quiet: bool = false
+    priv shown: bool = true
+    // GPU
+    priv engine: Engine = .Waiting
+    priv format: str = ""
+    priv reason: str = ""
+    priv losses: u32 = 0u32
+    priv picture: Option<Built> = .None
+    priv plan: str = ""
+    priv order: str = ""
+    priv uniforms: Vec<u8> = []
+    priv frame: u64 = 0u64
+    priv settle: u32 = 0u32
+    /// Where the stage was last told to be.
+    priv spot: str = ""
+    priv saving: bool = false
+    // Processor
+    priv soft: Vec<u8> = []
+    priv soft_size: [u32; 2] = [0u32, 0u32]
+    priv soft_from: f64 = -1.0
+    priv soft_wait: f64 = 0.0
+    // Input
+    priv dirty: bool = true
+    priv list: bool = false
+    priv hover: Option<bm_folio.Point> = .None
+    priv held: Option<bm_surface.Target> = .None
+    priv from: bm_folio.Point
+    priv focus: Option<(u32, u64)> = .None
+    priv spoken: str = ""
+    priv message: str = ""
+}
+
+struct Built { of: bm_gpu_plan.Picture, look: bm_gpu_plan.Look, width: u32, height: u32 }
+
+/// Fonts are the heading, body and mono files, in that order.
+pub fn Room.load(files: [Vec<u8>], w: u64, h: u64, density: f64, query: str = "") -> Room fails { bm_folio.AssetError } {
+    if files.len != 3u64 { fail bm_folio.AssetError { asset: "files", reason: "Expected three fonts." } }
+    let .Some(c) = bm_folio.Canvas.new(w, h) else { fail bm_folio.AssetError { asset: "canvas", reason: "Cannot draw ${w} by ${h} pixels." } }
+    let fonts = bm_folio.Type.from_files(files[0], files[1], files[2])?
+    let entries = catalogue()
+    let dials: Vec<[f64; 3]> = []
+    for e in entries { dials.push(first(e)) }
+    let r = Room { board: bm_surface.Board.new(move c, move fonts, density), entries: move entries, dials: move dials, from: bm_folio.pt(0.0, 0.0) }
+    r.route(query)
+    move r
+}
+
+fn first(e: Entry) -> [f64; 3] { [e.dials[0].first, e.dials[1].first, e.dials[2].first] }
+
+fn number(text: str) -> Option<f64> {
+    let v = try { std.num.parse_f64(text)? } catch { _ => { return .None } }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// Read a link: `study` is the shader number, `res=hi` the larger size, `engine=cpu` the processor,
+/// `t` a second to hold, `size=WxH` a fixed size, and `a`, `b`, `c` the dials.
+pub fn Room.route(mut r: Room, query: str) {
+    let before = (r.at, r.pixels())
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        let pair = part.split("=")
+        if pair.len() != 2u64 { continue }
+        let value = pair[1].clone()
+        match pair[0] {
+            "study" => {
+                if number(value) is .Some(id) {
+                    for i in 0u64..r.entries.len() { if r.entries[i].id.to_f64() == id { r.at = i } }
+                }
+            }
+            "res" => { r.large = value == "hi" }
+            "engine" => { if value == "cpu" { r.engine = .Software } }
+            "t" => {
+                if number(value) is .Some(t) && t >= 0.0 {
+                    r.seconds = t
+                    r.playing = false
+                }
+            }
+            "size" => {
+                let side = value.split("x")
+                if side.len() == 2u64 && number(side[0]) is .Some(w) && number(side[1]) is .Some(h) && w >= 16.0 && h >= 16.0 && w <= 2048.0 && h <= 2048.0 {
+                    r.size = .Some((w.to_u32(), h.to_u32()))
+                }
+            }
+            "a" => r.set(0u64, number(value)),
+            "b" => r.set(1u64, number(value)),
+            "c" => r.set(2u64, number(value)),
+            _ => {}
+        }
+    }
+    if r.engine != .Software && r.picture.is_some() && before == (r.at, r.pixels()) { r.change() } else { r.rebuild() }
+}
+
+fn Room.set(mut r: Room, dial: u64, value: Option<f64>) {
+    let .Some(v) = value else { return }
+    let d = r.entries[r.at].dials[dial]
+    let snapped = d.low + ((v - d.low) / d.step + 0.5).floor() * d.step
+    let next = std.f64.max(d.low, std.f64.min(d.high, snapped))
+    if next == r.dials[r.at][dial] { return }
+    r.dials[r.at][dial] = next
+    r.change()
+}
+
+/// The link that opens this view.
+pub fn Room.query(r: Room) -> str {
+    let e = r.entries[r.at]
+    let out = "study=${e.id}"
+    if r.large { out.push("&res=hi") }
+    if r.engine == .Software && r.reason.is_empty() { out.push("&engine=cpu") }
+    for (i, key) in [(0u64, "a"), (1u64, "b"), (2u64, "c")] {
+        if (r.dials[r.at][i] - e.dials[i].first).abs() > 0.001 { out.push("&${key}=${shown_value(r.dials[r.at][i])}") }
+    }
+    out
+}
+
+/// A dial value with two decimals.
+fn shown_value(v: f64) -> str {
+    let n = (v * 100.0 + 0.5).floor().to_u64()
+    let rest = n % 100u64
+    "${n / 100u64}.${if rest < 10u64 { "0" } else { "" }}${rest}"
+}
+
+/// Something in the picture changed: repaint, and draw frames even when paused.
+fn Room.change(mut r: Room) {
+    r.dirty = true
+    r.settle = SETTLE
+    r.soft_from = -1.0
+}
+
+fn Room.pixels(r: Room) -> (u32, u32) {
+    if r.size is .Some(s) { return s }
+    let e = r.entries[r.at]
+    if r.large { e.large } else { e.size }
+}
+
+/// Describe the current study to the stage, at the current size.
+fn Room.rebuild(mut r: Room) {
+    r.change()
+    r.picture = .None
+    r.order = ""
+    if r.engine == .Software || r.format.is_empty() { return }
+    let .Some(scene) = study_scene(r.entries[r.at].id) else { return }
+    let (w, h) = r.pixels()
+    let of = scene.plan(w, h, r.format, "../components/")
+    if of.plan.faults().len > 0u64 { r.fall_back("Bad plan, ${of.plan.faults()[0]}"); return }
+    r.plan = of.plan.json()
+    r.picture = .Some(Built { of: move of, look: scene.look, width: w, height: h })
+    r.engine = .Building
+    r.spot = ""
+    r.frame = 0u64
+}
+
+pub fn Room.select(mut r: Room, at: u64) {
+    if at >= r.entries.len() || at == r.at { return }
+    r.at = at
+    r.list = false
+    r.seconds = if r.quiet { OPENING } else { 0.0 }
+    if r.quiet { r.playing = false }
+    r.message = ""
+    r.rebuild()
+    r.say()
+}
+
+fn Room.say(mut r: Room) {
+    let e = r.entries[r.at]
+    r.spoken = "Study ${e.number}, ${e.name}. ${e.caption} ${if r.playing { "Playing" } else { "Paused" }}."
+}
+
+fn Room.toggle(mut r: Room) {
+    r.playing = !r.playing
+    r.dirty = true
+    r.spoken = if r.playing { "Playing" } else { "Paused" }
+}
+
+fn Room.reset(mut r: Room) {
+    r.dials[r.at] = first(r.entries[r.at])
+    r.seconds = if r.quiet { OPENING } else { 0.0 }
+    r.change()
+    r.spoken = "Dials reset"
+}
+
+fn Room.resolution(mut r: Room) {
+    r.large = !r.large
+    r.size = .None
+    r.rebuild()
+    let (w, h) = r.pixels()
+    r.spoken = "${w} by ${h} pixels"
+}
+
+/// Ask for a PNG of the next frame.
+fn Room.save(mut r: Room) {
+    r.dirty = true
+    if r.engine == .Software {
+        let (w, h) = (r.soft_size[0], r.soft_size[1])
+        r.keep(w, h, r.soft.clone())
+    } else if r.engine == .Running || r.engine == .Building {
+        r.saving = true
+        r.settle = std.num.max(r.settle, 1u32)
+    }
+}
+
+fn Room.keep(mut r: Room, w: u32, h: u32, data: [u8]) {
+    let .Some(c) = bm_folio.Canvas.new(w.to_u64(), h.to_u64()) else { return }
+    if c.pixels.len() != data.len { return }
+    let _ = std.slice.copy_bytes(mut c.pixels, data)
+    let e = r.entries[r.at]
+    let name = e.name.lower().replace(" ", "-")
+    r.download = .Some(Download { name: "visual-craft-${e.number}-${name}.png", data: c.into_png() })
+    r.message = "Saved ${w} × ${h} PNG"
+    r.spoken = "Image saved"
+    r.dirty = true
+}
+
+/// Pixels of a saved frame, back from the stage.
+pub fn Room.pixels_back(mut r: Room, w: u32, h: u32, data: [u8]) { r.keep(w, h, data) }
+
+/// News from the stage. For a lost device the answer is whether to open another.
+pub fn Room.signal(mut r: Room, s: Signal, text: str) -> bool {
+    match s {
+        .Ready => {
+            r.format = text.clone()
+            if r.engine != .Software { r.rebuild() }
+        }
+        .Built => {
+            if r.engine == .Building && r.plan.is_empty() { r.engine = .Running; r.change() }
+        }
+        .Unavailable => r.fall_back("No WebGPU here"),
+        .Failed => r.fall_back("WebGPU error"),
+        .Lost => {
+            r.losses += 1u32
+            r.format = ""
+            r.picture = .None
+            if r.losses > RETRIES { r.fall_back("The GPU stopped"); return false }
+            if r.engine != .Software { r.engine = .Waiting }
+            r.dirty = true
+            return true
+        }
+        .Shown => { r.shown = true }
+        .Hidden => { r.shown = false; r.last = -1.0 }
+    }
+    false
+}
+
+fn Room.fall_back(mut r: Room, reason: str) {
+    r.engine = .Software
+    r.reason = reason.clone()
+    r.picture = .None
+    r.plan = ""
+    r.order = ""
+    r.saving = false
+    r.change()
+}
+
+/// Take the plan waiting for the stage, if any.
+pub fn Room.plan_size(r: Room) -> u64 { r.plan.len }
+
+pub fn Room.take_plan(mut r: Room) -> str { std.mem.take(mut r.plan) }
+
+/// Bytes of a buffer: slot 0 is the frame's uniforms, the rest belong to the plan.
+pub fn Room.bytes(r: Room, slot: u32, mut out: [u8]) -> u64 {
+    if slot == 0u32 { return if out.len == r.uniforms.len() { std.slice.copy_bytes(mut out, r.uniforms) } else { 0u64 } }
+    if r.picture is .Some(p) { p.of.plan.bytes(slot, mut out) } else { 0u64 }
+}
+
+/// The next frame for the stage. Empty while nothing moves.
+pub fn Room.order_size(mut r: Room) -> u64 {
+    r.order = r.compose()
+    r.order.len
+}
+
+pub fn Room.take_order(mut r: Room) -> str { std.mem.take(mut r.order) }
+
+fn Room.compose(mut r: Room) -> str {
+    if r.engine == .Software && !r.spot.is_empty() {
+        // The processor draws on the surface below, so the stage's canvas has to go.
+        r.spot = ""
+        return bm_gpu_plan.Frame {}.json()
+    }
+    if r.engine != .Running || !r.shown { return "" }
+    let area: Option<bm_gpu_plan.Place> = if r.list { .None } else { .Some(r.place()) }
+    let spot = bm_gpu_plan.Frame { place: area }.json()
+    let moving = r.playing || r.settle > 0u32
+    if !moving && spot == r.spot { return "" }
+    r.spot = spot
+    let .Some(p) = r.picture else { return "" }
+    let f = bm_gpu_plan.Frame { place: area }
+    if moving {
+        let d = r.dials[r.at]
+        r.uniforms = p.look.uniforms(r.seconds.to_f32(), p.width, p.height, std.f64.min(2.0, r.board.density).to_f32(),
+            d[0].to_f32(), d[1].to_f32(), d[2].to_f32(), r.entries[r.at].id.to_f32())
+        f.writes.push(bm_gpu_plan.Write { to: p.of.uniforms, size: r.uniforms.len() })
+        f.run = p.of.run(r.frame, r.saving)
+        if r.saving {
+            f.read = .Some(p.of.copy)
+            f.width = p.width
+            f.height = p.height
+            r.saving = false
+        }
+        r.frame += 1u64
+        if r.settle > 0u32 { r.settle -= 1u32 }
+    }
+    f.json()
+}
+
+/// Advance the clock and repaint if needed. True when the surface has new pixels.
+pub fn Room.step(mut r: Room, now: f64, reduced: bool) -> bool {
+    if reduced != r.quiet {
+        r.quiet = reduced
+        if reduced && r.playing {
+            r.playing = false
+            if r.seconds < OPENING { r.seconds = OPENING }
+            r.change()
+        }
+    }
+    let gap = if r.last < 0.0 { 0.0 } else { now - r.last }
+    r.last = now
+    let live = r.engine == .Running || r.engine == .Software
+    if r.playing && r.shown && live { r.seconds += std.f64.max(0.0, std.f64.min(gap, 0.25)) }
+    let drew = r.engine == .Software && r.shown && r.soften(now, gap)
+    if !r.dirty {
+        if drew { r.paint_soft() }
+        return drew
+    }
+    r.dirty = false
+    r.paint()
+    true
+}
+
+/// Draw on the processor, resting twice as long as the last picture took.
+fn Room.soften(mut r: Room, now: f64, gap: f64) -> bool {
+    if r.soft_from >= 0.0 {
+        if r.soft_wait < 0.0 { r.soft_wait = std.f64.max(0.08, gap * 3.0) }
+        if !r.playing || now - r.soft_from < r.soft_wait { return false }
+    }
+    let e = r.entries[r.at]
+    let .Some(kind) = study_kind(e.id) else { return false }
+    let (w, h) = r.pixels()
+    let shrink = std.f64.min(1.0, (150000.0 / (w.to_f64() * h.to_f64())).sqrt())
+    let size = ((w.to_f64() * shrink).to_u32(), (h.to_f64() * shrink).to_u32())
+    let d = r.dials[r.at]
+    r.soft = render_study_rgba(kind, size.0, size.1, StudyParams { time_s: r.seconds.to_f32(), p0: d[0].to_f32(), p1: d[1].to_f32(), p2: d[2].to_f32() })
+    r.soft_size = [size.0, size.1]
+    r.soft_from = now
+    r.soft_wait = -1.0
+    true
+}
+
+pub fn Room.resize(mut r: Room, w: u64, h: u64, density: f64) -> bool {
+    r.hover = .None
+    r.held = .None
+    r.dirty = true
+    r.board.resize(w, h, density)
+}
+
+/// Text for a screen reader.
+pub fn Room.announcement(r: Room) -> str { r.spoken.clone() }
+
+/// The group of the current study, 0 to 3.
+pub fn Room.group(r: Room) -> u64 { group_of(r.entries[r.at].id) }
+
+fn group_of(id: u32) -> u64 { std.num.min(3u32, id / 15u32).to_u64() }
+
+/// Rows of a group: the first and the one after the last.
+fn Room.rows(r: Room, group: u64) -> (u64, u64) {
+    let from = r.entries.len()
+    let to = 0u64
+    for i in 0u64..r.entries.len() {
+        if group_of(r.entries[i].id) == group {
+            if from == r.entries.len() { from = i }
+            to = i + 1u64
+        }
+    }
+    (from, to)
+}

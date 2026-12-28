@@ -31,6 +31,188 @@ export function handoff(spec, file, fail) {
   addEventListener("pagehide", cancel);
 }
 
+// Optional WebGPU stage. The module describes each call as data, in order, and picks every
+// size, format and shader. This code links references, keeps results and submits passes.
+//   plan   { size: [w, h], calls: [[target, method, ...args]], passes: [[method, ...args, steps?]] }
+//   frame  { place: [x, y, w, h, top, right, bottom, left], write: [[call, offset, slot, n]],
+//            run: [pass], read: [call, w, h] }
+//   target is "device", "queue", "context" or the index of an earlier call. An argument may hold
+//   { $: call | "device" | "canvas" }, { bytes: [slot, n, tag] }, { text: [url | bytes] } or
+//   { encode: [pass] }. Blood fills a slot's bytes on request. A call repeated in the next plan
+//   keeps its result, so equal objects that must stay separate need different labels.
+// Only the methods below are ever called, and only on the device, its queue, the canvas context
+// and objects the plan made. Anything else is reported to Blood as an error.
+const STAGE_METHODS = {
+  device: ["createTexture", "createSampler", "createBuffer", "createShaderModule", "createBindGroupLayout",
+    "createPipelineLayout", "createBindGroup", "createRenderPipelineAsync", "createComputePipelineAsync"],
+  queue: ["writeBuffer", "submit"],
+  context: ["configure"],
+  made: ["createView", "getBindGroupLayout"],
+  encoder: ["beginRenderPass", "beginComputePass"],
+  pass: ["setPipeline", "setBindGroup", "draw", "dispatchWorkgroups"],
+};
+function createStage(sheet, api, id, bytes, send) {
+  const UNAVAILABLE = 0, READY = 1, LOST = 2, BUILT = 3, ERROR = 4, SHOWN = 5, HIDDEN = 6;
+  const context = sheet.getContext("webgpu"), sources = new Map(), decoder = new TextDecoder();
+  let device, kept = new Map(), plan, busy = true, reading = false, closed = false, serial = 0, placed;
+  const tell = (kind, text = "") => send(encoder.encode(text), (p, n) => api.gpu_event(id, kind, p, n));
+  const take = (size, fill) => size && send(new Uint8Array(size), (p, n) =>
+    JSON.parse(decoder.decode(bytes(p, fill(id, p, n)))));
+  const load = ([slot, size]) => send(new Uint8Array(size), (p, n) => {
+    if (api.gpu_bytes(id, slot, p, n) !== size) throw new Error("Stage data mismatch");
+    return bytes(p, n).slice();
+  });
+  const source = part => {
+    if (typeof part !== "string") return decoder.decode(load(part.bytes));
+    if (!sources.has(part)) sources.set(part, read(part).then(data => decoder.decode(data)));
+    return sources.get(part);
+  };
+
+  const permit = (kind, method) => {
+    if (!STAGE_METHODS[kind].includes(method)) throw new Error(`Stage method not allowed: ${kind}.${method}`);
+  };
+  const review = passes => {
+    for (const [method, , steps] of passes) {
+      permit("encoder", method);
+      for (const [step] of steps) permit("pass", step);
+    }
+    return passes;
+  };
+  const made = (results, at) => {
+    if (!Number.isInteger(at) || at < 0 || at >= results.length) throw new Error(`Stage object missing: ${at}`);
+    return results[at];
+  };
+
+  async function open() {
+    const adapter = context && await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    const opened = await adapter?.requestDevice();
+    if (closed) return opened?.destroy();
+    if (!opened) return tell(UNAVAILABLE);
+    device = opened;
+    device.addEventListener("uncapturederror", e => tell(ERROR, e.error.message));
+    device.lost.then(info => {
+      if (closed || device !== opened) return;
+      device = plan = undefined;
+      kept = new Map();
+      busy = true;
+      sheet.style.cssText = "visibility:hidden";
+      placed = undefined;
+      if (tell(LOST, info.message)) start();
+    });
+    tell(READY, navigator.gpu.getPreferredCanvasFormat());
+    busy = false;
+  }
+  const start = () => open().catch(e => tell(UNAVAILABLE, e.message));
+
+  async function link(value, results) {
+    const each = v => link(v, results);
+    if (Array.isArray(value)) return Promise.all(value.map(each));
+    if (!value || typeof value !== "object") return value;
+    if ("$" in value) return value.$ === "device" ? device : made(results, value.$);
+    if (value.bytes) return load(value.bytes);
+    if (value.text) return (await Promise.all(value.text.map(source))).join("\n");
+    if (value.encode) return [encode(await each(review(value.encode)))];
+    const out = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (v?.$ === "canvas") Object.defineProperty(out, key, { enumerable: true, get: () => context.getCurrentTexture().createView() });
+      else out[key] = await each(v);
+    }
+    return out;
+  }
+  function encode(passes) {
+    const commands = device.createCommandEncoder();
+    for (const [method, description, steps] of passes) {
+      const pass = commands[method](description);
+      for (const [step, ...values] of steps) pass[step](...values);
+      pass.end();
+    }
+    return commands.finish();
+  }
+
+  async function build(next) {
+    const owner = device, results = [], keys = [], fresh = new Map(), hosts = { device, queue: device.queue, context };
+    // Calls are compared by meaning: a reference is the call behind it, bytes are their tag.
+    const name = (_, v) => v?.bytes ? v.bytes.slice(1) : typeof v?.$ === "number" ? { $: keys[v.$] } : v;
+    JSON.stringify(next.calls, (_, v) => { v?.text?.forEach(source); return v; });
+    [sheet.width, sheet.height] = next.size; // Also clears the last picture.
+    owner.pushErrorScope("validation");
+    let failure;
+    try {
+      for (const [target, method, ...args] of next.calls) {
+        const known = typeof target === "string" && Object.hasOwn(hosts, target);
+        permit(known ? target : "made", method);
+        const text = JSON.stringify([typeof target === "number" ? { $: target } : target, method, args], name);
+        let entry = fresh.get(text) ?? kept.get(text);
+        if (!entry) {
+          const host = known ? hosts[target] : await made(results, target), linked = await link(args, results);
+          if (device !== owner) return;
+          entry = { key: `${serial}.${keys.length}`, value: host[method](...linked) };
+          entry.value?.catch?.(() => {});
+        }
+        fresh.set(text, entry);
+        keys.push(entry.key);
+        results.push(entry.value);
+      }
+      next.results = await Promise.all(results);
+      next.linked = await link(review(next.passes), next.results);
+    } catch (e) { failure = e; }
+    if (device !== owner) return;
+    const invalid = await owner.popErrorScope().catch(() => null);
+    if (device !== owner) return;
+    failure ??= invalid;
+    const [old, live] = failure ? [fresh, kept] : [kept, fresh];
+    for (const [text, entry] of old) {
+      if (!live.has(text)) Promise.resolve(entry.value).then(v => v?.destroy?.(), () => {});
+    }
+    if (!failure) { kept = fresh; plan = next; }
+    tell(failure ? ERROR : BUILT, failure?.message);
+  }
+
+  async function copy([call, w, h]) {
+    const row = Math.ceil(w / 64) * 256;
+    const buffer = device.createBuffer({ size: row * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const commands = device.createCommandEncoder();
+    commands.copyTextureToBuffer({ texture: made(plan.results, call) }, { buffer, bytesPerRow: row }, [w, h]);
+    device.queue.submit([commands.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const from = new Uint8Array(buffer.getMappedRange()), pixels = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) pixels.set(from.subarray(y * row, y * row + w * 4), y * w * 4);
+    buffer.destroy();
+    send(pixels, (p, n) => api.gpu_pixels(id, w, h, p, n));
+  }
+
+  function frame() {
+    try { step(); } catch (e) { tell(ERROR, e.message); }
+  }
+  function step() {
+    if (busy) return;
+    const next = take(api.gpu_plan_size(id), api.gpu_plan);
+    if (next) {
+      const owner = device;
+      busy = true;
+      serial++;
+      build(next).finally(() => { if (device === owner) busy = false; });
+      return;
+    }
+    const now = plan && take(api.gpu_frame_size(id), api.gpu_frame);
+    if (!now) return;
+    if (String(now.place) !== placed) {
+      placed = String(now.place);
+      const [x, y, w, h, ...clip] = now.place ?? [];
+      sheet.style.cssText = now.place ? `left:${x}px;top:${y}px;width:${w}px;height:${h}px;clip-path:inset(${clip.map(v => `${v}px`).join(" ")})` : "visibility:hidden";
+    }
+    for (const [call, offset, ...slot] of now.write ?? []) device.queue.writeBuffer(made(plan.results, call), offset, load(slot));
+    if (now.run?.length) device.queue.submit([encode(now.run.map(i => made(plan.linked, i)))]);
+    if (now.read && !reading) {
+      reading = true;
+      copy(now.read).catch(e => tell(ERROR, e.message)).finally(() => { reading = false; });
+    }
+  }
+  new IntersectionObserver(seen => tell(seen.at(-1).isIntersecting ? SHOWN : HIDDEN)).observe(sheet.parentElement);
+  start();
+  return { frame, close() { closed = true; device?.destroy(); } };
+}
+
 async function run() {
   const paths = canvas.dataset.files?.match(/\S+/g) ?? [];
   const sources = paths.concat(canvas.dataset.optionalFiles?.match(/\S+/g) ?? []);
@@ -566,6 +748,8 @@ async function run() {
       };
     } catch { finish(1); }
   }
+  const sheet = api.gpu_plan && document.querySelector("canvas[data-blood-gpu]");
+  const stage = sheet && createStage(sheet, api, id, bytes, send);
   function paint(time) {
     const clock = stream && device?.state === "running" ? device.currentTime : -1;
     if (devices.size) { syncDevices(); devices.get(4)?.read?.(time / 1000); }
@@ -606,6 +790,7 @@ async function run() {
         for (const link of links) link.setAttribute("aria-current", String(+link.dataset.mode === mode));
       }
     }
+    stage?.frame();
     requestAnimationFrame(paint);
   }
   paint(performance.now());
@@ -625,7 +810,7 @@ async function run() {
       device.close();
       if (pcm) api.blood_free(pcm, framesPerBlock * 8);
     }
-    if (!e.persisted) { api.stop(id); api.blood_free(buffer, length); }
+    if (!e.persisted) { stage?.close(); api.stop(id); api.blood_free(buffer, length); }
   });
 }
 

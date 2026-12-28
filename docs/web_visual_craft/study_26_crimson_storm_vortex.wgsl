@@ -107,7 +107,7 @@ fn arms_sd(m: Among, px: f32, fine: bool) -> vec2<f32> {
   let near = smoothstep(0.24, 0.07, r);
   let weave = cos(BM_CV_TAU * (30.0 * m.c.x + m.warp * 2.0)) * 0.5 + 0.5;
   let arm = mix(max(broad, thin), weave, near);
-  let gap = 0.74 + 1.1 * (0.5 - m.body) - 0.30 * near;
+  let gap = 0.80 + 1.7 * (0.5 - m.body) - 0.42 * near;
   var d = r * mix(0.075, 0.030, near) * (gap - arm + 0.9 * z * z);
   if (d > r * 0.14) { return vec2<f32>(d - r * 0.075, 0.0); }
   let foot = px / r;
@@ -139,9 +139,22 @@ fn strokes_at(m: Among, s: Storm) -> vec2<f32> {
     let fork = abs(turn - jag.x * 0.12 - jog.y * 0.05);
     let depth = (m.q.z - throat(m.r)) / m.r;
     out.x += e * bm_cv_glow(sqrt(main * main + along * along + depth * depth * 0.5), 0.15);
-    out.y += e * (bm_cv_glow(length(vec2<f32>(main, along)), 0.0045) + 0.4 * bm_cv_glow(length(vec2<f32>(fork, along)), 0.0025));
+    out.y += e * (bm_cv_glow(length(vec2<f32>(main, along)), 0.009) + 0.35 * bm_cv_glow(length(vec2<f32>(fork, along)), 0.005));
   }
   return out;
+}
+
+// Threads between the arms: contour lines of stretched noise, so their width changes along
+// them, frayed by billows and torn where the storm is thin. One sample of the disc.
+fn lace(m: Among, px: f32) -> f32 {
+  let foot = px / m.r;
+  let fray = textureSampleLevel(noise, tile, vec3<f32>(m.c * vec2<f32>(26.0, 60.0), 0.4), bm_cv_lod(foot, 0.10, 128.0));
+  let bend = (fray.g - 0.45) * 0.16 + m.warp * 0.05;
+  let a = textureSampleLevel(noise, tile, vec3<f32>(m.c.x * 5.0 + bend, m.c.y * 6.0, 0.18), 0.0).a - 0.5;
+  let b = textureSampleLevel(noise, tile, vec3<f32>(m.c.x * 9.0 + bend, m.c.y * 8.0, 0.83), 0.0).a - 0.46;
+  let wide = 0.018 + 0.09 * max(m.patchy - 0.45, 0.0) + foot * 0.8;
+  let lines = exp(-pow(a / wide, 2.0)) + 0.7 * exp(-pow(b / (wide * 1.2), 2.0));
+  return lines * smoothstep(0.30, 0.60, m.patchy) * smoothstep(0.22, 0.58, fray.g) * smoothstep(0.05, 0.16, m.r);
 }
 
 // Where the line of sight meets the middle of the disc.
@@ -197,14 +210,14 @@ fn march_storm(p: vec2<f32>, px: f32, s: Storm) -> vec4<f32> {
           last = reach;
         }
         tau *= 110.0 / r;
-        let front = s.front * exp(-pow((r - s.wave) * 9.0, 2.0)) * 5.0;
+        let front = s.front * exp(-pow((r - s.wave) * 7.0, 2.0)) * 2.6 * (0.12 + 0.88 * sd.y * sd.y);
         let fall = 0.036 / (r + 0.05) + 0.012;
         let rim = pow(bm_cv_scatter(tau, dot(view, ld), 0.6, 0.17), 1.3);
         var light = mix(vec3<f32>(0.52, 0.005, 0.026), vec3<f32>(0.74, 0.050, 0.075), clamp(rim * 0.35, 0.0, 1.0))
           * rim * (fall * 1.35 * level + front);
         light += vec3<f32>(0.075, 0.0010, 0.0050) * (0.25 + sd.y) * (0.35 + 2.2 * fall) * level;
-        let hot = strokes_at(m, s).x * (0.16 + 0.55 * sd.y + 0.9 * exp(-tau * 0.35));
-        light += vec3<f32>(1.0, 0.02, 0.055) * hot * 9.0 + vec3<f32>(1.0, 0.62, 0.62) * hot * hot * 8.0;
+        let hot = strokes_at(m, s).x * (0.06 + 0.60 * sd.y * sd.y + 0.8 * exp(-tau * 0.5));
+        light += vec3<f32>(1.0, 0.012, 0.035) * hot * 5.0 + vec3<f32>(1.0, 0.50, 0.46) * hot * hot * 6.0;
         acc = bm_cv_step(acc, light, dens * 70.0 / r, grain);
         if (acc.a < 0.02) { break; }
       }
@@ -241,8 +254,18 @@ fn sea_sd(p: vec3<f32>, foot: f32, layers: i32) -> vec2<f32> {
   d -= 0.34 * (b2 - 0.45) * mix(1.0, u.u1.z, 0.5) * smoothstep(0.034, 0.010, foot);
   if (layers < 3) { return vec2<f32>(d, 0.0); }
   let b3 = textureSampleLevel(noise, tile, bm_cv_turn345(p.zyx).zyx / 0.2, max(bm_cv_lod(foot, 0.2, 128.0), 2.6)).g;
-  d -= 0.080 * (b3 - 0.45) * u.u1.z * smoothstep(0.022, 0.006, foot);
-  return vec2<f32>(d, smoothstep(0.24, 0.62, b2) * (0.55 + 0.45 * smoothstep(0.2, 0.6, b3)));
+  d -= 0.095 * (b3 - 0.45) * u.u1.z * smoothstep(0.022, 0.006, foot);
+  let close = select(0.0, smoothstep(0.0040, 0.0014, foot), layers > 3);
+  var b4 = 0.45;
+  if (close > 0.0) {
+    let fine = textureSampleLevel(noise, tile, bm_cv_turn345(p) / 0.13 + 0.61, bm_cv_lod(foot, 0.13, 128.0));
+    b4 = fine.g;
+    // Small billows on the big faces, and threads that fray the outline.
+    d -= close * u.u1.z * (0.075 * (fine.g - 0.45) + 0.024 * (fine.b - 0.6));
+  }
+  let crease = smoothstep(0.24, 0.62, b2) * (0.55 + 0.45 * smoothstep(0.2, 0.6, b3));
+  // Up close the light shapes the domes; painted creases would read as stains on stone.
+  return vec2<f32>(d, mix(crease, 0.42 + 0.35 * smoothstep(0.2, 0.62, b3) + 0.30 * (b4 - 0.45), 0.8 * close));
 }
 
 fn march_sea(dir: vec3<f32>, px: f32, s: Storm) -> vec4<f32> {
@@ -261,9 +284,10 @@ fn march_sea(dir: vec3<f32>, px: f32, s: Storm) -> vec4<f32> {
   for (var i = 0; i < 128; i++) {
     let p = dir * t;
     let foot = px * t;
-    let sd = sea_sd(p + shift, foot, 3);
+    let sd = sea_sd(p + shift, foot, 4);
     let d = sd.x;
-    let edge = 0.030 + foot * 1.5 + 0.0005 * t * t;
+    let near = smoothstep(4.0, 1.0, t);
+    let edge = 0.030 + 0.034 * near + foot * 1.5 + 0.0005 * t * t;
     let grain = 0.0045 + 0.0030 * t;
     let skin = edge * 0.5;
     if (d < skin && was > skin * 1.02) {
@@ -282,23 +306,25 @@ fn march_sea(dir: vec3<f32>, px: f32, s: Storm) -> vec4<f32> {
           tau += bm_cv_shell(sea_sd(p + shift + light_dir * reach, foot, 3 - (j + 1) / 2).x, edge) * (reach - last);
           last = reach;
         }
-        tau *= 85.0;
+        tau *= mix(85.0, 42.0, near);
         let spot = select(exp(-pow((t - 6.0) / 3.0, 2.0)), exp(-(t - 6.0) * 0.045), t > 6.0) + 0.13;
         // Each dome carries its own lit edge: where its surface turns away from us and up.
         let h = 0.022 + 1.5 * foot;
-        let up = (sea_sd(p + shift + vec3<f32>(0.0, h, 0.0), foot, 3).x - d) / h;
-        let away = (sea_sd(p + shift + dir * h, foot, 3).x - d) / h;
+        let up = (sea_sd(p + shift + vec3<f32>(0.0, h, 0.0), foot, 4).x - d) / h;
+        let away = (sea_sd(p + shift + dir * h, foot, 4).x - d) / h;
         let lip = bm_cv_lip(away, up);
-        let crown = clamp(0.30 + up * 0.9, 0.0, 1.0) * (0.06 + 0.50 * sd.y) + 1.5 * lip * (0.3 + 0.7 * sd.y);
+        let crown = clamp(mix(0.30, 0.46, near) + up * mix(0.9, 0.55, near), 0.0, 1.0) * (0.06 + 0.50 * sd.y) + 1.5 * lip * (0.3 + 0.7 * sd.y);
         let rim = bm_cv_scatter(tau, mu, 0.62, 0.20);
         var light = vec3<f32>(0.86, 0.85, 0.92) * (rim * 0.24 + rim * rim * 0.115) * (0.22 + 1.05 * sd.y) * spot * level;
         light += vec3<f32>(0.250, 0.208, 0.255) * crown * (0.20 + spot) * level;
         // The storm's own light: a red front that rolls toward us, and the strokes.
-        let front = s.front * exp(-pow((t - 9.0 + s.wave * 14.0) * 0.45, 2.0)) * 1.7 + s.open * 0.20;
-        light += vec3<f32>(1.0, 0.012, 0.045) * (rim * 0.30 + crown * 0.42) * front;
+        // It starts under the eye, at the horizon, and spreads from there.
+        let lag = s.wave * 22.0 - length(vec2<f32>(p.x * 1.2, p.z - 14.0));
+        let front = smoothstep(-2.5, 2.0, lag) * exp(-max(lag, 0.0) * 0.22) * (0.20 + 1.0 * s.open);
+        light += vec3<f32>(1.0, 0.012, 0.045) * (rim * 0.30 + crown * 0.22) * front;
         light += vec3<f32>(0.85, 0.20, 0.26) * (rim * 0.12 + crown * 0.35) * bolts * exp(-t * 0.10);
         light = mix(vec3<f32>(0.050, 0.045, 0.053) * max(level, 0.25), light, exp(-max(t - 6.0, 0.0) * 0.075));
-        acc = bm_cv_step(acc, light, dens * 40.0 / (1.0 + 0.25 * t), grain);
+        acc = bm_cv_step(acc, light, dens * mix(40.0, 20.0, near) / (1.0 + 0.25 * t), grain);
         if (acc.a < 0.02) { break; }
       }
     }
@@ -351,9 +377,14 @@ fn fs_scene(in: VsOut) -> @location(0) vec4<f32> {
     let rib = 0.72 + 0.28 * cos(atan2(q.y, q.x) * 96.0) * smoothstep(3.0, 1.1, r / eye);
     let ring = exp(-max(r - eye, 0.0) / (eye * 0.55)) * (1.0 + 2.5 * s.open) * rib;
     col += vec3<f32>(0.56, 0.006, 0.028) * (ring * 0.50 + 0.20 * exp(-r * 13.0) * (1.0 - 0.6 * s.tight));
+    let on = among(on_disc(q), s);
+    let fall = 0.036 / (on.r + 0.05) + 0.012;
+    let lit = (fall * (1.0 - 0.55 * s.tight + 0.9 * s.open) + s.front * exp(-pow((on.r - s.wave) * 7.0, 2.0)) * 0.7) * u.u1.y;
+    col += vec3<f32>(0.62, 0.007, 0.030) * lace(on, px) * lit * 5.5;
     col = (col * v.a + v.rgb) * disc;
-    let bolt = strokes_at(among(on_disc(q), s), s).y;
-    col += vec3<f32>(1.0, 0.55, 0.55) * bolt * 5.0 * disc;
+    let bolt = strokes_at(on, s).y;
+    // The channel shows where there is cloud to carry it, and barely in the gaps.
+    col += (vec3<f32>(1.0, 0.03, 0.05) + vec3<f32>(1.0, 0.66, 0.58) * bolt * 14.0) * bolt * 2.5 * disc * smoothstep(0.35, 0.95, 1.0 - v.a);
     // Thin grey strata stand over the far edge of the sea.
     let drift = textureSampleLevel(noise, tile, vec3<f32>(p.x * 0.8 + s.phase, above * 7.0 + p.x * p.x, 0.4), 0.0);
     let strata = smoothstep(0.25, 0.80, drift.r + 0.25 * drift.a) * exp(-max(above, 0.0) * 15.0);

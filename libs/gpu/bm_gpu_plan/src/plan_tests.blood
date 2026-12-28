@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+namespace bm_gpu_plan
+
+fn sample() -> Scene {
+    Scene {
+        label: "sample",
+        files: ["a.wgsl"],
+        stages: [
+            Stage { name: "fog", scale: 0.5, clear: [0.0, 0.0, 0.0, 1.0], draws: [
+                Draw { vs: "vs", fs: "fog", reads: [.Uniforms(0u32), .Before { slot: 1u32, name: "fog" }] },
+            ] },
+            Stage { samples: 4u32, glow: true, clear: [0.25, 0.0, 0.0, 1.0], draws: [
+                Draw { vs: "vs", fs: "main", blend: .Add, depth: .Write, reads: [.Layer { slot: 2u32, name: "fog" }, .Data { slot: 3u32, index: 0u64 },
+                    .Baked { slot: 4u32, index: 0u64 }, .Step { slot: 5u32, name: "fog", x: 1.0, y: 0.0, reach: 1.35 }] },
+            ] },
+        ],
+        look: Look { bloom: 0.3f32, threshold: 0.8f32, fringe: 0.0f32, exposure: 1.0f32, grain: 0.0f32, curve: 21.0f32, glare: 0.1f32 },
+        data: [[1u8, 2u8, 3u8, 4u8]],
+        textures: [Texture { label: "noise", width: 8u32, height: 8u32, depth: 8u32, mips: 2u32, volume: true, format: "rgba8unorm",
+            usage: TEXTURE_SAMPLE | TEXTURE_STORAGE }],
+        fills: [Fill { files: ["noise.wgsl"], entry: "mip", groups: (1u32, 1u32, 1u32),
+            reads: [.Level { slot: 0u32, texture: 0u64, level: 1u32 }, .Level { slot: 1u32, texture: 0u64, level: 0u32 }] }],
+    }
+}
+
+test "a plan is valid JSON whose references point backwards" {
+    let picture = sample().plan(481u32, 855u32, "bgra8unorm", "../components/")
+    let text = picture.plan.json()
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    c.skip_value()?
+    assert c.at_end()
+    // Each call may only use results of calls before it.
+    for i in 0u64..picture.plan.calls.len() {
+        let parts = picture.plan.calls[i].split("\"$\":")
+        for k in 1u64..parts.len() {
+            if parts[k].starts_with("\"") { continue }
+            let end = parts[k].find("}")?
+            assert std.num.parse_u64(parts[k][0u64..end])? < i
+        }
+    }
+    assert text.contains("\"size\":[241,428,1]") && text.contains("\"sampleCount\":4")
+    assert text.contains("\"dimension\":\"3d\"") && text.contains("dispatchWorkgroups")
+    assert text.contains("\"resolveTarget\"") && text.contains("fs_anamorphic_glare")
+}
+
+test "a layer that reads itself alternates between two textures" {
+    let picture = sample().plan(480u32, 854u32, "bgra8unorm", "")
+    let even = picture.run(0u64)
+    let odd = picture.run(1u64)
+    assert even.len() == odd.len() && even[0] != odd[0] && even[1] != odd[1]
+    assert even[2] == odd[2]
+    assert picture.run(2u64) == even
+    assert picture.run(0u64, true).len() == even.len() + 1u64
+}
+
+test "the same scene and size give the same plan, and data is served by slot" {
+    let a = sample().plan(480u32, 854u32, "bgra8unorm", "")
+    let b = sample().plan(480u32, 854u32, "bgra8unorm", "")
+    assert a.plan.json() == b.plan.json()
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    assert a.plan.bytes(FRAME_SLOTS, mut out) == 4u64 && out == [1u8, 2u8, 3u8, 4u8]
+    assert a.plan.bytes(0u32, mut out) == 0u64 && a.plan.bytes(999u32, mut out) == 0u64
+    assert a.plan.bytes(FRAME_SLOTS + 1u32, mut out) == 0u64
+}
+
+test "a frame lists its place, uniforms, passes and readback" {
+    let picture = sample().plan(480u32, 854u32, "bgra8unorm", "")
+    let f = Frame { place: .Some(Place { x: 10.0, y: 20.5, w: 100.0, h: 50.0, top: 4.0 }), writes: [Write { to: picture.uniforms, size: 64u64 }],
+        run: [3u64, 4u64], read: .Some(picture.copy), width: 480u32, height: 854u32 }
+    let text = f.json()
+    assert text.starts_with("{\"place\":[10.0,20.5,100.0,50.0,4.0,0.0,0.0,0.0],\"write\":[[") && text.contains(",0,0,64]]")
+    assert text.contains("\"run\":[3,4],\"read\":[")
+    assert Frame {}.json() == "{\"place\":null,\"write\":[],\"run\":[]}"
+    assert float_bytes([1.0f32]) == [0u8, 0u8, 128u8, 63u8]
+}
+
+fn has(p: Plan, part: str) -> bool {
+    for f in p.faults() { if f.contains(part) { return true } }
+    false
+}
+
+test "a sound picture has no faults, and a frame is checked against its plan" {
+    let picture = sample().plan(480u32, 854u32, "bgra8unorm", "")
+    assert picture.plan.faults().len == 0u64
+    let good = Frame { writes: [Write { to: picture.uniforms, size: 64u64 }], run: picture.run(0u64, true), read: .Some(picture.copy) }
+    assert picture.plan.review_frame(good).is_empty()
+    let bad = Frame { writes: [Write { to: picture.uniforms, offset: 32u64, size: 64u64 }, Write { to: picture.copy, slot: 16u32, size: 4u64 }],
+        run: [999u64], read: .Some(picture.uniforms) }
+    assert picture.plan.review_frame(bad).len() == 5u64
+}
+
+test "a layer that no stage draws is a fault" {
+    let s = sample()
+    s.stages[1].draws[0].reads.push(.Layer { slot: 9u32, name: "missing" })
+    assert has(s.plan(480u32, 854u32, "bgra8unorm", "").plan, "does not exist yet")
+}
+
+test "data and textures a scene does not have are faults" {
+    let s = sample()
+    s.stages[1].draws[0].reads.push(.Data { slot: 9u32, index: 7u64 })
+    s.stages[1].draws[0].reads.push(.Baked { slot: 10u32, index: 7u64 })
+    let p = s.plan(480u32, 854u32, "bgra8unorm", "").plan
+    assert has(p, "binding 9 has the wrong kind") && has(p, "binding 10 has the wrong kind")
+}
+
+test "references to later calls and wrong kinds are faults" {
+    let p = Plan.new(8u32, 8u32)
+    let later = Ref { at: 5u64 }
+    let group = p.bind(later, [.Buffer { slot: 0u32, of: later }])
+    assert has(p, "call 0: bindings need a pipeline") && has(p, "refers to call 5, which does not exist yet")
+    let s = Pass.compute()
+    s.dispatch(group, later, 0u32, 1u32, 1u32)
+    let _ = p.pass(s)
+    assert has(p, "its own kind of pipeline") && has(p, "needs a bind group") && has(p, "runs nothing")
+    let shader = p.shader("empty", [])
+    let _ = p.view(shader)
+    assert has(p, "has no text") && has(p, "a view needs a texture")
+}
+
+test "sizes WebGPU refuses are faults" {
+    let p = Plan.new(8u32, 8u32)
+    let _ = p.texture(Texture { label: "flat", width: 0u32, height: 8u32, format: "rgba8unorm", usage: TEXTURE_SAMPLE })
+    let _ = p.texture(Texture { label: "wide", width: 9000u32, height: 8u32, format: "rgba8unorm", usage: TEXTURE_SAMPLE })
+    let small = p.texture(Texture { label: "deep", width: 8u32, height: 8u32, mips: 5u32, format: "rgba8unorm", usage: TEXTURE_SAMPLE })
+    let _ = p.view(small, 5u32, 1u32)
+    let _ = p.buffer("odd", 6u64, BUFFER_STORAGE)
+    assert has(p, "flat is empty") && has(p, "wide is too large") && has(p, "deep has too many levels")
+    assert has(p, "view of level 5 of 5") && has(p, "odd has 6 bytes")
+}
+
+test "the cloth solver's kernels fit the format" {
+    let setup = bm_drape.Setup {}
+    let sizes = setup.sizes()
+    let kernels = setup.plan()
+    let p = Plan.new(64u32, 64u32)
+    // One uniform and eight storage buffers, which is as many as WebGPU promises.
+    let (layout, group_layout) = p.shared_layout([.Uniform, .Storage, .Storage, .Storage, .Storage, .Storage, .Storage, .Storage, .Storage])
+    let buffers: Vec<Ref> = []
+    let binds: Vec<Bind> = []
+    for i in 0u64..9u64 {
+        let b = p.buffer("cloth ${i}", sizes[i], BUFFER_COPY | (if i == 0u64 { BUFFER_UNIFORM } else { BUFFER_STORAGE }))
+        buffers.push(b)
+        binds.push(.Buffer { slot: i.to_u32(), of: b })
+    }
+    let group = p.group(group_layout, binds)
+    let module = p.shader_text("cloth", "${setup.prelude()}${bm_drape.SOLVE_WGSL}${bm_drape.RASTER_WGSL}${bm_drape.INK_WGSL}${bm_drape.SHADE_WGSL}")
+    let made: Vec<u64> = []
+    for list in [kernels.start, kernels.contact, kernels.fine, kernels.draw] {
+        let s = Pass.compute()
+        for k in list {
+            let pipeline = p.compute_pipeline(module, k.kernel, layout.json())
+            s.dispatch(pipeline, group, k.x.to_u32(), k.y.to_u32(), 1u32)
+        }
+        made.push(p.pass(s))
+    }
+    assert p.faults().len == 0u64
+    let run: Vec<u64> = [made[0]]
+    for i in 0u64..setup.substeps {
+        if i % bm_drape.CONTACT_EVERY == 0u64 { run.push(made[1]) }
+        run.push(made[2])
+    }
+    run.push(made[3])
+    let f = Frame { writes: [Write { to: buffers[0], size: sizes[0] }, Write { to: buffers[5], slot: 1u32, size: sizes[5] }], run: move run }
+    assert p.review_frame(f).is_empty()
+}

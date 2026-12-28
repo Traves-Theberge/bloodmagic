@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: MIT
+namespace bm_gpu_plan
+
+// A plan is an ordered list of WebGPU calls. The browser stage in
+// docs/shared/blood_surface.js runs it; nothing about it is particular to one application.
+// Equal calls share one result, so textures that must stay separate need different labels.
+
+/// The result of an earlier call in the same plan.
+@derive(Copy, Eq)
+pub struct Ref { priv at: u64 }
+
+pub struct Plan {
+    pub width: u32
+    pub height: u32
+    priv calls: Vec<str>
+    priv passes: Vec<str>
+    priv data: Vec<Vec<u8>>
+    /// What each call makes, for checking.
+    priv made: Vec<Made>
+    priv faults: Vec<str>
+}
+
+/// The result of a call, with what later calls have to respect.
+@derive(Copy, Eq)
+enum Made {
+    Texture { mips: u32, usage: u32 },
+    View,
+    Sampler,
+    Buffer { size: u64, usage: u32 },
+    Shader,
+    Layout,
+    Render,
+    Compute,
+    Group,
+    Nothing,
+}
+
+const LONGEST: u32 = 8192u32
+const DEEPEST: u32 = 2048u32
+const MOST_GROUPS: u32 = 65535u32
+
+pub const TEXTURE_READ: u32 = 1u32
+pub const TEXTURE_WRITE: u32 = 2u32
+pub const TEXTURE_SAMPLE: u32 = 4u32
+pub const TEXTURE_STORAGE: u32 = 8u32
+pub const TEXTURE_TARGET: u32 = 16u32
+pub const BUFFER_COPY: u32 = 8u32
+pub const BUFFER_UNIFORM: u32 = 64u32
+pub const BUFFER_STORAGE: u32 = 128u32
+pub const STAGE_FRAGMENT: u32 = 2u32
+pub const STAGE_COMPUTE: u32 = 4u32
+
+pub struct Texture {
+    pub label: str
+    pub width: u32
+    pub height: u32
+    pub depth: u32 = 1u32
+    pub mips: u32 = 1u32
+    pub samples: u32 = 1u32
+    pub volume: bool = false
+    pub format: str
+    pub usage: u32
+}
+
+/// What a shader sees at one binding.
+@derive(Copy)
+pub enum Bind {
+    Buffer { slot: u32, of: Ref },
+    Resource { slot: u32, of: Ref },
+}
+
+/// Slots of `gpu_bytes` below this belong to the application, for data it writes each frame.
+pub const FRAME_SLOTS: u32 = 16u32
+const FIRST_SLOT: u64 = 16u64
+
+pub fn Plan.new(width: u32, height: u32) -> Plan {
+    Plan { width, height, calls: [], passes: [], data: [], made: [], faults: [] }
+}
+
+/// A JSON string.
+pub fn quote(text: str) -> str { std.json.encode(text) }
+
+pub fn Ref.json(r: Ref) -> str { "{\"$\":${r.at}}" }
+
+/// Mistakes found while the plan was written: a reference to a later or missing call, the wrong kind
+/// of object, or a size WebGPU would refuse. Empty for a sound plan.
+pub fn Plan.faults(p: Plan) -> [str] { p.faults.view_of() }
+
+fn Plan.fault(mut p: Plan, text: str) { p.faults.push("call ${p.calls.len()}: ${text}") }
+
+/// Every reference in a piece of JSON has to name a call that is already there.
+fn Plan.trace(mut p: Plan, text: str) {
+    let parts = text.split("\"$\":")
+    for i in 1u64..parts.len() {
+        if parts[i].starts_with("\"") { continue }
+        let digits = parts[i].split("}")[0]
+        let at = try { std.num.parse_u64(digits)? } catch { _ => p.calls.len() }
+        if at >= p.calls.len() { p.fault("refers to call ${digits}, which does not exist yet") }
+    }
+}
+
+fn Plan.kind(p: Plan, r: Ref) -> Made { if r.at < p.made.len() { p.made[r.at] } else { .Nothing } }
+
+fn Plan.expect(mut p: Plan, ok: bool, text: str) { if !ok { p.fault(text) } }
+
+fn Plan.call(mut p: Plan, target: str, method: str, args: str, makes: Made = .Nothing) -> Ref {
+    p.trace(args)
+    p.made.push(makes)
+    p.calls.push("[${target},${quote(method)}${args}]")
+    Ref { at: p.calls.len() - 1u64 }
+}
+
+pub fn Plan.texture(mut p: Plan, t: Texture) -> Ref {
+    let longest = std.num.max(t.width, std.num.max(t.height, if t.volume { t.depth } else { 1u32 }))
+    p.expect(t.width > 0u32 && t.height > 0u32 && t.depth > 0u32, "texture ${t.label} is empty")
+    p.expect(longest <= (if t.volume { DEEPEST } else { LONGEST }), "texture ${t.label} is too large")
+    p.expect(t.mips > 0u32 && t.mips <= 32u32 && (longest >> (std.num.min(t.mips, 32u32) - 1u32)) > 0u32, "texture ${t.label} has too many levels")
+    p.expect(t.samples == 1u32 || (t.samples == 4u32 && t.mips == 1u32 && !t.volume), "texture ${t.label} cannot have ${t.samples} samples")
+    p.expect(t.usage != 0u32, "texture ${t.label} has no use")
+    let volume = if t.volume { ",\"dimension\":\"3d\"" } else { "" }
+    p.call("\"device\"", "createTexture", ",{\"label\":${quote(t.label)},\"size\":[${t.width},${t.height},${t.depth}],\"format\":${quote(t.format)},\"usage\":${t.usage},\"mipLevelCount\":${t.mips},\"sampleCount\":${t.samples}${volume}}", .Texture { mips: t.mips, usage: t.usage })
+}
+
+/// All levels, or `count` of them from `level`.
+pub fn Plan.view(mut p: Plan, texture: Ref, level: u32 = 0u32, count: u32 = 0u32) -> Ref {
+    match p.kind(texture) {
+        .Texture { mips, .. } => p.expect(level < mips && count <= mips - level, "view of level ${level} of ${mips}"),
+        _ => p.fault("a view needs a texture"),
+    }
+    let range = if count > 0u32 { ",\"mipLevelCount\":${count}" } else { "" }
+    p.call("${texture.at}", "createView", ",{\"baseMipLevel\":${level}${range}}", .View)
+}
+
+pub fn Plan.sampler(mut p: Plan, repeat: bool, mips: bool = false) -> Ref {
+    let address = if repeat { "repeat" } else { "clamp-to-edge" }
+    let between = if mips { ",\"mipmapFilter\":\"linear\"" } else { "" }
+    p.call("\"device\"", "createSampler", ",{\"magFilter\":\"linear\",\"minFilter\":\"linear\",\"addressModeU\":\"${address}\",\"addressModeV\":\"${address}\",\"addressModeW\":\"${address}\"${between}}", .Sampler)
+}
+
+pub fn Plan.buffer(mut p: Plan, label: str, size: u64, usage: u32) -> Ref {
+    p.expect(size > 0u64 && size % 4u64 == 0u64, "buffer ${label} has ${size} bytes, not a multiple of four")
+    p.call("\"device\"", "createBuffer", ",{\"label\":${quote(label)},\"size\":${size},\"usage\":${usage}}", .Buffer { size, usage })
+}
+
+@overflow(wrap)
+fn hash(data: [u8]) -> u32 {
+    let h = 2166136261u32
+    for b in data { h = (h ^ b.to_u32()) * 16777619u32 }
+    h
+}
+
+/// A buffer filled once. Its bytes are part of its name, so equal data shares one buffer.
+pub fn Plan.filled(mut p: Plan, label: str, move data: Vec<u8>, usage: u32) -> Ref {
+    let tag = hash(data)
+    let buffer = p.buffer("${label} ${tag}", data.len(), usage | BUFFER_COPY)
+    let slot = FIRST_SLOT + p.data.len()
+    let _ = p.call("\"queue\"", "writeBuffer", ",${buffer.json()},0,{\"bytes\":[${slot},${data.len()},${tag}]}")
+    p.data.push(move data)
+    buffer
+}
+
+/// Little-endian bytes of a list of floats.
+pub fn float_bytes(values: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len * 4u64)
+    for v in values {
+        let bits = v.to_bits()
+        for k in 0u32..4u32 { out.push(((bits >> (8u32 * k)) & 255u32).to_u8()) }
+    }
+    move out
+}
+
+/// WGSL files, joined in order.
+pub fn Plan.shader(mut p: Plan, label: str, files: [str]) -> Ref {
+    let parts: Vec<str> = []
+    for file in files { parts.push(quote(file)) }
+    p.expect(files.len > 0u64, "shader ${label} has no text")
+    p.call("\"device\"", "createShaderModule", ",{\"label\":${quote(label)},\"code\":{\"text\":[${std.text.join(parts, ",")}]}}", .Shader)
+}
+
+/// WGSL held by the application, for shaders that are not files.
+pub fn Plan.shader_text(mut p: Plan, label: str, text: str) -> Ref {
+    p.expect(!text.is_empty(), "shader ${label} has no text")
+    let data = std.bytes.of_str(text).view_of().to_vec()
+    let slot = FIRST_SLOT + p.data.len()
+    let part = "{\"bytes\":[${slot},${data.len()},${hash(data)}]}"
+    p.data.push(move data)
+    p.call("\"device\"", "createShaderModule", ",{\"label\":${quote(label)},\"code\":{\"text\":[${part}]}}", .Shader)
+}
+
+/// What a shared layout allows at one binding.
+@derive(Copy, Eq)
+pub enum Entry { Uniform, Storage, ReadOnly, Image, Sampler }
+
+/// One layout for many compute kernels, so that they can share a bind group even when each uses only
+/// some of it. Pass the first result to `compute_pipeline` and the second to `group`.
+pub fn Plan.shared_layout(mut p: Plan, entries: [Entry], stages: u32 = STAGE_COMPUTE) -> (Ref, Ref) {
+    let list: Vec<str> = []
+    for i in 0u64..entries.len {
+        let what = match entries[i] {
+            .Uniform => "\"buffer\":{\"type\":\"uniform\"}",
+            .Storage => "\"buffer\":{\"type\":\"storage\"}",
+            .ReadOnly => "\"buffer\":{\"type\":\"read-only-storage\"}",
+            .Image => "\"texture\":{\"sampleType\":\"float\"}",
+            .Sampler => "\"sampler\":{\"type\":\"filtering\"}",
+        }
+        list.push("{\"binding\":${i},\"visibility\":${stages},${what}}")
+    }
+    let group = p.call("\"device\"", "createBindGroupLayout", ",{\"entries\":[${std.text.join(list, ",")}]}", .Layout)
+    (p.call("\"device\"", "createPipelineLayout", ",{\"bindGroupLayouts\":[${group.json()}]}", .Layout), group)
+}
+
+/// `rest` holds further descriptor fields, already in JSON.
+pub fn Plan.render_pipeline(mut p: Plan, module: Ref, vertex: str, fragment: str, targets: str, rest: str = "", layout: str = "\"auto\"") -> Ref {
+    p.expect(p.kind(module) == .Shader, "pipeline ${fragment} needs a shader")
+    p.call("\"device\"", "createRenderPipelineAsync", ",{\"layout\":${layout},\"vertex\":{\"module\":${module.json()},\"entryPoint\":${quote(vertex)}},\"fragment\":{\"module\":${module.json()},\"entryPoint\":${quote(fragment)},\"targets\":[${targets}]},\"primitive\":{\"topology\":\"triangle-list\"}${rest}}", .Render)
+}
+
+pub fn Plan.compute_pipeline(mut p: Plan, module: Ref, entry: str, layout: str = "\"auto\"") -> Ref {
+    p.expect(p.kind(module) == .Shader, "kernel ${entry} needs a shader")
+    p.call("\"device\"", "createComputePipelineAsync", ",{\"layout\":${layout},\"compute\":{\"module\":${module.json()},\"entryPoint\":${quote(entry)}}}", .Compute)
+}
+
+/// Bindings for group 0 of a pipeline.
+pub fn Plan.bind(mut p: Plan, pipeline: Ref, binds: [Bind]) -> Ref {
+    p.expect(p.kind(pipeline) == .Render || p.kind(pipeline) == .Compute, "bindings need a pipeline")
+    p.group(p.call("${pipeline.at}", "getBindGroupLayout", ",0", .Layout), binds)
+}
+
+/// Bindings for a layout.
+pub fn Plan.group(mut p: Plan, layout: Ref, binds: [Bind]) -> Ref {
+    p.expect(p.kind(layout) == .Layout, "bindings need a layout")
+    let entries: Vec<str> = []
+    let used: Vec<u32> = []
+    for b in binds {
+        let (slot, ok) = match b {
+            .Buffer { slot, of } => (slot, if p.kind(of) is .Buffer { usage, .. } { (usage & (BUFFER_UNIFORM | BUFFER_STORAGE)) != 0u32 } else { false }),
+            .Resource { slot, of } => (slot, p.kind(of) == .View || p.kind(of) == .Sampler),
+        }
+        p.expect(ok, "binding ${slot} has the wrong kind of object")
+        for u in used { p.expect(u != slot, "binding ${slot} is given twice") }
+        used.push(slot)
+        entries.push(match b {
+            .Buffer { slot, of } => "{\"binding\":${slot},\"resource\":{\"buffer\":${of.json()}}}",
+            .Resource { slot, of } => "{\"binding\":${slot},\"resource\":${of.json()}}",
+        })
+    }
+    p.call("\"device\"", "createBindGroup", ",{\"layout\":${layout.json()},\"entries\":[${std.text.join(entries, ",")}]}", .Group)
+}
+
+/// Commands of one pass. `begin` is the method that opens it.
+pub struct Pass { priv begin: str, priv steps: Vec<str>, priv compute: bool, priv uses: Vec<Use> }
+
+/// A draw or dispatch, kept for checking when the pass joins a plan.
+@derive(Copy)
+struct Use { pipeline: Ref, group: Ref, x: u32, y: u32, z: u32 }
+
+pub fn Pass.compute() -> Pass { Pass { begin: "\"beginComputePass\",{}", steps: [], compute: true, uses: [] } }
+
+pub fn Pass.render(attachments: str) -> Pass { Pass { begin: "\"beginRenderPass\",{${attachments}}", steps: [], compute: false, uses: [] } }
+
+fn Pass.set(mut s: Pass, pipeline: Ref, group: Ref, x: u32, y: u32, z: u32) {
+    s.uses.push(Use { pipeline, group, x, y, z })
+    s.steps.push("[\"setPipeline\",${pipeline.json()}]")
+    s.steps.push("[\"setBindGroup\",0,${group.json()}]")
+}
+
+pub fn Pass.draw(mut s: Pass, pipeline: Ref, group: Ref, vertices: u32, copies: u32) {
+    s.set(pipeline, group, vertices, copies, 1u32)
+    s.steps.push("[\"draw\",${vertices},${copies}]")
+}
+
+pub fn Pass.dispatch(mut s: Pass, pipeline: Ref, group: Ref, x: u32, y: u32, z: u32) {
+    s.set(pipeline, group, x, y, z)
+    s.steps.push("[\"dispatchWorkgroups\",${x},${y},${z}]")
+}
+
+fn Pass.json(s: Pass) -> str { "[${s.begin},[${std.text.join(s.steps, ",")}]]" }
+
+fn Plan.review(mut p: Plan, s: Pass) {
+    p.trace(s.begin)
+    let wanted: Made = if s.compute { .Compute } else { .Render }
+    for u in s.uses {
+        p.expect(p.kind(u.pipeline) == wanted, "a ${if s.compute { "compute" } else { "render" }} pass needs its own kind of pipeline")
+        p.expect(p.kind(u.group) == .Group, "a pass needs a bind group")
+        p.expect(u.x > 0u32 && u.y > 0u32 && u.z > 0u32, "a pass draws or runs nothing")
+        if s.compute { p.expect(u.x <= MOST_GROUPS && u.y <= MOST_GROUPS && u.z <= MOST_GROUPS, "too many workgroups") }
+    }
+}
+
+/// Run now, once, and again only if something it uses is rebuilt.
+pub fn Plan.once(mut p: Plan, passes: [Pass]) {
+    let list: Vec<str> = []
+    for s in passes { p.review(s); list.push(s.json()) }
+    let _ = p.call("\"queue\"", "submit", ",{\"encode\":[${std.text.join(list, ",")}]}")
+}
+
+/// Keep a pass for later frames. The result is its number.
+pub fn Plan.pass(mut p: Plan, s: Pass) -> u64 {
+    p.review(s)
+    p.passes.push(s.json())
+    p.passes.len() - 1u64
+}
+
+/// Let the stage's canvas show what the "canvas" view receives.
+pub fn Plan.configure(mut p: Plan, format: str) {
+    let _ = p.call("\"context\"", "configure", ",{\"device\":{\"$\":\"device\"},\"format\":${quote(format)},\"alphaMode\":\"opaque\"}")
+}
+
+pub fn Plan.json(p: Plan) -> str {
+    "{\"size\":[${p.width},${p.height}],\"calls\":[${std.text.join(p.calls, ",")}],\"passes\":[${std.text.join(p.passes, ",")}]}"
+}
+
+/// Copy the bytes behind a slot. Returns their number, or 0 for an unknown slot.
+pub fn Plan.bytes(p: Plan, slot: u32, mut out: [u8]) -> u64 {
+    if slot.to_u64() < FIRST_SLOT || slot.to_u64() - FIRST_SLOT >= p.data.len() { return 0u64 }
+    let at = slot.to_u64() - FIRST_SLOT
+    if p.data[at].len() != out.len { return 0u64 }
+    std.slice.copy_bytes(mut out, p.data[at])
+}
+
+/// Where the stage's canvas sits in the page, in CSS pixels, and how much of each side is cut.
+@derive(Copy)
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub left: f64 = 0.0
+}
+
+/// Fill part of a buffer with `size` bytes the application serves at `slot`, below `FRAME_SLOTS`.
+@derive(Copy)
+pub struct Write { pub to: Ref, pub offset: u64 = 0u64, pub slot: u32 = 0u32, pub size: u64 }
+
+/// One frame: refill buffers, run passes in order, and optionally read a texture back. A pass may
+/// appear more than once, for steps of a simulation.
+pub struct Frame {
+    pub place: Option<Place> = .None
+    pub writes: Vec<Write> = []
+    pub run: Vec<u64> = []
+    pub read: Option<Ref> = .None
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+pub fn Frame.json(f: Frame) -> str {
+    let place = if f.place is .Some(b) { "[${b.x},${b.y},${b.w},${b.h},${b.top},${b.right},${b.bottom},${b.left}]" } else { "null" }
+    let write: Vec<str> = []
+    for w in f.writes { write.push("[${w.to.at},${w.offset},${w.slot},${w.size}]") }
+    let run: Vec<str> = []
+    for i in f.run { run.push("${i}") }
+    let read = if f.read is .Some(t) { ",\"read\":[${t.at},${f.width},${f.height}]" } else { "" }
+    "{\"place\":${place},\"write\":[${std.text.join(write, ",")}],\"run\":[${std.text.join(run, ",")}]${read}}"
+}
+
+/// Mistakes in a frame made for this plan, in the words of `Plan.faults`.
+pub fn Plan.review_frame(p: Plan, f: Frame) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in f.writes {
+        let fits = if p.kind(w.to) is .Buffer { size, usage } { (usage & BUFFER_COPY) != 0u32 && w.offset + w.size <= size } else { false }
+        if !fits || w.offset % 4u64 != 0u64 || w.size % 4u64 != 0u64 { out.push("frame: a write does not fit its buffer") }
+        if w.slot >= FRAME_SLOTS { out.push("frame: slot ${w.slot} belongs to the plan") }
+    }
+    for i in f.run { if i >= p.passes.len() { out.push("frame: there is no pass ${i}") } }
+    if f.read is .Some(t) {
+        let ok = if p.kind(t) is .Texture { usage, .. } { (usage & TEXTURE_READ) != 0u32 } else { false }
+        if !ok { out.push("frame: that texture cannot be read back") }
+    }
+    move out
+}
