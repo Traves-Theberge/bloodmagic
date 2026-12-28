@@ -215,6 +215,32 @@ For your own series, pass the result of `Registration.finish()` to `Station.new`
 - **Wipe**, **Change** and **Model** use the same camera. **Plan** isolates one storey. **F** reframes it. Drag the enlarged equipment view to rotate it independently.
 - For a smaller integration use `Model.camera`, `Model.draw` and `Model.pick`. [WireDetail](../api/bm_blueprint_view.html) draws a single placement at a fitted or fixed scale. The `Interval` and `Track` controls also work with numeric observations. Give missing values as `.None` to leave a gap.
 
+### Embed the survey workbench
+
+[Study](../api/bm_history_view.html) combines a map, a west–east section, measurements and a timeline. It accepts calibrated terrain or imagery from the [survey pair library](../api/bm_survey_pair.html). The board owns the canvas and fonts. The widget owns the observations and reuses its comparison buffers.
+
+```blood
+fn study(move series:bm_survey_pair.Series) -> bm_history_view.Study fails {bm_survey_pair.Issue} {
+    let widget=bm_history_view.Study.new(move series,200)?
+    widget.model.view=.Change
+    move widget
+}
+
+fn draw_study(mut widget:bm_history_view.Study,mut board:bm_surface.Board,
+              now:f64,reduced:bool) {
+    let _=widget.tick(now,reduced)
+    let area=board.bounds()
+    board.begin()
+    widget.draw(mut board,area)
+}
+```
+
+Route board events as for `Station` above. This example uses targets 200 through 207. For two widgets on one board, call `begin()` once and pass each widget its own rectangle. Use `widget.model` to read the same pair and probe that the controls display. Call `widget.model.dates(a,b)` to change the pair without resetting the camera.
+
+- **Play tour** or **T** starts the walkthrough. The dome visits the 26 surveys after the baseline. The Sentinel tour compares strict and standard coverage. A local series uses its own pair and probe. Space pauses, Left and Right step, and Escape restores the prior view. Use `widget.end_tour(false)` to keep the current view.
+- Outside a tour, **1**, **2** and **3** select Wipe, Change or B alone. **P** switches between orbit and plan on terrain, or toggles snow labels on classified imagery. **C** toggles contours, **R** toggles the section line and **Q** switches the scene mask. **I** opens measurements on small screens.
+- Drag across the row profile or use the arrow keys on the map to move the probe. Shift increases the step to ten samples. Tab to a threshold or divider to adjust it with arrows. Brackets move B through time. Hold Shift to move A. Date playback requires three or more observations.
+
 ### Draw a measured surface or photograph
 
 [Survey](../api/bm_history_view.html) accepts the same series from `dome`, `sentinel`, `Series.registered` or `Registration.finish`. Use [Depth](../api/bm_relief.html) once per canvas and reuse it across frames. The following draws the last observation against the first, with an area for the rest of the application outside the view.

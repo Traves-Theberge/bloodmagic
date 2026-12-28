@@ -1,6 +1,6 @@
 # Package catalog
 
-442 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+443 libraries and 13 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -404,7 +404,7 @@
 
 ## Graphics
 
-72 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
+73 packages in `libs/gpu`: Metal, shaders, type, materials, 3D and simulation.
 
 ### GPU foundations
 
@@ -417,6 +417,7 @@
 | [`bm_gpu_plan`](libs/gpu/bm_gpu_plan/) | Experimental | WebGPU passes, buffers and HDR post processing described as data |
 | [`bm_wgsl_suite`](libs/gpu/bm_wgsl_suite/) | Experimental | Five more UI shaders from one WGSL source |
 | [`bm_drape`](libs/gpu/bm_drape/) | Experimental | Cut, sewn and draped cloth on the GPU, printed as dots |
+| [`bm_vessel`](libs/gpu/bm_vessel/) | Experimental | Liquid levels, slosh and drops in a turned glass, for shaders |
 | [`bm_ui_draw`](libs/gpu/bm_ui_draw/) | Core | The main UI renderer: panels, shadows, strokes and glyphs |
 | [`bm_panel_raster`](libs/gpu/bm_panel_raster/) | Experimental | Offscreen panel drawing with dirty-tile tracking |
 | [`bm_render_graph`](libs/gpu/bm_render_graph/) | Experimental | Frame graph with barriers, culling and aliasing |
