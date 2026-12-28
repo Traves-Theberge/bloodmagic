@@ -65,3 +65,17 @@ fn weights(odd: bool) -> array<f32, 6> {
   cells[FINE * FINE + i] = vec4f(n / max(length(n), 1e-9), 0.0);
   cells[2u * FINE * FINE + i] = vec4f(a / max(length(a), 1e-9), 0.0);
 }
+
+// Every KEEP steps the cloth is put by, and taken out again when a second near it is asked for.
+fn shelf(i: u32) -> u32 { return ((u32(P.step.w * 60.0 + 0.5) / KEEP - 1u) * V + i) * 8u; }
+@compute @workgroup_size(64) fn keep(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x; if (i >= V) { return; }
+  let k = shelf(i); let p = bitcast<vec4u>(pos[i]); let v = bitcast<vec4u>(vel[i]);
+  for (var j = 0u; j < 4u; j++) { atomicStore(&img[k + j], p[j]); atomicStore(&img[k + 4u + j], v[j]); }
+}
+@compute @workgroup_size(64) fn bring(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x; if (i >= V) { return; }
+  let k = shelf(i); var p = vec4u(0u); var v = vec4u(0u);
+  for (var j = 0u; j < 4u; j++) { p[j] = atomicLoad(&img[k + j]); v[j] = atomicLoad(&img[k + 4u + j]); }
+  pos[i] = bitcast<vec4f>(p); vel[i] = bitcast<vec4f>(v);
+}

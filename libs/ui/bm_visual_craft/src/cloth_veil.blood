@@ -15,18 +15,22 @@ const VEIL_CUT: [f32; 3] = [1.45f32, 1.50f32, 1.85f32]
 /// Length of the story in steps of a sixtieth of a second.
 const VEIL_ROUND: u64 = 1680u64
 /// Shown when motion is reduced: the veil at rest.
-const VEIL_STILL: f64 = 12.0
+const VEIL_STILL: f64 = 9.0
 /// Solver steps in one frame while catching up unseen, and while on show.
 const VEIL_BURST: u64 = 8u64
 const VEIL_SHOWN: u64 = 3u64
+/// The cloth is kept on the GPU this often, in steps, so that a later second is near when it is asked for again.
+const VEIL_KEEP: u64 = 210u64
+const VEIL_KEPT: u64 = 7u64
 /// Further behind than this while playing, the story goes on from where it is.
 const VEIL_LATE: u64 = 12u64
 
 fn veil_setup() -> bm_drape.Setup {
     // Thin silk: it bends easily and the air holds it up. The dots of the print are not drawn; their
-    // buffer takes the smooth cloth of the picture instead, three rows of VEIL_FINE squared.
+    // buffer takes the smooth cloth of the picture instead, three rows of VEIL_FINE squared. The kept
+    // cloths lie where the shadow map would be: eight numbers for each of 192 by 192 points, seven times.
     bm_drape.Setup { side: VEIL_SIDE, shear: 4.0f32, bend: 16.0f32, fold: 0.70f32, thick: 0.012f32, rub: 0.08f32, grip: 0.8f32,
-        air_across: 9.0f32, air_along: 0.8f32, head: 0.105f32, dots_x: 3u64 * VEIL_FINE, dots_y: VEIL_FINE, shadow: 8u64, samples: 1u64, dust: 8u64, ink_scale: 1u64, substeps: 12u64, exact: true }
+        air_across: 9.0f32, air_along: 0.8f32, head: 0.105f32, dots_x: 3u64 * VEIL_FINE, dots_y: VEIL_FINE, shadow: 1440u64, samples: 1u64, dust: 8u64, ink_scale: 1u64, substeps: 12u64, exact: true }
 }
 
 struct Veil {
@@ -37,6 +41,12 @@ struct Veil {
     /// The first pass of a round, and the same step for each burst slot.
     priv first: u64
     priv steps: Vec<u64>
+    /// Passes that keep the cloth of a step, for each burst slot, and that bring one back.
+    priv keeps: Vec<u64>
+    priv recall: u64
+    priv kept: [bool; 7] = [false, false, false, false, false, false, false]
+    /// The cloth to bring back in the next frame.
+    priv back: Option<u64> = .None
     /// Steps taken since the round began, and the study second it began.
     priv done: u64 = 0u64
     priv from: f64 = 0.0
@@ -50,12 +60,12 @@ fn Veil.new(width: u32, height: u32, format: str) -> Veil {
     let scene = study_32()
     let of = scene.plan(width, height, format, "../components/")
     let uniforms: Vec<bm_gpu_plan.Ref> = []
-    let (first, steps) = veil_passes(mut of.plan, s, of.stores, mut uniforms)
-    Veil { of: move of, look: scene.look, setup: s, uniforms: move uniforms, first, steps: move steps }
+    let (first, steps, keeps, recall) = veil_passes(mut of.plan, s, of.stores, mut uniforms)
+    Veil { of: move of, look: scene.look, setup: s, uniforms: move uniforms, first, steps: move steps, keeps: move keeps, recall }
 }
 
 /// The solver's passes. The last buffer is the one the picture draws.
-fn veil_passes(mut p: bm_gpu_plan.Plan, s: bm_drape.Setup, shown: [bm_gpu_plan.Ref], mut uniforms: Vec<bm_gpu_plan.Ref>) -> (u64, Vec<u64>) {
+fn veil_passes(mut p: bm_gpu_plan.Plan, s: bm_drape.Setup, shown: [bm_gpu_plan.Ref], mut uniforms: Vec<bm_gpu_plan.Ref>) -> (u64, Vec<u64>, Vec<u64>, u64) {
     let sizes = s.sizes()
     for i in 0u64..VEIL_BURST { uniforms.push(p.buffer("veil step ${i}", sizes[0], bm_gpu_plan.BUFFER_UNIFORM | bm_gpu_plan.BUFFER_COPY)) }
     let table = bm_drape.Pattern.cut(bm_drape.veil_cut(s.side, s.head, VEIL_CUT[0], VEIL_CUT[1], VEIL_CUT[2])).table()
@@ -68,19 +78,28 @@ fn veil_passes(mut p: bm_gpu_plan.Plan, s: bm_drape.Setup, shown: [bm_gpu_plan.R
     let entries: Vec<bm_gpu_plan.Entry> = [.Uniform]
     for _ in 0u64..8u64 { entries.push(.Storage) }
     let (layout, slots) = p.shared_layout(entries)
-    let module = p.shader("veil cloth", ["study_32_mourner.wgsl", "study_32_veil_cloth.wgsl"], s.solver())
+    let module = p.shader("veil cloth", ["study_32_mourner.wgsl", "study_32_veil_cloth.wgsl"], "${s.solver()}const KEEP: u32 = ${VEIL_KEEP}u;\n")
     let kernels: Vec<(str, bm_gpu_plan.Ref)> = []
     let all: Vec<bm_drape.Pass> = [bm_drape.Pass { kernel: "hang", x: (s.side * s.side + 63u64) / 64u64 }]
     let step: Vec<bm_drape.Pass> = s.frame(false, false)
     step.push(bm_drape.Pass { kernel: "show", x: (VEIL_FINE + 63u64) / 64u64, y: VEIL_FINE })
     for k in step { all.push(k.clone()) }
-    for k in all {
+    let whole = (s.side * s.side + 63u64) / 64u64
+    let keep: Vec<bm_drape.Pass> = [bm_drape.Pass { kernel: "keep", x: whole }]
+    let bring: Vec<bm_drape.Pass> = [bm_drape.Pass { kernel: "pose", x: 1u64 }, bm_drape.Pass { kernel: "bring", x: whole }, bm_drape.Pass { kernel: "normals", x: whole },
+        bm_drape.Pass { kernel: "show", x: (VEIL_FINE + 63u64) / 64u64, y: VEIL_FINE }]
+    let every = all.clone()
+    every.push(keep[0].clone())
+    every.push(bring[1].clone())
+    for k in every {
         let known = false
         for (name, _) in kernels { known = known || name == k.kernel }
         if !known { kernels.push((k.kernel.clone(), p.compute_pipeline(module, k.kernel, layout.json()))) }
     }
     let steps: Vec<u64> = []
+    let keeps: Vec<u64> = []
     let first = 0u64
+    let recall = 0u64
     for i in 0u64..VEIL_BURST {
         let binds: Vec<bm_gpu_plan.Bind> = [.Buffer { slot: 0u32, of: uniforms[i] }]
         for k in 0u64..8u64 { binds.push(.Buffer { slot: k.to_u32() + 1u32, of: store[k] }) }
@@ -89,18 +108,26 @@ fn veil_passes(mut p: bm_gpu_plan.Plan, s: bm_drape.Setup, shown: [bm_gpu_plan.R
             let start = bm_gpu_plan.Pass.compute()
             dispatches(mut start, kernels, group, all)
             first = p.pass(start)
+            let old = bm_gpu_plan.Pass.compute()
+            dispatches(mut old, kernels, group, bring)
+            recall = p.pass(old)
         }
         let go = bm_gpu_plan.Pass.compute()
         dispatches(mut go, kernels, group, step)
         steps.push(p.pass(go))
+        let hold = bm_gpu_plan.Pass.compute()
+        dispatches(mut hold, kernels, group, keep)
+        keeps.push(p.pass(hold))
     }
-    (first, move steps)
+    (first, move steps, move keeps, recall)
 }
 
 /// Go on with the cloth of an earlier plan for the same device: equal buffers are kept.
 fn Veil.resume(mut x: Veil, old: Veil) {
     x.done = old.done
     x.from = old.from
+    x.kept = old.kept
+    x.back = old.back
 }
 
 /// Steps between the start of the round and a study second.
@@ -127,6 +154,7 @@ fn Veil.due(mut x: Veil, seconds: f64, playing: bool) -> u64 {
         x.from = round_start(seconds)
         want = x.steps_at(seconds)
     }
+    if !playing { x.reach(want) }
     let due = want.saturating_sub(x.done)
     if playing && due > VEIL_LATE {
         // The story waits for the cloth and goes on from here.
@@ -134,6 +162,17 @@ fn Veil.due(mut x: Veil, seconds: f64, playing: bool) -> u64 {
         return 1u64
     }
     due
+}
+
+/// Take up the kept cloth nearest before a step, if that saves any steps.
+fn Veil.reach(mut x: Veil, want: u64) {
+    for i in 0u64..VEIL_KEPT {
+        let at = (i + 1u64) * VEIL_KEEP
+        if x.kept[i] && at + 1u64 <= want && at > x.done + 1u64 {
+            x.done = at
+            x.back = .Some(i)
+        }
+    }
 }
 
 /// Writes and passes for the picture at a study second.
@@ -154,7 +193,12 @@ fn Veil.frame(mut x: Veil, v: View) -> bm_gpu_plan.Frame {
         let t = x.done.to_f32() / 60.0f32
         let m = bm_drape.Moment { clock: t, scene: t, last: std.f32.max(0.0f32, t - 1.0f32 / 60.0f32), fresh: x.done == 0u64 }
         x.bytes.push(bm_gpu_plan.float_bytes(x.setup.uniform(m)))
-        f.run.push(if m.fresh { x.first } else { x.steps[taken] })
+        f.run.push(if x.back.is_some() { x.recall } else if m.fresh { x.first } else { x.steps[taken] })
+        if x.back.is_none() && x.done % VEIL_KEEP == 0u64 && x.done > 0u64 && x.done / VEIL_KEEP <= VEIL_KEPT {
+            f.run.push(x.keeps[taken])
+            x.kept[x.done / VEIL_KEEP - 1u64] = true
+        }
+        x.back = .None
         x.done += 1u64
         taken += 1u64
     }
@@ -164,8 +208,8 @@ fn Veil.frame(mut x: Veil, v: View) -> bm_gpu_plan.Frame {
     for i in 0u64..taken { f.writes.push(bm_gpu_plan.Write { to: x.uniforms[i], slot: i.to_u32() + 1u32, size: x.bytes[i + 1u64].len() }) }
     let there = due == taken
     let saving = v.saving && there
-    // While catching up on a held second nothing is drawn until the cloth is there.
-    if there || v.playing { for k in x.of.run(x.frames, saving) { f.run.push(k) } }
+    // On the way to a held second the story runs fast.
+    for k in x.of.run(x.frames, saving) { f.run.push(k) }
     if saving {
         f.read = .Some(x.of.copy)
         f.width = w
