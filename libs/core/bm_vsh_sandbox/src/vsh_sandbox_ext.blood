@@ -1,0 +1,897 @@
+// SPDX-License-Identifier: MIT
+namespace bm_vsh_sandbox
+
+/// Canonical schema version for serialized `VfsPatch` payloads.
+pub const VFS_PATCH_SCHEMA_VERSION: str = "bm.vsh.vfs_patch.v1"
+/// Hash algorithm identifier committed inside every snapshot and patch.
+pub const VFS_HASH_ALGORITHM: str = "sha256"
+/// Default maximum number of operations allowed in a single `VfsPatch`.
+pub const DEFAULT_MAX_PATCH_OPS: u64 = 512u64
+/// Exact lowercase hex character length of a SHA-256 digest.
+pub const SHA256_HEX_LEN: u64 = 64u64
+
+priv const B_BS: u8 = 8u8
+priv const B_DEL: u8 = 127u8
+priv const B_COLON: u8 = 58u8
+priv const B_TILDE: u8 = 126u8
+priv const B_HEX_ZERO: u8 = 48u8
+priv const B_HEX_NINE: u8 = 57u8
+priv const B_HEX_A: u8 = 97u8
+priv const B_HEX_F: u8 = 102u8
+
+priv const SNAPSHOT_DOMAIN: str = "bm.vsh.vfs_snapshot.v1"
+priv const PATCH_DOMAIN: str = "bm.vsh.vfs_patch.v1"
+
+/// Fail-closed error returned by VFS snapshot, diff, patch, and render operations.
+@derive(Copy, Eq, Show)
+pub enum VfsExtError {
+    InvalidPath,
+    PathTraversal,
+    SymlinkRejected,
+    QuotaExceeded,
+    PatchTooLarge,
+    DigestMismatch,
+    InvalidDigest,
+    SchemaMismatch,
+    DuplicatePath,
+    SnapshotCorrupt,
+    VfsFailure(VshError),
+}
+
+/// Returns a stable snake_case identifier for `err`.
+pub fn VfsExtError.label(err: VfsExtError) -> str {
+    match err {
+        .InvalidPath => "invalid_path",
+        .PathTraversal => "path_traversal",
+        .SymlinkRejected => "symlink_rejected",
+        .QuotaExceeded => "quota_exceeded",
+        .PatchTooLarge => "patch_too_large",
+        .DigestMismatch => "digest_mismatch",
+        .InvalidDigest => "invalid_digest",
+        .SchemaMismatch => "schema_mismatch",
+        .DuplicatePath => "duplicate_path",
+        .SnapshotCorrupt => "snapshot_corrupt",
+        .VfsFailure(_) => "vfs_failure",
+    }
+}
+
+/// Entry kind recorded in snapshots and patches (`Symlink` is always rejected fail-closed).
+@derive(Copy, Eq, Show)
+pub enum VfsNodeKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+/// Canonical entry stored inside a `VfsSnapshot`.
+pub struct VfsSnapshotEntry {
+    pub path: str,
+    pub kind: VfsNodeKind,
+    pub content: str,
+    pub content_digest: str,
+}
+
+/// Deterministic, quota-bounded, SHA-256-committed snapshot of a `VirtualFs`.
+pub struct VfsSnapshot {
+    pub entries: Vec<VfsSnapshotEntry>,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub limits: VfsLimits,
+    pub digest: str,
+}
+
+/// Operation kind inside a typed `VfsPatch`.
+@derive(Copy, Eq, Show)
+pub enum VfsPatchOpKind {
+    Add,
+    Modify,
+    Delete,
+}
+
+/// Single deterministic operation in a `VfsPatch`.
+pub struct VfsPatchOp {
+    pub op: VfsPatchOpKind,
+    pub path: str,
+    pub kind: VfsNodeKind,
+    pub content: str,
+    pub before_digest: str,
+    pub after_digest: str,
+}
+
+/// Typed, digest-bound patch transforming one `VfsSnapshot` state into another.
+pub struct VfsPatch {
+    pub schema_version: str,
+    pub hash_algorithm: str,
+    pub before_digest: str,
+    pub after_digest: str,
+    pub ops: Vec<VfsPatchOp>,
+    pub patch_digest: str,
+}
+
+priv fn node_kind_tag(k: VfsNodeKind) -> str {
+    match k {
+        .File => "file",
+        .Dir => "dir",
+        .Symlink => "symlink",
+    }
+}
+
+priv fn op_kind_tag(k: VfsPatchOpKind) -> str {
+    match k {
+        .Add => "add",
+        .Modify => "modify",
+        .Delete => "delete",
+    }
+}
+
+priv fn lower_hex_digit(v: u8) -> u8 {
+    let n = v & 0x0fu8
+    if n < 10u8 { B_HEX_ZERO + n } else { B_HEX_A + (n - 10u8) }
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= B_HEX_ZERO && b <= B_HEX_NINE) || (b >= B_HEX_A && b <= B_HEX_F)
+}
+
+/// Returns `true` iff `s` is strictly 64 lowercase hexadecimal ASCII characters.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != SHA256_HEX_LEN {
+        return false
+    }
+    for i in 0u64..SHA256_HEX_LEN {
+        if !is_lower_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff = 0u8
+    for i in 0u64..n {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Computes the lowercase 64-character SHA-256 hex digest of UTF-8 string `s`.
+pub fn digest_str_sha256_hex(s: str) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        raw.push(s.byte(i))
+    }
+    std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(raw)))
+}
+
+priv fn push_u64_be(mut buf: Vec<u8>, v: u64) {
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        buf.push(((v >> shift) & 0xffu64).to_u8())
+    }
+}
+
+priv fn push_len_str(mut buf: Vec<u8>, s: str) {
+    push_u64_be(mut buf, s.len())
+    for i in 0u64..s.len() {
+        buf.push(s.byte(i))
+    }
+}
+
+priv fn clone_snapshot_entry(e: VfsSnapshotEntry) -> VfsSnapshotEntry {
+    VfsSnapshotEntry {
+        path: e.path.clone(),
+        kind: e.kind,
+        content: e.content.clone(),
+        content_digest: e.content_digest.clone(),
+    }
+}
+
+priv fn clone_patch_op(o: VfsPatchOp) -> VfsPatchOp {
+    VfsPatchOp {
+        op: o.op,
+        path: o.path.clone(),
+        kind: o.kind,
+        content: o.content.clone(),
+        before_digest: o.before_digest.clone(),
+        after_digest: o.after_digest.clone(),
+    }
+}
+
+/// Strictly normalizes a virtual `/`-rooted sandbox path, rejecting empty paths,
+/// NUL/control/DEL bytes, backslashes, colon drive prefixes or schemes, leading
+/// or standalone `~`, any `..` segment, and paths exceeding `max_path_bytes`.
+pub fn normalize_sandbox_path(raw: str, max_path_bytes: u64) -> Result<str, VfsExtError> {
+    let n = raw.len()
+    if n == 0u64 || max_path_bytes < 1u64 {
+        return .Err(.InvalidPath)
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < B_SPACE || b == B_DEL {
+            return .Err(.InvalidPath)
+        }
+        if b == B_BACKSLASH || b == B_COLON {
+            return .Err(.PathTraversal)
+        }
+    }
+    if raw.byte(0u64) == B_TILDE {
+        return .Err(.PathTraversal)
+    }
+    let parts: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        while i < n && raw.byte(i) == B_SLASH {
+            i += 1u64
+        }
+        let start = i
+        while i < n && raw.byte(i) != B_SLASH {
+            i += 1u64
+        }
+        if i > start {
+            let seg = str_slice(raw, start, i)
+            if seg == ".." || seg == "~" || (parts.len() == 0u64 && seg.byte(0u64) == B_TILDE) {
+                return .Err(.PathTraversal)
+            }
+            if seg != "." {
+                parts.push(seg)
+            }
+        }
+    }
+    if parts.len() == 0u64 {
+        return .Ok("/")
+    }
+    let total_len = 0u64
+    for k in 0u64..parts.len() {
+        let seg_len = parts[k].len()
+        if seg_len >= max_path_bytes || total_len > max_path_bytes - seg_len - 1u64 {
+            return .Err(.InvalidPath)
+        }
+        total_len += 1u64 + seg_len
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    for k in 0u64..parts.len() {
+        out.push_byte(B_SLASH)
+        out.push_str(parts[k])
+    }
+    .Ok(bytes_to_str_safe(out))
+}
+
+priv fn validate_entry_path(raw: str, max_path_bytes: u64) -> Result<str, VfsExtError> {
+    let canon = normalize_sandbox_path(raw, max_path_bytes)?
+    if canon == "/" {
+        return .Err(.InvalidPath)
+    }
+    .Ok(canon)
+}
+
+priv fn compute_snapshot_digest(entries: Vec<VfsSnapshotEntry>) -> str {
+    let buf: Vec<u8> = []
+    push_len_str(mut buf, SNAPSHOT_DOMAIN)
+    push_u64_be(mut buf, entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        push_len_str(mut buf, e.path)
+        push_len_str(mut buf, node_kind_tag(e.kind))
+        push_u64_be(mut buf, e.content.len())
+        push_len_str(mut buf, e.content_digest)
+    }
+    std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(buf)))
+}
+
+priv fn compute_patch_digest(patch: VfsPatch) -> str {
+    let buf: Vec<u8> = []
+    push_len_str(mut buf, PATCH_DOMAIN)
+    push_len_str(mut buf, patch.schema_version)
+    push_len_str(mut buf, patch.hash_algorithm)
+    push_len_str(mut buf, patch.before_digest)
+    push_len_str(mut buf, patch.after_digest)
+    push_u64_be(mut buf, patch.ops.len())
+    for i in 0u64..patch.ops.len() {
+        let o = patch.ops[i]
+        push_len_str(mut buf, op_kind_tag(o.op))
+        push_len_str(mut buf, o.path)
+        push_len_str(mut buf, node_kind_tag(o.kind))
+        push_u64_be(mut buf, o.content.len())
+        push_len_str(mut buf, o.before_digest)
+        push_len_str(mut buf, o.after_digest)
+    }
+    std.enc.hex_str(std.slice.to_vec(std.crypto.sha256(buf)))
+}
+
+priv fn sort_snapshot_entries(mut entries: Vec<VfsSnapshotEntry>) {
+    let n = entries.len()
+    let i = 1u64
+    while i < n {
+        let key = clone_snapshot_entry(entries[i])
+        let j = i
+        while j > 0u64 && str_cmp(entries[j - 1u64].path, key.path) > 0i64 {
+            entries[j] = clone_snapshot_entry(entries[j - 1u64])
+            j -= 1u64
+        }
+        entries[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_patch_ops(mut ops: Vec<VfsPatchOp>, descending: bool) {
+    let n = ops.len()
+    let i = 1u64
+    while i < n {
+        let key = clone_patch_op(ops[i])
+        let j = i
+        while j > 0u64 {
+            let cmp = str_cmp(ops[j - 1u64].path, key.path)
+            let swap = if descending { cmp < 0i64 } else { cmp > 0i64 }
+            if !swap {
+                break
+            }
+            ops[j] = clone_patch_op(ops[j - 1u64])
+            j -= 1u64
+        }
+        ops[j] = key
+        i += 1u64
+    }
+}
+
+/// Captures a deterministic, canonically sorted, SHA-256-committed `VfsSnapshot` from `fs`.
+pub fn capture_vfs_snapshot(fs: VirtualFs) -> Result<VfsSnapshot, VfsExtError> {
+    let limits = fs.limits
+    let entries: Vec<VfsSnapshotEntry> = []
+    let file_count = 0u64
+    let total_bytes = 0u64
+    for i in 0u64..fs.entries.len() {
+        let raw = fs.entries[i]
+        if raw.path == "/" {
+            if !raw.is_dir {
+                return .Err(.SnapshotCorrupt)
+            }
+            continue
+        }
+        let canon = validate_entry_path(raw.path, limits.max_path_bytes)?
+        if canon != raw.path {
+            return .Err(.SnapshotCorrupt)
+        }
+        if entries.len() >= limits.max_files {
+            return .Err(.QuotaExceeded)
+        }
+        let kind = if raw.is_dir { VfsNodeKind.Dir } else { VfsNodeKind.File }
+        let content = if raw.is_dir {
+            if raw.content.len() != 0u64 {
+                return .Err(.SnapshotCorrupt)
+            }
+            ""
+        } else {
+            let clen = raw.content.len()
+            if clen > limits.max_file_bytes {
+                return .Err(.QuotaExceeded)
+            }
+            if clen > limits.max_total_bytes || total_bytes > limits.max_total_bytes - clen {
+                return .Err(.QuotaExceeded)
+            }
+            total_bytes += clen
+            file_count += 1u64
+            raw.content.clone()
+        }
+        let cdigest = digest_str_sha256_hex(content)
+        entries.push(VfsSnapshotEntry {
+            path: canon,
+            kind: kind,
+            content: content,
+            content_digest: cdigest,
+        })
+    }
+    if total_bytes != fs.total_bytes {
+        return .Err(.SnapshotCorrupt)
+    }
+    sort_snapshot_entries(mut entries)
+    for i in 1u64..entries.len() {
+        if entries[i - 1u64].path == entries[i].path {
+            return .Err(.DuplicatePath)
+        }
+    }
+    let digest = compute_snapshot_digest(entries)
+    .Ok(VfsSnapshot {
+        entries: move entries,
+        file_count: file_count,
+        total_bytes: total_bytes,
+        limits: limits,
+        digest: digest,
+    })
+}
+
+/// Validates snapshot invariants: strict paths, no symlinks, sorted unique entries,
+/// quota compliance, per-file digests, and root SHA-256 digest.
+pub fn verify_vfs_snapshot(snap: VfsSnapshot) -> Result<(), VfsExtError> {
+    if !is_valid_sha256_hex(snap.digest) {
+        return .Err(.InvalidDigest)
+    }
+    let limits = snap.limits
+    if snap.entries.len() > limits.max_files {
+        return .Err(.QuotaExceeded)
+    }
+    let file_count = 0u64
+    let total_bytes = 0u64
+    for i in 0u64..snap.entries.len() {
+        let e = snap.entries[i]
+        match e.kind {
+            .Symlink => return .Err(.SymlinkRejected),
+            _ => {},
+        }
+        let canon = validate_entry_path(e.path, limits.max_path_bytes)?
+        if canon != e.path {
+            return .Err(.InvalidPath)
+        }
+        if i > 0u64 {
+            let cmp = str_cmp(snap.entries[i - 1u64].path, e.path)
+            if cmp == 0i64 {
+                return .Err(.DuplicatePath)
+            }
+            if cmp > 0i64 {
+                return .Err(.SnapshotCorrupt)
+            }
+        }
+        if !is_valid_sha256_hex(e.content_digest) {
+            return .Err(.InvalidDigest)
+        }
+        let expected_cd = digest_str_sha256_hex(e.content)
+        if !ct_eq_str(expected_cd, e.content_digest) {
+            return .Err(.DigestMismatch)
+        }
+        match e.kind {
+            .Dir => {
+                if e.content.len() != 0u64 {
+                    return .Err(.SnapshotCorrupt)
+                }
+            },
+            .File => {
+                let clen = e.content.len()
+                if clen > limits.max_file_bytes {
+                    return .Err(.QuotaExceeded)
+                }
+                if clen > limits.max_total_bytes || total_bytes > limits.max_total_bytes - clen {
+                    return .Err(.QuotaExceeded)
+                }
+                total_bytes += clen
+                file_count += 1u64
+            },
+            .Symlink => return .Err(.SymlinkRejected),
+        }
+    }
+    if file_count != snap.file_count || total_bytes != snap.total_bytes {
+        return .Err(.SnapshotCorrupt)
+    }
+    let expected = compute_snapshot_digest(snap.entries)
+    if !ct_eq_str(expected, snap.digest) {
+        return .Err(.DigestMismatch)
+    }
+    .Ok(())
+}
+
+/// Rebuilds a fresh `VirtualFs` from a verified `VfsSnapshot`.
+pub fn snapshot_to_vfs(snap: VfsSnapshot) -> Result<VirtualFs, VfsExtError> {
+    verify_vfs_snapshot(snap)?
+    let fs = VirtualFs.with_limits(snap.limits)
+    for i in 0u64..snap.entries.len() {
+        let e = snap.entries[i]
+        match e.kind {
+            .Dir => {
+                match VirtualFs.mkdir(mut fs, e.path) {
+                    .Ok(_) => {},
+                    .Err(err) => return .Err(.VfsFailure(err)),
+                }
+            },
+            .File => {
+                match VirtualFs.write_file(mut fs, e.path, e.content) {
+                    .Ok(_) => {},
+                    .Err(err) => return .Err(.VfsFailure(err)),
+                }
+            },
+            .Symlink => return .Err(.SymlinkRejected),
+        }
+    }
+    .Ok(fs)
+}
+
+/// Computes a deterministic `VfsPatch` transforming `before` into `after` with
+/// `DEFAULT_MAX_PATCH_OPS` bound.
+pub fn diff_vfs_snapshots(before: VfsSnapshot, after: VfsSnapshot) -> Result<VfsPatch, VfsExtError> {
+    diff_vfs_snapshots_with_max_ops(before, after, DEFAULT_MAX_PATCH_OPS)
+}
+
+/// Computes a deterministic `VfsPatch` transforming `before` into `after`, rejecting
+/// patches with more than `max_ops` operations.
+pub fn diff_vfs_snapshots_with_max_ops(
+    before: VfsSnapshot,
+    after: VfsSnapshot,
+    max_ops: u64,
+) -> Result<VfsPatch, VfsExtError> {
+    verify_vfs_snapshot(before)?
+    verify_vfs_snapshot(after)?
+    let ops: Vec<VfsPatchOp> = []
+    let i = 0u64
+    let j = 0u64
+    let nb = before.entries.len()
+    let na = after.entries.len()
+    while i < nb && j < na {
+        let b = before.entries[i]
+        let a = after.entries[j]
+        let cmp = str_cmp(b.path, a.path)
+        if cmp < 0i64 {
+            ops.push(VfsPatchOp {
+                op: .Delete,
+                path: b.path.clone(),
+                kind: b.kind,
+                content: "",
+                before_digest: b.content_digest.clone(),
+                after_digest: "",
+            })
+            i += 1u64
+        } else if cmp > 0i64 {
+            ops.push(VfsPatchOp {
+                op: .Add,
+                path: a.path.clone(),
+                kind: a.kind,
+                content: a.content.clone(),
+                before_digest: "",
+                after_digest: a.content_digest.clone(),
+            })
+            j += 1u64
+        } else {
+            if b.kind != a.kind {
+                ops.push(VfsPatchOp {
+                    op: .Delete,
+                    path: b.path.clone(),
+                    kind: b.kind,
+                    content: "",
+                    before_digest: b.content_digest.clone(),
+                    after_digest: "",
+                })
+                ops.push(VfsPatchOp {
+                    op: .Add,
+                    path: a.path.clone(),
+                    kind: a.kind,
+                    content: a.content.clone(),
+                    before_digest: "",
+                    after_digest: a.content_digest.clone(),
+                })
+            } else if !ct_eq_str(b.content_digest, a.content_digest) || b.content != a.content {
+                ops.push(VfsPatchOp {
+                    op: .Modify,
+                    path: a.path.clone(),
+                    kind: a.kind,
+                    content: a.content.clone(),
+                    before_digest: b.content_digest.clone(),
+                    after_digest: a.content_digest.clone(),
+                })
+            }
+            i += 1u64
+            j += 1u64
+        }
+        if ops.len() > max_ops {
+            return .Err(.PatchTooLarge)
+        }
+    }
+    while i < nb {
+        let b = before.entries[i]
+        ops.push(VfsPatchOp {
+            op: .Delete,
+            path: b.path.clone(),
+            kind: b.kind,
+            content: "",
+            before_digest: b.content_digest.clone(),
+            after_digest: "",
+        })
+        if ops.len() > max_ops {
+            return .Err(.PatchTooLarge)
+        }
+        i += 1u64
+    }
+    while j < na {
+        let a = after.entries[j]
+        ops.push(VfsPatchOp {
+            op: .Add,
+            path: a.path.clone(),
+            kind: a.kind,
+            content: a.content.clone(),
+            before_digest: "",
+            after_digest: a.content_digest.clone(),
+        })
+        if ops.len() > max_ops {
+            return .Err(.PatchTooLarge)
+        }
+        j += 1u64
+    }
+    let patch = VfsPatch {
+        schema_version: VFS_PATCH_SCHEMA_VERSION,
+        hash_algorithm: VFS_HASH_ALGORITHM,
+        before_digest: before.digest.clone(),
+        after_digest: after.digest.clone(),
+        ops: move ops,
+        patch_digest: "",
+    }
+    patch.patch_digest = compute_patch_digest(patch)
+    .Ok(patch)
+}
+
+priv fn validate_patch_op(o: VfsPatchOp, limits: VfsLimits) -> Result<(), VfsExtError> {
+    match o.kind {
+        .Symlink => return .Err(.SymlinkRejected),
+        _ => {},
+    }
+    let canon = validate_entry_path(o.path, limits.max_path_bytes)?
+    if canon != o.path {
+        return .Err(.InvalidPath)
+    }
+    match o.op {
+        .Add => {
+            if o.before_digest.len() != 0u64 {
+                return .Err(.InvalidDigest)
+            }
+            if !is_valid_sha256_hex(o.after_digest) {
+                return .Err(.InvalidDigest)
+            }
+            if o.kind == .Dir && o.content.len() != 0u64 {
+                return .Err(.SnapshotCorrupt)
+            }
+            if o.content.len() > limits.max_file_bytes {
+                return .Err(.QuotaExceeded)
+            }
+            if !ct_eq_str(digest_str_sha256_hex(o.content), o.after_digest) {
+                return .Err(.DigestMismatch)
+            }
+        },
+        .Modify => {
+            if o.kind != .File {
+                return .Err(.SnapshotCorrupt)
+            }
+            if !is_valid_sha256_hex(o.before_digest) || !is_valid_sha256_hex(o.after_digest) {
+                return .Err(.InvalidDigest)
+            }
+            if o.content.len() > limits.max_file_bytes {
+                return .Err(.QuotaExceeded)
+            }
+            if !ct_eq_str(digest_str_sha256_hex(o.content), o.after_digest) {
+                return .Err(.DigestMismatch)
+            }
+        },
+        .Delete => {
+            if o.after_digest.len() != 0u64 || o.content.len() != 0u64 {
+                return .Err(.InvalidDigest)
+            }
+            if !is_valid_sha256_hex(o.before_digest) {
+                return .Err(.InvalidDigest)
+            }
+        },
+    }
+    .Ok(())
+}
+
+priv fn validate_patch_op_conflicts(ops: Vec<VfsPatchOp>) -> Result<(), VfsExtError> {
+    let n = ops.len()
+    for i in 0u64..n {
+        let a = ops[i]
+        for j in (i + 1u64)..n {
+            let b = ops[j]
+            if a.path != b.path {
+                continue
+            }
+            if a.op == b.op || a.op == .Modify || b.op == .Modify {
+                return .Err(.DuplicatePath)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Atomically verifies and applies `patch` onto a cloned `base` snapshot with
+/// `DEFAULT_MAX_PATCH_OPS` bound; any failure leaves `base` untouched.
+pub fn apply_vfs_patch_atomic(base: VfsSnapshot, patch: VfsPatch) -> Result<VfsSnapshot, VfsExtError> {
+    apply_vfs_patch_atomic_with_max_ops(base, patch, DEFAULT_MAX_PATCH_OPS)
+}
+
+/// Atomically verifies and applies `patch` onto a cloned `base` snapshot with explicit
+/// `max_ops` bound; any failure leaves `base` untouched.
+pub fn apply_vfs_patch_atomic_with_max_ops(
+    base: VfsSnapshot,
+    patch: VfsPatch,
+    max_ops: u64,
+) -> Result<VfsSnapshot, VfsExtError> {
+    verify_vfs_snapshot(base)?
+    if patch.schema_version != VFS_PATCH_SCHEMA_VERSION || patch.hash_algorithm != VFS_HASH_ALGORITHM {
+        return .Err(.SchemaMismatch)
+    }
+    if !is_valid_sha256_hex(patch.before_digest)
+        || !is_valid_sha256_hex(patch.after_digest)
+        || !is_valid_sha256_hex(patch.patch_digest)
+    {
+        return .Err(.InvalidDigest)
+    }
+    if patch.ops.len() > max_ops {
+        return .Err(.PatchTooLarge)
+    }
+    if !ct_eq_str(base.digest, patch.before_digest) {
+        return .Err(.DigestMismatch)
+    }
+    let expected_pd = compute_patch_digest(patch)
+    if !ct_eq_str(expected_pd, patch.patch_digest) {
+        return .Err(.DigestMismatch)
+    }
+    let deletes: Vec<VfsPatchOp> = []
+    let modifies: Vec<VfsPatchOp> = []
+    let adds: Vec<VfsPatchOp> = []
+    for i in 0u64..patch.ops.len() {
+        let o = patch.ops[i]
+        validate_patch_op(o, base.limits)?
+        match o.op {
+            .Delete => deletes.push(clone_patch_op(o)),
+            .Modify => modifies.push(clone_patch_op(o)),
+            .Add => adds.push(clone_patch_op(o)),
+        }
+    }
+    validate_patch_op_conflicts(patch.ops)?
+    // Deletes run deepest-first, modifies next, adds shallowest-first so nested trees
+    // and file<->dir replacements never trip DirectoryNotEmpty or missing parent errors.
+    sort_patch_ops(mut deletes, true)
+    sort_patch_ops(mut modifies, false)
+    sort_patch_ops(mut adds, false)
+    let work = snapshot_to_vfs(base)?
+    for i in 0u64..deletes.len() {
+        let o = deletes[i]
+        let idx = match vfs_find(work.entries, o.path) {
+            .Some(k) => k,
+            .None => return .Err(.VfsFailure(.NotFound)),
+        }
+        let existing = work.entries[idx]
+        let expected_dir = o.kind == .Dir
+        if existing.is_dir != expected_dir {
+            return .Err(.SnapshotCorrupt)
+        }
+        if !ct_eq_str(digest_str_sha256_hex(existing.content), o.before_digest) {
+            return .Err(.DigestMismatch)
+        }
+        match VirtualFs.remove(mut work, o.path) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(.VfsFailure(err)),
+        }
+    }
+    for i in 0u64..modifies.len() {
+        let o = modifies[i]
+        let idx = match vfs_find(work.entries, o.path) {
+            .Some(k) => k,
+            .None => return .Err(.VfsFailure(.NotFound)),
+        }
+        let existing = work.entries[idx]
+        if existing.is_dir {
+            return .Err(.VfsFailure(.IsADirectory))
+        }
+        if !ct_eq_str(digest_str_sha256_hex(existing.content), o.before_digest) {
+            return .Err(.DigestMismatch)
+        }
+        match VirtualFs.write_file(mut work, o.path, o.content) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(.VfsFailure(err)),
+        }
+    }
+    for i in 0u64..adds.len() {
+        let o = adds[i]
+        match vfs_find(work.entries, o.path) {
+            .Some(_) => return .Err(.VfsFailure(.AlreadyExists)),
+            .None => {},
+        }
+        match o.kind {
+            .Dir => {
+                match VirtualFs.mkdir(mut work, o.path) {
+                    .Ok(_) => {},
+                    .Err(err) => return .Err(.VfsFailure(err)),
+                }
+            },
+            .File => {
+                match VirtualFs.write_file(mut work, o.path, o.content) {
+                    .Ok(_) => {},
+                    .Err(err) => return .Err(.VfsFailure(err)),
+                }
+            },
+            .Symlink => return .Err(.SymlinkRejected),
+        }
+    }
+    let next = capture_vfs_snapshot(work)?
+    if !ct_eq_str(next.digest, patch.after_digest) {
+        return .Err(.DigestMismatch)
+    }
+    .Ok(next)
+}
+
+priv fn push_escaped_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(B_DQUOTE)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == B_DQUOTE {
+            out.push_str("\\\"")
+        } else if b == B_BACKSLASH {
+            out.push_str("\\\\")
+        } else if b == B_BS {
+            out.push_str("\\b")
+        } else if b == B_FF {
+            out.push_str("\\f")
+        } else if b == B_LF {
+            out.push_str("\\n")
+        } else if b == B_CR {
+            out.push_str("\\r")
+        } else if b == B_TAB {
+            out.push_str("\\t")
+        } else if b < B_SPACE || b == B_DEL {
+            out.push_str("\\u00")
+            out.push_byte(lower_hex_digit(b >> 4u8))
+            out.push_byte(lower_hex_digit(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(B_DQUOTE)
+}
+
+/// Renders a deterministic, strictly escaped JSON representation of `patch`, rejecting
+/// any non-virtual path or symlink entry.
+pub fn render_vfs_patch_json(patch: VfsPatch) -> Result<str, VfsExtError> {
+    if patch.ops.len() > DEFAULT_MAX_PATCH_OPS {
+        return .Err(.PatchTooLarge)
+    }
+    for i in 0u64..patch.ops.len() {
+        let o = patch.ops[i]
+        match o.kind {
+            .Symlink => return .Err(.SymlinkRejected),
+            _ => {},
+        }
+        let canon = validate_entry_path(o.path, DEFAULT_MAX_PATH_BYTES)?
+        if canon != o.path {
+            return .Err(.InvalidPath)
+        }
+    }
+    let verified = patch.schema_version == VFS_PATCH_SCHEMA_VERSION
+        && patch.hash_algorithm == VFS_HASH_ALGORITHM
+        && is_valid_sha256_hex(patch.before_digest)
+        && is_valid_sha256_hex(patch.after_digest)
+        && is_valid_sha256_hex(patch.patch_digest)
+        && ct_eq_str(compute_patch_digest(patch), patch.patch_digest)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":")
+    push_escaped_json_str(mut out, patch.schema_version)
+    out.push_str(",\"hash_algorithm\":")
+    push_escaped_json_str(mut out, patch.hash_algorithm)
+    out.push_str(",\"before_digest\":")
+    push_escaped_json_str(mut out, patch.before_digest)
+    out.push_str(",\"after_digest\":")
+    push_escaped_json_str(mut out, patch.after_digest)
+    out.push_str(",\"patch_digest\":")
+    push_escaped_json_str(mut out, patch.patch_digest)
+    out.push_str(",\"verified\":")
+    out.push_str(if verified { "true" } else { "false" })
+    out.push_str(",\"op_count\":")
+    out.push_str(u64_to_str(patch.ops.len()))
+    out.push_str(",\"ops\":[")
+    for i in 0u64..patch.ops.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let o = patch.ops[i]
+        out.push_str("{\"op\":")
+        push_escaped_json_str(mut out, op_kind_tag(o.op))
+        out.push_str(",\"path\":")
+        push_escaped_json_str(mut out, o.path)
+        out.push_str(",\"kind\":")
+        push_escaped_json_str(mut out, node_kind_tag(o.kind))
+        out.push_str(",\"before_digest\":")
+        push_escaped_json_str(mut out, o.before_digest)
+        out.push_str(",\"after_digest\":")
+        push_escaped_json_str(mut out, o.after_digest)
+        out.push_str(",\"content\":")
+        push_escaped_json_str(mut out, o.content)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    .Ok(bytes_to_str_safe(out))
+}

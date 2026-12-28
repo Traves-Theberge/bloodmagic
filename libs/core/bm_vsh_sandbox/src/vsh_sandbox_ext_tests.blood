@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MIT
+namespace bm_vsh_sandbox
+
+priv fn must_snap(fs: VirtualFs) -> VfsSnapshot {
+    match capture_vfs_snapshot(fs) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            VfsSnapshot {
+                entries: [],
+                file_count: 0u64,
+                total_bytes: 0u64,
+                limits: VfsLimits.default(),
+                digest: "",
+            }
+        },
+    }
+}
+
+priv fn must_diff(before: VfsSnapshot, after: VfsSnapshot) -> VfsPatch {
+    match diff_vfs_snapshots(before, after) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            VfsPatch {
+                schema_version: "",
+                hash_algorithm: "",
+                before_digest: "",
+                after_digest: "",
+                ops: [],
+                patch_digest: "",
+            }
+        },
+    }
+}
+
+priv fn str_from_bytes(bs: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push_byte(bs[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+test "ext 1. Snapshot capture is deterministic with valid SHA-256 digest" {
+    let fs1 = VirtualFs.new()
+    assert fs1.mkdir_p("/b/c").is_ok()
+    assert fs1.write_file("/b/c/z.txt", "zeta").is_ok()
+    assert fs1.write_file("/a.txt", "alpha").is_ok()
+
+    let fs2 = VirtualFs.new()
+    assert fs2.write_file("/a.txt", "alpha").is_ok()
+    assert fs2.mkdir("/b").is_ok()
+    assert fs2.mkdir("/b/c").is_ok()
+    assert fs2.write_file("/b/c/z.txt", "zeta").is_ok()
+
+    let s1 = must_snap(fs1)
+    let s2 = must_snap(fs2)
+    assert is_valid_sha256_hex(s1.digest)
+    assert s1.digest == s2.digest
+    assert s1.file_count == 2u64
+    assert s1.total_bytes == 9u64
+    assert s1.entries.len() == 4u64
+    assert s1.entries[0u64].path == "/a.txt"
+    assert s1.entries[1u64].path == "/b"
+    assert s1.entries[2u64].path == "/b/c"
+    assert s1.entries[3u64].path == "/b/c/z.txt"
+    assert verify_vfs_snapshot(s1).is_ok()
+}
+
+test "ext 2. Diff Add/Modify/Delete and atomic round-trip apply reproduce after" {
+    let before_fs = VirtualFs.new()
+    assert before_fs.mkdir_p("/old/sub").is_ok()
+    assert before_fs.write_file("/old/sub/drop.txt", "bye").is_ok()
+    assert before_fs.write_file("/keep.txt", "v1").is_ok()
+    assert before_fs.write_file("/flip", "was-file").is_ok()
+
+    let after_fs = VirtualFs.new()
+    assert after_fs.write_file("/keep.txt", "v2-updated").is_ok()
+    assert after_fs.mkdir("/flip").is_ok()
+    assert after_fs.write_file("/flip/child.txt", "now-dir").is_ok()
+    assert after_fs.mkdir("/added").is_ok()
+    assert after_fs.write_file("/added/new.txt", "hello").is_ok()
+
+    let before = must_snap(before_fs)
+    let after = must_snap(after_fs)
+    let patch = must_diff(before, after)
+    assert patch.before_digest == before.digest
+    assert patch.after_digest == after.digest
+    assert is_valid_sha256_hex(patch.patch_digest)
+
+    let applied = match apply_vfs_patch_atomic(before, patch) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert applied.digest == after.digest
+    assert applied.file_count == after.file_count
+    assert applied.total_bytes == after.total_bytes
+    assert applied.entries.len() == after.entries.len()
+    let rebuilt = match snapshot_to_vfs(applied) {
+        .Ok(fs) => fs,
+        .Err(_) => { assert false; return },
+    }
+    assert rebuilt.read_file("/keep.txt") == .Ok("v2-updated")
+    assert rebuilt.read_file("/flip/child.txt") == .Ok("now-dir")
+    assert rebuilt.read_file("/added/new.txt") == .Ok("hello")
+    assert !rebuilt.exists("/old")
+}
+
+test "ext 3. Precondition digest mismatch and failed op leave base untouched" {
+    let before_fs = VirtualFs.new()
+    assert before_fs.write_file("/a.txt", "orig").is_ok()
+    let other_fs = VirtualFs.new()
+    assert other_fs.write_file("/a.txt", "other").is_ok()
+    let after_fs = VirtualFs.new()
+    assert after_fs.write_file("/a.txt", "next").is_ok()
+
+    let base = must_snap(before_fs)
+    let saved_digest = base.digest.clone()
+    let wrong_patch = must_diff(must_snap(other_fs), must_snap(after_fs))
+    assert match apply_vfs_patch_atomic(base, wrong_patch) {
+        .Err(.DigestMismatch) => true,
+        _ => false,
+    }
+    assert base.digest == saved_digest
+    assert base.entries[0u64].content == "orig"
+
+    // Valid diff whose apply violates base's stricter quota must fail atomically.
+    let small_limits = VfsLimits {
+        max_files: 1u64,
+        max_file_bytes: 8u64,
+        max_total_bytes: 8u64,
+        max_path_bytes: 64u64,
+    }
+    let small_base = must_snap(VirtualFs.with_limits(small_limits))
+    let saved_small = small_base.digest.clone()
+    let big_after_fs = VirtualFs.new()
+    assert big_after_fs.write_file("/one.txt", "1234").is_ok()
+    assert big_after_fs.write_file("/two.txt", "5678").is_ok()
+    let big_patch = must_diff(must_snap(VirtualFs.new()), must_snap(big_after_fs))
+    assert match apply_vfs_patch_atomic(small_base, big_patch) {
+        .Err(.VfsFailure(.QuotaExceeded)) => true,
+        _ => false,
+    }
+    assert small_base.digest == saved_small
+    assert small_base.entries.len() == 0u64
+}
+
+test "ext 4. Strict path normalization rejects traversal, tilde, backslash, ctrl/DEL, drive prefix, and symlinks" {
+    assert normalize_sandbox_path("///a//./b/", 64u64) == .Ok("/a/b")
+    assert normalize_sandbox_path("a/b..c", 64u64) == .Ok("/a/b..c")
+    assert normalize_sandbox_path("/..", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("../escape", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("/a/../b", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("~", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("~/secret", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("/~/secret", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("/a\\b", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("C:/windows/win.ini", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("/C:/etc/passwd", 64u64) == .Err(.PathTraversal)
+    assert normalize_sandbox_path("symlink:/etc/passwd", 64u64) == .Err(.PathTraversal)
+
+    let nul_path = str_from_bytes([47u8, 97u8, 0u8, 98u8])
+    let ctrl_path = str_from_bytes([47u8, 97u8, 10u8, 98u8])
+    let del_path = str_from_bytes([47u8, 97u8, 127u8, 98u8])
+    assert normalize_sandbox_path(nul_path, 64u64) == .Err(.InvalidPath)
+    assert normalize_sandbox_path(ctrl_path, 64u64) == .Err(.InvalidPath)
+    assert normalize_sandbox_path(del_path, 64u64) == .Err(.InvalidPath)
+    assert normalize_sandbox_path("/too_long_path", 4u64) == .Err(.InvalidPath)
+
+    // Symlink entry is rejected by verify_vfs_snapshot, diff, apply, and JSON render.
+    let bad_snap = VfsSnapshot {
+        entries: [
+            VfsSnapshotEntry {
+                path: "/lnk",
+                kind: .Symlink,
+                content: "/target",
+                content_digest: digest_str_sha256_hex("/target"),
+            },
+        ],
+        file_count: 1u64,
+        total_bytes: 7u64,
+        limits: VfsLimits.default(),
+        digest: digest_str_sha256_hex("placeholder"),
+    }
+    assert verify_vfs_snapshot(bad_snap) == .Err(.SymlinkRejected)
+    let clean = must_snap(VirtualFs.new())
+    assert match diff_vfs_snapshots(clean, bad_snap) {
+        .Err(.SymlinkRejected) => true,
+        _ => false,
+    }
+
+    let sym_patch = VfsPatch {
+        schema_version: VFS_PATCH_SCHEMA_VERSION,
+        hash_algorithm: VFS_HASH_ALGORITHM,
+        before_digest: clean.digest.clone(),
+        after_digest: clean.digest.clone(),
+        ops: [
+            VfsPatchOp {
+                op: .Add,
+                path: "/lnk",
+                kind: .Symlink,
+                content: "/etc/passwd",
+                before_digest: "",
+                after_digest: digest_str_sha256_hex("/etc/passwd"),
+            },
+        ],
+        patch_digest: clean.digest.clone(),
+    }
+    assert render_vfs_patch_json(sym_patch) == .Err(.SymlinkRejected)
+}
+
+test "ext 5. Oversized patch op count is rejected fail-closed" {
+    let before = must_snap(VirtualFs.new())
+    let after_fs = VirtualFs.new()
+    assert after_fs.write_file("/f1", "1").is_ok()
+    assert after_fs.write_file("/f2", "2").is_ok()
+    assert after_fs.write_file("/f3", "3").is_ok()
+    let after = must_snap(after_fs)
+
+    assert match diff_vfs_snapshots_with_max_ops(before, after, 2u64) {
+        .Err(.PatchTooLarge) => true,
+        _ => false,
+    }
+    let full_patch = must_diff(before, after)
+    assert match apply_vfs_patch_atomic_with_max_ops(before, full_patch, 2u64) {
+        .Err(.PatchTooLarge) => true,
+        _ => false,
+    }
+    assert before.entries.len() == 0u64
+}
+
+test "ext 6. Patch JSON escapes special/control/DEL bytes and is deterministic" {
+    let before = must_snap(VirtualFs.new())
+    let tricky = str_from_bytes([
+        34u8, 92u8, 8u8, 12u8, 10u8, 13u8, 9u8, 1u8, 127u8, 111u8, 107u8,
+    ])
+    let after_fs = VirtualFs.new()
+    assert after_fs.write_file("/esc.txt", tricky).is_ok()
+    let patch = must_diff(before, must_snap(after_fs))
+
+    let j1 = match render_vfs_patch_json(patch) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let j2 = match render_vfs_patch_json(patch) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert j1 == j2
+    assert str_contains_sub(j1, "\"verified\":true", false)
+    assert str_contains_sub(j1, "\"path\":\"/esc.txt\"", false)
+    assert str_contains_sub(j1, "\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u007fok", false)
+    assert str_contains_sub(j1, patch.patch_digest, false)
+
+    // Render refuses traversal paths.
+    let bad_path_patch = VfsPatch {
+        schema_version: VFS_PATCH_SCHEMA_VERSION,
+        hash_algorithm: VFS_HASH_ALGORITHM,
+        before_digest: before.digest.clone(),
+        after_digest: before.digest.clone(),
+        ops: [
+            VfsPatchOp {
+                op: .Add,
+                path: "/../escape",
+                kind: .File,
+                content: "x",
+                before_digest: "",
+                after_digest: digest_str_sha256_hex("x"),
+            },
+        ],
+        patch_digest: before.digest.clone(),
+    }
+    assert render_vfs_patch_json(bad_path_patch) == .Err(.PathTraversal)
+    assert VfsExtError.label(.DigestMismatch) == "digest_mismatch"
+    assert VfsExtError.label(.SymlinkRejected) == "symlink_rejected"
+}
