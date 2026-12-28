@@ -1,0 +1,189 @@
+namespace bm_instruments
+
+const TOUR:u32=111u32
+
+@derive(Copy)
+struct SeriesState {
+    visible:bm_light_controls.Interval
+    selection:bm_light_controls.Interval
+    index:u64
+    minimum:u64
+    maximum:u64
+    peak:u64
+    left:u64
+    right:u64
+}
+
+@derive(Copy)
+struct RouteState {
+    first:bm_timetable.Cursor
+    second:bm_timetable.Cursor
+    linked:bool
+    active:u64
+}
+
+@derive(Copy)
+struct Guide {
+    time:bm_surface.Tour=bm_surface.Tour.new()
+    signal:Option<SeriesState>=.None
+    pair:Option<RouteState>=.None
+    down:Option<bm_surface.Target>=.None
+    focus:Option<bm_surface.Target>=.None
+    stamp:f64= -1.0
+}
+
+// Save indices, never a second copy of the recording. Each tour uses the
+// extrema of the current file and includes the endpoints for a short series.
+fn series_state(mut m:bm_light_controls.Inspector) -> SeriesState {
+    let selection=m.selected()
+    let visible=m.visible()
+    let index=m.index()
+    m.restore()
+    let last=m.samples().len-1
+    if selection.first!=0 || selection.last!=last {let _=m.select(0,last)}
+    let minimum=m.minimum()
+    let maximum=m.maximum()
+    let low=std.f64.abs(m.samples()[minimum].to_f64())
+    let high=std.f64.abs(m.samples()[maximum].to_f64())
+    let peak=if low>high {minimum} else {maximum}
+    let span=if last<10 {1u64} else {last/10}
+    let left=if peak>span {peak-span} else {0u64}
+    let right=if peak+span<last {peak+span} else {last}
+    SeriesState {visible,selection,index,minimum,maximum,peak,left,right}
+}
+
+fn restore_series(mut m:bm_light_controls.Inspector,s:SeriesState) {
+    m.restore()
+    if s.visible.first>0 || s.visible.last+1<m.samples().len {
+        let _=m.select(s.visible.first,s.visible.last)
+        let _=m.zoom()
+    }
+    let _=m.select(s.selection.first,s.selection.last)
+    m.seek(s.index)
+}
+
+fn Guide.title(g:Guide) -> str {
+    if g.pair.is_some() {
+        return match g.time.cue() {
+            0=>"Watch one clock drive both routes",
+            1=>"Hold the first clock and move the second",
+            2=>"Compare the two arrivals",
+            _=>"Link both clocks to the second route",
+        }
+    }
+    match g.time.cue() {
+        0=>"Sweep to the maximum",
+        1=>"Find the minimum",
+        2=>"Isolate the largest amplitude",
+        3=>"Inspect the selected samples",
+        _=>"Locate the peak in the full series",
+    }
+}
+
+pub fn Workbench.tour(a:Workbench) -> bm_surface.Tour {a.guide.time}
+
+/// Follow the loaded signal or the two selected runs. An open picker or
+/// unfinished gesture stays in control until released.
+pub fn Workbench.play_tour(mut a:Workbench) -> bool {
+    if a.guide.time.active() || a.signal.drag.is_some() || a.signal.opening {return false}
+    let guide=Guide {}
+    if a.routes is .Some(v) {
+        if v.menu.is_some() || v.opening || v.drag.is_some() {return false}
+        guide.pair=.Some(RouteState {first:v.pair.cursors[0],second:v.pair.cursors[1],
+            linked:v.pair.linked,active:v.active})
+        let _=guide.time.start(4)
+    } else {
+        let state=series_state(mut a.signal.model)
+        guide.signal=.Some(state)
+        let _=guide.time.start(if state.right-state.left+1<a.signal.model.samples().len {5u64} else {3u64})
+    }
+    a.guide=move guide
+    a.board.modal()
+    a.dirty=true
+    a.describe=true
+    true
+}
+
+pub fn Workbench.end_tour(mut a:Workbench) {
+    if !a.guide.time.active() {return}
+    if a.guide.signal is .Some(s) {restore_series(mut a.signal.model,s)}
+    if a.guide.pair is .Some(s) && std.mem.replace(mut a.routes,.None) is .Some(v) {
+        v.pair.cursors[0]=s.first
+        v.pair.cursors[1]=s.second
+        v.pair.linked=s.linked
+        v.active=s.active
+        a.routes=.Some(move v)
+    }
+    a.guide=Guide {}
+    a.board.modal()
+    a.dirty=true
+    a.describe=true
+    a.last= -1.0
+}
+
+pub fn Workbench.hidden(mut a:Workbench) {
+    a.guide.down=.None
+    a.hover=.None
+    a.last= -1.0
+    if a.guide.time.playing() {a.guide.time.pause();a.describe=true}
+    a.dirty=true
+}
+
+fn scrub(first:u64,last:u64,t:f64) -> u64 {
+    (first.to_f64()+(last.to_f64()-first.to_f64())*t+0.5).to_u64()
+}
+
+fn series_frame(mut m:bm_light_controls.Inspector,s:SeriesState,cue:u64,t:f64,enter:bool) {
+    if enter {
+        m.restore()
+        // Selecting an unchanged interval would rescan up to a million
+        // readings. The first two steps share a range, as do the last three.
+        let left=if cue<2 {0u64} else {s.left}
+        let right=if cue<2 {m.samples().len-1} else {s.right}
+        let range=m.selected()
+        if range.first!=left || range.last!=right {let _=m.select(left,right)}
+        if cue==3 {let _=m.zoom()}
+    }
+    let at=match cue {
+        0=>scrub(0,s.maximum,t),
+        1=>scrub(s.maximum,s.minimum,t),
+        2=>scrub(s.minimum,s.peak,t),
+        3=>scrub(s.left,s.right,t),
+        _=>s.peak,
+    }
+    m.seek(at)
+}
+
+fn interpolate_time(run:bm_timetable.Run,f:f64) -> f64 {run.start+(run.end-run.start)*f}
+
+fn routes_frame(mut v:PairView,cue:u64,t:f64) {
+    let first=v.pair.schedule.runs[v.pair.cursors[0].run]
+    let second=v.pair.schedule.runs[v.pair.cursors[1].run]
+    let x=if cue==0 {0.45*t} else if cue==1 {0.45} else {0.45+0.55*t}
+    let y=if cue==1 {0.45*t} else if cue==2 {0.45+0.55*t} else {t}
+    let a=interpolate_time(first,x)
+    let b=interpolate_time(second,y)
+    v.pair.linked=cue==0 || cue==3
+    v.active=if cue==0 {0u64} else {1u64}
+    v.pair.cursors[0].playing=false
+    v.pair.cursors[1].playing=false
+    v.pair.cursors[0].time=if cue==3 {b} else {a}
+    v.pair.cursors[1].time=if cue==0 {a} else {b}
+}
+
+fn Workbench.guide_frame(mut a:Workbench,now:f64,reduced:bool) -> bool {
+    let changed=a.guide.time.advance(now,3.1)
+    let enter=a.guide.time.enter()
+    if enter || (changed && !a.guide.time.playing()) {a.describe=true;a.dirty=true}
+    let still=reduced || (a.guide.signal.is_some() && a.signal.quiet)
+    if !a.dirty && (!changed || still || now-a.guide.stamp<0.031) {return false}
+    a.guide.stamp=now
+    let t=a.guide.time.ease(0.0,0.81,still)
+    let cue=a.guide.time.cue()
+    if a.guide.signal is .Some(s) {series_frame(mut a.signal.model,s,cue,t,enter)}
+    if std.mem.replace(mut a.routes,.None) is .Some(v) {
+        routes_frame(mut v,cue,t)
+        a.routes=.Some(move v)
+    }
+    true
+}

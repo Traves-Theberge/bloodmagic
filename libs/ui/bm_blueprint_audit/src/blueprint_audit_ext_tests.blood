@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+namespace bm_blueprint_audit
+
+priv fn has_rack_finding(findings: Vec<RackAuditFinding>, kind: RackFindingKind) -> bool {
+    for i in 0u64..findings.len() {
+        if findings[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn base_rack(rack_id: str, title: str, total_u: u64) -> bm_iso_blueprint.SecurityRackSpec {
+    match bm_iso_blueprint.SecurityRackSpec.new(rack_id, title, total_u, 120.0f64, 60.0f64, 14.0f64, 800.0f64, 600.0f64) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            bm_iso_blueprint.SecurityRackSpec {
+                rack_id: rack_id.clone(),
+                title: title.clone(),
+                total_u: total_u,
+                width: 120.0f64,
+                depth: 60.0f64,
+                u_height: 14.0f64,
+                view_width: 800.0f64,
+                view_height: 600.0f64,
+                pad: 36.0f64,
+                headroom: 28.0f64,
+                azimuth_deg: 40.0f64,
+                elevation_deg: 30.0f64,
+                stagger: 0.012f64,
+                stiffness: 144.0f64,
+                damping: 24.0f64,
+                modules: Vec.new<bm_iso_blueprint.RackModuleSpec>(),
+            }
+        },
+    }
+}
+
+priv fn add_mod(
+    mut spec: bm_iso_blueprint.SecurityRackSpec,
+    id: str,
+    kind: bm_iso_blueprint.RackModuleKind,
+    label: str,
+    slot_u: u64,
+    height_u: u64,
+) {
+    let m = bm_iso_blueprint.RackModuleSpec.new(id, kind, label, slot_u, height_u, 20.0f64, 0u64)
+    assert match bm_iso_blueprint.SecurityRackSpec.add_module(mut spec, m) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn must_audit(
+    spec: bm_iso_blueprint.SecurityRackSpec,
+    front: f64,
+    rear: f64,
+    policy: RackAuditPolicy,
+) -> RackAuditReport {
+    match audit_security_rack(spec, front, rear, policy) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            RackAuditReport {
+                rack_id: spec.rack_id.clone(),
+                passed: false,
+                finding_count: 0u64,
+                error_count: 0u64,
+                warning_count: 0u64,
+                findings: Vec.new<RackAuditFinding>(),
+                thermal_ratio: 0.0f64,
+                total_u: spec.total_u,
+                used_u: 0u64,
+                free_u: spec.total_u,
+                louver_u: 0u64,
+                front_clearance: front,
+                rear_clearance: rear,
+                digest_fnv1a64: 0u64,
+            }
+        },
+    }
+}
+
+test "ext 1. Clean security rack passes audit and renders all 3 print-sheet formats" {
+    let spec = base_rack("sec-clean", "Clean Security Rack", 12u64)
+    add_mod(mut spec, "lv-bot", .CoolingLouver, "Intake Louver", 1u64, 2u64)
+    add_mod(mut spec, "pb-1", .PatchBay, "Patch Bay", 3u64, 2u64)
+    add_mod(mut spec, "led-1", .LedBank, "Status LED", 5u64, 1u64)
+    add_mod(mut spec, "bz-1", .RackBezel, "Spacer Bezel", 6u64, 2u64)
+    add_mod(mut spec, "dome-1", .CameraDome, "PTZ Dome", 8u64, 3u64)
+
+    let rep = must_audit(spec, 48.0f64, 24.0f64, RackAuditPolicy.default())
+    assert rep.passed
+    assert rep.finding_count == 0u64
+    assert rep.used_u == 10u64
+    assert rep.free_u == 2u64
+    assert rep.louver_u == 2u64
+    assert std.f64.abs(rep.thermal_ratio - 0.2f64) < 1.0e-6f64
+
+    let formats: [SheetFormat; 3] = [.Poster, .Drawing, .Detailed]
+    let papers: [PaperSize; 2] = [.A4, .Letter]
+    for fi in 0u64..3u64 {
+        for pi in 0u64..2u64 {
+            let doc = match build_rack_print_sheet(spec, rep, formats[fi], papers[pi], "BM-RACK-001") {
+                .Ok(d) => d,
+                .Err(_) => {
+                    assert false
+                    PrintSheetDoc.new(formats[fi], papers[pi], "BM-RACK-001", "Err", "Err")
+                },
+            }
+            let html = match render_print_sheet_html(doc) {
+                .Ok(h) => h,
+                .Err(_) => {
+                    assert false
+                    ""
+                },
+            }
+            let svg = match render_print_sheet_svg(doc) {
+                .Ok(s) => s,
+                .Err(_) => {
+                    assert false
+                    ""
+                },
+            }
+            assert html.contains("<!DOCTYPE html>")
+            assert svg.contains("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+            if formats[fi] == .Detailed {
+                assert html.contains("data-detail-crop=\"A\"")
+                assert html.contains("data-detail-crop=\"B\"")
+            }
+        }
+    }
+}
+
+test "ext 2. Overlapping U-slot, missing louver, blocked louver, and heat-density failures" {
+    // Overlapping U-slot on a cooling louver triggers SlotOverlap + CoolingLouverBlocked + ThermalRatioLow.
+    let ov = base_rack("sec-ov", "Overlap Rack", 8u64)
+    add_mod(mut ov, "lv-1", .CoolingLouver, "Louver", 1u64, 2u64)
+    add_mod(mut ov, "pb-ov", .PatchBay, "Overlap Patch", 2u64, 2u64)
+    let ov_rep = must_audit(ov, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    assert !ov_rep.passed
+    assert ov_rep.used_u == 3u64
+    assert ov_rep.free_u == 5u64
+    assert ov_rep.louver_u == 0u64
+    assert has_rack_finding(ov_rep.findings, .SlotOverlap)
+    assert has_rack_finding(ov_rep.findings, .CoolingLouverBlocked)
+    assert has_rack_finding(ov_rep.findings, .ThermalRatioLow)
+
+    // Populated rack with zero cooling louvers and 7U contiguous heat load triggers Missing + HeatDensityExceeded.
+    let hot = base_rack("sec-hot", "Hot Rack", 12u64)
+    add_mod(mut hot, "pb-a", .PatchBay, "Patch A", 1u64, 3u64)
+    add_mod(mut hot, "led-a", .LedBank, "LED A", 4u64, 2u64)
+    add_mod(mut hot, "pb-b", .PatchBay, "Patch B", 6u64, 2u64)
+    let hot_rep = must_audit(hot, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    assert !hot_rep.passed
+    assert has_rack_finding(hot_rep.findings, .MissingCoolingLouver)
+    assert has_rack_finding(hot_rep.findings, .ThermalRatioLow)
+    assert has_rack_finding(hot_rep.findings, .HeatDensityExceeded)
+
+    // Low front clearance blocks cooling louver intake and flags rear clearance too.
+    let clr = base_rack("sec-clr", "Tight Rack", 8u64)
+    add_mod(mut clr, "lv-1", .CoolingLouver, "Louver", 1u64, 2u64)
+    add_mod(mut clr, "bz-1", .RackBezel, "Bezel", 3u64, 2u64)
+    let clr_rep = must_audit(clr, 5.0f64, 2.0f64, RackAuditPolicy.default())
+    assert !clr_rep.passed
+    assert has_rack_finding(clr_rep.findings, .FrontClearanceLow)
+    assert has_rack_finding(clr_rep.findings, .RearClearanceLow)
+    assert has_rack_finding(clr_rep.findings, .CoolingLouverBlocked)
+
+    // Adjacent louvers violate min_louver_spacing_u warning.
+    let sp = base_rack("sec-sp", "Louver Spacing", 8u64)
+    add_mod(mut sp, "lv-a", .CoolingLouver, "Louver A", 1u64, 1u64)
+    add_mod(mut sp, "lv-b", .CoolingLouver, "Louver B", 2u64, 1u64)
+    let sp_rep = must_audit(sp, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    assert has_rack_finding(sp_rep.findings, .LouverSpacingLow)
+}
+
+test "ext 3. Camera dome FOV occlusion detects overhanging patch bay, slot overlap, and tight front clearance" {
+    let spec = base_rack("sec-fov", "FOV Rack", 10u64)
+    add_mod(mut spec, "lv-1", .CoolingLouver, "Louver", 1u64, 2u64)
+    add_mod(mut spec, "dome-1", .CameraDome, "Dome", 3u64, 2u64)
+    add_mod(mut spec, "pb-over", .PatchBay, "Drooping Patch", 5u64, 2u64)
+
+    let rep = must_audit(spec, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    assert has_rack_finding(rep.findings, .CameraDomeOccluded)
+
+    // Overlapping dome slot produces Error-level CameraDomeOccluded and fails report.
+    let ov_dome = base_rack("sec-fov-ov", "FOV Overlap", 8u64)
+    add_mod(mut ov_dome, "lv-1", .CoolingLouver, "Louver", 1u64, 2u64)
+    add_mod(mut ov_dome, "dome-1", .CameraDome, "Dome", 3u64, 2u64)
+    add_mod(mut ov_dome, "bz-ov", .RackBezel, "Blocker", 4u64, 1u64)
+    let ov_rep = must_audit(ov_dome, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    assert !ov_rep.passed
+    assert has_rack_finding(ov_rep.findings, .CameraDomeOccluded)
+}
+
+test "ext 4. Adversarial rejection of non-finite, negative, oversized, and out-of-policy inputs" {
+    let spec = base_rack("sec-adv", "Adversarial", 8u64)
+    add_mod(mut spec, "lv-1", .CoolingLouver, "Louver", 1u64, 2u64)
+    let pol = RackAuditPolicy.default()
+    let nan = 0.0f64 / 0.0f64
+    let inf = 1.0f64 / 0.0f64
+
+    assert match audit_security_rack(spec, nan, 20.0f64, pol) { .Err(.NonFiniteNumber) => true, _ => false }
+    assert match audit_security_rack(spec, 40.0f64, inf, pol) { .Err(.NonFiniteNumber) => true, _ => false }
+    assert match audit_security_rack(spec, -1.0f64, 20.0f64, pol) { .Err(.InvalidDimension) => true, _ => false }
+    assert match audit_security_rack(spec, 40.0f64, -0.5f64, pol) { .Err(.InvalidDimension) => true, _ => false }
+
+    // Oversized 43U rack rejected fail-closed.
+    let big = bm_iso_blueprint.SecurityRackSpec {
+        rack_id: "sec-43",
+        title: "Too Tall",
+        total_u: 43u64,
+        width: 120.0f64,
+        depth: 60.0f64,
+        u_height: 14.0f64,
+        view_width: 800.0f64,
+        view_height: 600.0f64,
+        pad: 36.0f64,
+        headroom: 28.0f64,
+        azimuth_deg: 40.0f64,
+        elevation_deg: 30.0f64,
+        stagger: 0.012f64,
+        stiffness: 144.0f64,
+        damping: 24.0f64,
+        modules: Vec.new<bm_iso_blueprint.RackModuleSpec>(),
+    }
+    assert match audit_security_rack(big, 40.0f64, 20.0f64, pol) { .Err(.InvalidDimension) => true, _ => false }
+
+    // Policy cap below 42U emits RackHeightExceeded finding cleanly.
+    let low_pol = RackAuditPolicy.default()
+    low_pol.max_rack_u = 6u64
+    let cap_rep = must_audit(spec, 40.0f64, 20.0f64, low_pol)
+    assert !cap_rep.passed
+    assert has_rack_finding(cap_rep.findings, .RackHeightExceeded)
+
+    // Invalid policy fields rejected.
+    let bad_pol = RackAuditPolicy.default()
+    bad_pol.min_thermal_ratio = 1.5f64
+    assert match audit_security_rack(spec, 40.0f64, 20.0f64, bad_pol) { .Err(.InvalidShare) => true, _ => false }
+    let bad_fov = RackAuditPolicy.default()
+    bad_fov.dome_fov_half_angle_deg = 95.0f64
+    assert match audit_security_rack(spec, 40.0f64, 20.0f64, bad_fov) { .Err(.InvalidDimension) => true, _ => false }
+    let nan_pol = RackAuditPolicy.default()
+    nan_pol.min_front_clearance = nan
+    assert match audit_security_rack(spec, 40.0f64, 20.0f64, nan_pol) { .Err(.NonFiniteNumber) => true, _ => false }
+}
+
+test "ext 5. JSON escaping, zero host paths, and deterministic FNV-1a digest" {
+    let spec = base_rack("sec-json", "JSON Check", 8u64)
+    add_mod(mut spec, "lv-1", .CoolingLouver, "Louver", 1u64, 2u64)
+    let r1 = must_audit(spec, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    let r2 = must_audit(spec, 40.0f64, 20.0f64, RackAuditPolicy.default())
+    assert r1.digest_fnv1a64 == r2.digest_fnv1a64
+    let j1 = match render_rack_audit_json(r1) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    let j2 = match render_rack_audit_json(r2) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    assert j1 == j2
+    assert j1.contains("\"schema\":\"bm.blueprint_audit.rack.v1\"")
+    assert j1.contains(bm_iso_blueprint.hex_u64(r1.digest_fnv1a64))
+    assert !j1.contains("https://")
+    assert !j1.contains("/home/")
+
+    // Hostile strings with quotes, backslashes, HTML chars, control bytes, and DEL escape cleanly.
+    let hostile_findings = Vec.new<RackAuditFinding>()
+    hostile_findings.push(RackAuditFinding {
+        kind: .CameraDomeOccluded,
+        severity: .Warning,
+        module_id: "m\"1",
+        other_id: "o<2>&'3",
+        slot_u: 1u64,
+        metric: 2.5f64,
+        detail: "<script>\"x\"&'y'\\\n\u{0007}\u{007f}",
+    })
+    let hostile = RackAuditReport {
+        rack_id: "r<1>",
+        passed: false,
+        finding_count: 1u64,
+        error_count: 0u64,
+        warning_count: 1u64,
+        findings: move hostile_findings,
+        thermal_ratio: 0.25f64,
+        total_u: 8u64,
+        used_u: 2u64,
+        free_u: 6u64,
+        louver_u: 1u64,
+        front_clearance: 30.0f64,
+        rear_clearance: 15.0f64,
+        digest_fnv1a64: 0u64,
+    }
+    let hj = match render_rack_audit_json(hostile) { .Ok(s) => s, .Err(_) => { assert false; "" } }
+    assert hj.contains("\\u003cscript\\u003e\\\"x\\\"\\u0026\\u0027y\\u0027\\\\\\n\\u0007\\u007f")
+    assert hj.contains("\\u003c1\\u003e")
+    assert !hj.contains("<script>")
+    assert !hj.contains("\n")
+    assert !hj.contains("\u{0007}")
+    assert !hj.contains("\u{007f}")
+}

@@ -1,0 +1,1148 @@
+// SPDX-License-Identifier: MIT
+namespace bm_blueprint_audit
+
+/// Schema version tag emitted by `render_rack_audit_json`.
+pub const RACK_AUDIT_SCHEMA_VERSION: str = "bm.blueprint_audit.rack.v1"
+/// Maximum supported rack height in standard rack units (`42U`).
+pub const MAX_RACK_AUDIT_HEIGHT_U: u64 = bm_iso_blueprint.MAX_RACK_U
+/// Maximum number of modules permitted in a single audited rack.
+pub const MAX_RACK_AUDIT_MODULES: u64 = bm_iso_blueprint.MAX_RACK_MODULES
+
+priv const RA_PI: f64 = 3.14159265358979323846f64
+priv const RA_DEG_TO_RAD: f64 = 0.01745329251994329577f64
+priv const RA_MAX_CLEARANCE: f64 = 1.0e5f64
+priv const RA_MAX_FORMAT_MAG: f64 = 1.0e11f64
+priv const RA_MAX_STAGGER: f64 = 2.0f64
+priv const RA_MAX_SPRING_PARAM: f64 = 10000.0f64
+
+priv const RA_BS: u8 = 8u8
+priv const RA_TAB: u8 = 9u8
+priv const RA_LF: u8 = 10u8
+priv const RA_FF: u8 = 12u8
+priv const RA_CR: u8 = 13u8
+priv const RA_SPACE: u8 = 32u8
+priv const RA_QUOT: u8 = 34u8
+priv const RA_AMP: u8 = 38u8
+priv const RA_APOS: u8 = 39u8
+priv const RA_COMMA: u8 = 44u8
+priv const RA_MINUS: u8 = 45u8
+priv const RA_DOT: u8 = 46u8
+priv const RA_ZERO: u8 = 48u8
+priv const RA_NINE: u8 = 57u8
+priv const RA_LT: u8 = 60u8
+priv const RA_GT: u8 = 62u8
+priv const RA_UPPER_A: u8 = 65u8
+priv const RA_UPPER_Z: u8 = 90u8
+priv const RA_BSLASH: u8 = 92u8
+priv const RA_UNDER: u8 = 95u8
+priv const RA_LOWER_A: u8 = 97u8
+priv const RA_LOWER_Z: u8 = 122u8
+priv const RA_DEL: u8 = 127u8
+
+/// Configurable rule thresholds for auditing a `bm_iso_blueprint.SecurityRackSpec`.
+@derive(Show)
+pub struct RackAuditPolicy {
+    pub max_rack_u: u64,
+    pub min_front_clearance: f64,
+    pub min_rear_clearance: f64,
+    pub min_thermal_ratio: f64,
+    pub min_louver_spacing_u: u64,
+    pub max_adjacent_heat_u: u64,
+    pub require_zero_overlap: bool,
+    pub check_dome_fov: bool,
+    pub dome_fov_half_angle_deg: f64,
+    pub dome_fov_margin_u: u64,
+}
+
+/// Returns the default security-rack assembly audit policy.
+pub fn RackAuditPolicy.default() -> RackAuditPolicy {
+    RackAuditPolicy {
+        max_rack_u: MAX_RACK_AUDIT_HEIGHT_U,
+        min_front_clearance: 24.0f64,
+        min_rear_clearance: 12.0f64,
+        min_thermal_ratio: 0.15f64,
+        min_louver_spacing_u: 1u64,
+        max_adjacent_heat_u: 6u64,
+        require_zero_overlap: true,
+        check_dome_fov: true,
+        dome_fov_half_angle_deg: 55.0f64,
+        dome_fov_margin_u: 1u64,
+    }
+}
+
+/// Validates finiteness and bounds for every threshold in `policy`.
+pub fn RackAuditPolicy.validate(policy: RackAuditPolicy) -> Result<(), AuditError> {
+    if !std.f64.is_finite(policy.min_front_clearance)
+        || !std.f64.is_finite(policy.min_rear_clearance)
+        || !std.f64.is_finite(policy.min_thermal_ratio)
+        || !std.f64.is_finite(policy.dome_fov_half_angle_deg)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    if policy.max_rack_u < bm_iso_blueprint.MIN_RACK_U || policy.max_rack_u > MAX_RACK_AUDIT_HEIGHT_U {
+        return .Err(.InvalidDimension)
+    }
+    if policy.min_front_clearance < 0.0f64
+        || policy.min_front_clearance > RA_MAX_CLEARANCE
+        || policy.min_rear_clearance < 0.0f64
+        || policy.min_rear_clearance > RA_MAX_CLEARANCE
+    {
+        return .Err(.InvalidDimension)
+    }
+    if policy.min_thermal_ratio < 0.0f64 || policy.min_thermal_ratio > 1.0f64 {
+        return .Err(.InvalidShare)
+    }
+    if policy.min_louver_spacing_u > MAX_RACK_AUDIT_HEIGHT_U
+        || policy.max_adjacent_heat_u > MAX_RACK_AUDIT_HEIGHT_U
+        || policy.dome_fov_margin_u > MAX_RACK_AUDIT_HEIGHT_U
+    {
+        return .Err(.InvalidDimension)
+    }
+    if policy.dome_fov_half_angle_deg <= 0.0f64 || policy.dome_fov_half_angle_deg >= 90.0f64 {
+        return .Err(.InvalidDimension)
+    }
+    .Ok(())
+}
+
+/// Classification of a security-rack assembly audit finding.
+@derive(Copy, Eq, Show)
+pub enum RackFindingKind {
+    RackHeightExceeded,
+    SlotOutOfBounds,
+    SlotOverlap,
+    FrontClearanceLow,
+    RearClearanceLow,
+    MissingCoolingLouver,
+    CoolingLouverBlocked,
+    LouverSpacingLow,
+    ThermalRatioLow,
+    HeatDensityExceeded,
+    CameraDomeOccluded,
+}
+
+/// Returns the stable snake_case code for `kind`.
+pub fn RackFindingKind.code(kind: RackFindingKind) -> str {
+    match kind {
+        .RackHeightExceeded => "rack_height_exceeded",
+        .SlotOutOfBounds => "slot_out_of_bounds",
+        .SlotOverlap => "slot_overlap",
+        .FrontClearanceLow => "front_clearance_low",
+        .RearClearanceLow => "rear_clearance_low",
+        .MissingCoolingLouver => "missing_cooling_louver",
+        .CoolingLouverBlocked => "cooling_louver_blocked",
+        .LouverSpacingLow => "louver_spacing_low",
+        .ThermalRatioLow => "thermal_ratio_low",
+        .HeatDensityExceeded => "heat_density_exceeded",
+        .CameraDomeOccluded => "camera_dome_occluded",
+    }
+}
+
+/// Single diagnostic produced by `audit_security_rack`.
+pub struct RackAuditFinding {
+    pub kind: RackFindingKind,
+    pub severity: FindingSeverity,
+    pub module_id: str,
+    pub other_id: str,
+    pub slot_u: u64,
+    pub metric: f64,
+    pub detail: str,
+}
+
+/// Duplicates a `RackAuditFinding`.
+pub fn RackAuditFinding.duplicate(f: RackAuditFinding) -> RackAuditFinding {
+    RackAuditFinding {
+        kind: f.kind,
+        severity: f.severity,
+        module_id: f.module_id.clone(),
+        other_id: f.other_id.clone(),
+        slot_u: f.slot_u,
+        metric: f.metric,
+        detail: f.detail.clone(),
+    }
+}
+
+/// Structured result of auditing a security-rack assembly against `RackAuditPolicy`.
+pub struct RackAuditReport {
+    pub rack_id: str,
+    pub passed: bool,
+    pub finding_count: u64,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub findings: Vec<RackAuditFinding>,
+    pub thermal_ratio: f64,
+    pub total_u: u64,
+    pub used_u: u64,
+    pub free_u: u64,
+    pub louver_u: u64,
+    pub front_clearance: f64,
+    pub rear_clearance: f64,
+    pub digest_fnv1a64: u64,
+}
+
+priv fn rack_audit_bytes_to_str(b: std.bytes.Bytes) -> Result<str, AuditError> {
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8)
+    }
+}
+
+priv fn rack_audit_pow10(exp: u64) -> u64 {
+    let acc = 1u64
+    for _i in 0u64..exp {
+        acc *= 10u64
+    }
+    acc
+}
+
+priv fn rack_audit_push_fixed(mut out: std.bytes.Bytes, val: f64, precision: u64) -> Result<(), AuditError> {
+    if !std.f64.is_finite(val) {
+        return .Err(.NonFiniteNumber)
+    }
+    let ax = std.f64.abs(val)
+    if ax > RA_MAX_FORMAT_MAG {
+        return .Err(.NonFiniteNumber)
+    }
+    let scale = rack_audit_pow10(precision)
+    let scaled = std.f64.round(ax * scale.to_f64()).to_u64()
+    if scaled == 0u64 {
+        out.push_byte(RA_ZERO)
+        return .Ok(())
+    }
+    if val < 0.0f64 {
+        out.push_byte(RA_MINUS)
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    out.push_u64(whole)
+    if precision == 0u64 || frac == 0u64 {
+        return .Ok(())
+    }
+    let tmp = frac
+    let last_nonzero = for idx in 0u64..precision {
+        if (tmp % 10u64) != 0u64 {
+            break precision - idx
+        }
+        tmp /= 10u64
+    } else {
+        0u64
+    }
+    out.push_byte(RA_DOT)
+    let rem = frac
+    let div = scale / 10u64
+    for _p in 0u64..last_nonzero {
+        let d = rem / div
+        rem %= div
+        out.push_byte(RA_ZERO + d.to_u8())
+        if div >= 10u64 {
+            div /= 10u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn rack_audit_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((b >> 4u8) & 15u8).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+}
+
+priv fn rack_audit_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(RA_QUOT)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == RA_QUOT {
+            out.push_str("\\\"")
+        } else if b == RA_BSLASH {
+            out.push_str("\\\\")
+        } else if b == RA_BS {
+            out.push_str("\\b")
+        } else if b == RA_TAB {
+            out.push_str("\\t")
+        } else if b == RA_LF {
+            out.push_str("\\n")
+        } else if b == RA_FF {
+            out.push_str("\\f")
+        } else if b == RA_CR {
+            out.push_str("\\r")
+        } else if b == RA_LT {
+            out.push_str("\\u003c")
+        } else if b == RA_GT {
+            out.push_str("\\u003e")
+        } else if b == RA_AMP {
+            out.push_str("\\u0026")
+        } else if b == RA_APOS {
+            out.push_str("\\u0027")
+        } else if b < RA_SPACE || b == RA_DEL {
+            out.push_str("\\u00")
+            rack_audit_push_hex_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(RA_QUOT)
+}
+
+priv fn rack_audit_validate_id(id: str) -> Result<(), AuditError> {
+    let n = id.len()
+    if n == 0u64 || n > MAX_ID_LEN {
+        return .Err(.InvalidId)
+    }
+    for i in 0u64..n {
+        let b = id.byte(i)
+        let ok = (b >= RA_LOWER_A && b <= RA_LOWER_Z)
+            || (b >= RA_UPPER_A && b <= RA_UPPER_Z)
+            || (b >= RA_ZERO && b <= RA_NINE)
+            || b == RA_MINUS
+            || b == RA_UNDER
+            || b == RA_DOT
+        if !ok {
+            return .Err(.InvalidId)
+        }
+    }
+    .Ok(())
+}
+
+priv fn rack_audit_validate_label(s: str) -> Result<(), AuditError> {
+    if s.len() > MAX_TEXT_LEN {
+        return .Err(.InvalidText)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < RA_SPACE || b == RA_DEL {
+            return .Err(.InvalidText)
+        }
+    }
+    .Ok(())
+}
+
+priv fn rack_audit_validate_spec(spec: bm_iso_blueprint.SecurityRackSpec) -> Result<(), AuditError> {
+    rack_audit_validate_id(spec.rack_id)?
+    rack_audit_validate_label(spec.title)?
+    if spec.total_u < bm_iso_blueprint.MIN_RACK_U || spec.total_u > MAX_RACK_AUDIT_HEIGHT_U {
+        return .Err(.InvalidDimension)
+    }
+    if spec.modules.len() > MAX_RACK_AUDIT_MODULES {
+        return .Err(.TooManyItems)
+    }
+    if !std.f64.is_finite(spec.width)
+        || !std.f64.is_finite(spec.depth)
+        || !std.f64.is_finite(spec.u_height)
+        || !std.f64.is_finite(spec.view_width)
+        || !std.f64.is_finite(spec.view_height)
+        || !std.f64.is_finite(spec.pad)
+        || !std.f64.is_finite(spec.headroom)
+        || !std.f64.is_finite(spec.azimuth_deg)
+        || !std.f64.is_finite(spec.elevation_deg)
+        || !std.f64.is_finite(spec.stagger)
+        || !std.f64.is_finite(spec.stiffness)
+        || !std.f64.is_finite(spec.damping)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    if spec.width < bm_iso_blueprint.MIN_RACK_DIM
+        || spec.width > bm_iso_blueprint.MAX_RACK_DIM
+        || spec.depth < bm_iso_blueprint.MIN_RACK_DIM
+        || spec.depth > bm_iso_blueprint.MAX_RACK_DIM
+        || spec.u_height < bm_iso_blueprint.MIN_U_HEIGHT
+        || spec.u_height > bm_iso_blueprint.MAX_U_HEIGHT
+    {
+        return .Err(.InvalidDimension)
+    }
+    if spec.elevation_deg < -89.0f64 || spec.elevation_deg > 89.0f64 {
+        return .Err(.InvalidDimension)
+    }
+    if spec.view_width < bm_iso_blueprint.MIN_RACK_VIEWPORT
+        || spec.view_width > bm_iso_blueprint.MAX_RACK_VIEWPORT
+        || spec.view_height < bm_iso_blueprint.MIN_RACK_VIEWPORT
+        || spec.view_height > bm_iso_blueprint.MAX_RACK_VIEWPORT
+        || spec.pad < 0.0f64
+        || spec.headroom < 0.0f64
+        || spec.view_width - 2.0f64 * spec.pad <= 0.0f64
+        || spec.view_height - 2.0f64 * spec.pad - spec.headroom <= 0.0f64
+    {
+        return .Err(.InvalidViewport)
+    }
+    if spec.stagger < 0.0f64
+        || spec.stagger > RA_MAX_STAGGER
+        || spec.stiffness <= 0.0f64
+        || spec.stiffness > RA_MAX_SPRING_PARAM
+        || spec.damping <= 0.0f64
+        || spec.damping > RA_MAX_SPRING_PARAM
+    {
+        return .Err(.InvalidDimension)
+    }
+    for i in 0u64..spec.modules.len() {
+        let m = spec.modules[i]
+        rack_audit_validate_id(m.id)?
+        rack_audit_validate_label(m.label)?
+        if !std.f64.is_finite(m.explode_distance) {
+            return .Err(.NonFiniteNumber)
+        }
+        if m.explode_distance < 0.0f64 || m.explode_distance > bm_iso_blueprint.MAX_EXPLODE_DISTANCE {
+            return .Err(.InvalidDimension)
+        }
+        if m.stagger_index > bm_iso_blueprint.MAX_MODULE_STAGGER {
+            return .Err(.InvalidDimension)
+        }
+        if m.slot_u < bm_iso_blueprint.MIN_RACK_U
+            || m.slot_u > MAX_RACK_AUDIT_HEIGHT_U
+            || m.height_u < bm_iso_blueprint.MIN_RACK_U
+            || m.height_u > MAX_RACK_AUDIT_HEIGHT_U
+        {
+            return .Err(.InvalidDimension)
+        }
+        if m.id == spec.rack_id || m.id == "rack-chassis" {
+            return .Err(.DuplicateId)
+        }
+        for j in 0u64..i {
+            if spec.modules[j].id == m.id {
+                return .Err(.DuplicateId)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn rack_audit_unit_depth(spec: bm_iso_blueprint.SecurityRackSpec) -> f64 {
+    std.f64.max(1.5f64, std.f64.min(12.0f64, spec.depth * 0.12f64))
+}
+
+priv fn rack_audit_inset_x(spec: bm_iso_blueprint.SecurityRackSpec) -> f64 {
+    std.f64.max(1.0f64, std.f64.min(6.0f64, spec.width * 0.05f64))
+}
+
+priv fn rack_audit_module_depth(kind: bm_iso_blueprint.RackModuleKind, spec: bm_iso_blueprint.SecurityRackSpec, mh: f64) -> f64 {
+    let ud = rack_audit_unit_depth(spec)
+    match kind {
+        .RackBezel => ud * 0.50f64,
+        .CoolingLouver => ud * 0.65f64,
+        .LedBank => ud * 0.80f64,
+        .PatchBay => ud * 0.95f64,
+        .CameraDome => {
+            let plate = ud * 0.70f64
+            let mod_w = std.f64.max(2.0f64, spec.width - 2.0f64 * rack_audit_inset_x(spec))
+            let dome_h = std.f64.max(1.5f64, std.f64.min(mh * 0.42f64, mod_w * 0.14f64))
+            plate + dome_h
+        },
+    }
+}
+
+priv fn rack_audit_effective_protrusion(kind: bm_iso_blueprint.RackModuleKind, spec: bm_iso_blueprint.SecurityRackSpec, mh: f64) -> f64 {
+    let body_d = rack_audit_module_depth(kind, spec, mh)
+    match kind {
+        .PatchBay => body_d + std.f64.max(2.0f64, body_d * 0.75f64) * 1.15f64,
+        _ => body_d,
+    }
+}
+
+priv fn rack_audit_is_heat_load(kind: bm_iso_blueprint.RackModuleKind) -> bool {
+    match kind {
+        .CameraDome => true,
+        .LedBank => true,
+        .PatchBay => true,
+        .RackBezel => false,
+        .CoolingLouver => false,
+    }
+}
+
+priv fn rack_audit_ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    let a_end = a_start + a_len
+    let b_end = b_start + b_len
+    a_start < b_end && b_start < a_end
+}
+
+priv fn rack_audit_gap_u(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> u64 {
+    let a_end = a_start + a_len
+    let b_end = b_start + b_len
+    if a_end <= b_start {
+        b_start - a_end
+    } else if b_end <= a_start {
+        a_start - b_end
+    } else {
+        0u64
+    }
+}
+
+priv fn rack_audit_push_finding(
+    mut findings: Vec<RackAuditFinding>,
+    kind: RackFindingKind,
+    severity: FindingSeverity,
+    module_id: str,
+    other_id: str,
+    slot_u: u64,
+    metric: f64,
+    detail: str,
+) {
+    findings.push(RackAuditFinding {
+        kind: kind,
+        severity: severity,
+        module_id: module_id.clone(),
+        other_id: other_id.clone(),
+        slot_u: slot_u,
+        metric: metric,
+        detail: detail.clone(),
+    })
+}
+
+priv fn rack_audit_build_body_json(
+    rack_id: str,
+    passed: bool,
+    error_count: u64,
+    warning_count: u64,
+    findings: Vec<RackAuditFinding>,
+    thermal_ratio: f64,
+    total_u: u64,
+    used_u: u64,
+    free_u: u64,
+    louver_u: u64,
+    front_clearance: f64,
+    rear_clearance: f64,
+) -> Result<str, AuditError> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"schema\":")
+    rack_audit_push_json_str(mut out, RACK_AUDIT_SCHEMA_VERSION)
+    out.push_str(",\"rack_id\":")
+    rack_audit_push_json_str(mut out, rack_id)
+    out.push_str(",\"passed\":")
+    out.push_str(if passed { "true" } else { "false" })
+    out.push_str(",\"finding_count\":")
+    out.push_u64(findings.len())
+    out.push_str(",\"error_count\":")
+    out.push_u64(error_count)
+    out.push_str(",\"warning_count\":")
+    out.push_u64(warning_count)
+    out.push_str(",\"thermal_ratio\":")
+    rack_audit_push_fixed(mut out, thermal_ratio, 4u64)?
+    out.push_str(",\"total_u\":")
+    out.push_u64(total_u)
+    out.push_str(",\"used_u\":")
+    out.push_u64(used_u)
+    out.push_str(",\"free_u\":")
+    out.push_u64(free_u)
+    out.push_str(",\"louver_u\":")
+    out.push_u64(louver_u)
+    out.push_str(",\"front_clearance\":")
+    rack_audit_push_fixed(mut out, front_clearance, 2u64)?
+    out.push_str(",\"rear_clearance\":")
+    rack_audit_push_fixed(mut out, rear_clearance, 2u64)?
+    out.push_str(",\"findings\":[")
+    for i in 0u64..findings.len() {
+        let f = findings[i]
+        if i > 0u64 {
+            out.push_byte(RA_COMMA)
+        }
+        out.push_str("{\"kind\":")
+        rack_audit_push_json_str(mut out, RackFindingKind.code(f.kind))
+        out.push_str(",\"severity\":")
+        rack_audit_push_json_str(mut out, FindingSeverity.name(f.severity))
+        out.push_str(",\"module_id\":")
+        rack_audit_push_json_str(mut out, f.module_id)
+        out.push_str(",\"other_id\":")
+        rack_audit_push_json_str(mut out, f.other_id)
+        out.push_str(",\"slot_u\":")
+        out.push_u64(f.slot_u)
+        out.push_str(",\"metric\":")
+        rack_audit_push_fixed(mut out, f.metric, 4u64)?
+        out.push_str(",\"detail\":")
+        rack_audit_push_json_str(mut out, f.detail)
+        out.push_str("}")
+    }
+    out.push_str("]")
+    rack_audit_bytes_to_str(out)
+}
+
+/// Audits a `bm_iso_blueprint.SecurityRackSpec` against physical clearance, U-slot, thermal, and camera-dome FOV rules.
+pub fn audit_security_rack(
+    spec: bm_iso_blueprint.SecurityRackSpec,
+    front_clearance: f64,
+    rear_clearance: f64,
+    policy: RackAuditPolicy,
+) -> Result<RackAuditReport, AuditError> {
+    RackAuditPolicy.validate(policy)?
+    rack_audit_validate_spec(spec)?
+    if !std.f64.is_finite(front_clearance) || !std.f64.is_finite(rear_clearance) {
+        return .Err(.NonFiniteNumber)
+    }
+    if front_clearance < 0.0f64
+        || front_clearance > RA_MAX_CLEARANCE
+        || rear_clearance < 0.0f64
+        || rear_clearance > RA_MAX_CLEARANCE
+    {
+        return .Err(.InvalidDimension)
+    }
+
+    let findings = Vec.new<RackAuditFinding>()
+    if spec.total_u > policy.max_rack_u {
+        rack_audit_push_finding(
+            mut findings,
+            .RackHeightExceeded,
+            .Error,
+            spec.rack_id,
+            "",
+            spec.total_u,
+            spec.total_u.to_f64(),
+            "rack height exceeds policy max_rack_u",
+        )
+    }
+
+    let front_blocked = front_clearance < policy.min_front_clearance
+    if front_blocked {
+        rack_audit_push_finding(
+            mut findings,
+            .FrontClearanceLow,
+            .Error,
+            spec.rack_id,
+            "",
+            0u64,
+            front_clearance,
+            "front service clearance below policy minimum",
+        )
+    }
+    if rear_clearance < policy.min_rear_clearance {
+        rack_audit_push_finding(
+            mut findings,
+            .RearClearanceLow,
+            .Error,
+            spec.rack_id,
+            "",
+            0u64,
+            rear_clearance,
+            "rear service clearance below policy minimum",
+        )
+    }
+
+    let n = spec.modules.len()
+    let occupied = Vec.with_capacity<bool>(spec.total_u)
+    let louver_ok = Vec.with_capacity<bool>(spec.total_u)
+    let heat_slot = Vec.with_capacity<bool>(spec.total_u)
+    for _u in 0u64..spec.total_u {
+        occupied.push(false)
+        louver_ok.push(false)
+        heat_slot.push(false)
+    }
+
+    let overlaps_mod = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n {
+        overlaps_mod.push(false)
+    }
+
+    let total_louver_modules = 0u64
+    let louver_indices = Vec.new<u64>()
+    for i in 0u64..n {
+        let m = spec.modules[i]
+        let end_u = (m.slot_u - 1u64) + m.height_u
+        if end_u > spec.total_u {
+            rack_audit_push_finding(
+                mut findings,
+                .SlotOutOfBounds,
+                .Error,
+                m.id,
+                "",
+                m.slot_u,
+                end_u.to_f64(),
+                "module extends past rack total_u",
+            )
+        }
+        if m.kind == .CoolingLouver {
+            total_louver_modules += 1u64
+            louver_indices.push(i)
+        }
+        let u_start = m.slot_u - 1u64
+        let u_limit = if end_u < spec.total_u { end_u } else { spec.total_u }
+        for u in u_start..u_limit {
+            occupied[u] = true
+            if rack_audit_is_heat_load(m.kind) {
+                heat_slot[u] = true
+            }
+        }
+    }
+
+    let overlap_sev = if policy.require_zero_overlap {
+        FindingSeverity.Error
+    } else {
+        FindingSeverity.Warning
+    }
+    for i in 0u64..n {
+        let a = spec.modules[i]
+        for j in (i + 1u64)..n {
+            let b = spec.modules[j]
+            if rack_audit_ranges_overlap(a.slot_u, a.height_u, b.slot_u, b.height_u) {
+                overlaps_mod[i] = true
+                overlaps_mod[j] = true
+                let ov_start = if a.slot_u > b.slot_u { a.slot_u } else { b.slot_u }
+                let a_end = a.slot_u + a.height_u
+                let b_end = b.slot_u + b.height_u
+                let ov_end = if a_end < b_end { a_end } else { b_end }
+                let ov_u = ov_end - ov_start
+                rack_audit_push_finding(
+                    mut findings,
+                    .SlotOverlap,
+                    overlap_sev,
+                    a.id,
+                    b.id,
+                    ov_start,
+                    ov_u.to_f64(),
+                    "modules share rack U-slot range",
+                )
+            }
+        }
+    }
+
+    for li in 0u64..louver_indices.len() {
+        let idx = louver_indices[li]
+        let lv = spec.modules[idx]
+        let blocked = overlaps_mod[idx] || front_blocked
+        if blocked {
+            let reason = if overlaps_mod[idx] {
+                "cooling louver overlapped by another module"
+            } else {
+                "cooling louver intake blocked by insufficient front clearance"
+            }
+            rack_audit_push_finding(
+                mut findings,
+                .CoolingLouverBlocked,
+                .Error,
+                lv.id,
+                "",
+                lv.slot_u,
+                lv.height_u.to_f64(),
+                reason,
+            )
+        } else {
+            let u_start = lv.slot_u - 1u64
+            let end_u = (lv.slot_u - 1u64) + lv.height_u
+            let u_limit = if end_u < spec.total_u { end_u } else { spec.total_u }
+            for u in u_start..u_limit {
+                louver_ok[u] = true
+            }
+        }
+    }
+
+    // Check minimum vertical spacing between sorted cooling louvers.
+    if policy.min_louver_spacing_u > 0u64 && louver_indices.len() >= 2u64 {
+        for li in 0u64..louver_indices.len() {
+            let ai = louver_indices[li]
+            let a = spec.modules[ai]
+            for lj in (li + 1u64)..louver_indices.len() {
+                let bi = louver_indices[lj]
+                let b = spec.modules[bi]
+                let gap = rack_audit_gap_u(a.slot_u, a.height_u, b.slot_u, b.height_u)
+                if gap < policy.min_louver_spacing_u {
+                    rack_audit_push_finding(
+                        mut findings,
+                        .LouverSpacingLow,
+                        .Warning,
+                        a.id,
+                        b.id,
+                        if a.slot_u < b.slot_u { a.slot_u } else { b.slot_u },
+                        gap.to_f64(),
+                        "cooling louvers spaced closer than policy min_louver_spacing_u",
+                    )
+                }
+            }
+        }
+    }
+
+    let used_u = 0u64
+    let louver_u = 0u64
+    let run_len = 0u64
+    let run_start = 0u64
+    let max_run = 0u64
+    let max_run_start = 0u64
+    for u in 0u64..spec.total_u {
+        if occupied[u] {
+            used_u += 1u64
+        }
+        if louver_ok[u] {
+            louver_u += 1u64
+        }
+        if heat_slot[u] && !louver_ok[u] {
+            if run_len == 0u64 {
+                run_start = u + 1u64
+            }
+            run_len += 1u64
+            if run_len > max_run {
+                max_run = run_len
+                max_run_start = run_start
+            }
+        } else {
+            run_len = 0u64
+        }
+    }
+    let free_u = spec.total_u - used_u
+    let thermal_ratio = if used_u == 0u64 {
+        1.0f64
+    } else {
+        louver_u.to_f64() / used_u.to_f64()
+    }
+
+    if used_u > 0u64 && total_louver_modules == 0u64 {
+        rack_audit_push_finding(
+            mut findings,
+            .MissingCoolingLouver,
+            .Error,
+            spec.rack_id,
+            "",
+            0u64,
+            0.0f64,
+            "populated rack has no cooling louver module",
+        )
+    }
+    if used_u > 0u64 && thermal_ratio < policy.min_thermal_ratio {
+        rack_audit_push_finding(
+            mut findings,
+            .ThermalRatioLow,
+            .Error,
+            spec.rack_id,
+            "",
+            0u64,
+            thermal_ratio,
+            "effective cooling louver ratio below policy minimum",
+        )
+    }
+    if max_run > policy.max_adjacent_heat_u {
+        rack_audit_push_finding(
+            mut findings,
+            .HeatDensityExceeded,
+            .Error,
+            spec.rack_id,
+            "",
+            max_run_start,
+            max_run.to_f64(),
+            "contiguous heat-load rack units exceed policy max_adjacent_heat_u",
+        )
+    }
+
+    // Camera dome FOV cone and clearance occlusion check.
+    if policy.check_dome_fov {
+        let fov_rad = policy.dome_fov_half_angle_deg * RA_DEG_TO_RAD
+        let tan_fov = std.f64.sin(fov_rad) / std.f64.cos(fov_rad)
+        let ud = rack_audit_unit_depth(spec)
+        let plate_d = ud * 0.70f64
+        for i in 0u64..n {
+            let dome = spec.modules[i]
+            if dome.kind != .CameraDome {
+                continue
+            }
+            let dome_z0 = (dome.slot_u - 1u64).to_f64() * spec.u_height
+            let dome_mh = dome.height_u.to_f64() * spec.u_height
+            let dome_z1 = dome_z0 + dome_mh
+            let dome_zc = (dome_z0 + dome_z1) * 0.5f64
+            let dome_front = rack_audit_module_depth(.CameraDome, spec, dome_mh)
+            if front_clearance < dome_front {
+                rack_audit_push_finding(
+                    mut findings,
+                    .CameraDomeOccluded,
+                    .Error,
+                    dome.id,
+                    "",
+                    dome.slot_u,
+                    dome_front - front_clearance,
+                    "front clearance smaller than camera dome protrusion",
+                )
+            }
+            for j in 0u64..n {
+                if i == j {
+                    continue
+                }
+                let other = spec.modules[j]
+                if rack_audit_ranges_overlap(dome.slot_u, dome.height_u, other.slot_u, other.height_u) {
+                    rack_audit_push_finding(
+                        mut findings,
+                        .CameraDomeOccluded,
+                        .Error,
+                        dome.id,
+                        other.id,
+                        dome.slot_u,
+                        0.0f64,
+                        "camera dome U-slot overlapped by another module",
+                    )
+                    continue
+                }
+                let o_z0 = (other.slot_u - 1u64).to_f64() * spec.u_height
+                let o_mh = other.height_u.to_f64() * spec.u_height
+                let o_z1 = o_z0 + o_mh
+                let gap_u = rack_audit_gap_u(dome.slot_u, dome.height_u, other.slot_u, other.height_u)
+                let eff_y = rack_audit_effective_protrusion(other.kind, spec, o_mh)
+                // Account for drooping patch-bay cable loops mounted above a dome.
+                let nearest_z = if other.kind == .PatchBay && o_z0 >= dome_z1 {
+                    let sag = std.f64.max(1.2f64, o_mh * 0.24f64)
+                    std.f64.max(dome_zc, o_z0 + o_mh * 0.35f64 - sag * 0.5f64)
+                } else if o_z0 >= dome_z1 {
+                    o_z0
+                } else {
+                    o_z1
+                }
+                let dz = std.f64.abs(nearest_z - dome_zc)
+                let cone_limit_y = plate_d + dz / tan_fov
+                let cone_intrusion = eff_y > cone_limit_y
+                let adjacent_hazard = gap_u < policy.dome_fov_margin_u
+                    && (other.kind == .PatchBay || other.kind == .CameraDome)
+                if cone_intrusion || adjacent_hazard {
+                    let sev = if eff_y > dome_front {
+                        FindingSeverity.Error
+                    } else {
+                        FindingSeverity.Warning
+                    }
+                    let metric = if cone_intrusion {
+                        eff_y - cone_limit_y
+                    } else {
+                        gap_u.to_f64()
+                    }
+                    rack_audit_push_finding(
+                        mut findings,
+                        .CameraDomeOccluded,
+                        sev,
+                        dome.id,
+                        other.id,
+                        dome.slot_u,
+                        metric,
+                        "module intrudes into camera dome field-of-view clearance",
+                    )
+                }
+            }
+        }
+    }
+
+    let error_count = 0u64
+    let warning_count = 0u64
+    for i in 0u64..findings.len() {
+        match findings[i].severity {
+            .Error => { error_count += 1u64 },
+            .Warning => { warning_count += 1u64 },
+            .Info => {},
+        }
+    }
+    let passed = error_count == 0u64
+    let body = rack_audit_build_body_json(
+        spec.rack_id,
+        passed,
+        error_count,
+        warning_count,
+        findings,
+        thermal_ratio,
+        spec.total_u,
+        used_u,
+        free_u,
+        louver_u,
+        front_clearance,
+        rear_clearance,
+    )?
+    let digest = bm_iso_blueprint.fnv1a_64_str(body)
+    let finding_count = findings.len()
+    .Ok(RackAuditReport {
+        rack_id: spec.rack_id.clone(),
+        passed: passed,
+        finding_count: finding_count,
+        error_count: error_count,
+        warning_count: warning_count,
+        findings: move findings,
+        thermal_ratio: thermal_ratio,
+        total_u: spec.total_u,
+        used_u: used_u,
+        free_u: free_u,
+        louver_u: louver_u,
+        front_clearance: front_clearance,
+        rear_clearance: rear_clearance,
+        digest_fnv1a64: digest,
+    })
+}
+
+/// Serializes a `RackAuditReport` to strictly escaped JSON with an FNV-1a determinism digest.
+pub fn render_rack_audit_json(report: RackAuditReport) -> Result<str, AuditError> {
+    if !std.f64.is_finite(report.thermal_ratio)
+        || !std.f64.is_finite(report.front_clearance)
+        || !std.f64.is_finite(report.rear_clearance)
+    {
+        return .Err(.NonFiniteNumber)
+    }
+    for i in 0u64..report.findings.len() {
+        if !std.f64.is_finite(report.findings[i].metric) {
+            return .Err(.NonFiniteNumber)
+        }
+    }
+    let body = rack_audit_build_body_json(
+        report.rack_id,
+        report.passed,
+        report.error_count,
+        report.warning_count,
+        report.findings,
+        report.thermal_ratio,
+        report.total_u,
+        report.used_u,
+        report.free_u,
+        report.louver_u,
+        report.front_clearance,
+        report.rear_clearance,
+    )?
+    let digest = bm_iso_blueprint.fnv1a_64_str(body)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"digest_fnv1a64\":")
+    rack_audit_push_json_str(mut out, bm_iso_blueprint.hex_u64(digest))
+    out.push_byte(RA_COMMA)
+    out.push_str(body)
+    out.push_str("}")
+    rack_audit_bytes_to_str(out)
+}
+
+priv fn rack_audit_u64_to_str(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    match rack_audit_bytes_to_str(b) {
+        .Ok(s) => s,
+        .Err(_) => "0",
+    }
+}
+
+priv fn rack_audit_f64_to_str(v: f64, precision: u64) -> Result<str, AuditError> {
+    let b = std.bytes.Bytes.new()
+    rack_audit_push_fixed(mut b, v, precision)?
+    rack_audit_bytes_to_str(b)
+}
+
+/// Builds a validated 3-format (`Poster`, `Drawing`, `Detailed`) `PrintSheetDoc` from a rack spec and audit report.
+pub fn build_rack_print_sheet(
+    spec: bm_iso_blueprint.SecurityRackSpec,
+    report: RackAuditReport,
+    format: SheetFormat,
+    paper: PaperSize,
+    drawing_number: str,
+) -> Result<PrintSheetDoc, AuditError> {
+    rack_audit_validate_spec(spec)?
+    rack_audit_validate_label(drawing_number)?
+    let lead = if report.passed {
+        "Security rack clearance, thermal ventilation, U-slot spacing, and camera FOV checks passed."
+    } else {
+        "Security rack audit reported findings requiring clearance, thermal, slot, or FOV remediation."
+    }
+    let doc = PrintSheetDoc.new(format, paper, drawing_number, spec.title, lead)
+    let total_h = spec.total_u.to_f64() * spec.u_height
+    let inset_x = rack_audit_inset_x(spec)
+    let mod_w = std.f64.max(2.0f64, spec.width - 2.0f64 * inset_x)
+
+    let bounds = Vec.new<bm_iso_blueprint.Point3>()
+    bounds.push(bm_iso_blueprint.Point3.new(0.0f64, 0.0f64, 0.0f64))
+    bounds.push(bm_iso_blueprint.Point3.new(spec.width, spec.depth + rack_audit_unit_depth(spec) * 2.0f64, total_h))
+    let main_proj = match bm_iso_blueprint.fit_projection(bounds, 360.0f64, 240.0f64, 20.0f64, 16.0f64, spec.azimuth_deg, spec.elevation_deg) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(.InvalidViewport),
+    }
+    let sec_proj = match bm_iso_blueprint.fit_projection(bounds, 180.0f64, 120.0f64, 12.0f64, 10.0f64, 135.0f64, 24.0f64) {
+        .Ok(p) => p,
+        .Err(_) => return .Err(.InvalidViewport),
+    }
+    doc.projection = main_proj
+    doc.secondary_projection = sec_proj
+
+    doc.parts.push(AuditPart.new(
+        "rack-chassis",
+        "Rack Chassis",
+        .Box {
+            min: bm_iso_blueprint.Point3.new(0.0f64, 0.0f64, 0.0f64),
+            max: bm_iso_blueprint.Point3.new(spec.width, spec.depth, total_h),
+        },
+        true,
+    ))
+    let thermal_pct = rack_audit_f64_to_str(report.thermal_ratio * 100.0f64, 1u64)?
+    doc.metrics.push(SheetMetric { label: "Rack Height", value: rack_audit_u64_to_str(report.total_u), unit: "U" })
+    doc.metrics.push(SheetMetric { label: "Used", value: rack_audit_u64_to_str(report.used_u), unit: "U" })
+    doc.metrics.push(SheetMetric { label: "Free", value: rack_audit_u64_to_str(report.free_u), unit: "U" })
+    doc.metrics.push(SheetMetric { label: "Thermal", value: thermal_pct, unit: "%" })
+    doc.metrics.push(SheetMetric { label: "Findings", value: rack_audit_u64_to_str(report.finding_count), unit: "ea" })
+    doc.metrics.push(SheetMetric { label: "Status", value: if report.passed { "PASS" } else { "FAIL" }, unit: "" })
+
+    let digest_hex = bm_iso_blueprint.hex_u64(report.digest_fnv1a64)
+    doc.specs.push(SheetSpecRow { label: "Rack ID", value: spec.rack_id.clone() })
+    doc.specs.push(SheetSpecRow { label: "Louvers", value: rack_audit_u64_to_str(report.louver_u) })
+    doc.specs.push(SheetSpecRow { label: "Front Clear", value: rack_audit_f64_to_str(report.front_clearance, 1u64)? })
+    doc.specs.push(SheetSpecRow { label: "Rear Clear", value: rack_audit_f64_to_str(report.rear_clearance, 1u64)? })
+    doc.specs.push(SheetSpecRow { label: "Errors", value: rack_audit_u64_to_str(report.error_count) })
+    doc.specs.push(SheetSpecRow { label: "Digest", value: digest_hex })
+
+    let first_louver_id = ""
+    let first_dome_id = ""
+    for i in 0u64..spec.modules.len() {
+        let m = spec.modules[i]
+        let z0 = (m.slot_u - 1u64).to_f64() * spec.u_height
+        let mh = m.height_u.to_f64() * spec.u_height
+        let md = rack_audit_module_depth(m.kind, spec, mh)
+        let part = AuditPart.with_move(
+            AuditPart.new(
+                m.id,
+                m.label,
+                .Box {
+                    min: bm_iso_blueprint.Point3.new(inset_x, spec.depth, z0),
+                    max: bm_iso_blueprint.Point3.new(inset_x + mod_w, spec.depth + md, z0 + mh),
+                },
+                true,
+            ),
+            bm_iso_blueprint.Point3.new(0.0f64, m.explode_distance, 0.0f64),
+            m.stagger_index + 1u64,
+        )
+        let anchor = bm_iso_blueprint.iso(
+            bm_iso_blueprint.Point3.new(inset_x + mod_w * 0.5f64, spec.depth + md * 0.5f64, z0 + mh * 0.5f64),
+            main_proj,
+        )
+        doc.parts.push(move part)
+        doc.part_rows.push(SheetPartRow {
+            number: i + 1u64,
+            part_id: m.id.clone(),
+            name: m.label.clone(),
+            material: bm_iso_blueprint.RackModuleKind.name(m.kind),
+            qty: m.height_u,
+        })
+        doc.pins.push(CalloutPin.new(i + 1u64, m.id, m.label, anchor, anchor))
+        if m.kind == .CoolingLouver && first_louver_id.len() == 0u64 {
+            first_louver_id = m.id.clone()
+        }
+        if m.kind == .CameraDome && first_dome_id.len() == 0u64 {
+            first_dome_id = m.id.clone()
+        }
+    }
+
+    if format == .Detailed {
+        if first_louver_id.len() > 0u64 {
+            let focus_l = Vec.new<str>()
+            focus_l.push(first_louver_id.clone())
+            doc.detail_callouts.push(DetailCallout { letter: "A", title: "Cooling Louver", focus_parts: move focus_l })
+        }
+        if first_dome_id.len() > 0u64 {
+            let focus_d = Vec.new<str>()
+            focus_d.push(first_dome_id.clone())
+            doc.detail_callouts.push(DetailCallout { letter: "B", title: "Camera Dome", focus_parts: move focus_d })
+        }
+    }
+
+    let step1_focus = Vec.new<str>()
+    step1_focus.push("rack-chassis")
+    doc.steps.push(SheetStep {
+        number: 1u64,
+        title: "Verify Rack Clearances",
+        why: "Confirm front and rear chassis clearances before installing equipment modules into the frame.",
+        focus_parts: move step1_focus,
+        hide_parts: Vec.new<str>(),
+        explode_share: 0.0f64,
+    })
+    if spec.modules.len() > 0u64 {
+        let step2_focus = Vec.new<str>()
+        step2_focus.push(if first_louver_id.len() > 0u64 {
+            first_louver_id
+        } else {
+            spec.modules[0u64].id.clone()
+        })
+        doc.steps.push(SheetStep {
+            number: 2u64,
+            title: "Inspect Thermal Path",
+            why: "Verify cooling louvers remain unobstructed and camera domes retain clean forward sight lines.",
+            focus_parts: move step2_focus,
+            hide_parts: Vec.new<str>(),
+            explode_share: 0.45f64,
+        })
+    }
+
+    match validate_sheet_fit(doc) {
+        .Ok(_) => .Ok(move doc),
+        .Err(ov) => .Err(.SheetOverflow { overflow: ov }),
+    }
+}
