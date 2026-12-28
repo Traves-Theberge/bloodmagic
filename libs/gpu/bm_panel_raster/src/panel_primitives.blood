@@ -6985,3 +6985,625 @@ pub fn pack_rotary_knob_buffers(
         knob_count: knobs.len().to_u32(),
     })
 }
+
+pub const MAX_SPECTRUM_BARS_PER_PANEL: u64 = 64u64
+pub const MAX_SPECTRUM_BANDS_PER_BAR: u32 = 64u32
+pub const MAX_SPECTRUM_TOTAL_BANDS: u64 = 4096u64
+pub const MAX_SPECTRUM_LED_ROWS: u32 = 64u32
+pub const MAX_SPECTRUM_BAND_GAP: f32 = 0.5f32
+pub const PACKED_SPECTRUM_BARS_BYTES: u64 = 64u64
+pub const PACKED_SPECTRUM_BAND_BYTES: u64 = 8u64
+
+pub const SPECTRUM_FLAG_GRID: u32 = 1u32
+pub const SPECTRUM_FLAG_PEAK_HOLD: u32 = 2u32
+pub const SPECTRUM_FLAG_REFLECTION: u32 = 4u32
+pub const SPECTRUM_FLAG_CONTINUOUS: u32 = 8u32
+pub const SPECTRUM_FLAG_CLIP: u32 = 16u32
+pub const SPECTRUM_ALL_FLAGS: u32 = 31u32
+
+pub const MAX_VU_METERS_PER_PANEL: u64 = 128u64
+pub const PACKED_VU_METER_BYTES: u64 = 64u64
+
+pub const VU_FLAG_VERTICAL: u32 = 1u32
+pub const VU_FLAG_CLIP_L: u32 = 2u32
+pub const VU_FLAG_CLIP_R: u32 = 4u32
+pub const VU_FLAG_BALLISTIC_HOLD: u32 = 8u32
+pub const VU_FLAG_GRID: u32 = 16u32
+pub const VU_FLAG_CLIP: u32 = 32u32
+pub const VU_ALL_FLAGS: u32 = 63u32
+
+@derive(Copy, Eq, Show)
+pub enum PanelSpecVuError {
+    InvalidPanelSize,
+    InvalidScissor,
+    OutOfBoundsRecord,
+    InvalidRecordValue,
+    TooManySpectrumBars,
+    TooManySpectrumBands,
+    TooManyVuMeters,
+}
+
+pub fn PanelSpecVuError.code(err: PanelSpecVuError) -> str {
+    match err {
+        .InvalidPanelSize => "invalid_panel_size",
+        .InvalidScissor => "invalid_scissor",
+        .OutOfBoundsRecord => "out_of_bounds_record",
+        .InvalidRecordValue => "invalid_record_value",
+        .TooManySpectrumBars => "too_many_spectrum_bars",
+        .TooManySpectrumBands => "too_many_spectrum_bands",
+        .TooManyVuMeters => "too_many_vu_meters",
+    }
+}
+
+priv fn sv_map_prim_err(err: PanelPrimitiveError) -> PanelSpecVuError {
+    match err {
+        .InvalidPanelSize => .InvalidPanelSize,
+        .InvalidScissor => .InvalidScissor,
+        .OutOfBoundsRecord => .OutOfBoundsRecord,
+        _ => .InvalidRecordValue,
+    }
+}
+
+priv fn sv_validate_logical_dims(logical_w: u32, logical_h: u32) -> Result<(), PanelSpecVuError> {
+    match prim_validate_logical_dims(logical_w, logical_h) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sv_map_prim_err(e)),
+    }
+}
+
+priv fn sv_validate_packed_clip(clip_x: u32, clip_y: u32) -> Result<(), PanelSpecVuError> {
+    match prim_validate_packed_clip(clip_x, clip_y) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sv_map_prim_err(e)),
+    }
+}
+
+@derive(Copy)
+pub struct SpectrumBand {
+    pub level: f32,
+    pub peak: f32,
+}
+
+pub fn SpectrumBand.new(level: f32, peak: f32) -> SpectrumBand {
+    SpectrumBand { level: level, peak: peak }
+}
+
+pub fn validate_spectrum_band(b: SpectrumBand) -> Result<(), PanelSpecVuError> {
+    if !prim_finite_f32(b.level) || !prim_finite_f32(b.peak)
+        || b.level < 0.0f32 || b.level > 1.0f32
+        || b.peak < b.level || b.peak > 1.0f32
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    .Ok(())
+}
+
+@derive(Copy)
+pub struct UiSpectrumBars {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub band_offset: u32,
+    pub band_count: u32,
+    pub led_rows: u32,
+    pub band_gap: f32,
+    pub warn_threshold: f32,
+    pub clip_threshold: f32,
+    pub low_rgba: u32,
+    pub mid_rgba: u32,
+    pub high_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+}
+
+pub fn UiSpectrumBars.new(
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    band_offset: u32,
+    band_count: u32,
+) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        band_offset: band_offset,
+        band_count: band_count,
+        led_rows: 16u32,
+        band_gap: 0.18f32,
+        warn_threshold: 0.62f32,
+        clip_threshold: 0.85f32,
+        low_rgba: 0u32,
+        mid_rgba: 0u32,
+        high_rgba: 0u32,
+        flags: SPECTRUM_FLAG_GRID | SPECTRUM_FLAG_PEAK_HOLD,
+        clip_x: 0u32,
+        clip_y: 0u32,
+    }
+}
+
+pub fn UiSpectrumBars.with_led_rows(s: UiSpectrumBars, led_rows: u32) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: s.rect_x,
+        rect_y: s.rect_y,
+        rect_w: s.rect_w,
+        rect_h: s.rect_h,
+        band_offset: s.band_offset,
+        band_count: s.band_count,
+        led_rows: led_rows,
+        band_gap: s.band_gap,
+        warn_threshold: s.warn_threshold,
+        clip_threshold: s.clip_threshold,
+        low_rgba: s.low_rgba,
+        mid_rgba: s.mid_rgba,
+        high_rgba: s.high_rgba,
+        flags: s.flags,
+        clip_x: s.clip_x,
+        clip_y: s.clip_y,
+    }
+}
+
+pub fn UiSpectrumBars.with_band_gap(s: UiSpectrumBars, band_gap: f32) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: s.rect_x,
+        rect_y: s.rect_y,
+        rect_w: s.rect_w,
+        rect_h: s.rect_h,
+        band_offset: s.band_offset,
+        band_count: s.band_count,
+        led_rows: s.led_rows,
+        band_gap: band_gap,
+        warn_threshold: s.warn_threshold,
+        clip_threshold: s.clip_threshold,
+        low_rgba: s.low_rgba,
+        mid_rgba: s.mid_rgba,
+        high_rgba: s.high_rgba,
+        flags: s.flags,
+        clip_x: s.clip_x,
+        clip_y: s.clip_y,
+    }
+}
+
+pub fn UiSpectrumBars.with_thresholds(s: UiSpectrumBars, warn_t: f32, clip_t: f32) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: s.rect_x,
+        rect_y: s.rect_y,
+        rect_w: s.rect_w,
+        rect_h: s.rect_h,
+        band_offset: s.band_offset,
+        band_count: s.band_count,
+        led_rows: s.led_rows,
+        band_gap: s.band_gap,
+        warn_threshold: warn_t,
+        clip_threshold: clip_t,
+        low_rgba: s.low_rgba,
+        mid_rgba: s.mid_rgba,
+        high_rgba: s.high_rgba,
+        flags: s.flags,
+        clip_x: s.clip_x,
+        clip_y: s.clip_y,
+    }
+}
+
+pub fn UiSpectrumBars.with_colors(s: UiSpectrumBars, low_rgba: u32, mid_rgba: u32, high_rgba: u32) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: s.rect_x,
+        rect_y: s.rect_y,
+        rect_w: s.rect_w,
+        rect_h: s.rect_h,
+        band_offset: s.band_offset,
+        band_count: s.band_count,
+        led_rows: s.led_rows,
+        band_gap: s.band_gap,
+        warn_threshold: s.warn_threshold,
+        clip_threshold: s.clip_threshold,
+        low_rgba: low_rgba,
+        mid_rgba: mid_rgba,
+        high_rgba: high_rgba,
+        flags: s.flags,
+        clip_x: s.clip_x,
+        clip_y: s.clip_y,
+    }
+}
+
+pub fn UiSpectrumBars.with_flags(s: UiSpectrumBars, flags: u32) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: s.rect_x,
+        rect_y: s.rect_y,
+        rect_w: s.rect_w,
+        rect_h: s.rect_h,
+        band_offset: s.band_offset,
+        band_count: s.band_count,
+        led_rows: s.led_rows,
+        band_gap: s.band_gap,
+        warn_threshold: s.warn_threshold,
+        clip_threshold: s.clip_threshold,
+        low_rgba: s.low_rgba,
+        mid_rgba: s.mid_rgba,
+        high_rgba: s.high_rgba,
+        flags: flags,
+        clip_x: s.clip_x,
+        clip_y: s.clip_y,
+    }
+}
+
+pub fn UiSpectrumBars.with_grid(s: UiSpectrumBars, enabled: bool) -> UiSpectrumBars {
+    let f = if enabled { s.flags | SPECTRUM_FLAG_GRID } else { s.flags & (SPECTRUM_ALL_FLAGS ^ SPECTRUM_FLAG_GRID) }
+    UiSpectrumBars.with_flags(s, f)
+}
+
+pub fn UiSpectrumBars.with_peak_hold(s: UiSpectrumBars, enabled: bool) -> UiSpectrumBars {
+    let f = if enabled { s.flags | SPECTRUM_FLAG_PEAK_HOLD } else { s.flags & (SPECTRUM_ALL_FLAGS ^ SPECTRUM_FLAG_PEAK_HOLD) }
+    UiSpectrumBars.with_flags(s, f)
+}
+
+pub fn UiSpectrumBars.with_reflection(s: UiSpectrumBars, enabled: bool) -> UiSpectrumBars {
+    let f = if enabled { s.flags | SPECTRUM_FLAG_REFLECTION } else { s.flags & (SPECTRUM_ALL_FLAGS ^ SPECTRUM_FLAG_REFLECTION) }
+    UiSpectrumBars.with_flags(s, f)
+}
+
+pub fn UiSpectrumBars.with_continuous(s: UiSpectrumBars, enabled: bool) -> UiSpectrumBars {
+    let f = if enabled { s.flags | SPECTRUM_FLAG_CONTINUOUS } else { s.flags & (SPECTRUM_ALL_FLAGS ^ SPECTRUM_FLAG_CONTINUOUS) }
+    UiSpectrumBars.with_flags(s, f)
+}
+
+pub fn UiSpectrumBars.with_clip(s: UiSpectrumBars, x: f32, y: f32, w: f32, h: f32) -> UiSpectrumBars {
+    UiSpectrumBars {
+        rect_x: s.rect_x,
+        rect_y: s.rect_y,
+        rect_w: s.rect_w,
+        rect_h: s.rect_h,
+        band_offset: s.band_offset,
+        band_count: s.band_count,
+        led_rows: s.led_rows,
+        band_gap: s.band_gap,
+        warn_threshold: s.warn_threshold,
+        clip_threshold: s.clip_threshold,
+        low_rgba: s.low_rgba,
+        mid_rgba: s.mid_rgba,
+        high_rgba: s.high_rgba,
+        flags: s.flags | SPECTRUM_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+    }
+}
+
+pub struct PackedSpectrumBarsBuffers {
+    pub bar_bytes: std.bytes.Bytes,
+    pub band_bytes: std.bytes.Bytes,
+    pub bar_count: u32,
+    pub band_count: u32,
+}
+
+pub fn validate_spectrum_bars(
+    s: UiSpectrumBars,
+    total_bands: u64,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), PanelSpecVuError> {
+    sv_validate_logical_dims(logical_w, logical_h)?
+    if !prim_finite_f32(s.rect_x) || !prim_finite_f32(s.rect_y)
+        || !prim_finite_f32(s.rect_w) || !prim_finite_f32(s.rect_h)
+        || !prim_finite_f32(s.band_gap)
+        || !prim_finite_f32(s.warn_threshold) || !prim_finite_f32(s.clip_threshold)
+        || s.rect_w <= 0.0f32 || s.rect_h <= 0.0f32
+        || s.band_count == 0u32 || s.band_count > MAX_SPECTRUM_BANDS_PER_BAR
+        || s.led_rows == 0u32 || s.led_rows > MAX_SPECTRUM_LED_ROWS
+        || s.band_gap < 0.0f32 || s.band_gap > MAX_SPECTRUM_BAND_GAP
+        || s.warn_threshold <= 0.0f32 || s.warn_threshold >= 1.0f32
+        || s.clip_threshold < s.warn_threshold || s.clip_threshold > 1.0f32
+        || s.flags > SPECTRUM_ALL_FLAGS
+        || total_bands > MAX_SPECTRUM_TOTAL_BANDS
+        || s.band_offset.to_u64() > total_bands
+        || s.band_count.to_u64() > total_bands - s.band_offset.to_u64()
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (s.flags & SPECTRUM_FLAG_CLIP) != 0u32 {
+        sv_validate_packed_clip(s.clip_x, s.clip_y)?
+    }
+    let pad = 2.0f64
+    if !prim_overlaps_panel(
+        s.rect_x.to_f64() - pad,
+        s.rect_y.to_f64() - pad,
+        s.rect_x.to_f64() + s.rect_w.to_f64() + pad,
+        s.rect_y.to_f64() + s.rect_h.to_f64() + pad,
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+pub fn pack_spectrum_bars_buffers(
+    bars: [UiSpectrumBars],
+    bands: [SpectrumBand],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PackedSpectrumBarsBuffers, PanelSpecVuError> {
+    sv_validate_logical_dims(logical_w, logical_h)?
+    if bars.len() > MAX_SPECTRUM_BARS_PER_PANEL {
+        return .Err(.TooManySpectrumBars)
+    }
+    if bands.len() > MAX_SPECTRUM_TOTAL_BANDS {
+        return .Err(.TooManySpectrumBands)
+    }
+    let band_bytes = std.bytes.Bytes.with_capacity(bands.len() * PACKED_SPECTRUM_BAND_BYTES)
+    for i in 0u64..bands.len() {
+        let b = bands[i]
+        validate_spectrum_band(b)?
+        prim_push_f32_le(mut band_bytes, b.level)
+        prim_push_f32_le(mut band_bytes, b.peak)
+    }
+    let bar_bytes = std.bytes.Bytes.with_capacity(bars.len() * PACKED_SPECTRUM_BARS_BYTES)
+    for i in 0u64..bars.len() {
+        let s = bars[i]
+        validate_spectrum_bars(s, bands.len(), logical_w, logical_h)?
+        prim_push_f32_le(mut bar_bytes, s.rect_x)
+        prim_push_f32_le(mut bar_bytes, s.rect_y)
+        prim_push_f32_le(mut bar_bytes, s.rect_w)
+        prim_push_f32_le(mut bar_bytes, s.rect_h)
+        prim_push_u32_le(mut bar_bytes, s.band_offset)
+        prim_push_u32_le(mut bar_bytes, s.band_count)
+        prim_push_u32_le(mut bar_bytes, s.led_rows)
+        prim_push_f32_le(mut bar_bytes, s.band_gap)
+        prim_push_f32_le(mut bar_bytes, s.warn_threshold)
+        prim_push_f32_le(mut bar_bytes, s.clip_threshold)
+        prim_push_u32_le(mut bar_bytes, s.low_rgba)
+        prim_push_u32_le(mut bar_bytes, s.mid_rgba)
+        prim_push_u32_le(mut bar_bytes, s.high_rgba)
+        prim_push_u32_le(mut bar_bytes, s.flags)
+        prim_push_u32_le(mut bar_bytes, s.clip_x)
+        prim_push_u32_le(mut bar_bytes, s.clip_y)
+    }
+    .Ok(PackedSpectrumBarsBuffers {
+        bar_bytes: move bar_bytes,
+        band_bytes: move band_bytes,
+        bar_count: bars.len().to_u32(),
+        band_count: bands.len().to_u32(),
+    })
+}
+
+@derive(Copy)
+pub struct UiVuMeterBridge {
+    pub rect_x: f32,
+    pub rect_y: f32,
+    pub rect_w: f32,
+    pub rect_h: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub warn_threshold: f32,
+    pub clip_threshold: f32,
+    pub low_rgba: u32,
+    pub mid_rgba: u32,
+    pub high_rgba: u32,
+    pub flags: u32,
+    pub clip_x: u32,
+    pub clip_y: u32,
+}
+
+pub fn UiVuMeterBridge.new(
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    rms_l: f32,
+    rms_r: f32,
+    peak_l: f32,
+    peak_r: f32,
+) -> UiVuMeterBridge {
+    UiVuMeterBridge {
+        rect_x: rect_x,
+        rect_y: rect_y,
+        rect_w: rect_w,
+        rect_h: rect_h,
+        rms_l: rms_l,
+        rms_r: rms_r,
+        peak_l: peak_l,
+        peak_r: peak_r,
+        warn_threshold: 0.60f32,
+        clip_threshold: 0.85f32,
+        low_rgba: 0u32,
+        mid_rgba: 0u32,
+        high_rgba: 0u32,
+        flags: VU_FLAG_BALLISTIC_HOLD | VU_FLAG_GRID,
+        clip_x: 0u32,
+        clip_y: 0u32,
+    }
+}
+
+pub fn UiVuMeterBridge.with_thresholds(m: UiVuMeterBridge, warn_t: f32, clip_t: f32) -> UiVuMeterBridge {
+    UiVuMeterBridge {
+        rect_x: m.rect_x,
+        rect_y: m.rect_y,
+        rect_w: m.rect_w,
+        rect_h: m.rect_h,
+        rms_l: m.rms_l,
+        rms_r: m.rms_r,
+        peak_l: m.peak_l,
+        peak_r: m.peak_r,
+        warn_threshold: warn_t,
+        clip_threshold: clip_t,
+        low_rgba: m.low_rgba,
+        mid_rgba: m.mid_rgba,
+        high_rgba: m.high_rgba,
+        flags: m.flags,
+        clip_x: m.clip_x,
+        clip_y: m.clip_y,
+    }
+}
+
+pub fn UiVuMeterBridge.with_colors(m: UiVuMeterBridge, low_rgba: u32, mid_rgba: u32, high_rgba: u32) -> UiVuMeterBridge {
+    UiVuMeterBridge {
+        rect_x: m.rect_x,
+        rect_y: m.rect_y,
+        rect_w: m.rect_w,
+        rect_h: m.rect_h,
+        rms_l: m.rms_l,
+        rms_r: m.rms_r,
+        peak_l: m.peak_l,
+        peak_r: m.peak_r,
+        warn_threshold: m.warn_threshold,
+        clip_threshold: m.clip_threshold,
+        low_rgba: low_rgba,
+        mid_rgba: mid_rgba,
+        high_rgba: high_rgba,
+        flags: m.flags,
+        clip_x: m.clip_x,
+        clip_y: m.clip_y,
+    }
+}
+
+pub fn UiVuMeterBridge.with_flags(m: UiVuMeterBridge, flags: u32) -> UiVuMeterBridge {
+    UiVuMeterBridge {
+        rect_x: m.rect_x,
+        rect_y: m.rect_y,
+        rect_w: m.rect_w,
+        rect_h: m.rect_h,
+        rms_l: m.rms_l,
+        rms_r: m.rms_r,
+        peak_l: m.peak_l,
+        peak_r: m.peak_r,
+        warn_threshold: m.warn_threshold,
+        clip_threshold: m.clip_threshold,
+        low_rgba: m.low_rgba,
+        mid_rgba: m.mid_rgba,
+        high_rgba: m.high_rgba,
+        flags: flags,
+        clip_x: m.clip_x,
+        clip_y: m.clip_y,
+    }
+}
+
+pub fn UiVuMeterBridge.with_vertical(m: UiVuMeterBridge, enabled: bool) -> UiVuMeterBridge {
+    let f = if enabled { m.flags | VU_FLAG_VERTICAL } else { m.flags & (VU_ALL_FLAGS ^ VU_FLAG_VERTICAL) }
+    UiVuMeterBridge.with_flags(m, f)
+}
+
+pub fn UiVuMeterBridge.with_clip_l(m: UiVuMeterBridge, enabled: bool) -> UiVuMeterBridge {
+    let f = if enabled { m.flags | VU_FLAG_CLIP_L } else { m.flags & (VU_ALL_FLAGS ^ VU_FLAG_CLIP_L) }
+    UiVuMeterBridge.with_flags(m, f)
+}
+
+pub fn UiVuMeterBridge.with_clip_r(m: UiVuMeterBridge, enabled: bool) -> UiVuMeterBridge {
+    let f = if enabled { m.flags | VU_FLAG_CLIP_R } else { m.flags & (VU_ALL_FLAGS ^ VU_FLAG_CLIP_R) }
+    UiVuMeterBridge.with_flags(m, f)
+}
+
+pub fn UiVuMeterBridge.with_ballistic_hold(m: UiVuMeterBridge, enabled: bool) -> UiVuMeterBridge {
+    let f = if enabled { m.flags | VU_FLAG_BALLISTIC_HOLD } else { m.flags & (VU_ALL_FLAGS ^ VU_FLAG_BALLISTIC_HOLD) }
+    UiVuMeterBridge.with_flags(m, f)
+}
+
+pub fn UiVuMeterBridge.with_grid(m: UiVuMeterBridge, enabled: bool) -> UiVuMeterBridge {
+    let f = if enabled { m.flags | VU_FLAG_GRID } else { m.flags & (VU_ALL_FLAGS ^ VU_FLAG_GRID) }
+    UiVuMeterBridge.with_flags(m, f)
+}
+
+pub fn UiVuMeterBridge.with_clip(m: UiVuMeterBridge, x: f32, y: f32, w: f32, h: f32) -> UiVuMeterBridge {
+    UiVuMeterBridge {
+        rect_x: m.rect_x,
+        rect_y: m.rect_y,
+        rect_w: m.rect_w,
+        rect_h: m.rect_h,
+        rms_l: m.rms_l,
+        rms_r: m.rms_r,
+        peak_l: m.peak_l,
+        peak_r: m.peak_r,
+        warn_threshold: m.warn_threshold,
+        clip_threshold: m.clip_threshold,
+        low_rgba: m.low_rgba,
+        mid_rgba: m.mid_rgba,
+        high_rgba: m.high_rgba,
+        flags: m.flags | VU_FLAG_CLIP,
+        clip_x: bm_ui_draw.pack_clip_axis(x, x + w),
+        clip_y: bm_ui_draw.pack_clip_axis(y, y + h),
+    }
+}
+
+pub struct PackedVuMeterBuffers {
+    pub meter_bytes: std.bytes.Bytes,
+    pub meter_count: u32,
+}
+
+pub fn validate_vu_meter_bridge(
+    m: UiVuMeterBridge,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), PanelSpecVuError> {
+    sv_validate_logical_dims(logical_w, logical_h)?
+    if !prim_finite_f32(m.rect_x) || !prim_finite_f32(m.rect_y)
+        || !prim_finite_f32(m.rect_w) || !prim_finite_f32(m.rect_h)
+        || !prim_finite_f32(m.rms_l) || !prim_finite_f32(m.rms_r)
+        || !prim_finite_f32(m.peak_l) || !prim_finite_f32(m.peak_r)
+        || !prim_finite_f32(m.warn_threshold) || !prim_finite_f32(m.clip_threshold)
+        || m.rect_w <= 0.0f32 || m.rect_h <= 0.0f32
+        || m.rms_l < 0.0f32 || m.rms_l > 1.0f32
+        || m.rms_r < 0.0f32 || m.rms_r > 1.0f32
+        || m.peak_l < m.rms_l || m.peak_l > 1.0f32
+        || m.peak_r < m.rms_r || m.peak_r > 1.0f32
+        || m.warn_threshold <= 0.0f32 || m.warn_threshold >= 1.0f32
+        || m.clip_threshold < m.warn_threshold || m.clip_threshold > 1.0f32
+        || m.flags > VU_ALL_FLAGS
+    {
+        return .Err(.InvalidRecordValue)
+    }
+    if (m.flags & VU_FLAG_CLIP) != 0u32 {
+        sv_validate_packed_clip(m.clip_x, m.clip_y)?
+    }
+    let pad = 2.0f64
+    if !prim_overlaps_panel(
+        m.rect_x.to_f64() - pad,
+        m.rect_y.to_f64() - pad,
+        m.rect_x.to_f64() + m.rect_w.to_f64() + pad,
+        m.rect_y.to_f64() + m.rect_h.to_f64() + pad,
+        logical_w,
+        logical_h,
+    ) {
+        return .Err(.OutOfBoundsRecord)
+    }
+    .Ok(())
+}
+
+pub fn pack_vu_meter_buffers(
+    meters: [UiVuMeterBridge],
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<PackedVuMeterBuffers, PanelSpecVuError> {
+    sv_validate_logical_dims(logical_w, logical_h)?
+    if meters.len() > MAX_VU_METERS_PER_PANEL {
+        return .Err(.TooManyVuMeters)
+    }
+    let meter_bytes = std.bytes.Bytes.with_capacity(meters.len() * PACKED_VU_METER_BYTES)
+    for i in 0u64..meters.len() {
+        let m = meters[i]
+        validate_vu_meter_bridge(m, logical_w, logical_h)?
+        prim_push_f32_le(mut meter_bytes, m.rect_x)
+        prim_push_f32_le(mut meter_bytes, m.rect_y)
+        prim_push_f32_le(mut meter_bytes, m.rect_w)
+        prim_push_f32_le(mut meter_bytes, m.rect_h)
+        prim_push_f32_le(mut meter_bytes, m.rms_l)
+        prim_push_f32_le(mut meter_bytes, m.rms_r)
+        prim_push_f32_le(mut meter_bytes, m.peak_l)
+        prim_push_f32_le(mut meter_bytes, m.peak_r)
+        prim_push_f32_le(mut meter_bytes, m.warn_threshold)
+        prim_push_f32_le(mut meter_bytes, m.clip_threshold)
+        prim_push_u32_le(mut meter_bytes, m.low_rgba)
+        prim_push_u32_le(mut meter_bytes, m.mid_rgba)
+        prim_push_u32_le(mut meter_bytes, m.high_rgba)
+        prim_push_u32_le(mut meter_bytes, m.flags)
+        prim_push_u32_le(mut meter_bytes, m.clip_x)
+        prim_push_u32_le(mut meter_bytes, m.clip_y)
+    }
+    .Ok(PackedVuMeterBuffers {
+        meter_bytes: move meter_bytes,
+        meter_count: meters.len().to_u32(),
+    })
+}
