@@ -2,6 +2,12 @@
 
 Follow one run across a map, a time section and a timetable. Try [Midtown Manhattan](../web_interchange_studio/), the [indoor example](../web_interchange_studio/?sample=parcel) or just the [embeddable route strip](../storybook/?story=bm_route_trace).
 
+## Play a tour
+
+Choose **Play tour** or press **G** to follow the selected run from departure to arrival in about 20 seconds. Watch the streets lift, read time down the section, then see distance along the diagram. The tour includes the longest scheduled wait between stops when the run has one. It works with your own schedule, too.
+
+Space pauses or resumes. The left and right arrows step between views. **Exit** or Escape restores your time, camera, layers and playback. With reduced motion, each view holds still. **T** still chooses a run. The compact embedded timetable keeps its own playback controls.
+
 ## Follow a train
 
 1. Open [the 7 at Times Square](../web_interchange_studio/?line=7&time=08:09:00). The ring marks the selected train. Its location also appears as the white point on the orange timetable trace.
@@ -159,7 +165,7 @@ From the repository root, run the same Blood interaction and file tests used by 
 
 ```sh
 blood test bm_map_city bm_timetable bm_route_trace bm_interchange interchange_wasm --timeout 180
-blood build interchange_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_interchange_studio/interchange.wasm
+blood build interchange_surface --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o docs/web_interchange_studio/interchange.wasm
 python3 -m http.server 8080 --bind 127.0.0.1 --directory docs
 ```
 

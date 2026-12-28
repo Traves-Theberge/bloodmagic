@@ -43,9 +43,14 @@ fn tint(b: Solid, local: bool, p: Projection, settings: Finish, id: u64) -> Shad
         roof:0.11+0.07*hash(id,9)+0.084*strength,seed:id,local}
 }
 
+// Keep the scissor independent of the borrowed color and depth buffers.
+// Borrow each buffer once per pass, including in the moving camera path.
+@derive(Copy)
+struct Viewport {left:u64, top:u64, width:u64, height:u64, stride:u64}
+
 // Scan a horizontal roof triangle with a half-open edge convention. Every
 // shared edge belongs to just one triangle, even at a subpixel camera pose.
-fn roof(mut z: Relief, mut pixels: [u8], stride: u64, a: bm_folio.Point, b: bm_folio.Point,
+fn roof(z: Viewport, mut field: [f32], mut pixels: [u8], a: bm_folio.Point, b: bm_folio.Point,
         c: bm_folio.Point, ink: Shade, p: Projection, detail: bool) {
     let low=a
     let mid=b
@@ -67,9 +72,9 @@ fn roof(mut z: Relief, mut pixels: [u8], stride: u64, a: bm_folio.Point, b: bm_f
         let x1=start(std.f64.max(x,t),z.width)
         for col in x0..x1 {
             let i=y*z.width+col
-            if z.field[i]>=value {continue}
-            z.field[i]=value
-            let j=((z.top+y)*stride+z.left+col)*4
+            if field[i]>=value {continue}
+            field[i]=value
+            let j=((z.top+y)*z.stride+z.left+col)*4
             let k=ink.roof
             if detail {
                 k+=0.026*hash(col+ink.seed,y)
@@ -88,7 +93,7 @@ fn roof(mut z: Relief, mut pixels: [u8], stride: u64, a: bm_folio.Point, b: bm_f
 
 // Vertical sides project to columns. Deliberately draw both windings so
 // courtyard walls remain visible regardless of the source ring order.
-fn wall(mut z: Relief, mut pixels: [u8], stride: u64, p: Projection, a: bm_folio.Point,
+fn wall(z: Viewport, mut field: [f32], mut pixels: [u8], p: Projection, a: bm_folio.Point,
         b: bm_folio.Point, from: Corner, to: Corner, ink: Shade, settings: Finish) {
     let x0=start(std.f64.min(a.x,b.x),z.width)
     let x1=start(std.f64.max(a.x,b.x),z.width)
@@ -118,9 +123,9 @@ fn wall(mut z: Relief, mut pixels: [u8], stride: u64, p: Projection, a: bm_folio
             let value=std.f64.max(0.0,h)
             h-=dy_metres
             let i=y*z.width+x
-            if z.field[i]>=value.to_f32() {continue}
-            z.field[i]=value.to_f32()
-            let j=((z.top+y)*stride+z.left+x)*4
+            if field[i]>=value.to_f32() {continue}
+            field[i]=value.to_f32()
+            let j=((z.top+y)*z.stride+z.left+x)*4
             let t=value/ink.height
             let k=brightness+t*brightness_step+edge*settings.wire*(0.081+t*0.141)
             let warm=0.0f64
@@ -155,7 +160,7 @@ fn flat_color(value: f64) -> u32 {
     0xff000000u32 | r | (g<<8u32) | (b<<16u32)
 }
 
-fn sweep(mut z: Relief, mut pixels: [u8], stride: u64, p: Projection, a: bm_folio.Point,
+fn sweep(z: Viewport, mut field: [f32], mut pixels: [u8], p: Projection, a: bm_folio.Point,
          b: bm_folio.Point, ink: Shade, wire: f64) {
     let x0=start(std.f64.min(a.x,b.x),z.width)
     let x1=start(std.f64.max(a.x,b.x),z.width)
@@ -176,15 +181,15 @@ fn sweep(mut z: Relief, mut pixels: [u8], stride: u64, p: Projection, a: bm_foli
         let color=if edge {corner} else {facade}
         let h=ink.height.to_f32()-(y0.to_f64()+0.5-top).to_f32()*decrement
         let i=y0*z.width+x
-        let j=((z.top+y0)*stride+z.left+x)*4
+        let j=((z.top+y0)*z.stride+z.left+x)*4
         for y in y0..y1 {
-            if z.field[i]<h {
-                z.field[i]=h
+            if field[i]<h {
+                field[i]=h
                 let _=std.bytes.store_u32_le_slice(mut pixels,j,if y==y0 {rim} else {color})
             }
             h-=decrement
             i+=z.width
-            j+=stride*4
+            j+=z.stride*4
         }
     }
 }
@@ -224,11 +229,25 @@ pub fn City.draw(city: City, mut c: bm_folio.Canvas, mut depth: Relief, projecti
     let p=projection
     p.cx-=depth.left.to_f64()
     p.cy-=depth.top.to_f64()+p.scale*p.c*finish.lift
-    let points: Vec<bm_folio.Point> = Vec.filled(city.corners.len(),bm_folio.pt(0.0,0.0))
+    // Reuse the projected vertices across camera moves. Each visible
+    // solid writes every corner it references before the first read.
+    if depth.projected.len()!=city.corners.len() {
+        depth.projected=Vec.filled(city.corners.len(),bm_folio.pt(0.0,0.0))
+    }
     let visible: Vec<Visible> = []
-    let width=depth.width.to_f64()
-    let height=depth.height.to_f64()
-    let stride=c.width
+    let area=Viewport {left:depth.left,top:depth.top,width:depth.width,height:depth.height,stride:c.width}
+    city.faces(p,finish,area,mut depth.field,mut c.pixels,mut depth.projected,mut visible)
+    for item in visible {
+        let b=city.blocks[item.id]
+        edges(mut c,p,city.corners,depth.projected[b.first..b.end],b,item.ink,finish)
+    }
+    true
+}
+
+fn City.faces(city: City, p: Projection, finish: Finish, view: Viewport,
+              mut field: [f32], mut pixels: [u8], mut points: [bm_folio.Point], mut visible: Vec<Visible>) {
+    let width=view.width.to_f64()
+    let height=view.height.to_f64()
     for i in 0u64..city.blocks.len() {
         let b=city.blocks[i]
         let center=p.point(b.x,b.y)
@@ -243,7 +262,7 @@ pub fn City.draw(city: City, mut c: bm_folio.Canvas, mut depth: Relief, projecti
         }
         let k=b.start_index
         while k<b.end_index {
-            roof(mut depth,mut c.pixels,stride,points[city.indices[k]],points[city.indices[k+1]],
+            roof(view,mut field,mut pixels,points[city.indices[k]],points[city.indices[k+1]],
                  points[city.indices[k+2]],ink,p,finish.detail)
             k+=3
         }
@@ -251,17 +270,12 @@ pub fn City.draw(city: City, mut c: bm_folio.Canvas, mut depth: Relief, projecti
             for j in b.first..b.end {
                 let other=city.corners[j].next
                 if finish.detail {
-                    wall(mut depth,mut c.pixels,stride,p,points[j],points[other],city.corners[j],city.corners[other],ink,finish)
+                    wall(view,mut field,mut pixels,p,points[j],points[other],city.corners[j],city.corners[other],ink,finish)
                 } else {
-                    sweep(mut depth,mut c.pixels,stride,p,points[j],points[other],ink,finish.wire)
+                    sweep(view,mut field,mut pixels,p,points[j],points[other],ink,finish.wire)
                 }
             }
         }
         if finish.detail && finish.wire>0.0 {visible.push(Visible {id:i,ink})}
     }
-    for item in visible {
-        let b=city.blocks[item.id]
-        edges(mut c,p,city.corners,points[b.first..b.end],b,item.ink,finish)
-    }
-    true
 }
