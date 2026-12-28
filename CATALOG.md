@@ -1,6 +1,6 @@
 # Package catalog
 
-450 libraries and 15 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+452 libraries and 16 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-88 packages in `libs/ui`: components, editors, charts and complete workspaces.
+89 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -383,6 +383,7 @@
 | [`bm_iso_blueprint`](libs/ui/bm_iso_blueprint/) | App | Isometric technical drawings and exploded views |
 | [`bm_blueprint_audit`](libs/ui/bm_blueprint_audit/) | Experimental | Assembly checks and print sheets |
 | [`bm_blueprint_view`](libs/ui/bm_blueprint_view/) | App | Place devices in an exploded building |
+| [`bm_galaxy_view`](libs/ui/bm_galaxy_view/) | Experimental | Stellar maps, relay routes, exoplanet orbits and radius comparisons |
 | [`bm_globe_view`](libs/ui/bm_globe_view/) | Experimental | Interactive Earth, route profiles, tours and printable map plates |
 | [`bm_history_view`](libs/ui/bm_history_view/) | Experimental | Inspect equipment and play through registered plan revisions |
 | [`bm_schematic`](libs/ui/bm_schematic/) | App | Sections, leaders and motion for engineering drawings |
@@ -563,11 +564,12 @@
 
 ## Maps
 
-26 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
+27 packages in `libs/maps`: coordinates, terrain, surveys, transit and point clouds.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
 | [`bm_geo`](libs/maps/bm_geo/) | Core | Datums, projections, geoid heights and LAS records |
+| [`bm_exoplanets`](libs/maps/bm_exoplanets/) | Experimental | Import planet catalogs, transform sky coordinates and solve Kepler orbits |
 | [`bm_globe`](libs/maps/bm_globe/) | Experimental | Rolled orthographic cameras, gazetteers, ETOPO heights and great-circle sections |
 | [`bm_map_tiles`](libs/maps/bm_map_tiles/) | Experimental | PMTiles archives, tile math and caching |
 | [`bm_map_vector`](libs/maps/bm_map_vector/) | Experimental | Vector tiles and street routing |
@@ -623,7 +625,7 @@
 
 ## Integration and tools
 
-17 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
+18 packages in `libs/ffi` and `tools`: host bridges, generators and checks.
 
 ### Host integration
 
@@ -650,4 +652,5 @@
 | [`bm_measure`](tools/bm_measure/) | Tool | Native timing runner for those workloads |
 | [`bm_wasm_build`](tools/bm_wasm_build/) | Tool | Build the browser modules listed in `catalog/wasm.txt` and check that they are current and need no imports |
 | [`bm_study_data`](tools/bm_study_data/) | Tool | Compile public datasets into small archives |
+| [`bm_planet_data`](tools/bm_planet_data/) | Tool | Verify and pack a NASA Exoplanet Archive snapshot |
 | [`bm_history_data`](tools/bm_history_data/) | Tool | Rebuild and verify USGS elevation and Sentinel imagery from public archives |

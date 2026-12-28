@@ -1,6 +1,6 @@
 # Cartography in Map Atlas
 
-[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/?mode=4) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
+[Streets](../web_map_studio/?mode=7) · [Region](../web_map_studio/?mode=8) · [Tiles](../web_map_studio/?mode=9) · [Globe](../web_map_studio/globe.html) · [Galaxy](../web_map_studio/galaxy.html) · [Island](../web_map_studio/?mode=0&scene=island) · [Blueprints](./blueprints.md)
 
 For routes with height profiles, open [Mount St. Helens trails](../web_project_studio/?dataset=trails) in Project Workspace. The [workspace guide](./workspace.md) covers GPX, GeoJSON, terrain sampling and section export.
 
@@ -69,8 +69,8 @@ The [world archive](../web_map_studio/data/globe/world.pmtiles) uses the Natural
 ```sh
 python scripts/build_street_samples.py washington-260101.osm.pbf /path/to/streets-cache
 python scripts/build_world_sample.py /path/to/globe-cache
-blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
-blood test bm_geo bm_globe bm_globe_view globe_wasm globe_studio bm_map_vector bm_map_tiles bm_map_galaxy bm_map_topo
+blood run bm_wasm_build.main -- atlas_globe globe_surface atlas_analysis atlas_galaxy galaxy_surface atlas_island atlas_signals atlas_time atlas_vector atlas_workspace
+blood test bm_geo bm_globe bm_globe_view globe_wasm globe_studio bm_map_vector bm_map_tiles bm_map_galaxy bm_exoplanets bm_galaxy_view galaxy_wasm galaxy_studio bm_map_topo
 node --test scripts/check_vectors.mjs scripts/check_atlas.mjs
 node scripts/check_vectors_browser.cjs http://localhost:8080/
 ```
@@ -140,17 +140,17 @@ To regenerate data, install the Python dependencies listed in `scripts/build_glo
 
 Use `blood run bm_wasm_build.main --` with a package name to rebuild a standalone Blood module. `catalog/wasm.txt` lists them. Run `blood test bm_globe bm_globe_view globe_wasm globe_studio` for Globe and `node --test scripts/check_atlas.mjs` for the remaining Atlas views. With the guide server running and Playwright Core available, use `node scripts/check_atlas_browser.cjs http://localhost:8080/` for browser checks. Set `ATLAS_WEBKIT=1` to exercise WebKit instead of Chrome.
 
-## Explore a simulated galaxy
+## Explore a spiral or survey nearby stars
 
-[Open Galaxy](../web_map_studio/?mode=4). This view uses the native `bm_map_galaxy` library to generate a barred spiral, a catalog of 120,000 stars, and a planetary system for any selected record. The sky and all of the names are simulated. Re-enter a catalog seed to reproduce the same stars.
+[Open Galaxy](../web_map_studio/galaxy.html). Use **Spiral** to explore 120,000 stars in a simulated barred galaxy. Re-enter the seed to reproduce the same stars. **Catalog** opens a separate map centered on the Sun, with real exoplanet hosts from the NASA Exoplanet Archive or a local CSV file. See [Galaxy and exoplanets](./galaxy.md) for the seven-stop tour, data sources, filters and orbital model.
 
 - Drag to orbit. Shift-drag to move sideways. Scroll or pinch to zoom. Use **Top view** to look straight down on the disk and turn on **Sectors** to see the ten Voronoi regions. **Hide overlays** isolates the stellar distribution.
 - Pick a star or select a relay system. Longitude and latitude are relative to the simulated galactic core. The XZ plane contains the disk and Y measures height. One kly is a thousand light-years.
 - Use **Pick route**, then click two hubs, or choose the start and end in the panel. **Max jump** limits each individual leg in 3D. A* minimizes the sum of the lengths rounded up to whole light-years per edge. The readout shows the unrounded 3D distance. If a hub becomes unreachable, increase the limit or choose different endpoints.
-- Select a jump in the sequence, then open **Star system**. Click a planet or use the arrow keys on the planetary strip. **Run orbits** advances model time. Each orbit solves Kepler’s equation using its own eccentricity and period. **Compress AU** uses a square-root radius so inner planets remain visible. Switch it off for linear spacing. The planet symbols and star are enlarged. The shaded band is a simple luminosity-based temperature zone.
-- Export the plotted view as PNG, the relay network or current star system as JSON, or the jump sequence as CSV. Interstellar distances use kly. System distances use astronomical units, periods use years, temperature uses kelvin and planetary radii use Earth radii.
+- Select a jump in the sequence, then open **System**. Select a planet on the strip or use the arrows in **Compare size**. **Run orbits** advances model time. Each orbit solves Kepler’s equation using its own eccentricity and period. **Compress AU** uses a square-root radius so inner planets remain visible. Switch it off for linear spacing. The planet symbols and star are enlarged. The shaded band is a simple luminosity-based temperature zone.
+- Export the plotted view as PNG, the relay network or current star system as JSON, or the jump sequence as CSV. Interstellar distances use kly. In generated system JSON, distances use astronomical units, periods use years, temperature uses kelvin and radii use Earth radii. The on-screen period and the exoplanet catalog use days.
 
-For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The browser loads a separate catalog module on demand. Rebuild it with `blood run bm_wasm_build.main -- atlas_galaxy`.
+For a strict jump range, call `bm_map_galaxy.HyperlaneNetwork.in_range` with 3D positions. Use `HyperlaneNetwork.build` when a connected backbone is required. The native studio and `galaxy_surface` share the same Blood view. Rebuild the browser module with `blood run bm_wasm_build.main -- galaxy_surface`. The separate `atlas_galaxy` module remains available for callers of the low-level procedural API.
 
 ## Explore terrain in three dimensions
 

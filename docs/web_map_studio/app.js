@@ -1,6 +1,5 @@
 import {Streets,Region,TileInspector} from "./map-sheet.js";
 import {Island} from "./island.js";
-import {Galaxy} from "./galaxy.js";
 import {SurveyControl} from "./control.js";
 import {FieldSurvey} from "./field.js";
 (() => {
@@ -14,7 +13,7 @@ import {FieldSurvey} from "./field.js";
 
   let inspection=null;
   function activateChart(){
-    const View=fieldActive()||state.mode===3?null:state.mode===4?Galaxy:
+    const View=fieldActive()||state.mode===3||state.mode===4?null:
       state.mode===7?Streets:state.mode===8?Region:state.mode===9?TileInspector:Island;
     if(!wasm)return;
     if(chart?.constructor!==View){
@@ -80,7 +79,7 @@ import {FieldSurvey} from "./field.js";
       if (e.metaKey || e.altKey || e.ctrlKey || e.target.matches("input,select,textarea") || document.querySelector("dialog[open]"))return;
       if (/^[0-9]$/.test(e.key) && (+e.key||10)<=MAP_MODES.length) {
         document.querySelector('.mode-btn[data-mode="' + ((Number(e.key)||10)-1) + '"]').click();
-      } else if (state.mode!==3 && (e.key === "r" || e.key === "R")) {
+      } else if (state.mode!==3 && state.mode!==4 && (e.key === "r" || e.key === "R")) {
         $("btn-reset").click();
       }
     });
