@@ -1,6 +1,6 @@
 # Package catalog
 
-444 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+446 libraries and 14 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -290,7 +290,7 @@
 
 ## Interface
 
-85 packages in `libs/ui`: components, editors, charts and complete workspaces.
+86 packages in `libs/ui`: components, editors, charts and complete workspaces.
 
 ### Components and editors
 
@@ -401,6 +401,7 @@
 | [`bm_interchange`](libs/ui/bm_interchange/) | App | Transit maps, sections and journey sheets |
 | [`bm_route_trace`](libs/ui/bm_route_trace/) | Core | Draggable route strip with time and distance |
 | [`bm_umbra`](libs/ui/bm_umbra/) | App | Audio-reactive optics and spectral instruments |
+| [`bm_dark_survey`](libs/ui/bm_dark_survey/) | App | Laser survey of a dark hall for LiDAR Scan |
 
 ## Graphics
 
@@ -536,7 +537,7 @@
 
 ## Instruments
 
-15 packages in `libs/instruments`: physical-looking controls and displays.
+16 packages in `libs/instruments`: physical-looking controls and displays.
 
 | Package | Tier | What it does |
 | --- | --- | --- |
@@ -549,6 +550,7 @@
 | [`bm_tilering`](libs/instruments/bm_tilering/) | Experimental | Curved ring of CRT monitors |
 | [`bm_wm`](libs/instruments/bm_wm/) | Experimental | Spatial window manager |
 | [`bm_lidar`](libs/instruments/bm_lidar/) | Experimental | 65,536-point LiDAR renderer |
+| [`bm_site_scan`](libs/instruments/bm_site_scan/) | Experimental | Panoramic laser scanner and change between two sweeps |
 | [`bm_bathysphere`](libs/instruments/bm_bathysphere/) | Experimental | Brass dials, pressure gauges and sonar |
 | [`bm_camcorder`](libs/instruments/bm_camcorder/) | Experimental | Handheld camera motion and night vision |
 | [`bm_footage`](libs/instruments/bm_footage/) | Experimental | Bodycam, CCTV, thermal and broadcast optics |

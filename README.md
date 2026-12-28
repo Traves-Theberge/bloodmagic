@@ -5,7 +5,7 @@
 **Build interfaces, instruments and worlds in [Blood](https://github.com/anomalyco/blood).**
 
 <!-- count:begin (generated from catalog/ by bm_catalog) -->
-444 libraries for UI, graphics, audio, maps and science.
+446 libraries for UI, graphics, audio, maps and science.
 <!-- count:end -->
 Native on macOS with Metal. Small WebAssembly modules in the browser.
 
@@ -156,7 +156,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_gpui_bridge`](libs/ffi/bm_gpui_bridge/) | GPUI protocol v6: swapchain, panel table and event rings |
 
 <details>
-<summary>40 app packages that power the core studios</summary>
+<summary>41 app packages that power the core studios</summary>
 
 | Package | What it does |
 | --- | --- |
@@ -189,6 +189,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 | [`bm_lineage`](libs/ui/bm_lineage/) | Dependency reachability and shortest paths |
 | [`bm_interchange`](libs/ui/bm_interchange/) | Transit maps, sections and journey sheets |
 | [`bm_umbra`](libs/ui/bm_umbra/) | Audio-reactive optics and spectral instruments |
+| [`bm_dark_survey`](libs/ui/bm_dark_survey/) | Laser survey of a dark hall for LiDAR Scan |
 | [`bm_optics`](libs/gpu/bm_optics/) | Refraction, dispersion and liquid glass |
 | [`bm_optical_lut`](libs/gpu/bm_optical_lut/) | Spectral, blackbody, thin-film and blue-noise tables |
 | [`bm_map_city`](libs/maps/bm_map_city/) | Building footprints and city views |
@@ -203,7 +204,7 @@ These exercise one or more packages. They work, but they are test benches and ma
 
 </details>
 
-The other 366 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 444 libraries and 14 tools.
+The other 367 libraries are experimental. [CATALOG.md](CATALOG.md) lists all 446 libraries and 14 tools.
 <!-- packages:end -->
 
 ## Native examples
