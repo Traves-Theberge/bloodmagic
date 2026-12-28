@@ -11,7 +11,7 @@ Longer notes on the studios, packages and native examples, moved here from the R
 | **LiDAR Scan** | `docs/web_lidar_scan/` | `bm_site_scan` + `bm_dark_survey` | `1.0 MB` | Sweep a hall with no light, aim the laser by hand, compare two sweeps and measure between two returns. |
 | **NodeGraph Studio** | `docs/web_nodegraph_studio/` | `bm_nodegraph` | `27.0 KB` | Interactive 9-node spatial DAG with magnetic Bezier wires, cycle rejection, marquee select & minimap (`nodegraph.wgsl`) |
 | **Chart Studio** | `docs/web_chart_studio/` | `bm_charts` | `17.4 KB` | 4-pane GPU data-viz workbench: 256-pt streaming splines + EMA, 64-bar OHLCV candles, 8×3 spring bars & 32×16 heatmap (`charts.wgsl`) |
-| **Optics Glass** | `docs/web_optics_glass/` | `bm_optics` | `13.6 KB` | Single-source WGSL liquid-glass refraction, Snell chromatic dispersion & Fresnel caustics (`bm_optics.wgsl`) |
+| **Lens Bench** | `docs/web_optics_glass/` | `bm_lens` | `1.1 MB` | Four photographic lenses cut open. Moving glass re-traces the rays, the focus and the photograph (`web/lens_bench`). Today's catalogue glass stands in for the patents', so the Double Gauss reads 50.3 mm instead of 50.0 |
 | **Code Canvas 100K** | `docs/web_code_canvas/` | `bm_richtext` | `46.3 KB` | 100,000-line `O(1)` virtualized code & log editor with 11-kind tokenizer, spring caret, `Cmd+F` & minimap |
 | **DataGrid Studio 100K** | `docs/web_datagrid_studio/` | `bm_table` | `21.8 KB` | 100,000-row virtualized sortable/filterable data grid & hierarchical tree-table with spring scroll |
 | **Dock Studio** | `docs/web_dock_studio/` | `bm_dock` | `20.9 KB` | Multi-pane binary split-tree window manager with 5-zone tab drag/merge, gutter resize, zoom, pin/dirty & workspace presets |

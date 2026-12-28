@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+namespace bm_spatial_console
+
+priv fn dgt_must_u32(res: Result<u32, DataGraphError>) -> u32 {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => { assert false; 0u32 }
+    }
+}
+
+priv fn dgt_expect_err(res: Result<u32, DataGraphError>, expected: DataGraphError) {
+    assert match res {
+        .Err(e) => e == expected,
+        .Ok(_) => false,
+    }
+}
+
+priv fn dgt_repeat_a(count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count {
+        b.push_byte(97u8)
+    }
+    b.into_str_lossy()
+}
+
+test "data_graph 1: port registration, enums, duplicate guard, type/direction/self-loop/dup-edge" {
+    assert sc2_str_eq(PortDataType.as_str(.BlueprintAsset), "blueprint_asset")
+    assert match PortDataType.from_str("telemetry_stream") { .Ok(.TelemetryStream) => true, _ => false }
+    assert match PortDataType.from_str("unknown") { .Err(.TypeMismatch) => true, _ => false }
+    assert sc2_str_eq(PortDirection.as_str(.Output), "output")
+    assert sc2_str_eq(PortDirection.as_str(.Input), "input")
+    assert sc2_str_eq(DataGraphError.code(.CycleDetected), "cycle_detected")
+
+    let g = PanelDataGraph.new()
+    let p1_out = dgt_must_u32(g.register_port(1u32, "asset", .Output, .BlueprintAsset))
+    let p1_in = dgt_must_u32(g.register_port(1u32, "entity_in", .Input, .EntityId))
+    let p2_in = dgt_must_u32(g.register_port(2u32, "bp_in", .Input, .BlueprintAsset))
+    let p2_out = dgt_must_u32(g.register_port(2u32, "bp_out", .Output, .BlueprintAsset))
+    let p2_ent_in = dgt_must_u32(g.register_port(2u32, "ent_in", .Input, .EntityId))
+    let p2_same_out = dgt_must_u32(g.register_port(2u32, "bp_self_in", .Input, .BlueprintAsset))
+
+    dgt_expect_err(g.register_port(1u32, "asset", .Output, .BlueprintAsset), .DuplicateEdge)
+    dgt_expect_err(g.register_port(1u32, dgt_repeat_a(MAX_GRAPH_VALUE_LEN + 1u64), .Output, .LogScope), .ValueTooLong)
+    assert g.port_count() == 6u64
+    assert g.ports_for_panel(1u32).len() == 2u64
+
+    dgt_expect_err(g.connect(999u32, p2_in), .UnknownPort)
+    dgt_expect_err(g.connect(p2_in, p1_out), .DirectionMismatch)
+    dgt_expect_err(g.connect(p1_out, p2_out), .DirectionMismatch)
+    dgt_expect_err(g.connect(p1_out, p1_out), .SelfLoop)
+    let p1_bp_in = dgt_must_u32(g.register_port(1u32, "bp_in", .Input, .BlueprintAsset))
+    dgt_expect_err(g.connect(p1_out, p1_bp_in), .SelfLoop)
+    dgt_expect_err(g.connect(p1_out, p2_ent_in), .TypeMismatch)
+
+    let e1 = dgt_must_u32(g.connect(p1_out, p2_in))
+    assert e1 > 0u32
+    dgt_expect_err(g.connect(p1_out, p2_in), .DuplicateEdge)
+    assert g.connect(p1_out, p2_same_out).is_ok()
+    assert g.connect(p1_in, p2_out).is_err()
+    assert g.edge_count() == 2u64
+}
+
+test "data_graph 2: DFS indirect 3-node cycle A->B->C->A rejection and edge limit" {
+    let g = PanelDataGraph.new()
+    let a_out = dgt_must_u32(g.register_port(1u32, "out", .Output, .EntityId))
+    let a_in = dgt_must_u32(g.register_port(1u32, "in", .Input, .EntityId))
+    let b_in = dgt_must_u32(g.register_port(2u32, "in", .Input, .EntityId))
+    let b_out = dgt_must_u32(g.register_port(2u32, "out", .Output, .EntityId))
+    let c_in = dgt_must_u32(g.register_port(3u32, "in", .Input, .EntityId))
+    let c_out = dgt_must_u32(g.register_port(3u32, "out", .Output, .EntityId))
+
+    assert g.connect(a_out, b_in).is_ok()
+    assert g.connect(b_out, c_in).is_ok()
+    dgt_expect_err(g.connect(c_out, a_in), .CycleDetected)
+    assert g.edge_count() == 2u64
+
+    let lim_g = PanelDataGraph.new()
+    let src = dgt_must_u32(lim_g.register_port(1u32, "src", .Output, .TelemetryStream))
+    for i in 0u64..MAX_DATA_EDGES {
+        let dst = dgt_must_u32(lim_g.register_port((i + 2u64).to_u32(), "dst", .Input, .TelemetryStream))
+        assert lim_g.connect(src, dst).is_ok()
+    }
+    let extra = dgt_must_u32(lim_g.register_port(99u32, "dst", .Input, .TelemetryStream))
+    dgt_expect_err(lim_g.connect(src, extra), .EdgeLimitExceeded)
+    assert lim_g.edge_count() == MAX_DATA_EDGES
+}
+
+test "data_graph 3: fan-out emission, unregister_panel auto-prune, and disconnect" {
+    let g = PanelDataGraph.new()
+    let list_out = dgt_must_u32(g.register_port(10u32, "selected_bp", .Output, .BlueprintAsset))
+    let v2_in = dgt_must_u32(g.register_port(30u32, "asset", .Input, .BlueprintAsset))
+    let v1_in = dgt_must_u32(g.register_port(20u32, "asset", .Input, .BlueprintAsset))
+    let e_late = dgt_must_u32(g.connect(list_out, v2_in))
+    let e_early = dgt_must_u32(g.connect(list_out, v1_in))
+    assert g.edges_for_panel(10u32).len() == 2u64
+
+    assert match g.emit_value(10u32, v1_in, "x") { .Err(.UnknownPort) => true, _ => false }
+    assert match g.emit_value(20u32, v1_in, "x") { .Err(.DirectionMismatch) => true, _ => false }
+    assert match g.emit_value(10u32, list_out, dgt_repeat_a(MAX_GRAPH_VALUE_LEN + 1u64)) {
+        .Err(.ValueTooLong) => true,
+        _ => false,
+    }
+
+    let deliveries = match g.emit_value(10u32, list_out, "bp://tower_v2") {
+        .Ok(ds) => ds,
+        .Err(_) => { assert false; return },
+    }
+    assert deliveries.len() == 2u64
+    assert deliveries[0].to_panel == 20u32 && deliveries[0].edge_id == e_early
+    assert deliveries[1].to_panel == 30u32 && deliveries[1].edge_id == e_late
+    assert deliveries[0].hop_depth == 1u8
+    assert sc2_str_eq(deliveries[0].value, "bp://tower_v2")
+    assert sc2_str_eq(deliveries[1].value, "bp://tower_v2")
+
+    assert !g.disconnect(999u32)
+    assert g.disconnect(e_early)
+    assert g.edge_count() == 1u64
+    assert g.unregister_panel(30u32) == 1u64
+    assert g.edge_count() == 0u64
+    assert g.ports_for_panel(30u32).len() == 0u64
+}
+
+test "data_graph 4: wire bezier endpoints, forward/backward tangents, and non-finite guard" {
+    let wf = compute_wire_bezier(10.0f32, 20.0f32, 110.0f32, 80.0f32)
+    assert wf.cy1 == wf.y0 && wf.cy2 == wf.y1
+    assert wf.cx1 > wf.x0 && wf.cx2 < wf.x1
+    let (fx0, fy0) = sample_wire_bezier(wf, 0.0f32)
+    let (fx1, fy1) = sample_wire_bezier(wf, 1.0f32)
+    let (fxm, fym) = sample_wire_bezier(wf, 0.5f32)
+    assert fx0 == 10.0f32 && fy0 == 20.0f32
+    assert fx1 == 110.0f32 && fy1 == 80.0f32
+    assert std.f32.is_finite(fxm) && std.f32.is_finite(fym)
+    assert fxm > 59.0f32 && fxm < 61.0f32 && fym > 49.0f32 && fym < 51.0f32
+
+    let wb = compute_wire_bezier(200.0f32, 10.0f32, 40.0f32, 130.0f32)
+    assert wb.cy1 == wb.y0 && wb.cy2 == wb.y1
+    assert wb.cx1 > wb.x0 && wb.cx2 < wb.x1
+    let (bx0, by0) = sample_wire_bezier(wb, -2.0f32)
+    let (bx1, by1) = sample_wire_bezier(wb, 3.0f32)
+    assert bx0 == 200.0f32 && by0 == 10.0f32
+    assert bx1 == 40.0f32 && by1 == 130.0f32
+
+    let z = 0.0f32
+    let nan = z / z
+    let inf = 1.0f32 / z
+    let wn = compute_wire_bezier(nan, inf, -inf, 12.0f32)
+    assert std.f32.is_finite(wn.x0) && std.f32.is_finite(wn.y0)
+    assert std.f32.is_finite(wn.cx1) && std.f32.is_finite(wn.cx2)
+    assert std.f32.is_finite(wn.x1) && std.f32.is_finite(wn.y1)
+    let (nx, ny) = sample_wire_bezier(wn, nan)
+    assert std.f32.is_finite(nx) && std.f32.is_finite(ny)
+}
+
+test "data_graph 5: 2x deterministic FNV-1a-64 digest and canonical escaped JSON export" {
+    let g1 = PanelDataGraph.new()
+    let a1 = dgt_must_u32(g1.register_port(1u32, "cam\"\\a", .Output, .CameraFeed))
+    let b1 = dgt_must_u32(g1.register_port(2u32, "feed\n0", .Input, .CameraFeed))
+    assert g1.connect(a1, b1).is_ok()
+
+    let g2 = PanelDataGraph.new()
+    let a2 = dgt_must_u32(g2.register_port(1u32, "cam\"\\a", .Output, .CameraFeed))
+    let b2 = dgt_must_u32(g2.register_port(2u32, "feed\n0", .Input, .CameraFeed))
+    assert g2.connect(a2, b2).is_ok()
+
+    assert g1.graph_digest_fnv1a64() == g2.graph_digest_fnv1a64()
+    let j1 = match g1.render_graph_json() { .Ok(s) => s, .Err(_) => { assert false; return } }
+    let j2 = match g2.render_graph_json() { .Ok(s) => s, .Err(_) => { assert false; return } }
+    assert sc2_str_eq(j1, j2)
+    assert sc2t_contains(j1, "\"schema\":\"bm.spatial_console.data_graph.v1\"")
+    assert sc2t_contains(j1, "\"name\":\"cam\\\"\\\\a\"")
+    assert sc2t_contains(j1, "\"name\":\"feed\\n0\"")
+    assert sc2t_contains(j1, "\"digest_fnv1a64\":\"")
+    assert sc2t_contains(j1, sc2_u64_hex16(g1.graph_digest_fnv1a64()))
+}

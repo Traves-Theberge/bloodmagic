@@ -3,13 +3,23 @@ namespace bm_site_scan
 
 // A phase-shift panoramic scanner of the 1550 nm tripod class. A mirror turns the beam in a vertical
 // circle while the head turns once by half a circle, so two upright fans sweep the room at a time.
-// Figures are those published for this class: up to 976 000 points a second, 360 by 300 degrees,
-// 0.3 mrad half-angle divergence, a 2.1 mm beam at the exit and 0.3 mm range noise at 10 m.
+// Figures from the published data sheet of one scanner of this class:
+//   laser          1550 nm, divergence 0.3 mrad (1/e), beam 2.12 mm across at the exit (1/e)
+//   speed          122 000, 244 000, 488 000 or 976 000 points a second
+//   field, step    360 by 300 degrees, 0.009 degrees (40 960 points a turn)
+//   range          from 0.6 m; 10 % grey to 150 m, 2 % black to 50 m
+//   range noise    in mm, one standard deviation at 122 000 points a second:
+//                  90 % white 0.30 at 10 m, 0.30 at 25 m; 10 % grey 0.40, 0.50; 2 % black 1.30, 2.00
+// The sheet does not say whether the divergence is a half or a full angle. It is taken as the half angle:
+// a full angle of 0.3 mrad is less than diffraction allows a 1550 nm beam of that width.
 
 pub const WAVELENGTH_NM: u32 = 1550u32
 pub const DIVERGENCE: f32 = 0.0003
-pub const EXIT_RADIUS: f32 = 0.00105
-pub const NOISE_AT_TEN: f32 = 0.0003
+pub const EXIT_RADIUS: f32 = 0.00106
+/// Range noise in good light, in metres.
+pub const NOISE_FLOOR: f32 = 0.0003
+/// What a surface adds at 10 m, times its reflectance. Fitted to the six figures above, within 3 %.
+const NOISE_DARK: f32 = 0.0000255
 /// Points a second the class offers, slowest first.
 pub const RATES: [u32; 4] = [122000u32, 244000u32, 488000u32, 976000u32]
 /// Closest and farthest range in metres.
@@ -20,7 +30,8 @@ pub const FARTHEST: f32 = 130.0
 @derive(Copy, Eq)
 pub struct Raster { pub cols: u32, pub rows: u32 }
 
-/// A sixteenth of the class's finest grid: 0.14 degrees, 24 mm at 10 m.
+/// A sixteenth of the class's finest grid: 0.14 degrees, 24 mm at 10 m. Which return of each sixteen is
+/// kept is picked at random, because an even grid draws waves over every flat surface.
 pub fn sixteenth() -> Raster { Raster { cols: 2560u32, rows: 1067u32 } }
 /// A coarser grid with the same field, for tests and slow machines.
 pub fn coarse(cols: u32) -> Raster { Raster { cols, rows: cols * 5u32 / 12u32 + 1u32 } }
@@ -32,6 +43,21 @@ pub fn Raster.cells(r: Raster) -> u64 { r.cols.to_u64() * r.rows.to_u64() }
 const LOWEST: f32 = -1.047_197_6
 
 pub fn Raster.elevation(r: Raster, row: u32) -> f32 { LOWEST + r.step() * row.to_f32() }
+
+/// Where in its cell the kept return lies, in steps from the middle: one of four places across and four
+/// down. The same in every sweep, so that sweeps can be compared.
+pub fn Raster.kept(r: Raster, col: u32, row: u32) -> (f32, f32) {
+    let h = scatter(col, row)
+    (((h & 3u32).to_f32() - 1.5) * 0.25, (((h >> 2u32) & 3u32).to_f32() - 1.5) * 0.25)
+}
+
+@overflow(wrap)
+priv fn scatter(col: u32, row: u32) -> u32 {
+    let h = (col * 0x9e3779b1u32) ^ (row * 0x85ebca6bu32)
+    h = (h ^ (h >> 15u32)) * 0x2c1b3c6du32
+    h = (h ^ (h >> 12u32)) * 0x297a2d39u32
+    h ^ (h >> 15u32)
+}
 
 /// One answer to a pulse.
 @derive(Copy)
@@ -74,8 +100,14 @@ pub fn encode(e: Echo) -> u32 {
 pub fn range_of(cell: u32) -> f32 { (cell & 262143u32).to_f32() * RANGE_UNIT }
 pub fn code_of(cell: u32) -> u32 { (cell >> 18u32) & 255u32 }
 pub fn strength_of(cell: u32) -> f32 { std.f32.exp2(code_of(cell).to_f32() / STEPS - FLOOR) }
-/// Standard deviation of the range at this strength, in metres.
-pub fn noise_of(strength: f32) -> f32 { NOISE_AT_TEN / std.f32.max(strength, WEAKEST).sqrt() }
+/// Standard deviation of a range, in metres, for a return of this strength. The published figures grow as
+/// one over the reflectance and with the root of the range. None is given for surfaces darker than 2 %,
+/// so those are held at the figure for 2 %.
+pub fn noise_of(strength: f32, range: f32) -> f32 {
+    let r = std.f32.max(range, 4.0) * 0.1
+    let dark = NOISE_DARK * r.sqrt() / std.f32.max(strength * r * r, 0.02)
+    (NOISE_FLOOR * NOISE_FLOOR + dark * dark).sqrt()
+}
 
 @overflow(wrap)
 priv fn mix(n: u32) -> u32 {
@@ -215,7 +247,7 @@ priv fn settle(w: World, o: Vec3, d: Vec3, first: Echo, seed: u32, edge: bool) -
 priv fn finish(e: Echo, h: u32) -> Echo {
     let shown = e.strength * std.f32.max(0.05, 1.0 + 0.10 * deviate(mix(h ^ 5u32)))
     if shown < WEAKEST { return nothing() }
-    let range = e.range + noise_of(e.strength) * deviate(mix(h ^ 6u32))
+    let range = e.range + noise_of(e.strength, e.range) * deviate(mix(h ^ 6u32))
     Echo { range: std.f32.max(NEAREST, range), strength: shown, mirrored: e.mirrored, mixed: e.mixed }
 }
 
@@ -257,7 +289,12 @@ pub fn Sweep.complete(s: Sweep) -> bool { s.done >= s.half() }
 pub fn Sweep.towards(s: Sweep, col: u32, row: u32) -> Vec3 {
     let a = s.across[col.to_u64()]
     let e = s.up[row.to_u64()]
-    vec3(a[0] * e[1], e[0], a[1] * e[1])
+    // Turned by less than half a step, so the first term of the turn is enough.
+    let (x, y) = s.raster.kept(col, row)
+    let (x, y) = (x * s.raster.step(), y * s.raster.step())
+    let (sa, ca) = (a[0] + a[1] * x, a[1] - a[0] * x)
+    let (se, ce) = (e[0] + e[1] * y, e[1] - e[0] * y)
+    vec3(sa * ce, se, ca * ce)
 }
 
 pub fn Sweep.cell(s: Sweep, col: u32, row: u32) -> u32 { s.cells[col.to_u64() * s.raster.rows.to_u64() + row.to_u64()] }

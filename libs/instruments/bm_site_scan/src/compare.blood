@@ -27,15 +27,37 @@ const SLANT: f32 = 8.0
 /// Smallest move that counts at a range: three standard deviations of both ranges, the tie between
 /// stations, and three quarters of the gap between points.
 pub fn detectable(range: f32, strength: f32, step: f32) -> f32 {
-    3.0 * 1.414_213_6 * noise_of(strength) + TIE + 0.75 * step * range
+    3.0 * 1.414_213_6 * noise_of(strength, range) + TIE + 0.75 * step * range
 }
 
 pub fn Sweep.has_column(s: Sweep, col: u32) -> bool { col % s.half() < s.done }
+
+/// Whether this beam came back strongly here and not at all in the other sweep, from one station on one
+/// grid.
+priv fn Sweep.lost(s: Sweep, other: Sweep, col: u32, row: u32) -> bool {
+    if row >= s.raster.rows || !other.has_column(col) || other.cell(col, row) != 0u32 { return false }
+    let c = s.cell(col, row)
+    c != 0u32 && (c & (MIRRORED | MIXED)) == 0u32 && strength_of(c) > WEAKEST * SURE
+}
+
+/// Neighbours cannot vouch for beams that heard nothing where there was plenty to hear before. One alone
+/// may have split on an edge, so it takes two side by side.
+priv fn Sweep.gap(s: Sweep, other: Sweep, col: u32, row: u32) -> bool {
+    let n = s.raster.cols
+    s.lost(other, col, row + 1u32) || (row > 0u32 && s.lost(other, col, row - 1u32)) || s.lost(other, (col + 1u32) % n, row) || s.lost(other, (col + n - 1u32) % n, row)
+}
 
 /// Judge a return at `p`, `far` metres from its own station, against this sweep.
 pub fn Sweep.judge(s: Sweep, p: Vec3, far: f32, strength: f32) -> Verdict {
     let .Some((col, row, r)) = s.looks_at(p) else { return .Unseen }
     if r < NEAREST || r > FARTHEST { return .Unseen }
+    let limit = detectable(r, strength * (far / r) * (far / r), s.raster.step())
+    // Most places are confirmed by the beam that points at them. The rest need its neighbours.
+    let own = s.cell(col, row)
+    if own != 0u32 && (own & (MIRRORED | MIXED)) == 0u32 && s.has_column(col) {
+        let d = s.point(col, row).sub(p)
+        if d.dot(d) <= limit * limit { return .Same }
+    }
     let lo = FAR
     let hi = 0.0f32
     let near = FAR
@@ -59,7 +81,6 @@ pub fn Sweep.judge(s: Sweep, p: Vec3, far: f32, strength: f32) -> Verdict {
         let expected = strength * (far / r) * (far / r)
         return if !blurred && expected > WEAKEST * SURE { .Silent } else { .Unseen }
     }
-    let limit = detectable(r, strength, s.raster.step())
     if near <= limit * limit { return .Same }
     // On a surface seen at a slant the ranges run past this place without a point close to it. A wider
     // gap is an edge, and what lies between its two sides cannot be told.
@@ -67,7 +88,6 @@ pub fn Sweep.judge(s: Sweep, p: Vec3, far: f32, strength: f32) -> Verdict {
     if r >= lo - limit { return .Unseen }
     // The beam that points here has the last word. On an edge it tells nothing, and a return that was
     // weak to begin with may just have been lost.
-    let own = s.cell(col, row)
     if (own & (MIRRORED | MIXED)) != 0u32 { return .Unseen }
     if own == 0u32 && strength * (far / r) * (far / r) <= WEAKEST * SURE { return .Unseen }
     .Changed
@@ -77,6 +97,8 @@ pub fn Sweep.judge(s: Sweep, p: Vec3, far: f32, strength: f32) -> Verdict {
 pub struct Voxels {
     pub edge: f32
     pub count: u64
+    /// Cubes of returns that went missing.
+    priv lost: Vec<u64>
     priv lo: Vec3
     priv across: u64
     priv up: u64
@@ -87,21 +109,23 @@ pub struct Voxels {
 pub fn Voxels.new(lo: Vec3, hi: Vec3, edge: f32) -> Voxels {
     let n = hi.sub(lo).times(1.0 / edge)
     let (across, up, deep) = (n.x.to_u64() + 1u64, n.y.to_u64() + 1u64, n.z.to_u64() + 1u64)
-    Voxels { edge, count: 0u64, lo, across, up, deep, bits: Vec.filled((across * up * deep + 63u64) / 64u64, 0u64) }
+    Voxels { edge, count: 0u64, lost: Vec.filled((across * up * deep + 63u64) / 64u64, 0u64), lo, across, up, deep, bits: Vec.filled((across * up * deep + 63u64) / 64u64, 0u64) }
 }
 
-pub fn Voxels.add(mut v: Voxels, p: Vec3) {
+pub fn Voxels.add(mut v: Voxels, p: Vec3, missing: bool = false) {
     let d = p.sub(v.lo).times(1.0 / v.edge)
     if d.x < 0.0 || d.y < 0.0 || d.z < 0.0 { return }
     let (x, y, z) = (d.x.to_u64(), d.y.to_u64(), d.z.to_u64())
     if x >= v.across || y >= v.up || z >= v.deep { return }
     let at = (z * v.up + y) * v.across + x
     let bit = 1u64 << (at % 64u64)
+    if missing { v.lost[at / 64u64] |= bit }
     if (v.bits[at / 64u64] & bit) == 0u64 { v.bits[at / 64u64] |= bit; v.count += 1u64 }
 }
 
 pub fn Voxels.clear(mut v: Voxels) {
     std.slice.fill(mut v.bits, 0u64)
+    std.slice.fill(mut v.lost, 0u64)
     v.count = 0u64
 }
 
@@ -115,6 +139,7 @@ pub struct Marked { pub changed: u32 = 0u32, pub silent: u32 = 0u32 }
 /// other sweep confirms are marked as measured again.
 pub fn Sweep.compare(mut s: Sweep, other: Sweep, col: u32, renew: bool, mut space: Voxels) -> Marked {
     let out = Marked {}
+    let again = s.raster == other.raster && s.yaw == other.yaw && s.station.sub(other.station).length() < 0.0001
     let base = col.to_u64() * s.raster.rows.to_u64()
     for row in 0u32..s.raster.rows {
         let at = base + row.to_u64()
@@ -125,10 +150,12 @@ pub fn Sweep.compare(mut s: Sweep, other: Sweep, col: u32, renew: bool, mut spac
             continue
         }
         let p = s.point(col, row)
-        match other.judge(p, range_of(cell), strength_of(cell)) {
+        let verdict = if again && s.lost(other, col, row) { if s.gap(other, col, row) { Verdict.Silent } else { Verdict.Unseen } }
+            else { other.judge(p, range_of(cell), strength_of(cell)) }
+        match verdict {
             .Same => { if renew { cell |= RENEWED } }
             .Changed => { cell |= CHANGED; out.changed += 1u32; space.add(p) }
-            .Silent => { cell |= CHANGED | SILENT; out.silent += 1u32; space.add(p) }
+            .Silent => { cell |= CHANGED | SILENT; out.silent += 1u32; space.add(p, true) }
             .Unseen => {}
         }
         s.cells[at] = cell
@@ -143,7 +170,13 @@ pub fn Sweep.unmark(mut s: Sweep) {
 
 /// A group of changed cubes that touch or nearly touch.
 @derive(Copy)
-pub struct Region { pub center: Vec3, pub cubes: u32, pub volume: f32 }
+pub struct Region {
+    pub center: Vec3
+    pub cubes: u32
+    pub volume: f32
+    /// Most of it is returns that went missing, not surfaces that moved.
+    pub missing: bool
+}
 
 /// Cubes per side of the blocks that join a group.
 const JOIN: u64 = 6u64
@@ -151,7 +184,7 @@ const JOIN: u64 = 6u64
 /// The largest groups of changed cubes, largest first. Groups under `least` cubes are left out.
 pub fn Voxels.regions(v: Voxels, most: u64, least: u32) -> Vec<Region> {
     let (nx, ny, nz) = (v.across / JOIN + 1u64, v.up / JOIN + 1u64, v.deep / JOIN + 1u64)
-    let blocks: Vec<[f32; 4]> = Vec.filled(nx * ny * nz, [0.0f32, 0.0, 0.0, 0.0])
+    let blocks: Vec<[f32; 5]> = Vec.filled(nx * ny * nz, [0.0f32, 0.0, 0.0, 0.0, 0.0])
     for i in 0u64..v.bits.len() {
         let word = v.bits[i]
         while word != 0u64 {
@@ -166,19 +199,20 @@ pub fn Voxels.regions(v: Voxels, most: u64, least: u32) -> Vec<Region> {
             blocks[b][1] += y.to_f32()
             blocks[b][2] += z.to_f32()
             blocks[b][3] += 1.0
+            if (v.lost[i] & (1u64 << low)) != 0u64 { blocks[b][4] += 1.0 }
         }
     }
     let out: Vec<Region> = []
     let next: Vec<u64> = []
     for start in 0u64..blocks.len() {
         if blocks[start][3] <= 0.0 { continue }
-        let sum = [0.0f32, 0.0, 0.0, 0.0]
+        let sum = [0.0f32, 0.0, 0.0, 0.0, 0.0]
         next.push(start)
         while next.len() > 0u64 {
             let b = next[next.len() - 1u64]
             next.truncate(next.len() - 1u64)
             if blocks[b][3] <= 0.0 { continue }
-            for k in 0u64..4u64 { sum[k] += blocks[b][k] }
+            for k in 0u64..5u64 { sum[k] += blocks[b][k] }
             blocks[b][3] = 0.0
             let (x, y, z) = (b % nx, b / nx % ny, b / (nx * ny))
             for c in z.saturating_sub(1u64)..std.num.min(z + 2u64, nz) {
@@ -194,7 +228,7 @@ pub fn Voxels.regions(v: Voxels, most: u64, least: u32) -> Vec<Region> {
         let k = v.edge / sum[3]
         let half = v.edge * 0.5
         out.push(Region { center: v.lo.add(vec3(sum[0] * k + half, sum[1] * k + half, sum[2] * k + half)), cubes: sum[3].to_u32(),
-            volume: sum[3] * v.edge * v.edge * v.edge })
+            volume: sum[3] * v.edge * v.edge * v.edge, missing: sum[4] * 2.0 > sum[3] })
     }
     out.sort_by(|a, b| { if a.cubes > b.cubes { .Less } else if a.cubes < b.cubes { .Greater } else { .Equal } })
     out.truncate(std.num.min(most, out.len()))

@@ -82,6 +82,21 @@ fn bm_rt_sign(p: vec2<f32>, h: vec3<f32>, g: vec3<f32>) -> f32 {
   return d;
 }
 
+// A tally of 1 to 5: upright strokes a pitch apart about the middle, and the fifth across the other four.
+fn bm_rt_tally(p: vec2<f32>, count: f32, pitch: f32, tall: f32) -> f32 {
+  let n = min(count, 4.0); let first = -0.5 * (n - 1.0) * pitch;
+  let i = clamp(round((p.x - first) / pitch), 0.0, n - 1.0);
+  var d = length(vec2<f32>(p.x - first - i * pitch, max(abs(p.y) - tall * 0.5, 0.0)));
+  if (count > 4.5) { d = min(d, bm_rt_stroke(p, vec2<f32>(-2.1 * pitch, -tall * 0.36), vec2<f32>(2.1 * pitch, tall * 0.36))); }
+  return d;
+}
+
+// A maker's stamp of radius r: a ring, a bar across its upper part and a dot below.
+fn bm_rt_stamp(p: vec2<f32>, r: f32) -> f32 {
+  let bar = bm_rt_stroke(p, vec2<f32>(-0.55 * r, 0.22 * r), vec2<f32>(0.55 * r, 0.22 * r));
+  return min(min(abs(length(p) - r), bar), max(length(p + vec2<f32>(0.0, 0.34 * r)) - 0.10 * r, 0.0));
+}
+
 // Rays about a point: distance to the nearest of count lines.
 fn bm_rt_rays(p: vec2<f32>, count: f32) -> f32 {
   let a = atan2(p.y, p.x) / BM_RT_TAU * count;

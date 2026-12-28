@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT
+namespace lens_bench
+
+// Light and outlines as straight pieces, drawn by the GPU, or by the page when there is none.
+
+/// Millimetres on the cut, or page pixels in the loupe. `path` is the optical path to the start.
+@derive(Copy)
+struct Piece { x0: f64, y0: f64, x1: f64, y1: f64, ink: [f64; 3], glow: f64, path: f64, long: f64, half: f64, kind: Kind }
+
+/// A ray carries wavefronts. The loupe's pieces are in page pixels.
+@derive(Copy, Eq)
+enum Kind { Mark, Ray, Loupe }
+
+const WARM_INK: [f64; 3] = [1.0, 0.83, 0.62]
+const ICE_INK: [f64; 3] = [0.42, 0.72, 1.0]
+const HOT_INK: [f64; 3] = [1.0, 0.30, 0.055]
+const PIECES: u64 = 6144u64
+
+fn dimmed(c: [f64; 3], k: f64) -> [f64; 3] { [c[0] * k, c[1] * k, c[2] * k] }
+
+/// Rays of one subject point, spread evenly over the front glass, from `lead` in front to the film.
+fn fan(mut out: Vec<Piece>, b: bm_lens.Bench, spot: bm_lens.Spot, count: u64, lead: f64, ink: [f64; 3], half: f64, glow: f64) {
+    let t = b.trains[1]
+    let first = t.faces[0]
+    // Aim at the plane of the front rim.
+    let rim = first.curve * first.reach * first.reach / (1.0 + (1.0 - first.curve * first.curve * first.reach * first.reach).sqrt())
+    let plane = first.x + rim
+    let wide = first.reach * 0.995
+    for i in 0u64..count {
+        let y = wide * (2.0 * (i.to_f64() + 0.5) / count.to_f64() - 1.0)
+        let r = bm_lens.Ray.towards(b.subject, spot.y, 0.0, plane, y, 0.0)
+        let whole = std.f64.hypot(plane - b.subject, y - spot.y)
+        r.x = plane - lead * r.dx
+        r.y = y - lead * r.dy
+        // Path is counted from the subject, less its distance, so equal paths make a wavefront.
+        let path = whole - lead + b.subject
+        let from = out.len()
+        let passed = true
+        for f in t.faces {
+            let start = r
+            let end = f.cross(mut r, true)
+            if end == .Missed { passed = false; break }
+            let long = std.f64.hypot(r.x - start.x, r.y - start.y) * f.before
+            if end == .Rim && f.x == first.x { passed = false; break }
+            out.push(Piece { x0: start.x, y0: start.y, x1: r.x, y1: r.y, ink, glow, path, long, half, kind: .Ray })
+            path += long
+            if end != .Through { passed = false; break }
+        }
+        if passed {
+            let q = r.to(b.trains[1].film)
+            out.push(Piece { x0: r.x, y0: r.y, x1: q.x, y1: q.y, ink, glow, path, long: std.f64.hypot(q.x - r.x, q.y - r.y), half, kind: .Ray })
+        } else { for k in from..out.len() { out[k].ink = dimmed(ink, 0.45); out[k].glow = 0.0 } }
+    }
+}
+
+fn mark(mut out: Vec<Piece>, x0: f64, y0: f64, x1: f64, y1: f64, ink: [f64; 3], half: f64, glow: f64 = 0.0) {
+    out.push(Piece { x0, y0, x1, y1, ink, glow, path: 0.0, long: 0.0, half, kind: .Mark })
+}
+
+/// The edge of the cut through one piece of glass.
+fn outline(mut out: Vec<Piece>, l: bm_lens.Lens, e: bm_lens.Element, ink: [f64; 3], half: f64, glow: f64) {
+    let r = std.f64.max(l.surfaces[e.at].reach, l.surfaces[e.at + 1].reach) + LIP
+    let ends: [[f64; 2]; 2] = [[0.0, 0.0], [0.0, 0.0]]
+    for side in 0u64..2u64 {
+        let s = l.surfaces[e.at + side]
+        let x = l.at(e.at + side)
+        let n = 28u64
+        for i in 0u64..n {
+            let a = s.reach * (2.0 * i.to_f64() / n.to_f64() - 1.0)
+            let b = s.reach * (2.0 * (i + 1u64).to_f64() / n.to_f64() - 1.0)
+            mark(mut out, x + s.sag(a), a, x + s.sag(b), b, ink, half, glow)
+        }
+        let edge = x + s.sag(s.reach)
+        ends[side] = [edge, s.reach]
+        for k in [-1.0f64, 1.0] { mark(mut out, edge, k * s.reach, edge, k * r, ink, half, glow) }
+    }
+    for k in [-1.0f64, 1.0] { mark(mut out, ends[0][0], k * r, ends[1][0], k * r, ink, half, glow) }
+}
+
+/// Magnified light around one point of the film, in the three colours of a screen. Where they
+/// fall together they add up to white.
+fn magnify(mut out: Vec<Piece>, b: bm_lens.Bench, spot: bm_lens.Spot, box: bm_folio.Rect, wide: f64) -> f64 {
+    let points: Vec<bm_lens.Pupil> = []
+    for i in 0u64..41u64 { points.push(bm_lens.Pupil { y: 0.99 * (i.to_f64() / 20.0 - 1.0), z: 0.0 }) }
+    let hits = b.hits(spot, points)
+    let mid = bm_lens.blur(hits).y
+    let k = box.w / wide
+    let tall = box.h / k * 0.5
+    let inks: [[f64; 3]; 3] = [[0.42, 0.035, 0.02], [0.05, 0.36, 0.06], [0.03, 0.09, 0.62]]
+    // The film stands three fifths across.
+    let (left, right) = (-0.6 * wide, 0.4 * wide)
+    for h in hits {
+        // Keep the piece inside the box.
+        let (a, c) = (left, right)
+        let y = h.y - mid
+        if std.f64.abs(h.sy) > 1e-9 {
+            let (p, q) = ((-tall - y) / h.sy, (tall - y) / h.sy)
+            a = std.f64.max(a, std.f64.min(p, q))
+            c = std.f64.min(c, std.f64.max(p, q))
+        } else if std.f64.abs(y) > tall { continue }
+        if c <= a { continue }
+        let (ox, oy) = (box.x + 0.6 * box.w, box.y + 0.5 * box.h)
+        out.push(Piece { x0: ox + k * a, y0: oy - k * (y + a * h.sy), x1: ox + k * c, y1: oy - k * (y + c * h.sy), ink: inks[h.wave], glow: 0.0, path: 0.0, long: 0.0, half: 0.55, kind: .Loupe })
+    }
+    mid
+}

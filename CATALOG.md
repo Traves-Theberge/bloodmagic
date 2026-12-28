@@ -1,6 +1,6 @@
 # Package catalog
 
-455 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
+456 libraries and 17 tools, generated from [`catalog/packages.txt`](catalog/packages.txt) by [`bm_catalog`](tools/bm_catalog/).
 
 - **Core**: supported foundations. Depends only on other core packages.
 - **App**: powers a core studio. Usable, but shaped by that studio.
@@ -8,7 +8,7 @@
 
 ## Core logic
 
-208 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
+209 packages in `libs/core`: app plumbing, protocols, storage, maths and simulation.
 
 ### App foundations
 
@@ -247,6 +247,7 @@
 | [`bm_delaunay_voronoi`](libs/core/bm_delaunay_voronoi/) | Experimental | Exact Delaunay triangulation and Voronoi cells |
 | [`bm_csg_bsp`](libs/core/bm_csg_bsp/) | Experimental | Solid booleans with BSP trees |
 | [`bm_nurbs_cad`](libs/core/bm_nurbs_cad/) | Experimental | NURBS curves and surfaces for CAD |
+| [`bm_lens`](libs/core/bm_lens/) | Experimental | Photographic lenses: published prescriptions, real glasses, ray tracing, coatings and correction |
 | [`bm_hex_grid`](libs/core/bm_hex_grid/) | Experimental | Hexagonal geographic grid |
 | [`bm_gcode_cnc`](libs/core/bm_gcode_cnc/) | Experimental | G-code parsing and toolpath planning |
 
