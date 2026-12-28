@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT
+namespace bm_nurbs_cad
+
+// Many points of one surface at once. The basis is worked out once per row and
+// column, which makes a grid far cheaper than separate calls to eval_surface_ders.
+
+/// Basis functions with first and second derivatives at a list of parameters.
+pub struct BasisTable {
+    pub degree: u64,
+    pub control: u64,
+    pub spans: Vec<u64>,
+    /// Per parameter: values, then first, then second derivatives.
+    pub data: Vec<f64>,
+}
+
+/// Tabulate the basis of `knots` at `params`.
+pub fn BasisTable.new(knots: Vec<f64>, degree: u64, control: u64, params: Vec<f64>) -> Result<BasisTable, NurbsError> {
+    let spans: Vec<u64> = Vec.with_capacity<u64>(params.len())
+    let data: Vec<f64> = Vec.with_capacity<f64>(params.len() * 3u64 * (degree + 1u64))
+    for u in params {
+        let span = find_span(control, degree, u, knots)?
+        let b = basis_functions_ders(span, u, degree, 2u64, knots)?
+        spans.push(span)
+        for v in b.data { data.push(v) }
+    }
+    .Ok(BasisTable { degree: degree, control: control, spans: spans, data: data })
+}
+
+/// Position and partial derivatives on a grid, row-major with `v` fastest.
+pub struct SurfaceGrid {
+    pub nu: u64,
+    pub nv: u64,
+    pub at: Vec<SurfaceSample>,
+}
+
+@derive(Copy)
+pub struct SurfaceSample {
+    pub point: Vec3,
+    pub du: Vec3,
+    pub dv: Vec3,
+    pub duu: Vec3,
+    pub duv: Vec3,
+    pub dvv: Vec3,
+}
+
+/// Unit normal along `du x dv`, or None where the surface has collapsed.
+pub fn SurfaceSample.normal(s: SurfaceSample) -> Option<Vec3> { s.du.cross(s.dv).normalize().ok() }
+
+/// Normal curvature in the unit direction `d`, which lies in the tangent plane.
+/// Positive where the surface bends away from its normal, as on a sphere.
+pub fn SurfaceSample.curvature_along(s: SurfaceSample, d: Vec3) -> Option<f64> {
+    let .Some(n) = s.normal() else { return .None }
+    let e = s.du.dot(s.du)
+    let f = s.du.dot(s.dv)
+    let g = s.dv.dot(s.dv)
+    let det = e * g - f * f
+    if det <= 1.0e-24f64 { return .None }
+    let p = d.dot(s.du)
+    let q = d.dot(s.dv)
+    let a = (p * g - q * f) / det
+    let b = (q * e - p * f) / det
+    .Some(-(a * a * s.duu.dot(n) + 2.0f64 * a * b * s.duv.dot(n) + b * b * s.dvv.dot(n)))
+}
+
+/// Mean and largest absolute principal curvature.
+pub fn SurfaceSample.bend(s: SurfaceSample) -> Option<(f64, f64)> {
+    let .Some(n) = s.normal() else { return .None }
+    let e = s.du.dot(s.du)
+    let f = s.du.dot(s.dv)
+    let g = s.dv.dot(s.dv)
+    let det = e * g - f * f
+    if det <= 1.0e-24f64 { return .None }
+    let l = -s.duu.dot(n)
+    let m = -s.duv.dot(n)
+    let r = -s.dvv.dot(n)
+    let mean = (e * r - 2.0f64 * f * m + g * l) / (2.0f64 * det)
+    let gauss = (l * r - m * m) / det
+    let root = std.f64.sqrt(max_f64(0.0f64, mean * mean - gauss))
+    .Some((mean, std.f64.abs(mean) + root))
+}
+
+/// Evaluate `surf` at every pair of the two tables.
+pub fn surface_grid(surf: NurbsSurface, tu: BasisTable, tv: BasisTable) -> Result<SurfaceGrid, NurbsError> {
+    let _ = validate_surface(surf)?
+    if tu.degree != surf.degree_u || tv.degree != surf.degree_v || tu.control != surf.num_u || tv.control != surf.num_v { return .Err(.DimensionMismatch) }
+    let nu = tu.spans.len()
+    let nv = tv.spans.len()
+    let pu = surf.degree_u + 1u64
+    let pv = surf.degree_v + 1u64
+    let net: Vec<Vec4> = Vec.with_capacity<Vec4>(surf.ctrl.len())
+    for c in surf.ctrl { net.push(c.to_homogeneous()) }
+    let at: Vec<SurfaceSample> = Vec.with_capacity<SurfaceSample>(nu * nv)
+    // Control points of the curves of constant u, for the value and two derivatives.
+    let row: Vec<Vec4> = Vec.filled(3u64 * surf.num_v, Vec4.zero())
+    for i in 0u64..nu {
+        let first = tu.spans[i] - surf.degree_u
+        let base = i * 3u64 * pu
+        for j in 0u64..surf.num_v {
+            let h0 = Vec4.zero()
+            let h1 = Vec4.zero()
+            let h2 = Vec4.zero()
+            for a in 0u64..pu {
+                let c = net[(first + a) * surf.num_v + j]
+                h0 = h0.add(c.scale(tu.data[base + a]))
+                h1 = h1.add(c.scale(tu.data[base + pu + a]))
+                h2 = h2.add(c.scale(tu.data[base + 2u64 * pu + a]))
+            }
+            row[3u64 * j] = h0
+            row[3u64 * j + 1u64] = h1
+            row[3u64 * j + 2u64] = h2
+        }
+        for j in 0u64..nv {
+            let from = tv.spans[j] - surf.degree_v
+            let b = j * 3u64 * pv
+            let h00 = Vec4.zero()
+            let h10 = Vec4.zero()
+            let h20 = Vec4.zero()
+            let h01 = Vec4.zero()
+            let h11 = Vec4.zero()
+            let h02 = Vec4.zero()
+            for a in 0u64..pv {
+                let c = 3u64 * (from + a)
+                let n0 = tv.data[b + a]
+                let n1 = tv.data[b + pv + a]
+                let n2 = tv.data[b + 2u64 * pv + a]
+                h00 = h00.add(row[c].scale(n0))
+                h10 = h10.add(row[c + 1u64].scale(n0))
+                h20 = h20.add(row[c + 2u64].scale(n0))
+                h01 = h01.add(row[c].scale(n1))
+                h11 = h11.add(row[c + 1u64].scale(n1))
+                h02 = h02.add(row[c].scale(n2))
+            }
+            if !std.f64.is_finite(h00.w) || h00.w <= 0.0f64 { return .Err(.NonPositiveWeight) }
+            let k = 1.0f64 / h00.w
+            let s00 = h00.xyz().scale(k)
+            let s10 = h10.xyz().sub(s00.scale(h10.w)).scale(k)
+            let s01 = h01.xyz().sub(s00.scale(h01.w)).scale(k)
+            at.push(SurfaceSample {
+                point: s00,
+                du: s10,
+                dv: s01,
+                duu: h20.xyz().sub(s10.scale(2.0f64 * h10.w)).sub(s00.scale(h20.w)).scale(k),
+                duv: h11.xyz().sub(s01.scale(h10.w)).sub(s10.scale(h01.w)).sub(s00.scale(h11.w)).scale(k),
+                dvv: h02.xyz().sub(s01.scale(2.0f64 * h01.w)).sub(s00.scale(h02.w)).scale(k),
+            })
+        }
+    }
+    .Ok(SurfaceGrid { nu: nu, nv: nv, at: at })
+}
+
+/// Evaluate `surf` at every pair of `us` and `vs`.
+pub fn NurbsSurface.grid(surf: NurbsSurface, us: Vec<f64>, vs: Vec<f64>) -> Result<SurfaceGrid, NurbsError> {
+    surface_grid(surf, BasisTable.new(surf.knots_u, surf.degree_u, surf.num_u, us)?, BasisTable.new(surf.knots_v, surf.degree_v, surf.num_v, vs)?)
+}

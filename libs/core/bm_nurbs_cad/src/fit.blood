@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+namespace bm_nurbs_cad
+
+// Interpolation: B-spline surfaces through a grid of points, and corner blends.
+
+/// Knots for interpolating `params` with a clamped spline (Piegl & Tiller 9.8).
+/// Each inner knot is the mean of `degree` neighbouring parameters.
+pub fn interpolation_knots(params: Vec<f64>, degree: u64) -> Result<Vec<f64>, NurbsError> {
+    let n = params.len()
+    if degree == 0u64 || degree > MAX_DEGREE || n <= degree { return .Err(.InvalidDegree) }
+    if n > MAX_CONTROL_POINTS { return .Err(.TooLarge) }
+    for i in 0u64..n {
+        let _ = check_finite(params[i])?
+        if i > 0u64 && params[i] <= params[i - 1u64] { return .Err(.NonMonotonicKnots) }
+    }
+    let knots: Vec<f64> = Vec.with_capacity<f64>(n + degree + 1u64)
+    for _i in 0u64..degree + 1u64 { knots.push(params[0u64]) }
+    for j in 1u64..n - degree {
+        let sum = 0.0f64
+        for k in j..j + degree { sum += params[k] }
+        knots.push(sum / degree.to_f64())
+    }
+    for _i in 0u64..degree + 1u64 { knots.push(params[n - 1u64]) }
+    .Ok(knots)
+}
+
+/// A factored band matrix that turns samples of a spline into its control points.
+/// The matrix of a spline basis is totally positive, so no pivoting is needed.
+priv struct Band {
+    n: u64,
+    /// Entries kept on each side of the diagonal.
+    p: u64,
+    a: Vec<f64>,
+}
+
+priv fn Band.factor(params: Vec<f64>, knots: Vec<f64>, p: u64) -> Result<Band, NurbsError> {
+    let n = params.len()
+    let w = 2u64 * p + 1u64
+    let a: Vec<f64> = Vec.filled(n * w, 0.0f64)
+    for i in 0u64..n {
+        let span = find_span(n, p, params[i], knots)?
+        let row = basis_functions(span, params[i], p, knots)?
+        for j in 0u64..p + 1u64 {
+            // Column span - p + j of row i, stored at offset column - i + p.
+            let at = span + j
+            if at < i || at - i >= w {
+                if row[j] != 0.0f64 { return .Err(.DegenerateGeometry) }
+                continue
+            }
+            a[i * w + (at - i)] = row[j]
+        }
+    }
+    for k in 0u64..n {
+        let pivot = a[k * w + p]
+        if !std.f64.is_finite(pivot) || std.f64.abs(pivot) < 1.0e-14f64 { return .Err(.DegenerateGeometry) }
+        for i in k + 1u64..min_u64(k + p + 1u64, n) {
+            let at = i * w + (k + p - i)
+            let f = a[at] / pivot
+            a[at] = f
+            if f == 0.0f64 { continue }
+            for c in 1u64..p + 1u64 { a[at + c] = a[at + c] - f * a[k * w + p + c] }
+        }
+    }
+    .Ok(Band { n: n, p: p, a: a })
+}
+
+/// Solve in place for `count` columns of points laid `stride` apart.
+priv fn Band.solve(b: Band, mut x: [Vec3], first: u64, step: u64) {
+    let w = 2u64 * b.p + 1u64
+    for i in 0u64..b.n {
+        let v = x[first + i * step]
+        let from = if i > b.p { i - b.p } else { 0u64 }
+        for k in from..i { v = v.sub(x[first + k * step].scale(b.a[i * w + (k + b.p - i)])) }
+        x[first + i * step] = v
+    }
+    for r in 0u64..b.n {
+        let i = b.n - 1u64 - r
+        let v = x[first + i * step]
+        for k in i + 1u64..min_u64(i + b.p + 1u64, b.n) { v = v.sub(x[first + k * step].scale(b.a[i * w + (k + b.p - i)])) }
+        x[first + i * step] = v.scale(1.0f64 / b.a[i * w + b.p])
+    }
+}
+
+/// The surface of the given degrees that passes through `points` at `(us[i], vs[j])`.
+/// Points are row-major like the control net: `points[i * vs.len() + j]`.
+pub fn nurbs_interpolate_surface(
+    points: Vec<Vec3>,
+    us: Vec<f64>,
+    vs: Vec<f64>,
+    degree_u: u64,
+    degree_v: u64,
+) -> Result<NurbsSurface, NurbsError> {
+    let nu = us.len()
+    let nv = vs.len()
+    let ku = interpolation_knots(us, degree_u)?
+    let kv = interpolation_knots(vs, degree_v)?
+    if nu > MAX_SURFACE_CONTROL_POINTS / nv { return .Err(.TooLarge) }
+    if points.len() != nu * nv { return .Err(.DimensionMismatch) }
+    let net = points.clone()
+    let bu = Band.factor(us, ku, degree_u)?
+    let bv = Band.factor(vs, kv, degree_v)?
+    for j in 0u64..nv { bu.solve(mut net[..], j, nv) }
+    for i in 0u64..nu { bv.solve(mut net[..], i * nv, 1u64) }
+    let ctrl: Vec<ControlPoint4> = Vec.with_capacity<ControlPoint4>(nu * nv)
+    for p in net { ctrl.push(ControlPoint4.from_vec3(p, 1.0f64)) }
+    NurbsSurface.new(degree_u, degree_v, ku, kv, nu, nv, ctrl)
+}
+
+/// How smoothly a blend leaves the lines it joins.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    /// One conic. Directions agree and curvature jumps at both ends.
+    Tangent
+    /// One quintic. Curvature starts and ends at zero, so it also agrees.
+    Curvature
+}
+
+/// Shares of the leg at which the first two inner control points of a quintic blend sit.
+priv const BLEND_K1: f64 = 0.46f64
+priv const BLEND_K2: f64 = 0.80f64
+
+/// Leg length of the quintic that comes as close to a square corner as an arc of radius 1.
+pub fn curvature_blend_leg() -> f64 {
+    // Midpoint of a quintic with legs of length 1, along either leg.
+    let m = (1.0f64 + 5.0f64 * (1.0f64 - BLEND_K1) + 10.0f64 * (1.0f64 - BLEND_K2)) / 32.0f64
+    (1.0f64 - SQRT_2_INV) / m
+}
+
+/// A curve from `a` to `b` that leaves and arrives along the legs of `corner`.
+/// `Tangent` is a circular arc when the legs are equal, otherwise an ellipse in a square corner.
+pub fn nurbs_corner_blend(a: Vec3, corner: Vec3, b: Vec3, blend: Blend) -> Result<NurbsCurve, NurbsError> {
+    let _ = check_vec3(a)?
+    let _ = check_vec3(corner)?
+    let _ = check_vec3(b)?
+    let u = a.sub(corner).normalize()?
+    let v = b.sub(corner).normalize()?
+    if u.cross(v).length() < 1.0e-9f64 { return .Err(.DegenerateGeometry) }
+    if blend == .Tangent {
+        // Half the turn between the legs gives the weight of the corner.
+        let w = std.f64.sqrt(max_f64(0.0f64, 0.5f64 * (1.0f64 - u.dot(v))))
+        let ctrl: Vec<ControlPoint4> = [ControlPoint4.from_vec3(a, 1.0f64), ControlPoint4.from_vec3(corner, w), ControlPoint4.from_vec3(b, 1.0f64)]
+        return NurbsCurve.new(2u64, [0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64], ctrl)
+    }
+    let la = corner.sub(a)
+    let lb = corner.sub(b)
+    let ctrl: Vec<ControlPoint4> = []
+    for p in [a, a.add(la.scale(BLEND_K1)), a.add(la.scale(BLEND_K2)), b.add(lb.scale(BLEND_K2)), b.add(lb.scale(BLEND_K1)), b] {
+        ctrl.push(ControlPoint4.from_vec3(p, 1.0f64))
+    }
+    let knots: Vec<f64> = []
+    for i in 0u64..12u64 { knots.push(if i < 6u64 { 0.0f64 } else { 1.0f64 }) }
+    NurbsCurve.new(5u64, knots, ctrl)
+}
+
+/// Curvature of `curve` at `u`, in one over the unit of length.
+pub fn curve_curvature(curve: NurbsCurve, u: f64) -> Result<f64, NurbsError> {
+    let d = eval_curve_ders(curve, u)?
+    let speed = d.d1.length()
+    if speed < EPS_GEOM { return .Err(.DegenerateGeometry) }
+    .Ok(d.d1.cross(d.d2).length() / (speed * speed * speed))
+}

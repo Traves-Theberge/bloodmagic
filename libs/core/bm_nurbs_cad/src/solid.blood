@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+namespace bm_nurbs_cad
+
+// Volume, centroid and inertia of a solid from its skin, by the divergence
+// theorem, and how well neighbouring faces of the skin meet.
+
+/// Sums over the faces of a closed solid. Every face is added once with its
+/// `du x dv` normal pointing out of the solid.
+@derive(Copy)
+pub struct SolidProps {
+    pub volume: f64,
+    pub area: f64,
+    /// First moments of volume. `centroid` divides them by the volume.
+    pub moment: Vec3,
+    /// Integral of `x^2 + y^2` over the volume.
+    pub polar: f64,
+    /// Integral of the outward normal. It is zero for a closed skin.
+    pub open: Vec3,
+}
+
+pub fn SolidProps.zero() -> SolidProps {
+    SolidProps { volume: 0.0f64, area: 0.0f64, moment: Vec3.zero(), polar: 0.0f64, open: Vec3.zero() }
+}
+
+/// Add the sums of another part of the skin.
+pub fn SolidProps.add(a: SolidProps, b: SolidProps) -> SolidProps {
+    SolidProps { volume: a.volume + b.volume, area: a.area + b.area, moment: a.moment.add(b.moment), polar: a.polar + b.polar, open: a.open.add(b.open) }
+}
+
+pub fn SolidProps.centroid(p: SolidProps) -> Vec3 { p.moment.scale(1.0f64 / p.volume) }
+
+/// The most Gauss points per knot span.
+pub const MAX_GAUSS: u64 = 16u64
+
+/// Gauss-Legendre nodes and weights on [-1, 1]: the roots of the Legendre polynomial.
+priv fn gauss(count: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let n = count.to_f64()
+    for i in 0u64..count {
+        let x = -std.f64.cos(PI * (i.to_f64() + 0.75f64) / (n + 0.5f64))
+        let slope = 1.0f64
+        for _round in 0u64..8u64 {
+            let p0 = 1.0f64
+            let p1 = x
+            for k in 2u64..count + 1u64 {
+                let kf = k.to_f64()
+                let p2 = ((2.0f64 * kf - 1.0f64) * x * p1 - (kf - 1.0f64) * p0) / kf
+                p0 = p1
+                p1 = p2
+            }
+            slope = n * (x * p1 - p0) / (x * x - 1.0f64)
+            x -= p1 / slope
+        }
+        out.push((x, 2.0f64 / ((1.0f64 - x * x) * slope * slope)))
+    }
+    out
+}
+
+/// Parameters and weights for every knot span.
+priv fn span_nodes(knots: Vec<f64>, degree: u64, control: u64, count: u64) -> (Vec<f64>, Vec<f64>) {
+    let at: Vec<f64> = []
+    let weight: Vec<f64> = []
+    let rule = gauss(count)
+    for i in degree..control {
+        let half = 0.5f64 * (knots[i + 1u64] - knots[i])
+        if half <= 0.0f64 { continue }
+        let mid = 0.5f64 * (knots[i + 1u64] + knots[i])
+        for (x, w) in rule {
+            at.push(mid + half * x)
+            weight.push(half * w)
+        }
+    }
+    (at, weight)
+}
+
+/// The sums over one face, with `count` Gauss points per knot span each way.
+/// Polynomial faces need about their degree. Quarter turns of a circle need 8 for a volume within 1e-9.
+/// Compare two counts to see how far the quadrature can be trusted.
+pub fn face_props(surf: NurbsSurface, count: u64) -> Result<SolidProps, NurbsError> {
+    let _ = validate_surface(surf)?
+    if count < 2u64 || count > MAX_GAUSS { return .Err(.InvalidParameter) }
+    let (us, wu) = span_nodes(surf.knots_u, surf.degree_u, surf.num_u, count)
+    let (vs, wv) = span_nodes(surf.knots_v, surf.degree_v, surf.num_v, count)
+    let g = surf.grid(us, vs)?
+    let sum = SolidProps.zero()
+    for i in 0u64..g.nu {
+        for j in 0u64..g.nv {
+            let s = g.at[i * g.nv + j]
+            let n = s.du.cross(s.dv).scale(wu[i] * wv[j])
+            let p = s.point
+            sum = SolidProps {
+                volume: sum.volume + p.dot(n) / 3.0f64,
+                area: sum.area + n.length(),
+                moment: sum.moment.add(Vec3.new(0.5f64 * p.x * p.x * n.x, 0.5f64 * p.y * p.y * n.y, 0.5f64 * p.z * p.z * n.z)),
+                polar: sum.polar + (p.x * p.x * p.x * n.x + p.y * p.y * p.y * n.y) / 3.0f64,
+                open: sum.open.add(n),
+            }
+        }
+    }
+    .Ok(sum)
+}
+
+/// One edge of a face, walked from parameter `from` to `to`.
+@derive(Copy)
+pub struct EdgeWalk {
+    pub side: EdgeSide,
+    pub from: f64,
+    pub to: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EdgeSide { UMin, UMax, VMin, VMax }
+
+/// How two faces meet along a shared edge. All values are the worst that was found.
+@derive(Copy)
+pub struct Seam {
+    /// Distance between the two edges.
+    pub gap: f64,
+    /// Angle between the two normals, in radians.
+    pub angle: f64,
+    /// Difference in normal curvature across the edge.
+    pub step: f64,
+    /// The largest curvature across the edge, for scale.
+    pub bend: f64,
+}
+
+priv fn walk_edge(surf: NurbsSurface, e: EdgeWalk, count: u64) -> Result<SurfaceGrid, NurbsError> {
+    let dom = surf.domain()?
+    let along: Vec<f64> = []
+    for i in 0u64..count { along.push(e.from + (e.to - e.from) * i.to_f64() / (count - 1u64).to_f64()) }
+    match e.side {
+        .UMin => surf.grid([dom.u_min], along)
+        .UMax => surf.grid([dom.u_max], along)
+        .VMin => surf.grid(along, [dom.v_min])
+        .VMax => surf.grid(along, [dom.v_max])
+    }
+}
+
+/// Compare two faces at `count` points along an edge they share. The two edges must be
+/// walked in step, and both faces must have their normals on the same side.
+pub fn seam(a: NurbsSurface, ea: EdgeWalk, b: NurbsSurface, eb: EdgeWalk, count: u64) -> Result<Seam, NurbsError> {
+    if count < 2u64 { return .Err(.InvalidParameter) }
+    let ga = walk_edge(a, ea, count)?
+    let gb = walk_edge(b, eb, count)?
+    let worst = Seam { gap: 0.0f64, angle: 0.0f64, step: 0.0f64, bend: 0.0f64 }
+    for i in 0u64..count {
+        let p = ga.at[i]
+        let q = gb.at[i]
+        let gap = p.point.distance(q.point)
+        let angle = worst.angle
+        let step = worst.step
+        let bend = worst.bend
+        if p.normal() is .Some(m) {
+            if q.normal() is .Some(n) {
+                angle = max_f64(angle, std.f64.atan2(m.cross(n).length(), m.dot(n)))
+                let run = if ea.side == .UMin || ea.side == .UMax { p.dv } else { p.du }
+                if run.cross(m).normalize() is .Ok(across) {
+                    // Each face is asked along its own tangent plane.
+                    let other = across.sub(n.scale(across.dot(n)))
+                    if other.normalize() is .Ok(d) {
+                        if p.curvature_along(across) is .Some(ka) {
+                            if q.curvature_along(d) is .Some(kb) {
+                                step = max_f64(step, std.f64.abs(ka - kb))
+                                bend = max_f64(bend, max_f64(std.f64.abs(ka), std.f64.abs(kb)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        worst = Seam { gap: max_f64(worst.gap, gap), angle: angle, step: step, bend: bend }
+    }
+    .Ok(worst)
+}

@@ -1,0 +1,198 @@
+namespace impeller
+
+// The flow channel as a smooth map. A place in the channel is (c, a, s): c runs
+// along the flow from the front edge (0) to the outlet (1), a is the angle about
+// the axis and s goes from the hub (0) to the blade tips (1). The hub is s = 0,
+// so whatever is tangent to it in these coordinates is tangent to it in space.
+
+pub const NODES: u64 = 361u64
+/// The channel is carried on in front of the blades by this share.
+pub const AHEAD: f64 = 0.2
+
+@derive(Copy)
+priv struct Node { x: f64, dx: f64 }
+
+/// Cubic Hermite tables over c for one wall of the channel.
+pub struct Track {
+    priv r: Vec<Node>
+    priv z: Vec<Node>
+    /// Angle of the middle of a blade.
+    priv a: Vec<Node>
+    pub length: f64
+}
+
+priv fn node_c(i: u64) -> f64 { -AHEAD + (1.0 + AHEAD) * i.to_f64() / (NODES - 1u64).to_f64() }
+
+priv fn look(t: Vec<Node>, c: f64) -> f64 {
+    let h = (1.0 + AHEAD) / (NODES - 1u64).to_f64()
+    let x = std.f64.clamp((c + AHEAD) / h, 0.0, (NODES - 1u64).to_f64())
+    let i = std.num.min(x.to_u64(), NODES - 2u64)
+    let f = x - i.to_f64()
+    let p = t[i]
+    let q = t[i + 1u64]
+    let g = 1.0 - f
+    p.x * (1.0 + 2.0 * f) * g * g + q.x * f * f * (3.0 - 2.0 * f) + h * f * g * (p.dx * g - q.dx * f)
+}
+
+priv fn cross_weight(p: bm_nurbs_cad.Vec4, q: bm_nurbs_cad.Vec4, t: f64) -> bm_nurbs_cad.Vec4 { p.scale(1.0 - t).add(q.scale(t)) }
+
+/// Point and first derivative of a one-piece blend, by de Casteljau's steps.
+priv fn on_blend(curve: bm_nurbs_cad.NurbsCurve, t: f64) -> (f64, f64, f64, f64) {
+    let n = curve.degree
+    let w: [bm_nurbs_cad.Vec4; 6] = [bm_nurbs_cad.Vec4.zero(); 6]
+    for i in 0u64..n + 1u64 { w[i] = curve.ctrl[i].to_homogeneous() }
+    for k in 1u64..n { for i in 0u64..n + 1u64 - k { w[i] = cross_weight(w[i], w[i + 1u64], t) } }
+    let p = cross_weight(w[0], w[1], t)
+    let d = w[1].add(w[0].scale(-1.0)).scale(n.to_f64())
+    let x = p.x / p.w
+    let z = p.z / p.w
+    (x, z, (d.x - x * d.w) / p.w, (d.z - z * d.w) / p.w)
+}
+
+priv fn speed(curve: bm_nurbs_cad.NurbsCurve, t: f64) -> f64 {
+    let (_, _, dx, dz) = on_blend(curve, t)
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+/// Tabulate the line, blend and line that make one wall of the channel. The front
+/// line runs down the axis from `inlet` and the back line runs out to `tip`.
+priv fn Track.of(blend: bm_nurbs_cad.NurbsCurve, inlet: f64, tip: f64) -> Track {
+    let first = blend.ctrl[0].position()
+    let last = blend.ctrl[blend.degree].position()
+    let l0 = inlet - first.z
+    let l2 = tip - last.x
+    // Length along the blend, from its speed at three points per step.
+    let steps = 200u64
+    let run: Vec<Node> = []
+    let sum = 0.0
+    let h = 1.0 / steps.to_f64()
+    run.push(Node { x: 0.0, dx: speed(blend, 0.0) })
+    for i in 0u64..steps {
+        let t = i.to_f64() * h
+        let end = speed(blend, t + h)
+        sum += h / 6.0 * (run[i].dx + 4.0 * speed(blend, t + 0.5 * h) + end)
+        run.push(Node { x: sum, dx: end })
+    }
+    let total = l0 + sum + l2
+    let r: Vec<Node> = []
+    let z: Vec<Node> = []
+    let at = 0u64
+    for i in 0u64..NODES {
+        let m = node_c(i) * total
+        if m <= l0 {
+            r.push(Node { x: first.x, dx: 0.0 })
+            z.push(Node { x: inlet - m, dx: -total })
+        } else if m >= l0 + sum {
+            r.push(Node { x: last.x + (m - l0 - sum), dx: total })
+            z.push(Node { x: last.z, dx: 0.0 })
+        } else {
+            let want = m - l0
+            while at + 1u64 < steps && run[at + 1u64].x < want { at += 1u64 }
+            let t = (at.to_f64() + (want - run[at].x) / (run[at + 1u64].x - run[at].x)) * h
+            for _round in 0u64..3u64 {
+                // The length to t by the same rule, from the nearest step.
+                let from = at.to_f64() * h
+                let d = t - from
+                let here = run[at].x + d / 6.0 * (run[at].dx + 4.0 * speed(blend, from + 0.5 * d) + speed(blend, t))
+                t += (want - here) / speed(blend, t)
+            }
+            let (x, y, dx, dz) = on_blend(blend, t)
+            let v = std.f64.sqrt(dx * dx + dz * dz)
+            r.push(Node { x, dx: total * dx / v })
+            z.push(Node { x: y, dx: total * dz / v })
+        }
+    }
+    Track { r: move r, z: move z, a: [], length: total }
+}
+
+/// Change of the blade's angle with c.
+priv fn Track.lean(t: Track, front: f64, back: f64, c: f64) -> f64 {
+    let x = std.f64.clamp(c, 0.0, 1.0)
+    (front + (back - front) * x * x * (3.0 - 2.0 * x)) * t.length / look(t.r, c)
+}
+
+/// Wind a blade along the wall. `front` and `back` are the tangents of its angle
+/// against the flow direction.
+priv fn Track.wind(mut t: Track, front: f64, back: f64) {
+    let a: Vec<Node> = Vec.filled(NODES, Node { x: 0.0, dx: 0.0 })
+    let h = (1.0 + AHEAD) / (NODES - 1u64).to_f64()
+    a[NODES - 1u64] = Node { x: 0.0, dx: t.lean(front, back, 1.0) }
+    for k in 1u64..NODES {
+        let i = NODES - 1u64 - k
+        let c = node_c(i)
+        let slope = t.lean(front, back, c)
+        a[i] = Node { x: a[i + 1u64].x - h / 6.0 * (slope + 4.0 * t.lean(front, back, c + 0.5 * h) + a[i + 1u64].dx), dx: slope }
+    }
+    t.a = move a
+}
+
+/// A point of the section, as a point of space.
+pub fn flat(x: f64, z: f64) -> bm_nurbs_cad.Vec3 { bm_nurbs_cad.Vec3.new(x, 0.0, z) }
+
+pub struct Channel {
+    pub hub: Track
+    pub shroud: Track
+    pub hub_blend: bm_nurbs_cad.NurbsCurve
+    pub shroud_blend: bm_nurbs_cad.NurbsCurve
+    pub dims: Dims
+    pub section: Section
+    /// Where the strips of hub around the blades begin.
+    pub front: f64
+    /// Tangents of the blade angle: front and back.
+    priv lean: [f64; 3]
+}
+
+priv const FRONT_HUB: f64 = 0.70
+priv const FRONT_TIP: f64 = 1.45
+
+pub fn Channel.new(s: Section, d: Dims) -> Option<Channel> {
+    let leg = s.bend * reach(d.blend)
+    let .Ok(hub) = bm_nurbs_cad.nurbs_corner_blend(flat(s.hub, s.rim + leg), flat(s.hub, s.rim), flat(s.hub + leg, s.rim), d.blend) else { return .None }
+    let .Ok(shroud) = bm_nurbs_cad.nurbs_corner_blend(flat(s.eye, s.inlet), flat(s.eye, s.shroud), flat(s.tip, s.shroud), d.blend) else { return .None }
+    let back = std.f64.tan(d.sweep * bm_nurbs_cad.PI / 180.0)
+    let h = Track.of(hub, s.inlet, s.tip)
+    h.wind(FRONT_HUB, back)
+    let t = Track.of(shroud, s.inlet, s.tip)
+    t.wind(FRONT_TIP, back)
+    .Some(Channel { front: -FRONT / h.length, hub: move h, shroud: move t, hub_blend: hub, shroud_blend: shroud, dims: d, section: s, lean: [FRONT_HUB, FRONT_TIP, back] })
+}
+
+pub fn Channel.radius(k: Channel, c: f64, s: f64) -> f64 {
+    let r = look(k.hub.r, c)
+    if s == 0.0 { r } else { r + (look(k.shroud.r, c) - r) * s }
+}
+
+pub fn Channel.height(k: Channel, c: f64) -> f64 {
+    let dr = look(k.shroud.r, c) - look(k.hub.r, c)
+    let dz = look(k.shroud.z, c) - look(k.hub.z, c)
+    std.f64.sqrt(dr * dr + dz * dz)
+}
+
+/// Angle of the middle of a blade.
+pub fn Channel.camber(k: Channel, c: f64, s: f64) -> f64 {
+    let a = look(k.hub.a, c)
+    if s == 0.0 { a } else { a + (look(k.shroud.a, c) - a) * s }
+}
+
+/// One over the cosine of the blade angle: how much a thickness widens around the axis.
+pub fn Channel.widen(k: Channel, c: f64, s: f64) -> f64 {
+    let x = std.f64.clamp(c, 0.0, 1.0)
+    let front = k.lean[0] + (k.lean[1] - k.lean[0]) * s
+    let t = front + (k.lean[2] - front) * x * x * (3.0 - 2.0 * x)
+    std.f64.sqrt(1.0 + t * t)
+}
+
+/// Radius and height at a place in the channel.
+pub fn Channel.section_at(k: Channel, c: f64, s: f64) -> (f64, f64) {
+    let z = look(k.hub.z, c)
+    (k.radius(c, s), z + (look(k.shroud.z, c) - z) * s)
+}
+
+/// The point of space at a place in the channel.
+pub fn Channel.at(k: Channel, c: f64, a: f64, s: f64) -> bm_nurbs_cad.Vec3 {
+    let r = k.radius(c, s)
+    let z = look(k.hub.z, c)
+    if s != 0.0 { z += (look(k.shroud.z, c) - z) * s }
+    let (sin, cos) = (std.f64.sin(a), std.f64.cos(a))
+    bm_nurbs_cad.Vec3.new(r * cos, r * sin, z)
+}

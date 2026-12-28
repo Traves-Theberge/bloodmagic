@@ -1,0 +1,254 @@
+namespace impeller
+
+// The faces of one blade and the strip of hub around it. Twice the number of
+// full blades of these strips, long and short in turn, make the whole wheel.
+// Each face is a B-spline surface through points of the exact construction.
+
+/// Half thickness of a blade at the hub and at the tip.
+pub const THICK_HUB: f64 = 0.62
+pub const THICK_TIP: f64 = 0.32
+/// Share of the outline over which the front edge gains three quarters of its thickness.
+priv const EDGE: f64 = 0.05
+/// Where the front piece of the hub ends and its sides begin, in u.
+pub const SPLIT: f64 = 0.1875
+/// How far the strips of hub reach ahead of the blades, in millimetres.
+pub const FRONT: f64 = 4.4
+/// Front edge of the short blades along the flow.
+pub const SHORT: f64 = 0.36
+/// Cells along the side of a long strip, and how many of them lie ahead of a short one.
+pub const SIDE: u64 = 36u64
+pub const LATE: u64 = 20u64
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Wall, Root, DeckRight, DeckFront, DeckLeft, Tip, EdgeRoot, Edge, Ahead }
+
+pub const KINDS: [Kind; 9] = [.Wall, .Root, .DeckRight, .DeckFront, .DeckLeft, .Tip, .EdgeRoot, .Edge, .Ahead]
+
+/// One blade in the channel.
+pub struct Strip {
+    /// Start of the blade along the flow.
+    pub lead: f64
+    /// Start of the strip that goes around the blade.
+    pub front: f64
+    /// Half of the angle between neighbouring blades.
+    pub half: f64
+    /// Radius at the foot, and the length of the legs that make it.
+    pub root: f64
+    pub leg: f64
+    pub blend: bm_nurbs_cad.Blend
+    pub draft: bool
+}
+
+/// Where the side of a long strip is after a share of its cells. The side of a short
+/// strip is the later part of this, so that both are cut at the same places. The cubic
+/// keeps step with the foot of the blade, so the strip is not skewed where it is narrow.
+pub fn Channel.edge(k: Channel, share: f64) -> f64 { k.front + (1.0 - k.front) * share * (0.6 + share * (0.8 * share - 0.4)) }
+
+/// The largest foot radius for which neighbouring feet stay apart on the hub.
+pub fn most_root(k: Channel) -> f64 {
+    let half = 0.5 * bm_nurbs_cad.PI / k.dims.blades.to_f64()
+    let room = 10.0
+    for i in 0u64..41u64 {
+        let c = i.to_f64() / 40.0
+        // The short blade only takes part where it exists, the long one everywhere.
+        let w = k.widen(c, 0.0)
+        room = std.f64.min(room, half * k.radius(c, 0.0) / w - THICK_HUB)
+    }
+    // Leave a strip of hub between them.
+    std.f64.max(0.9 * room, 0.05)
+}
+
+pub fn Strip.new(k: Channel, lead: f64, draft: bool) -> Strip {
+    let factor = reach(k.dims.blend)
+    let leg = std.f64.min(k.dims.root * factor, most_root(k))
+    let front = if lead > 0.0 { k.edge(LATE.to_f64() / SIDE.to_f64()) } else { k.front }
+    Strip { lead, front, half: 0.5 * bm_nurbs_cad.PI / k.dims.blades.to_f64(), root: leg / factor, leg, blend: k.dims.blend, draft }
+}
+
+/// The outline parameter t for u in [-1, 1]. Points crowd towards the front edge.
+pub fn outline(u: f64) -> f64 { u * (0.3 + 0.7 * u * u) }
+
+/// Share of the half thickness: from -1 on one side to 1 on the other.
+priv fn Strip.rise(p: Strip, t: f64) -> f64 { std.f64.tanh(t * std.f64.sqrt(1.0 - p.lead) / EDGE) }
+
+/// Distance from the front edge along the flow, 0 to 1. Round at the edge.
+priv fn along(t: f64) -> f64 {
+    let e: f64 = 0.2
+    (std.f64.sqrt(t * t + e * e) - e) / (std.f64.sqrt(1.0 + e * e) - e)
+}
+
+pub fn Strip.chord(p: Strip, t: f64) -> f64 { p.lead + (1.0 - p.lead) * along(t) }
+
+/// Half the angle a blade takes up at (c, s), without its rounded edge.
+priv fn half_angle(k: Channel, c: f64, s: f64) -> f64 { (THICK_HUB + (THICK_TIP - THICK_HUB) * s) * k.widen(c, s) / k.radius(c, s) }
+
+/// How far up the foot reaches, as a share of the blade's height.
+priv fn Strip.lift(p: Strip, k: Channel, c: f64) -> f64 { std.f64.min(p.leg / k.height(c), 0.6) }
+
+/// The section of the foot: distances from the corner along the hub and up the blade.
+/// At v = 0 it lies on the blade and at v = 1 on the hub.
+pub fn Strip.foot(p: Strip, v: f64) -> (f64, f64) {
+    if p.blend == .Tangent {
+        let a = 0.5 * bm_nurbs_cad.PI * v
+        return (1.0 - std.f64.cos(a), 1.0 - std.f64.sin(a))
+    }
+    (quintic(1.0 - v), quintic(v))
+}
+
+/// One coordinate of nurbs_corner_blend with unit legs.
+priv fn quintic(t: f64) -> f64 {
+    let g = 1.0 - t
+    g * g * g * (g * g + 5.0 * 0.54 * t * g + 10.0 * 0.2 * t * t)
+}
+
+/// A place on the hub at the foot of the blade, as (c, angle from the camber).
+priv fn Strip.foot_line(p: Strip, k: Channel, t: f64, share: f64) -> (f64, f64) {
+    let c = p.chord(t)
+    let g = p.rise(t)
+    let back = (1.0 - g * g) * p.leg * share / k.hub.length
+    let side = g * p.leg * share * k.widen(c, 0.0) / k.radius(c, 0.0)
+    (c - back, g * half_angle(k, c, 0.0) + side)
+}
+
+/// A point of the exact construction, before it is fitted.
+pub fn Strip.point(p: Strip, k: Channel, kind: Kind, u: f64, v: f64) -> bm_nurbs_cad.Vec3 {
+    match kind {
+        .Wall => {
+            let t = outline(u)
+            let c = p.chord(t)
+            let s = 1.0 + (p.lift(k, c) - 1.0) * v
+            k.at(c, k.camber(c, s) + p.rise(t) * half_angle(k, c, s), s)
+        }
+        .Root => p.root_at(k, outline(u), v)
+        .DeckRight | .DeckFront | .DeckLeft => {
+            let (c, a) = p.deck(k, u, v)
+            k.at(c, k.camber(c, 0.0) + a, 0.0)
+        }
+        .Ahead => {
+            let c = k.edge((1.0 - v) * LATE.to_f64() / SIDE.to_f64())
+            k.at(c, k.camber(c, 0.0) + p.half * outline(u) / outline(SPLIT), 0.0)
+        }
+        .Tip => {
+            let t = outline(u)
+            let c = p.chord(t)
+            k.at(c, k.camber(c, 1.0) + p.rise(t) * half_angle(k, c, 1.0) * (2.0 * v - 1.0), 1.0)
+        }
+        .EdgeRoot => {
+            let (a, b) = p.foot(1.0 - v)
+            let s = p.lift(k, 1.0) * b
+            let w = half_angle(k, 1.0, s) + a * p.leg * k.widen(1.0, 0.0) / k.radius(1.0, 0.0)
+            k.at(1.0, k.camber(1.0, s) + w * (2.0 * u - 1.0), s)
+        }
+        .Edge => {
+            let low = p.lift(k, 1.0)
+            let s = low + (1.0 - low) * v
+            k.at(1.0, k.camber(1.0, s) + half_angle(k, 1.0, s) * (2.0 * u - 1.0), s)
+        }
+    }
+}
+
+priv fn Strip.root_at(p: Strip, k: Channel, t: f64, v: f64) -> bm_nurbs_cad.Vec3 {
+    let c = p.chord(t)
+    let (a, b) = p.foot(v)
+    let s = p.lift(k, c) * b
+    let (fc, fa) = p.foot_line(k, t, 1.0)
+    let wall = p.rise(t) * half_angle(k, c, 0.0)
+    // Lean out from the blade by the share a, and climb it by the share b.
+    k.at(c + (fc - c) * a, k.camber(c, s) + p.rise(t) * half_angle(k, c, s) + (k.camber(fc, 0.0) + fa - k.camber(c, 0.0) - wall) * a, s)
+}
+
+/// A place on the strip of hub: v = 0 is the foot and v = 1 the edge of the strip.
+pub fn Strip.deck(p: Strip, k: Channel, u: f64, v: f64) -> (f64, f64) {
+    let t = outline(u)
+    let (fc, fa) = p.foot_line(k, t, 1.0)
+    let split = outline(SPLIT)
+    let gc = p.front
+    let ga = p.half * t / split
+    if std.f64.abs(u) > SPLIT {
+        let from = if p.lead > 0.0 { LATE.to_f64() / SIDE.to_f64() } else { 0.0 }
+        gc = k.edge(from + (1.0 - from) * (std.f64.abs(u) - SPLIT) / (1.0 - SPLIT))
+        ga = if u > 0.0 { p.half } else { -p.half }
+    }
+    (fc + (gc - fc) * v, fa + (ga - fa) * v)
+}
+
+/// The domain of a face in its own parameters.
+pub fn domain(kind: Kind) -> (f64, f64) {
+    match kind {
+        .Wall | .Root => (-1.0, 1.0)
+        .DeckRight => (SPLIT, 1.0)
+        .DeckFront | .Ahead => (-SPLIT, SPLIT)
+        .DeckLeft => (-1.0, -SPLIT)
+        _ => (0.0, 1.0)
+    }
+}
+
+/// Points across and degrees used to fit a face. An arc in the hub begins with a jump
+/// in curvature, which a smooth fit can only follow with closer points.
+/// A draft follows a drag with two thirds of them.
+priv fn Strip.nodes(p: Strip, kind: Kind) -> (u64, u64, u64, u64) {
+    let (nu, nv, du, dv) = counts(kind)
+    if p.draft { return (if nu < 13u64 { nu } else { (2u64 * nu + 1u64) / 3u64 }, nv, du, dv) }
+    if p.blend == .Curvature || nu < 13u64 { (nu, nv, du, dv) } else { (2u64 * nu - 1u64, if kind == .Ahead { 2u64 * nv - 1u64 } else { nv }, du, dv) }
+}
+
+priv fn counts(kind: Kind) -> (u64, u64, u64, u64) {
+    match kind {
+        .Wall => (97u64, 9u64, 3u64, 5u64)
+        .Root => (97u64, 11u64, 3u64, 5u64)
+        .DeckRight | .DeckLeft => (40u64, 9u64, 3u64, 5u64)
+        .DeckFront => (19u64, 11u64, 3u64, 5u64)
+        .Ahead => (13u64, 13u64, 3u64, 3u64)
+        .Tip => (49u64, 4u64, 3u64, 3u64)
+        .EdgeRoot => (4u64, 11u64, 3u64, 5u64)
+        .Edge => (4u64, 7u64, 3u64, 3u64)
+    }
+}
+
+pub fn even(from: f64, to: f64, count: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(count)
+    for i in 0u64..count { out.push(from + (to - from) * i.to_f64() / (count - 1u64).to_f64()) }
+    out[count - 1u64] = to
+    out
+}
+
+pub struct Face {
+    pub kind: Kind
+    pub surf: bm_nurbs_cad.NurbsSurface
+}
+
+pub fn Strip.faces(p: Strip, k: Channel) -> Option<Vec<Face>> {
+    let out: Vec<Face> = []
+    for kind in KINDS {
+        // The long blade starts at the front, so nothing lies ahead of it.
+        if kind == .Ahead && p.lead == 0.0 { continue }
+        let (nu, nv, du, dv) = p.nodes(kind)
+        let (from, to) = domain(kind)
+        let us = even(from, to, nu)
+        let vs = even(0.0, 1.0, nv)
+        let pts: Vec<bm_nurbs_cad.Vec3> = Vec.with_capacity<bm_nurbs_cad.Vec3>(nu * nv)
+        for u in us { for v in vs { pts.push(p.point(k, kind, u, v)) } }
+        let .Ok(surf) = bm_nurbs_cad.nurbs_interpolate_surface(pts, us, vs, du, dv) else { return .None }
+        out.push(Face { kind, surf: move surf })
+    }
+    .Some(move out)
+}
+
+/// The largest distance between the fitted faces and the exact construction,
+/// taken halfway between the points of the fit.
+pub fn Strip.misfit(p: Strip, k: Channel, faces: Vec<Face>) -> f64 {
+    let worst = 0.0
+    for f in faces {
+        let (nu, nv, _, _) = p.nodes(f.kind)
+        let (from, to) = domain(f.kind)
+        let du = (to - from) / (nu - 1u64).to_f64()
+        let us = even(from + 0.5 * du, to - 0.5 * du, nu - 1u64)
+        let dv = 1.0 / (nv - 1u64).to_f64()
+        let vs = even(0.5 * dv, 1.0 - 0.5 * dv, nv - 1u64)
+        let .Ok(g) = f.surf.grid(us, vs) else { return 1.0 }
+        for i in 0u64..us.len() { for j in 0u64..vs.len() {
+            worst = std.f64.max(worst, g.at[i * vs.len() + j].point.distance(p.point(k, f.kind, us[i], vs[j])))
+        } }
+    }
+    worst
+}

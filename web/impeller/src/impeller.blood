@@ -1,0 +1,613 @@
+namespace impeller
+
+// State, input and pacing. The browser host only passes events in and pixels out.
+
+pub struct Photo {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+pub struct Studio {
+    pub w: u64
+    pub h: u64
+    pub density: f64
+    pub board: bm_surface.Board
+    pub lay: Layout
+    pub scene: Scene
+    pub sketch: Sketch
+    pub wheel: Wheel
+    pub dims: Dims
+    pub photo: Option<Photo>
+    pub grip: Spot
+    pub focus: Option<Spot>
+    pub hover: Option<bm_folio.Point>
+    pub info: bool
+    pub link: str
+    pub turning: bool
+    /// What the pointer is over on the wheel.
+    pub probe: str
+    /// Sketch pixels per millimetre and where its origin is, in CSS pixels.
+    pub plan: Plan
+    /// Where the drawing is going.
+    pub goal: Plan
+    /// Its scale when the current drag began.
+    grab_k: f64
+    /// The last constraint solve did not converge, so the wheel is the one before it.
+    pub stuck: bool
+    /// The checks belong to the wheel that is shown.
+    pub checked: bool
+    /// The part of the stage that the table took up in the last frame.
+    pub table: Area
+    /// The value and mass when the current drag began.
+    pub before: (f64, f64)
+    pub dirty: bool
+    fresh: bool
+    /// Seconds into the build, or below zero.
+    build: f64
+    spin: f64
+    /// The view of the last frame.
+    seen: View
+    rebuild: bool
+    save: Save
+    last: f64
+    press: Spot
+    grab_x: f64
+    grab_y: f64
+    moved: bool
+    late: f32
+    shown: u32
+    calm: u32
+}
+
+@derive(Copy, Eq)
+enum Save { Nothing, Picture, Solid }
+
+@derive(Copy)
+pub struct Plan { pub k: f64, pub x: f64, pub y: f64 }
+
+/// Length of the opening build in seconds.
+priv const BUILD: f64 = 4.6
+
+/// files are the display, body and mono fonts.
+pub fn Studio.load(files: [Vec<u8>], w: u64, h: u64, density: f64) -> Option<Studio> {
+    if files.len != 3u64 { return .None }
+    let .Some(canvas) = bm_folio.Canvas.new(w, h) else { return .None }
+    let .Ok(fonts) = try bm_folio.Type.load(files[0], files[1], files[2]) else { return .None }
+    let .Some(sketch) = Sketch.new(OPENING) else { return .None }
+    let .Some(wheel) = Wheel.new(sketch.section, OPENING) else { return .None }
+    let none = Spot { id: 0u32, index: 0u64 }
+    let s = Studio {
+        w, h, density,
+        board: bm_surface.Board.new(move canvas, move fonts, density),
+        lay: layout(w, h, density), scene: Scene.new(), sketch: move sketch, wheel: move wheel, dims: OPENING,
+        photo: .None, grip: none, focus: .None, hover: .None, info: false, link: "", turning: false, probe: "",
+        plan: Plan { k: 1.0, x: 0.0, y: 0.0 }, goal: Plan { k: 1.0, x: 0.0, y: 0.0 }, grab_k: 1.0, stuck: false, checked: true, before: (0.0, 0.0), table: Area { x0: 0u64, y0: 0u64, x1: 0u64, y1: 0u64 }, dirty: true, fresh: true, build: 0.0, spin: 0.0, seen: View { yaw: 0.0, pitch: 0.0, zoom: 0.0, sweep: 0.0, grow: 0.0, look: .Metal }, rebuild: false,
+        save: .Nothing, last: -1.0, press: none, grab_x: 0.0, grab_y: 0.0, moved: false, late: 0.0f32, shown: 0u32, calm: 0u32,
+    }
+    s.wheel.weigh()
+    s.wheel.check()
+    s.settle_plan()
+    s.plan = s.goal
+    .Some(move s)
+}
+
+pub fn Studio.resize(mut s: Studio, w: u64, h: u64, density: f64) -> bool {
+    if w < 160u64 || h < 160u64 || !s.board.resize(w, h, density) { return false }
+    s.w = w
+    s.h = h
+    s.density = density
+    s.lay = layout(w, h, density)
+    s.grip = Spot { id: 0u32, index: 0u64 }
+    s.hover = .None
+    s.dirty = true
+    s.fresh = true
+    s.scene.samples = 0u32
+    s.settle_plan()
+    s.plan = s.goal
+    true
+}
+
+// Shape.
+
+/// Ask for a new value of a dimension. The solid follows in the next frame.
+pub fn Studio.set(mut s: Studio, i: u64, value: f64) {
+    let old = s.dims.get(i)
+    s.dims = s.dims.with(i, value)
+    if s.dims.get(i) != old { s.changed() }
+}
+
+pub fn Studio.set_blend(mut s: Studio, blend: bm_nurbs_cad.Blend) {
+    if s.dims.blend == blend { return }
+    s.dims = s.dims.blended(blend)
+    s.changed()
+}
+
+priv fn Studio.changed(mut s: Studio) {
+    s.rebuild = true
+    s.checked = false
+    s.dirty = true
+}
+
+/// Solve the sketch, fit the faces and weigh the solid again.
+priv fn Studio.remake(mut s: Studio) {
+    s.rebuild = false
+    s.stuck = !s.sketch.set(s.dims)
+    s.checked = false
+    if !s.stuck {
+        if Wheel.new(s.sketch.section, s.dims) is .Some(w) { s.wheel = move w } else { s.stuck = true }
+        s.wheel.weigh()
+    }
+    s.probe = ""
+    s.dirty = true
+    s.scene.samples = 0u32
+}
+
+// Pacing.
+
+pub fn Studio.building(s: Studio) -> bool { s.build >= 0.0 }
+
+/// Seconds since the build began.
+pub fn Studio.since(s: Studio) -> f64 { s.build }
+
+pub fn Studio.frame(mut s: Studio, seconds: f64, reduced: bool, mut out: [u8]) -> bool {
+    let raw = if s.last < 0.0 { 0.016 } else { seconds - s.last }
+    let dt = std.f64.clamp(raw, 0.001, 0.05)
+    s.last = seconds
+    if raw < 0.25 { s.late = s.late + ((if raw > 0.021 { 1.0f32 } else { 0.0f32 }) - s.late) * 0.04f32 }
+    if reduced {
+        s.finish_build()
+        s.turning = false
+        s.spin = 0.0
+    }
+    if s.rebuild { s.remake() }
+    if s.grip.id == DIM && s.grip.index < SKETCHED { s.hold_plan() }
+    s.glide(dt, reduced)
+    if s.build >= 0.0 { s.advance(dt) }
+    if s.turning { s.scene.view.yaw = s.scene.view.yaw + 0.42 * dt }
+    if s.grip.id != STAGE && std.f64.abs(s.spin) > 0.02 {
+        s.scene.view.yaw = s.scene.view.yaw + s.spin * dt
+        s.spin = s.spin * std.f64.exp(-3.2 * dt)
+    }
+    if s.scene.view != s.seen { s.scene.samples = 0u32 }
+    s.seen = s.scene.view
+    let moving = s.scene.samples == 0u32
+    s.calm = if moving { 0u32 } else { s.calm + 1u32 }
+    // The checks wait until a drag has ended.
+    if !s.checked && s.grip.id == 0u32 && (s.calm > 3u32 || reduced) {
+        s.wheel.check()
+        s.checked = true
+        s.dirty = true
+    }
+    let more = s.scene.samples < SAMPLES
+    if !more && !s.dirty && !s.fresh && s.save == .Nothing { return false }
+    s.present(mut out, reduced, more)
+    true
+}
+
+/// The build: the sketch, the sweep around the axis, then the blades.
+priv fn Studio.advance(mut s: Studio, dt: f64) {
+    s.build = s.build + dt
+    let t = s.build
+    s.scene.view.sweep = std.f64.max(FULL * ease((t - 0.7) / 1.9), 0.004)
+    s.scene.view.grow = if t < 2.5 { -0.01 } else { ease((t - 2.5) / 1.7) }
+    s.scene.view.yaw = START - 0.5 * bm_nurbs_cad.PI + 0.55 * ease(t / BUILD)
+    // The dock shows the sweep in steps of 15 degrees while it runs.
+    let shown = (s.scene.view.sweep * 12.0 / bm_nurbs_cad.PI).to_u32()
+    if shown != s.shown { s.dirty = true }
+    s.shown = shown
+    if t >= BUILD { s.finish_build() }
+}
+
+/// Go to the end of the build.
+priv fn Studio.finish_build(mut s: Studio) {
+    if s.build < 0.0 { return }
+    s.build = -1.0
+    s.scene.view.sweep = FULL
+    s.scene.view.grow = 1.0
+    s.scene.samples = 0u32
+    s.dirty = true
+}
+
+priv fn ease(x: f64) -> f64 {
+    let t = std.f64.clamp(x, 0.0, 1.0)
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+
+priv fn Studio.present(mut s: Studio, mut out: [u8], reduced: bool, more: bool) {
+    let p = s.lay.shot
+    if more {
+        // Large stages are drawn at half size while they move.
+        let big = p.w * p.h > 1500000u64 || s.late > 0.4f32 && p.w * p.h > 500000u64
+        s.scene.fit(p.w, p.h, if s.calm < 2u32 && big && !reduced { 2u64 } else { 1u64 })
+        s.aim()
+        s.scene.draw(s.wheel.mesh)
+        if reduced { while s.scene.samples < SAMPLES { s.scene.draw(s.wheel.mesh) } }
+    }
+    if s.save != .Nothing { s.deliver() }
+    let g = s.board.colors.ground
+    let r = s.table_box()
+    let table = Area.around(r.0 - p.x.to_f64(), r.1 - p.y.to_f64(), r.2 - p.x.to_f64(), r.3 - p.y.to_f64(), p.w, p.h)
+    let box = s.scene.touched().with(table).with(s.table)
+    s.table = table
+    if s.dirty || s.fresh {
+        s.paint()
+        s.blit(mut out)
+        s.dirty = false
+        s.fresh = false
+        s.scene.note(s.board.c.pixels[..], s.w, p.x, p.y, p.w, p.h, g)
+        box = Area { x0: 0u64, y0: 0u64, x1: p.w, y1: p.h }
+    } else { s.patch(mut out, 0u64, 0u64, std.num.min(s.w, 1024u64), 1u64) }
+    s.scene.stamp(s.board.c.pixels[..], mut out, s.w, p.x, p.y, p.w, p.h, box, g)
+    s.marks(mut out)
+    if s.info { s.cover(mut out, s.lay.drawer) }
+}
+
+/// Point the camera so that the wheel fills the stage beside its title. The scale
+/// does not follow the dimensions: a longer wheel looks longer.
+priv fn Studio.aim(mut s: Studio) {
+    let k = s.density
+    let l = s.lay
+    let (left, top, right, bottom): (f64, f64, f64, f64) = if l.wide { if l.low { (6.0f64, 56.0f64, 6.0f64, 14.0f64) } else { (30.0, 84.0, 30.0, 34.0) } } else { (6.0, 56.0, 6.0, 26.0) }
+    s.scene.frame(41.0, 42.0, left * k, top * k, right * k, bottom * k)
+}
+
+priv fn Studio.deliver(mut s: Studio) {
+    let tag = "${whole(s.dims.tip * 2.0)}mm"
+    if s.save == .Solid {
+        s.photo = .Some(Photo { name: "compressor-wheel-${tag}.stl", data: s.wheel.mesh.stl() })
+    } else {
+        let p = s.lay.shot
+        let g = s.board.colors.ground
+        let clean: Vec<u8> = Vec.filled(p.w * p.h * 4u64, 255u8)
+        let ink = std.mem.replace(mut s.scene.ink, [])
+        let none: Vec<u8> = []
+        s.scene.stamp(none[..], mut clean[..], p.w, 0u64, 0u64, p.w, p.h, Area { x0: 0u64, y0: 0u64, x1: p.w, y1: p.h }, g)
+        s.scene.ink = move ink
+        let picture = image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: move clean }
+        let done = try image.png.encode(picture)
+        if done is .Ok(data) { s.photo = .Some(Photo { name: "compressor-wheel-${tag}.png", data: data.clone() }) }
+    }
+    s.save = .Nothing
+}
+
+/// The triangles as a binary STL in millimetres.
+pub fn Mesh.stl(m: Mesh) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(84u64 + 50u64 * m.face.len())
+    let text = std.bytes.of_str("Compressor wheel, millimetres")
+    for i in 0u64..80u64 { out.push(if i < text.len() { text[i] } else { 32u8 }) }
+    push_u32(mut out, m.face.len().to_u32())
+    for i in 0u64..m.face.len() {
+        let p: [bm_nurbs_cad.Vec3; 3] = [bm_nurbs_cad.Vec3.zero(); 3]
+        for k in 0u64..3u64 { p[k] = m.corner(i, k) }
+        let n = if p[1].sub(p[0]).cross(p[2].sub(p[0])).normalize() is .Ok(n) { n } else { bm_nurbs_cad.Vec3.zero() }
+        for q in [n, p[0], p[1], p[2]] { for x in [q.x, q.y, q.z] { push_u32(mut out, x.to_f32().to_bits()) } }
+        out.push(0u8)
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) { for k in 0u32..4u32 { out.push((v >> (8u32 * k) & 255u32).to_u8()) } }
+
+// Input.
+
+priv fn spot_of(t: Option<bm_surface.Target>) -> Spot {
+    if t is .Some(v) { Spot { id: v.id, index: v.index } } else { Spot { id: 0u32, index: 0u64 } }
+}
+
+pub fn Studio.pointer(mut s: Studio, phase: u32, x: f64, y: f64) {
+    let at = bm_folio.pt(x, y)
+    let hit = s.board.hit(at)
+    if phase == 0u32 || phase == 4u32 {
+        let old = if s.hover is .Some(p) { spot_of(s.board.hit(p)) } else { spot_of(.None) }
+        let now = if phase == 0u32 { spot_of(hit) } else { spot_of(.None) }
+        s.hover = if phase == 0u32 { .Some(at) } else { .None }
+        if old != now { s.dirty = true }
+        if s.grip.id != 0u32 { s.drag(x, y) }
+        else { s.look(if now.id == STAGE { .Some(at) } else { .None }) }
+        return
+    }
+    if phase == 1u32 {
+        let .Some(t) = hit else { return }
+        if s.focus.is_some() {
+            s.focus = .None
+            s.dirty = true
+        }
+        s.press = spot_of(hit)
+        s.grab_x = x
+        s.grab_y = y
+        s.moved = false
+        s.grab_k = s.plan.k
+        if t.id == STAGE {
+            s.grip = s.press
+            s.spin = 0.0
+            s.finish_build()
+        } else if t.id == DIM || t.id == CUT {
+            s.grip = s.press
+            s.finish_build()
+            if t.id == DIM { s.before = (s.dims.get(t.index), s.wheel.facts.mass) }
+            s.dirty = true
+            if t.id == CUT || t.index >= SKETCHED { s.drag(x, y) }
+        }
+        return
+    }
+    if s.grip.id != 0u32 {
+        let was = s.grip
+        s.grip = Spot { id: 0u32, index: 0u64 }
+        if was.id == DIM { s.settle_plan() }
+        s.dirty = true
+    } else if phase == 2u32 && spot_of(hit) == s.press { s.act(s.press) }
+}
+
+priv fn Studio.drag(mut s: Studio, x: f64, y: f64) {
+    let dx = x - s.grab_x
+    let dy = y - s.grab_y
+    if std.f64.abs(dx) + std.f64.abs(dy) > 2.0 * s.density { s.moved = true }
+    if s.grip.id == STAGE {
+        let turn = -dx * 0.0085 / s.density
+        s.spin = std.f64.clamp(0.6 * s.spin + 0.4 * turn * 60.0, -5.0, 5.0)
+        s.tilt(turn, dy * 0.006 / s.density)
+        s.grab_x = x
+        s.grab_y = y
+        return
+    }
+    if s.grip.id == DIM && s.grip.index < SKETCHED {
+        if !s.moved { return }
+        let k = 1.0 / (s.grab_k * s.density)
+        let i = s.grip.index
+        // Diameters grow twice as fast as the edge that is dragged. The bend is held
+        // at its middle, which moves by 0.29 of a change in radius along each axis.
+        let by = if i == LENGTH || i == EXIT { -dy * k } else if i == BEND { (dx - dy) * k * 0.5 / 0.2929 } else { 2.0 * dx * k }
+        s.set(i, s.before.0 + by)
+        return
+    }
+    let share = -1.0
+    for t in s.board.targets() { if t.id == s.grip.id && t.index == s.grip.index { share = t.fraction(bm_folio.pt(x, y)) } }
+    if share >= 0.0 { s.slide(s.grip, share) }
+}
+
+/// Turn the camera.
+priv fn Studio.tilt(mut s: Studio, yaw: f64, pitch: f64) {
+    s.scene.view.yaw = s.scene.view.yaw + yaw
+    s.scene.view.pitch = std.f64.clamp(s.scene.view.pitch + pitch, -1.2, 1.5)
+}
+
+pub fn Studio.slide(mut s: Studio, on: Spot, share: f64) {
+    let t = std.f64.clamp(share, 0.0, 1.0)
+    s.dirty = true
+    if on.id == CUT {
+        s.finish_build()
+        let a = 90.0 + 270.0 * t
+        s.scene.view.sweep = std.f64.min(std.f64.floor(a / 5.0 + 0.5) * 5.0 * bm_nurbs_cad.PI / 180.0, FULL)
+    } else {
+        let (low, high) = s.dims.range(on.index)
+        s.set(on.index, low + (high - low) * t)
+    }
+}
+
+/// Where a slider stands.
+pub fn Studio.share(s: Studio, on: Spot) -> f64 {
+    if on.id == CUT { return std.f64.clamp((s.scene.view.sweep * 180.0 / bm_nurbs_cad.PI - 90.0) / 270.0, 0.0, 1.0) }
+    let (low, high) = s.dims.range(on.index)
+    std.f64.clamp((s.dims.get(on.index) - low) / std.f64.max(high - low, 1.0e-6), 0.0, 1.0)
+}
+
+pub fn Studio.act(mut s: Studio, on: Spot) {
+    s.dirty = true
+    if on.id == HOME { s.link = "../" }
+    else if on.id == LOOK { if on.index < 3u64 { s.set_look(LOOKS[on.index]) } }
+    else if on.id == INFO { s.open_info(!s.info) }
+    else if on.id == CLOSE { s.open_info(false) }
+    else if on.id == EXPORT { s.save = .Solid }
+    else if on.id == PICTURE { s.save = .Picture }
+    else if on.id == BLEND { s.set_blend(if on.index == 0u64 { .Tangent } else { .Curvature }) }
+    else if on.id == TURN { s.turning = !s.turning }
+    else if on.id == REPLAY {
+        s.build = 0.0
+        s.spin = 0.0
+        s.scene.samples = 0u32
+    }
+    else if on.id == RESET {
+        s.dims = OPENING
+        s.changed()
+        s.settle_plan()
+    }
+}
+
+pub const LOOKS: [Look; 3] = [.Metal, .Zebra, .Bend]
+
+pub fn Studio.set_look(mut s: Studio, look: Look) {
+    s.scene.view.look = look
+    s.scene.samples = 0u32
+    s.dirty = true
+}
+
+priv fn Studio.open_info(mut s: Studio, open: bool) {
+    s.info = open
+    s.focus = if s.focus.is_none() { .None } else { .Some(Spot { id: if open { CLOSE } else { INFO }, index: 0u64 }) }
+    s.dirty = true
+    s.fresh = true
+}
+
+pub fn Studio.wheel_by(mut s: Studio, by: f64) {
+    s.scene.view.zoom = std.f64.clamp(s.scene.view.zoom * std.f64.exp(-by * 0.0012), 0.7, 5.0)
+    s.scene.samples = 0u32
+}
+
+pub fn Studio.key(mut s: Studio, name: str, shift: bool) {
+    s.dirty = true
+    let key = if name.len() == 1u64 { name.lower() } else { name.clone() }
+    if key == "e" { s.save = .Solid }
+    else if key == "p" { s.save = .Picture }
+    else if key == "t" { s.turning = !s.turning }
+    else if key == "b" { s.act(Spot { id: REPLAY, index: 0u64 }) }
+    else if key == "g" { s.set_blend(if s.dims.blend == .Curvature { .Tangent } else { .Curvature }) }
+    else if key == "r" { s.act(Spot { id: RESET, index: 0u64 }) }
+    else if key == "i" || key == "?" { s.open_info(!s.info) }
+    else if key == "Escape" { if s.info { s.open_info(false) } }
+    else if key == "1" { s.set_look(.Metal) }
+    else if key == "2" { s.set_look(.Zebra) }
+    else if key == "3" { s.set_look(.Bend) }
+    else if key == "+" || key == "=" { s.wheel_by(-120.0) }
+    else if key == "-" { s.wheel_by(120.0) }
+    else if key == "Enter" || key == " " { if s.focus is .Some(f) { s.act(f) } }
+    else { s.nudge(name, if shift { 10.0 } else { 1.0 }) }
+}
+
+/// Arrows change the focused dimension, or turn the wheel.
+priv fn Studio.nudge(mut s: Studio, name: str, step: f64) {
+    let dx = if name == "ArrowRight" { step } else if name == "ArrowLeft" { -step } else { 0.0 }
+    let dy = if name == "ArrowUp" { step } else if name == "ArrowDown" { -step } else { 0.0 }
+    if dx == 0.0 && dy == 0.0 { return }
+    let on = if s.focus is .Some(f) { f } else { Spot { id: STAGE, index: 0u64 } }
+    if on.id == DIM {
+        let i = on.index
+        let grain = if i == TIP || i == EYE || i == HUB || i == LENGTH { 0.5 } else if i == SWEEP || i == BLADES { 1.0 } else { 0.1 }
+        s.before = (s.dims.get(i), s.wheel.facts.mass)
+        s.set(i, s.dims.get(i) + (dx + dy) * grain)
+        s.settle_plan()
+    } else if on.id == CUT { s.slide(on, s.share(on) + (dx + dy) * 5.0 / 270.0) }
+    else {
+        s.finish_build()
+        s.tilt(dx * 0.06, -dy * 0.05)
+        s.scene.samples = 0u32
+    }
+}
+
+/// Move the keyboard focus. False lets the page take the Tab key.
+pub fn Studio.tab(mut s: Studio, back: bool) -> bool {
+    let order: Vec<Spot> = []
+    if s.info { order.push(Spot { id: CLOSE, index: 0u64 }) }
+    else {
+        for id in [HOME, LOOK, PICTURE, INFO, EXPORT, STAGE, REPLAY, TURN, CUT, DIM, BLEND, RESET] {
+            for i in 0u64..BLADES + 1u64 { for t in s.board.targets() { if t.id == id && t.index == i { order.push(Spot { id, index: i }) } } }
+        }
+    }
+    let n = order.len()
+    let at = n
+    if s.focus is .Some(f) { for i in 0u64..n { if order[i] == f { at = i } } }
+    let next = if at == n { if back { n - 1u64 } else { 0u64 } } else if back { if at == 0u64 { n } else { at - 1u64 } } else { at + 1u64 }
+    s.dirty = true
+    s.fresh = true
+    s.focus = if next < n { .Some(order[next]) } else { .None }
+    next < n
+}
+
+/// Shared links: ?tip=76&eye=54&hub=18&length=40&exit=6&bend=15&root=1.2&angle=35&blades=6&blend=tangent&look=zebra&cut=90
+pub fn Studio.route(mut s: Studio, query: str) {
+    let names = ["tip", "eye", "hub", "length", "exit", "bend", "root", "angle", "blades"]
+    let any = false
+    for part in query.replace("?", "&").replace("#", "&").split("&") {
+        let pair = part.split("=")
+        if pair.len() != 2u64 { continue }
+        if pair[0] == "blend" && pair[1] == "tangent" { s.set_blend(.Tangent) }
+        if pair[0] == "look" { s.set_look(if pair[1] == "zebra" { .Zebra } else if pair[1] == "bend" { .Bend } else { .Metal }) }
+        let v = try std.num.parse_f64(pair[1])
+        if v is .Ok(x) {
+            if !std.f64.is_finite(x) { continue }
+            for i in 0u64..names.len { if names[i] == pair[0] {
+                s.set(i, x)
+                any = true
+            } }
+            if pair[0] == "cut" {
+                s.slide(Spot { id: CUT, index: 0u64 }, (270.0 - x) / 270.0)
+                any = true
+            }
+        }
+    }
+    if any {
+        s.finish_build()
+        s.remake()
+        s.settle_plan()
+    }
+}
+
+// Words.
+
+pub fn whole(v: f64) -> str { "${(v + 0.5).to_u64()}" }
+
+pub fn tenths(v: f64) -> str {
+    let n = (v * 10.0 + 0.5).to_u64()
+    "${n / 10u64}.${n % 10u64}"
+}
+
+pub fn hundredths(v: f64) -> str {
+    let n = (v * 100.0 + 0.5).to_u64()
+    "${n / 100u64}.${n / 10u64 % 10u64}${n % 10u64}"
+}
+
+pub fn thousandths(v: f64) -> str {
+    let n = (v * 1000.0 + 0.5).to_u64()
+    "${n / 1000u64}.${n / 100u64 % 10u64}${n / 10u64 % 10u64}${n % 10u64}"
+}
+
+/// A length in millimetres as micrometres.
+pub fn micro(mm: f64) -> str {
+    let um = mm * 1000.0
+    if um < 9.995 { "${hundredths(um)} µm" } else { "${whole(um)} µm" }
+}
+
+pub const NAMES: [str; 9] = ["Outlet diameter", "Inlet diameter", "Hub diameter", "Length", "Outlet height", "Hub radius", "Root radius", "Outlet angle", "Blades"]
+
+pub fn Studio.value(s: Studio, i: u64) -> str {
+    let v = s.dims.get(i)
+    if i == BLADES { "${s.dims.blades} + ${s.dims.blades}" } else if i == SWEEP { "${whole(v)}°" } else { "${tenths(v)} mm" }
+}
+
+/// Name the face under the pointer and how tightly it curves there.
+priv fn Studio.look(mut s: Studio, at: Option<bm_folio.Point>) {
+    let words = ""
+    if at is .Some(p) {
+        if s.scene.pick(p.x - s.lay.shot.x.to_f64(), p.y - s.lay.shot.y.to_f64()) is .Some(i) {
+            if i < s.wheel.mesh.face.len() {
+                let bend = 0.0
+                for k in 0u64..3u64 { bend += s.wheel.mesh.v[s.wheel.mesh.t[3u64 * i + k].to_u64() * 8u64 + 6u64].to_f64() / 3.0 }
+                words = "${s.face_name(s.wheel.mesh.face[i].to_u64())}, ${if bend < 0.0005 { "flat" } else { "radius ${tenths(1.0 / bend)} mm" }}"
+            }
+        }
+    }
+    if words != s.probe {
+        s.probe = words
+        s.dirty = true
+    }
+}
+
+pub fn Studio.face_name(s: Studio, f: u64) -> str {
+    let blades = 2u64 * s.wheel.channel.dims.blades * KINDS.len
+    if f >= blades {
+        let names = ["Hub", "Nose edge", "Nose", "Bore edge", "Bore", "Bore edge", "Back boss", "Boss edge", "Boss side", "Back fillet", "Back", "Rim edge", "Rim"]
+        return names[std.num.min(f - blades, 12u64)].clone()
+    }
+    let strip = f / KINDS.len
+    let name = "${if strip % 2u64 == 0u64 { "Long" } else { "Short" }} blade ${strip / 2u64 + 1u64}"
+    match KINDS[f % KINDS.len] {
+        .Wall => name
+        .Root | .EdgeRoot => "${name}, root"
+        .Tip => "${name}, tip"
+        .Edge => "${name}, outlet edge"
+        _ => "Hub"
+    }
+}
+
+priv fn Studio.focus_name(s: Studio) -> str {
+    let .Some(f) = s.focus else { return "" }
+    if f.id == HOME { "BloodMagic gallery, button. " }
+    else if f.id == LOOK { "${["Metal", "Zebra", "Curvature"][f.index]} view, ${f.index + 1u64} of 3. " }
+    else if f.id == INFO { "About, button. " }
+    else if f.id == PICTURE { "Save a picture, button. " }
+    else if f.id == EXPORT { "Export the solid as STL, button. " }
+    else if f.id == CLOSE { "Close, button. The notes on this wheel are open. " }
+    else if f.id == STAGE { "Wheel. Arrows turn it. " }
+    else if f.id == REPLAY { "Build again, button. " }
+    else if f.id == TURN { if s.turning { "Turntable is on, button. " } else { "Turntable is off, button. " } }
+    else if f.id == CUT { "Sweep ${whole(s.scene.view.sweep * 180.0 / bm_nurbs_cad.PI)} degrees. " }
+    else if f.id == DIM { "${NAMES[f.index]} ${s.value(f.index).replace(" mm", " millimetres").replace("°", " degrees")}. " }
+    else if f.id == BLEND { if f.index == 0u64 { "Arc blends. " } else { "Curvature blends. " } }
+    else { "Reset dimensions, button. " }
+}
+
+pub fn Studio.caption(s: Studio) -> str {
+    let f = s.wheel.facts
+    let state = if s.stuck { " The sketch has no solution, so the last wheel is shown." } else { "" }
+    "${s.focus_name()}Compressor wheel, ${tenths(s.dims.tip * 2.0)} millimetres across, ${tenths(f.mass)} grams.${state}"
+}
